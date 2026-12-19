@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .._shared import classify_error, is_error_content, normalize_tool_name
 from ..base import ConversationScanner, LearnPlugin
@@ -34,7 +34,10 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
     """
 
     def __init__(self, codex_dir: Path | None = None):
-        self.codex_dir = codex_dir or Path.home() / ".codex"
+        # Imported here: the install package pulls in click and is heavy.
+        from headroom.install.paths import codex_home_dir
+
+        self.codex_dir = codex_dir or codex_home_dir()
         self.sessions_dir = self.codex_dir / "sessions"
 
     # --- LearnPlugin identity ---
@@ -199,11 +202,13 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                     )
                 )
 
-        return SessionData(session_id=session_id, tool_calls=tool_calls)
+        # A legacy rollout does not say where it ran: its relative paths name no checkout.
+        return SessionData(session_id=session_id, tool_calls=tool_calls, cwd=None)
 
     def _scan_jsonl_session(self, jsonl_path: Path) -> SessionData | None:
         """Parse a modern Codex rollout session stored as JSONL."""
         session_id = jsonl_path.stem
+        cwd: str | None = None  # unknown until session_meta names it
         func_calls: dict[str, tuple[str, dict]] = {}
         tool_calls: list[ToolCall] = []
         msg_index = 0
@@ -220,6 +225,15 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                         payload = entry.get("payload", {})
                         if isinstance(payload, dict):
                             session_id = payload.get("id", session_id)
+                            # Every repo's rollouts land in one project: which repo
+                            # this one ran in is only known from here. Only an
+                            # absolute path names a checkout; "" or "." does not.
+                            meta_cwd = payload.get("cwd")
+                            if isinstance(meta_cwd, str) and (
+                                PurePosixPath(meta_cwd).is_absolute()
+                                or PureWindowsPath(meta_cwd).is_absolute()
+                            ):
+                                cwd = meta_cwd
                         continue
 
                     if entry.get("type") != "response_item":
@@ -273,7 +287,7 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
         if not tool_calls:
             return None
 
-        return SessionData(session_id=session_id, tool_calls=tool_calls)
+        return SessionData(session_id=session_id, tool_calls=tool_calls, cwd=cwd)
 
 
 # =============================================================================

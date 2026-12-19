@@ -250,7 +250,8 @@ impl TransformComparator for LogCompressorComparator {
             // Rust default rather than to a Python-equivalent value, so the
             // comparator exercises the code as it actually ships.
             //
-            // Python applies the same 0.5 ratio gate inline.
+            // Python passes 1.0 (every cut carries a marker); both match on
+            // every fixture.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())
@@ -344,12 +345,13 @@ impl TransformComparator for DiffCompressorComparator {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(50),
-            // Rust-only knob; Python fixtures don't carry this field. The
-            // 0.8 default reproduces Python's hardcoded 20%-savings gate.
+            // Python fixtures don't carry this field. The Python wrapper
+            // passes 1.0 (every cut carries a marker); the Rust default stays
+            // 0.8 for the store-less live-zone path.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.8),
+                .unwrap_or(1.0),
         };
 
         let compressor = DiffCompressor::new(cfg);
