@@ -98,9 +98,20 @@ DEFAULT_DISPLAY_SESSION_INACTIVITY_MINUTES = 60
 # per request. Module-level indirection over the clock so tests can drive it.
 NEGATIVE_SAVINGS_WARN_INTERVAL_S = 300.0
 _monotonic = time.monotonic
-DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN = 3.0 / 1_000_000
-# Blended output price used only when litellm cannot price the model.
-DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN = 15.0 / 1_000_000
+#: The one generic fallback selection, USD per 1M tokens: the price a
+#: model no price source knows books at, in every mode (#3825). The
+#: cost ledger books it stamped PRICE_BASIS_ESTIMATED
+#: (``_UNKNOWN_MODEL_DEFAULT_PRICING_PER_1M`` in ``proxy/cost.py``
+#: mirrors this pair); history derives the same selection when no
+#: ledger booked the request, so a provider with no price resolver
+#: cannot report different spend with and without the cost tracker.
+#: A guess, and labelled one wherever provenance is recorded — never
+#: a measured selection.
+GENERIC_FALLBACK_PRICING_PER_1M = (3.0, 10.0)
+DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN = GENERIC_FALLBACK_PRICING_PER_1M[0] / 1_000_000
+# Output leg of the same generic fallback selection, used only when
+# litellm cannot price the model.
+DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN = GENERIC_FALLBACK_PRICING_PER_1M[1] / 1_000_000
 
 #: Basis label for a total that has not priced a single request yet. Not one of
 #: ``counterfactual``'s BASIS_* values on purpose: those all describe how a real
@@ -840,7 +851,10 @@ def _selected_spend_usd(
     would have made: an override prices at the provider's 50% cache-read
     convention, a catalog row keeps its native cache/context tiers, and
     a provider-resolved price with no catalog row stands in at that
-    convention. ``(None, None, None)`` when no selected price exists --
+    convention. A model no price source knows selects the generic
+    fallback the ledger books for it, so history matches the ledger
+    with or without a cost tracker (#3825). ``(None, None, None)``
+    when a catalog row prices the model but no price was selected --
     the caller keeps its estimator for every component.
     """
     total_input_tokens = _coerce_int(input_tokens)
@@ -854,12 +868,50 @@ def _selected_spend_usd(
     if billed <= 0 and _coerce_int(output_tokens) <= 0:
         return None, None, None
 
-    # Derivation engages only when a price was actually selected for the
-    # request. A direct caller that supplies none keeps the estimator's
-    # semantics exactly -- the estimator is itself catalog-aware, so no
-    # selected price is lost by standing aside here.
+    # No price was selected for the request. A catalog row keeps the
+    # estimator's semantics exactly -- the estimator is itself
+    # catalog-aware, so no selected price is lost by standing aside,
+    # and an explicit $0 row keeps booking $0. But a model no price
+    # source knows (a provider with no price resolver, e.g. an
+    # unlisted Gemini model) selects the one generic fallback the
+    # cost ledger books for it (#3825): standing aside here left
+    # history pricing completion tokens at a different fallback than
+    # the ledger's, so the identical request reported $0.015 of
+    # completion spend without the cost tracker and $0.010 with it.
+    # The fallback is a guess and stays one: savings keep their
+    # labelled fallback counterfactual (see ``_selected_fixed_price``),
+    # and the ledger stamps the same dollars PRICE_BASIS_ESTIMATED.
+    # ``passthrough:`` models genuinely have no price and keep the
+    # estimator, mirroring the ledger's no-entry behaviour.
     if selected_pricing is None:
-        return None, None, None
+        # Model keys are client-controlled and not always strings; a
+        # non-string key keeps the estimator, exactly as before.
+        if not isinstance(model, str) or model.startswith("passthrough:"):
+            return None, None, None
+        # Catalog presence through BOTH seams the estimators read: the
+        # counterfactual resolver and this module's own litellm seam
+        # (``_estimate_input_cost_usd`` prices from it directly, so a
+        # model it prices must keep the estimator's semantics here).
+        catalog = None
+        try:
+            from headroom.pricing.counterfactual import resolve_rates
+
+            catalog = resolve_rates(model, provider=provider, for_billing=True)
+        except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+            catalog = None
+        if catalog is None:
+            seam = _get_litellm_module()
+            if seam is not None:
+                try:
+                    info = seam.model_cost.get(_resolve_litellm_model(model), {})
+                    if info.get("input_cost_per_token") is not None:
+                        catalog = info
+                except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+                    catalog = None
+        if catalog is not None:
+            return None, None, None
+        selected_pricing = GENERIC_FALLBACK_PRICING_PER_1M
+        pricing_override = True
 
     rates: tuple[float, float, float, float] | None = None
     output_rate: float | None = None

@@ -68,11 +68,12 @@ logger = logging.getLogger("headroom.proxy")
 
 # Unknown-model default pricing, USD per 1M tokens. Last resort ONLY: used
 # when LiteLLM can't price a model and the caller supplied no
-# provider-resolved pricing (#3732). This is the shared unknown-input
-# fallback: the $3.00/M input basis matches the existing savings fallback
-# (``headroom/proxy/savings_tracker.py`` prices unknown-model tokens at
-# ``DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN``), so the ledger, the cost card,
-# and savings all price an unknown model from one number. Mirrors
+# provider-resolved pricing (#3732). This is the one generic fallback
+# selection every mode shares: it mirrors
+# ``GENERIC_FALLBACK_PRICING_PER_1M`` in ``proxy/savings_tracker.py``,
+# which history derives when no ledger booked the request, so the
+# ledger, the cost card, savings, and history all price an unknown
+# model from one pair (#3825). Mirrors
 # ``OpenAIProvider._UNKNOWN_OPENAI_DEFAULT["pricing"]``; every entry booked
 # at this price is stamped PRICE_BASIS_ESTIMATED, never as a real lookup.
 _UNKNOWN_MODEL_DEFAULT_PRICING_PER_1M = (3.00, 10.00)

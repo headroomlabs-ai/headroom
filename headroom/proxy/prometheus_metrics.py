@@ -1318,6 +1318,14 @@ class PrometheusMetrics:
                 # the ledger never divides savings by themselves.
                 new_input_tokens=new_input_tokens if has_new_input else None,
                 deferred_tokens=deferral_saved,
+                # The request's selected price (#3825): the durable
+                # ledger prices both its figures on the same basis as
+                # the session and history recorded above, instead of
+                # re-deriving catalog/fallback dollars for a request
+                # whose spend booked at an override.
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
             )
 
         otel_metrics = self._get_otel_metrics()
