@@ -390,17 +390,20 @@ def test_openai_chat_resends_previous_turn_bytes(replay_env, mode):
     assert second[: len(first)] == first
 
 
+def _sre_log(tag):
+    lines = [
+        f"2026-12-17 10:{i // 60 % 60:02d}:{i % 60:02d} INFO {tag}-worker-{i % 7} "
+        f"processed batch {i} in {i % 13}ms"
+        for i in range(3000)
+    ]
+    return "\n".join([*lines, f"2026-12-17 11:00:00 ERROR {tag} batch 3000 failed"])
+
+
 @pytest.mark.parametrize("mode", ["token", "cache"])
 def test_openai_chat_ccr_instructions_keep_the_system_message_stable(replay_env, mode):
     # CCR system instructions list the request's retrieval hashes, so a new
     # hash on turn b would rewrite the system message turn a sent upstream.
-    def log(tag):
-        lines = [
-            f"2026-12-17 10:{i // 60 % 60:02d}:{i % 60:02d} INFO {tag}-worker-{i % 7} "
-            f"processed batch {i} in {i % 13}ms"
-            for i in range(3000)
-        ]
-        return "\n".join([*lines, f"2026-12-17 11:00:00 ERROR {tag} batch 3000 failed"])
+    log = _sre_log
 
     def call(call_id):
         function = {"name": "logs", "arguments": "{}"}
@@ -441,6 +444,56 @@ def test_openai_chat_ccr_instructions_keep_the_system_message_stable(replay_env,
     first, second = sent
     assert "Retrieve more: hash=" in first[3]["content"]  # turn a carries a retrieval hash
     assert second[: len(first)] == first
+
+
+def test_anthropic_ccr_instructions_keep_the_system_prompt_stable(replay_env):
+    # Each turn reaches a fresh app, so no frozen prefix is known: the CCR
+    # instructions would list one owned hash on turn a and two on turn b,
+    # rewriting the system prompt turn a sent upstream.
+    def call(call_id):
+        return {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": call_id, "name": "logs", "input": {}}],
+        }
+
+    def result(call_id, tag):
+        block = {"type": "tool_result", "tool_use_id": call_id, "content": _sre_log(tag)}
+        return {"role": "user", "content": [block]}
+
+    def ask(text):
+        return {"role": "user", "content": [{"type": "text", "text": text}]}
+
+    turn_a = [ask("Check the alpha logs."), call("c1"), result("c1", "alpha"), ask("What failed?")]
+    turn_b = [
+        *turn_a,
+        {"role": "assistant", "content": [{"type": "text", "text": "Batch 3000 failed."}]},
+        ask("Now the beta logs."),
+        call("c2"),
+        result("c2", "beta"),
+        ask("What failed?"),
+    ]
+    sent = []
+    for messages in (turn_a, turn_b):
+        body = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "system": "You are an SRE assistant.",
+            "messages": copy.deepcopy(messages),
+        }
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+        sent.append(
+            _forward_once(
+                "/v1/messages",
+                body,
+                headers,
+                _ANTHROPIC_REPLY,
+                ccr_inject_system_instructions=True,
+            )
+        )
+    first, second = sent
+    assert "hash=" in json.dumps(first["messages"][2])  # turn a carries a retrieval hash
+    assert second["system"] == first["system"]
+    assert _unmarked(second["messages"][: len(first["messages"])]) == _unmarked(first["messages"])
 
 
 def test_compress_endpoint_resends_previous_turn_bytes(replay_env):

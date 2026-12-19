@@ -3249,7 +3249,13 @@ class AnthropicHandlerMixin:
                 self.config.ccr_inject_tool or self.config.ccr_inject_system_instructions
             ) and not _bypass:
                 inject_system_instructions = self.config.ccr_inject_system_instructions
-                if inject_system_instructions and frozen_message_count > 0:
+                # The instructions list this request's retrieval hashes, so a
+                # new hash rewrites the system prompt. Replay keeps no frozen
+                # count (it starts at zero on every fresh tracker), so it never
+                # injects them either.
+                if inject_system_instructions and (
+                    frozen_message_count > 0 or prefix_replay_enabled()
+                ):
                     logger.info(
                         f"[{request_id}] CCR: skipping system instruction injection "
                         f"(frozen prefix={frozen_message_count}) to preserve cache"
