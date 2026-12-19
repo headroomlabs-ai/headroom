@@ -11,8 +11,14 @@ client opens, direct or through a proxy, has to carry it.
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import shutil
 import socket
+import subprocess
 import sys
+import threading
+import time
 
 import httpcore
 import httpx
@@ -330,3 +336,66 @@ async def test_a_peer_that_pauses_reading_past_the_idle_time_still_gets_the_requ
 
     assert response.status_code == 200
     assert received == [body_size]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not hasattr(os, "geteuid")
+    or os.geteuid() != 0
+    or not shutil.which("nft"),
+    reason="drops one keepalive probe with nft: Linux and root only",
+)
+def test_one_lost_keepalive_probe_does_not_cut_a_live_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost probe is a lossy link, not a dead one.
+
+    Idle 2s, probes 2s x 2 give a 6s window. Probe one leaves about 2s after the
+    request is ACKed and nft drops it; probe two at about 4s gets through, and
+    the reply at 5s must arrive. A bound of the idle time alone (2s) aborts the
+    connection when the second probe's timer fires.
+    """
+    monkeypatch.setattr("headroom.proxy.tcp_keepalive.PROBE_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr("headroom.proxy.tcp_keepalive.PROBE_COUNT", 2)
+    nft_path = shutil.which("nft")
+    assert nft_path is not None
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    table = f"headroom_lost_probe_{port}"
+    request_read = threading.Event()
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(1024)
+            request_read.set()
+            time.sleep(5)  # the model thinks; only keepalive probes cross the link
+            conn.sendall(b"reply")
+            time.sleep(1)
+
+    def nft(*args: str) -> str:
+        return subprocess.run([nft_path, *args], check=True, capture_output=True, text=True).stdout
+
+    threading.Thread(target=serve, daemon=True).start()
+    client = socket.create_connection(("127.0.0.1", port))
+    try:
+        for option in keepalive_socket_options(2):
+            client.setsockopt(*option)
+        client.sendall(b"request")
+        assert request_read.wait(5)
+        time.sleep(1)
+        try:
+            nft("add", "table", "inet", table)
+            nft("add", "chain", "inet", table, "input", "{ type filter hook input priority -10 ; }")
+            nft("add", "rule", "inet", table, "input", "tcp", "dport", str(port), "counter", "drop")
+            time.sleep(2)  # probe one leaves about 2s after the request was ACKed
+            listing = nft("list", "table", "inet", table)
+        finally:
+            subprocess.run([nft_path, "delete", "table", "inet", table], capture_output=True)
+        dropped = re.search(r"packets (\d+)", listing)
+        assert dropped is not None and dropped.group(1) == "1"  # exactly probe one
+        client.settimeout(10)
+        assert client.recv(1024) == b"reply"
+    finally:
+        client.close()
+        listener.close()
