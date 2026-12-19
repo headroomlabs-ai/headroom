@@ -197,6 +197,8 @@ def test_responses_declared_retrieval_the_model_cannot_call_restores_the_cut():
         "none",
         {"type": "function", "name": "shell"},
         {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "shell"}]},
+        # A forced hosted MCP server: only its own tools, not the declared function.
+        {"type": "mcp", "server_label": "docs"},
     ]
     for tool_choice in barred:
         payload = {**_payload(tools), "tool_choice": tool_choice}
@@ -217,6 +219,24 @@ def test_responses_declared_retrieval_the_model_cannot_call_restores_the_cut():
         )
         assert body["input"][2]["output"] == _MARKER, tool_choice
         assert tokens_saved == 900, tool_choice
+
+
+def test_anthropic_restore_keeps_a_block_appended_after_the_cut():
+    # Memory injection appends a text block to the message holding the cut
+    # tool_result: the result goes back whole and the memory block stays.
+    from headroom.ccr.unredeemable import restore_unredeemable_markers
+
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": _LOG}
+    client = [
+        {"role": "user", "content": "what failed?"},
+        {"role": "user", "content": [result]},
+    ]
+    memory = {"type": "text", "text": "<memory>prefers pytest</memory>"}
+    sent = [client[0], {"role": "user", "content": [{**result, "content": _MARKER}, memory]}]
+
+    out = restore_unredeemable_markers(sent, client, endpoint="/v1/messages", request_id="req-1")
+
+    assert out[1]["content"] == [result, memory]
 
 
 def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():

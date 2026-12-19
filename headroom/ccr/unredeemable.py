@@ -56,7 +56,7 @@ def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
         listed = (spec if isinstance(spec, dict) else tool_choice).get("tools")
         return set(_tool_names(listed))
     if kind == "mcp" and not tool_choice.get("name"):
-        return None  # any tool of that server
+        return set()  # only that hosted server's tools; no declared function
     function = tool_choice.get("function")
     name = tool_choice.get("name") or (function.get("name") if isinstance(function, dict) else None)
     # "none" or a hosted tool forced by type allow nothing else; a named tool only itself.
@@ -112,10 +112,32 @@ def restore_unredeemable_markers(
                 endpoint,
             )
         return sent
-    restored = [
-        original if item != original and carries_marker(item) else item
-        for item, original in zip(items, originals, strict=True)
-    ]
+
+    def restore(item: Any, original: Any) -> Any:
+        if item == original or not carries_marker(item):
+            return item
+        content, original_content = (
+            (item.get("content"), original.get("content"))
+            if isinstance(item, dict) and isinstance(original, dict)
+            else (None, None)
+        )
+        if (
+            isinstance(content, list)
+            and isinstance(original_content, list)
+            and len(content) >= len(original_content)
+        ):
+            # Block by block: a block a later pass appended (injected memory)
+            # stays; only the blocks that gained a marker go back.
+            blocks = [
+                old if new != old and carries_marker(new) else new
+                for new, old in zip(content, original_content)
+            ] + content[len(original_content) :]
+            patched = {**item, "content": blocks}
+            if not carries_marker(patched):
+                return patched
+        return original
+
+    restored = [restore(item, original) for item, original in zip(items, originals, strict=True)]
     changed = sum(1 for a, b in zip(items, restored, strict=True) if a is not b)
     if not changed:
         return sent
