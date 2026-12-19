@@ -2770,7 +2770,9 @@ Subject: [PATCH {n}/2] change {n}\n\n---\n"
             p.push_str(if signature { "-- \n2.47.0\n\n" } else { "\n" });
             p
         };
-        let srcs: Vec<(String, usize)> = (0..sources).map(|i| (format!("src/m{i:02}.rs"), 1)).collect();
+        let srcs: Vec<(String, usize)> = (0..sources)
+            .map(|i| (format!("src/m{i:02}.rs"), 1))
+            .collect();
         patch(1, &[(first.to_string(), first_edits)]) + &patch(2, &srcs)
     }
 
@@ -2805,7 +2807,8 @@ Subject: [PATCH {n}/2] change {n}\n\n---\n"
                 )] = true;
             }
             let store = InMemoryCcrStore::new();
-            let (with_store, _) = DiffCompressor::default().compress_with_store(&input, "", Some(&store));
+            let (with_store, _) =
+                DiffCompressor::default().compress_with_store(&input, "", Some(&store));
             assert_eq!(with_store.compressed, r.compressed, "{label}");
             if !dropped {
                 continue;
@@ -2814,12 +2817,17 @@ Subject: [PATCH {n}/2] change {n}\n\n---\n"
                 panic!("{label}: changes dropped without a key:\n{}", r.compressed)
             });
             assert!(
-                r.compressed.ends_with(&format!("Retrieve full diff: hash={key}]")),
+                r.compressed
+                    .ends_with(&format!("Retrieve full diff: hash={key}]")),
                 "{label}"
             );
             assert_eq!(store.get(key).as_deref(), Some(input.as_str()), "{label}");
         }
-        assert_eq!(below_cutoff, [true, true], "table must cover both sides of the cutoff");
+        assert_eq!(
+            below_cutoff,
+            [true, true],
+            "table must cover both sides of the cutoff"
+        );
     }
 
     #[test]

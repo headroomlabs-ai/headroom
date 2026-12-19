@@ -290,7 +290,10 @@ fn cargo_lock_replacement() -> String {
 fn dropped_diff_changes_are_recoverable_or_kept_with_and_without_store() {
     let cases = [
         ("cargo lock replacement", cargo_lock_replacement()),
-        ("mixed lockfile below cutoff", mixed_lockfile_and_source_diff()),
+        (
+            "mixed lockfile below cutoff",
+            mixed_lockfile_and_source_diff(),
+        ),
         (
             "fixture capped, no signature",
             patch_series(false, "tests/fixtures/case.txt", 1, 20),
@@ -300,10 +303,7 @@ fn dropped_diff_changes_are_recoverable_or_kept_with_and_without_store() {
             patch_series(true, "tests/fixtures/case.txt", 1, 20),
         ),
         ("source capped", patch_series(false, "src/zz.rs", 1, 20)),
-        (
-            "lockfile capped",
-            patch_series(true, "Cargo.lock", 40, 20),
-        ),
+        ("lockfile capped", patch_series(true, "Cargo.lock", 40, 20)),
     ];
     for (label, diff) in cases {
         let body = body_with_payload(&diff);
@@ -311,7 +311,10 @@ fn dropped_diff_changes_are_recoverable_or_kept_with_and_without_store() {
         let outcome = compress_anthropic_live_zone(&body, 0, AuthMode::Payg, DEFAULT_MODEL)
             .expect("dispatcher");
         if let LiveZoneOutcome::Modified { new_body, .. } = &outcome {
-            panic!("{label}: no-store path must keep the original; got {}", new_body.get());
+            panic!(
+                "{label}: no-store path must keep the original; got {}",
+                new_body.get()
+            );
         }
 
         let store = InMemoryCcrStore::new();
