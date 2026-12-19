@@ -388,10 +388,30 @@ impl LevelClassifier {
     }
 
     /// Level plus whether an Error result rests only on `0 ERROR`-style
-    /// matches (see `LogLine::low_confidence_error`). Ambiguous matches are
+    /// matches (see `LogLine::low_confidence_error`). Each inline `\r`
+    /// segment is classified on its own, so a counter ending one segment
+    /// (`Retries remaining: 0\rERROR: ...`) never reads as a zero count of
+    /// the next; the line takes its strongest segment.
+    fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            return self.classify_segment(line);
+        }
+        body.split('\r')
+            .map(|segment| self.classify_segment(segment))
+            .max_by_key(|&(level, low_confidence)| match (level, low_confidence) {
+                (LogLevel::Error, false) => 8,
+                (LogLevel::Fail, _) => 7,
+                (LogLevel::Error, true) => 6,
+                (other, _) => level_severity(other),
+            })
+            .unwrap_or((LogLevel::Unknown, false))
+    }
+
+    /// `classify_with_confidence` for one `\r` segment. Ambiguous matches are
     /// tracked apart from accepted ones, so a later `WARNING` cannot promote
     /// them and an accepted `FAIL` is not demoted by them.
-    fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
+    fn classify_segment(&self, line: &str) -> (LogLevel, bool) {
         let bytes = line.as_bytes();
         let mut accepted: Option<LogLevel> = None;
         let mut ambiguous_error = false;
@@ -524,9 +544,13 @@ fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
     let last_token = words.last().copied().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     if follows_zero(line, match_start) {
-        // An explicit uppercase level token after a `0` stays an error, at
-        // low confidence (`worker 0 ERROR ...` vs `with 0 ERROR entries`).
-        // Only lowercase count phrasing is a zero count.
+        // A level after a numbered ID is the ID's level in any case
+        // (`worker 0 error: disk full`). An explicit uppercase level token
+        // after a prose `0` stays an error, at low confidence (`with 0 ERROR
+        // entries`). Only lowercase count phrasing is a zero count.
+        if follows_numbered_id(line, match_start) {
+            return false;
+        }
         let keyword_onward = &line[match_start..];
         return !["ERROR", "FATAL", "CRITICAL"]
             .iter()
@@ -671,11 +695,28 @@ fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
 }
 
 /// True when `segment` is an earlier frame of the progress line `next`: both
-/// carry the same letters once digits, bars and punctuation are ignored
-/// (`Downloading 10%` vs `Downloading 100%`).
+/// show progress (a percentage, an `n/m` count or a bar) and carry the same
+/// letters once digits, bars and punctuation are ignored (`Downloading 10%`
+/// vs `Downloading 100%`). Numbers alone are not progress: `HTTP 503` then
+/// `HTTP 200` are two attempts and both stay.
 fn is_progress_update_of(segment: &str, next: &str) -> bool {
     let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
-    letters(segment) == letters(next)
+    shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
+}
+
+/// True when `segment` carries a progress indicator: `%`, a digit `/` digit
+/// count (`3/10`), or a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`.
+fn shows_progress(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let fraction = bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'/' && w[2].is_ascii_digit());
+    let bar = segment
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(3)
+        .any(|w| w[0] == w[1] && w[1] == w[2] && "#=█▓▒░".contains(w[0]));
+    segment.contains('%') || fraction || bar
 }
 
 /// Levels carried by the `\r`-separated segments of a line, for lines that
@@ -1150,6 +1191,18 @@ fn collapse_trace_frames(
     }
 }
 
+/// Trace flavor opened by `line` or, on a line with inline `\r` overwrites,
+/// by any of its segments (`Compiling 10%\rthread 'main' panicked at ...`).
+fn trace_opener(line: &str) -> Option<TraceFlavor> {
+    StackTraceDetector::flavor_for(line).or_else(|| {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            return None;
+        }
+        body.split('\r').find_map(StackTraceDetector::flavor_for)
+    })
+}
+
 // ─── Summary detector ──────────────────────────────────────────────────
 
 fn is_summary_line(line: &str) -> bool {
@@ -1619,7 +1672,7 @@ impl LogCompressor {
                     // Re-check the current line against opener — chained
                     // traces start a new flavor on the same line that
                     // terminated the previous one.
-                    if let Some(new_flavor) = StackTraceDetector::flavor_for(line) {
+                    if let Some(new_flavor) = trace_opener(line) {
                         active = Some(new_flavor);
                         trace_lines = 1;
                         entry.is_stack_trace = true;
@@ -1639,7 +1692,7 @@ impl LogCompressor {
                     entry.is_stack_trace = true;
                     trace_lines += 1;
                 }
-            } else if let Some(flavor) = StackTraceDetector::flavor_for(line) {
+            } else if let Some(flavor) = trace_opener(line) {
                 active = Some(flavor);
                 trace_lines = 1;
                 entry.is_stack_trace = true;
@@ -1750,6 +1803,8 @@ impl LogCompressor {
         // A line ranks by its highest level, but a lower-level `\r` segment on
         // it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
         // spare quota, so it never displaces a line kept by its own level.
+        // It is capped at the admitting level's score, so under the global
+        // line cap it cannot evict an error the error quota picked.
         for line in log_lines {
             if spare_fails == 0 && spare_warnings == 0 {
                 break;
@@ -1764,7 +1819,14 @@ impl LogCompressor {
                 };
                 if *spare > 0 && !selected.contains(line) {
                     *spare -= 1;
-                    selected.insert(line.clone());
+                    let as_admitted = LogLine {
+                        level,
+                        low_confidence_error: false,
+                        ..line.clone()
+                    };
+                    let mut admitted = line.clone();
+                    admitted.score = score_log_line(&as_admitted).min(line.score);
+                    selected.insert(admitted);
                 }
             }
         }
@@ -1915,10 +1977,17 @@ impl LogCompressor {
     fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
-        // never shares a shape with a classified one.
+        // never shares a shape with a classified one. A line with an
+        // unlabeled `\r` segment counts as unclassified, so an `INFO`
+        // progress frame cannot hide the cause after it
+        // (`INFO Downloading 10%\rpermission denied: /cache`).
         let unclassified: Vec<(&LogLine, String)> = log_lines
             .iter()
-            .filter(|l| l.level == LogLevel::Unknown)
+            .filter(|l| {
+                l.level == LogLevel::Unknown
+                    || inline_cr_segment_levels(&l.content, &self.levels)
+                        .contains(&LogLevel::Unknown)
+            })
             .map(|l| (l, line_shape(&l.content)))
             .filter(|(_, shape)| !shape.is_empty())
             .collect();
@@ -4027,5 +4096,99 @@ mod tests {
 
         assert!(kept.contains(&"permission denied"), "{}", result.compressed);
         assert!(kept.len() <= 5, "{}", result.compressed);
+    }
+
+    fn compress_without_ccr(input: &str, config: LogCompressorConfig) -> String {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..config
+        });
+        compressor.compress(input, 1.0).0.compressed
+    }
+
+    #[test]
+    fn zero_valued_cr_segment_does_not_demote_final_error() {
+        let mut special = ten_genuine_errors_from(20);
+        special.push((
+            180,
+            "Retries remaining: 0\rERROR: connection refused".into(),
+        ));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("ERROR: connection refused"), "{out}");
+    }
+
+    #[test]
+    fn spare_warning_slot_does_not_evict_last_error_under_line_cap() {
+        let mut special: Vec<(usize, String)> = (0..9)
+            .map(|i| (20 + i * 10, format!("ERROR plain failure {i}")))
+            .collect();
+        special.push((110, "ERROR retrying\rWARN: read-only mode".into()));
+        special.push((120, "ERROR deployment aborted".into()));
+        let config = LogCompressorConfig {
+            max_total_lines: 10,
+            error_context_lines: 0,
+            ..Default::default()
+        };
+        let out = compress_without_ccr(&routine_log_with(&special, 200), config);
+        assert!(out.contains("ERROR deployment aborted"), "{out}");
+    }
+
+    #[test]
+    fn inline_cr_numeric_only_changes_are_not_progress_redraws() {
+        let special = [
+            (60, "Downloading 10%\rDownloading 100%".to_string()),
+            (
+                101,
+                "HTTP 503\rHTTP 200\rERROR unexpected response".to_string(),
+            ),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(
+            out.contains("HTTP 503\rHTTP 200\rERROR unexpected response"),
+            "{out}"
+        );
+        assert!(!out.contains("Downloading 10%\r"), "{out}");
+    }
+
+    #[test]
+    fn lowercase_error_after_numbered_worker_id_is_kept() {
+        let special = [
+            (11, "WARN slow response".to_string()),
+            (101, "worker 0 error: disk full".to_string()),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("WARN slow response"), "{out}");
+        assert!(out.contains("worker 0 error: disk full"), "{out}");
+    }
+
+    #[test]
+    fn rust_panic_after_progress_frame_keeps_panic_and_cause() {
+        let special = [
+            (11, "WARN slow response".to_string()),
+            (
+                100,
+                "Compiling 10%\rthread 'main' panicked at src/main.rs:4:5:".to_string(),
+            ),
+            (
+                101,
+                "index out of bounds: the len is 3 but the index is 7".to_string(),
+            ),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(
+            out.contains("thread 'main' panicked at src/main.rs:4:5:"),
+            "{out}"
+        );
+        assert!(out.contains("index out of bounds"), "{out}");
+    }
+
+    #[test]
+    fn info_progress_frame_does_not_hide_unlabeled_cause() {
+        let special = [(
+            100,
+            "INFO Downloading 10%\rpermission denied: /cache/archive".to_string(),
+        )];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache/archive"), "{out}");
     }
 }
