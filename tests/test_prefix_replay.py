@@ -636,3 +636,101 @@ def test_replay_routes_forced_kompress_the_same_on_ready_and_cold_replicas(monke
         outputs.append(router.compress(content).compressed)
     assert outputs[0] == outputs[1]
     assert outputs[0] != content
+
+
+def _ccr_hashes(messages):
+    import re
+
+    return set(re.findall(r"(?:hash=|<<ccr:)([0-9a-f]{12,64})", json.dumps(messages)))
+
+
+def test_replay_keeps_every_tails_ccr_entry_pinned_for_the_whole_request():
+    # Two tool tails split by an assistant, a 10-byte store, two 7-byte
+    # entries: each tail's write must not evict the earlier tail's marker.
+    from headroom.cache import compression_store as cs
+    from headroom.exceptions import StorageError
+
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+
+    def ccr(messages, frozen):
+        out = []
+        with cs.pin_request_entries():  # as TransformPipeline.apply does
+            for i, m in enumerate(messages):
+                if i >= frozen and m["role"] == "tool":
+                    try:
+                        m = {**m, "content": f"[cut hash={store.store(m['content'], 'c')}]"}
+                    except StorageError:
+                        pass  # kept verbatim
+                out.append(m)
+        return out, None
+
+    messages = [
+        {"role": "user", "content": "go"},
+        {"role": "tool", "content": "aaaaaa"},
+        {"role": "assistant", "content": "next"},
+        {"role": "tool", "content": "bbbbbb"},
+    ]
+    final, _ = replay_compress(messages, ccr)
+    hashes = _ccr_hashes(final)
+
+    assert len(hashes) == 1 and all(store.exists(h) for h in hashes)
+    assert final[3]["content"] == "bbbbbb"  # refused, so sent as received
+
+
+def _log_conversation(turns):
+    messages = [{"role": "user", "content": "Show the access logs."}]
+    for n in range(turns):
+        lines = [f"GET /api/{n}/items/{i} 200 {10 + i % 50}ms" for i in range(300)]
+        call = {
+            "id": f"call_{n}",
+            "type": "function",
+            "function": {"name": "log", "arguments": "{}"},
+        }
+        messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        messages.append({"role": "tool", "tool_call_id": f"call_{n}", "content": json.dumps(lines)})
+    return messages
+
+
+def test_replay_markers_resolve_under_a_small_ccr_budget_and_replay_after_a_refusal():
+    # The real pipeline, several replayed tails, a store with room for one
+    # cut: every forwarded marker resolves, and a tail kept verbatim because
+    # its write was refused is re-sent verbatim next turn.
+    from headroom.cache import compression_store as cs
+    from headroom.cache.prefix_replay import replay_apply
+    from headroom.transforms.pipeline import TransformPipeline
+
+    pipeline = TransformPipeline()
+
+    def forward(messages, store):
+        kwargs = {"model_limit": 128_000}
+        with cs.request_compression_store(store):
+            return replay_apply(
+                lambda msgs, frozen: pipeline.apply(
+                    msgs, "gpt-4o", frozen_message_count=frozen, **kwargs
+                ),
+                messages,
+                tenant="t",
+                pipeline="openai",
+                model="gpt-4o",
+                kwargs=kwargs,
+                use_memo=False,
+            ).messages
+
+    first = _log_conversation(3) + [{"role": "user", "content": "Summarize."}]
+    roomy = cs.CompressionStore(max_entries=1000)
+    sizes = [cs.entry_bytes(roomy._backend.get(h)) for h in _ccr_hashes(forward(first, roomy))]
+    assert len(sizes) >= 2, "each tool tail should be cut behind a marker"
+
+    store = cs.CompressionStore(max_entries=1000, max_bytes=max(sizes) * 3 // 2)
+    sent = forward(first, store)
+    hashes = _ccr_hashes(sent)
+    assert hashes and all(store.retrieve(h) is not None for h in hashes)
+    assert len(hashes) < len(sizes)  # some write was refused and its output kept
+
+    grown = first + [
+        {"role": "assistant", "content": "Here is the summary."},
+        {"role": "user", "content": "And the errors?"},
+    ]
+    resent = forward(grown, store)
+    assert resent[: len(sent)] == sent
+    assert all(store.retrieve(h) is not None for h in _ccr_hashes(resent))

@@ -39,6 +39,8 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
+from .compression_store import pin_request_entries
+
 logger = logging.getLogger(__name__)
 
 PREFIX_MODE_ENV = "HEADROOM_PREFIX_MODE"
@@ -283,6 +285,19 @@ def replay_compress(
     result (None when the request has no tail after its last assistant
     message).
     """
+    # One pin scope for the whole request: a later tail's CCR write must not
+    # evict an entry an earlier tail's forwarded marker points at.
+    with pin_request_entries():
+        return _replay_tails(messages, run_pipeline, memo, memo_scope, breaks)
+
+
+def _replay_tails(
+    messages: list[dict[str, Any]],
+    run_pipeline: Callable[[list[dict[str, Any]], int], tuple[list[dict[str, Any]], Any]],
+    memo: ReplayMemo | None,
+    memo_scope: str,
+    breaks: frozenset[int],
+) -> tuple[list[dict[str, Any]], Any]:
     stripped = [_strip_cache_control(m) for m in messages]
     out: list[dict[str, Any]] = []
     key = hashlib.sha256(memo_scope.encode()).hexdigest()
