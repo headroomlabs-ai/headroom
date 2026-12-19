@@ -469,10 +469,24 @@ _LANE_CASES = {
         [(1, "invalid"), (0, "created"), (0, "completed")],
         (0, 0),
     ),
-    "oldest-waiting-named-lane-is-the-refused-one": (
-        [(True, "bad"), (False, "planner"), (True, None)],
+    "oldest-malformed-lane-is-the-refused-one": (
+        [(True, "bad lane"), (False, "planner"), (True, None)],
         [(2, "created"), (1, "created"), (0, "invalid"), (2, "completed"), (1, "completed")],
         (1, 1),
+    ),
+    # A valid named create waiting longer than the malformed one is not the
+    # one refused: age alone does not pick the lane.
+    "valid-named-image-waits-while-malformed-lane-refused": (
+        [(True, "planner"), (False, "invalid lane")],
+        [(1, "invalid"), (0, "created"), (0, "completed")],
+        (1, 1),
+    ),
+    # An empty stream_id is malformed, not the default lane: its create is
+    # the refused one, and the default turn after it keeps its own count.
+    "empty-stream-id-image-refused-default-text-completes": (
+        [(True, ""), (False, None)],
+        [(0, "invalid"), (1, "created"), (1, "completed")],
+        (0, 0),
     ),
     "default-lane-rejection-still-drops-its-images": (
         [(True, None), (False, "research")],

@@ -167,6 +167,11 @@ from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog
 
 logger = logging.getLogger("headroom.proxy")
 
+# A valid Responses WebSocket stream_id (OpenAI websocket-mode guide).
+_WS_STREAM_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+# The queue for creates whose stream_id upstream refuses; no valid id matches.
+_WS_MALFORMED_LANE = "<malformed stream_id>"
+
 # POST sub-paths a passthrough forwards that the provider bills; GET and
 # metadata calls are not listed, so they keep working once the budget is spent.
 _BILLABLE_PASSTHROUGH_SUFFIXES = (
@@ -9452,17 +9457,17 @@ class OpenAIHandlerMixin:
             # interleave. So a create queues its key on its lane,
             # response.created binds the lane's oldest key to that response,
             # and a terminal event settles the key of the response it ends.
+            # A create whose stream_id upstream will refuse queues on
+            # _WS_MALFORMED_LANE, a name no valid stream_id can take.
             ws_image_queued: dict[str | None, deque[str]] = {}
             # Lane -> key of the response running on it (one at a time).
             ws_image_running: dict[str | None, str] = {}
             # Response id -> its lane, for events that omit stream_id.
             ws_image_lane_of: dict[str, str | None] = {}
-            # Key -> create order, to find the oldest create across lanes.
-            ws_image_order: dict[str, int] = {}
 
             def _ws_lane(frame: Any) -> str | None:
-                """The stream_id a create or server event names, None for the
-                default lane (an empty stream_id is invalid upstream)."""
+                """The stream_id a server event names, None for the default
+                lane (events only ever name valid lanes)."""
                 if isinstance(frame, dict):
                     for holder in (frame, frame.get("response")):
                         if isinstance(holder, dict):
@@ -9471,10 +9476,33 @@ class OpenAIHandlerMixin:
                                 return lane
                 return None
 
+            def _ws_create_lane(frame: Any) -> str | None:
+                """The lane a create queues on: its stream_id, None when it
+                omits one, _WS_MALFORMED_LANE when upstream will refuse it."""
+                if isinstance(frame, dict):
+                    for holder in (frame, frame.get("response")):
+                        if isinstance(holder, dict) and holder.get("stream_id") is not None:
+                            lane = holder["stream_id"]
+                            if isinstance(lane, str) and _WS_STREAM_ID_RE.fullmatch(lane):
+                                return lane
+                            return _WS_MALFORMED_LANE
+                return None
+
             def _ws_response_id(event: dict[str, Any]) -> str | None:
                 response = event.get("response")
                 rid = response.get("id") if isinstance(response, dict) else None
                 return rid if isinstance(rid, str) and rid else None
+
+            def _ws_dequeue(lane: str | None) -> str | None:
+                """Pop the lane's oldest queued key, dropping the lane once
+                empty so a connection's many short-lived lanes don't pile up."""
+                queue = ws_image_queued.get(lane)
+                if not queue:
+                    return None
+                key = queue.popleft()
+                if not queue:
+                    del ws_image_queued[lane]
+                return key
 
             def _stage_ws_images(frame: Any, key: str | None = None) -> None:
                 """Queue a create's turn on its lane; `key` names a turn that
@@ -9482,8 +9510,7 @@ class OpenAIHandlerMixin:
                 staged = key is None
                 if key is None:
                     key = f"{request_id}:turn{ws_response_create_frames}"
-                ws_image_queued.setdefault(_ws_lane(frame), deque()).append(key)
-                ws_image_order.setdefault(key, len(ws_image_order))
+                ws_image_queued.setdefault(_ws_create_lane(frame), deque()).append(key)
                 create = frame.get("response", frame) if isinstance(frame, dict) else None
                 if staged and isinstance(create, dict):
                     record_images(create.get("input"), key)
@@ -9495,9 +9522,9 @@ class OpenAIHandlerMixin:
                     # A lane runs one response at a time: one that never sent a
                     # terminal event has ended and records no outcome.
                     settle_image_turn(previous, None)
-                queued = ws_image_queued.get(lane)
-                if queued:
-                    ws_image_running[lane] = queued.popleft()
+                key = _ws_dequeue(lane)
+                if key is not None:
+                    ws_image_running[lane] = key
                 rid = _ws_response_id(event)
                 if rid is not None:
                     ws_image_lane_of[rid] = lane
@@ -9510,9 +9537,9 @@ class OpenAIHandlerMixin:
                 else:
                     lane = _ws_lane(event)
                 key = ws_image_running.pop(lane, None)
-                if key is None and ws_image_queued.get(lane):
+                if key is None:
                     # Ended without response.created.
-                    key = ws_image_queued[lane].popleft()
+                    key = _ws_dequeue(lane)
                 return key
 
             def _ws_image_create_rejected(event: dict[str, Any]) -> None:
@@ -9522,19 +9549,14 @@ class OpenAIHandlerMixin:
                 error = event.get("error")
                 code = error.get("code") if isinstance(error, dict) else None
                 if lane is None and code == "invalid_stream_id":
-                    # Upstream cannot name the lane it refused, and the default
-                    # lane is never invalid: the rejected create is the oldest
-                    # one waiting on a named lane with nothing running there.
-                    waiting = [
-                        name
-                        for name, queue in ws_image_queued.items()
-                        if name is not None and queue and name not in ws_image_running
-                    ]
-                    if not waiting:
-                        return
-                    lane = min(waiting, key=lambda name: ws_image_order[ws_image_queued[name][0]])
-                if lane not in ws_image_running and ws_image_queued.get(lane):
-                    settle_image_turn(ws_image_queued[lane].popleft(), None)
+                    # Upstream cannot name the lane it refused: the refused
+                    # create is the oldest with a malformed stream_id. With
+                    # none queued, no valid lane is guessed at.
+                    lane = _WS_MALFORMED_LANE
+                if lane not in ws_image_running:
+                    key = _ws_dequeue(lane)
+                    if key is not None:
+                        settle_image_turn(key, None)
 
             if first_frame_is_create:
                 _stage_ws_images(body)
