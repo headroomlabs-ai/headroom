@@ -169,6 +169,18 @@ def test_null_rule_entry_fails_at_load_and_names_the_file(tmp_path: Path) -> Non
         lite.load([str(bad)])
 
 
+@pytest.mark.parametrize("examples", ["[null]", "'not a list'", "[{in: a, out: b}, 3]"])
+def test_malformed_examples_fail_at_load_and_name_the_file_and_rule(
+    tmp_path: Path, examples: str
+) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(
+        f"rules:\n  - id: broken.example\n    drop: '^noise'\n    examples: {examples}\n"
+    )
+    with pytest.raises(ConfigurationError, match=r"broken\.example.*bad\.yaml"):
+        lite.load([str(bad)])
+
+
 def _openai_turn(output: str, tool: str = "bash") -> list[dict]:
     return [
         {"role": "user", "content": "install"},

@@ -157,9 +157,13 @@ def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
                 f"Kompress-lite rule {rule_id!r} in {source} has a bad `to`: {exc}. "
                 "Fix it and run `headroom lite check`.",
             ) from exc
-    examples = tuple(
-        (str(ex.get("in", "")), str(ex.get("out", ""))) for ex in raw.get("examples") or []
-    )
+    raw_examples = raw.get("examples") or []
+    if not isinstance(raw_examples, list) or not all(isinstance(ex, dict) for ex in raw_examples):
+        raise ConfigurationError(
+            f"Kompress-lite rule {rule_id!r} in {source} has bad `examples`: it must be a list "
+            "of mappings with `in` and `out`. Fix it and run `headroom lite check`."
+        )
+    examples = tuple((str(ex.get("in", "")), str(ex.get("out", ""))) for ex in raw_examples)
     return Rule(
         id=rule_id,
         domain=domain,
