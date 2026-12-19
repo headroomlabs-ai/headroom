@@ -25,7 +25,9 @@ once and the read waits. That is what happens on a pooled connection whose path
 died while it sat idle (a lid closed, a NAT forgot the flow): the next request
 goes out on the dead socket and Linux retransmits it for about 15 minutes, past
 the read timeout. So the options also drop a connection whose sent data goes
-unacknowledged for ``idle_seconds`` (Linux ``TCP_USER_TIMEOUT``, macOS
+unacknowledged for ``idle_seconds + 60``, keepalive's whole detection window,
+so a missed probe or a peer that pauses reading for less than that is not cut
+off (Linux ``TCP_USER_TIMEOUT``, macOS
 ``TCP_RXT_CONNDROPTIME``, Windows ``TCP_MAXRT``), and the retry loops resend on
 a fresh connection. A live peer's kernel acknowledges within a round trip,
 however long the model thinks.
@@ -77,7 +79,10 @@ def keepalive_socket_options(idle_seconds: int) -> list[tuple[int, int, int]]:
     ):
         if name is not None:
             options.append((socket.IPPROTO_TCP, name, value))
-    unacked = unacked_timeout_option(idle_seconds)
+    # Keepalive's own detection window, not the idle time alone: on Linux a user
+    # timeout replaces the probe count once a probe is outstanding, and it also
+    # covers data held behind a peer's full receive window (tcp(7)).
+    unacked = unacked_timeout_option(idle_seconds + PROBE_INTERVAL_SECONDS * PROBE_COUNT)
     if unacked is not None:
         options.append(unacked)
     return options

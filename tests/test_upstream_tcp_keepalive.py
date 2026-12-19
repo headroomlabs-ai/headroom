@@ -85,12 +85,13 @@ def _assert_keepalive(sock: socket.socket, idle_seconds: int) -> None:
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == PROBE_INTERVAL_SECONDS
     if hasattr(socket, "TCP_KEEPCNT"):
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == PROBE_COUNT
+    window = idle_seconds + PROBE_INTERVAL_SECONDS * PROBE_COUNT
     # The kernel took the unacked-data bound: a request written to a dead pooled
     # connection fails over instead of retransmitting past the read timeout.
     if hasattr(socket, "TCP_USER_TIMEOUT"):
-        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == idle_seconds * 1000
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == window * 1000
     elif sys.platform == "darwin":
-        assert sock.getsockopt(socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME) == idle_seconds
+        assert sock.getsockopt(socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME) == window
 
 
 def _record_under_keepalive(client: httpx.AsyncClient) -> _RecordingBackend:
@@ -111,8 +112,8 @@ def test_options_turn_keepalive_on_with_the_idle_time_this_platform_names() -> N
         assert (socket.IPPROTO_TCP, _IDLE, 42) in options
 
 
-def test_options_bound_unacknowledged_data_to_the_idle_time() -> None:
-    unacked = unacked_timeout_option(42)
+def test_options_bound_unacknowledged_data_to_keepalives_whole_detection_window() -> None:
+    unacked = unacked_timeout_option(42 + PROBE_INTERVAL_SECONDS * PROBE_COUNT)
 
     if sys.platform in ("linux", "darwin", "win32"):
         assert unacked is not None
@@ -283,3 +284,49 @@ def test_the_proxy_leaves_sockets_alone_when_disabled() -> None:
     with TestClient(create_app(config)) as client:
         backend = client.app.state.proxy.http_client._transport._pool._network_backend
         assert not isinstance(backend._inner, KeepaliveNetworkBackend)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a small receive buffer and TCP_KEEPCNT")
+async def test_a_peer_that_pauses_reading_past_the_idle_time_still_gets_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full receive window is flow control, not a dead link (tcp(7): TCP_USER_TIMEOUT covers it).
+
+    Idle 2s, probes 2s x 2 give a 6s window. The peer stops reading for 4s, past
+    the 2s idle time the bound used to be, and the whole request must arrive.
+    """
+    monkeypatch.setattr("headroom.proxy.tcp_keepalive.PROBE_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr("headroom.proxy.tcp_keepalive.PROBE_COUNT", 2)
+    body_size = 32 * 1024 * 1024
+    received: list[int] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(4)  # not reading: the window fills and the sender stalls
+        received.append(len(await reader.readexactly(body_size)))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # inherited by accepted sockets
+    listener.bind(("127.0.0.1", 0))
+    server = await asyncio.start_server(handle, sock=listener)
+    client = install_tcp_keepalive(httpx.AsyncClient(timeout=30), 2)
+
+    async def body():
+        for _ in range(body_size // (1024 * 1024)):
+            yield b"x" * 1024 * 1024
+
+    try:
+        response = await client.post(
+            f"http://127.0.0.1:{listener.getsockname()[1]}/",
+            content=body(),
+            headers={"Content-Length": str(body_size)},
+        )
+    finally:
+        await client.aclose()
+        server.close()
+
+    assert response.status_code == 200
+    assert received == [body_size]
