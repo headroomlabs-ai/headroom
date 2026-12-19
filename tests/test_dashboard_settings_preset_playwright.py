@@ -7,6 +7,9 @@ leaving it untouched must not freeze the preset's value into settings.json.
 
 from __future__ import annotations
 
+import json
+from urllib.parse import urlsplit
+
 import pytest
 
 from tests import test_dashboard_settings_select_playwright as select_page
@@ -54,3 +57,29 @@ def test_unchecking_a_preset_value_is_saved(page) -> None:  # type: ignore[no-un
 def test_an_untouched_preset_value_is_not_saved(page) -> None:  # type: ignore[no-untyped-def]
     select_page._select_for(page, "Proxy mode").select_option("token")
     assert _payload(page) == {"mode": "token"}
+
+
+def test_save_then_apply_sends_the_rechecked_value(page) -> None:  # type: ignore[no-untyped-def]
+    # Save advances the baseline: re-checking after a saved uncheck must be sent,
+    # or the stored false override survives Apply & Restart.
+    posted: list[tuple[str, dict]] = []
+
+    def record(route) -> None:  # type: ignore[no-untyped-def]
+        path = urlsplit(route.request.url).path
+        posted.append((path, json.loads(route.request.post_data or "{}")["values"]))
+        body = {"changed_keys": ["disable_kompress"], "mode": "manual"}
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    page.route("**/settings", record)
+    page.route("**/settings/apply", record)
+    checkbox = page.locator("label", has_text="Disable Kompress").locator("input[type=checkbox]")
+    checkbox.uncheck()
+    page.get_by_role("button", name="Save", exact=True).click()
+    playwright.expect(page.get_by_text("Saved.", exact=True)).to_be_visible()
+    checkbox.check()
+    page.get_by_role("button", name="Apply & Restart").click()
+    page.wait_for_function("() => !Alpine.$data(document.body).busy")
+    assert posted == [
+        ("/settings", {"disable_kompress": False}),
+        ("/settings/apply", {"disable_kompress": True}),
+    ]

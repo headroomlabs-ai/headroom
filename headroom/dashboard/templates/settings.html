@@ -240,16 +240,28 @@
                     return out;
                 },
 
+                markPersisted(sent) {
+                    // The server now stores what was sent: judge later edits
+                    // against it, or reverting a saved change would send nothing
+                    // and the stored override would survive.
+                    for (const [key, value] of Object.entries(sent)) {
+                        this.storedValues[key] = value;
+                        this.shownValues[key] = value;
+                    }
+                },
+
                 async save() {
                     this.busy = true; this.status = 'Saving…'; this.fieldErrors = {};
                     try {
+                        const sent = this.editableValues();
                         const res = await fetch('/settings', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 200) {
+                            this.markPersisted(sent);
                             this.status = 'Saved.';
                             const changed = data.changed_keys || [];
                             this.banner = changed.length ? ('Restart required to apply: ' + changed.join(', ')) : 'Saved — no changes to apply.';
@@ -271,10 +283,11 @@
                 async applyAndRestart() {
                     this.busy = true; this.status = 'Applying…'; this.fieldErrors = {};
                     try {
+                        const sent = this.editableValues();
                         const res = await fetch('/settings/apply', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 422) {
@@ -284,6 +297,11 @@
                         if (res.status === 400) {
                             this.status = data.error || 'Bad request'; return;
                         }
+                        if (!res.ok) {
+                            this.status = data.error || ('Error ' + res.status); return;
+                        }
+                        this.markPersisted(sent);
+                        this.clearedKeys = {};
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {
                             this.banner = 'Restarting…';
