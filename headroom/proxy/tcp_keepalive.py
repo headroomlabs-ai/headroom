@@ -16,14 +16,26 @@ alive: after ``idle_seconds`` of silence it sends a probe every
 unanswered ones. A live upstream answers probes while the model thinks, so slow
 answers are untouched. A dead link fails after about ``idle_seconds + 60`` as a
 transport error, which ``_retry_request`` already retries on a fresh
-connection. Keepalive never fires while sent data is unacknowledged; a stalled
-upload is ``write_timeout_seconds``' job (#3259, #3327).
+connection.
+
+Linux keepalive never fires while sent data is unacknowledged (macOS's does,
+after the same ``idle_seconds + 60``), and a request that fits in the kernel's
+send buffer never meets ``write_timeout_seconds`` either: the write returns at
+once and the read waits. That is what happens on a pooled connection whose path
+died while it sat idle (a lid closed, a NAT forgot the flow): the next request
+goes out on the dead socket and Linux retransmits it for about 15 minutes, past
+the read timeout. So the options also drop a connection whose sent data goes
+unacknowledged for ``idle_seconds`` (Linux ``TCP_USER_TIMEOUT``, macOS
+``TCP_RXT_CONNDROPTIME``, Windows ``TCP_MAXRT``), and the retry loops resend on
+a fresh connection. A live peer's kernel acknowledges within a round trip,
+however long the model thinks.
 """
 
 from __future__ import annotations
 
 import logging
 import socket
+import sys
 from collections.abc import Iterable
 from typing import Any
 
@@ -34,10 +46,25 @@ logger = logging.getLogger(__name__)
 
 PROBE_INTERVAL_SECONDS = 10
 PROBE_COUNT = 6
+# Python exports only Linux's TCP_USER_TIMEOUT; these are the platform headers' values.
+DARWIN_TCP_RXT_CONNDROPTIME = 0x80
+WINDOWS_TCP_MAXRT = 5
+
+
+def unacked_timeout_option(seconds: int) -> tuple[int, int, int] | None:
+    """Drop the connection when sent data goes unacknowledged for ``seconds``."""
+    user_timeout = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if user_timeout is not None:
+        return (socket.IPPROTO_TCP, user_timeout, seconds * 1000)  # milliseconds
+    if sys.platform == "darwin":
+        return (socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME, seconds)
+    if sys.platform == "win32":
+        return (socket.IPPROTO_TCP, WINDOWS_TCP_MAXRT, seconds)
+    return None
 
 
 def keepalive_socket_options(idle_seconds: int) -> list[tuple[int, int, int]]:
-    """Keepalive options for this platform: on, idle time, probe interval, probe count."""
+    """Options for this platform: keepalive on, idle time, probe interval, probe count, unacked timeout."""
     # Linux and Windows call the idle time TCP_KEEPIDLE, macOS TCP_KEEPALIVE.
     idle = getattr(socket, "TCP_KEEPIDLE", None)
     if idle is None:
@@ -50,6 +77,9 @@ def keepalive_socket_options(idle_seconds: int) -> list[tuple[int, int, int]]:
     ):
         if name is not None:
             options.append((socket.IPPROTO_TCP, name, value))
+    unacked = unacked_timeout_option(idle_seconds)
+    if unacked is not None:
+        options.append(unacked)
     return options
 
 

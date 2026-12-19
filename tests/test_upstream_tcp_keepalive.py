@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 
 import httpcore
 import httpx
@@ -19,11 +20,14 @@ import pytest
 
 from headroom.proxy.models import ProxyConfig
 from headroom.proxy.tcp_keepalive import (
+    DARWIN_TCP_RXT_CONNDROPTIME,
     PROBE_COUNT,
     PROBE_INTERVAL_SECONDS,
+    WINDOWS_TCP_MAXRT,
     KeepaliveNetworkBackend,
     install_tcp_keepalive,
     keepalive_socket_options,
+    unacked_timeout_option,
 )
 
 _IDLE = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
@@ -81,6 +85,12 @@ def _assert_keepalive(sock: socket.socket, idle_seconds: int) -> None:
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == PROBE_INTERVAL_SECONDS
     if hasattr(socket, "TCP_KEEPCNT"):
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == PROBE_COUNT
+    # The kernel took the unacked-data bound: a request written to a dead pooled
+    # connection fails over instead of retransmitting past the read timeout.
+    if hasattr(socket, "TCP_USER_TIMEOUT"):
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == idle_seconds * 1000
+    elif sys.platform == "darwin":
+        assert sock.getsockopt(socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME) == idle_seconds
 
 
 def _record_under_keepalive(client: httpx.AsyncClient) -> _RecordingBackend:
@@ -99,6 +109,35 @@ def test_options_turn_keepalive_on_with_the_idle_time_this_platform_names() -> N
     assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options
     if _IDLE is not None:
         assert (socket.IPPROTO_TCP, _IDLE, 42) in options
+
+
+def test_options_bound_unacknowledged_data_to_the_idle_time() -> None:
+    unacked = unacked_timeout_option(42)
+
+    if sys.platform in ("linux", "darwin", "win32"):
+        assert unacked is not None
+        assert unacked in keepalive_socket_options(42)
+
+
+@pytest.mark.parametrize(
+    ("platform", "user_timeout", "expected"),
+    [
+        ("linux", 18, (socket.IPPROTO_TCP, 18, 30_000)),
+        ("darwin", None, (socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME, 30)),
+        ("win32", None, (socket.IPPROTO_TCP, WINDOWS_TCP_MAXRT, 30)),
+        ("freebsd14", None, None),
+    ],
+)
+def test_each_platform_names_its_own_unacked_timeout(
+    monkeypatch: pytest.MonkeyPatch, platform: str, user_timeout: int | None, expected: tuple | None
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
+    if user_timeout is None:
+        monkeypatch.delattr(socket, "TCP_USER_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setattr(socket, "TCP_USER_TIMEOUT", user_timeout, raising=False)
+
+    assert unacked_timeout_option(30) == expected
 
 
 async def test_a_direct_upstream_connection_carries_keepalive() -> None:
