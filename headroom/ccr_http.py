@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from headroom.ccr_files import FileRetrieval, _positive_int
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval, _positive_int
 from headroom.paths import persistence_allowed, workspace_dir
 
 _owner: ContextVar[str | None] = ContextVar("ccr_gateway_owner", default=None)
@@ -127,8 +127,9 @@ class GatewayRetrieval(FileRetrieval):
         return self._filename(owner, handle), handle
 
     def _hint(self, path: Path) -> str:
+        # FILE_HINT_PREFIX also keeps the replay memo from caching a user's link.
         return (
-            f"Read full output: GET {self.base_url}/v1/ccr/{path.name} with gateway authentication"
+            f"{FILE_HINT_PREFIX}GET {self.base_url}/v1/ccr/{path.name} with gateway authentication"
         )
 
     def read(self, owner: str, handle: str, offset: int, limit: int | None) -> bytes | None:

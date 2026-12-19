@@ -297,6 +297,42 @@ async def test_litellm_callback_never_uses_a_diff_retrieval_reference(gateway):
         assert data["messages"][0]["content"] == diff
 
 
+def test_prefix_replay_never_hands_one_user_another_users_link(gateway, monkeypatch):
+    # The replay memo is keyed by tenant and credential, not by gateway user, so
+    # it must never cache a tail carrying a link: Bob's earlier turn would reuse
+    # Alice's link and his download would 404. (ReplayMemo.put skips any tail
+    # with FILE_HINT_PREFIX, which the HTTP hint starts with.)
+    import headroom.cache.prefix_replay as prefix_replay
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    monkeypatch.setattr(prefix_replay, "_memo", None)
+    first = [{"role": "tool", "tool_call_id": "c1", "content": output()}]
+    later = [
+        *first,
+        {"role": "assistant", "content": "Read it."},
+        {"role": "user", "content": "And next?"},
+    ]
+    with TestClient(app()) as client:
+        for headers, messages in [(ALICE, first), (BOB, later)]:
+            response = client.post(
+                "/v1/compress",
+                headers=headers,
+                json={
+                    "model": "gpt-4o",
+                    "config": {"mode": "ccr", "protect_recent": 0},
+                    "messages": messages,
+                    "gateway": {},
+                },
+            )
+            assert response.status_code == 200, response.text[:300]
+        body = response.json()
+        assert body["ccr_retrieval"] == "http"
+        text = body["messages"][0]["content"]
+        match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
+        assert match, text[-400:]
+        assert client.get(match[1], headers=BOB).content == output().encode()
+
+
 def test_budget(gateway, monkeypatch):
     monkeypatch.setenv("HEADROOM_CCR_HTTP_MAX_BYTES", str(len(output().encode()) + 100))
     with TestClient(app()) as client:
