@@ -260,11 +260,7 @@ fn split_segments(text: &str) -> Vec<String> {
             fence_buf.push(line);
             continue;
         }
-        if cjk {
-            split_line_icu(line, &mut segs);
-        } else {
-            split_line_ascii(line, &mut segs);
-        }
+        split_line(line, cjk, &mut segs);
     }
     if open_fence.is_some() {
         segs.push(fence_buf.join("\n"));
@@ -442,6 +438,7 @@ fn ends_html_block(line: &str, end: HtmlBlockEnd, skip: usize) -> bool {
 /// inside an HTML block (such as a multiline comment), where it is raw HTML.
 /// Deliberately conservative; a false positive only skips compression.
 fn has_fence_in_container(text: &str) -> bool {
+    let cjk = text.chars().any(is_cjk);
     let is_fence = |s: &str| s.starts_with("```") || s.starts_with("~~~");
     // Content columns of the open list items, outermost first.
     let mut open_items: Vec<usize> = Vec::new();
@@ -467,13 +464,22 @@ fn has_fence_in_container(text: &str) -> bool {
             prev_blank = true;
             continue;
         }
-        // Text that is not a fence, nor inside a top-level fence, can still
-        // become one once a segment is trimmed (a non-breaking space before
-        // the backticks) or split mid-line at a sentence end.
-        if (line.contains("```") || line.contains("~~~"))
-            && (in_html || opening_fence(line).is_none())
-        {
-            return true;
+        // In an HTML block a fence marker is raw HTML, but the splitter would
+        // read it as a fence. Elsewhere, text that is not a fence can still
+        // start a segment once trimmed (a non-breaking space before the
+        // backticks) or split mid-line at a sentence end.
+        if line.contains("```") || line.contains("~~~") {
+            if opening_fence(line).is_some() {
+                if in_html {
+                    return true;
+                }
+            } else {
+                let mut segs = Vec::new();
+                split_line(line, cjk, &mut segs);
+                if segs.iter().any(|s| is_fence(s)) {
+                    return true;
+                }
+            }
         }
         // A line indented less than an item's content column ends that item
         // (and its children) but leaves enclosing items open, unless it may
@@ -482,6 +488,7 @@ fn has_fence_in_container(text: &str) -> bool {
         let (indent, lead_bytes) = leading_indent(line);
         let rest = &line[lead_bytes..];
         let starts_block = rest.starts_with('>')
+            || is_thematic_break(rest)
             || list_marker(rest, indent).is_some()
             || is_fence(rest)
             || is_atx_heading(rest);
@@ -498,6 +505,8 @@ fn has_fence_in_container(text: &str) -> bool {
             if let Some(quoted) = rest.strip_prefix('>') {
                 let (c, b) = whitespace_from(quoted, col + 1);
                 (col, pos, in_container) = (c, pos + 1 + b, true);
+            } else if is_thematic_break(rest) {
+                break;
             } else if let Some((content_col, bytes)) = list_marker(rest, col) {
                 open_items.push(content_col);
                 let (c, b) = whitespace_from(&rest[bytes..], content_col);
@@ -624,6 +633,27 @@ fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
             | "approx"
             | "st"
     )
+}
+
+/// Segments of one non-fence line: ICU for CJK-bearing documents, ASCII
+/// otherwise.
+fn split_line(line: &str, cjk: bool, segs: &mut Vec<String>) {
+    if cjk {
+        split_line_icu(line, segs);
+    } else {
+        split_line_ascii(line, segs);
+    }
+}
+
+/// True if `trimmed` is a CommonMark thematic break (3+ of one of `-`, `*`,
+/// `_`, with only spaces or tabs between), which is not a list marker.
+fn is_thematic_break(trimmed: &str) -> bool {
+    let body = trimmed.trim_end_matches(['\r', ' ', '\t']);
+    let Some(ch) = body.chars().next().filter(|c| matches!(c, '-' | '*' | '_')) else {
+        return false;
+    };
+    body.chars().all(|c| c == ch || c == ' ' || c == '\t')
+        && body.chars().filter(|&c| c == ch).count() >= 3
 }
 
 /// ASCII path for one non-fence line: splits on `.`/`!`/`?` + whitespace while
@@ -1344,6 +1374,30 @@ Final sentence summarizing throughput and safety guarantees.\n";
             let input = format!("{prefix}{fixture}");
             let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
             assert_eq!(r.compressed, input, "fixture:\n{fixture}");
+        }
+    }
+
+    /// Devin cases: fence text that can never start a segment (inside an ATX
+    /// heading) and a thematic break followed by a two-space fence are not
+    /// list fences, so the document still compresses.
+    #[test]
+    fn heading_code_span_and_thematic_break_still_compress() {
+        let prefix = "Routine status line with enough words to rank.\n".repeat(20);
+        for fixture in [
+            "## Use ```bash```\nRun the deploy script after review.\n",
+            "- - -\nDeployment example:\n  ```sh\n  echo deploy\n  ```\nAfter the example.\n",
+            "* * *\nDeployment example:\n  ```sh\n  echo deploy\n  ```\nAfter the example.\n",
+        ] {
+            assert!(
+                !has_fence_in_container(fixture),
+                "false positive:\n{fixture}"
+            );
+            let input = format!("{prefix}{fixture}");
+            let r = TextCrusher::default().compress(&input, "deploy", Some(0.5));
+            assert!(
+                r.compressed.len() < input.len(),
+                "not compressed:\n{fixture}"
+            );
         }
     }
 
