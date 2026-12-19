@@ -2102,7 +2102,7 @@ class StreamingMixin:
                 )
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-                logger.error(f"[{request_id}] Connection error to upstream API: {e}")
+                logger.error(f"[{request_id}] Connection error to upstream API: {e!r}")
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail

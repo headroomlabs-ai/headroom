@@ -106,6 +106,16 @@ def test_connect_error_still_raises():
         _call(_make_proxy(client))
 
 
+def test_retry_log_names_empty_message_timeout(caplog):
+    # httpx timeouts stringify to "", so the log line must carry the class name.
+    client = _FakeClient(exc=httpx.PoolTimeout(""))
+    with caplog.at_level("WARNING"), pytest.raises(httpx.PoolTimeout):
+        _call(_make_proxy(client, retry_max_attempts=2))
+    assert any(
+        "retrying in" in r.getMessage() and "PoolTimeout" in r.getMessage() for r in caplog.records
+    )
+
+
 def test_success_passes_through():
     client = _FakeClient(response=_resp(200))
     out = _call(_make_proxy(client))
