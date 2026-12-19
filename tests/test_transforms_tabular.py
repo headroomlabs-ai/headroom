@@ -1364,3 +1364,19 @@ def test_psql_literal_trailing_plus_with_matching_footer_parses():
     assert parsed is not None
     assert len(parsed[1]) == 40
     assert parsed[1][0] == ["1", "C++"]
+
+
+def test_psql_last_column_keeps_trailing_spaces():
+    text = "\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | {'C++ ' if i % 2 else 'C++'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["C++ ", "C++"]
+    res = TabularCompressor().compress(text)
+    assert '"language":"C++"' not in res.compressed

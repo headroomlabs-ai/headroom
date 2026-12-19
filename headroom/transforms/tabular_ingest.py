@@ -150,7 +150,9 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     # matching footer rules it out; without a footer, stay conservative.
     if declared is None and any(raw[-1].rstrip().endswith("+") for raw in raw_rows):
         return None
-    return headers, [[c.strip() for c in raw] for raw in raw_rows]
+    # psql right-pads every column but the last, so trailing spaces in the
+    # last cell belong to the value; strip only its leading padding.
+    return headers, [[c.strip() for c in raw[:-1]] + [raw[-1].lstrip()] for raw in raw_rows]
 
 
 def parse_markdown_table(content: str) -> tuple[list[str], list[list[str]]]:
