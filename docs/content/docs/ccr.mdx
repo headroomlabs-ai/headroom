@@ -18,6 +18,100 @@ Traditional compression forces a difficult tradeoff:
 
 CCR eliminates this tradeoff entirely. Compress aggressively, retrieve on demand.
 
+## Read original tool output from files
+
+If your coding agent can read the proxy's files, start a fresh Python proxy
+or wrapped session with file retrieval enabled.
+
+```bash
+HEADROOM_CCR_RETRIEVAL=file headroom wrap codex
+```
+
+For tool results with CCR markers, the model sees a hint such as
+`Read full output: /work/ccr/<digest>.json`. It can use Read, grep, or jq to
+inspect just the relevant part. Headroom saves the original text of each
+compressed tool result or text block, including whitespace. The default
+directory is `ccr-files` under `HEADROOM_WORKSPACE_DIR` (normally
+`~/.headroom/ccr-files`). The existing CCR store still operates independently.
+
+Claude, Codex, Grok, and OpenCode wrappers skip Headroom retrieval MCP
+registration in this mode. Existing MCP registrations and unrelated integrations
+stay in place. A file-mode wrap starts a dedicated proxy if the requested port is occupied.
+With `--no-proxy`, the running proxy must advertise `ccr_file_retrieval` in `/health`.
+File mode skips read maturation because that pass emits hash-only references.
+For `POST /v1/compress`, send `"config": {"mode": "ccr"}` to enable retrieval.
+The default endpoint mode stays marker-free.
+
+### Docker and gateways
+
+Use a dedicated directory for each trusted user or isolated runner. All agents
+with access to one directory can read every file in it. Mount only that directory
+and use the same numeric UID for the proxy writer and agent reader. The directory
+must be owned by that UID with mode `0700`. Files are published atomically with
+mode `0600`. The filesystem must support POSIX permissions, locking and rename.
+
+For a host agent with a Docker proxy, build from the repository root. This
+example uses the host user's UID, a temporary workspace inside the container,
+and an existing exported `HEADROOM_PROXY_TOKEN` for proxy authentication.
+
+```bash
+docker build -t headroom-ccr-test .
+mkdir -p -m 700 "$HOME/.headroom/ccr-files"
+docker run --rm -p 127.0.0.1:8787:8787 \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e HEADROOM_WORKSPACE_DIR=/tmp/state -e HEADROOM_PROXY_TOKEN \
+  --mount "type=bind,src=$HOME/.headroom/ccr-files,dst=/ccr" \
+  -e HEADROOM_CCR_RETRIEVAL=file \
+  -e HEADROOM_CCR_FILE_DIR=/ccr \
+  -e HEADROOM_CCR_AGENT_DIR="$HOME/.headroom/ccr-files" \
+  headroom-ccr-test --host 0.0.0.0
+```
+
+For two containers, mount the same volume read-write at `/ccr` on the proxy
+and read-only at `/work/ccr` on the agent. Set `HEADROOM_CCR_AGENT_DIR=/work/ccr`
+on the proxy. The proxy cannot verify the agent mount or sandbox permissions.
+For remote clients without shared storage, or a gateway serving unrelated
+tenants, keep the default retrieval mode. A shared database alone gives the
+agent no readable path.
+
+### Retention and disk use
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `HEADROOM_CCR_FILE_TTL_SECONDS` | `86400` (24 hours) | File lifetime since the last publication |
+| `HEADROOM_CCR_FILE_MAX_BYTES` | `536870912` (512 MiB) | Shared budget for output files and session manifests in one directory |
+| `HEADROOM_COMPRESSION_CACHE_TTL_SECONDS` | `3900` (65 minutes) | Proxy session inactivity window, with a 600-second minimum |
+
+The file settings accept positive integers. The separate CCR store still uses
+`HEADROOM_CCR_TTL_SECONDS`. The file budget counts logical bytes and excludes
+the separate store, filesystem overhead and proxy memory.
+
+The proxy sweeps at startup, every five minutes while running, and when making
+room for new files. Publishing identical output reuses the file and refreshes
+its modification time. Reading it directly leaves the timer unchanged. If
+the proxy stops, cleanup resumes on the next startup.
+
+Headroom records the filenames used by each session in a hidden manifest named
+with a hash of the session ID. Workers sharing the directory use a common lock
+and should use the same settings. For `/v1/compress`, supply a stable
+`config.session_id` on each turn for protection. For HTTP provider requests, send `x-headroom-session-id` to retain files across
+turns. Anonymous requests get no cross-turn session protection. A file stays protected while any associated session is
+active. After the last session goes idle, the original file age applies.
+
+Cleanup removes expired unprotected files first. If space is still tight,
+it evicts the least recently published unprotected files until the new output
+fits. An old link can therefore expire early. If the new output is too large
+or active sessions reserve too much space, the proxy keeps the new output
+in context. Lowering the budget below active usage blocks new allocations
+until enough files become eligible. Stateless mode disables file publication.
+
+To exercise a Docker build from the repository root, run the cross-process
+test with the built image. It uses a private bind mount with networking disabled.
+
+```bash
+HEADROOM_TEST_CCR_IMAGE=headroom-ccr-test uv run pytest -q tests/test_ccr_files.py -k proxy_process
+```
+
 ## Architecture
 
 CCR flows through four phases:
