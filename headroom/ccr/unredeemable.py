@@ -94,8 +94,15 @@ def restore_unredeemable_markers(
         return sent
     probe = _marker_probe()
 
+    def hashes(item: Any) -> set[str]:
+        return set(probe.marker_hashes(json.dumps(item, ensure_ascii=False)))
+
     def carries_marker(item: Any) -> bool:
-        return bool(probe.marker_hashes(json.dumps(item, ensure_ascii=False)))
+        return bool(hashes(item))
+
+    def gained_marker(item: Any, original: Any) -> bool:
+        # A marker the client sent itself is not a cut this request made.
+        return bool(hashes(item) - hashes(original))
 
     # The CCR system instructions can add a leading system message the client
     # never sent. It carries no marker, and the items after it still line up.
@@ -119,7 +126,7 @@ def restore_unredeemable_markers(
         return sent
 
     def restore(item: Any, original: Any) -> Any:
-        if item == original or not carries_marker(item):
+        if item == original or not gained_marker(item, original):
             return item
         content, original_content = (
             (item.get("content"), original.get("content"))
@@ -131,14 +138,14 @@ def restore_unredeemable_markers(
             and isinstance(original_content, list)
             and len(content) >= len(original_content)
         ):
-            # Block by block: a block a later pass appended (injected memory)
-            # stays; only the blocks that gained a marker go back.
+            # Block by block: a block a later pass appended or extended
+            # (injected memory) stays; only the blocks that gained a marker go back.
             blocks = [
-                old if new != old and carries_marker(new) else new
+                old if gained_marker(new, old) else new
                 for new, old in zip(content, original_content)
             ] + content[len(original_content) :]
             patched = {**item, "content": blocks}
-            if not carries_marker(patched):
+            if not gained_marker(patched, original):
                 return patched
         return original
 

@@ -252,6 +252,46 @@ def test_anthropic_restore_keeps_a_block_appended_after_the_cut():
     assert out[1]["content"] == [result, memory]
 
 
+def test_anthropic_restore_keeps_memory_beside_a_client_supplied_marker():
+    # The client resends a tool_result that already holds a marker, and memory
+    # is appended to the text block beside it. Nothing new was cut, so the
+    # message goes out with the memory, not as the client sent it.
+    from headroom.ccr.unredeemable import restore_unredeemable_markers
+
+    client_result = {"type": "tool_result", "tool_use_id": "t1", "content": _MARKER}
+    question = {"type": "text", "text": "what failed?"}
+    client = [{"role": "user", "content": [client_result, question]}]
+    remembered = {**question, "text": "what failed?\n<memory>prefers pytest</memory>"}
+    sent = [{"role": "user", "content": [client_result, remembered]}]
+
+    out = restore_unredeemable_markers(sent, client, endpoint="/v1/messages", request_id="req-1")
+
+    assert out[0]["content"] == [client_result, remembered]
+
+
+def test_anthropic_restore_reverts_a_new_cut_beside_a_client_supplied_marker():
+    # Same message, but this turn also cut the sibling result: only that new
+    # cut goes back, while the client's marker and the memory stay.
+    from headroom.ccr.unredeemable import restore_unredeemable_markers
+
+    client_result = {"type": "tool_result", "tool_use_id": "t1", "content": _MARKER}
+    fresh = {"type": "tool_result", "tool_use_id": "t2", "content": _LOG}
+    question = {"type": "text", "text": "what failed?"}
+    client = [{"role": "user", "content": [client_result, fresh, question]}]
+    new_marker = _MARKER.replace("abcdef0123456789abcdef01", "0123456789abcdef01234567")
+    remembered = {**question, "text": "what failed?\n<memory>prefers pytest</memory>"}
+    sent = [
+        {
+            "role": "user",
+            "content": [client_result, {**fresh, "content": new_marker}, remembered],
+        }
+    ]
+
+    out = restore_unredeemable_markers(sent, client, endpoint="/v1/messages", request_id="req-1")
+
+    assert out[0]["content"] == [client_result, fresh, remembered]
+
+
 def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():
     from headroom.ccr.unredeemable import retrieval_tool_offered
 
