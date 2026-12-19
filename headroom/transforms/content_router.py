@@ -3713,6 +3713,18 @@ class ContentRouter(Transform):
     def _protect_read_msg_indices(self, value: dict[int, str]) -> None:
         self._get_local_runtime_state().protect_read_msg_indices = value
 
+    def _ratio_skip_is_sticky(self, ratio: float) -> bool:
+        """Whether a ``min_ratio`` rejection may enter the skip set.
+
+        Under prefix replay ``min_ratio`` depends on the turn being rendered,
+        so a rejection is cached only when no threshold would accept the
+        ratio. Otherwise a warm replica would pass through a block a cold one
+        compresses, and the replayed bytes would depend on process history.
+        """
+        if not prefix_replay_enabled():
+            return True
+        return ratio >= max(self.config.min_ratio_relaxed, self.config.min_ratio_aggressive)
+
     def _record_freeze_pin(self, content: str, cached_ratio: float) -> None:
         """Count one freeze divergence (thread-safe) and log it.
 
@@ -8001,7 +8013,8 @@ class ContentRouter(Transform):
                     # Threshold tightened — no longer qualifies. Move to skip.
                     # (Unreachable when the verdict is frozen-compress: the
                     # accept_threshold is pinned to 1.0 above.)
-                    self._cache.move_to_skip(content_key)
+                    if self._ratio_skip_is_sticky(cached_ratio):
+                        self._cache.move_to_skip(content_key)
                     result_slots[i] = message
                     route_counts["ratio_too_high"] += 1
                     if collect_diagnostics:
@@ -8284,7 +8297,8 @@ class ContentRouter(Transform):
                         route_counts["netcost_frozen_unlocked"] += 1
                 else:
                     # Didn't compress — add to skip set
-                    self._cache.mark_skip(content_key)
+                    if self._ratio_skip_is_sticky(accept_ratio):
+                        self._cache.mark_skip(content_key)
                     result_slots[slot_idx] = message
                     route_counts["ratio_too_high"] += 1
                     if collect_diagnostics:
@@ -9454,7 +9468,8 @@ class ContentRouter(Transform):
             # Threshold tightened — move result to skip set.
             # (Unreachable when the verdict is frozen-compress: the
             # accept_threshold is pinned to 1.0 above.)
-            self._cache.move_to_skip(content_key)
+            if self._ratio_skip_is_sticky(cached_ratio):
+                self._cache.move_to_skip(content_key)
             if route_counts is not None:
                 route_counts["ratio_too_high"] = route_counts.get("ratio_too_high", 0) + 1
             return None, False
@@ -9590,7 +9605,8 @@ class ContentRouter(Transform):
         # Didn't compress enough — add to skip set. In lossless-only mode this is
         # a "no fold available" passthrough (code/text left verbatim), not a
         # rejected lossy compression, so bucket it as lossless_noop.
-        self._cache.mark_skip(content_key)
+        if self._ratio_skip_is_sticky(result.compression_ratio):
+            self._cache.mark_skip(content_key)
         if route_counts is not None:
             route_counts[_noop_bucket] = route_counts.get(_noop_bucket, 0) + 1
         # Caveat (1): only freeze a "skip" verdict when the ML model is actually
