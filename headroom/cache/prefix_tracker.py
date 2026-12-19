@@ -36,6 +36,8 @@ from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
 if TYPE_CHECKING:
     from headroom.memory.tracker import ComponentStats
 
+from .prefix_replay import prefix_replay_enabled
+
 logger = logging.getLogger(__name__)
 
 # Provider cache economics for cost comparisons
@@ -596,6 +598,29 @@ def cache_key_tools(tools: Any) -> Any:
 
 # Claude Code's per-request attribution block, sent as the first ``system`` text block.
 _CLAUDE_CODE_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
+# The line is about a hundred characters; a longer one is not read past this.
+_CLAUDE_CODE_ATTRIBUTION_CHARS = 512
+
+
+def _claude_code_attribution(system: Any) -> str | None:
+    """The fields of Claude Code's attribution block, or None when there is none.
+
+    Only the leading ``system`` block counts, and only when it is a text block
+    that starts with the header: a later block with the same text is part of
+    the prompt itself.
+    """
+    if not isinstance(system, list) or not system:
+        return None
+    first = system[0]
+    if (
+        isinstance(first, dict)
+        and first.get("type") == "text"
+        and isinstance(first.get("text"), str)
+        and first["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+    ):
+        start = len(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+        return str(first["text"][start : start + _CLAUDE_CODE_ATTRIBUTION_CHARS])
+    return None
 
 
 def session_key_system(system: Any) -> Any:
@@ -613,17 +638,27 @@ def session_key_system(system: Any) -> Any:
     block that starts with that header: a later block with the same text is
     part of the prompt itself, and a string ``system`` and every other block still count.
     """
-    if not isinstance(system, list) or not system:
-        return system
-    first = system[0]
-    if (
-        isinstance(first, dict)
-        and first.get("type") == "text"
-        and isinstance(first.get("text"), str)
-        and first["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
-    ):
-        return system[1:]
-    return system
+    return system[1:] if _claude_code_attribution(system) is not None else system
+
+
+def claude_code_launch(system: Any) -> tuple[str | None, str | None]:
+    """How Claude Code says it was started, from its attribution block.
+
+    Returns the block's ``cc_entrypoint`` and ``cc_workload`` values as sent
+    (``cli`` for an interactive session, ``sdk-cli`` for a headless one,
+    ``cron`` on a turn a scheduled task started), each None when the field or
+    the whole block is absent. Nothing else on the line is returned. The values
+    are the caller's own text: validate them before storing or sending.
+    """
+    line = _claude_code_attribution(system)
+    if line is None:
+        return None, None
+    fields: dict[str, str] = {}
+    for part in line.split(";"):
+        name, sep, value = part.partition("=")
+        if sep:
+            fields.setdefault(name.strip(), value.strip())
+    return fields.get("cc_entrypoint"), fields.get("cc_workload")
 
 
 def segment_fingerprint(value: Any) -> str:
@@ -1521,10 +1556,12 @@ class PrefixCacheTracker:
     def _remember_messages(
         self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
     ) -> None:
-        """Snapshot this turn's transcript; kept empty in ``HEADROOM_STATE=none``."""
+        """Keep this turn's messages for next turn's replay; no copy is kept in
+        replay mode (``HEADROOM_PREFIX_MODE=replay``), which recomputes them, or
+        in ``HEADROOM_STATE=none``."""
         from headroom.paths import retains_content
 
-        if not retains_content():
+        if prefix_replay_enabled() or not retains_content():
             self._last_original_messages = []
             self._last_forwarded_messages = []
             return
@@ -2082,9 +2119,15 @@ class SessionTrackerStore:
         """
         from headroom.paths import retains_content
 
-        if not messages or not self._default_config.enabled or not retains_content():
-            # No lineage signal, freeze disabled, or HEADROOM_STATE=none (a
-            # lineage snapshot is the transcript): use the session tracker.
+        if (
+            not messages
+            or not self._default_config.enabled
+            or prefix_replay_enabled()
+            or not retains_content()
+        ):
+            # No lineage signal, freeze disabled, replay mode (which keeps no
+            # message snapshots) or HEADROOM_STATE=none (a lineage snapshot is
+            # the transcript): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing

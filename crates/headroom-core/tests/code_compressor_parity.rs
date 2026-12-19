@@ -98,6 +98,9 @@ fn code_compressor_matches_python_fixtures_byte_for_byte() {
         .collect();
     paths.sort();
 
+    // The process-wide syntax breaker would make results depend on fixture
+    // order; the recorder runs with it off too.
+    std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
     let mut checked = 0usize;
     let mut nontrivial = 0usize;
     for path in &paths {

@@ -1057,6 +1057,7 @@ mod tests {
         let state = AppState {
             config: std::sync::Arc::new(config),
             client: reqwest::Client::new(),
+            relay_client: reqwest::Client::new(),
             bedrock_credentials: None,
             // PR-E6: drift detector is unused by this URL-builder
             // unit test; small capacity to satisfy the struct shape.
@@ -1103,6 +1104,7 @@ mod tests {
         let state = AppState {
             config: std::sync::Arc::new(config),
             client: reqwest::Client::new(),
+            relay_client: reqwest::Client::new(),
             bedrock_credentials: None,
             drift_state: crate::cache_stabilization::drift_detector::DriftState::new(8),
             beta_sticky: crate::cache_stabilization::beta_sticky::BetaStickyState::new(8),
