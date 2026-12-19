@@ -1386,6 +1386,7 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     orphans: list[RequestOutcome] | None = getattr(registry, "orphaned_outcomes", None)
 
     draft = turn.outcome_draft
+    recovered = False
     if draft is not None:
         claimed = claim_shared_turn(proxy, turn)
         if claimed is None:
@@ -1398,10 +1399,12 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
             draft = None  # another replica took the relay and booked it
         elif turn.interrupted is not None:
             # This replica's own relay stopped before booking and nobody
-            # retried it: book the provider usage it carried.
+            # retried it: book the provider usage it carried. That is billed
+            # usage, not an estimate, so no late correction is left for it.
             turn.usage, turn.billed, calls = turn.interrupted
             turn.call_usages.extend(calls)
             turn.interrupted = None
+            recovered = True
     turn.outcome_draft = None
     if turn.runner is not None:
         _spawn(turn.runner.cancel())
@@ -1411,7 +1414,8 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
         # Calls relayed before expiry are billed usage, not an estimate.
         bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
         draft = bookings[0]
-        bury_turn(proxy, turn, draft)
+        if not recovered:
+            bury_turn(proxy, turn, draft)
         settle_claim(proxy, turn)
     to_record: list[RequestOutcome] = []
     if orphans:

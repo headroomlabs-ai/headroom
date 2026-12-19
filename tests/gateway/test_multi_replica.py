@@ -1435,6 +1435,11 @@ def test_an_owner_books_the_usage_of_its_interrupted_relay_on_expiry(
     a.portal.call(proxy.gateway_turns.sweep)
     a.portal.call(_yield_loop)
     assert [o.output_tokens for spy in spies for o in spy] == [7]
+    # The gateway retries that relay after all: it was booked, not estimated,
+    # so no late correction may add it again.
+    for replica in replicas:
+        assert _relay(replica, turn_id).status_code != 200
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
 def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
