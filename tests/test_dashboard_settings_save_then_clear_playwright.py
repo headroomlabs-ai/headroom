@@ -543,3 +543,24 @@ def test_clear_stored_value_is_locked_during_the_refresh() -> None:
         assert store.posts[1] == {"upstream_resolve_timeout_s": 5}
         assert store.extra_headers == "Authorization: Bearer sk-test"
         browser.close()
+
+
+def test_a_successful_apply_settles_the_clear_so_the_next_save_omits_it() -> None:
+    # The clear is sent and persisted by the apply; the next Save of an unrelated
+    # field must not repeat the null, or a later change to the secret would be
+    # wiped by a stale clear flag.
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        _clear_button(page).click()
+        _apply(page, store, 1)
+        assert store.apply_posts[0] == {"openai_extra_headers": None}
+        assert store.extra_headers is None
+
+        _input_for(page, "Timeout Seconds").fill("8")
+        _save(page, store, 1)
+        assert store.posts[0] == {"upstream_resolve_timeout_s": 8}
+        browser.close()

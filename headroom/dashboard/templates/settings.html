@@ -252,18 +252,6 @@
                     this.baselines = JSON.parse(JSON.stringify(submitted));
                 },
 
-                async rebaseline() {
-                    // After a successful save the saved value *is* the baseline. Without
-                    // this, clearing a field that was saved in the same visit sends
-                    // nothing (the form still believes the old value is on disk), so the
-                    // key survives and the restart applies it.
-                    try {
-                        this.applySchema(await this.fetchSchema());
-                    } catch (e) {
-                        // The save already succeeded; the banner stays the answer.
-                    }
-                },
-
                 fieldsIn(group) { return this.fields.filter(f => f.group === group && f.tier === this.activeTab); },
 
                 isLocked(field) { return (!!field.manifest_managed && this.manifestManaged) || !!field.env_override; },
@@ -312,7 +300,6 @@
                             this.applyMode = ''; this.applyCommand = '';
                             this.clearedKeys = {};
                             this.markBaseline(submitted);
-                            await this.rebaseline();
                         } else if (res.status === 422) {
                             this.fieldErrors = data.field_errors || {};
                             this.status = 'Fix the highlighted fields.';
@@ -336,6 +323,10 @@
                             body: JSON.stringify({ values: this.editableValues() }),
                         });
                         const data = await res.json();
+                        if (res.status === 422) {
+                            this.fieldErrors = data.field_errors || {};
+                            this.status = 'Fix the highlighted fields.'; return;
+                        }
                         if (!res.ok) {
                             // Nothing was written: keep the edits so they can be retried.
                             this.fieldErrors = data.field_errors || {};
@@ -346,14 +337,15 @@
                         // restarting on them), so they are the new baseline. Without
                         // this, clearing a field afterwards diffs against the pre-apply
                         // value, posts `{}`, and the key stays on disk.
+                        // A successful apply also settles any clear made before it, so
+                        // the next Save does not carry the completed null again.
+                        this.clearedKeys = {};
                         this.markBaseline(submitted);
-                        if (!(data.restarted && data.mode === 'service')) await this.rebaseline();
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {
                             this.banner = 'Restarting…';
                             this.status = 'Waiting for the proxy to come back…';
                             await this.pollHealth();
-                            await this.rebaseline();
                         } else if (data.mode === 'docker') {
                             this.applyCommand = data.command || '';
                             this.banner = 'Saved. To apply, run the command on the host:';
