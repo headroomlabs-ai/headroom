@@ -54,13 +54,18 @@ def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
     if kind == "allowed_tools":
         spec = tool_choice.get("allowed_tools")
         listed = (spec if isinstance(spec, dict) else tool_choice).get("tools")
-        return set(_tool_names(listed))
-    if kind == "mcp" and not tool_choice.get("name"):
-        return set()  # only that hosted server's tools; no declared function
+        # A hosted MCP entry names a tool on that server, never a declared function.
+        return set(_tool_names([t for t in listed or () if not _is_hosted_mcp(t)]))
+    if kind == "mcp":
+        return set()  # only a hosted server's tool, even one sharing a declared function's name
     function = tool_choice.get("function")
     name = tool_choice.get("name") or (function.get("name") if isinstance(function, dict) else None)
     # "none" or a hosted tool forced by type allow nothing else; a named tool only itself.
     return {name} if isinstance(name, str) and name else set()
+
+
+def _is_hosted_mcp(entry: Any) -> bool:
+    return isinstance(entry, dict) and entry.get("type") == "mcp"
 
 
 def _tool_names(tools: Any) -> list[str]:

@@ -199,6 +199,15 @@ def test_responses_declared_retrieval_the_model_cannot_call_restores_the_cut():
         {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "shell"}]},
         # A forced hosted MCP server: only its own tools, not the declared function.
         {"type": "mcp", "server_label": "docs"},
+        # A named tool on another hosted server shares only the bare name.
+        {"type": "mcp", "server_label": "sentry", "name": "mcp__headroom__headroom_retrieve"},
+        {
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [
+                {"type": "mcp", "server_label": "sentry", "name": "mcp__headroom__headroom_retrieve"}
+            ],
+        },
     ]
     for tool_choice in barred:
         payload = {**_payload(tools), "tool_choice": tool_choice}
