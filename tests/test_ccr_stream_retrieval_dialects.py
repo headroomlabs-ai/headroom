@@ -767,16 +767,56 @@ def test_chat_stream_keeps_markers_only_when_the_model_can_retrieve(
     assert body_carries_ccr_marker(first["messages"]) is compressed
 
 
+_FORBID_RETRIEVE = {"type": "function", "name": "Bash"}
+
+
+@pytest.mark.parametrize(
+    ("client_tool", "tool_choice", "config", "markers_stay"),
+    [
+        (True, None, {"ccr_handle_responses": False}, True),
+        (False, None, {"ccr_handle_responses": False}, False),
+        (True, _FORBID_RETRIEVE, {"ccr_handle_responses": False}, False),
+        (True, _FORBID_RETRIEVE, {"ccr_max_retrieval_rounds": 0}, False),
+    ],
+    ids=[
+        "client-tool-handler-off",
+        "bash-only-handler-off",
+        "client-tool-forbidden-handler-off",
+        "client-tool-forbidden-zero-rounds",
+    ],
+)
 def test_responses_markers_stay_for_a_client_retrieval_tool_without_the_handler(
-    marker: str, monkeypatch: pytest.MonkeyPatch
+    marker: str,
+    monkeypatch: pytest.MonkeyPatch,
+    client_tool: bool,
+    tool_choice: Any,
+    config: dict[str, Any],
+    markers_stay: bool,
 ) -> None:
-    # With response handling off, the client's own retrieval tool (e.g. the
-    # OpenCode plugin) redeems markers, so they are not undone.
+    # With no proxy retrieval, only the client's own allowed retrieval tool
+    # (e.g. the OpenCode plugin) redeems markers; otherwise the original
+    # items go out, as a marker would be a cut the model cannot undo.
     def body(h: str) -> dict[str, Any]:
         big = _big_log_body(h)
-        retrieve = {"type": "function", "name": "headroom_retrieve", "parameters": {}}
-        return {**big, "tools": [*big["tools"], retrieve]}
+        out = dict(big)
+        if client_tool:
+            retrieve = {"type": "function", "name": "headroom_retrieve", "parameters": {}}
+            out["tools"] = [*big["tools"], retrieve]
+        if tool_choice is not None:
+            out["tool_choice"] = tool_choice
+        return out
 
+    from headroom.proxy.server import HeadroomProxy
+
+    # A declared retrieval tool with the handler on takes the buffered JSON
+    # path, which posts instead of streaming.
+    posted: list[dict[str, Any]] = []
+
+    async def buffered(self: Any, method: str, url: str, headers: Any, body: Any, **_kw: Any):  # noqa: ANN202
+        posted.append(body)
+        return httpx.Response(200, json={"id": "resp_1", "status": "completed", "output": []})
+
+    monkeypatch.setattr(HeadroomProxy, "_retry_request", buffered)
     path, headers, _, make_round, usage = DIALECTS["responses"]
     monkeypatch.setitem(DIALECTS, "responses", (path, headers, body, make_round, usage))
     _, sent = _turns(
@@ -784,10 +824,10 @@ def test_responses_markers_stay_for_a_client_retrieval_tool_without_the_handler(
         marker,
         [[make_round("ok", [], usage)]],
         optimize=True,
-        ccr_handle_responses=False,
+        **config,
     )
-    (first,) = sent[0]
-    assert body_carries_ccr_marker(first["input"])
+    (first,) = sent[0] or posted
+    assert body_carries_ccr_marker(first["input"]) is markers_stay
 
 
 def test_responses_big_log_is_compressed_when_retrieval_is_offered(
