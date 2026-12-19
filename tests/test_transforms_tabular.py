@@ -1380,3 +1380,18 @@ def test_psql_last_column_keeps_trailing_spaces():
     assert [row[1] for row in parsed[1][:2]] == ["C++ ", "C++"]
     res = TabularCompressor().compress(text)
     assert '"language":"C++"' not in res.compressed
+
+
+def test_psql_crlf_line_endings_do_not_leak_into_values():
+    text = "\r\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | {'C++ ' if i % 2 else 'member'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["C++ ", "member"]
+    assert not any("\r" in cell for row in parsed[1] for cell in row)

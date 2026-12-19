@@ -110,7 +110,7 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     space before ``|``, or a trailing ``+``), or when an ``(N rows)`` footer
     disagrees with the parsed row count.
     """
-    lines = [ln for ln in content.split("\n") if ln.strip()]
+    lines = [ln for ln in content.replace("\r\n", "\n").split("\n") if ln.strip()]
     if len(lines) < 3 or not _PSQL_SEP_LINE.match(lines[1]):
         return None
     # A quote opened on the header line swallows the separator into a CSV
