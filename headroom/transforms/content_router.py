@@ -1804,13 +1804,18 @@ def _strip_detection_envelope(content: str) -> str:
 _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
 # CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
+# A fence opened inside a string literal in source (``X = """```text``): the
+# run follows a quote mid-line, which a Markdown fence never does.
+_STRING_FENCE_RE = re.compile(r"\S.*[\"'](`{3,}|~{3,})\S*\s*$")
 
 
 def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
     """Lines of a view that lie outside fenced examples.
 
     Fences pair as in CommonMark: a closer is a bare run of the opener's marker,
-    at least as long. A view may end inside an example, so a block still open
+    at least as long. A fence that opens mid-line right after a quote, as in
+    a string literal in source, opens a block too; its line is kept as code.
+    A view may end inside an example, so a block still open
     at the end runs to the end. A view that starts mid-file may also start
     inside one: with ``first_bare_fence_closes`` an unpaired bare first fence is
     read as the closer of a block begun above the view, dropping the lines
@@ -1824,6 +1829,11 @@ def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str
         if m is None:
             if opener is None:
                 out.append(line)
+                # The string's example is excluded like a Markdown one, and its
+                # bare closer pairs with it instead of opening a new block.
+                if s := _STRING_FENCE_RE.match(line):
+                    opener = s.group(1)
+                    seen_fence = True
             continue
         run, info = m.groups()
         if opener is not None:

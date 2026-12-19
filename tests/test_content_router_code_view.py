@@ -180,6 +180,18 @@ def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter)
     assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
 
 
+def test_fence_in_a_string_literal_after_a_header_comment_does_not_hide_code(
+    router: ContentRouter,
+) -> None:
+    # A licence header ("# ..." then a blank line) looks like a Markdown heading,
+    # so the string's fences must be told apart from Markdown fences up front.
+    module = (
+        "# Copyright 2026 Example Corp. All rights reserved.\n\n"
+        f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n' + _CODE
+    )
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
 def test_plain_nl_source_with_many_blank_lines_stays_code(router: ContentRouter) -> None:
     # Plain `nl` leaves blank lines unnumbered; they must not crowd the code out
     # of the detector's sample.
