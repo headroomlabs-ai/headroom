@@ -206,6 +206,15 @@ def test_fence_in_a_string_literal_after_a_header_comment_does_not_hide_code(
     assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
 
 
+def test_code_on_both_sides_of_a_string_fenced_example_stays_code(router: ContentRouter) -> None:
+    # Each side of the example is too short to count as code alone.
+    module = (
+        f'import os\nimport sys\nEXAMPLE = """```text\n{_LOG_LINES}\n```"""\n'
+        "def run():\n    return os.getcwd()\n"
+    )
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
 def test_plain_nl_source_with_many_blank_lines_stays_code(router: ContentRouter) -> None:
     # Plain `nl` leaves blank lines unnumbered; they must not crowd the code out
     # of the detector's sample.

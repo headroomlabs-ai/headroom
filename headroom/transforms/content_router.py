@@ -1888,6 +1888,13 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
         body = _detect_code(_outside_fences(body_lines, first_bare_fence_closes))
         if body is not None:
             return _as_code_view(body)
+    inline_fence = _has_inline_fence(body_lines)
+    if inline_fence:
+        # Source with a fence in a string or comment: CommonMark pairing misreads
+        # its closer as an opener, so also read every marker line as a toggle.
+        body = _detect_code(_outside_toggled_fences(body_lines))
+        if body is not None:
+            return _as_code_view(body)
     # Fence parsing can be fooled (a fence inside a string literal, a view that
     # skips lines), so code safety must not depend on it: split the view at every
     # line holding a fence marker and judge each piece alone. Any piece of code
@@ -1898,9 +1905,7 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     # lines that look like code, then the largest. A piece left unjudged keeps
     # the view as code only if the regex code scorer alone would call it code: a
     # lone keyword-like prose line ("from the archive ...") is not enough.
-    if not _has_inline_fence(body_lines) and _has_markdown_heading(
-        _outside_fences(body_lines, False)
-    ):
+    if not inline_fence and _has_markdown_heading(_outside_fences(body_lines, False)):
         return None
     ranked = sorted(
         (
@@ -1968,6 +1973,11 @@ def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
         else:
             pieces[-1].append(line)
     return pieces
+
+
+def _outside_toggled_fences(lines: list[str]) -> list[str]:
+    """Lines outside examples when every line holding a fence marker toggles."""
+    return [line for piece in _split_at_fence_markers(lines)[::2] for line in piece]
 
 
 def _detect_code(lines: list[str]) -> DetectionResult | None:
