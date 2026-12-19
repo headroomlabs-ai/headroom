@@ -11797,6 +11797,19 @@ class OpenAIHandlerMixin:
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
         from headroom.proxy.gateway_turn import provider_for_body
         from headroom.proxy.helpers import RequestBodyTooLarge, _read_request_json
+        from headroom.tokenizers.base import hook_token_counts
+
+        def _compress_response(payload: dict[str, Any]) -> JSONResponse:
+            # Only omit the legacy projection when the negotiated response
+            # includes the complete provider body, including on bypass.
+            echo = payload.get("gateway")
+            if (
+                isinstance(echo, dict)
+                and echo.get("compact_response") is True
+                and isinstance(payload.get("body"), dict)
+            ):
+                payload.pop("messages", None)
+            return JSONResponse(payload)
 
         def _gateway_invalid(e: CompressTurnError) -> JSONResponse:
             return JSONResponse(
@@ -11841,7 +11854,7 @@ class OpenAIHandlerMixin:
                 return _gateway_invalid(e)
             if _bypass_turn is not None:
                 _bypass_payload.update(_bypass_turn.fail_open_fields(messages))
-            return JSONResponse(_bypass_payload)
+            return _compress_response(_bypass_payload)
 
         try:
             body = await _read_request_json(request)
@@ -11913,7 +11926,7 @@ class OpenAIHandlerMixin:
             }
             if _turn is not None:
                 _empty_payload.update(_turn.fail_open_fields([]))
-            return JSONResponse(_empty_payload)
+            return _compress_response(_empty_payload)
 
         start_time = time.time()
         headers = dict(request.headers)
@@ -12178,6 +12191,7 @@ class OpenAIHandlerMixin:
             # Set by whichever closure runs; read after the executor.
             _after_counts_hook = [False]
 
+            @hook_token_counts()
             def _run_stateless():
                 result = pipeline.apply(messages=messages, model=model, **pipeline_kwargs)
                 final = result.messages
@@ -12195,6 +12209,7 @@ class OpenAIHandlerMixin:
                     None,
                 )
 
+            @hook_token_counts()
             def _run_session_turn():
                 # One sidecar turn as a single executor-side block: every step
                 # here is CPU-bound (content hashing, deep compares, token
@@ -12481,7 +12496,7 @@ class OpenAIHandlerMixin:
                 _payload["tool_tokens_deferred"] = max(0, _deferred)
             if _finished is not None and _finished.fields:
                 _payload.update(_finished.fields)
-            return JSONResponse(_payload)
+            return _compress_response(_payload)
         except TimeoutError:
             self.metrics.record_compression_failed("timeout")
             if session_id:
@@ -12577,7 +12592,7 @@ class OpenAIHandlerMixin:
             }
             if _turn is not None:
                 _timeout_payload.update(_turn.fail_open_fields(messages))
-            return JSONResponse(content=_timeout_payload)
+            return _compress_response(_timeout_payload)
         except Exception as e:
             logger.exception("Compression failed: %s", e)
             await self.metrics.record_failed(provider="compress")
