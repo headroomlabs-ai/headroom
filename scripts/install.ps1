@@ -145,8 +145,17 @@ function Get-PassthroughEnvArgs {
         'TOGETHER_','COHERE_','OLLAMA_','LITELLM_','OTEL_','SUPABASE_',
         'QDRANT_','NEO4J_','LANGSMITH_'
     )
+    # DO_NOT_TRACK is the provider-agnostic opt-out the beacon honours, so it has
+    # no HEADROOM_ prefix to ride in on. Matched by exact name so a host that set
+    # only this preference keeps it inside the container.
+    $exactNames = @('DO_NOT_TRACK')
 
     foreach ($item in Get-ChildItem Env:) {
+        if ($exactNames -contains $item.Name) {
+            $args.Add('--env')
+            $args.Add($item.Name)
+            continue
+        }
         foreach ($prefix in $prefixes) {
             if ($item.Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $args.Add('--env')
