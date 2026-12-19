@@ -12468,9 +12468,14 @@ class OpenAIHandlerMixin:
             }
             if session_info is not None:
                 _payload["session"] = session_info
-            if mode == "ccr" and getattr(self, "gateway_retrieval", None) is not None:
-                # Markers in these messages are gateway URLs, not legacy hashes.
-                # The LiteLLM callback uses the result only when this is set.
+            if (
+                mode == "ccr"
+                and getattr(self, "gateway_retrieval", None) is not None
+                and not _response_ccr_hashes(final_messages, [])
+            ):
+                # Every marker in these messages is a gateway URL: none is a legacy
+                # hash (the renderer leaves e.g. role "function" results as they
+                # are). The LiteLLM callback uses the result only when this is set.
                 _payload["ccr_retrieval"] = "http"
             if _turn is not None:
                 # Tool definitions kept out of the context (deferral, a hook's

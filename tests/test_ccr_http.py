@@ -203,6 +203,46 @@ async def test_litellm_callback_keeps_originals_without_http_retrieval(gateway, 
         assert callback.total_tokens_saved == 0
 
 
+async def test_litellm_callback_never_uses_a_legacy_function_result_marker(gateway):
+    # The renderer rewrites role "tool" results only. A compressed legacy
+    # role "function" result keeps its hash marker, so the sidecar must not
+    # advertise HTTP retrieval and the callback must keep the original.
+    from types import SimpleNamespace
+
+    import httpx
+
+    from headroom.integrations.litellm_callback import HeadroomCallback
+
+    callback = HeadroomCallback(
+        sidecar_url="http://127.0.0.1", sidecar_token=AUTH["x-headroom-proxy-token"]
+    )
+    transport = httpx.ASGITransport(app=app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        callback._client = client
+        messages = [{"role": "function", "name": "run", "content": output()}]
+        response = await client.post(
+            "/v1/compress",
+            headers=ALICE,
+            json={
+                "model": "gpt-4o",
+                "config": {"mode": "ccr", "protect_recent": 0},
+                "messages": messages,
+                "gateway": {},
+            },
+        )
+        body = response.json()
+        assert body["tokens_saved"] > 0 and body["ccr_hashes"], body
+        assert "ccr_retrieval" not in body
+
+        data = {"model": "gpt-4o", "messages": [dict(m) for m in messages]}
+        await callback.async_pre_call_hook(
+            user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
+            data=data,
+            call_type="acompletion",
+        )
+        assert data["messages"][0]["content"] == output()
+
+
 def test_budget(gateway, monkeypatch):
     monkeypatch.setenv("HEADROOM_CCR_HTTP_MAX_BYTES", str(len(output().encode()) + 100))
     with TestClient(app()) as client:
