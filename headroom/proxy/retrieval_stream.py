@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, ClassVar
 
 from headroom.ccr.tool_calls import (
@@ -607,8 +608,9 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
 
     provider = "google"
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, *, model: str = "", **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        self._model = model
         # Every part of the round, in order, for the continuation's model turn.
         self._parts: list[dict[str, Any]] = []
         self._calls: list[dict[str, Any]] = []
@@ -623,9 +625,12 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
     @property
     def delivers_without_retrieval(self) -> bool:
         # Gemini 3 rejects a replayed turn whose first call lacks the thought
-        # signature; a hidden retrieval may carry the only one.
+        # signature; a hidden retrieval may carry the only one. Gemini 2.5 and
+        # earlier replay an unsigned first call.
         if not self._client_calls:
             return False
+        if not _gemini_replay_requires_signature(self._model):
+            return True
         signed_retrieval = any("thoughtSignature" in call for call in self._calls)
         return not signed_retrieval or "thoughtSignature" in self._client_calls[0]
 
@@ -775,7 +780,9 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         return {**body, "contents": [*contents, model_turn, user_turn]}
 
     def next_round(self) -> RetrievalStreamFilter:
-        return GeminiRetrievalFilter(continuation=True, max_retained_bytes=self._max_retained_bytes)
+        return GeminiRetrievalFilter(
+            model=self._model, continuation=True, max_retained_bytes=self._max_retained_bytes
+        )
 
     def _drop_retained(self) -> None:
         self._held.clear()
@@ -816,8 +823,16 @@ _FILTERS: dict[str, type[RetrievalStreamFilter]] = {
 }
 
 
-def retrieval_filter_for(sse_dialect: str) -> RetrievalStreamFilter | None:
+def _gemini_replay_requires_signature(model: str) -> bool:
+    """Whether ``model`` rejects a replayed first function call without its
+    thought signature: Gemini 3 and later do, and so does an unknown model."""
+    return re.match(r"(models/)?gemini-[12](\.|-)", model) is None
+
+
+def retrieval_filter_for(sse_dialect: str, model: str = "") -> RetrievalStreamFilter | None:
     """The first-round filter for a stream's dialect, or None if unsupported."""
+    if sse_dialect == "gemini":
+        return GeminiRetrievalFilter(model=model)
     filter_class = _FILTERS.get(sse_dialect)
     return filter_class() if filter_class is not None else None
 

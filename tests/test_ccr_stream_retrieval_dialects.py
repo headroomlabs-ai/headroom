@@ -302,10 +302,15 @@ DIALECTS = {
 
 
 def _turns(
-    dialect: str, marker: str, rounds_per_turn: list[list[bytes]], **config_overrides: Any
+    dialect: str,
+    marker: str,
+    rounds_per_turn: list[list[bytes]],
+    path: str | None = None,
+    **config_overrides: Any,
 ) -> tuple[list[str], list[list[dict]]]:
     """Play one request per entry; return each client stream and the upstream bodies."""
-    path, headers, make_body, _, _ = DIALECTS[dialect]
+    default_path, headers, make_body, _, _ = DIALECTS[dialect]
+    path = path or default_path
     config = ProxyConfig(
         **{
             "optimize": False,
@@ -535,11 +540,13 @@ def test_a_responses_apply_patch_next_to_a_retrieval_reaches_the_client(marker: 
 
 
 @pytest.mark.parametrize("lookup_signed", [False, True], ids=["unsigned", "signed"])
+@pytest.mark.parametrize("model", ["gemini-3-pro-preview", "gemini-2.5-flash"])
 def test_an_exhausted_gemini_round_keeps_the_call_signature(
-    marker: str, lookup_signed: bool
+    marker: str, lookup_signed: bool, model: str
 ) -> None:
     # Hiding a signed retrieval would hand the client an unsigned first call,
-    # which Gemini 3 rejects on replay: fail the turn instead.
+    # which Gemini 3 rejects on replay: fail the turn instead. Gemini 2.5
+    # replays an unsigned first call, so the client call is delivered.
     usage = DIALECTS["gemini"][4]
     retrieve = ("c1", "headroom_retrieve", {"hash": marker})
     mixed = _gemini_round("", [retrieve, ("c2", "lookup", {"q": "x"})], usage)
@@ -551,11 +558,13 @@ def test_an_exhausted_gemini_round_keeps_the_call_signature(
         "gemini",
         marker,
         [[_gemini_round("", [retrieve], usage), mixed]],
+        path=f"/v1beta/models/{model}:streamGenerateContent?alt=sse",
         ccr_max_retrieval_rounds=1,
     )
+    delivered = lookup_signed or model.startswith("gemini-2.5")
     assert len(sent[0]) == 2
-    assert ("lookup" in streams[0]) is lookup_signed
-    assert ('"error"' in streams[0]) is not lookup_signed
+    assert ("lookup" in streams[0]) is delivered
+    assert ('"error"' in streams[0]) is not delivered
 
 
 def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker: str) -> None:
