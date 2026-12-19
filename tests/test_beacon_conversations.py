@@ -216,3 +216,48 @@ def test_the_ids_noted_for_a_request_classify_its_outcome(live_aggregator):
         "main": 1,
         "unknown": 1,
     }
+
+
+def test_a_turn_the_proxy_continued_is_not_an_opening_sample_and_counts_every_call():
+    """The proxy can answer a retrieval itself and ask the model again inside one
+    turn. That turn's usage is the sum of both requests: not an opening size,
+    and two model calls."""
+    payload = emit(
+        (Turn(msgs=2, uncached=77_000, tags={"continuation_rounds": 1}), (SESSION, HELPER_A)),
+        (Turn(msgs=2, uncached=35_000), (SESSION, HELPER_B)),
+    )
+    section = payload["conversations"]
+    helper = by_role(payload)["helper"]
+    assert helper["start_tokens_sum"] == 35_000
+    assert bucket(section["start_token_edges"], helper["start_tokens"]) == {"<64000": 1}
+    assert bucket(section["call_edges"], helper["calls"]) == {"<2": 1, "<6": 1}
+
+
+def test_a_reply_from_the_response_cache_is_not_a_model_call():
+    payload = emit(
+        (Turn(msgs=2, uncached=30_000), MAIN),
+        (Turn(msgs=2, uncached=0, from_response_cache=True), MAIN),
+        (Turn(msgs=2, uncached=0, from_response_cache=True), ("cached-only-session", "")),
+    )
+    section = payload["conversations"]
+    main = by_role(payload)["main"]
+    assert (main["conversations"], main["n"]) == (2, 3)
+    assert bucket(section["call_edges"], main["calls"]) == {"<2": 1}
+
+
+def test_a_conversation_first_seen_midway_is_not_a_start():
+    """A new beacon session, or an expired cache tracker handing a chat a new key,
+    makes a running conversation look new. It is counted as joined mid-way, and
+    never as one that started alongside another."""
+    payload = emit(
+        (Turn(msgs=1, uncached=5_000, conversation_key="openai-chat:aa"), None),
+        (Turn(msgs=3, uncached=6_000, conversation_key="openai-chat:aa"), None),
+        # The same chat after its tracker expired: a new key, history attached.
+        (Turn(msgs=5, uncached=7_000, conversation_key="openai-chat:bb"), None),
+        (Turn(msgs=40, uncached=90_000), MAIN),  # a resumed Claude Code chat
+    )
+    rows = by_role(payload)
+    unknown, main = rows["unknown"], rows["main"]
+    assert (unknown["conversations"], unknown["joined_midway"]) == (2, 1)
+    assert (main["conversations"], main["joined_midway"]) == (1, 1)
+    assert (unknown["started_alongside"], main["started_alongside"]) == (0, 0)

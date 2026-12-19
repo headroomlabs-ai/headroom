@@ -221,7 +221,7 @@ const NESTED = {
     by_role: [{
       role: /^(?:main|helper|unknown)$/,
       ...USAGE,
-      ...nums('conversations', 'started_alongside', 'start_tokens_sum'),
+      ...nums('conversations', 'started_alongside', 'joined_midway', 'start_tokens_sum'),
       start_tokens: ['num'],
       calls: ['num'],
     }],

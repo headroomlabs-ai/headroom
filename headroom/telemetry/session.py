@@ -473,6 +473,10 @@ _ALONGSIDE_WINDOW_S = 60.0
 # integers in memory; past the cap further ones still land in the per-role
 # token totals and are counted in `untracked_turns`.
 MAX_TRACKED_CONVERSATIONS = 4096
+# Most extra model requests one turn is believed to have made. The streaming
+# handler stops at four (`_MEMORY_CONTINUATION_MAX_ROUNDS`); the value arrives
+# through `tags`, so it is clamped, not trusted.
+_MAX_CONTINUATION_ROUNDS = 8
 # The ids a harness sends are caller-controlled header values.
 _AGENT_ID_CHARS = 64
 # (session id, agent id) as the harness stated them on the current request, or
@@ -641,8 +645,12 @@ def _conversation(
     `unknown`, grouped by the handler's savings-accounting key
     (`RequestOutcome.conversation_key`). That key is absent on turns the
     handler did not measure (uncompressed, or an incremental Responses body);
-    those are counted in `unkeyed_turns` and belong to no conversation, so an
-    `unknown` conversation count is a lower bound. Nothing is inferred from timing, size or tool lists: a
+    those are counted in `unkeyed_turns` and belong to no conversation. The key
+    also changes when the handler's cache tracker for a conversation expires
+    (ten idle minutes by default), so one long `unknown` conversation can
+    appear as several: each later piece is first seen mid-way and is counted
+    in `joined_midway`. Read `conversations - joined_midway` as the
+    conversations that started here. Nothing is inferred from timing, size or tool lists: a
     guess here would be read downstream as a measurement.
     """
     if agent is not None:
@@ -1016,7 +1024,7 @@ class _Session:
     # role -> one count per `_USAGE_FIELDS` column.
     role_usage: dict[str, list[int]] = field(default_factory=dict)
     # conversation key -> [role, model calls, opening input-side tokens, still
-    # opening]. The
+    # opening, first seen mid-way]. The
     # keys hold ids and never leave the process: `_conversation_rows` reads
     # the values only. Bounded by MAX_TRACKED_CONVERSATIONS.
     conversations: dict[tuple[str, ...], list[Any]] = field(default_factory=dict)
@@ -1034,19 +1042,23 @@ class _Session:
         sample it has already placed.
         """
         tallies: dict[str, list[Any]] = {}
-        for role, calls, start, _opening in self.conversations.values():
+        for role, calls, start, _opening, midway in self.conversations.values():
             tally = tallies.setdefault(
-                role, [0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1)]
+                role, [0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1), 0]
             )
+            tally[4] += midway
             tally[0] += 1
             if start > 0:
                 tally[1][_bucket(_START_TOKEN_EDGES, start)] += 1
                 tally[2] += start
-            tally[3][_bucket(_CALL_EDGES, calls)] += 1
+            # A conversation answered only from Headroom's response cache made
+            # no model call and is in no bucket.
+            if calls > 0:
+                tally[3][_bucket(_CALL_EDGES, calls)] += 1
         rows = []
         for role in sorted(set(self.role_usage) | set(tallies)):
-            count, start_counts, start_sum, call_counts = tallies.get(
-                role, (0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1))
+            count, start_counts, start_sum, call_counts, midway_count = tallies.get(
+                role, (0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1), 0)
             )
             usage = self.role_usage.get(role, [0] * len(_USAGE_FIELDS))
             rows.append(
@@ -1054,6 +1066,7 @@ class _Session:
                     "role": role,
                     "conversations": count,
                     "started_alongside": self.started_alongside.get(role, 0),
+                    "joined_midway": midway_count,
                     **dict(zip(_USAGE_FIELDS, usage, strict=True)),
                     "start_tokens": start_counts,
                     "start_tokens_sum": start_sum,
@@ -1504,7 +1517,10 @@ class _Session:
             # opening request carried (`start_tokens_sum` over the same
             # conversations, so a mean needs no bucket midpoints). A
             # conversation first seen mid-way has no opening and is in
-            # `conversations` and `calls` only. `started_alongside` counts the
+            # `conversations`, `calls` and `joined_midway` only. `calls` counts
+            # requests that reached a model: a reply served from Headroom's
+            # response cache adds none, and a turn the proxy continued itself
+            # adds one per continuation. `started_alongside` counts the
             # ones that opened within a minute of another conversation's
             # request: the only concurrency signal for an `unknown` harness,
             # and deliberately not called a helper count.
@@ -1948,27 +1964,41 @@ def _fold_conversation(
     if key is None:
         sess.unkeyed_turns += 1
         return
+    msgs = int(get("num_messages") or 0)
+    tags = get("tags", None)
+    try:
+        rounds = int(tags.get("continuation_rounds") or 0) if isinstance(tags, dict) else 0
+    except (TypeError, ValueError):
+        rounds = 0
+    rounds = min(max(rounds, 0), _MAX_CONTINUATION_ROUNDS)
     entry = sess.conversations.get(key)
     if entry is None:
         if len(sess.conversations) >= MAX_TRACKED_CONVERSATIONS:
             sess.untracked_turns += 1
             return
-        entry = sess.conversations[key] = [role, 0, 0, True]
+        # Opening-shaped or not decides everything a "start" means: a
+        # conversation first seen with its history already behind it (a new
+        # beacon session, an expired tracker) did not start here.
+        midway = msgs > _OPENING_MAX_MESSAGES
+        entry = sess.conversations[key] = [role, 0, 0, True, midway]
         seen = sess.conversation_seen
-        if seen is not None and now - seen <= _ALONGSIDE_WINDOW_S:
+        if not midway and seen is not None and now - seen <= _ALONGSIDE_WINDOW_S:
             sess.started_alongside[role] = sess.started_alongside.get(role, 0) + 1
     sess.conversation_seen = now
-    entry[1] += 1
+    # Requests that reached a model, not turns: none for a reply served from
+    # Headroom's response cache, one more for each request the proxy made
+    # itself to continue the turn.
+    entry[1] += (0 if get("from_response_cache", False) else 1) + rounds
     # The largest opening-shaped request before the conversation's second
     # call, not simply the first one seen: a harness can send a small side
     # request (a title) under the same ids before the conversation proper
     # begins. Once a longer request has been seen the opening is over, so a
     # later side request or a restart after compaction cannot replace it. A
-    # refused request reports no usage.
-    msgs = int(get("num_messages") or 0)
+    # refused request reports no usage, and a continued turn reports the sum
+    # of several requests, which is not the size of any one of them.
     if msgs > _OPENING_MAX_MESSAGES:
         entry[3] = False
-    elif entry[3] and status < 400 and msgs >= 1:
+    elif entry[3] and status < 400 and msgs >= 1 and not rounds:
         entry[2] = max(entry[2], _input_side_tokens(get))
 
 

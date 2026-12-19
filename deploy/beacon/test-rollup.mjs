@@ -439,9 +439,9 @@ if (dir) {
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
   full.conversations.by_role = [
-    { role: 'helper', conversations: 2, started_alongside: 2, ...usage,
+    { role: 'helper', conversations: 2, started_alongside: 2, joined_midway: 0, ...usage,
       start_tokens: [0, 0, 0, 0, 2, 0, 0, 0], start_tokens_sum: 86000, calls: [2, 0, 0, 0, 0, 0] },
-    { role: 'main', conversations: 1, started_alongside: 0, ...usage,
+    { role: 'main', conversations: 1, started_alongside: 0, joined_midway: 0, ...usage,
       start_tokens: [0, 0, 0, 0, 1, 0, 0, 0], start_tokens_sum: 43000, calls: [0, 1, 0, 0, 0, 0] },
   ];
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };

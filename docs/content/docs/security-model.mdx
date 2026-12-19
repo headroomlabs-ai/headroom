@@ -449,7 +449,8 @@ snapshot — not a delta — carrying:
   and its turns and tokens split three ways: a coding agent's `main` conversation, the
   `helper` (sub-agent) conversations it started, and `unknown` for everything else. For each
   group there are two small histograms: how many tokens a conversation's first request
-  carried, and how many model calls it made. A conversation is only called a helper when the
+  carried, and how many model calls it made, plus a count of conversations that were already
+  under way when first seen. A conversation is only called a helper when the
   agent says so itself; today that is Claude Code, which marks a sub-agent's requests with an
   `x-claude-code-agent-id` header. Headroom uses that header and
   `x-claude-code-session-id` to group requests in memory and sends neither: the payload

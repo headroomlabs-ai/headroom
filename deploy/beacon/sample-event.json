@@ -1119,6 +1119,12 @@
                                             }
                                           },
                                           {
+                                            "key": "joined_midway",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
                                             "key": "n",
                                             "value": {
                                               "intValue": "1"
