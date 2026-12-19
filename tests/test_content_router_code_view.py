@@ -180,15 +180,20 @@ def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter)
     assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
 
 
+@pytest.mark.parametrize(
+    "strings",
+    [
+        f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n',
+        "FENCE = \"```\"\nTILDES = '~~~'\n\n",  # whole fence strings on one line
+    ],
+    ids=["multi_line_example", "one_line_fence_strings"],
+)
 def test_fence_in_a_string_literal_after_a_header_comment_does_not_hide_code(
-    router: ContentRouter,
+    router: ContentRouter, strings: str
 ) -> None:
     # A licence header ("# ..." then a blank line) looks like a Markdown heading,
     # so the string's fences must be told apart from Markdown fences up front.
-    module = (
-        "# Copyright 2026 Example Corp. All rights reserved.\n\n"
-        f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n' + _CODE
-    )
+    module = "# Copyright 2026 Example Corp. All rights reserved.\n\n" + strings + _CODE
     assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
 
 

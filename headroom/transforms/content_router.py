@@ -1805,8 +1805,9 @@ _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
 # CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 # A fence opened inside a string literal in source (``X = """```text``): the
-# run follows a quote mid-line, which a Markdown fence never does.
-_STRING_FENCE_RE = re.compile(r"\S.*[\"'](`{3,}|~{3,})\S*\s*$")
+# run follows a quote mid-line, which a Markdown fence never does. A quote after
+# the run (``FENCE = "```"``) closes the string on the same line: no block opens.
+_STRING_FENCE_RE = re.compile(r"\S.*[\"'](`{3,}|~{3,})[^\s\"'`~]*\s*$")
 
 
 def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
