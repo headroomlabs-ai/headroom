@@ -711,15 +711,22 @@ fn is_progress_update_of(segment: &str, next: &str) -> bool {
     shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
 }
 
-/// True when `segment` reads as a progress frame: it ends in a progress
-/// indicator (`Downloading libc: 100%`, `3/10`, a bar) or is a curl meter
-/// row, unlike a message that only mentions one (`disk full (100% used)`).
+/// True when `segment` reads as a progress frame: its last token is a whole
+/// progress counter (`100%`, `3/10`, `[=====>`) or it is a curl meter row,
+/// unlike a message that only mentions one (`disk full (100% used)`,
+/// `No space left on device: /cache/2026/12`).
 fn is_progress_frame(segment: &str) -> bool {
-    segment
-        .split_whitespace()
-        .last()
-        .is_some_and(shows_progress)
-        || is_curl_meter_row(segment)
+    let Some(last) = segment.split_whitespace().last() else {
+        return false;
+    };
+    let token = last.trim_matches(['(', ')', '[', ']']);
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let is_percent = token.strip_suffix('%').is_some_and(is_number);
+    let is_count = token
+        .split_once('/')
+        .is_some_and(|(done, total)| is_number(done) && is_number(total));
+    let is_bar = token.chars().all(|c| "#=█▓▒░>-.".contains(c)) && shows_progress(token);
+    is_percent || is_count || is_bar || is_curl_meter_row(segment)
 }
 
 /// True when `segment` carries a progress indicator: `%`, a digit `/` digit
@@ -4354,5 +4361,26 @@ mod tests {
         }));
         let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
         assert!(out.contains("permission denied: /cache"), "{out}");
+    }
+
+    #[test]
+    fn numeric_path_in_cause_is_not_a_progress_counter() {
+        let pkgs = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        let mut special: Vec<(usize, String)> = pkgs
+            .iter()
+            .enumerate()
+            .map(|(i, pkg)| (10 + i * 10, format!("Downloading {pkg}: 100%")))
+            .collect();
+        special.push((
+            180,
+            "INFO Checking cache\rNo space left on device: /cache/2026/12".to_string(),
+        ));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(
+            out.contains("No space left on device: /cache/2026/12"),
+            "{out}"
+        );
     }
 }
