@@ -538,7 +538,9 @@ def _normalize_tool_search_mode(value: str) -> str:
     )
 
 
-def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> str | None:
+def _configure_tool_search_env(
+    env: dict[str, str], flag_value: str | None, *, foundry: bool | None = None
+) -> str | None:
     """Set ``ENABLE_TOOL_SEARCH`` in ``env`` so Claude Code keeps deferring tools.
 
     Precedence:
@@ -548,6 +550,9 @@ def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> s
        left untouched (the user's own Claude Code knob),
     3. the built-in mode-specific default (``true`` normally, ``false`` on
        Foundry).
+
+    ``foundry`` says whether Claude Code runs in Foundry mode; when omitted it is
+    read from ``CLAUDE_CODE_USE_FOUNDRY`` in ``env``.
 
     Returns the value written, or ``None`` when an existing environment value
     was deliberately left in place.
@@ -562,11 +567,9 @@ def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> s
     existing = env.get(_TOOL_SEARCH_ENV)
     if existing is not None and existing.strip():
         return None
-    default = (
-        _TOOL_SEARCH_FOUNDRY_DEFAULT
-        if _is_env_truthy(env.get("CLAUDE_CODE_USE_FOUNDRY", ""))
-        else _TOOL_SEARCH_DEFAULT
-    )
+    if foundry is None:
+        foundry = _is_env_truthy(env.get("CLAUDE_CODE_USE_FOUNDRY", ""))
+    default = _TOOL_SEARCH_FOUNDRY_DEFAULT if foundry else _TOOL_SEARCH_DEFAULT
     env[_TOOL_SEARCH_ENV] = default
     return default
 
@@ -6714,9 +6717,11 @@ def claude(
         # than the full ANTHROPIC_FOUNDRY_BASE_URL.  When the URL is absent we derive
         # it from the resource name so the proxy has an upstream to forward to.
         foundry_upstream = None
-        # Claude Code reads these flags like CLAUDE_CODE_USE_BEDROCK: "0" or
-        # "false" leaves the mode off, and the session goes to ANTHROPIC_BASE_URL.
-        if _is_env_truthy(os.environ.get("CLAUDE_CODE_USE_FOUNDRY", "")) and not bedrock_on:
+        # Claude Code reads these flags like CLAUDE_CODE_USE_BEDROCK, from the
+        # shell and its settings files: "0" or "false" leaves the mode off, and
+        # the session goes to ANTHROPIC_BASE_URL.
+        foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
+        if foundry_on and not bedrock_on:
             foundry_upstream = os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
             if not foundry_upstream:
                 resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE", "").strip()
@@ -6731,7 +6736,8 @@ def claude(
         # real regional Vertex host (derived per-request from the path's
         # location) using Claude Code's own ADC token — no API key, no creds held
         # by Headroom. This is the turnkey Vertex compression path.
-        use_vertex = _is_env_truthy(os.environ.get("CLAUDE_CODE_USE_VERTEX", "")) and not bedrock_on
+        vertex_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_VERTEX", ("", ""))[0])
+        use_vertex = vertex_on and not bedrock_on
         proxy_url = _claude_proxy_base_url(port)
         vertex_upstream = _vertex_target_api_url_from_claude_env(proxy_url) if use_vertex else None
 
@@ -7006,7 +7012,9 @@ def claude(
 
         # Issue #746: keep Claude Code's on-demand tool loading on through the
         # proxy so tool schemas are not eagerly materialized into local context.
-        _tool_search_value = _configure_tool_search_env(env, tool_search)
+        _tool_search_value = _configure_tool_search_env(
+            env, tool_search, foundry=foundry_on and not use_bedrock
+        )
         if _wrote_project_settings[0]:
             _resolved_tool_search_value = env.get(_TOOL_SEARCH_ENV, "")
             _saved_tool_search[0] = _write_claude_wrap_tool_search(
