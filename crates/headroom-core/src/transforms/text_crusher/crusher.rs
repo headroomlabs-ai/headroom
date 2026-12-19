@@ -451,6 +451,7 @@ fn has_fence_in_container(text: &str) -> bool {
     // it is never a top-level fence. It may be a misread (an autolink such as
     // `<https://x>` is not HTML), so container markers are still tracked.
     let mut html_block: Option<HtmlBlockEnd> = None;
+    let mut prev_blank = true;
     for line in text.split('\n') {
         if let Some(fence) = top_fence {
             if is_closing_fence(line, fence) {
@@ -463,14 +464,33 @@ fn has_fence_in_container(text: &str) -> bool {
             html_block = None;
         }
         if line.trim_start().is_empty() {
+            prev_blank = true;
             continue;
         }
-        // A line indented less than an item's content column ends that item
-        // (and its children) but leaves enclosing items open.
-        let (indent, lead_bytes) = leading_indent(line);
-        while open_items.last().is_some_and(|&col| indent < col) {
-            open_items.pop();
+        // Text that is not a fence, nor inside a top-level fence, can still
+        // become one once a segment is trimmed (a non-breaking space before
+        // the backticks) or split mid-line at a sentence end.
+        if (line.contains("```") || line.contains("~~~"))
+            && (in_html || opening_fence(line).is_none())
+        {
+            return true;
         }
+        // A line indented less than an item's content column ends that item
+        // (and its children) but leaves enclosing items open, unless it may
+        // be a lazy paragraph continuation (no blank line before, and it does
+        // not start a block); keeping the item open is the safe guess.
+        let (indent, lead_bytes) = leading_indent(line);
+        let rest = &line[lead_bytes..];
+        let starts_block = rest.starts_with('>')
+            || list_marker(rest, indent).is_some()
+            || is_fence(rest)
+            || is_atx_heading(rest);
+        if prev_blank || starts_block {
+            while open_items.last().is_some_and(|&col| indent < col) {
+                open_items.pop();
+            }
+        }
+        prev_blank = false;
         // Strip every container marker that opens on this line.
         let (mut col, mut pos, mut in_container) = (indent, lead_bytes, false);
         loop {
@@ -488,9 +508,7 @@ fn has_fence_in_container(text: &str) -> bool {
         }
         // A fence indented 4+ columns is code or paragraph text, but trimming
         // it for a segment would turn it into a real fence.
-        if (in_html || in_container || !open_items.is_empty() || indent > 3)
-            && is_fence(&line[pos..])
-        {
+        if (in_container || !open_items.is_empty() || indent > 3) && is_fence(&line[pos..]) {
             return true;
         }
         if !in_container && !in_html {
@@ -1309,6 +1327,24 @@ Final sentence summarizing throughput and safety guarantees.\n";
         );
         let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
         assert_eq!(r.compressed, input);
+    }
+
+    /// Devin cases: a lazy paragraph continuation keeps a list item open, so a
+    /// later fence at the item's content column is nested; a non-breaking
+    /// space or a sentence end before backticks becomes a fence once trimmed.
+    #[test]
+    fn lazy_continuation_and_trimmed_fence_text_pass_through() {
+        let prefix = "Routine status line with enough words to rank.\n".repeat(20);
+        for fixture in [
+            "- Run the check:\n  <https://example.com>\nUse staging first.\n\n  ```sh\n  echo migration safeguards\n    ```\nFollowing paragraph stays prose.\n",
+            "- Run the check:\nUse staging first.\n\n  ```sh\n  echo migration safeguards\n    ```\nFollowing paragraph stays prose.\n",
+            "<!--\n\u{a0}```sh migration safeguards for the staging deployment\n-->\nAfter the comment.\n",
+            "Run the migration safeguards first. ```sh echo migration safeguards\n",
+        ] {
+            let input = format!("{prefix}{fixture}");
+            let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
+            assert_eq!(r.compressed, input, "fixture:\n{fixture}");
+        }
     }
 
     /// Reviewer case: CJK prose takes the ICU path, which must keep a fenced
