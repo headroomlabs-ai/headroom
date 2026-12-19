@@ -121,7 +121,21 @@ def _compile(source: str, rule_id: str, pattern: str, flags: int = 0) -> re.Patt
         ) from exc
 
 
-def _parse_rule(raw: dict[str, Any], domain: str, source: str) -> Rule:
+def _flag(raw: dict[str, Any], name: str, rule_id: str, source: str) -> bool:
+    value = raw.get(name, False)
+    if not isinstance(value, bool):
+        raise ConfigurationError(
+            f"Kompress-lite rule {rule_id!r} in {source} has {name}: {value!r}; "
+            "use an unquoted true or false.",
+        )
+    return value
+
+
+def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
+    if not isinstance(raw, dict):
+        raise ConfigurationError(
+            f"Kompress-lite rule file {source} has a rule that is not a mapping: {raw!r}."
+        )
     rule_id = str(raw.get("id") or "")
     if not rule_id:
         raise ConfigurationError(f"A Kompress-lite rule in {source} has no id.")
@@ -152,9 +166,9 @@ def _parse_rule(raw: dict[str, Any], domain: str, source: str) -> Rule:
         kind=kind,
         pattern=pattern,
         to=str(raw.get("to", "")),
-        with_indented=bool(raw.get("with_indented", False)),
-        allow_error=bool(raw.get("allow_error", False)),
-        keep_first=bool(raw.get("keep_first", False)),
+        with_indented=_flag(raw, "with_indented", rule_id, source),
+        allow_error=_flag(raw, "allow_error", rule_id, source),
+        keep_first=_flag(raw, "keep_first", rule_id, source),
         note=str(raw.get("note", "")),
         examples=examples,
     )
