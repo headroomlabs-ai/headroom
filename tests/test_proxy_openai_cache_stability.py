@@ -56,7 +56,7 @@ class _FakePrefixTracker:
 
 def _make_proxy_client(**config_overrides) -> TestClient:  # noqa: ANN003
     config = ProxyConfig(
-        optimize=False,
+        optimize=config_overrides.pop("optimize", False),
         cache_enabled=False,
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
@@ -139,7 +139,7 @@ def test_openai_handler_replays_nonempty_cached_prefix() -> None:
     previous_original = [{"role": "user", "content": "original prefix"}]
     previous_forwarded = [{"role": "user", "content": "comp"}]
     fake_tracker = _FakePrefixTracker(0, previous_original, previous_forwarded)
-    with _make_proxy_client() as client:
+    with _make_proxy_client(optimize=True) as client:
         proxy = client.app.state.proxy
         proxy.session_tracker_store.compute_session_id = lambda request, model, messages: (
             "stable-session"
@@ -179,6 +179,62 @@ def test_openai_handler_replays_nonempty_cached_prefix() -> None:
     assert response.status_code == 200
     assert captured["body"]["messages"] == [
         previous_forwarded[0],
+        {"role": "user", "content": "new suffix"},
+    ]
+
+
+@pytest.mark.parametrize("mode", ["cache", "token"])
+def test_openai_handler_skips_prefix_replay_when_compression_is_paused(mode: str) -> None:
+    """A paused proxy (``POST /compression {"enabled": false}``) forwards the
+    client's own bytes. Replaying last turn's compressed prefix would still
+    send compressed tool output after the user turned compression off."""
+    captured = {}
+    previous_original = [{"role": "user", "content": "original prefix"}]
+    previous_forwarded = [{"role": "user", "content": "comp"}]
+    fake_tracker = _FakePrefixTracker(1, previous_original, previous_forwarded)
+    with _make_proxy_client(optimize=True, mode=mode) as client:
+        proxy = client.app.state.proxy
+        proxy.session_tracker_store.compute_session_id = lambda request, model, messages: (
+            "stable-session"
+        )
+        proxy.session_tracker_store.resolve_tracker = lambda *args, **kwargs: fake_tracker
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            captured["body"] = body
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl_paused",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23},
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        # Same flip POST /compression performs; that route is covered in
+        # test_proxy_compression_toggle.py.
+        proxy.config.optimize = False
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"authorization": "Bearer test-key"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {"role": "user", "content": "original prefix"},
+                    {"role": "user", "content": "new suffix"},
+                ],
+            },
+        )
+
+    assert response.status_code == 200
+    assert captured["body"]["messages"] == [
+        {"role": "user", "content": "original prefix"},
         {"role": "user", "content": "new suffix"},
     ]
 
@@ -429,7 +485,7 @@ def test_openai_handler_replays_the_provider_confirmed_prefix_even_when_it_infla
     previous_original = [{"role": "user", "content": "original prefix"}]
     previous_forwarded = [{"role": "user", "content": "previously forwarded " * 20}]
     fake_tracker = _FakePrefixTracker(1, previous_original, previous_forwarded)
-    with _make_proxy_client() as client:
+    with _make_proxy_client(optimize=True) as client:
         proxy = client.app.state.proxy
         proxy.session_tracker_store.compute_session_id = lambda request, model, messages: (
             "stable-session"
