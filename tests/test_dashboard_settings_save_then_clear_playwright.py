@@ -564,3 +564,33 @@ def test_a_successful_apply_settles_the_clear_so_the_next_save_omits_it() -> Non
         _save(page, store, 1)
         assert store.posts[0] == {"upstream_resolve_timeout_s": 8}
         browser.close()
+
+
+def test_a_write_refreshes_fields_another_session_changed() -> None:
+    # Session A saves the timeout while session B has already extended the
+    # allowlist on disk. The write merges, so the response is 200 -- but the form
+    # still shows the old list. Appending to it must not replace B's entry.
+    store = _Store(allowed="https://b.example.org")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+        expect(_input_for(page, "Allowed Base Urls")).to_have_value("https://b.example.org")
+
+        # Another session appends while this form is open and stale.
+        store.allowed = "https://a.example.org,https://b.example.org"
+
+        _input_for(page, "Timeout Seconds").fill("8")
+        _save(page, store, 1)
+        expect(_input_for(page, "Allowed Base Urls")).to_have_value(
+            "https://a.example.org,https://b.example.org"
+        )
+
+        _input_for(page, "Allowed Base Urls").fill(
+            "https://a.example.org,https://b.example.org,https://c.example.org"
+        )
+        _save(page, store, 2)
+        assert store.posts[1] == {
+            "allowed_base_urls": "https://a.example.org,https://b.example.org,https://c.example.org"
+        }
+        browser.close()

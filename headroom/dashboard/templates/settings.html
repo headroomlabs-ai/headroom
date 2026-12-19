@@ -242,6 +242,24 @@
                     }
                 },
 
+                async rebaseline(sent, submitted) {
+                    // Another session may have written fields this form did not
+                    // touch; saving only merges what we sent, so a stale list would
+                    // otherwise overwrite their entries on the next edit. Re-read
+                    // the schema, but keep what we just sent: the server may not
+                    // echo it yet (or the read may fail), and the snapshot is what
+                    // the request actually persisted.
+                    try {
+                        this.applySchema(await this.fetchSchema());
+                    } catch (e) {
+                        return;
+                    }
+                    for (const key of Object.keys(sent)) {
+                        this.values[key] = submitted[key];
+                        this.baselines[key] = submitted[key];
+                    }
+                },
+
                 markBaseline(submitted) {
                     // The write succeeded, so the snapshot taken before the request
                     // is what is on disk now. Snapshotted, not read from the form:
@@ -286,11 +304,12 @@
                 async save() {
                     this.busy = true; this.status = 'Saving…'; this.fieldErrors = {};
                     const submitted = JSON.parse(JSON.stringify(this.values));
+                    const sent = this.editableValues();
                     try {
                         const res = await fetch('/settings', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 200) {
@@ -300,6 +319,7 @@
                             this.applyMode = ''; this.applyCommand = '';
                             this.clearedKeys = {};
                             this.markBaseline(submitted);
+                            await this.rebaseline(sent, submitted);
                         } else if (res.status === 422) {
                             this.fieldErrors = data.field_errors || {};
                             this.status = 'Fix the highlighted fields.';
@@ -316,11 +336,12 @@
                 async applyAndRestart() {
                     this.busy = true; this.status = 'Applying…'; this.fieldErrors = {};
                     const submitted = JSON.parse(JSON.stringify(this.values));
+                    const sent = this.editableValues();
                     try {
                         const res = await fetch('/settings/apply', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 422) {
@@ -346,7 +367,9 @@
                             this.banner = 'Restarting…';
                             this.status = 'Waiting for the proxy to come back…';
                             await this.pollHealth();
+                            await this.rebaseline(sent, submitted);
                         } else if (data.mode === 'docker') {
+                            await this.rebaseline(sent, submitted);
                             this.applyCommand = data.command || '';
                             this.banner = 'Saved. To apply, run the command on the host:';
                             this.status = '';
