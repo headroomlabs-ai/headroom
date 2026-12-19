@@ -1973,7 +1973,7 @@ class StreamingMixin:
             # A withheld retrieval needs the round rebuilt for its continuation.
             retrieval_tracking = serve_ccr_retrieval
             retrieval_filter: RetrievalStreamFilter | None = (
-                retrieval_filter_for(stream_state["sse_dialect"])
+                retrieval_filter_for(stream_state["sse_dialect"], model)
                 if serve_retrieval_other_dialect
                 else None
             )
