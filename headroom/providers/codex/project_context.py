@@ -80,12 +80,20 @@ class CodexProjectContextResolver:
 
         explicit_cwd = self._header(headers, "x-headroom-cwd")
         if explicit_cwd:
-            return self._explicit_cwd_result(
+            explicit_result = self._explicit_cwd_result(
                 explicit_cwd,
                 headers=headers,
                 source="x-headroom-cwd",
                 pinned_cwd=pinned_cwd,
             )
+            # An unusable client cwd is not an authoritative project. Let the
+            # configured root or exact turn metadata identify it instead. A
+            # usable cwd that mismatches the pinned project still fails closed.
+            if (
+                explicit_result.project_key is not None
+                or explicit_result.reason != "explicit_override"
+            ):
+                return explicit_result
 
         if project_root_override:
             return self._explicit_cwd_result(
