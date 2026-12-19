@@ -563,7 +563,9 @@ def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> s
     if existing is not None and existing.strip():
         return None
     default = (
-        _TOOL_SEARCH_FOUNDRY_DEFAULT if env.get("CLAUDE_CODE_USE_FOUNDRY") else _TOOL_SEARCH_DEFAULT
+        _TOOL_SEARCH_FOUNDRY_DEFAULT
+        if _is_env_truthy(env.get("CLAUDE_CODE_USE_FOUNDRY", ""))
+        else _TOOL_SEARCH_DEFAULT
     )
     env[_TOOL_SEARCH_ENV] = default
     return default
@@ -6712,7 +6714,9 @@ def claude(
         # than the full ANTHROPIC_FOUNDRY_BASE_URL.  When the URL is absent we derive
         # it from the resource name so the proxy has an upstream to forward to.
         foundry_upstream = None
-        if os.environ.get("CLAUDE_CODE_USE_FOUNDRY") and not bedrock_on:
+        # Claude Code reads these flags like CLAUDE_CODE_USE_BEDROCK: "0" or
+        # "false" leaves the mode off, and the session goes to ANTHROPIC_BASE_URL.
+        if _is_env_truthy(os.environ.get("CLAUDE_CODE_USE_FOUNDRY", "")) and not bedrock_on:
             foundry_upstream = os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
             if not foundry_upstream:
                 resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE", "").strip()
@@ -6727,7 +6731,7 @@ def claude(
         # real regional Vertex host (derived per-request from the path's
         # location) using Claude Code's own ADC token — no API key, no creds held
         # by Headroom. This is the turnkey Vertex compression path.
-        use_vertex = bool(os.environ.get("CLAUDE_CODE_USE_VERTEX")) and not bedrock_on
+        use_vertex = _is_env_truthy(os.environ.get("CLAUDE_CODE_USE_VERTEX", "")) and not bedrock_on
         proxy_url = _claude_proxy_base_url(port)
         vertex_upstream = _vertex_target_api_url_from_claude_env(proxy_url) if use_vertex else None
 

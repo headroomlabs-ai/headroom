@@ -984,3 +984,31 @@ def test_wrap_claude_bedrock_credential_cleared_by_settings_still_gets_the_place
     assert "ANTHROPIC_API_KEY" not in sees
     assert "ANTHROPIC_API_KEY" not in captured["child_env"]
     _assert_routed_override(captured, placeholder=True)
+
+
+@pytest.mark.parametrize(
+    "mode_env",
+    [
+        {"CLAUDE_CODE_USE_VERTEX": "0"},
+        {"CLAUDE_CODE_USE_VERTEX": "false"},
+        {"CLAUDE_CODE_USE_FOUNDRY": "0", "ANTHROPIC_FOUNDRY_RESOURCE": "my-resource"},
+    ],
+)
+def test_wrap_claude_cloud_flag_set_off_routes_through_anthropic_base_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, mode_env: dict[str, str]
+) -> None:
+    # Claude Code treats "0"/"false" as off and sends the session to
+    # ANTHROPIC_BASE_URL, so that is where the proxy must be.
+    captured, _output = _invoke_wrap_claude(runner, monkeypatch, env=mode_env)
+
+    child_env = captured["child_env"]
+    assert child_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    assert "ANTHROPIC_VERTEX_BASE_URL" not in child_env
+    assert "ANTHROPIC_FOUNDRY_BASE_URL" not in child_env
+    assert captured["ensure_kwargs"]["anthropic_api_url"] is None
+
+
+def test_foundry_flag_set_off_keeps_the_default_tool_search_mode() -> None:
+    env = {"CLAUDE_CODE_USE_FOUNDRY": "0"}
+
+    assert wrap_mod._configure_tool_search_env(env, None) == wrap_mod._TOOL_SEARCH_DEFAULT
