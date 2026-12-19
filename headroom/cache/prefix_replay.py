@@ -236,10 +236,17 @@ def _restore_cache_control(client: dict[str, Any], out: dict[str, Any]) -> dict[
         if "cache_control" in cb:
             ob["cache_control"] = cb["cache_control"]
         c_inner, o_inner = cb.get("content"), ob.get("content")
-        if isinstance(c_inner, list) and isinstance(o_inner, list):
-            for ci, oi in zip(c_inner, o_inner):
-                if isinstance(ci, dict) and isinstance(oi, dict) and "cache_control" in ci:
-                    oi["cache_control"] = ci["cache_control"]
+        if not isinstance(c_inner, list):
+            continue
+        for j, ci in enumerate(c_inner):
+            if not isinstance(ci, dict) or "cache_control" not in ci:
+                continue
+            # A sub-block that compression folded away hands its marker to the
+            # last surviving sub-block, or to the block when none is left.
+            oi = o_inner[j] if isinstance(o_inner, list) and j < len(o_inner) else None
+            if not isinstance(oi, dict) and isinstance(o_inner, list) and o_inner:
+                oi = o_inner[-1]
+            (oi if isinstance(oi, dict) else ob)["cache_control"] = ci["cache_control"]
     return out
 
 

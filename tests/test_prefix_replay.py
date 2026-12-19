@@ -120,6 +120,42 @@ def test_client_marker_survives_when_compression_merges_blocks():
     assert final[1]["cache_control"] == {"type": "ephemeral"}
 
 
+@pytest.mark.parametrize("folded", ["one block", "string"])
+def test_client_marker_survives_when_compression_folds_tool_result_sub_blocks(folded):
+    # A tool_result with two text sub-blocks, the second marked: compression
+    # folds them into one, and the breakpoint must stay on what is left.
+    def fold(messages, frozen):
+        out = []
+        for i, m in enumerate(messages):
+            if i >= frozen and isinstance(m["content"], list):
+                inner = [{"type": "text", "text": "folded"}] if folded == "one block" else "folded"
+                m = {**m, "content": [{**m["content"][0], "content": inner}]}
+            out.append(m)
+        return out, None
+
+    marker = {"type": "ephemeral"}
+    result = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "text", "text": "first half"},
+                    {"type": "text", "text": "second half", "cache_control": marker},
+                ],
+            }
+        ],
+    }
+    final, _ = replay_compress([{"role": "user", "content": "go"}, result], fold, memo=None)
+    block = final[1]["content"][0]
+    if folded == "one block":
+        assert block["content"] == [{"type": "text", "text": "folded", "cache_control": marker}]
+    else:
+        assert block["content"] == "folded"
+        assert block["cache_control"] == marker
+
+
 @pytest.mark.parametrize(
     "shortened",
     ["[3 lines. Retrieve original: hash=abc]", f"[3 lines. Read full output: /ccr/{'a' * 64}.txt]"],
