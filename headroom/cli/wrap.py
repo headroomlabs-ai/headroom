@@ -6502,19 +6502,39 @@ def _is_wrap_owned_loopback_url(url: str, *, port: int, source: str, wrap_source
     return parsed_port == port or source == wrap_source
 
 
+def _recorded_wrap_original(settings_path: Path, key: str) -> tuple[bool, str | None]:
+    """The pre-wrap value of ``key`` that wrap recorded, if it recorded one.
+
+    The owner record carries the true original across concurrent sessions; the
+    single-writer marker's ``previous`` is the fallback (#3205). ``None`` as the
+    value means the key was absent before wrap wrote it.
+    """
+    entry = _read_wrap_owners(settings_path).get(key)
+    if isinstance(entry, dict) and "original" in entry:
+        return True, entry["original"]
+    marker = _read_wrap_marker(settings_path)
+    if marker is not None and marker.get("key") == key and "previous" in marker:
+        return True, marker["previous"]
+    return False, None
+
+
 def _foundry_upstream_from_claude_env(
     claude_env_layers: Sequence[tuple[str, Mapping[str, object]]],
     *,
     port: int,
     wrap_settings_source: str,
+    wrap_original: tuple[bool, str | None] = (False, None),
 ) -> str | None:
     """The Foundry endpoint Claude Code would use, for the proxy to forward to.
 
     Read from the same layers as ``CLAUDE_CODE_USE_FOUNDRY`` (shell and Claude
     settings): ``ANTHROPIC_FOUNDRY_BASE_URL``, else the URL derived from
-    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is dropped from
-    its layer before the overlay, so the proxy never forwards to itself and a
-    lower-precedence gateway it was hiding (say, one in the shell) still wins.
+    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is never the
+    upstream. In the settings file wrap writes, it stands in for the value wrap
+    recorded before writing (``wrap_original``), so an original gateway, or an
+    original empty value that clears lower layers, is honoured before crash
+    recovery restores it. Otherwise the URL is dropped from its layer, so a
+    lower-precedence gateway it was hiding still wins.
     """
     key = "ANTHROPIC_FOUNDRY_BASE_URL"
     layers = []
@@ -6524,6 +6544,16 @@ def _foundry_upstream_from_claude_env(
             url, port=port, source=source, wrap_source=wrap_settings_source
         ):
             values = {k: v for k, v in values.items() if k != key}
+            recorded, original = wrap_original
+            if (
+                source == wrap_settings_source
+                and recorded
+                and isinstance(original, str)
+                and not _is_wrap_owned_loopback_url(
+                    original.strip(), port=port, source=source, wrap_source=wrap_settings_source
+                )
+            ):
+                values[key] = original
         layers.append((source, values))
     claude_env = claude_effective_env(*layers)
     url = claude_env.get(key, ("", ""))[0]
@@ -6771,7 +6801,12 @@ def claude(
         foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
         if foundry_on and not bedrock_on:
             foundry_upstream = _foundry_upstream_from_claude_env(
-                _claude_env_sources, port=port, wrap_settings_source=str(_wrap_settings_path)
+                _claude_env_sources,
+                port=port,
+                wrap_settings_source=str(_wrap_settings_path),
+                wrap_original=_recorded_wrap_original(
+                    _wrap_settings_path, "ANTHROPIC_FOUNDRY_BASE_URL"
+                ),
             )
 
         # Detect Vertex mode: with CLAUDE_CODE_USE_VERTEX=1, Claude Code IGNORES

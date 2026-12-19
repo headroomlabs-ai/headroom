@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,7 @@ def _invoke_wrap_claude(
     env: dict[str, str],
     extra_args: tuple[str, ...] = (),
     actual_port: int | None = None,
+    setup: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], str]:
     captured: dict[str, Any] = {}
 
@@ -120,6 +122,8 @@ def _invoke_wrap_claude(
     # above a run from the repo root would poison the real repo settings with a
     # "/usr/bin/claude wrap selfheal" hook.
     with runner.isolated_filesystem():
+        if setup is not None:
+            setup()
         result = runner.invoke(
             main,
             [
@@ -1083,6 +1087,57 @@ def test_wrap_claude_foundry_skips_its_own_stale_loopback_url(
     captured, _output = _invoke_wrap_claude(runner, monkeypatch, env={})
 
     assert captured["ensure_kwargs"]["anthropic_api_url"] == wrap_mod._foundry_upstream_url("prod")
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        ("https://project.example/anthropic", "https://project.example/anthropic"),
+        ("", None),  # an explicitly empty original clears the shell gateway
+    ],
+)
+def test_wrap_claude_foundry_crashed_wrap_uses_the_recorded_original(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    original: str,
+    expected: str | None,
+) -> None:
+    # A crashed --project-settings wrap leaves its local URL, its owner record and
+    # its marker. The upstream must be the value it recorded before writing, not
+    # whatever the shell has underneath.
+    _bedrock_settings(monkeypatch, tmp_path)
+    write_base_url = wrap_mod._write_claude_wrap_base_url
+
+    def crashed_wrap() -> None:
+        settings = Path.cwd() / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(
+            json.dumps({"env": {"ANTHROPIC_FOUNDRY_BASE_URL": original}}), encoding="utf-8"
+        )
+        write_base_url(
+            wrap_mod._foundry_proxy_url("http://127.0.0.1:8787"),
+            foundry_mode=True,
+            settings_path=settings,
+            port=8787,
+        )
+        assert wrap_mod._read_wrap_marker(settings)["previous"] == original
+
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env={
+            "CLAUDE_CODE_USE_FOUNDRY": "1",
+            "ANTHROPIC_FOUNDRY_BASE_URL": "https://gateway.example/anthropic",
+            "ANTHROPIC_FOUNDRY_RESOURCE": "prod",
+        },
+        extra_args=("--project-settings",),
+        setup=crashed_wrap,
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == (
+        expected or wrap_mod._foundry_upstream_url("prod")
+    )
 
 
 def test_foundry_upstream_skips_a_loopback_url_in_the_wrap_settings_file() -> None:
