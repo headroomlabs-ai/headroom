@@ -172,6 +172,7 @@ async def _run_ws_session(
     headers: dict[str, str] | None = None,
     fallback_usage: tuple[int, int, int, int, int, bool] | None = None,
     router_only: bool = False,
+    scope: dict[str, Any] | None = None,
 ) -> list[Any]:
     """Run one session through ``handle_openai_responses_ws``. Like Codex,
     each frame waits for the previous frame's events, except a frame whose
@@ -239,6 +240,8 @@ async def _run_ws_session(
         connect_error=RuntimeError("HTTP 500") if fallback_usage else None,
     )
     client = _Client(frames=frames, headers=headers) if headers else _Client(frames=frames)
+    if scope is not None:
+        client.scope = scope
     # Swap only the websockets entry: restoring the whole of sys.modules undoes
     # lazy imports made meanwhile and breaks later tests in the same process.
     with pytest.MonkeyPatch.context() as mp:
@@ -1392,3 +1395,47 @@ async def test_a_retry_after_a_rejected_frame_is_priced_as_history(
     assert rows[1][2] == 0.008192
     m = handler.metrics
     assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (4_096, 2_048)
+
+
+@pytest.mark.asyncio
+async def test_scope_savings_ride_with_the_frame_whose_response_ends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """Main's ``drain_scope_savings`` (what an extension recorded on the
+    socket) reaches the per-frame outcome: the row recorded while frame 1 was
+    sent is on frame 1's outcome, frame 2's on frame 2's, each once, beside the
+    frame's own conversation figures."""
+    from headroom.proxy.savings_attribution import from_tags, record_scope_savings
+
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    scope: dict[str, Any] = {"type": "websocket"}
+    sent: list[str] = []
+
+    def observe(url: str, headers: dict[str, str], payload: str) -> None:
+        sent.append(payload)
+        record_scope_savings(scope, f"keepalive_{len(sent)}", usd=float(len(sent)))
+
+    handler.ws_upstream_observers = [observe]
+    outcomes: list[Any] = []
+    real = handler._record_request_outcome
+
+    async def capture(outcome: Any) -> None:
+        outcomes.append(outcome)
+        await real(outcome)
+
+    handler._record_request_outcome = capture
+
+    await _run_ws_session(
+        handler,
+        [_create(_ONE_BIG, thread_id="tX"), _create(_TWO_BIG, thread_id="tX")],
+        [_completed(1, 0, 3_072), _completed(2, 1_024, 2_048)],
+        scope=scope,
+    )
+
+    assert [outcome.conversation_tokens_saved for outcome in outcomes] == [1_024, 2_048]
+    assert [
+        [row["source"] for row in from_tags(o.tags) if row["source"].startswith("keepalive")]
+        for o in outcomes
+    ] == [["keepalive_1"], ["keepalive_2"]]
+    assert scope["state"]["headroom_savings_attribution"] == []
+    assert [_row(e)[:2] for e in _rows(ledger)] == [(1_024, 0), (2_048, 1_024)]
