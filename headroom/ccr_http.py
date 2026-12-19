@@ -20,6 +20,25 @@ from headroom.paths import persistence_allowed, workspace_dir
 
 _owner: ContextVar[str | None] = ContextVar("ccr_gateway_owner", default=None)
 _HANDLE = re.compile(r"[a-f0-9]{64}\.(?:json|txt)")
+# Any hash-keyed retrieval reference a compressor can emit: `<<ccr:HASH...>>`,
+# "Retrieve more|original|full diff: hash=", "[diff_noise CCR: hash=",
+# "[N lines compressed. hash=". Deliberately broad: none of them is
+# retrievable over HTTP; only the gateway URL the renderer writes is.
+_LEGACY_REFERENCE = re.compile(r"(?:<<ccr:|\bhash=)([a-fA-F0-9]{12,64})(?![a-fA-F0-9])")
+
+
+def legacy_references(value: Any) -> set[str]:
+    """The hash-keyed retrieval references in a message tree, lowercased."""
+    found: set[str] = set()
+    if isinstance(value, str):
+        found.update(m.group(0).lower() for m in _LEGACY_REFERENCE.finditer(value))
+    elif isinstance(value, dict):
+        for child in value.values():
+            found |= legacy_references(child)
+    elif isinstance(value, list):
+        for child in value:
+            found |= legacy_references(child)
+    return found
 
 
 def request_owner(request: Any) -> str | None:

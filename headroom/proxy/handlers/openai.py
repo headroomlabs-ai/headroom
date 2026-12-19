@@ -12402,7 +12402,7 @@ class OpenAIHandlerMixin:
             # into a sidecar session's tracker or replay cache (the same
             # trick SessionTrackerStore uses for its synthetic lineage
             # keys). A plain "compress:" string prefix was spoofable.
-            from headroom.ccr_http import session_key
+            from headroom.ccr_http import legacy_references, session_key
 
             _session_key = session_key(session_id) if session_id else None
             if _session_key is not None and not _replay:
@@ -12657,6 +12657,7 @@ class OpenAIHandlerMixin:
                 _runner = _run_replay_turn
             else:
                 _runner = _run_session_turn if session_id else _run_stateless
+            _input_references = legacy_references(messages)
             # Offload the CPU-bound work to the bounded compression executor
             # (mirrors the request handlers above). Running it inline blocked
             # the single event loop on a large payload, so even GET /health
@@ -12789,11 +12790,13 @@ class OpenAIHandlerMixin:
             if (
                 mode == "ccr"
                 and getattr(self, "gateway_retrieval", None) is not None
-                and not _response_ccr_hashes(final_messages, [])
+                and not (legacy_references(final_messages) - _input_references)
             ):
-                # Every marker in these messages is a gateway URL: none is a legacy
-                # hash (the renderer leaves e.g. role "function" results as they
-                # are). The LiteLLM callback uses the result only when this is set.
+                # Every reference this compression added is a gateway URL: none is
+                # hash-keyed (the renderer leaves e.g. role "function" results and
+                # the diff compressor's "Retrieve full diff" as they are). Text the
+                # caller already sent is not ours. The LiteLLM callback uses the
+                # result only when this is set.
                 _payload["ccr_retrieval"] = "http"
             if _turn is not None:
                 # Tool definitions kept out of the context (deferral, a hook's

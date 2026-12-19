@@ -243,6 +243,60 @@ async def test_litellm_callback_never_uses_a_legacy_function_result_marker(gatew
         assert data["messages"][0]["content"] == output()
 
 
+def _large_diff() -> str:
+    hunks = []
+    for f in range(40):
+        body = "".join(f" ctx {f} {i}\n" for i in range(30))
+        hunks.append(
+            f"diff --git a/pkg/mod{f}.py b/pkg/mod{f}.py\n"
+            f"--- a/pkg/mod{f}.py\n+++ b/pkg/mod{f}.py\n"
+            f"@@ -1,32 +1,32 @@\n-old_value_{f} = 1\n+new_value_{f} = 2\n{body}"
+        )
+    return "".join(hunks)
+
+
+async def test_litellm_callback_never_uses_a_diff_retrieval_reference(gateway):
+    # The diff compressor emits its own "Retrieve full diff: hash=" reference,
+    # which the file renderer does not turn into a gateway URL. The sidecar must
+    # not advertise HTTP retrieval for it, and the callback must keep the original.
+    from types import SimpleNamespace
+
+    import httpx
+
+    from headroom.integrations.litellm_callback import HeadroomCallback
+
+    diff = _large_diff()
+    callback = HeadroomCallback(
+        sidecar_url="http://127.0.0.1", sidecar_token=AUTH["x-headroom-proxy-token"]
+    )
+    transport = httpx.ASGITransport(app=app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        callback._client = client
+        messages = [{"role": "tool", "tool_call_id": "c1", "content": diff}]
+        response = await client.post(
+            "/v1/compress",
+            headers=ALICE,
+            json={
+                "model": "gpt-4o",
+                "config": {"mode": "ccr", "protect_recent": 0},
+                "messages": messages,
+                "gateway": {},
+            },
+        )
+        body = response.json()
+        compressed = body["messages"][0]["content"]
+        assert "Retrieve full diff: hash=" in compressed, compressed[-300:]
+        assert "ccr_retrieval" not in body
+
+        data = {"model": "gpt-4o", "messages": [dict(m) for m in messages]}
+        await callback.async_pre_call_hook(
+            user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
+            data=data,
+            call_type="acompletion",
+        )
+        assert data["messages"][0]["content"] == diff
+
+
 def test_budget(gateway, monkeypatch):
     monkeypatch.setenv("HEADROOM_CCR_HTTP_MAX_BYTES", str(len(output().encode()) + 100))
     with TestClient(app()) as client:
