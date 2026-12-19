@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import heapq
 import json
+import os
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ..config import RequestMetrics
 from ..utils import format_timestamp, parse_timestamp
@@ -104,8 +105,20 @@ class JSONLStorage(Storage):
     def save(self, metrics: RequestMetrics) -> None:
         """Save request metrics."""
         data = self._metrics_to_dict(metrics)
-        with open(self.file_path, "a") as f:
-            f.write(json.dumps(data) + "\n")
+        record = json.dumps(data).encode("utf-8") + b"\n"
+        journal: BinaryIO
+        try:
+            journal = open(self.file_path, "a+b")
+        except PermissionError:
+            # Write-only journals support the original append, but no tail inspection.
+            journal = open(self.file_path, "ab")
+        with journal as f:
+            if f.readable() and f.seekable() and f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    # Keep an unfinished last line from swallowing this record.
+                    record = b"\n" + record
+            f.write(record)
 
     def get(self, request_id: str) -> RequestMetrics | None:
         """Get metrics by request ID.
