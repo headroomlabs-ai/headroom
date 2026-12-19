@@ -987,6 +987,36 @@ def test_load_xls_renders_a_time_only_cell_as_a_time(tmp_path) -> None:
     assert load_spreadsheet(xls_path)["Data"].splitlines()[1] == "12:00:00"
 
 
+@pytest.mark.parametrize("mac_dates,day", [(False, 45292), (True, 43830)])
+def test_load_xls_keeps_milliseconds_before_midnight(tmp_path, mac_dates, day) -> None:
+    xlwt = pytest.importorskip("xlwt")
+    pytest.importorskip("xlrd")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    from headroom.transforms.spreadsheet_ingest import load_spreadsheet
+
+    # Write the serial directly: xlwt drops microseconds when given a datetime.
+    late = (86400 - 0.125) / 86400
+    legacy = xlwt.Workbook()
+    legacy.set_dates_1904(mac_dates)
+    sheet = legacy.add_sheet("Data")
+    sheet.write(0, 0, day + late, xlwt.easyxf(num_format_str="yyyy-mm-dd hh:mm:ss.000"))
+    sheet.write(0, 1, late, xlwt.easyxf(num_format_str="hh:mm:ss.000"))
+    legacy.save(tmp_path / "legacy.xls")
+
+    modern = openpyxl.Workbook()
+    if mac_dates:
+        modern.epoch = openpyxl.utils.datetime.CALENDAR_MAC_1904
+    modern.active.append(
+        [datetime.datetime(2024, 1, 1, 23, 59, 59, 875000), datetime.time(23, 59, 59, 875000)]
+    )
+    modern.save(tmp_path / "modern.xlsx")
+
+    text = load_spreadsheet(tmp_path / "legacy.xls")["Data"]
+    assert text == load_spreadsheet(tmp_path / "modern.xlsx")["Sheet"]
+    assert text == "2024-01-01 23:59:59.875000,23:59:59.875000"
+
+
 def test_load_xls_and_xlsx_agree_above_the_exact_integer_range(tmp_path) -> None:
     """A double cannot hold consecutive integers past 2**53.
 
@@ -1128,6 +1158,15 @@ class _StubXlsCell:
     def __init__(self, ctype: int, value: object) -> None:
         self.ctype = ctype
         self.value = value
+
+
+@pytest.mark.parametrize("value", [-0.25, 1.0, 60.5, 2958466.0])
+def test_xls_cell_keeps_invalid_or_ambiguous_date_serials(value: float) -> None:
+    xlrd = pytest.importorskip("xlrd")
+
+    from headroom.transforms.spreadsheet_ingest import _xls_cell
+
+    assert _xls_cell(_StubXlsCell(xlrd.XL_CELL_DATE, value), 0) == value
 
 
 @pytest.mark.parametrize("value", [12.0, 1e15, float(2**53 - 1), float(2**53), float(-(2**53))])
