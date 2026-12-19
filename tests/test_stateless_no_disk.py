@@ -162,6 +162,27 @@ def test_stateless_turn_writes_nothing_to_the_workspace(workspace):
     assert isinstance(cs.get_compression_store()._backend, InMemoryBackend)
 
 
+def test_stateless_proxy_takes_no_worker_lock_without_the_reconciler(workspace, monkeypatch):
+    """The worker-owner lock only elects the cc-switch reconciler (#5330).
+
+    It is released and removed on shutdown, so the end-to-end snapshot above
+    cannot see it; check while the app is running.
+    """
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.delenv("HEADROOM_CC_SWITCH_RECONCILE", raising=False)
+    config = ProxyConfig(
+        stateless=True,
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+    lock = paths.beacon_lock_path(config.port)
+    with TestClient(create_app(config), base_url="http://127.0.0.1"):
+        assert not lock.exists(), f"stateless proxy wrote {lock}"
+
+
 def test_stateful_turn_does_write_the_ccr_store(workspace):
     """Control: the same turn without --stateless persists, so the assertion above is live."""
     _run_turn(stateless=False)
