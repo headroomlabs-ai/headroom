@@ -1737,11 +1737,19 @@ def _claim_wrap_key(
     observe was not the pre-wrap one. Without that, a second wrap session
     captures the *first session's* proxy URL as the value to restore, and puts
     a dead proxy back into the file on exit (#3205).
+
+    With no live owner left, the record still holds when the settings value is
+    the URL it says wrap last wrote: every session that wrote it is gone, but
+    the value is wrap's, not the user's, so the recorded original stands.
     """
     owners = _read_wrap_owners(settings_path)
     entry = owners.get(key)
     live = _live_holders(entry)
-    inherited = bool(live) and isinstance(entry, dict) and "original" in entry
+    inherited = (
+        isinstance(entry, dict)
+        and "original" in entry
+        and (bool(live) or _is_recorded_wrap_write(entry, current_value))
+    )
     original = entry.get("original") if inherited and isinstance(entry, dict) else current_value
     me = _self_holder(port)
     me["inherited"] = inherited
@@ -1753,6 +1761,18 @@ def _claim_wrap_key(
         # it when that session exits while a sibling still runs.
         owners[key]["written"] = written
     _write_wrap_owners(settings_path, owners)
+
+
+def _is_recorded_wrap_write(entry: object, value: str | None) -> bool:
+    """Whether ``value`` is the URL the owner record says wrap last wrote.
+
+    Records from before ``written`` was stored never match, so for them only the
+    marker's port identifies a wrap URL, as before.
+    """
+    if not isinstance(entry, dict) or value is None:
+        return False
+    written = entry.get("written")
+    return isinstance(written, str) and value == written
 
 
 class _KeyRelease(NamedTuple):
@@ -1964,13 +1984,26 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
             return None
         env_settings = settings.get("env") if isinstance(settings, dict) else None
         current_url = env_settings.get(key) if isinstance(env_settings, dict) else None
-        if current_url != expected_url:
-            # The user (or a newer session) has replaced the crashed writer's URL.
-            # Retire its stale marker without changing the current settings.
-            if _read_wrap_marker(settings_path) == marker:
-                _clear_wrap_marker(settings_path, key=key)
-            return None
         previous = marker.get("previous")
+        if current_url != expected_url:
+            # A sibling that exited while this marker's writer still ran can
+            # leave its own URL in the file. The owner record says wrap wrote
+            # it, so with no owner left it is restored like the marker's own.
+            entry = _read_wrap_owners(settings_path).get(key)
+            if (
+                _is_recorded_wrap_write(entry, current_url)
+                and not _live_holders(entry)
+                and isinstance(entry, dict)
+                and "original" in entry
+            ):
+                previous = entry["original"]
+            else:
+                # The user (or a newer session) has replaced the crashed
+                # writer's URL. Retire its stale marker without changing the
+                # current settings.
+                if _read_wrap_marker(settings_path) == marker:
+                    _clear_wrap_marker(settings_path, key=key)
+                return None
         click.echo(
             f"headroom: clearing stale {key} left by crashed wrap session (pid {marker.get('pid')})",
             err=True,

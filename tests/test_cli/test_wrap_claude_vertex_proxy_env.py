@@ -1218,6 +1218,111 @@ def test_wrap_claude_foundry_skips_the_url_of_a_sibling_wrap_that_exited(
     assert captured["ensure_kwargs"]["anthropic_api_url"] == "https://project.example/anthropic"
 
 
+def test_wrap_claude_foundry_keeps_the_original_after_a_sibling_exits_and_the_owner_crashes(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Wraps on 8787 and 8788 share the key; 8788 exits, then 8787 crashes and
+    # leaves 8788's URL in the file. A third wrap on 8789 cleans up the stale
+    # marker and claims the key, then crashes too. The project gateway must
+    # still be the recorded original, so a fourth wrap selects it rather than a
+    # stopped proxy.
+    _bedrock_settings(monkeypatch, tmp_path)
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    gateway = "https://project.example/anthropic"
+    real_pid = os.getpid()
+    pid = [real_pid]
+    alive = {real_pid}
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+
+    def write_as(owner: int, port: int, settings: Path) -> None:
+        pid[0] = owner
+        alive.add(owner)
+        _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+            wrap_mod._foundry_proxy_url(f"http://127.0.0.1:{port}"),
+            foundry_mode=True,
+            settings_path=settings,
+            port=port,
+        )
+
+    def owner_crashed_after_sibling_exit() -> None:
+        settings = Path.cwd() / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"env": {key: gateway}}), encoding="utf-8")
+        write_as(1111, 8787, settings)
+        write_as(2222, 8788, settings)
+        release = wrap_mod._release_wrap_key(settings, key)
+        wrap_mod._rehome_wrap_marker(
+            settings, key=key, survivor=release.survivor, original=release.original
+        )
+        alive.discard(2222)
+        alive.discard(1111)  # 8787 crashes without cleaning up
+
+        pid[0] = 3333
+        alive.add(3333)
+        wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key)
+        write_as(3333, 8789, settings)
+        alive.discard(3333)  # the third wrap crashes too
+
+        assert wrap_mod._read_wrap_owners(settings)[key]["original"] == gateway
+        pid[0] = real_pid
+
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env=_FOUNDRY_SHELL_GATEWAY_ENV,
+        extra_args=("--project-settings",),
+        actual_port=8790,
+        setup=owner_crashed_after_sibling_exit,
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == gateway
+
+
+def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The record's original only stands while the file still holds the URL wrap
+    # wrote. A value the user put there afterwards becomes the new original.
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    settings = tmp_path / ".claude" / "settings.local.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps({"env": {key: "https://project.example/anthropic"}}), encoding="utf-8"
+    )
+    pid = [1111]
+    alive = {1111}
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+    _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+        wrap_mod._foundry_proxy_url("http://127.0.0.1:8787"),
+        foundry_mode=True,
+        settings_path=settings,
+        port=8787,
+    )
+    alive.discard(1111)
+    settings.write_text(
+        json.dumps({"env": {key: "https://user-edit.example/anthropic"}}), encoding="utf-8"
+    )
+
+    pid[0] = 2222
+    alive.add(2222)
+    wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key)
+    _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+        wrap_mod._foundry_proxy_url("http://127.0.0.1:8788"),
+        foundry_mode=True,
+        settings_path=settings,
+        port=8788,
+    )
+
+    assert (
+        wrap_mod._read_wrap_owners(settings)[key]["original"]
+        == "https://user-edit.example/anthropic"
+    )
+
+
 def test_foundry_upstream_skips_a_loopback_url_in_the_wrap_settings_file() -> None:
     layers = [
         ("shell environment", {"ANTHROPIC_FOUNDRY_RESOURCE": "prod"}),
