@@ -617,6 +617,8 @@ class LocalBackend:
 
         Raises:
             ValueError: If the memory is not found.
+            MemoryVersionConflictError: If the requested version already has a successor.
+                Reload the latest version before retrying the edit.
         """
         # Note: reason is accepted for protocol compliance but not yet stored.
         _ = reason

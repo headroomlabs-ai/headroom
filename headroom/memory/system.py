@@ -155,6 +155,8 @@ class MemoryBackend(Protocol):
 
         Raises:
             ValueError: If memory not found.
+            MemoryVersionConflictError: If the backend detects a superseded version.
+                Read the current version and retry with its ID.
         """
         ...
 

@@ -559,7 +559,9 @@ class HierarchicalMemory:
             The new Memory that supersedes the old one.
 
         Raises:
-            ValueError: If old memory not found.
+            ValueError: If the old memory is missing.
+            MemoryVersionConflictError: If the store detects that the old memory already has
+                a successor. Reload the latest version before retrying the edit.
 
         Example:
             # User's preference changed
