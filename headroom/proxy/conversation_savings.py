@@ -164,7 +164,7 @@ class ConversationSavings:
         conversation_key: str | None,
         cumulative: int | None,
         baseline: int | None = None,
-        hold: bool = False,
+        floor: int = 0,
     ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
@@ -177,19 +177,22 @@ class ConversationSavings:
         ``baseline`` is the total the conversation is left at, when that is not
         ``cumulative``: a response that ends out of send order counts its own
         removals against the old baseline but must not move it away from a
-        newer transcript's total. With ``hold`` the baseline does not fall
-        below what it was, and takes this request's total: older requests are
-        still awaiting their response, and are compared with what has been
-        credited so far when they end.
+        newer transcript's total.
+
+        ``floor`` is the credit the request was sent against
+        (:meth:`credit` when it went out), for a response that ends after a
+        newer, shorter one lowered the baseline: its removals are counted
+        against that credit, not the lowered baseline. It is the request's
+        own, so it never reaches a request sent later.
         """
         if not conversation_key or cumulative is None:
             return None
 
         total = max(0, int(cumulative))
         with self._lock:
-            previous = self._seen.get(conversation_key, 0)
+            previous = max(self._seen.get(conversation_key, 0), int(floor))
             left = total if baseline is None else max(0, int(baseline))
-            self._seen[conversation_key] = max(left, previous, total) if hold else left
+            self._seen[conversation_key] = left
             self._seen.move_to_end(conversation_key)
             while len(self._seen) > self._max:
                 self._seen.popitem(last=False)
@@ -199,6 +202,11 @@ class ConversationSavings:
         # for the first time, and the next turn counts from the lower base
         # rather than waiting for the old high-water mark to be re-reached.
         return max(0, total - previous)
+
+    def credit(self, conversation_key: str | None) -> int:
+        """The conversation's baseline now: what a request sent now is compared with."""
+        with self._lock:
+            return self._seen.get(conversation_key, 0) if conversation_key else 0
 
 
 _default = ConversationSavings()

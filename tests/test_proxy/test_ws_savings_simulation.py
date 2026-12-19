@@ -1,19 +1,25 @@
 """Every order a Responses WebSocket session can send and end its frames in.
 
-``_WsTurnMeasures`` hands each completion a record (cap, baseline, hold) and
-``ConversationSavings.novel`` prices it, exactly as ``handle_openai_responses_ws``
+``_WsTurnMeasures`` hands each completion a record (cap, baseline, floor, parts)
+and ``ConversationSavings.novel`` prices it, as ``handle_openai_responses_ws``
 and ``emit_request_outcome`` do. Rather than one test per ordering found in
-review, this drives random schedules of 2-4 frames over one or two
-conversations (warm or cold start, totals that grow, repeat or compact) through
-sends, responses created, completed with usage, ended without it, rejected, and
-errored after their response was created, in every interleaving the protocol
-allows, and checks what the ledger ends up with:
+review, this drives random schedules of 2-5 frames over one to three
+conversations (warm or cold start; totals that grow, repeat or compact; frames
+that are keyed, unchanged incremental ones with no conversation, or rewritten
+with no key) through sends, responses created, completed with usage, ended
+without it, rejected, and errored after their response was created, in every
+interleaving the protocol allows. Some schedules close the socket with frames
+outstanding and go on with a fresh ``_WsTurnMeasures`` over the same
+``ConversationSavings``, as a reconnect does. They check what the ledger ends
+up with:
 
-1. no credit is lost: the fresh total is at least the highest total booked
-   less the starting baseline;
-2. no credit is booked twice: the fresh total is at most the same sum taken in
-   send order, one frame at a time;
-3. the baseline ends between the newest booked frame's total and the highest;
+1. no credit is lost: a conversation's fresh total is at least the highest
+   total booked less the starting baseline;
+2. no credit is booked twice: it is at most the same sum taken in send order,
+   one frame at a time (so a retry after an unkeyed record books nothing new);
+3. the baseline ends where the last record of the conversation left it: the
+   newest-sent frame that had ended, or the highest deferred total it booked;
+   nothing held for a frame a closed socket never answered;
 4. a transcript that only grows books each removed token once, in any order;
 5. frames that never overlap and never fail book exactly the send-order figures,
    so a later compaction still counts as fresh.
@@ -23,18 +29,20 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
+from typing import Any
 
 from headroom.proxy.conversation_savings import ConversationSavings
 from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
 
-_SCHEDULES = 6_000
+_SCHEDULES = 8_000
 
 
 @dataclass
 class _Spec:
-    conv: str
+    conv: str | None  # None: the frame names no conversation
     total: int
     end: str  # complete | incomplete | reject | error
+    kind: str = "keyed"  # keyed | unchanged | unkeyed
     resolved_at: int = -1  # step at which the frame was resolved
     booked: bool = False
 
@@ -42,36 +50,37 @@ class _Spec:
 @dataclass
 class _Run:
     ledger: ConversationSavings = field(default_factory=ConversationSavings)
-    # (conversation, cap, fresh, replayed) per record
-    records: list[tuple[str, int, int, int]] = field(default_factory=list)
-    last_record: dict[str, int] = field(default_factory=dict)  # conv -> step of its last record
+    fresh: dict[str, int] = field(default_factory=dict)  # conversation -> fresh tokens
+    records: dict[str, list[int]] = field(default_factory=dict)  # conversation -> steps
+    closes: list[int] = field(default_factory=list)  # steps at which the socket closed
+    left: dict[str, int] = field(default_factory=dict)  # baseline each record left
 
 
-def _schedule(rng: random.Random) -> tuple[list[_Spec], dict[str, int], list[tuple[str, int]]]:
-    n = rng.randint(2, 4)
-    convs = ["a", "b"][: rng.randint(1, 2)]
-    specs = [
-        _Spec(
-            rng.choice(convs),
-            rng.choice([1_024, 2_048, 2_048, 3_072]),
-            rng.choice(["complete", "complete", "complete", "incomplete", "reject", "error"]),
-        )
-        for _ in range(n)
-    ]
-    start = {c: rng.choice([0, 0, 2_048]) for c in convs}
-    # A random interleaving of each frame's steps, in the order the protocol allows.
-    sent = 0
-    done: set[int] = set()
-    made: set[int] = set()  # frames whose response was created, or that were rejected
+def _frame(spec: _Spec) -> _WsFrame:
+    if spec.kind == "unchanged":
+        return _WsFrame()  # nothing rewritten: it names no conversation
+    if spec.kind == "unkeyed":
+        return _WsFrame(saved=spec.total, conversation=(None, 0))
+    return _WsFrame(saved=spec.total, conversation=(spec.conv, spec.total))
+
+
+def _phase(
+    rng: random.Random, specs: list[_Spec], first: int, close: bool
+) -> list[tuple[str, int]]:
+    """A random interleaving of ``specs[first:]``'s steps in the order the
+    protocol allows; with ``close`` it stops early, frames outstanding."""
+    n = len(specs)
+    sent, done, made = first, set(), set()  # made: response created, or rejected
     steps: list[tuple[str, int]] = []
-    while len(done) < n:
+    stop = rng.randint(1, 3 * (n - first)) if close else None
+    while len(done) < n - first and (stop is None or len(steps) < stop):
         options: list[tuple[str, int]] = []
         if sent < n:
             options.append(("send", sent))
-        for i in range(sent):
+        for i in range(first, sent):
             if i in done:
                 continue
-            oldest_unbound = all(j in made for j in range(i))
+            oldest_unbound = all(j in made for j in range(first, i))
             if i not in made and oldest_unbound:
                 options.append(("reject" if specs[i].end == "reject" else "created", i))
             elif i in made and specs[i].end != "reject":
@@ -86,19 +95,65 @@ def _schedule(rng: random.Random) -> tuple[list[_Spec], dict[str, int], list[tup
                 done.add(i)
         else:
             done.add(i)
+    return steps
+
+
+def _schedule(rng: random.Random) -> tuple[list[_Spec], dict[str, int], list[tuple[str, int]]]:
+    convs = ["a", "b", "c"][: rng.randint(1, 3)]
+    n = rng.randint(2, 5)
+    specs = [
+        _Spec(
+            rng.choice(convs),
+            rng.choice([1_024, 2_048, 2_048, 3_072]),
+            rng.choice(["complete", "complete", "complete", "incomplete", "reject", "error"]),
+            rng.choice(["keyed"] * 5 + ["unchanged", "unkeyed"]),
+        )
+        for _ in range(n)
+    ]
+    for spec in specs:
+        if spec.kind != "keyed":
+            spec.conv = None
+    start = {c: rng.choice([0, 0, 2_048]) for c in convs}
+    cut = rng.randint(1, n - 1) if rng.random() < 0.3 else n  # a reconnect splits here
+    steps = _phase(rng, specs[:cut], 0, close=cut < n)
+    if cut < n:
+        steps.append(("close", -1))
+        steps += _phase(rng, specs, cut, close=False)
     return specs, start, steps
 
 
+def _book(run: _Run, booking: _WsFrame, step: int) -> None:
+    """``emit_request_outcome``'s pricing of one record."""
+    if booking.conversation is not None and booking.conversation[0] is not None:
+        key, cap = booking.conversation
+        novel = run.ledger.novel(key, cap, booking.baseline, floor=booking.floor)
+        assert novel is not None
+        parts: list[Any] = [(key, novel)]
+        run.left[key] = run.ledger._seen[key]
+    else:
+        parts = []
+        for key, cap, baseline, floor, _saved in booking.parts:
+            parts.append((key, run.ledger.novel(key, cap, baseline, floor=floor)))
+            run.left[key] = run.ledger._seen[key]
+    for key, novel in parts:
+        run.fresh[key] = run.fresh.get(key, 0) + novel
+        run.records.setdefault(key, []).append(step)
+
+
 def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]]) -> _Run:
-    run, turns = _Run(), _WsTurnMeasures()
+    run = _Run()
     for conv, total in start.items():
         if total:
             run.ledger.novel(conv, total)
+    turns = _WsTurnMeasures(run.ledger)
     for step, (op, i) in enumerate(steps):
-        spec = specs[i]
-        rid = f"r{i}"
+        if op == "close":
+            turns = _WsTurnMeasures(run.ledger)  # a reconnect: nothing carries over
+            run.closes.append(step)
+            continue
+        spec, rid = specs[i], f"r{i}"
         if op == "send":
-            turns.sent(_WsFrame(saved=spec.total, conversation=(spec.conv, spec.total)))
+            turns.sent(_frame(spec))
         elif op == "created":
             turns.created(rid)
         elif op == "reject":
@@ -115,16 +170,22 @@ def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]
             turns.ended(rid, completed=True)
             spec.resolved_at = step
             booking = turns.take_completed()
-            assert booking is not None and booking.conversation is not None
-            key, cap = booking.conversation
-            novel = run.ledger.novel(key, cap, booking.baseline, hold=booking.hold)
-            assert novel is not None
-            replayed = max(0, min(booking.saved, cap) - novel)
-            run.records.append((key, cap, novel, replayed))
-            run.last_record[key] = step
+            assert booking is not None
+            _book(run, booking, step)
     for spec in specs:
-        # Booked: resolved before its conversation's last record (or is it).
-        spec.booked = spec.resolved_at <= run.last_record.get(spec.conv, -1)
+        # Booked: it completed, or a record of its conversation followed it on
+        # the same socket (a close drops what no record had taken).
+        spec.booked = (
+            spec.conv is not None
+            and spec.resolved_at >= 0
+            and (
+                spec.end == "complete"
+                or any(
+                    spec.resolved_at < r and not any(spec.resolved_at < c < r for c in run.closes)
+                    for r in run.records.get(spec.conv, [])
+                )
+            )
+        )
     return run
 
 
@@ -132,7 +193,7 @@ def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int
     run = _play(specs, start, steps)
     for conv, begin in start.items():
         booked = [s for s in specs if s.conv == conv and s.booked]
-        fresh = sum(f for c, _cap, f, _r in run.records if c == conv)
+        fresh = run.fresh.get(conv, 0)
         if not booked:
             continue
         peak = max(s.total for s in booked)
@@ -144,10 +205,17 @@ def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int
             return f"{conv}: lost credit, fresh {fresh} < {max(0, peak - begin)}"
         if fresh > max(chain, max(0, peak - begin)):
             return f"{conv}: booked twice, fresh {fresh} > send-order {chain}"
+        # The baseline the last record left: the newest-sent frame that had
+        # ended on its socket, or the highest deferred total it booked.
+        at = run.records[conv][-1]
+        opened = max([c for c in run.closes if c < at], default=-1)
+        before = max([r for r in run.records[conv] if opened < r < at], default=opened)
+        ended = [s for s in specs if s.conv == conv and opened < s.resolved_at <= at]
+        deferred = [s.total for s in ended if before < s.resolved_at < at]
+        expected = max([ended[-1].total, *deferred])
         left = run.ledger._seen.get(conv)
-        newest = booked[-1].total
-        if left is None or not newest <= left <= max(peak, begin):
-            return f"{conv}: baseline {left} outside [{newest}, {max(peak, begin)}]"
+        if left != expected:
+            return f"{conv}: baseline {left}, the last record left {expected}"
         totals = [begin, *(s.total for s in booked)]
         if all(a <= b for a, b in zip(totals, totals[1:], strict=False)) and (
             fresh != max(0, peak - begin) or left != max(peak, begin)
@@ -158,9 +226,10 @@ def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int
 
 def _sequential(rng: random.Random) -> list[str] | None:
     n = rng.randint(2, 5)
-    run, turns, previous = _Run(), _WsTurnMeasures(), rng.choice([0, 2_048])
+    ledger, previous = ConversationSavings(), rng.choice([0, 2_048])
+    turns = _WsTurnMeasures(ledger)
     if previous:
-        run.ledger.novel("c", previous)
+        ledger.novel("c", previous)
     for i in range(n):
         total = rng.choice([1_024, 2_048, 3_072])
         turns.sent(_WsFrame(saved=total, conversation=("c", total)))
@@ -169,10 +238,10 @@ def _sequential(rng: random.Random) -> list[str] | None:
         booking = turns.take_completed()
         assert booking is not None and booking.conversation is not None
         key, cap = booking.conversation
-        novel = run.ledger.novel(key, cap, booking.baseline, hold=booking.hold)
-        if (novel, run.ledger._seen["c"]) != (max(0, total - previous), total):
+        novel = ledger.novel(key, cap, booking.baseline, floor=booking.floor)
+        if (novel, ledger._seen["c"]) != (max(0, total - previous), total):
             return [
-                f"turn {i}: total {total} after {previous} booked {novel}, left {run.ledger._seen['c']}"
+                f"turn {i}: total {total} after {previous} booked {novel}, left {ledger._seen['c']}"
             ]
         previous = total
     return None
@@ -186,7 +255,7 @@ def test_no_ordering_loses_or_repeats_a_removal() -> None:
         problem = _check(specs, start, steps)
         if problem:
             bad.append(
-                f"#{n} {problem} {[(s.conv, s.total, s.end) for s in specs]} {start} {steps}"
+                f"#{n} {problem} {[(s.conv, s.total, s.end, s.kind) for s in specs]} {start} {steps}"
             )
     assert not bad, f"{len(bad)} of {_SCHEDULES} schedules: {bad[:3]}"
 

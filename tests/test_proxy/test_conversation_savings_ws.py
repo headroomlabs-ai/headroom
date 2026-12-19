@@ -480,7 +480,9 @@ async def test_two_standalone_errors_fail_two_responses(
     ``response.created``. Two standalone errors fail A and B, then C
     completes with usage. C's record books all three frames' removals: the
     second error used to select A again, leaving B's 2,048 for the residual,
-    which had no input left to pair them with and dropped them."""
+    which had no input left to pair them with and dropped them. A and B are
+    one conversation and B's transcript contains A's, so together they removed
+    2,048 (their conversation's total), not 3,072; C's own 3,072 are new."""
     handler, ledger = _handler(monkeypatch, tmp_path)
     frames = [
         _create([_message("user", _BIG)]),
@@ -499,8 +501,8 @@ async def test_two_standalone_errors_fail_two_responses(
         pipelined=frozenset({1, 2}),
     )
 
-    assert [_row(e) for e in _rows(ledger)] == [(6_144, 0, round(6_144 * 10e-6, 6))]
-    assert handler.metrics.tokens_saved_total == 6_144
+    assert [_row(e) for e in _rows(ledger)] == [(5_120, 0, round(5_120 * 10e-6, 6))]
+    assert handler.metrics.tokens_saved_total == 5_120
 
 
 # ── One conversation across sockets ────────────────────────────────────
@@ -831,14 +833,15 @@ def test_a_record_never_carries_a_running_total_still_in_flight() -> None:
     assert complete("r2") is None  # nothing rewritten, and not D's: D is in flight
     assert complete("r3") == ("conv", 180)
     # E is rewritten and rejected; F (not rewritten) completes and books
-    # E's deferred savings with E's running total.
+    # E's deferred savings as a part priced with E's own running total.
     turns.sent(_WsFrame(saved=250, conversation=("conv", 250)))
     turns.errored(None)
     turns.sent(_WsFrame())
     turns.created("r4")
     turns.ended("r4", completed=True)
     booking = turns.take_completed()
-    assert booking is not None and (booking.saved, booking.conversation) == (250, ("conv", 250))
+    assert booking is not None and (booking.saved, booking.conversation) == (250, None)
+    assert booking.parts == [("conv", 250, 250, 0, 250)]
 
 
 # ── Reverse completion and zero-input residuals (review of 12-03, 12-12) ──
@@ -1009,8 +1012,8 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
     ends = {"A": a_ends, "B": b_ends}
     pair = {name: f.conversation for name, f in frames.items()}
     saved = {name: f.saved for name, f in frames.items()}
-    turns = _WsTurnMeasures()
     ledger = ConversationSavings()
+    turns = _WsTurnMeasures(ledger)
     for name in "AB":
         turns.sent(frames[name])
     rid = {"A": "r1", "B": "r2"}
@@ -1019,7 +1022,6 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
     ended: list[str] = []
     expected: dict[str, tuple[int, tuple[str | None, int], int | None]] = {}
     baseline: dict[str, int] = {}  # key -> total of its newest-sent ended frame
-    held: dict[str, bool] = {}
 
     def take(name: str) -> None:
         records[name] = booking = turns.take_completed()
@@ -1036,20 +1038,14 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
             # the newest-sent ended frame's total, not the cap.
             conversation = (key, max(pair[f][1] for f in [name, *same]))
             # It also stays at the credit already booked: the deferred frames
-            # this record books. While an older frame of the conversation is
-            # still awaiting its response the ledger holds the baseline it was
-            # sent against, until that frame ends.
+            # this record books.
             booked = [pair[w][1] for w in same if pair[w][0] == key]
-            held[name] = any(
-                f not in ended and pair[f][0] == key and "AB".index(f) < "AB".index(newest)
-                for f in "AB"
-            )
             base = max([pair[newest][1], *booked])
-            baseline[key] = max(base, baseline.get(key, 0), conversation[1]) if held[name] else base
+            baseline[key] = base
         expected[name] = (saved[name] + sum(saved[w] for w in same), conversation, base)
         waiting[:] = [w for w in waiting if w not in same]
         if booking.conversation is not None:
-            ledger.novel(*booking.conversation, booking.baseline, hold=booking.hold)
+            ledger.novel(*booking.conversation, booking.baseline, floor=booking.floor)
 
     def end(name: str) -> None:
         ended.append(name)
@@ -1097,7 +1093,6 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
             baseline[probe_key] = max([pair[newest][1], *deferred])
     for name, booking in records.items():
         assert (booking.saved, booking.conversation, booking.baseline) == expected[name], name
-        assert booking.hold == held.get(name, False), name
     for key, total in baseline.items():
         assert ledger._seen[key] == total, key
         assert ledger.novel(key, total) == 0, key
@@ -1254,7 +1249,8 @@ def test_three_frames_of_one_conversation_book_in_any_completion_order(
     from headroom.proxy.conversation_savings import ConversationSavings
     from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
 
-    turns, ledger = _WsTurnMeasures(), ConversationSavings()
+    ledger = ConversationSavings()
+    turns = _WsTurnMeasures(ledger)
     for total in totals:
         turns.sent(_WsFrame(saved=total, conversation=("c", total)))
     for n in range(3):
@@ -1264,7 +1260,7 @@ def test_three_frames_of_one_conversation_book_in_any_completion_order(
         booking = turns.take_completed()
         assert booking is not None and booking.conversation is not None
         key, cap = booking.conversation
-        novel = ledger.novel(key, cap, booking.baseline, hold=booking.hold)
+        novel = ledger.novel(key, cap, booking.baseline, floor=booking.floor)
         assert novel is not None
         booked = novel + max(0, min(booking.saved, cap) - novel)
         assert booked == totals[int(n)], (n, totals, completion)
@@ -1439,3 +1435,65 @@ async def test_scope_savings_ride_with_the_frame_whose_response_ends(
     ] == [["keepalive_1"], ["keepalive_2"]]
     assert scope["state"]["headroom_savings_attribution"] == []
     assert [_row(e)[:2] for e in _rows(ledger)] == [(1_024, 0), (2_048, 1_024)]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_an_incremental_frame_booked_two_threads_is_replayed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """Threads a and b each have a 1,024-token frame rejected. An unchanged
+    ``previous_response_id`` frame completes with no key, so it books both
+    (2,048 new), each priced against its own thread's credit. Retrying a's
+    transcript is then all replayed: it used to book 1,024 new again, 3,072
+    new for 2,048 removed."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_ONE_BIG, thread_id="tA"),
+            _create(_ONE_BIG, thread_id="tB"),
+            _create([_message("user", "Go on.")], previous_response_id="resp_9"),
+            _create(_ONE_BIG, thread_id="tA"),
+        ],
+        [[_REJECTED], [_REJECTED], _completed(3, 0, 3_072), _completed(4, 1_024, 1_024)],
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (3_072, 2_048)
+
+
+@pytest.mark.asyncio
+async def test_a_socket_that_closes_with_a_frame_outstanding_holds_nothing_for_the_reconnect(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """After a 2,048 warm-up an identical replay and a compacted 1,024 frame go
+    out together and the shorter one completes. The socket closes before the
+    replay ends. The credit held for that replay dies with the socket: on the
+    reconnect (same thread) a 2,048 transcript is 1,024 new, compared with
+    the compacted baseline of 1,024."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    replay = [*_TWO_BIG, _message("user", "Which?")]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(replay, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+        ],
+        [_completed(1, 0, 3_072), [_created(2)], [_created(3), _completed(3, 1_024, 1_024)]],
+        pipelined=frozenset({2}),
+    )
+    await _run_ws_session(
+        handler,
+        [_create([*_TWO_BIG, _message("user", "More.")], thread_id="tX")],
+        [_completed(4, 1_024, 2_048)],
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 1_024)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 3_072)

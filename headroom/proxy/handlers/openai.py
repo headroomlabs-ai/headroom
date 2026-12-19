@@ -29,7 +29,12 @@ from urllib.parse import quote, unquote, urlparse
 from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr_files import bind_file_session, bind_http_file_session
 from headroom.log_safety import describe_exception, safe_id
-from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
+from headroom.proxy.conversation_savings import (
+    ConversationSavings,
+    get_conversation_savings,
+    savings_conversation_key,
+    turn_conversation_key,
+)
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
@@ -2239,7 +2244,11 @@ class _WsFrame:
     # A record's baseline total, when it is not ``conversation``'s: that of its
     # conversation's newest-sent frame whose response has ended.
     baseline: int | None = None
-    hold: bool = False  # the baseline must not fall below what it was (see ``baseline``)
+    # The credit its conversation had when it was sent (``ConversationSavings.credit``).
+    floor: int = 0
+    # A record with no conversation of its own books these deferred conversations:
+    # (key, cap, baseline, floor, saved) of each.
+    parts: list[tuple[str, int, int, int, int]] = field(default_factory=list)
     seq: int = 0
     response_id: str | None = None
     failed: bool = False
@@ -2288,10 +2297,11 @@ class _WsTurnMeasures:
     that has ended (or that bucket's, if higher: those removals are credited
     now), so a response ending after a newer, shorter one books all its
     removals and leaves that baseline. While older frames of the conversation
-    are still awaiting their response the record is ``hold``: the funnel does
-    not lower the baseline below what is credited, and they end against it.
-    A record with no key and exactly one deferred conversation continues it; with
-    several, it books them all with no key.
+    are still awaiting their response, they end against the credit they were
+    sent with (``_WsFrame.floor``) while the baseline is the newest frame's, so a
+    socket that closes first leaves nothing held. A record with no key books every
+    deferred conversation as a part (``_WsFrame.parts``), each priced against its
+    own credit; its other savings are new.
     Overflow past ``_MAX_DEFERRED_CONVERSATIONS`` waits with the rewritten-
     unkeyed savings, for a record with no key (no cap) or the residual.
 
@@ -2303,7 +2313,8 @@ class _WsTurnMeasures:
     _MAX_FAILED_FRAMES = 16
     _MAX_DEFERRED_CONVERSATIONS = 16
 
-    def __init__(self) -> None:
+    def __init__(self, ledger: ConversationSavings | None = None) -> None:
+        self._ledger = ledger
         self._frames: list[_WsFrame] = []
         self._completed: _WsFrame | None = None
         # Deferred savings by conversation key (``None``: not rewritten); each
@@ -2329,6 +2340,7 @@ class _WsTurnMeasures:
             top = max(frame.conversation[1], bucket.conversation[1] if bucket.conversation else 0)
             bucket.conversation = (frame.conversation[0], top)
             bucket.seq = max(frame.seq, bucket.seq)
+            bucket.floor = max(frame.floor, bucket.floor)
         bucket.absorb(frame)
         keyed = [k for k in self._deferred if k not in (None, _REWRITTEN_UNKEYED)]
         if len(keyed) > self._MAX_DEFERRED_CONVERSATIONS:
@@ -2359,6 +2371,9 @@ class _WsTurnMeasures:
         """A ``response.create`` went upstream."""
         self._sent += 1
         frame.seq = self._sent
+        if frame.conversation is not None:
+            ledger = self._ledger or get_conversation_savings()
+            frame.floor = ledger.credit(frame.conversation[0])
         self._frames.append(frame)
 
     def created(self, response_id: str | None) -> None:
@@ -2410,17 +2425,6 @@ class _WsTurnMeasures:
         ``None`` when that response did not complete with usage."""
         frame, self._completed = self._completed, None
         if frame is not None:
-            keyed = [
-                b
-                for k, b in self._deferred.items()
-                if k not in (None, _REWRITTEN_UNKEYED) and b.saved
-            ]
-            if frame.conversation is None and len(keyed) == 1:
-                # One deferred conversation: the record continues it, so its
-                # removals are priced against that conversation's credit.
-                # With several, no single pair prices them: the record books
-                # them all with no key, below.
-                frame.conversation = keyed[0].conversation
             own_key = frame.conversation[0] if frame.conversation else None
             # A keyed record books its conversation's deferred savings and the
             # unrewritten frames'; a record with no key has no total to cap
@@ -2431,7 +2435,18 @@ class _WsTurnMeasures:
                 bucket = self._deferred.pop(key, None)
                 if bucket is None:
                     continue
+                if (
+                    own_key is None
+                    and key not in (None, _REWRITTEN_UNKEYED)
+                    and bucket.conversation
+                ):
+                    # No conversation of its own: price this one against its own credit.
+                    latest = self._latest.get(key)
+                    newest = latest.conversation[1] if latest and latest.conversation else 0
+                    cap = bucket.conversation[1]
+                    frame.parts.append((key, cap, max(newest, cap), bucket.floor, bucket.saved))
                 frame.absorb(bucket)
+                frame.floor = max(frame.floor, bucket.floor) if own_key is not None else 0
                 if own_key is not None and key == own_key and bucket.conversation:
                     # What the record books is capped at its running total, so
                     # the cap covers the same-conversation savings it carries.
@@ -2444,20 +2459,27 @@ class _WsTurnMeasures:
                 # The baseline is the total of the newest-sent frame of this
                 # conversation that has ended, which is not the booking cap
                 # when a newer one ended first. It stays at or above what is
-                # already credited: the deferred frames this record books, and,
-                # while older frames of the conversation still await their
-                # response (``hold``: a newer, shorter one overtook them), the
-                # baseline they were sent against; it drops when they end.
-                latest = self._latest[own_key]
-                newest = latest.conversation
+                # already credited: the deferred frames this record books.
+                newest = self._latest[own_key].conversation
                 frame.baseline = max(newest[1] if newest else 0, credited)
-                frame.hold = any(
-                    not f.failed
-                    and f.seq < latest.seq
-                    and f.conversation is not None
-                    and f.conversation[0] == own_key
-                    for f in self._frames
-                )
+            # Frames of these conversations older than the newest one that has
+            # ended are still in flight: they end against the credit this
+            # record leaves, which a later, shorter record must not lower.
+            credit = [(own_key, frame.conversation[1], frame.floor)] if own_key else []
+            credit += [(k, cap, floor) for k, cap, _base, floor, _saved in frame.parts]
+            ledger = self._ledger or get_conversation_savings()
+            for key, cap, floor in credit:
+                floor = max(floor, ledger.credit(key))  # before this record prices
+                latest = self._latest.get(key)
+                for f in self._frames:
+                    if (
+                        latest is not None
+                        and not f.failed
+                        and f.seq < latest.seq
+                        and f.conversation is not None
+                        and f.conversation[0] == key
+                    ):
+                        f.floor = max(f.floor, cap, floor)
         return frame
 
     def close(self) -> _WsFrame:
@@ -10827,7 +10849,8 @@ class OpenAIHandlerMixin:
                                     conversation_baseline_tokens_saved=(
                                         booking.baseline if booking else None
                                     ),
-                                    conversation_baseline_held=bool(booking and booking.hold),
+                                    conversation_floor_tokens_saved=booking.floor if booking else 0,
+                                    conversation_parts=tuple(booking.parts) if booking else (),
                                     client=client,
                                     project=ws_turn_project_key,
                                 )
