@@ -1300,6 +1300,8 @@ class PrefixCacheTracker:
         # When a compress session last renewed the CCR entries its transcript
         # points at (see ``CompressionStore.renew``); per replica, not shared.
         self.ccr_renewed_at: float = 0.0
+        # The retention that check renewed for; a longer one re-checks at once.
+        self.ccr_renewed_for: float = 0.0
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads

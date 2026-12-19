@@ -383,17 +383,26 @@ def _first_user_message(body: dict[str, Any]) -> Any:
     return None
 
 
+def _session_ccr_ttl(tracker: Any) -> float:
+    """How long a compress session keeps the CCR originals behind its markers:
+    one and a half retention periods, both for entries a turn creates and for
+    those :func:`_renew_session_ccr` renews. The renewal check runs at most once
+    per half period, and the next one comes at the latest one period after the
+    throttle lets it run, so an entry created right after a check still lives
+    until the next check."""
+    return tracker.retention_seconds() * 1.5
+
+
 def _renew_session_ccr(tracker: Any, messages: list[dict[str, Any]]) -> None:
     """Keep the CCR originals behind ``messages``' markers alive as long as the
-    session is. ``ccr_ttl_at_least`` covers entries a turn creates, but a
-    session replays its earlier markers for as long as it stays active, which
-    can be longer than those entries were stored for. Checks at most once per
-    half retention period, so a busy session does not re-read every entry each
-    turn, and so renews for one and a half periods: until the next check, at
-    the latest one period after the throttle lets it run."""
+    session is: a session replays its earlier markers for as long as it stays
+    active, which can be longer than those entries were stored for. Checks at
+    most once per half retention period, so a busy session does not re-read
+    every entry each turn, unless the retention grew since the last check
+    (entries renewed for the shorter period would expire first)."""
     retention = tracker.retention_seconds()
     now = time.time()
-    if now - tracker.ccr_renewed_at < retention / 2:
+    if now - tracker.ccr_renewed_at < retention / 2 and retention <= tracker.ccr_renewed_for:
         return
     from headroom.cache.compression_store import get_compression_store
     from headroom.transforms.content_router import _ccr_marker_hashes
@@ -401,12 +410,13 @@ def _renew_session_ccr(tracker: Any, messages: list[dict[str, Any]]) -> None:
     hashes = _ccr_marker_hashes(json.dumps(messages))
     if hashes:
         try:
-            get_compression_store().renew(hashes, retention * 1.5)
+            get_compression_store().renew(hashes, _session_ccr_ttl(tracker))
         except StorageError as exc:
             # The entries keep their old expiry; the next turn tries again.
             logger.warning("session CCR renewal failed: %s", describe_exception(exc))
             return
     tracker.ccr_renewed_at = now
+    tracker.ccr_renewed_for = retention
 
 
 def _derived_compress_session_id(
@@ -12635,7 +12645,7 @@ class OpenAIHandlerMixin:
                     # which is what lets the router compress the final
                     # message's cache_control tool_result (contract 1).
                     pipeline_kwargs["prefix_replay_guaranteed"] = True
-                    with ccr_ttl_at_least(session_tracker.retention_seconds()):
+                    with ccr_ttl_at_least(_session_ccr_ttl(session_tracker)):
                         result = pipeline.apply(
                             messages=prep.pipeline_input, model=model, **pipeline_kwargs
                         )
