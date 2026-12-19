@@ -33,6 +33,7 @@ Implementation notes:
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -168,9 +169,16 @@ def process_is_stateless() -> bool:
     so non-proxy entrypoints honor it too.
     """
 
-    if _PROCESS_STATELESS or _env("HEADROOM_STATE").lower() not in ("", "full"):
+    return _PROCESS_STATELESS or environ_is_stateless(os.environ)
+
+
+def environ_is_stateless(environ: Mapping[str, str]) -> bool:
+    """Whether *environ* turns stateless mode on: ``HEADROOM_STATELESS``, or any
+    ``HEADROOM_STATE`` but ``full``. Lets a preset check judge settings before
+    they are exported, as startup will."""
+    if environ.get("HEADROOM_STATE", "").strip().lower() not in ("", "full"):
         return True
-    return stateless_env_enabled(_env("HEADROOM_STATELESS"))
+    return stateless_env_enabled(environ.get("HEADROOM_STATELESS"))
 
 
 def stateless_env_enabled(value: str | None) -> bool:

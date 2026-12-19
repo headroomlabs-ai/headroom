@@ -81,16 +81,49 @@ def test_gateway_stateless_refuses_what_the_stateless_startup_guard_refuses(shar
         refuse_shared_store_when_stateless(stateless_env_enabled(env["HEADROOM_STATELESS"]), env)
 
 
-def test_gateway_stateless_accepts_a_shared_store_with_shared_ccr_when_stateful():
-    # Only with stateless mode turned off does startup accept a shared store.
+def _startup_is_stateless(env, monkeypatch):
+    # What startup decides: HEADROOM_STATELESS or any HEADROOM_STATE but full.
+    from headroom import paths
+
+    for var in ("HEADROOM_STATELESS", "HEADROOM_STATE"):
+        monkeypatch.delenv(var, raising=False)
+        if var in env:
+            monkeypatch.setenv(var, env[var])
+    return paths.process_is_stateless()
+
+
+def test_gateway_stateless_accepts_a_shared_store_with_shared_ccr_when_stateful(monkeypatch):
+    # The preset sets HEADROOM_STATE=no_content, which implies stateless mode,
+    # so turning stateless mode off takes HEADROOM_STATE=full as well.
+    env = {
+        presets.PRESET_ENV: "gateway-stateless",
+        "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
+        "HEADROOM_CCR_BACKEND": "redis",
+        "HEADROOM_STATELESS": "0",
+        "HEADROOM_STATE": "full",
+    }
+    assert presets.apply_preset(env) == "gateway-stateless"
+    assert check_preset(dict(env)).status == "pass"
+    refuse_shared_store_when_stateless(_startup_is_stateless(env, monkeypatch), env)
+
+
+def test_gateway_stateless_refuses_a_shared_store_while_its_state_level_stays_stateless(
+    monkeypatch,
+):
+    # HEADROOM_STATELESS=0 alone leaves the preset's HEADROOM_STATE=no_content,
+    # which startup treats as stateless and so refuses the shared store.
     env = {
         presets.PRESET_ENV: "gateway-stateless",
         "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
         "HEADROOM_CCR_BACKEND": "redis",
         "HEADROOM_STATELESS": "0",
     }
-    assert presets.apply_preset(env) == "gateway-stateless"
-    refuse_shared_store_when_stateless(stateless_env_enabled(env["HEADROOM_STATELESS"]), env)
+    shell = dict(env)
+    with pytest.raises(ConfigurationError, match="HEADROOM_PRESET=provider"):
+        presets.apply_preset(env)
+    assert check_preset(shell).status == "fail"
+    with pytest.raises(ConfigurationError):
+        refuse_shared_store_when_stateless(_startup_is_stateless(env, monkeypatch), env)
 
 
 @pytest.mark.parametrize(

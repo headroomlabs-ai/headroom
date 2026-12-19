@@ -15,7 +15,7 @@ import os
 from collections.abc import Callable, Mapping, MutableMapping
 
 from headroom.exceptions import ConfigurationError
-from headroom.paths import stateless_env_enabled
+from headroom.paths import environ_is_stateless, stateless_env_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,8 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
 def _refuse_shared_sessions_with_local_ccr(environ: Mapping[str, str]) -> None:
     # The preset turns stateless mode on, and startup then refuses every shared
     # store; judge the same effective values here so preset and doctor agree.
-    if stateless_env_enabled(environ.get("HEADROOM_STATELESS")):
+    # The preset's HEADROOM_STATE=no_content implies stateless mode on its own.
+    if environ_is_stateless(environ):
         from headroom.cache.compression_store import refuse_shared_store_when_stateless
 
         try:
@@ -169,7 +170,7 @@ def _refuse_shared_sessions_with_local_ccr(environ: Mapping[str, str]) -> None:
                 f"a shared Redis use {PRESET_ENV}=provider."
             ) from exc
         return
-    # Stateless mode turned off: replicas would share transcripts whose CCR
+    # Stateless mode turned off (HEADROOM_STATELESS=0 and HEADROOM_STATE=full): replicas would share transcripts whose CCR
     # markers resolve only on the replica that wrote them
     # (headroom/cache/shared_sessions.py).
     # Unset CCR follows the session store to Redis; memory and SQLite (a file
