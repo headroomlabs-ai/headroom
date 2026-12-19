@@ -6485,6 +6485,43 @@ def wrap_selfheal(marker: str | None) -> None:
 _LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
+def _is_wrap_owned_loopback_url(url: str, *, port: int, source: str, wrap_source: str) -> bool:
+    """Whether ``url`` is a local proxy URL that wrap itself may have written.
+
+    That is a loopback URL on this proxy's port (forwarding to it would loop),
+    or any loopback URL in the project-local settings file wrap writes to
+    (left there by a wrap that did not restore it).
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        parsed_port = parsed.port
+    except ValueError:
+        return False
+    if (parsed.hostname or "").lower() not in _LOCAL_HOSTNAMES:
+        return False
+    return parsed_port == port or source == wrap_source
+
+
+def _foundry_upstream_from_claude_env(
+    claude_env: Mapping[str, tuple[str, str]], *, port: int, wrap_settings_source: str
+) -> str | None:
+    """The Foundry endpoint Claude Code would use, for the proxy to forward to.
+
+    Read from the same layers as ``CLAUDE_CODE_USE_FOUNDRY`` (shell and Claude
+    settings): ``ANTHROPIC_FOUNDRY_BASE_URL``, else the URL derived from
+    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is skipped, so the
+    proxy never forwards to itself.
+    """
+    url, source = claude_env.get("ANTHROPIC_FOUNDRY_BASE_URL", ("", ""))
+    url = url.strip()
+    if url and not _is_wrap_owned_loopback_url(
+        url, port=port, source=source, wrap_source=wrap_settings_source
+    ):
+        return url
+    resource = claude_env.get("ANTHROPIC_FOUNDRY_RESOURCE", ("", ""))[0].strip()
+    return _foundry_upstream_url(resource) if resource else None
+
+
 def _detect_inbound_anthropic_upstream(port: int) -> str | None:
     """Return a pre-set ANTHROPIC_BASE_URL that is NOT this proxy, else None.
 
@@ -6722,13 +6759,9 @@ def claude(
         # the session goes to ANTHROPIC_BASE_URL.
         foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
         if foundry_on and not bedrock_on:
-            # The endpoint stays on the shell: project-local settings can hold
-            # the loopback URL that an earlier wrap wrote there.
-            foundry_upstream = os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
-            if not foundry_upstream:
-                resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE", "").strip()
-                if resource:
-                    foundry_upstream = _foundry_upstream_url(resource)
+            foundry_upstream = _foundry_upstream_from_claude_env(
+                _claude_env, port=port, wrap_settings_source=str(_wrap_settings_path)
+            )
 
         # Detect Vertex mode: with CLAUDE_CODE_USE_VERTEX=1, Claude Code IGNORES
         # ANTHROPIC_BASE_URL and authenticates to Google Vertex with GCP ADC. The

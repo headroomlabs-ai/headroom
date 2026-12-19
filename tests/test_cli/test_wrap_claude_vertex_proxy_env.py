@@ -1041,3 +1041,61 @@ def test_wrap_claude_foundry_on_in_settings_wins_over_shell_off(
     child_env = captured["child_env"]
     assert child_env["ANTHROPIC_FOUNDRY_BASE_URL"].startswith("http://127.0.0.1:8787")
     assert child_env["ENABLE_TOOL_SEARCH"] == wrap_mod._TOOL_SEARCH_FOUNDRY_DEFAULT
+
+
+@pytest.mark.parametrize("shell_flag", [None, "0"])
+def test_wrap_claude_foundry_resource_in_settings_wins_over_shell(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shell_flag: str | None,
+) -> None:
+    # Claude Code takes the flag and the resource from its settings over the
+    # shell, so the proxy must forward to the settings resource.
+    _bedrock_settings(
+        monkeypatch,
+        tmp_path,
+        user_env={"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "prod"},
+    )
+    env = {"ANTHROPIC_FOUNDRY_RESOURCE": "dev"}
+    if shell_flag is not None:
+        env["CLAUDE_CODE_USE_FOUNDRY"] = shell_flag
+    captured, _output = _invoke_wrap_claude(runner, monkeypatch, env=env)
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == wrap_mod._foundry_upstream_url("prod")
+    assert captured["child_env"]["ANTHROPIC_FOUNDRY_BASE_URL"] == "http://127.0.0.1:8787/anthropic"
+
+
+def test_wrap_claude_foundry_skips_its_own_stale_loopback_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A wrap that crashed can leave its loopback URL behind; forwarding to it
+    # would send the proxy's requests back to itself.
+    _bedrock_settings(
+        monkeypatch,
+        tmp_path,
+        user_env={
+            "CLAUDE_CODE_USE_FOUNDRY": "1",
+            "ANTHROPIC_FOUNDRY_BASE_URL": "http://127.0.0.1:8787/anthropic",
+            "ANTHROPIC_FOUNDRY_RESOURCE": "prod",
+        },
+    )
+    captured, _output = _invoke_wrap_claude(runner, monkeypatch, env={})
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == wrap_mod._foundry_upstream_url("prod")
+
+
+def test_foundry_upstream_skips_a_loopback_url_in_the_wrap_settings_file() -> None:
+    claude_env = {
+        "ANTHROPIC_FOUNDRY_BASE_URL": (
+            "http://127.0.0.1:9999/anthropic",
+            "/w/.claude/settings.local.json",
+        ),
+        "ANTHROPIC_FOUNDRY_RESOURCE": ("prod", "shell environment"),
+    }
+
+    upstream = wrap_mod._foundry_upstream_from_claude_env(
+        claude_env, port=8787, wrap_settings_source="/w/.claude/settings.local.json"
+    )
+
+    assert upstream == wrap_mod._foundry_upstream_url("prod")
