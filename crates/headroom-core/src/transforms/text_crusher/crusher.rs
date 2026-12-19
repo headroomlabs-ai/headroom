@@ -234,14 +234,42 @@ impl TextCrusher {
     }
 }
 
-/// Sentence/line segmentation, dispatched on content: ICU for CJK-bearing text,
-/// the original ASCII splitter otherwise (byte-identical to before).
+/// Sentence/line segmentation. Top-level Markdown fenced code blocks (` ``` `
+/// or `~~~`) are kept atomic and verbatim so fences are never left unbalanced
+/// or re-indented; other lines go to ICU sentence segmentation for CJK-bearing
+/// text and to the ASCII splitter otherwise. Fences inside list items or block
+/// quotes never reach selection (see [`has_fence_in_container`]).
 fn split_segments(text: &str) -> Vec<String> {
-    if text.chars().any(is_cjk) {
-        split_segments_icu(text)
-    } else {
-        split_segments_ascii(text)
+    let cjk = text.chars().any(is_cjk);
+    let mut segs = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None; // fence byte, run length
+    let mut fence_buf: Vec<&str> = Vec::new();
+
+    for line in text.split('\n') {
+        if let Some(fence) = open_fence {
+            fence_buf.push(line);
+            if is_closing_fence(line, fence) {
+                segs.push(fence_buf.join("\n"));
+                fence_buf.clear();
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = opening_fence(line) {
+            open_fence = Some(fence);
+            fence_buf.push(line);
+            continue;
+        }
+        if cjk {
+            split_line_icu(line, &mut segs);
+        } else {
+            split_line_ascii(line, &mut segs);
+        }
     }
+    if open_fence.is_some() {
+        segs.push(fence_buf.join("\n"));
+    }
+    segs
 }
 
 /// Leading indentation of `line` as (columns, bytes), expanding tabs to the
@@ -347,10 +375,71 @@ fn is_closing_fence(line: &str, (ch, open_len): (u8, usize)) -> bool {
             .all(|b| b == b' ' || b == b'\t')
 }
 
+/// How a CommonMark HTML block ends: at the first line containing a marker
+/// (comments, processing instructions, declarations, CDATA, raw-text tags), or
+/// at a blank line (any other tag).
+#[derive(Clone, Copy)]
+enum HtmlBlockEnd {
+    Marker(&'static str),
+    BlankLine,
+}
+
+/// If `line` (at most 3 columns of indentation) may start a CommonMark HTML
+/// block, return how it ends. Deliberately broader than CommonMark: any `<` +
+/// letter counts as a tag, so a fence-like line inside is never misread.
+fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
+    let (lead_cols, lead_bytes) = leading_indent(line);
+    let rest = line[lead_bytes..].to_ascii_lowercase();
+    if lead_cols > 3 || !rest.starts_with('<') {
+        return None;
+    }
+    for tag in ["pre", "script", "style", "textarea"] {
+        let after = rest[1..].strip_prefix(tag);
+        if after.is_some_and(|a| a.is_empty() || a.starts_with([' ', '\t', '>', '\r'])) {
+            return Some(HtmlBlockEnd::Marker(match tag {
+                "pre" => "</pre>",
+                "script" => "</script>",
+                "style" => "</style>",
+                _ => "</textarea>",
+            }));
+        }
+    }
+    let starts_tag = |prefix: &str| {
+        rest.strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic()))
+    };
+    if rest.starts_with("<!--") {
+        Some(HtmlBlockEnd::Marker("-->"))
+    } else if rest.starts_with("<?") {
+        Some(HtmlBlockEnd::Marker("?>"))
+    } else if rest.starts_with("<![cdata[") {
+        Some(HtmlBlockEnd::Marker("]]>"))
+    } else if starts_tag("<!") {
+        Some(HtmlBlockEnd::Marker(">"))
+    } else if starts_tag("<") || starts_tag("</") {
+        Some(HtmlBlockEnd::BlankLine)
+    } else {
+        None
+    }
+}
+
+/// True if `line` ends an HTML block that ends at `end`. `skip` bytes of the
+/// lowercased line are ignored (the opener on the block's first line).
+fn ends_html_block(line: &str, end: HtmlBlockEnd, skip: usize) -> bool {
+    match end {
+        HtmlBlockEnd::Marker(m) => line
+            .to_ascii_lowercase()
+            .get(skip..)
+            .is_some_and(|rest| rest.contains(m)),
+        HtmlBlockEnd::BlankLine => line.trim().is_empty(),
+    }
+}
+
 /// True if a backtick or tilde fence may open inside a list item or block
 /// quote (after any chain of container markers on one line, such as `- - `,
 /// `> 1. ` or a bare `100.`, or on a line indented to an open item's content
-/// column), or sits indented 4+ columns where it is not a fence at all.
+/// column), sits indented 4+ columns where it is not a fence at all, or sits
+/// inside an HTML block (such as a multiline comment), where it is raw HTML.
 /// Deliberately conservative; a false positive only skips compression.
 fn has_fence_in_container(text: &str) -> bool {
     let is_fence = |s: &str| s.starts_with("```") || s.starts_with("~~~");
@@ -358,10 +447,21 @@ fn has_fence_in_container(text: &str) -> bool {
     let mut open_items: Vec<usize> = Vec::new();
     // A top-level fence being skipped: its lines are code, not containers.
     let mut top_fence: Option<(u8, usize)> = None;
+    // An HTML block being skipped: its lines are raw HTML, not fences.
+    let mut html_block: Option<HtmlBlockEnd> = None;
     for line in text.split('\n') {
         if let Some(fence) = top_fence {
             if is_closing_fence(line, fence) {
                 top_fence = None;
+            }
+            continue;
+        }
+        if let Some(end) = html_block {
+            if is_fence(line.trim_start()) {
+                return true;
+            }
+            if ends_html_block(line, end, 0) {
+                html_block = None;
             }
             continue;
         }
@@ -396,6 +496,8 @@ fn has_fence_in_container(text: &str) -> bool {
         }
         if !in_container {
             top_fence = opening_fence(line);
+            // The opener line can also close the block (`<!-- note -->`).
+            html_block = html_block_start(line).filter(|&end| !ends_html_block(line, end, 2));
         }
     }
     false
@@ -507,97 +609,67 @@ fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
     )
 }
 
-/// ASCII path: keeps top-level Markdown fenced code blocks (` ``` ` or `~~~`)
-/// atomic and verbatim so fences are never left unbalanced, and splits other
-/// lines on `.`/`!`/`?` + whitespace while guarding against abbreviations and
-/// numbered lists. Fences inside list items never reach this path for
-/// selection (see [`has_fence_in_container`]), nor do fences in block quotes.
-fn split_segments_ascii(text: &str) -> Vec<String> {
-    let mut segs = Vec::new();
-    let mut open_fence: Option<(u8, usize)> = None; // fence byte, run length
-    let mut fence_buf: Vec<&str> = Vec::new();
-
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        if let Some(fence) = open_fence {
-            fence_buf.push(line);
-            if is_closing_fence(line, fence) {
-                segs.push(fence_buf.join("\n"));
-                fence_buf.clear();
-                open_fence = None;
-            }
-            continue;
-        }
-        if let Some(fence) = opening_fence(line) {
-            open_fence = Some(fence);
-            fence_buf.clear();
-            fence_buf.push(line);
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Keep valid ATX Markdown headings and pipe table rows intact.
-        if is_atx_heading(trimmed) || (trimmed.starts_with('|') && trimmed.ends_with('|')) {
-            segs.push(trimmed.to_string());
-            continue;
-        }
-        let mut cur = String::new();
-        let mut prev_term = false;
-        for (byte_idx, c) in trimmed.char_indices() {
-            if prev_term && c.is_whitespace() {
-                let rest_after_ws = trimmed[byte_idx + c.len_utf8()..].trim_start();
-                if !ends_with_non_terminal_dot(&cur, rest_after_ws) {
-                    let s = cur.trim();
-                    if !s.is_empty() {
-                        segs.push(s.to_string());
-                    }
-                    cur.clear();
-                    prev_term = false;
-                    continue;
+/// ASCII path for one non-fence line: splits on `.`/`!`/`?` + whitespace while
+/// guarding against abbreviations and numbered lists.
+fn split_line_ascii(line: &str, segs: &mut Vec<String>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // Keep valid ATX Markdown headings and pipe table rows intact.
+    if is_atx_heading(trimmed) || (trimmed.starts_with('|') && trimmed.ends_with('|')) {
+        segs.push(trimmed.to_string());
+        return;
+    }
+    let mut cur = String::new();
+    let mut prev_term = false;
+    for (byte_idx, c) in trimmed.char_indices() {
+        if prev_term && c.is_whitespace() {
+            let rest_after_ws = trimmed[byte_idx + c.len_utf8()..].trim_start();
+            if !ends_with_non_terminal_dot(&cur, rest_after_ws) {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    segs.push(s.to_string());
                 }
+                cur.clear();
+                prev_term = false;
+                continue;
             }
-            cur.push(c);
-            prev_term = matches!(c, '.' | '!' | '?');
         }
-        let s = cur.trim();
-        if !s.is_empty() {
-            segs.push(s.to_string());
-        }
+        cur.push(c);
+        prev_term = matches!(c, '.' | '!' | '?');
     }
-    if open_fence.is_some() {
-        segs.push(fence_buf.join("\n"));
+    let s = cur.trim();
+    if !s.is_empty() {
+        segs.push(s.to_string());
     }
-    segs
 }
 
-/// CJK path: ICU/UAX#29 sentence boundaries per line, then the length fallback.
-fn split_segments_icu(text: &str) -> Vec<String> {
-    let seg = *SENTENCE_SEGMENTER;
+/// CJK path for one non-fence line: ICU/UAX#29 sentence boundaries, then the
+/// length fallback.
+fn split_line_icu(line: &str, segs: &mut Vec<String>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     let mut out = Vec::new();
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut prev = 0usize;
-        for b in seg.segment_str(trimmed) {
-            if b > prev {
-                let s = trimmed[prev..b].trim();
-                if !s.is_empty() {
-                    out.push(s.to_string());
-                }
-                prev = b;
-            }
-        }
-        if prev < trimmed.len() {
-            let s = trimmed[prev..].trim();
+    let mut prev = 0usize;
+    for b in SENTENCE_SEGMENTER.segment_str(trimmed) {
+        if b > prev {
+            let s = trimmed[prev..b].trim();
             if !s.is_empty() {
                 out.push(s.to_string());
             }
+            prev = b;
         }
     }
-    apply_length_fallback(out)
+    if prev < trimmed.len() {
+        let s = trimmed[prev..].trim();
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    segs.extend(apply_length_fallback(out));
 }
 
 /// Mandatory terminator-sparse fallback: split any over-long CJK-bearing segment
@@ -993,33 +1065,33 @@ Final sentence summarizing throughput and safety guarantees.\n";
             .count();
         assert_eq!(fence_count % 2, 0, "unbalanced fences:\n{}", r.compressed);
         // Abbreviations and numbered lists must not split into broken stubs.
-        let segs = split_segments_ascii("See e.g. the router. 1. First step works.");
+        let segs = split_segments("See e.g. the router. 1. First step works.");
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0], "See e.g. the router.");
         assert_eq!(segs[1], "1. First step works.");
 
         // Sentence-ending years and terminal `etc.` must still split sentences.
-        let years = split_segments_ascii("The rollout began in 2019. The migration ended in 2020. Tools like grep, sed, etc. Next sentence starts here.");
+        let years = split_segments("The rollout began in 2019. The migration ended in 2020. Tools like grep, sed, etc. Next sentence starts here.");
         assert_eq!(years.len(), 4);
 
         // Inline triple-backtick code span on its own line must NOT open a fence.
         let inline_span = "```sample implementation```\nSentence one. Sentence two.";
-        let span_segs = split_segments_ascii(inline_span);
+        let span_segs = split_segments(inline_span);
         assert_eq!(span_segs.len(), 3);
 
         // Inside a real fence, ```example is code, NOT a closing delimiter.
         let nested_text = "```md\n```example\nbody\n```\nAfter.";
-        let nested_segs = split_segments_ascii(nested_text);
+        let nested_segs = split_segments(nested_text);
         assert_eq!(nested_segs.len(), 2);
         assert!(nested_segs[0].contains("body"));
 
         // Issue reference `#123` is prose, not a heading, so it still splits.
-        let issue = split_segments_ascii("#123 closed the report. Follow-up tracked here.");
+        let issue = split_segments("#123 closed the report. Follow-up tracked here.");
         assert_eq!(issue.len(), 2);
 
         // Nested Markdown numbered lists (`> 1.`, `- 1.`) stay intact.
         let nested_list =
-            split_segments_ascii("> 1. Verify the deployment config.\n- 2. Restart workers.");
+            split_segments("> 1. Verify the deployment config.\n- 2. Restart workers.");
         assert_eq!(nested_list.len(), 2);
         assert_eq!(nested_list[0], "> 1. Verify the deployment config.");
         assert_eq!(nested_list[1], "- 2. Restart workers.");
@@ -1027,34 +1099,30 @@ Final sentence summarizing throughput and safety guarantees.\n";
         // Parenthetical continuation after `etc.` stays attached (including nested
         // Markdown links and ALL-CAPS conjunctions), while a new labeled instruction
         // `(optional) Restart...` splits cleanly.
-        let paren = split_segments_ascii("Use tar, etc. (if installed) to unpack the archive.");
+        let paren = split_segments("Use tar, etc. (if installed) to unpack the archive.");
         assert_eq!(paren.len(), 1);
         let md_link =
-            split_segments_ascii("Use tar, etc. (see [docs](https://example.com)) OR fall back.");
+            split_segments("Use tar, etc. (see [docs](https://example.com)) OR fall back.");
         assert_eq!(md_link.len(), 1);
-        let labeled =
-            split_segments_ascii("Install grep, sed, etc. (optional) Restart the service.");
+        let labeled = split_segments("Install grep, sed, etc. (optional) Restart the service.");
         assert_eq!(labeled.len(), 2);
         assert_eq!(
-            split_segments_ascii("Install grep, sed, etc. (optional) SSH into the server."),
+            split_segments("Install grep, sed, etc. (optional) SSH into the server."),
             vec!["Install grep, sed, etc.", "(optional) SSH into the server."]
         );
 
         // Indented 4-space backticks inside a top-level fence are literal code, not a closer.
         let indented_closer = "```text\n    ```\n```\nThe service accepts local requests.";
-        let ind_segs = split_segments_ascii(indented_closer);
+        let ind_segs = split_segments(indented_closer);
         assert_eq!(ind_segs.len(), 2);
         assert_eq!(ind_segs[1], "The service accepts local requests.");
 
         // Company suffixes split before a new capitalized sentence, stay joined before lowercase.
         assert_eq!(
-            split_segments_ascii("The contract went to Acme Inc. Delivery begins Monday.").len(),
+            split_segments("The contract went to Acme Inc. Delivery begins Monday.").len(),
             2
         );
-        assert_eq!(
-            split_segments_ascii("Acme Inc. announced the deal.").len(),
-            1
-        );
+        assert_eq!(split_segments("Acme Inc. announced the deal.").len(), 1);
     }
 
     /// Every top-level fenced block in `text`, byte-for-byte from opener to
@@ -1144,12 +1212,12 @@ Final sentence summarizing throughput and safety guarantees.\n";
         // is code and the block ends at the real closer.
         let block = "```\nfirst line\n```\u{a0}\nsecond line\n```";
         assert_eq!(
-            split_segments_ascii(&format!("{block}\nFollowing paragraph.")),
+            split_segments(&format!("{block}\nFollowing paragraph.")),
             vec![block, "Following paragraph."]
         );
         let crlf = "```\r\ncode \r\n``` \t\r";
         assert_eq!(
-            split_segments_ascii(&format!("{crlf}\nAfter.\r")),
+            split_segments(&format!("{crlf}\nAfter.\r")),
             vec![crlf, "After."]
         );
     }
@@ -1157,7 +1225,7 @@ Final sentence summarizing throughput and safety guarantees.\n";
     #[test]
     fn top_level_fence_open_at_eof_keeps_trailing_lines() {
         assert_eq!(
-            split_segments_ascii("Intro to the tail example.\n```sh\necho shell_example\n\n\n"),
+            split_segments("Intro to the tail example.\n```sh\necho shell_example\n\n\n"),
             vec![
                 "Intro to the tail example.",
                 "```sh\necho shell_example\n\n\n"
@@ -1196,9 +1264,7 @@ Final sentence summarizing throughput and safety guarantees.\n";
     #[test]
     fn conjunction_with_trailing_comma_continues_etc_parenthetical() {
         assert_eq!(
-            split_segments_ascii(
-                "Use tar, etc. (if installed) OR, failing that, unzip the archive."
-            ),
+            split_segments("Use tar, etc. (if installed) OR, failing that, unzip the archive."),
             vec!["Use tar, etc. (if installed) OR, failing that, unzip the archive."]
         );
     }
@@ -1218,6 +1284,39 @@ Final sentence summarizing throughput and safety guarantees.\n";
             let input = format!("{prefix}{fixture}");
             let r = TextCrusher::default().compress(&input, "echo example", Some(0.1));
             assert_eq!(r.compressed, input);
+        }
+    }
+
+    /// Reviewer case: a multiline HTML comment holding a tilde fence marker,
+    /// then a real fence in a list item. The marker is HTML, not a fence, so
+    /// the list fence must still force a passthrough.
+    #[test]
+    fn fence_marker_in_html_comment_does_not_hide_list_fence() {
+        let input = format!(
+            "{}<!--\n~~~markdown\n-->\n- Run the check:\n  ```sh\n  echo migration safeguards\n  ```\n",
+            "Routine status line with enough words to rank.\n".repeat(20)
+        );
+        let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
+        assert_eq!(r.compressed, input);
+    }
+
+    /// Reviewer case: CJK prose takes the ICU path, which must keep a fenced
+    /// example as one verbatim segment (indentation and repeated lines kept).
+    #[test]
+    fn cjk_document_keeps_fenced_example_verbatim() {
+        let example = "~~~markdown\n- ```sh\n  run_service --port 8080\n  run_service --port 8080\n  ```\n~~~";
+        let input = format!("{}{example}\n", "下面介绍如何配置服务。\n".repeat(20));
+        for ratio in [1.0, 0.5, 0.2] {
+            let out = TextCrusher::default().compress(&input, "run_service", Some(ratio));
+            let blocks = fence_blocks(&out.compressed);
+            assert!(
+                blocks.iter().all(|b| b == example),
+                "fenced example changed at ratio {ratio}:\n{}",
+                out.compressed
+            );
+            if ratio == 1.0 {
+                assert_eq!(blocks, vec![example]);
+            }
         }
     }
 
