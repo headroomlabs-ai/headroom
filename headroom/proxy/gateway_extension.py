@@ -374,6 +374,7 @@ class GatewayTurn:
             ccr_armed=self._ccr_armed,
             wire_shape="openai_responses" if self.responses_shape else None,
             ttl_seconds=self.caps.turn_ttl_seconds,
+            history=self.body,
             steering_block=self._steering_block,
         )
         return defer

@@ -43,6 +43,7 @@ import httpx
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
+from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
 from headroom.config import resolve_omlx_target_api_url
@@ -85,6 +86,7 @@ from headroom.proxy.helpers import (
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
     tool_search_deferral_enabled,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
@@ -772,6 +774,7 @@ class AnthropicHandlerMixin:
     def _outgoing_redeemable_markers(
         body: Any,
         previous_forwarded_messages: list[dict[str, Any]] | None = None,
+        history: HistoryIndex | None = None,
     ) -> tuple[bool, bool]:
         """Which owned markers does the outgoing body carry?
 
@@ -789,7 +792,8 @@ class AnthropicHandlerMixin:
         Ownership is verified rather than shape-matched: the marker shape is not
         unique to Headroom, and adopting another context tool's hash would send
         the model to an endpoint that is guaranteed to miss (#2836). A hash that
-        survives ``verify_ownership`` is redeemable right now.
+        survives ``verify_ownership`` is redeemable right now, from the store
+        or from ``history``, the client's original messages.
 
         Errors are swallowed deliberately and answered ``(True, True)``. This
         gates a wire-format decision, and the safe direction on an unexpected
@@ -813,7 +817,7 @@ class AnthropicHandlerMixin:
             probe.scan_for_markers(messages)
             if not probe.detected_hashes:
                 return False, False
-            probe.verify_ownership()
+            probe.verify_ownership(history=history)
             if not probe.detected_hashes:
                 return False, False
             return True, has_new_ccr_markers(
@@ -1779,6 +1783,8 @@ class AnthropicHandlerMixin:
                     )
             if input_event.tools is not None:
                 body["tools"] = input_event.tools
+            # One lazy index per request for the CCR ownership checks below.
+            ccr_history = HistoryIndex(original_client_messages)
 
             # Snapshot the client's cache_control breakpoints before any
             # transform runs; paired with the outbound count right before
@@ -3212,8 +3218,11 @@ class AnthropicHandlerMixin:
                 injector.scan_for_markers(optimized_messages)
                 # Shape-only scanning also matches markers from other context
                 # tools; drop hashes this proxy never actually stored before
-                # they can drive tool injection (issue #2836).
-                ccr_present_hashes = injector.verify_ownership()
+                # they can drive tool injection (issue #2836). Off the event
+                # loop: a store miss indexes the whole request's history.
+                ccr_present_hashes = await asyncio.to_thread(
+                    injector.verify_ownership, history=ccr_history
+                )
                 if inject_system_instructions and injector.has_compressed_content:
                     optimized_messages = injector.inject_into_system_message(
                         optimized_messages, tools=tools
@@ -4717,7 +4726,12 @@ class AnthropicHandlerMixin:
                 # turns stream with ``headroom_retrieve`` withheld from the
                 # client and served by the proxy in a continuation round.
                 owned_marker, new_owned_marker = (
-                    self._outgoing_redeemable_markers(body, previous_forwarded_messages)
+                    await asyncio.to_thread(
+                        self._outgoing_redeemable_markers,
+                        body,
+                        previous_forwarded_messages,
+                        ccr_history,
+                    )
                     if retrieve_tool_is_offered
                     else (False, False)
                 )
@@ -5079,8 +5093,8 @@ class AnthropicHandlerMixin:
                             logger.warning(
                                 f"[{request_id}] UPSTREAM_ERROR "
                                 f"status={response.status_code} "
-                                f"error_type={err_type} "
-                                f"error_msg={err_msg!r} "
+                                f"error_type={upstream_text_for_log(str(err_type))} "
+                                f"error_msg={upstream_text_for_log(repr(err_msg))} "
                                 f"model={safe_id(model)} "
                                 f"compressed={'yes' if transforms_applied else 'no'} "
                                 f"transforms={transforms_applied} "
@@ -5361,6 +5375,7 @@ class AnthropicHandlerMixin:
                                     tools,
                                     api_call_fn,
                                     provider="anthropic",
+                                    history=original_client_messages,
                                 )
                                 if final_resp_json is resp_json:
                                     # The handler intentionally returns the same

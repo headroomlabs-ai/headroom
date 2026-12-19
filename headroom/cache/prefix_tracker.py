@@ -1366,8 +1366,7 @@ class PrefixCacheTracker:
         """
         self._last_activity = time.time()
         self._turn_number += 1
-        self._last_original_messages = copy.deepcopy(original_messages or messages)
-        self._last_forwarded_messages = copy.deepcopy(messages)
+        self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)
         total_cached = cache_read_tokens + cache_write_tokens
@@ -1508,8 +1507,20 @@ class PrefixCacheTracker:
         (``update_from_response``), or stay at their conservative local value.
         """
         self._last_activity = time.time()
-        self._last_original_messages = copy.deepcopy(original_messages)
-        self._last_forwarded_messages = copy.deepcopy(returned_messages)
+        self._remember_messages(original_messages, returned_messages)
+
+    def _remember_messages(
+        self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
+    ) -> None:
+        """Snapshot this turn's transcript; kept empty in ``HEADROOM_STATE=none``."""
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            self._last_original_messages = []
+            self._last_forwarded_messages = []
+            return
+        self._last_original_messages = copy.deepcopy(original)
+        self._last_forwarded_messages = copy.deepcopy(forwarded)
 
     def resolved_cache_ttl_seconds(self) -> int:
         """Effective prompt-cache lifetime for this session's provider."""
@@ -1993,8 +2004,11 @@ class SessionTrackerStore:
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
-        if not messages or not self._default_config.enabled:
-            # No lineage signal, or freeze disabled: use the session tracker.
+        from headroom.paths import retains_content
+
+        if not messages or not self._default_config.enabled or not retains_content():
+            # No lineage signal, freeze disabled, or HEADROOM_STATE=none (a
+            # lineage snapshot is the transcript): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing
