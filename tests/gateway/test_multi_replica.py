@@ -1383,6 +1383,34 @@ def test_a_relay_that_stops_before_booking_hands_its_claim_back(replicas, outcom
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
+def test_an_owner_whose_relay_stopped_before_booking_asks_redis_again(
+    replicas, outcome_spy, monkeypatch
+):
+    """A both registered the turn and got the relay, then stopped before
+    booking. B's retry books the usage; A's expiry must see that in Redis and
+    record nothing more."""
+    from headroom.proxy import gateway_turn
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-owner-stopped")).json()["turn_id"]
+
+    async def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("replica shutting down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", stopped)
+        with pytest.raises(RuntimeError):
+            _relay(a, turn_id)
+    assert _relay(b, turn_id).status_code == 200
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
 def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
     """B booked the relay but Redis dropped the settle. Neither a retry to B nor
     A's expiry after the claim's lease may book the turn a second time."""

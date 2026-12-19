@@ -2889,6 +2889,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         return _error(
             404, "unknown_turn", f"Turn {turn_id!r} was already finished on another replica."
         )
+    # What this relay adds, so a hand-back below can take it out again.
+    held_usage = (turn.usage, turn.billed, len(turn.call_usages))
     turn.in_flight = True
     try:
         if usage is not None:
@@ -2992,7 +2994,12 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             # Stopped (cancelled or failed) before the outcome write began:
             # hand the claim back so a retry on any replica books the usage.
             # Once the write began it may finish after a cancel, so it stays.
+            # An owner's retained copy forgets this relay's usage and asks
+            # Redis again before it books (the retry may have booked it).
             shared = getattr(proxy, "gateway_shared_turns", None)
             if shared is not None:
                 turn.claimed = False
+                turn.shared = True
+                turn.usage, turn.billed, calls = held_usage
+                del turn.call_usages[calls:]
                 shared.unclaim(turn.turn_id)
