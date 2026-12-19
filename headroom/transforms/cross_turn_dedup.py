@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 __all__ = ["DedupBlock", "dedup_blocks", "is_prefix_monotonic"]
 
@@ -101,6 +101,9 @@ class DedupBlock:
     text: str
     turn: int
     protected: bool = False
+    # Visible parts before this block, since the previous indexed sibling.
+    # They can shadow a prefix but are never rewritten or used as targets.
+    preceding_text: tuple[str, ...] = ()
 
 
 def _is_trivial(line: str) -> bool:
@@ -172,7 +175,7 @@ def _index_lines(
     (surviving) lines should be passed here — never the lines of a span that was
     replaced by a pointer. Indexed by the line-number-stripped ``match_key`` so a
     later renumbered re-read of the same content finds this anchor."""
-    visible = seen_prefixes.setdefault(_ANCHOR_LIMIT, set())
+    visible = seen_prefixes[_ANCHOR_LIMIT]
     for li, ln in enumerate(lines):
         if ln is None:
             continue
@@ -272,8 +275,13 @@ def dedup_blocks(
         # A single message can contain multiple tool_result blocks.
         seen_prefixes: dict[int, set[str]] = {}
         for blk in blocks:
-            if out_blocks and out_blocks[-1].turn != blk.turn:
-                seen_prefixes.clear()
+            if not out_blocks or out_blocks[-1].turn != blk.turn:
+                seen_prefixes = {_ANCHOR_LIMIT: set()}
+            for part in blk.preceding_text:
+                for line in part.split("\n"):
+                    text = _num_and_key(line)[2].strip()
+                    for size, seen in seen_prefixes.items():
+                        seen.add(text[:size])
             lines = blk.text.split("\n")
 
             if blk.protected:
@@ -318,7 +326,7 @@ def dedup_blocks(
             # aligned with ``corpus``; _index_lines skips them.
             _index_lines(verbatim, len(corpus), anchor_index, seen_prefixes)
             corpus.append(verbatim)
-            out_blocks.append(DedupBlock(text="\n".join(out), turn=blk.turn, protected=False))
+            out_blocks.append(replace(blk, text="\n".join(out)))
 
         return out_blocks, stats
     except Exception as e:  # never break the proxy
