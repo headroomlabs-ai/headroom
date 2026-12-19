@@ -676,6 +676,10 @@ class PendingTurn:
     # The exact steering block output shaping placed on this OpenAI chat body;
     # a chat re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
+    # Whether the client's original /v1/compress request carried any 1h
+    # cache_control marker; re-drive bodies validate Anthropic TTL ordering
+    # against this original lane just like GatewayTurn.finish does.
+    client_uses_1h: bool = False
 
     @property
     def tool_call_provider(self) -> str:
@@ -1108,6 +1112,7 @@ class RequestTransformer:
         caps: GatewayCapabilities,
         system: Any = None,
         conversation: str | None = None,
+        tool_choice: Any = None,
     ) -> None:
         self.provider = provider
         self.system = system
@@ -1118,6 +1123,7 @@ class RequestTransformer:
         self.caps = caps
         # ``TurnContext.conversation``: the gateway session, when one is named.
         self.conversation = conversation
+        self.tool_choice = tool_choice
         self.result: RequestTransformResult | None = None
         # Tool-definition tokens the request hooks ADDED (e.g. a search tool).
         # The compress handler adds it to ``tokens_after``: it is sent too.
@@ -1211,6 +1217,7 @@ class RequestTransformer:
             count_tools=count_tools,
             system=self.system,
             conversation=self.conversation,
+            tool_choice=self.tool_choice,
         )
         if hooks:
             msg_before = _safe_count(count_messages, messages)
@@ -1645,6 +1652,7 @@ def register_pending_turn(
     wire_shape: str | None = None,
     history: Any = None,
     steering_block: str | None = None,
+    client_uses_1h: bool = False,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise."""
     registry = getattr(proxy, "gateway_turns", None)
@@ -1670,6 +1678,7 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        client_uses_1h=client_uses_1h,
     )
     registry.register(turn)
     return turn
@@ -1852,6 +1861,48 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         redrive_body["messages"] = with_openai_chat_steering(step.messages, turn.steering_block)
     if step.tools is not None:
         redrive_body["tools"] = step.tools
+    if not turn.responses_shape and "anthropic" in (
+        turn.provider,
+        provider_for_model(turn.model),
+    ):
+        # Last stop before a re-drive body leaves: CCR retrieval or a response
+        # hook may restore/reload tools or append messages whose cache_control
+        # markers exceed Anthropic's budget or put a 5m breakpoint before a 1h
+        # one. Mirror GatewayTurn.finish using the client's original TTL lane.
+        from headroom.proxy.helpers import (
+            enforce_cache_breakpoint_budget,
+            enforce_cache_control_ttl_order,
+        )
+
+        system, guarded, tools, budget = enforce_cache_breakpoint_budget(
+            redrive_body.get("system"),
+            redrive_body.get("messages"),
+            redrive_body.get("tools"),
+            client_messages=None,
+            request_id=turn.turn_id,
+        )
+        if budget["repaired"]:
+            if redrive_body.get("system") is not None:
+                redrive_body["system"] = system
+            if redrive_body.get("messages") is not None:
+                redrive_body["messages"] = guarded
+            if redrive_body.get("tools") is not None:
+                redrive_body["tools"] = tools
+
+        ttl_system, ttl_messages, ttl_tools, ttl_stats = enforce_cache_control_ttl_order(
+            redrive_body.get("system"),
+            redrive_body.get("messages"),
+            redrive_body.get("tools"),
+            client_uses_1h=turn.client_uses_1h,
+            request_id=turn.turn_id,
+        )
+        if ttl_stats["violation"]:
+            if redrive_body.get("system") is not None:
+                redrive_body["system"] = ttl_system
+            if redrive_body.get("messages") is not None:
+                redrive_body["messages"] = ttl_messages
+            if redrive_body.get("tools") is not None:
+                redrive_body["tools"] = ttl_tools
     return {
         "action": "redrive",
         "turn_id": turn.turn_id,
