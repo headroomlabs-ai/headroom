@@ -164,6 +164,15 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
                 if not isinstance(owner, str) or not owner:
                     return data
                 result = await self._sidecar_compress(messages, model, owner)
+                if result.get("tokens_saved", 0) > 0 and result.get("ccr_retrieval") != "http":
+                    # Without HTTP retrieval the sidecar returns legacy CCR
+                    # hashes this agent has no tool to resolve.
+                    logger.warning(
+                        "Headroom Sidecar: HTTP retrieval is off on %s; forwarding the "
+                        "original messages. Set HEADROOM_CCR_RETRIEVAL=http on the sidecar.",
+                        self._sidecar_url,
+                    )
+                    return data
             elif self._api_key:
                 result = await self._cloud_compress(messages, model)
             else:

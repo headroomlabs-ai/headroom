@@ -52,6 +52,7 @@ def publish(client, headers, **kwargs):
     body = response.json()
     text = body["messages"][-1]["content"]
     assert not body["ccr_hashes"] and "headroom_retrieve" not in response.text
+    assert body["ccr_retrieval"] == "http"
     assert "test-service-secret" not in response.text
     match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
     assert match, text[-400:]
@@ -171,6 +172,35 @@ async def test_litellm_callback(gateway, caplog):
         assert (await client.get(match[1], headers=owner)).content == output().encode()
         assert (await client.get(match[1], headers=ALICE)).status_code == 404
         assert (await client.get(match[1], headers=BOB)).status_code == 404
+
+
+async def test_litellm_callback_keeps_originals_without_http_retrieval(gateway, monkeypatch):
+    # HTTP retrieval rolled back on the sidecar: its CCR previews carry legacy
+    # hashes the LiteLLM agent cannot retrieve, so the callback must not use them.
+    from types import SimpleNamespace
+
+    import httpx
+
+    from headroom.integrations.litellm_callback import HeadroomCallback
+
+    monkeypatch.delenv("HEADROOM_CCR_RETRIEVAL")
+    callback = HeadroomCallback(
+        sidecar_url="http://127.0.0.1", sidecar_token=AUTH["x-headroom-proxy-token"]
+    )
+    transport = httpx.ASGITransport(app=app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        callback._client = client
+        data = {
+            "model": "gpt-4o",
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": output()}],
+        }
+        await callback.async_pre_call_hook(
+            user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
+            data=data,
+            call_type="acompletion",
+        )
+        assert data["messages"][0]["content"] == output()
+        assert callback.total_tokens_saved == 0
 
 
 def test_budget(gateway, monkeypatch):
