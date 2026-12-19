@@ -1378,6 +1378,9 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
 def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
     """One recommendation per target and heading, in first-seen order.
 
+    A merged entry stays at its heading's first index; an entry that could not be
+    joined stays at its own index.
+
     The model sometimes splits a section into two entries with the same
     heading, which wrote that heading twice into the file. Their bodies are
     joined under it (see ``join_bodies``); evidence and savings add up. A body
@@ -1386,27 +1389,32 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
     ``environment``) stay separate sections, as the writer matches saved
     headings exactly.
     """
-    merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
-    unmerged: list[Recommendation] = []
+    result: list[Recommendation] = []
+    # (target, heading) -> index in `result` of the entry later bodies join.
+    first_at: dict[tuple[RecommendationTarget, str], int] = {}
     for rec in recommendations:
         key = (rec.target, rec.section)
-        first = merged.get(key)
-        if first is None:
-            merged[key] = rec
+        index = first_at.get(key)
+        if index is None:
+            first_at[key] = len(result)
+            result.append(rec)
             continue
+        first = result[index]
         saved = first.estimated_tokens_saved + rec.estimated_tokens_saved
         # The writer puts a savings line, which is paragraph text, before the body.
         content = join_bodies(first.content, rec.content, annotated=saved > 0)
         if content is None:
-            unmerged.append(rec)
+            # Kept in place: the savings sort is stable, so on a tie its position
+            # decides which definition of a link label comes first in the file.
+            result.append(rec)
             continue
-        merged[key] = replace(
+        result[index] = replace(
             first,
             content=content,
             evidence_count=first.evidence_count + rec.evidence_count,
             estimated_tokens_saved=saved,
         )
-    return [*merged.values(), *unmerged]
+    return result
 
 
 def _as_str(val: object) -> str:

@@ -102,12 +102,24 @@ def _needs_gap(body: str) -> bool:
     The savings line is paragraph text. A body that starts with a block a paragraph
     absorbs (``2.`` list item, ``---``, an HTML block that cannot interrupt a
     paragraph) would render differently below it than below its heading. A body that
-    starts with paragraph text continues the savings line as it always has.
+    starts with paragraph text continues the savings line as it always has, unless
+    a link reference definition starts it.
     """
     alone = _block_shape("# x\n" + body)
     below = _block_shape("x\n" + body)
     # the first three tokens are the lead line's open, inline and close tokens
-    return len(alone) > 3 and alone[3][0] != "paragraph_open" and alone[3:] != below[3:]
+    if len(alone) > 3 and alone[3][0] != "paragraph_open" and alone[3:] != below[3:]:
+        return True
+    # A link reference definition cannot interrupt a paragraph: right below the
+    # savings line it would become its text, and links using it would break.
+    return _references("# x\n" + body) != _references("x\n" + body)
+
+
+def _references(text: str) -> object:
+    """The link reference definitions *text* makes, by label."""
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(text + "\n", env)
+    return env.get("references")
 
 
 def _after_paragraph(body: str, annotated: bool) -> bool:
@@ -141,9 +153,7 @@ def _render_body(body: str, annotated: bool) -> str:
 
 def _defines_reference(body: str) -> bool:
     """True if *body* holds a link reference definition (fenced code aside)."""
-    env: dict[str, object] = {}
-    _MARKDOWN.parse(sanitize_block_text(body) + "\n", env)
-    return bool(env.get("references"))
+    return bool(_references(sanitize_block_text(body)))
 
 
 def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:

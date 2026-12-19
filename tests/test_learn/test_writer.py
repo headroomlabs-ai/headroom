@@ -423,6 +423,47 @@ class TestClaudeCodeWriter:
         html = MarkdownIt("commonmark").render(content)
         assert '<a href="docs/recovery.md">the runbook</a>' in html
 
+    def test_a_rejected_rule_keeps_its_place_when_another_merge_succeeds(self, tmp_path):
+        """Savings ties keep first-seen order, so a rule left unmerged must stay where it was."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                rule("Recovery", "Review [runbook] before restoring", 30),
+                rule("Recovery", "Verify replication\n\n[runbook]: docs/recovery.md", 50),
+                rule("Deployment", "Deploy using [runbook]\n\n[runbook]: docs/deploy.md", 50),
+                rule("Recovery", "Check backups", 30),
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/recovery.md">runbook</a> before restoring' in html
+        assert 'Deploy using <a href="docs/recovery.md">runbook</a>' in html
+        assert "docs/deploy.md" not in html
+
+    def test_a_saved_definition_only_rule_still_defines_its_link(self, tmp_path):
+        """The savings line is paragraph text; a definition below it must not join it."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Guides", "Read [guide] first."),
+                {
+                    "section": "Guides",
+                    "content": "[guide]: docs/guide.md",
+                    "estimated_tokens_saved": 40,
+                },
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/guide.md">guide</a>' in html
+        assert "[guide]:" not in html
+
     def test_a_merge_does_not_redirect_another_sections_link(self, tmp_path):
         """Merged savings reorder sections; the first definition of a label must not change."""
 
