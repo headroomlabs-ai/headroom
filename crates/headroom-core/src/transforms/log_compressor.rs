@@ -395,23 +395,30 @@ impl LevelClassifier {
     fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
         let body = line.trim_end_matches('\r');
         if !body.contains('\r') {
-            return self.classify_segment(line);
+            let (level, low_confidence, _) = self.classify_segment(line);
+            return (level, low_confidence);
         }
+        // As within one segment, an explicit warning outranks a zero-count
+        // ERROR in another segment, but not a genuine error or failure.
         body.split('\r')
             .map(|segment| self.classify_segment(segment))
-            .max_by_key(|&(level, low_confidence)| match (level, low_confidence) {
-                (LogLevel::Error, false) => 8,
-                (LogLevel::Fail, _) => 7,
-                (LogLevel::Error, true) => 6,
-                (other, _) => level_severity(other),
-            })
-            .unwrap_or((LogLevel::Unknown, false))
+            .max_by_key(
+                |&(level, low_confidence, explicit_warn)| match (level, low_confidence) {
+                    (LogLevel::Error, false) => 10,
+                    (LogLevel::Fail, _) => 9,
+                    (LogLevel::Warn, _) if explicit_warn => 8,
+                    (LogLevel::Error, true) => 7,
+                    (other, _) => level_severity(other),
+                },
+            )
+            .map_or((LogLevel::Unknown, false), |(level, low, _)| (level, low))
     }
 
-    /// `classify_with_confidence` for one `\r` segment. Ambiguous matches are
-    /// tracked apart from accepted ones, so a later `WARNING` cannot promote
-    /// them and an accepted `FAIL` is not demoted by them.
-    fn classify_segment(&self, line: &str) -> (LogLevel, bool) {
+    /// `classify_with_confidence` for one `\r` segment, plus whether it
+    /// holds an explicit warning level marker. Ambiguous matches are tracked
+    /// apart from accepted ones, so a later `WARNING` cannot promote them
+    /// and an accepted `FAIL` is not demoted by them.
+    fn classify_segment(&self, line: &str) -> (LogLevel, bool, bool) {
         let bytes = line.as_bytes();
         let mut accepted: Option<LogLevel> = None;
         let mut ambiguous_error = false;
@@ -452,9 +459,9 @@ impl LevelClassifier {
             }
         }
         match accepted {
-            Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false),
-            _ if ambiguous_error && !explicit_warn => (LogLevel::Error, true),
-            other => (other.unwrap_or(LogLevel::Unknown), false),
+            Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false, explicit_warn),
+            _ if ambiguous_error && !explicit_warn => (LogLevel::Error, true, false),
+            other => (other.unwrap_or(LogLevel::Unknown), false, explicit_warn),
         }
     }
 }
@@ -716,7 +723,25 @@ fn shows_progress(segment: &str) -> bool {
         .collect::<Vec<_>>()
         .windows(3)
         .any(|w| w[0] == w[1] && w[1] == w[2] && "#=█▓▒░".contains(w[0]));
-    segment.contains('%') || fraction || bar
+    segment.contains('%') || fraction || bar || curl_meter_time_fields(segment) >= 3
+}
+
+/// Count of curl meter time columns in `segment` (`--:--:--` or `0:00:03`);
+/// a curl data row has three (total, spent, left) and no `%`.
+fn curl_meter_time_fields(segment: &str) -> usize {
+    segment
+        .split_whitespace()
+        .filter(|token| {
+            let parts: Vec<&str> = token.split(':').collect();
+            parts.len() == 3
+                && (parts.iter().all(|p| *p == "--")
+                    || parts.iter().enumerate().all(|(i, p)| {
+                        !p.is_empty()
+                            && (i == 0 || p.len() == 2)
+                            && p.bytes().all(|b| b.is_ascii_digit())
+                    }))
+        })
+        .count()
 }
 
 /// Levels carried by the `\r`-separated segments of a line, for lines that
@@ -1977,19 +2002,33 @@ impl LogCompressor {
     fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
-        // never shares a shape with a classified one. A line with an
-        // unlabeled `\r` segment counts as unclassified, so an `INFO`
-        // progress frame cannot hide the cause after it
-        // (`INFO Downloading 10%\rpermission denied: /cache`).
+        // never shares a shape with a classified one. A labeled line with an
+        // unlabeled `\r` segment that is not a progress frame also counts,
+        // ranked by the shape of that text, so an `INFO` frame cannot hide
+        // the cause after it (`INFO Downloading 10%\rpermission denied`)
+        // and a bare redraw beside an `INFO` line is not a candidate.
         let unclassified: Vec<(&LogLine, String)> = log_lines
             .iter()
-            .filter(|l| {
-                l.level == LogLevel::Unknown
-                    || inline_cr_segment_levels(&l.content, &self.levels)
-                        .contains(&LogLevel::Unknown)
+            .filter_map(|l| {
+                let shape = if l.level == LogLevel::Unknown {
+                    line_shape(&l.content)
+                } else {
+                    let body = l.content.trim_end_matches('\r');
+                    if !body.contains('\r') {
+                        return None;
+                    }
+                    let causes: Vec<&str> = body
+                        .split('\r')
+                        .filter(|segment| {
+                            !shows_progress(segment)
+                                && self.levels.classify_with_confidence(segment).0
+                                    == LogLevel::Unknown
+                        })
+                        .collect();
+                    line_shape(&causes.join(" "))
+                };
+                (!shape.is_empty()).then_some((l, shape))
             })
-            .map(|l| (l, line_shape(&l.content)))
-            .filter(|(_, shape)| !shape.is_empty())
             .collect();
         let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
         for (_, shape) in &unclassified {
@@ -4190,5 +4229,61 @@ mod tests {
         )];
         let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
         assert!(out.contains("permission denied: /cache/archive"), "{out}");
+    }
+
+    #[test]
+    fn progress_beside_info_does_not_crowd_out_unlabeled_diagnostic() {
+        let mut special = vec![(40, "permission denied: /cache".to_string())];
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        special.extend(
+            deps.iter()
+                .enumerate()
+                .map(|(i, dep)| (60 + i * 12, format!("Downloading 100%\rINFO Cached {dep}"))),
+        );
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache"), "{out}");
+    }
+
+    #[test]
+    fn zero_count_segment_does_not_outrank_explicit_warning_segment() {
+        let mut special: Vec<(usize, String)> = (0..10)
+            .map(|i| {
+                (
+                    10 + i * 15,
+                    "INFO completed with 0 ERROR entries\rWARN: retrying".to_string(),
+                )
+            })
+            .collect();
+        special.push((185, "WARN: switched to read-only mode".into()));
+        let config = LogCompressorConfig {
+            max_total_lines: 10,
+            ..Default::default()
+        };
+        let out = compress_without_ccr(&routine_log_with(&special, 200), config);
+        assert!(out.contains("WARN: switched to read-only mode"), "{out}");
+    }
+
+    #[test]
+    fn curl_meter_rows_collapse_while_status_records_stay() {
+        let meter = [
+            " 42  9.8M   42 4211k    0     0  3150k      0  0:00:03  0:00:01  0:00:02 3150k",
+            " 87  9.8M   87 8730k    0     0  4100k      0  0:00:02  0:00:02  0:00:01 4100k",
+            "100  9.8M  100  9.8M    0     0  4402k      0  0:00:02  0:00:02 --:--:-- 4402k",
+        ]
+        .join("\r");
+        let special = [
+            (60, meter),
+            (
+                101,
+                "HTTP 503\rHTTP 200\rERROR unexpected response".to_string(),
+            ),
+            (62, "ERROR fetch failed".to_string()),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("0:00:02  0:00:02 --:--:-- 4402k"), "{out}");
+        assert!(!out.contains("3150k\r"), "{out}");
+        assert!(out.contains("HTTP 503\rHTTP 200"), "{out}");
     }
 }
