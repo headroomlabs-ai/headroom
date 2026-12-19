@@ -1411,6 +1411,32 @@ def test_an_owner_whose_relay_stopped_before_booking_asks_redis_again(
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
+def test_an_owner_books_the_usage_of_its_interrupted_relay_on_expiry(
+    replicas, outcome_spy, monkeypatch
+):
+    """A's own relay stopped before booking and no retry came: A's expiry books
+    the provider usage that relay carried, not a usage-free estimate."""
+    from headroom.proxy import gateway_turn
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-owner-no-retry")).json()["turn_id"]
+
+    async def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("replica shutting down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", stopped)
+        with pytest.raises(RuntimeError):
+            _relay(a, turn_id)
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
 def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
     """B booked the relay but Redis dropped the settle. Neither a retry to B nor
     A's expiry after the claim's lease may book the turn a second time."""

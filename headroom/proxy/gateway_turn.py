@@ -777,6 +777,10 @@ class PendingTurn:
     # ``gateway.place_breakpoint`` marked this Anthropic body's transcript; a
     # re-drive marks its own the same way, or it pays the cached prefix again.
     breakpoint_placed: bool = False
+    # Usage of a relay that stopped before booking and handed its claim back
+    # (usage, billed, calls): booked on expiry only if this replica then wins
+    # the claim; a later relay here replaces it.
+    interrupted: tuple[Any, Any, list[Any]] | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -1392,6 +1396,12 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
                 return
         if not claimed:
             draft = None  # another replica took the relay and booked it
+        elif turn.interrupted is not None:
+            # This replica's own relay stopped before booking and nobody
+            # retried it: book the provider usage it carried.
+            turn.usage, turn.billed, calls = turn.interrupted
+            turn.call_usages.extend(calls)
+            turn.interrupted = None
     turn.outcome_draft = None
     if turn.runner is not None:
         _spawn(turn.runner.cancel())
@@ -2890,6 +2900,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             404, "unknown_turn", f"Turn {turn_id!r} was already finished on another replica."
         )
     # What this relay adds, so a hand-back below can take it out again.
+    turn.interrupted = None  # this relay's usage replaces an interrupted one's
     held_usage = (turn.usage, turn.billed, len(turn.call_usages))
     turn.in_flight = True
     try:
@@ -3000,6 +3011,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             if shared is not None:
                 turn.claimed = False
                 turn.shared = True
-                turn.usage, turn.billed, calls = held_usage
+                calls = held_usage[2]
+                turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
+                turn.usage, turn.billed = held_usage[0], held_usage[1]
                 del turn.call_usages[calls:]
                 shared.unclaim(turn.turn_id)
