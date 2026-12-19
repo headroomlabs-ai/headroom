@@ -740,7 +740,7 @@ class PendingTurnRegistry:
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
-        turn.size_bytes = approx_bytes(turn.body)
+        turn.size_bytes = _held_bytes(turn)
         with self._lock:
             dropped = self._sweep_locked(now)
             if 0 < self.max_bytes < turn.size_bytes:
@@ -906,6 +906,8 @@ def _held_bytes(turn: PendingTurn) -> int:
     results) are.
     """
     held = approx_bytes(turn.body)
+    if turn.history is not None:  # the client's original body, kept for retrieval
+        held += approx_bytes(turn.history)
     pending = turn.runner.pending_request if turn.runner is not None else None
     if not pending:
         return held
