@@ -1804,28 +1804,13 @@ def _strip_detection_envelope(content: str) -> str:
 _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
 # CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
-# A fence opened inside a string literal in source (``X = """```text``): the
-# run follows a quote mid-line, which a Markdown fence never does. The string
-# closes on the same line (``FENCE = "```"``) only if that same quote follows
-# the run; a quoted attribute inside a triple-quoted string does not close it.
-_STRING_FENCE_RE = re.compile(r"\S.*?(\"\"\"|'''|[\"'])(`{3,}|~{3,})(.*)$")
-
-
-def _string_fence_opener(line: str) -> str | None:
-    """The fence run that opens an example inside a string literal on ``line``."""
-    m = _STRING_FENCE_RE.match(line)
-    if m is None or m.group(1) in m.group(3):
-        return None
-    return m.group(2)
 
 
 def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
     """Lines of a view that lie outside fenced examples.
 
     Fences pair as in CommonMark: a closer is a bare run of the opener's marker,
-    at least as long. A fence that opens mid-line right after a quote, as in
-    a string literal in source, opens a block too; its line is kept as code.
-    A view may end inside an example, so a block still open
+    at least as long. A view may end inside an example, so a block still open
     at the end runs to the end. A view that starts mid-file may also start
     inside one: with ``first_bare_fence_closes`` an unpaired bare first fence is
     read as the closer of a block begun above the view, dropping the lines
@@ -1839,11 +1824,6 @@ def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str
         if m is None:
             if opener is None:
                 out.append(line)
-                # The string's example is excluded like a Markdown one, and its
-                # bare closer pairs with it instead of opening a new block.
-                if (string_run := _string_fence_opener(line)) is not None:
-                    opener = string_run
-                    seen_fence = True
             continue
         run, info = m.groups()
         if opener is not None:
@@ -1911,12 +1891,16 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     # Fence parsing can be fooled (a fence inside a string literal, a view that
     # skips lines), so code safety must not depend on it: split the view at every
     # line holding a fence marker and judge each piece alone. Any piece of code
-    # is enough, unless the text outside fences is a Markdown document. Only a
-    # bounded number of pieces reach the detector: those with the most lines
-    # that look like code, then the largest. A piece left unjudged keeps the view
-    # as code only if the regex code scorer alone would call it code: a lone
-    # keyword-like prose line ("from the archive ...") is not enough.
-    if _has_markdown_heading(_outside_fences(body_lines, False)):
+    # is enough, unless the text outside fences is a Markdown document. A
+    # Markdown fence starts its line, so a fence marker mid-line (in a string
+    # literal or a comment) means source, whatever a licence header looks like.
+    # Only a bounded number of pieces reach the detector: those with the most
+    # lines that look like code, then the largest. A piece left unjudged keeps
+    # the view as code only if the regex code scorer alone would call it code: a
+    # lone keyword-like prose line ("from the archive ...") is not enough.
+    if not _has_inline_fence(body_lines) and _has_markdown_heading(
+        _outside_fences(body_lines, False)
+    ):
         return None
     ranked = sorted(
         (
@@ -1960,6 +1944,19 @@ def _scores_as_code(lines: list[str]) -> bool:
 
 
 _FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")
+# What may precede a Markdown fence on its line: indentation, blockquote and
+# list markers (``> ```text``, ``- ```text``, ``1. ```text``).
+_FENCE_CONTAINER_CHARS = " \t>*+-.)0123456789"
+
+
+def _has_inline_fence(lines: list[str]) -> bool:
+    """Whether a fence marker follows other text on a line, as in a string literal
+    or a comment in source; Markdown never puts its fences there."""
+    for line in lines:
+        m = _FENCE_ANYWHERE_RE.search(line)
+        if m is not None and line[: m.start()].strip(_FENCE_CONTAINER_CHARS):
+            return True
+    return False
 
 
 def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:

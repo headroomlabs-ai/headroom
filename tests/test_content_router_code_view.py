@@ -186,8 +186,16 @@ def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter)
         f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n',
         "FENCE = \"```\"\nTILDES = '~~~'\n\n",  # whole fence strings on one line
         f'EXAMPLE = """```text title="run.log"\n{_LOG_LINES}\n```\n"""\n\n',  # quoted attribute
+        f'# Output starts with "```text".\nLOG = """\n{_LOG_LINES}\n```\n"""\n\n',  # in a comment
+        f'MARK = "```"; EXAMPLE = """```text\n{_LOG_LINES}\n```\n"""\n\n',  # two on one line
     ],
-    ids=["multi_line_example", "one_line_fence_strings", "quoted_fence_attribute"],
+    ids=[
+        "multi_line_example",
+        "one_line_fence_strings",
+        "quoted_fence_attribute",
+        "fence_in_a_comment",
+        "closed_string_before_opener",
+    ],
 )
 def test_fence_in_a_string_literal_after_a_header_comment_does_not_hide_code(
     router: ContentRouter, strings: str
