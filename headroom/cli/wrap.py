@@ -1748,7 +1748,7 @@ def _claim_wrap_key(
     inherited = (
         isinstance(entry, dict)
         and "original" in entry
-        and (bool(live) or _is_recorded_wrap_write(entry, current_value))
+        and (bool(live) or _is_recorded_wrap_write(entry, current_value, key=key))
     )
     original = entry.get("original") if inherited and isinstance(entry, dict) else current_value
     me = _self_holder(port)
@@ -1763,16 +1763,37 @@ def _claim_wrap_key(
     _write_wrap_owners(settings_path, owners)
 
 
-def _is_recorded_wrap_write(entry: object, value: str | None) -> bool:
+def _is_recorded_wrap_write(entry: object, value: str | None, *, key: str) -> bool:
     """Whether ``value`` is the URL the owner record says wrap last wrote.
 
-    Records from before ``written`` was stored never match, so for them only the
-    marker's port identifies a wrap URL, as before.
+    Records from before ``written`` was stored do not say which URL wrap wrote.
+    For them, a value that is exactly the URL wrap writes for a loopback port
+    with nothing listening on it counts: a sibling that exited may have written
+    it on a port the record no longer lists, and its proxy is gone. A gateway
+    the user set has another form or is still running, so it is kept.
     """
     if not isinstance(entry, dict) or value is None:
         return False
-    written = entry.get("written")
-    return isinstance(written, str) and value == written
+    if "written" in entry:
+        written = entry.get("written")
+        return isinstance(written, str) and value.strip() == written
+    port = _wrap_proxy_url_port(value, key=key)
+    return port is not None and _port_bind_error(port) is None
+
+
+def _wrap_proxy_url_port(value: str, *, key: str) -> int | None:
+    """The port of ``value`` if it is exactly the URL wrap writes to ``key``."""
+    if key == "ANTHROPIC_VERTEX_BASE_URL":
+        # The Vertex URL carries the project path, so it has no fixed form.
+        return None
+    match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", value.strip().removesuffix("/anthropic"))
+    if match is None or not 0 < int(match.group(1)) < 65536:
+        return None
+    port = int(match.group(1))
+    expected = f"http://127.0.0.1:{port}"
+    if key == "ANTHROPIC_FOUNDRY_BASE_URL":
+        expected = _foundry_proxy_url(expected)
+    return port if value.strip() == expected else None
 
 
 class _KeyRelease(NamedTuple):
@@ -1991,7 +2012,7 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
             # it, so with no owner left it is restored like the marker's own.
             entry = _read_wrap_owners(settings_path).get(key)
             if (
-                _is_recorded_wrap_write(entry, current_url)
+                _is_recorded_wrap_write(entry, current_url, key=key)
                 and not _live_holders(entry)
                 and isinstance(entry, dict)
                 and "original" in entry
@@ -6565,8 +6586,9 @@ def _recorded_wrap_original(
     )
     if marker is not None:
         ports.append(marker.get("port"))
-    written = entry.get("written") if isinstance(entry, dict) else None
-    if current_url.strip() != written and not any(wrote(port) for port in ports):
+    if not _is_recorded_wrap_write(entry, current_url, key=key) and not any(
+        wrote(port) for port in ports
+    ):
         return False, None
     if isinstance(entry, dict) and "original" in entry:
         return True, entry["original"]

@@ -1280,6 +1280,82 @@ def test_wrap_claude_foundry_keeps_the_original_after_a_sibling_exits_and_the_ow
     assert captured["ensure_kwargs"]["anthropic_api_url"] == gateway
 
 
+@pytest.mark.parametrize(
+    ("project_value", "expected"),
+    [
+        # Left by the sibling on 8788: wrap's, so the shell gateway is used.
+        (None, "https://gateway.example/anthropic"),
+        # Replaced by the user after the crash: their gateway is kept.
+        ("https://user-edit.example/anthropic", "https://user-edit.example/anthropic"),
+        # A local gateway of the user's that is running is kept too.
+        ("http://127.0.0.1:4000/anthropic", "http://127.0.0.1:4000/anthropic"),
+    ],
+)
+def test_wrap_claude_foundry_recovers_a_legacy_owner_record_without_written(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    project_value: str | None,
+    expected: str,
+) -> None:
+    # An older Headroom ran wraps on 8787 and 8788, closed 8788, then 8787
+    # crashed. Its owner record lists only 8787 and has no "written" field, and
+    # the file holds 8788's URL. After upgrading, a wrap on 8789 must not
+    # forward to the stopped 8788 proxy.
+    _bedrock_settings(monkeypatch, tmp_path)
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    real_pid = os.getpid()
+    pid = [real_pid]
+    alive = {real_pid}
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+    # Only the user's gateway on 4000 is listening; the old proxies are gone.
+    monkeypatch.setattr(
+        wrap_mod,
+        "_port_bind_error",
+        lambda port: OSError("in use") if port == 4000 else None,
+    )
+
+    def legacy_state() -> None:
+        settings = Path.cwd() / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"env": {}}), encoding="utf-8")
+        for owner, port in ((1111, 8787), (2222, 8788)):
+            pid[0] = owner
+            alive.add(owner)
+            _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+                wrap_mod._foundry_proxy_url(f"http://127.0.0.1:{port}"),
+                foundry_mode=True,
+                settings_path=settings,
+                port=port,
+            )
+        release = wrap_mod._release_wrap_key(settings, key)
+        wrap_mod._rehome_wrap_marker(
+            settings, key=key, survivor=release.survivor, original=release.original
+        )
+        alive.discard(2222)
+        alive.discard(1111)
+        owners = wrap_mod._read_wrap_owners(settings)
+        del owners[key]["written"]  # the record an older version wrote
+        wrap_mod._write_wrap_owners(settings, owners)
+        assert [h["port"] for h in owners[key]["holders"]] == [8787]
+        if project_value is not None:
+            settings.write_text(json.dumps({"env": {key: project_value}}), encoding="utf-8")
+        pid[0] = real_pid
+
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env=_FOUNDRY_SHELL_GATEWAY_ENV,
+        extra_args=("--project-settings",),
+        actual_port=8789,
+        setup=legacy_state,
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == expected
+
+
 def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
