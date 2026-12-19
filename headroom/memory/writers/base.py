@@ -14,8 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ...managed_block import block_pattern, sanitize_block_text
-from ..markdown_code import markdown_lines
+from ...managed_block import block_pattern, find_managed_block, sanitize_block_text
 
 # Marker delimiters for Headroom-managed sections (matches learn/writer.py).
 # Same block pattern and same content sanitising: memory content is
@@ -192,26 +191,14 @@ class AgentWriter(ABC):
 def _merge_section(file_path: Path, section: str) -> str:
     """Merge a marker-delimited section into an existing file.
 
-    A managed block starts at a line holding only the start marker and ends at the next line
-    holding only the end marker, both outside code blocks. Markers quoted inline or inside a
-    code block are a user's example: they are neither replaced nor paired with a real marker.
+    The managed block is found with the CommonMark reading ``headroom learn`` uses
+    (:func:`headroom.managed_block.find_managed_block`): markers quoted in prose, in a
+    code block or in a longer HTML block are a user's example and are never replaced.
     """
     if file_path.exists():
         existing = file_path.read_text(encoding="utf-8")
-        spans, start = [], None
-        for offset, line, in_code in markdown_lines(existing):
-            if in_code:
-                continue
-            if start is None and line.strip() == MARKER_START:
-                start = offset + line.index(MARKER_START)
-            elif start is not None and line.strip() == MARKER_END:
-                spans.append((start, offset + line.index(MARKER_END) + len(MARKER_END)))
-                start = None
-        if spans:
-            pieces, last = [], 0
-            for begin, end in spans:
-                pieces += [existing[last:begin], section]
-                last = end
-            return "".join(pieces) + existing[last:]
+        span = find_managed_block(existing, MARKER_START, MARKER_END)
+        if span:
+            return existing[: span[0]] + section + existing[span[1] :]
         return existing.rstrip() + "\n\n" + section + "\n"
     return section + "\n"

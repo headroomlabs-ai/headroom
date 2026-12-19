@@ -179,6 +179,22 @@ class TestMergeSection:
         assert "old content" not in result
         assert result.count("new content") == 1
 
+    def test_marker_inside_a_multiline_code_span_is_kept(self, tmp_path: Path):
+        example = f"Use ``\n    {MARKER_START}\nexample\n    {MARKER_END}\n`` as a template."
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{example}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert result.endswith(f"{MARKER_START}\nnew content\n{MARKER_END}\n")
+
+    def test_block_with_a_fenced_snippet_in_a_list_item_is_replaced(self, tmp_path: Path):
+        old = f"{MARKER_START}\n## Headroom Learned Context\n\n- ```sh\n  make test\n  ```\n{MARKER_END}"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{old}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert "make test" not in result
+        assert result.count(MARKER_START) == 1
+
     def test_real_block_after_a_quoted_example_is_replaced(self, tmp_path: Path):
         example = f"```\n{MARKER_START}\nexample\n{MARKER_END}\n```"
         existing = tmp_path / "notes.md"

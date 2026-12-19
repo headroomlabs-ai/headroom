@@ -14,12 +14,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from headroom._subprocess import run
 
-from ..managed_block import sanitize_block_text
+from ..managed_block import LINE, MARKDOWN, find_managed_block, sanitize_block_text
 from ._shared import claude_config_dir
 from .models import (
     ProjectInfo,
@@ -37,9 +36,8 @@ _MARKER_END = "<!-- headroom:learn:end -->"
 # Block structure comes from a CommonMark parser, not from per-line guesses: whether a line
 # opens, closes or sits inside a code fence depends on list items, blockquotes and lazy
 # paragraph continuation, which only a full block parser reads correctly.
-_MARKDOWN = MarkdownIt("commonmark")
-# The parser breaks lines at \r\n, \r and \n only (str.splitlines also breaks at \f, \x85 ...).
-_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
+_MARKDOWN = MARKDOWN
+_LINE = LINE
 
 
 def _unclosed_fence(text: str) -> Token | None:
@@ -120,35 +118,7 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     ``</pre>``) hides its own end marker and is not found: where it ends cannot be
     known, so ``_merge_into_file`` leaves such a file unchanged instead of guessing.
     """
-    tokens = _MARKDOWN.parse(text)
-    lines = _LINE.findall(text)
-    visible: set[int] = set()
-    for token in tokens:
-        # A comment block ends on its own line, so a marker is a one-line block. A marker
-        # line inside a longer block (<textarea>, <pre>, <div> ...) is hand-written content.
-        if (
-            token.type == "html_block"
-            and token.level == 0
-            and token.map is not None
-            and token.map[1] - token.map[0] == 1
-        ):
-            visible.add(token.map[0])
-    offset = 0
-    start: int | None = None
-    nested = False  # a start marker line inside code since the pending start
-    for index, line in enumerate(lines):
-        bare = line.rstrip()
-        if index in visible:
-            if bare == _MARKER_START:
-                start, nested = offset, False
-            elif bare == _MARKER_END and start is not None:
-                if not nested:
-                    return start, offset + len(bare)
-                start, nested = None, False
-        elif bare == _MARKER_START:
-            nested = True
-        offset += len(line)
-    return None
+    return find_managed_block(text, _MARKER_START, _MARKER_END)
 
 
 def _has_marker_line(text: str) -> bool:

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom.learn._shared import claude_config_dir
-from headroom.memory.markdown_code import markdown_lines
+from headroom.managed_block import LINE, level2_headings, marker_lines
 from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
 
 _JSON_FRONTMATTER_MARKER = "# headroom-frontmatter: json-v1"
@@ -110,6 +110,7 @@ def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
 # adapter keeps (_update_memory_md_index).
 _WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
 _ADAPTER_INDEX_HEADING = "## Headroom Shared Memory"
+_ADAPTER_INDEX_TITLE = _ADAPTER_INDEX_HEADING[3:]
 
 
 def _is_headroom_export(path: Path, text: str) -> bool:
@@ -123,8 +124,12 @@ def _is_headroom_export(path: Path, text: str) -> bool:
         return True
     name = path.name.lower()
     if name == "memory.md":
-        lines = {line.strip() for _, line, in_code in markdown_lines(text) if not in_code}
-        return _WRITER_BLOCK_START in lines or _ADAPTER_INDEX_HEADING in lines
+        # Only what CommonMark reads as the writer's marker or the index heading counts:
+        # a note may quote either inside a code block.
+        lines = LINE.findall(text)
+        if any(lines[i].strip() == _WRITER_BLOCK_START for i in marker_lines(text)):
+            return True
+        return any(title == _ADAPTER_INDEX_TITLE for _, title in level2_headings(text))
     if name.startswith("headroom_") and name.endswith(".md"):
         category = path.name[len("headroom_") : -len(".md")]
         return fields.get("name") == f"headroom-{category}" and fields.get(
@@ -463,26 +468,18 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
         if memory_md.exists():
             content = memory_md.read_text(encoding="utf-8")
-            # Only a heading outside code blocks is the index: a note may quote it as an example.
-            lines = markdown_lines(content)
-            heading = next(
-                (
-                    i
-                    for i, (_, line, in_code) in enumerate(lines)
-                    if not in_code and line.strip() == section_marker
-                ),
-                None,
+            # Only a heading CommonMark reads at the top level is the index: a note may quote
+            # it inside a code block.
+            headings = level2_headings(content)
+            index = next(
+                (k for k, (_, title) in enumerate(headings) if title == _ADAPTER_INDEX_TITLE), None
             )
-            if heading is not None:
-                # The section ends at the next level-2 heading outside code, or at the end.
-                next_section = next(
-                    (
-                        start - 1
-                        for start, line, in_code in lines[heading + 1 :]
-                        if not in_code and line.startswith("## ")
-                    ),
-                    -1,
-                )
+            if index is not None:
+                # The section ends at the next top-level ## heading, or at the end.
+                next_section = -1
+                if index + 1 < len(headings):
+                    next_line = headings[index + 1][0]
+                    next_section = sum(len(line) for line in LINE.findall(content)[:next_line]) - 1
                 if next_section == -1:
                     # Append at end
                     content = content.rstrip() + "\n" + "\n".join(new_entries) + "\n"
