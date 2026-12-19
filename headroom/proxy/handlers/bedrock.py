@@ -84,6 +84,7 @@ class BedrockHandlerMixin:
             _strip_internal_headers,
             extract_tags,
             read_request_json_with_bytes,
+            refuse_if_over_budget,
         )
         from headroom.proxy.modes import is_cache_mode
         from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
@@ -91,6 +92,11 @@ class BedrockHandlerMixin:
 
         start_time = time.time()
         request_id = await self._next_request_id()  # type: ignore[attr-defined]
+
+        # An InvokeModel call bills the upstream gateway, so this route honours
+        # the same spend budget as the generation routes (#5149): refuse before
+        # the body is read or the upstream is contacted.
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
 
         base = self._bedrock_upstream_base()
         if base is None:
