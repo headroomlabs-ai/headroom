@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -6503,22 +6503,33 @@ def _is_wrap_owned_loopback_url(url: str, *, port: int, source: str, wrap_source
 
 
 def _foundry_upstream_from_claude_env(
-    claude_env: Mapping[str, tuple[str, str]], *, port: int, wrap_settings_source: str
+    claude_env_layers: Sequence[tuple[str, Mapping[str, object]]],
+    *,
+    port: int,
+    wrap_settings_source: str,
 ) -> str | None:
     """The Foundry endpoint Claude Code would use, for the proxy to forward to.
 
     Read from the same layers as ``CLAUDE_CODE_USE_FOUNDRY`` (shell and Claude
     settings): ``ANTHROPIC_FOUNDRY_BASE_URL``, else the URL derived from
-    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is skipped, so the
-    proxy never forwards to itself.
+    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is dropped from
+    its layer before the overlay, so the proxy never forwards to itself and a
+    lower-precedence gateway it was hiding (say, one in the shell) still wins.
     """
-    url, source = claude_env.get("ANTHROPIC_FOUNDRY_BASE_URL", ("", ""))
-    url = url.strip()
-    if url and not _is_wrap_owned_loopback_url(
-        url, port=port, source=source, wrap_source=wrap_settings_source
-    ):
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    layers = []
+    for source, values in claude_env_layers:
+        url = str(values.get(key) or "").strip()
+        if url and _is_wrap_owned_loopback_url(
+            url, port=port, source=source, wrap_source=wrap_settings_source
+        ):
+            values = {k: v for k, v in values.items() if k != key}
+        layers.append((source, values))
+    claude_env = claude_effective_env(*layers)
+    url = claude_env.get(key, ("", ""))[0]
+    if url:
         return url
-    resource = claude_env.get("ANTHROPIC_FOUNDRY_RESOURCE", ("", ""))[0].strip()
+    resource = claude_env.get("ANTHROPIC_FOUNDRY_RESOURCE", ("", ""))[0]
     return _foundry_upstream_url(resource) if resource else None
 
 
@@ -6760,7 +6771,7 @@ def claude(
         foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
         if foundry_on and not bedrock_on:
             foundry_upstream = _foundry_upstream_from_claude_env(
-                _claude_env, port=port, wrap_settings_source=str(_wrap_settings_path)
+                _claude_env_sources, port=port, wrap_settings_source=str(_wrap_settings_path)
             )
 
         # Detect Vertex mode: with CLAUDE_CODE_USE_VERTEX=1, Claude Code IGNORES

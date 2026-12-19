@@ -1086,16 +1086,44 @@ def test_wrap_claude_foundry_skips_its_own_stale_loopback_url(
 
 
 def test_foundry_upstream_skips_a_loopback_url_in_the_wrap_settings_file() -> None:
-    claude_env = {
-        "ANTHROPIC_FOUNDRY_BASE_URL": (
-            "http://127.0.0.1:9999/anthropic",
+    layers = [
+        ("shell environment", {"ANTHROPIC_FOUNDRY_RESOURCE": "prod"}),
+        (
             "/w/.claude/settings.local.json",
+            {"ANTHROPIC_FOUNDRY_BASE_URL": "http://127.0.0.1:9999/anthropic"},
         ),
-        "ANTHROPIC_FOUNDRY_RESOURCE": ("prod", "shell environment"),
-    }
+    ]
 
     upstream = wrap_mod._foundry_upstream_from_claude_env(
-        claude_env, port=8787, wrap_settings_source="/w/.claude/settings.local.json"
+        layers, port=8787, wrap_settings_source="/w/.claude/settings.local.json"
     )
 
     assert upstream == wrap_mod._foundry_upstream_url("prod")
+
+
+def test_wrap_claude_foundry_stale_local_url_falls_back_to_the_shell_gateway(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A crashed wrap's loopback URL in settings.local.json hides the shell's
+    # explicit gateway in the overlay; skipping it must recover that gateway,
+    # not fall through to the resource-derived endpoint.
+    _bedrock_settings(monkeypatch, tmp_path)
+    real_settings_env = wrap_mod._claude_settings_env
+
+    def settings_env(path: Path) -> dict:
+        if path.name == "settings.local.json":
+            return {"ANTHROPIC_FOUNDRY_BASE_URL": "http://127.0.0.1:8787/anthropic"}
+        return real_settings_env(path)
+
+    monkeypatch.setattr(wrap_mod, "_claude_settings_env", settings_env)
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env={
+            "CLAUDE_CODE_USE_FOUNDRY": "1",
+            "ANTHROPIC_FOUNDRY_BASE_URL": "https://gateway.example/anthropic",
+            "ANTHROPIC_FOUNDRY_RESOURCE": "prod",
+        },
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == "https://gateway.example/anthropic"
