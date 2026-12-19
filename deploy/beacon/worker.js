@@ -112,6 +112,14 @@ const ALLOWED_KEYS = [
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
+  // What one model call looked like: what filled its context, how many tool
+  // calls it answered, what happened to each new tool result, and how often
+  // and how late a fold was retrieved. Aggregates over every turn plus a
+  // capped, unordered sample of turns. A sampled turn is a string of
+  // dot-separated integers (counts, power-of-two size buckets, indices into
+  // closed lists): no identifier, no timestamp, no name. See
+  // headroom/telemetry/turns.py for the row layout.
+  'turns',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -138,6 +146,8 @@ const ALLOWED_RESOURCE = [
 // a list of spec; mapOf(spec) is an object whose KEYS are data (transform
 // names, skip reasons, status codes), each key itself held to 'str'.
 const MAP = Symbol('map');
+// On an object spec: the key without which the object is not stored at all.
+const NEEDS = Symbol('needs');
 const mapOf = (spec) => ({ [MAP]: spec });
 const nums = (...keys) => Object.fromEntries(keys.map((k) => [k, 'num']));
 
@@ -150,6 +160,42 @@ const USAGE = nums(
   'n', 'original', 'saved', 'tool_saved', 'output', 'cache_read', 'cache_write',
   'cache_write_inferred', 'cache_write_5m', 'cache_write_1h', 'uncached'
 );
+
+// One sampled turn: dot-separated small integers and nothing else, so a row
+// cannot carry text whatever a client puts in it.
+const TURN_ROW = /^\d{1,3}(?:\.\d{1,3}){0,63}$/;
+// TOOL_CATEGORIES in headroom/telemetry/turns.py. A tool name comes from the
+// user's own setup, so this field is held to the list itself, not to a shape a
+// real tool name could also have.
+const TURN_TOOL =
+  /^(?:other|mcp|retrieve|read|bash|grep|glob|edit|write|web_fetch|web_search|task|todo)$/;
+// The other names a `turns` record carries, each held to its own list in
+// turns.py for the same reason: a slug check alone would store any lowercase
+// word a client put there. FOLD_CLASSES, CACHE_MISS_REASONS, STOP_REASONS.
+const TURN_FOLD =
+  /^(?:unknown|passthrough|lossless|terminal_cleanup|lossy_retrievable|ccr_backed|lossy|rewritten)$/;
+const TURN_MISS = /^(?:none|ttl_expiry|prefix_change|unknown)$/;
+const TURN_STOP =
+  /^(?:unknown|end_turn|tool_use|max_tokens|stop_sequence|pause_turn|refusal|other)$/;
+// TTL_CLASSES, COLD_EVENTS and ENDPOINTS: what the prompt cache was asked to
+// keep and for how long, what made a turn start cold, and the kind of
+// provider endpoint it went to.
+const TURN_TTL = /^(?:none|5m|1h|other|implicit)$/;
+const TURN_COLD =
+  /^(?:none|first_turn|model_switch|tools_changed|system_changed|history_rewritten|endpoint_changed)$/;
+const TURN_ENDPOINT = /^(?:other|anthropic|bedrock|vertex|openai|azure)$/;
+// Every row layout a client has shipped: ROW_FIELDS in turns.py, joined. A new
+// layout is added here, never matched by shape.
+const TURN_ROW_LAYOUTS = [
+  'family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs'
+    + '.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in'
+    + '.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags'
+    + '.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size',
+];
+const TURN_ROW_FIELDS = new RegExp(
+  `^(?:${TURN_ROW_LAYOUTS.map((layout) => layout.replaceAll('.', '\\.')).join('|')})$`
+);
+const HISTOGRAM = { edges: ['num'], counts: ['num'] };
 
 const NESTED = {
   schema_version: 'num',
@@ -212,6 +258,48 @@ const NESTED = {
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
+  // TurnStats.payload() in headroom/telemetry/turns.py.
+  turns: {
+    ...nums('layout', 'n', 'dropped', 'skipped', 'compared', 'markers_emitted'),
+    context: nums(
+      'system', 'tool_defs', 'text', 'tool_use', 'tool_result', 'thinking', 'opaque',
+      'media_blocks'
+    ),
+    hist: {
+      tool_calls: HISTOGRAM, new_results: HISTOGRAM, breakpoints: HISTOGRAM,
+      prefix_size: HISTOGRAM,
+    },
+    tools: [{ tool: TURN_TOOL, n: 'num' }],
+    folds: [{ class: TURN_FOLD, ...nums('n', 'tokens_in', 'tokens_out') }],
+    retrieval: {
+      ...nums('n', 'client', 'server'),
+      lag_edges: ['num'],
+      by: [{ class: TURN_FOLD, ...nums('n', 'rode_along', 'lag_unknown'), lag: ['num'] }],
+    },
+    gap: { edges_s: ['num'], hits: ['num'], misses: ['num'] },
+    // For a prompt-cache estimator. Idle time over the cache lifetime asked
+    // for, with the misses that had a stable prefix inside it (`early`); idle
+    // time since any conversation last sent the same system prompt and tools;
+    // the share of the expected cached tokens that was read.
+    ttl: [{ ttl: TURN_TTL, n: 'num' }],
+    gap_ratio: { edges: ['num'], hits: ['num'], misses: ['num'], early: ['num'] },
+    shared_gap: { hits: ['num'], misses: ['num'] },
+    read_ratio: { edges: ['num'], counts: ['num'] },
+    cold: [{ event: TURN_COLD, n: 'num' }],
+    endpoint: [{ endpoint: TURN_ENDPOINT, n: 'num' }],
+    miss: [{ reason: TURN_MISS, n: 'num' }],
+    stop: [{ reason: TURN_STOP, n: 'num' }],
+    rows: {
+      // Names of the row's fields, in order. Rows whose layout is not one
+      // listed above are not stored: numbers without their names say nothing.
+      [NEEDS]: 'fields',
+      fields: TURN_ROW_FIELDS,
+      ...nums('seen', 'retrieval_seen'),
+      data: [TURN_ROW],
+      retrieval_data: [TURN_ROW],
+      truncated: 'bool',
+    },
+  },
 };
 
 // A key allowed at the top but given no shape would be dropped in full. Fail
@@ -261,7 +349,7 @@ function clean(spec, value, depth = 0) {
     const kept = clean(s, value[key], depth + 1);
     if (kept !== undefined) out[key] = kept;
   }
-  return out;
+  return spec[NEEDS] && !Object.hasOwn(out, spec[NEEDS]) ? undefined : out;
 }
 
 // Cap on what ARRIVES, compressed or not.

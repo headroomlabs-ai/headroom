@@ -1086,6 +1086,1268 @@
                           "values": []
                         }
                       }
+                    },
+                    {
+                      "key": "turns",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "layout",
+                              "value": {
+                                "intValue": "1"
+                              }
+                            },
+                            {
+                              "key": "n",
+                              "value": {
+                                "intValue": "3"
+                              }
+                            },
+                            {
+                              "key": "dropped",
+                              "value": {
+                                "intValue": "0"
+                              }
+                            },
+                            {
+                              "key": "skipped",
+                              "value": {
+                                "intValue": "0"
+                              }
+                            },
+                            {
+                              "key": "context",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "system",
+                                      "value": {
+                                        "intValue": "9000"
+                                      }
+                                    },
+                                    {
+                                      "key": "tool_defs",
+                                      "value": {
+                                        "intValue": "27000"
+                                      }
+                                    },
+                                    {
+                                      "key": "text",
+                                      "value": {
+                                        "intValue": "1200"
+                                      }
+                                    },
+                                    {
+                                      "key": "tool_use",
+                                      "value": {
+                                        "intValue": "1600"
+                                      }
+                                    },
+                                    {
+                                      "key": "tool_result",
+                                      "value": {
+                                        "intValue": "48800"
+                                      }
+                                    },
+                                    {
+                                      "key": "thinking",
+                                      "value": {
+                                        "intValue": "0"
+                                      }
+                                    },
+                                    {
+                                      "key": "opaque",
+                                      "value": {
+                                        "intValue": "0"
+                                      }
+                                    },
+                                    {
+                                      "key": "media_blocks",
+                                      "value": {
+                                        "intValue": "0"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "hist",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "breakpoints",
+                                      "value": {
+                                        "kvlistValue": {
+                                          "values": [
+                                            {
+                                              "key": "edges",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "2"
+                                                    },
+                                                    {
+                                                      "intValue": "3"
+                                                    },
+                                                    {
+                                                      "intValue": "4"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "key": "counts",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "3"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "new_results",
+                                      "value": {
+                                        "kvlistValue": {
+                                          "values": [
+                                            {
+                                              "key": "edges",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "2"
+                                                    },
+                                                    {
+                                                      "intValue": "3"
+                                                    },
+                                                    {
+                                                      "intValue": "4"
+                                                    },
+                                                    {
+                                                      "intValue": "6"
+                                                    },
+                                                    {
+                                                      "intValue": "8"
+                                                    },
+                                                    {
+                                                      "intValue": "16"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "key": "counts",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "prefix_size",
+                                      "value": {
+                                        "kvlistValue": {
+                                          "values": [
+                                            {
+                                              "key": "edges",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "1024"
+                                                    },
+                                                    {
+                                                      "intValue": "4096"
+                                                    },
+                                                    {
+                                                      "intValue": "16384"
+                                                    },
+                                                    {
+                                                      "intValue": "65536"
+                                                    },
+                                                    {
+                                                      "intValue": "262144"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "key": "counts",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "3"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "tool_calls",
+                                      "value": {
+                                        "kvlistValue": {
+                                          "values": [
+                                            {
+                                              "key": "edges",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "2"
+                                                    },
+                                                    {
+                                                      "intValue": "3"
+                                                    },
+                                                    {
+                                                      "intValue": "4"
+                                                    },
+                                                    {
+                                                      "intValue": "6"
+                                                    },
+                                                    {
+                                                      "intValue": "8"
+                                                    },
+                                                    {
+                                                      "intValue": "16"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "key": "counts",
+                                              "value": {
+                                                "arrayValue": {
+                                                  "values": [
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "1"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    },
+                                                    {
+                                                      "intValue": "0"
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "tools",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "mcp"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "retrieve"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "read"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "bash"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "grep"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "tool",
+                                            "value": {
+                                              "stringValue": "edit"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "folds",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "class",
+                                            "value": {
+                                              "stringValue": "passthrough"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "4"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_in",
+                                            "value": {
+                                              "intValue": "19400"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_out",
+                                            "value": {
+                                              "intValue": "19400"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "class",
+                                            "value": {
+                                              "stringValue": "lossless"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_in",
+                                            "value": {
+                                              "intValue": "2500"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_out",
+                                            "value": {
+                                              "intValue": "1900"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "class",
+                                            "value": {
+                                              "stringValue": "lossy_retrievable"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_in",
+                                            "value": {
+                                              "intValue": "17000"
+                                            }
+                                          },
+                                          {
+                                            "key": "tokens_out",
+                                            "value": {
+                                              "intValue": "1200"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "compared",
+                              "value": {
+                                "intValue": "3"
+                              }
+                            },
+                            {
+                              "key": "markers_emitted",
+                              "value": {
+                                "intValue": "1"
+                              }
+                            },
+                            {
+                              "key": "retrieval",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "n",
+                                      "value": {
+                                        "intValue": "1"
+                                      }
+                                    },
+                                    {
+                                      "key": "client",
+                                      "value": {
+                                        "intValue": "1"
+                                      }
+                                    },
+                                    {
+                                      "key": "server",
+                                      "value": {
+                                        "intValue": "0"
+                                      }
+                                    },
+                                    {
+                                      "key": "lag_edges",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "1"
+                                            },
+                                            {
+                                              "intValue": "2"
+                                            },
+                                            {
+                                              "intValue": "3"
+                                            },
+                                            {
+                                              "intValue": "5"
+                                            },
+                                            {
+                                              "intValue": "9"
+                                            },
+                                            {
+                                              "intValue": "17"
+                                            },
+                                            {
+                                              "intValue": "33"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "by",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "kvlistValue": {
+                                                "values": [
+                                                  {
+                                                    "key": "class",
+                                                    "value": {
+                                                      "stringValue": "lossy_retrievable"
+                                                    }
+                                                  },
+                                                  {
+                                                    "key": "n",
+                                                    "value": {
+                                                      "intValue": "1"
+                                                    }
+                                                  },
+                                                  {
+                                                    "key": "rode_along",
+                                                    "value": {
+                                                      "intValue": "1"
+                                                    }
+                                                  },
+                                                  {
+                                                    "key": "lag_unknown",
+                                                    "value": {
+                                                      "intValue": "0"
+                                                    }
+                                                  },
+                                                  {
+                                                    "key": "lag",
+                                                    "value": {
+                                                      "arrayValue": {
+                                                        "values": [
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "1"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          },
+                                                          {
+                                                            "intValue": "0"
+                                                          }
+                                                        ]
+                                                      }
+                                                    }
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "gap",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "edges_s",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "doubleValue": 30.0
+                                            },
+                                            {
+                                              "doubleValue": 60.0
+                                            },
+                                            {
+                                              "doubleValue": 120.0
+                                            },
+                                            {
+                                              "doubleValue": 300.0
+                                            },
+                                            {
+                                              "doubleValue": 600.0
+                                            },
+                                            {
+                                              "doubleValue": 1800.0
+                                            },
+                                            {
+                                              "doubleValue": 3300.0
+                                            },
+                                            {
+                                              "doubleValue": 3900.0
+                                            },
+                                            {
+                                              "doubleValue": 7200.0
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "hits",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "2"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "misses",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "ttl",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "ttl",
+                                            "value": {
+                                              "stringValue": "1h"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "3"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "gap_ratio",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "edges",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "doubleValue": 0.5
+                                            },
+                                            {
+                                              "doubleValue": 0.9
+                                            },
+                                            {
+                                              "doubleValue": 1.0
+                                            },
+                                            {
+                                              "doubleValue": 1.1
+                                            },
+                                            {
+                                              "doubleValue": 2.0
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "hits",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "2"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "misses",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "early",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "shared_gap",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "hits",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "2"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "misses",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "read_ratio",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "edges",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "doubleValue": 0.5
+                                            },
+                                            {
+                                              "doubleValue": 0.95
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "counts",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "0"
+                                            },
+                                            {
+                                              "intValue": "3"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "cold",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "event",
+                                            "value": {
+                                              "stringValue": "first_turn"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "endpoint",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "endpoint",
+                                            "value": {
+                                              "stringValue": "openai"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "3"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "miss",
+                              "value": {
+                                "arrayValue": {
+                                  "values": []
+                                }
+                              }
+                            },
+                            {
+                              "key": "stop",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "reason",
+                                            "value": {
+                                              "stringValue": "tool_use"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "3"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "rows",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "fields",
+                                      "value": {
+                                        "stringValue": "family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size"
+                                      }
+                                    },
+                                    {
+                                      "key": "seen",
+                                      "value": {
+                                        "intValue": "3"
+                                      }
+                                    },
+                                    {
+                                      "key": "data",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "stringValue": "6.6.2.5.0.0.15.16.13.11.12.14.9.9.15.0.0.2.3.99.3.15.13.1.1.0.0.0.0.6.10.13.1.2.0.0.4.1.4.14"
+                                            },
+                                            {
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14"
+                                            },
+                                            {
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.9.13.0.0.3.1.7.1.10.10.0.0.0.0.0.0.6.10.13.1.2.1.2.4.0.4.14"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "retrieval_seen",
+                                      "value": {
+                                        "intValue": "1"
+                                      }
+                                    },
+                                    {
+                                      "key": "retrieval_data",
+                                      "value": {
+                                        "arrayValue": {
+                                          "values": [
+                                            {
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14"
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "key": "truncated",
+                                      "value": {
+                                        "boolValue": false
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
                     }
                   ]
                 }
