@@ -16,6 +16,7 @@ startup. ``save()`` writes atomically (temp file + ``os.replace``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -24,6 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from headroom import paths
 
@@ -47,7 +49,7 @@ class SettingField:
     key: str
     label: str
     group: str
-    type: str  # "bool" | "int" | "float" | "str" | "enum" | "optional-bool" | "csv-list"
+    type: str  # "bool" | "int" | "float" | "str" | "enum" | "optional-bool" | "csv-list" | "host-list"
     default: Any = None
     choices: tuple[str, ...] = ()
     help: str = ""
@@ -838,6 +840,35 @@ SETTINGS: tuple[SettingField, ...] = (
         help="JSON object of extra headers merged into (and overriding) forwarded OpenAI requests.",
         tier="advanced",
     ),
+    SettingField(
+        "HEADROOM_ALLOWED_BASE_URLS",
+        "allowed_base_urls",
+        "Allowed base URL hosts",
+        "Endpoints",
+        "host-list",
+        default=None,
+        help=(
+            "Comma-separated hosts or URLs admitted for a client-supplied x-headroom-base-url. "
+            "Setting it switches the SSRF guard to allow-only mode, so every host reached this way "
+            "must be listed, and listed destinations skip the resolve-and-pin check."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S",
+        "upstream_resolve_timeout_s",
+        "Upstream resolve timeout (s)",
+        "Endpoints",
+        "float",
+        default=None,
+        minimum=0.1,
+        maximum=60.0,
+        help=(
+            "Bound on the DNS lookup that vets a client-supplied x-headroom-base-url. The guard "
+            "fails closed, so a slower lookup rejects the request with 400. Default: 3."
+        ),
+        tier="advanced",
+    ),
 )
 
 _BY_KEY: dict[str, SettingField] = {f.key: f for f in SETTINGS}
@@ -878,6 +909,38 @@ def _normalize_values(values: dict[str, Any]) -> dict[str, Any]:
     if conflicts:
         raise SettingsValidationError([], conflicts)
     return normalized
+
+
+_UPSTREAM_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+
+
+def host_list_entry_problem(entry: str) -> str | None:
+    """Return why ``entry`` cannot name a destination, or ``None`` when it can.
+
+    Mirrors the grammar ``headroom.proxy.upstream_guard.allowlisted_destinations``
+    accepts for ``HEADROOM_ALLOWED_BASE_URLS``: a bare host with an optional port,
+    or a URL on a safe scheme. The guard drops what it cannot parse and still
+    treats a set-but-empty list as an active allowlist, so one malformed entry
+    silently denies *every* client-supplied upstream -- which is why it is refused
+    here, at save time, rather than stored and discovered after a restart.
+    Embedded credentials are refused as well: the guard matches on host and port
+    only, so userinfo would buy nothing and sit in ``settings.json`` in plain text.
+    """
+    has_scheme = "://" in entry
+    parsed = urlparse(entry if has_scheme else f"//{entry}")
+    if has_scheme and parsed.scheme.lower() not in _UPSTREAM_SCHEMES:
+        return f"scheme must be one of {sorted(_UPSTREAM_SCHEMES)}"
+    if not parsed.hostname:
+        return "missing host"
+    if parsed.username is not None or parsed.password is not None:
+        return "embedded credentials are not allowed; the guard matches host and port only"
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return "must be a host or an origin (scheme://host[:port]), not a path"
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "invalid port"
+    return None
 
 
 def _coerce(field: SettingField, value: Any) -> Any:
@@ -927,6 +990,18 @@ def _coerce(field: SettingField, value: Any) -> Any:
         tokens = [str(token).strip() for token in tokens]
         tokens = [token for token in tokens if token]
         return ",".join(tokens) if tokens else None
+    if field.type == "host-list":
+        tokens = value if isinstance(value, list | tuple) else str(value).split(",")
+        entries = [str(token).strip() for token in tokens]
+        entries = [entry for entry in entries if entry]
+        for position, entry in enumerate(entries, start=1):
+            problem = host_list_entry_problem(entry)
+            if problem is not None:
+                # Identify by position, never by content: an entry may carry
+                # credentials, and this message reaches the dashboard, the 422
+                # body, and the log line that records a value dropped on load.
+                raise ValueError(f"entry {position}: {problem}")
+        return ",".join(entries) if entries else None
     if field.type == "header-map":
         if isinstance(value, dict):
             parsed = value
@@ -1074,9 +1149,62 @@ def save(values: dict[str, Any]) -> None:
 # changes underneath it.
 _SEEDED_ENV: dict[str, str] = {}
 
+# The seed record travels in the environment, because module state does not
+# cross a process boundary. A uvicorn worker started with ``--workers N``
+# imports this module fresh and inherits the parent's ``os.environ``: without
+# the marker it would read the values the parent seeded as if an operator had
+# exported them, and every saved setting would render locked in the dashboard.
+#
+# The marker carries digests, not values. A seeded value can be a credential
+# (``ANTHROPIC_TARGET_API_HEADERS`` is a secret field), and this variable is
+# inherited by every worker and by any agent a wrapped process spawns, so the
+# record must not be a plaintext copy of the settings. A digest still answers
+# the only question provenance asks -- "is the value in the environment the one
+# this process put there?" -- and a later operator export re-hashes differently,
+# which is exactly the distinction `_SEEDED_ENV` exists to keep.
+SEEDED_ENV_MARKER = "HEADROOM_SETTINGS_SEEDED_ENV"
+
+
+def _seed_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _publish_seeded_environment() -> None:
+    """Mirror the seed record into the environment for spawned workers."""
+    if not _SEEDED_ENV:
+        return
+    digests = {env_name: _seed_digest(value) for env_name, value in _SEEDED_ENV.items()}
+    os.environ[SEEDED_ENV_MARKER] = json.dumps(digests, sort_keys=True)
+
+
+def hydrate_seeded_environment() -> None:
+    """Adopt the seed record a parent process published, if any.
+
+    Idempotent and fail-open: a marker that does not parse leaves the record as
+    it is, values the current process inserted itself always win, and an entry
+    whose digest no longer matches the environment is an operator export since
+    -- so it is deliberately not adopted.
+    """
+    raw = os.environ.get(SEEDED_ENV_MARKER)
+    if not raw:
+        return
+    try:
+        digests = json.loads(raw)
+    except (ValueError, TypeError):
+        return
+    if not isinstance(digests, dict):
+        return
+    for env_name, digest in digests.items():
+        if not isinstance(env_name, str) or not isinstance(digest, str):
+            continue
+        current = os.environ.get(env_name)
+        if current is not None and _seed_digest(current) == digest:
+            _SEEDED_ENV.setdefault(env_name, current)
+
 
 def seeded_environment() -> dict[str, str]:
     """Return the env vars Headroom inserted at startup, with their values."""
+    hydrate_seeded_environment()
     return dict(_SEEDED_ENV)
 
 
@@ -1093,6 +1221,7 @@ def apply_to_environ(values: dict[str, Any]) -> None:
         serialized = _serialize(field, value)
         os.environ[field.env] = serialized
         _SEEDED_ENV[field.env] = serialized
+    _publish_seeded_environment()
 
 
 def _coerce_runtime_values(runtime_values: dict[str, Any] | None) -> dict[str, Any]:
@@ -1160,6 +1289,7 @@ def to_schema(
     defaults belong in ``env_override_exclusions`` so they are not presented as
     explicit operator exports.
     """
+    hydrate_seeded_environment()
     stored = load()
     environment_effective = effective_values(stored)
     runtime = _coerce_runtime_values(runtime_values)
@@ -1173,6 +1303,12 @@ def to_schema(
         # operator export that matches the stored text is still an export.
         env_raw = os.environ.get(field.env)
         seeded_env = _SEEDED_ENV.get(field.env)
+        # A pending clear: the file no longer holds the key, but the value the
+        # process is still running is the one this process seeded from it. The
+        # UI needs this because the running value otherwise looks like a setting
+        # that is still stored -- re-entering it would match the displayed
+        # baseline and never be written, so the restart would apply the clear.
+        pending_clear = field.key not in stored and seeded_env is not None and env_raw == seeded_env
         fields.append(
             {
                 "key": field.key,
@@ -1195,6 +1331,7 @@ def to_schema(
                 and runtime[field.key] != environment_effective[field.key],
                 "value": _mask(field, effective.get(field.key)),
                 "stored": _mask(field, stored.get(field.key)),
+                "pending_clear": pending_clear,
             }
         )
     groups: list[str] = []
