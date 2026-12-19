@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import cast
 
-from .base import persist_rust_ccr_entry
+from .base import rust_cut_retrievable
 
 
 class LogFormat(Enum):
@@ -167,9 +167,8 @@ class LogCompressor:
 
         cfg = config or LogCompressorConfig()
         self.config = cfg
-        # `min_compression_ratio_for_ccr` was inlined as 0.5 in Python;
-        # the Rust port promoted it to a config field but defaults
-        # match.
+        # Every cut carries a retrieval marker (ratio gate 1.0): below the
+        # old 0.5 gate the dropped lines went out with no way back.
         self._rust = _RustLogCompressor(
             _RustLogCompressorConfig(
                 max_errors=cfg.max_errors,
@@ -184,7 +183,7 @@ class LogCompressor:
                 max_total_lines=cfg.max_total_lines,
                 enable_ccr=cfg.enable_ccr,
                 min_lines_for_ccr=cfg.min_lines_for_ccr,
-                min_compression_ratio_for_ccr=0.5,
+                min_compression_ratio_for_ccr=1.0,
                 collapse_runtime_frames=cfg.collapse_runtime_frames,
                 trace_head_frames=cfg.trace_head_frames,
                 trace_app_frames=cfg.trace_app_frames,
@@ -199,10 +198,14 @@ class LogCompressor:
         del context
         rust_result = self._rust.compress(content, bias)
         cache_key: str | None = rust_result.cache_key
-        if cache_key is not None and not persist_rust_ccr_entry(
-            content, rust_result.compressed, cache_key, source="log"
+        if not rust_cut_retrievable(
+            content,
+            rust_result.compressed,
+            cache_key,
+            enable_ccr=self.config.enable_ccr,
+            source="log",
         ):
-            return LogCompressionResult(  # unstored original: no marker
+            return LogCompressionResult(  # no stored original, so nothing may be cut
                 compressed=content,
                 original=content,
                 original_line_count=rust_result.original_line_count,

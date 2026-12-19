@@ -665,23 +665,27 @@ def test_compress_over_capacity_batch_then_repeat_evicted_original():
         )
         originals = [make_msg(n) for n in range(3)]
         batch_result = compress(copy.deepcopy(originals), model="gpt-4o", config=config)
-        batch_keys = [
-            re.findall(r"hash=([0-9a-f]{16,64})", msg["content"])[-1]
-            for msg in batch_result.messages
-        ]
 
-        # Parallel tasks may finish in any thread order; with max_entries=2 and 3
-        # distinct entries, at least one entry is evicted before caching runs.
-        evicted_indices = [i for i, k in enumerate(batch_keys) if store.retrieve(k) is None]
-        assert evicted_indices, "expected at least one batch entry to be capacity-evicted"
+        # With max_entries=2 and 3 distinct entries the store cannot keep every
+        # original. Evicting one this pass already marked would ship a dead
+        # marker, so the store refuses the write and that message stays
+        # verbatim; every marker that does go out resolves.
+        verbatim = []
+        for i, msg in enumerate(batch_result.messages):
+            keys = re.findall(r"hash=([0-9a-f]{16,64})", msg["content"])
+            if not keys:
+                assert msg["content"] == originals[i]["content"]
+                verbatim.append(i)
+            assert all(store.retrieve(k) is not None for k in keys)
+        assert verbatim, "expected the over-capacity write to leave one message verbatim"
 
-        # Repeating an evicted message alone must re-populate the store rather than
-        # reusing an unbacked marker.
-        evicted_idx = evicted_indices[0]
-        repeat = compress([copy.deepcopy(originals[evicted_idx])], model="gpt-4o", config=config)
+        # Repeating that message alone (a new pass, nothing pinned) evicts an
+        # older entry and stores this original.
+        refused_idx = verbatim[0]
+        repeat = compress([copy.deepcopy(originals[refused_idx])], model="gpt-4o", config=config)
         repeat_key = re.findall(r"hash=([0-9a-f]{16,64})", repeat.messages[-1]["content"])[-1]
         retrieved = store.retrieve(repeat_key)
         assert retrieved is not None
-        assert retrieved.original_content == originals[evicted_idx]["content"]
+        assert retrieved.original_content == originals[refused_idx]["content"]
     finally:
         reset_compression_store()
