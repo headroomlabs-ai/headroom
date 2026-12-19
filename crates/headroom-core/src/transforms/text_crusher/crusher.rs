@@ -447,7 +447,9 @@ fn has_fence_in_container(text: &str) -> bool {
     let mut open_items: Vec<usize> = Vec::new();
     // A top-level fence being skipped: its lines are code, not containers.
     let mut top_fence: Option<(u8, usize)> = None;
-    // An HTML block being skipped: its lines are raw HTML, not fences.
+    // A possible HTML block: its lines are raw HTML, so a fence-like line in
+    // it is never a top-level fence. It may be a misread (an autolink such as
+    // `<https://x>` is not HTML), so container markers are still tracked.
     let mut html_block: Option<HtmlBlockEnd> = None;
     for line in text.split('\n') {
         if let Some(fence) = top_fence {
@@ -456,14 +458,9 @@ fn has_fence_in_container(text: &str) -> bool {
             }
             continue;
         }
-        if let Some(end) = html_block {
-            if is_fence(line.trim_start()) {
-                return true;
-            }
-            if ends_html_block(line, end, 0) {
-                html_block = None;
-            }
-            continue;
+        let in_html = html_block.is_some();
+        if html_block.is_some_and(|end| ends_html_block(line, end, 0)) {
+            html_block = None;
         }
         if line.trim_start().is_empty() {
             continue;
@@ -491,10 +488,12 @@ fn has_fence_in_container(text: &str) -> bool {
         }
         // A fence indented 4+ columns is code or paragraph text, but trimming
         // it for a segment would turn it into a real fence.
-        if (in_container || !open_items.is_empty() || indent > 3) && is_fence(&line[pos..]) {
+        if (in_html || in_container || !open_items.is_empty() || indent > 3)
+            && is_fence(&line[pos..])
+        {
             return true;
         }
-        if !in_container {
+        if !in_container && !in_html {
             top_fence = opening_fence(line);
             // The opener line can also close the block (`<!-- note -->`).
             html_block = html_block_start(line).filter(|&end| !ends_html_block(line, end, 2));
@@ -1294,6 +1293,18 @@ Final sentence summarizing throughput and safety guarantees.\n";
     fn fence_marker_in_html_comment_does_not_hide_list_fence() {
         let input = format!(
             "{}<!--\n~~~markdown\n-->\n- Run the check:\n  ```sh\n  echo migration safeguards\n  ```\n",
+            "Routine status line with enough words to rank.\n".repeat(20)
+        );
+        let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
+        assert_eq!(r.compressed, input);
+    }
+
+    /// Devin case: an autolink looks like an HTML block opener, but a quoted
+    /// fence right after it must still force a passthrough.
+    #[test]
+    fn quoted_fence_after_autolink_passes_through() {
+        let input = format!(
+            "{}<https://example.com>\n> ```sh\n> echo migration safeguards\n> ```\n",
             "Routine status line with enough words to rank.\n".repeat(20)
         );
         let r = TextCrusher::default().compress(&input, "migration safeguards", Some(0.05));
