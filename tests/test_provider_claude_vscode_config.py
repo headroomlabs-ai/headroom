@@ -25,6 +25,11 @@ def test_settings_path_honors_claude_config_dir(tmp_path: Path) -> None:
     )
 
 
+def test_settings_path_treats_blank_claude_config_dir_as_unset() -> None:
+    path = claude_user_settings_path({"CLAUDE_CONFIG_DIR": "   ", "HOME": "/home/dev"})
+    assert path == Path("/home/dev/.claude/settings.json")
+
+
 def test_settings_path_uses_windows_profile() -> None:
     path = claude_user_settings_path(
         {"HOME": "/wrong", "USERPROFILE": r"C:\\Users\\claude"}, platform="win32"
