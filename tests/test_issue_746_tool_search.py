@@ -343,6 +343,104 @@ def test_client_tool_search_tool_is_never_deferred() -> None:
     assert by_name["ToolSearch"].get("defer_loading") is None
 
 
+def test_claude_code_orchestration_and_interactive_tools_not_deferred() -> None:
+    # Claude Code sends built-in orchestration and interactive tools (Agent,
+    # Workflow, AskUserQuestion, SendMessage, TaskStop, ExitPlanMode) inline in
+    # the request tools. Deferring Workflow breaks dynamic workflows because
+    # ToolSearch cannot resolve it (#4313), and deferring interactive tools
+    # degrades direct prompt/skill execution.
+    tools = [
+        {"name": n, "description": n, "input_schema": {}}
+        for n in [
+            "Agent",
+            "Workflow",
+            "AskUserQuestion",
+            "SendMessage",
+            "TaskStop",
+            "ExitPlanMode",
+            "Bash",
+            "Read",
+            "Write",
+            "Edit",
+            "ToolSearch",
+            "mcp__slack__post",
+            "mcp__linear__create",
+        ]
+    ]
+    out = inject_tool_search_deferral(tools)
+    by_name = {t.get("name"): t for t in out if "name" in t}
+    for core_tool in (
+        "Agent",
+        "Workflow",
+        "AskUserQuestion",
+        "SendMessage",
+        "TaskStop",
+        "ExitPlanMode",
+    ):
+        assert by_name[core_tool].get("defer_loading") is None, (
+            f"{core_tool} was deferred but must remain resident (#4313)"
+        )
+    # External MCP tools must still be deferred
+    assert by_name["mcp__slack__post"].get("defer_loading") is True
+    assert by_name["mcp__linear__create"].get("defer_loading") is True
+
+
+def test_workflow_remains_resident_when_override_omits_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Explicit core-tool override (e.g. bash, read) omits Workflow, but Workflow
+    # must remain in the unconditional resident floor because client-side
+    # ToolSearch cannot recover it once deferred (#4313). Ordinary tools like
+    # Grep must still be deferred according to the override.
+    monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash,read")
+    tools = [
+        {"name": "Bash", "description": "bash", "input_schema": {}},
+        {"name": "Read", "description": "read", "input_schema": {}},
+        {"name": "Workflow", "description": "workflow", "input_schema": {}},
+        {"name": "ToolSearch", "description": "search", "input_schema": {}},
+        {"name": "Grep", "description": "grep", "input_schema": {}},
+        *[
+            {"name": f"mcp__slack__t{i}", "description": "mcp", "input_schema": {}}
+            for i in range(10)
+        ],
+    ]
+    out = inject_tool_search_deferral(tools)
+    by_name = {t.get("name"): t for t in out if isinstance(t, dict) and "name" in t}
+
+    assert by_name["Workflow"].get("defer_loading") is None, (
+        "Workflow was deferred under override but must remain resident (#4313)"
+    )
+    assert by_name["ToolSearch"].get("defer_loading") is None, "ToolSearch must survive overrides"
+    # Configured core tools remain resident
+    assert by_name["Bash"].get("defer_loading") is None
+    assert by_name["Read"].get("defer_loading") is None
+    # Unconfigured ordinary tool is deferred according to override
+    assert by_name["Grep"].get("defer_loading") is True
+    assert by_name["mcp__slack__t0"].get("defer_loading") is True
+
+
+def test_openai_responses_defers_workflow_under_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.proxy.helpers import inject_tool_search_deferral_openai
+
+    monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash,read")
+    tools = [
+        {"type": "function", "name": "workflow", "parameters": {}},
+        {"type": "function", "name": "bash", "parameters": {}},
+        *[
+            {"type": "function", "name": f"custom_tool_{i}", "parameters": {}}
+            for i in range(10)
+        ],
+    ]
+    out = inject_tool_search_deferral_openai(tools, model="gpt-5.4")
+    by_name = {t.get("name"): t for t in out if isinstance(t, dict) and "name" in t}
+
+    assert by_name["bash"].get("defer_loading") is None
+    assert by_name["workflow"].get("defer_loading") is True
+    assert by_name["custom_tool_0"].get("defer_loading") is True
+
+
 def test_renamed_subagent_tool_stays_resident_issue_4992() -> None:
     # The subagent tool the default set keeps resident as ``task`` is now named
     # ``Agent``; deferring it costs a search round trip on every delegation.
