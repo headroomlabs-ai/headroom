@@ -386,6 +386,23 @@ class TestGenericWriter:
         assert (tmp_path / "HEADROOM_MEMORY.md").exists()
         assert result.memories_exported == 3
 
+    def test_repeated_export_replaces_a_section_with_unclosed_html(self, tmp_path: Path):
+        writer = GenericMemoryWriter(project_path=tmp_path)
+        example = MemoryEntry(
+            content="Build output looks like:\n<pre>\nmake build",
+            category="build",
+            created_at=time.time(),
+        )
+        writer.export([example], dry_run=False)
+        updated = MemoryEntry(
+            content="Build with tox -e build", category="build", created_at=time.time()
+        )
+        writer.export([updated], dry_run=False)
+        text = (tmp_path / "HEADROOM_MEMORY.md").read_text(encoding="utf-8")
+        assert text.count(MARKER_START) == 1
+        assert "tox -e build" in text
+        assert "make build" not in text
+
     def test_repeated_export_replaces_a_section_with_an_unclosed_code_example(self, tmp_path: Path):
         writer = GenericMemoryWriter(project_path=tmp_path)
         example = MemoryEntry(

@@ -8,6 +8,7 @@ and priority ranking. Subclasses implement format-specific rendering.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from ...managed_block import (
+    LINE,
+    MARKDOWN,
     block_pattern,
     close_open_fence,
     find_managed_block,
@@ -156,7 +159,9 @@ class AgentWriter(ABC):
         # text can close our markers or hide itself from the reader.
         # A memory may end inside an unclosed code fence; left open, the fence would swallow the
         # end marker and the next export could no longer find (and replace) this section.
-        formatted = close_open_fence(sanitize_block_text(self.format_memories(budgeted)))
+        formatted = _keep_findable(
+            close_open_fence(sanitize_block_text(self.format_memories(budgeted)))
+        )
 
         # Wrap in markers
         section = f"{MARKER_START}\n{formatted}\n{MARKER_END}"
@@ -193,6 +198,42 @@ class AgentWriter(ABC):
     def default_path(self) -> Path:
         """Default output path for this agent."""
         ...
+
+
+def _keep_findable(formatted: str) -> str:
+    """``formatted`` with raw HTML that would swallow the end marker neutralised.
+
+    Memory content is transcript-derived. Raw HTML left open (``<pre>``, ``<script>`` ...
+    with no closing tag) runs to the end marker, and the section could never be found
+    and replaced again. As ``headroom learn`` does for its section, only the ``<`` that
+    opens the HTML block holding the end marker becomes ``&lt;``, until the section is
+    found whole; every other line stays as it is.
+    """
+    for _ in range(formatted.count("\n") + 1):
+        section = f"{MARKER_START}\n{formatted}\n{MARKER_END}"
+        if find_managed_block(section, MARKER_START, MARKER_END) == (0, len(section)):
+            break
+        last = len(LINE.findall(section)) - 1  # the end marker line
+        opener = next(
+            (
+                token.map[0]
+                for token in MARKDOWN.parse(section)
+                if token.type == "html_block"
+                and token.level == 0
+                and token.map is not None
+                and 0 < token.map[0] <= last < token.map[1]
+            ),
+            None,
+        )
+        if opener is None:
+            break
+        parts = re.split(r"(\r\n|\r|\n)", formatted)
+        line = 2 * (opener - 1)  # section line 0 is the start marker
+        if line >= len(parts):
+            break
+        parts[line] = parts[line].replace("<", "&lt;", 1)
+        formatted = close_open_fence("".join(parts))
+    return formatted
 
 
 def _merge_section(file_path: Path, section: str) -> str:
