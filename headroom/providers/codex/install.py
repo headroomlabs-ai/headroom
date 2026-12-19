@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,32 @@ def codex_auth_helper_path(auth_path: Path, *, config_path: Path | None = None) 
     identity = os.path.normcase(str(config_path.resolve()))
     digest = sha256(identity.encode("utf-8")).hexdigest()
     return auth_path.parent / f".headroom-codex-auth-{digest}.py"
+
+
+# HEADROOM_PRESET values (#5326) whose settings make the proxy stateless. Wrap
+# reads them itself because the proxy applies a preset only when it starts.
+_STATELESS_PRESETS = frozenset({"provider-zdr", "gateway-stateless"})
+_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def codex_supports_websockets(environ: Mapping[str, str]) -> bool:
+    """Whether the Headroom provider written for Codex may use the Responses WebSocket.
+
+    Not in stateless mode (``HEADROOM_STATE`` none or no_content,
+    ``HEADROOM_STATELESS``, ``HEADROOM_PREFIX_MODE=replay`` or a stateless
+    preset): there Codex posts each turn over HTTP, the path that can answer
+    ``headroom_retrieve`` and so compress. The WebSocket path forwards turns uncut.
+    """
+
+    def value(name: str) -> str:
+        return environ.get(name, "").strip().lower()
+
+    return not (
+        value("HEADROOM_STATE") in ("none", "no_content")
+        or value("HEADROOM_STATELESS") in _TRUE
+        or value("HEADROOM_PREFIX_MODE") == "replay"
+        or value("HEADROOM_PRESET") in _STATELESS_PRESETS
+    )
 
 
 def build_codex_auth_config(auth_path: Path | None, *, config_path: Path | None = None) -> str:
@@ -322,8 +349,12 @@ def build_provider_section(
     requires_openai_auth: bool = False,
     auth_path: Path | None = None,
     config_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str:
     """Build a managed Codex provider block.
+
+    ``environ`` is the proxy's settings, for :func:`codex_supports_websockets`
+    (default: this process's environment).
 
     ``requires_openai_auth`` is emitted only for ChatGPT-OAuth users: the flag
     is what makes codex render the account menu, but it also forces codex to
@@ -334,7 +365,7 @@ def build_provider_section(
         "[model_providers.headroom]\n"
         f'name = "{name}"\n'
         f'base_url = "{proxy_base_url(port)}"\n'
-        "supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ if environ is None else environ)).lower()}\n"
         f"{build_codex_auth_config(auth_path, config_path=config_path)}"
     )
     if requires_openai_auth:
@@ -402,6 +433,8 @@ def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None
             requires_openai_auth=codex_uses_chatgpt_auth(path.parent / "auth.json"),
             auth_path=path.parent / "auth.json",
             config_path=path,
+            # The deployed proxy runs with these, not with this shell's env.
+            environ={**os.environ, **manifest.base_env},
         )
         + f"{_CODEX_MARKER_END}\n"
     )

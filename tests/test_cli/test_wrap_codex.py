@@ -2955,3 +2955,49 @@ def test_unwrap_preserves_adopted_provider_options(monkeypatch, tmp_path, with_b
         backup.write_text(config.read_text(encoding="utf-8"), encoding="utf-8")
     wrap_mod._restore_codex_provider_config()
     assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+@pytest.mark.parametrize(
+    ("stateless_env", "websockets"),
+    [
+        ({}, "true"),
+        ({"HEADROOM_STATE": "none"}, "false"),
+        ({"HEADROOM_STATE": "no_content"}, "false"),
+        ({"HEADROOM_STATELESS": "1"}, "false"),
+        ({"HEADROOM_PREFIX_MODE": "replay"}, "false"),
+        ({"HEADROOM_PRESET": "provider-zdr"}, "false"),
+        ({"HEADROOM_PRESET": "gateway-stateless"}, "false"),
+        ({"HEADROOM_PRESET": "laptop"}, "true"),
+    ],
+)
+def test_stateless_mode_routes_codex_over_http(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stateless_env: dict[str, str],
+    websockets: str,
+) -> None:
+    # The Responses WebSocket cannot answer headroom_retrieve, so it forwards
+    # turns uncut; stateless mode sends Codex over HTTP, which compresses.
+    _set_test_home(monkeypatch, tmp_path)
+    for name in ("HEADROOM_STATE", "HEADROOM_STATELESS", "HEADROOM_PREFIX_MODE", "HEADROOM_PRESET"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in stateless_env.items():
+        monkeypatch.setenv(name, value)
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    monkeypatch.setattr(wrap_mod, "_project_name_from_cwd", lambda: None)
+    config_file = codex_home / "config.toml"
+    config_file.write_text(
+        'model_provider = "company"\n\n'
+        '[model_providers.company]\nbase_url = "https://api.example.test/v1"\n',
+        encoding="utf-8",
+    )
+
+    args, _, _ = wrap_mod._codex_session_launch_settings(
+        port=9898, codex_args=("exec", "hi"), environ=dict(os.environ)
+    )
+    assert f"model_providers.company.supports_websockets={websockets}" in args
+
+    wrap_mod._inject_codex_provider_config(9898)
+    provider = tomllib.loads(config_file.read_text(encoding="utf-8"))["model_providers"]["headroom"]
+    assert provider["supports_websockets"] is (websockets == "true")
