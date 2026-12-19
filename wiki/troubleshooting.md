@@ -558,7 +558,7 @@ except HeadroomError as e:
 1. **Enable debug logging** and check the output
 2. **Use simulate()** to see what transforms would apply
 3. **Check validate_setup()** for configuration issues
-4. **File an issue** at https://github.com/headroom-sdk/headroom/issues
+4. **File an issue** at https://github.com/headroomlabs-ai/headroom/issues
 
 When filing an issue, include:
 - Headroom version (`pip show headroom`)
