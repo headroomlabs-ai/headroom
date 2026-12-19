@@ -5394,9 +5394,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     )
     async def settings_schema(_request: Request):
         """Registry + grouped fields + effective values for the settings form."""
+        from headroom.presets import preset_set_env_keys
+
+        # Values the profile or the preset generated are not operator exports,
+        # so they stay editable. Workers inherit the preset's record.
         schema = settings_store.to_schema(
             runtime_values=_settings_runtime_values(config),
-            env_override_exclusions=config.profile_seeded_env_keys,
+            env_override_exclusions=config.profile_seeded_env_keys | preset_set_env_keys(),
         )
         # Tell the UI whether this is a supervised (docker/service) install, where
         # manifest-baked knobs (HEADROOM_PORT/HEADROOM_HOST) are owned by the

@@ -842,12 +842,13 @@ def check_preset(environ: Mapping[str, str]) -> CheckResult:
     from headroom import presets
     from headroom.exceptions import ConfigurationError
 
+    # Validate what startup validates: the shell plus the preset's defaults.
+    effective = dict(environ)
     try:
-        name = presets.active_preset(environ)
-        presets.refuse_loosening(environ)
+        name = presets.apply_preset(effective)
     except ConfigurationError as exc:
         return CheckResult(name="preset", status=FAIL, summary=str(exc))
-    rows = presets.preset_sources(environ)
+    rows = presets.preset_sources(effective)
     return CheckResult(
         name="preset",
         status=PASS,

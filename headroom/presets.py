@@ -4,7 +4,7 @@ A preset fills in a few environment variables before the proxy reads its
 configuration. Anything the operator set (environment, settings.json, CLI flag)
 wins, except under ``provider-zdr``: there a value that would keep request
 content longer than a provider's "No content" retention tier allows is refused.
-``gateway-stateless`` refuses a shared session store while CCR stays in memory.
+``gateway-stateless`` refuses a shared session store while CCR stays on one replica.
 """
 
 from __future__ import annotations
@@ -94,12 +94,30 @@ def _set_by_preset(environ: Mapping[str, str]) -> set[str]:
     return {v for v in environ.get(_SET_BY_PRESET_ENV, "").split(",") if v}
 
 
+def preset_set_env_keys(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
+    """Variables the preset set, which are preset values rather than operator exports."""
+    return frozenset(_set_by_preset(environ))
+
+
 def apply_preset(environ: MutableMapping[str, str] = os.environ) -> str | None:
-    """Fill in the active preset's variables that are not already set.
+    """Fill in the active preset's variables that are not already set, then validate.
 
     Returns the preset name (None when no preset is set). Raises
-    ConfigurationError for an unknown preset or, under ``provider-zdr``, for a
-    value that loosens retention.
+    ConfigurationError for an unknown preset or for a value the preset refuses
+    (see :func:`refuse_loosening`).
+    """
+    name = fill_preset(environ)
+    if name is not None:
+        refuse_loosening(environ)
+    return name
+
+
+def fill_preset(environ: MutableMapping[str, str] = os.environ) -> str | None:
+    """Fill in the active preset's variables that are not already set, without validating.
+
+    For a caller that resolves its own flags afterwards (the proxy CLI) and
+    must validate the resolved values with :func:`refuse_loosening` before
+    starting. Raises ConfigurationError only for an unknown preset.
     """
     name = active_preset(environ)
     if name is None:
@@ -111,7 +129,6 @@ def apply_preset(environ: MutableMapping[str, str] = os.environ) -> str | None:
     set_by_preset = _set_by_preset(environ) | newly_set
     if set_by_preset:
         environ[_SET_BY_PRESET_ENV] = ",".join(sorted(set_by_preset))
-    refuse_loosening(environ)
     return name
 
 
@@ -119,7 +136,7 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
     """Raise ConfigurationError for a value the active preset cannot honour.
 
     Under ``provider-zdr``: any value that loosens retention. Under
-    ``gateway-stateless``: a shared session store while CCR stays in memory.
+    ``gateway-stateless``: a shared session store while CCR stays on one replica.
     """
     name = active_preset(environ)
     if name == "gateway-stateless":
@@ -139,12 +156,14 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
 def _refuse_shared_sessions_with_local_ccr(environ: Mapping[str, str]) -> None:
     # Replicas would share transcripts whose CCR markers resolve only on the
     # replica that wrote them (headroom/cache/shared_sessions.py).
+    # Unset CCR follows the session store to Redis; memory and SQLite (a file
+    # on one host, and memory again in stateless mode) stay on this replica.
     store = environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
     ccr = environ.get("HEADROOM_CCR_BACKEND", "").strip().lower()
-    if store and ccr == "memory":
+    if store and ccr in ("memory", "sqlite"):
         raise ConfigurationError(
             f"HEADROOM_COMPRESS_SESSION_STORE is set, but {PRESET_ENV}=gateway-stateless "
-            "keeps tool output (HEADROOM_CCR_BACKEND=memory) on one replica, so another "
+            f"keeps tool output (HEADROOM_CCR_BACKEND={ccr}) on one replica, so another "
             "replica could not retrieve it. For a gateway with a shared Redis use "
             f"{PRESET_ENV}=provider; otherwise unset HEADROOM_COMPRESS_SESSION_STORE "
             "(environment or settings.json)."

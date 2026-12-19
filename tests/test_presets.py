@@ -196,3 +196,80 @@ def test_doctor_shows_sources():
     assert check_preset({presets.PRESET_ENV: "nope"}).status == "fail"
     refused = {presets.PRESET_ENV: "provider-zdr", "HEADROOM_CCR_BACKEND": "redis"}
     assert check_preset(refused).status == "fail"
+
+
+@pytest.mark.parametrize("ccr", ["memory", "sqlite", "SQLite "])
+@pytest.mark.parametrize("stateless", [None, "1", "0"])
+def test_gateway_stateless_refuses_a_shared_store_with_replica_local_ccr(ccr, stateless):
+    # SQLite is a file on one replica, and stateless mode replaces it with
+    # memory: either way another replica cannot retrieve the tool output.
+    env = {
+        presets.PRESET_ENV: "gateway-stateless",
+        "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
+        "HEADROOM_CCR_BACKEND": ccr,
+    }
+    if stateless is not None:
+        env["HEADROOM_STATELESS"] = stateless
+    with pytest.raises(ConfigurationError, match="HEADROOM_PRESET=provider"):
+        presets.apply_preset(env)
+
+
+def test_doctor_refuses_what_startup_refuses():
+    # Startup fills in the preset's defaults before validating; doctor must too.
+    env = {
+        presets.PRESET_ENV: "gateway-stateless",
+        "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
+    }
+    check = check_preset(env)
+    assert check.status == "fail"
+    assert "HEADROOM_COMPRESS_SESSION_STORE" in check.summary
+    assert "HEADROOM_CCR_BACKEND" not in env  # doctor only reads the shell
+
+
+@pytest.mark.parametrize(
+    ("args", "env"),
+    [
+        (["--no-telemetry"], {"HEADROOM_TELEMETRY": "on"}),
+        (["--stateless"], {"HEADROOM_STATELESS": "0"}),
+    ],
+    ids=["no-telemetry", "stateless"],
+)
+def test_cli_validates_the_values_its_flags_resolve(args, env):
+    pytest.importorskip("fastapi")
+    result, config = _run_proxy_cli(
+        ["--preset", "provider-zdr", *args], {presets.PRESET_ENV: "", **env}
+    )
+    assert result.exit_code == 0, result.output
+    assert config.stateless is True
+
+
+@pytest.mark.parametrize(
+    ("exported", "locked"), [(False, False), (True, True)], ids=["preset", "export"]
+)
+def test_settings_schema_locks_only_operator_exports(exported, locked, monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv(presets.PRESET_ENV, "provider")
+    if exported:
+        monkeypatch.setenv("HEADROOM_DISABLE_KOMPRESS", "1")
+    with patch.dict(os.environ):
+        presets.apply_preset()
+        app = create_app(ProxyConfig(optimize=False, cache_enabled=False, log_requests=False))
+        client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1))
+        fields = {f["env"]: f for f in client.get("/settings/schema").json()["fields"]}
+    assert fields["HEADROOM_DISABLE_KOMPRESS"]["env_override"] is locked
+
+
+def test_saved_kompress_setting_wins_over_the_preset(monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    from headroom import settings_store
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    settings_store.save({"disable_kompress": False})
+    result, config = _run_proxy_cli(["--preset", "provider"], {})
+    assert result.exit_code == 0, result.output
+    assert config.disable_kompress is False

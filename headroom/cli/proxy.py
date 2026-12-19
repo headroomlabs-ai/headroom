@@ -372,14 +372,18 @@ def dashboard(port: int | None, no_open: bool) -> None:
 
 
 def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
-    """Apply --preset / HEADROOM_PRESET before Click reads other options' env vars."""
+    """Fill in --preset / HEADROOM_PRESET before Click reads other options' env vars.
+
+    Validation waits for the resolved flags (--no-telemetry, --stateless) in
+    the proxy command, before any startup work.
+    """
     from headroom import presets
     from headroom.exceptions import ConfigurationError
 
     if value:
         os.environ[presets.PRESET_ENV] = value
     try:
-        presets.apply_preset()
+        presets.fill_preset()
     except ConfigurationError as exc:
         raise click.UsageError(str(exc), ctx=ctx) from exc
 
@@ -1606,10 +1610,12 @@ def proxy(
     from headroom import presets
     from headroom.exceptions import ConfigurationError
 
+    resolved_flags = {
+        **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {}),
+        **({"HEADROOM_STATELESS": "1"} if is_stateless else {}),
+    }
     try:
-        presets.refuse_loosening(
-            {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {})}
-        )
+        presets.refuse_loosening({**os.environ, **resolved_flags})
     except ConfigurationError as exc:
         raise click.UsageError(str(exc)) from exc
     presets.log_active_preset()
