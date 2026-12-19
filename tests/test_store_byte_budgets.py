@@ -376,3 +376,24 @@ def test_responses_redrive_charges_only_what_the_continuation_adds():
     assert registry.stats()["bytes"] < 8 * KB
     registry.register(_pending("new", 1 * KB))
     assert registry.get("parked") is not None
+
+
+def test_a_turn_awaiting_a_claim_stays_charged_to_the_byte_budget():
+    """A turn kept for a claim retry still holds its body: new bodies are
+    admitted against it, and the awaiting turns are held to the budget too."""
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
+    awaiting = _pending("awaiting", 60 * KB)
+    registry.register(awaiting)
+    registry.pop("awaiting")
+    registry.retry_claim(awaiting, 30)
+    registry.register(_pending("a", 30 * KB))
+    registry.register(_pending("b", 30 * KB))
+    assert registry.get("a") is None and registry.get("b") is not None
+    assert registry.get("awaiting") is awaiting
+
+    for i in range(3):
+        extra = _pending(f"late{i}", 60 * KB)
+        registry.register(extra)
+        registry.pop(extra.turn_id)
+        registry.retry_claim(extra, 30)
+    assert registry.stats()["bytes"] <= 100 * KB + 30 * KB

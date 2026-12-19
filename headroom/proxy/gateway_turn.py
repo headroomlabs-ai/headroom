@@ -816,6 +816,8 @@ class PendingTurnRegistry:
             else budget_bytes(GATEWAY_PENDING_MAX_MB_ENV, DEFAULT_GATEWAY_PENDING_MAX_MB)
         )
         self._bytes = 0
+        # Bytes of turns awaiting a claim: charged beside the live turns.
+        self._awaiting_bytes = 0
         self._on_expire = on_expire
         self._clock = clock
         self._turns: OrderedDict[str, PendingTurn] = OrderedDict()
@@ -861,11 +863,18 @@ class PendingTurnRegistry:
         dropped with a WARNING (a missing row is safer than a double booking)."""
         with self._lock:
             turn.deadline = self._clock() + seconds
+            # Its body is still held, so it stays charged to the byte budget.
+            if self._awaiting_claim.get(turn.turn_id) is not turn:
+                self._awaiting_bytes += turn.size_bytes
             self._awaiting_claim[turn.turn_id] = turn
             self._awaiting_claim.move_to_end(turn.turn_id)
             overflow = []
-            while len(self._awaiting_claim) > self.max_entries:
-                overflow.append(self._awaiting_claim.popitem(last=False)[0])
+            while len(self._awaiting_claim) > self.max_entries or (
+                len(self._awaiting_claim) > 1 and 0 < self.max_bytes < self._awaiting_bytes
+            ):
+                _, dropped = self._awaiting_claim.popitem(last=False)
+                self._awaiting_bytes -= dropped.size_bytes
+                overflow.append(dropped.turn_id)
         for turn_id in overflow:
             logger.warning(
                 "gateway turn %s: too many turns awaiting a claim Redis could not "
@@ -905,7 +914,9 @@ class PendingTurnRegistry:
             limit_bytes = 0 < turn.size_bytes <= self.max_bytes
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
-                counted = self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                counted = self._awaiting_bytes + (
+                    self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                )
                 over_bytes = limit_bytes and counted + turn.size_bytes > self.max_bytes
                 if not over_count and not over_bytes:
                     break
@@ -981,7 +992,10 @@ class PendingTurnRegistry:
             turn = self._turns.pop(turn_id, None)
             if turn is not None:
                 self._bytes -= turn.size_bytes
-            return self._awaiting_claim.pop(turn_id, None) or turn
+            awaiting = self._awaiting_claim.pop(turn_id, None)
+            if awaiting is not None:
+                self._awaiting_bytes -= awaiting.size_bytes
+            return awaiting or turn
 
     def sweep(self, now: float | None = None) -> list[PendingTurn]:
         with self._lock:
@@ -998,6 +1012,7 @@ class PendingTurnRegistry:
         due = [t for t in self._awaiting_claim.values() if t.deadline <= now and not t.in_flight]
         for turn in due:
             del self._awaiting_claim[turn.turn_id]
+            self._awaiting_bytes -= turn.size_bytes
         return expired + due
 
     def _notify(self, dropped: list[PendingTurn]) -> None:
@@ -1022,7 +1037,7 @@ class PendingTurnRegistry:
                 "evicted": self._evicted,
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries,
-                "bytes": self._bytes,
+                "bytes": self._bytes + self._awaiting_bytes,
                 "max_bytes": self.max_bytes,
             }
 
@@ -1034,7 +1049,7 @@ class PendingTurnRegistry:
             return ComponentStats(
                 name="gateway_pending_turns",
                 entry_count=len(self._turns),
-                size_bytes=self._bytes,
+                size_bytes=self._bytes + self._awaiting_bytes,
                 budget_bytes=self.max_bytes or None,
                 evictions=self._evicted,
             )
