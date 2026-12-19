@@ -365,9 +365,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
             parts[line] = parts[line].replace("<", "&lt;", 1)
             escaped = "".join(parts)
             after = _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
-            bodies[index] = _escape_headings(
-                _close_open_fence(escaped, after), after, line // 2
-            )
+            bodies[index] = _escape_headings(_close_open_fence(escaped, after), after, line // 2)
         section, rows, heads = _render_section(recommendations, bodies)
     return section
 
