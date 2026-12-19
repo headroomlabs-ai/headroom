@@ -11911,7 +11911,11 @@ class OpenAIHandlerMixin:
         # executor, add response fields (`finish`) and take ownership of the
         # outcome (`commit`). With none claiming it — legacy mode — nothing
         # below this comment changes behaviour.
-        from headroom.proxy.compress_turn import CompressTurnError, begin_compress_turn
+        from headroom.proxy.compress_turn import (
+            CompressTurnError,
+            begin_compress_turn,
+            run_turn_transform,
+        )
         from headroom.proxy.gateway_native import attach_view as attach_native_view
         from headroom.proxy.gateway_native import native_count, view_count, view_recent, view_shape
         from headroom.proxy.gateway_responses import build_view as build_responses_view
@@ -12612,7 +12616,7 @@ class OpenAIHandlerMixin:
                         # input would bust the prefix here, so the turn puts
                         # back any message it changed inside what last turn
                         # returned (before its history repair runs).
-                        final = _turn.transform(final, sent=prev_returned)
+                        final = run_turn_transform(_turn, final, sent=prev_returned)
                     _renew_session_ccr(session_tracker, final)
                     # Savings are reported against the caller's RAW payload,
                     # not the cache-swapped pipeline input: on a warm turn the
