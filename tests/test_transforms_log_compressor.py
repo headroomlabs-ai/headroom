@@ -245,18 +245,17 @@ def test_unclassified_failure_lines_survive_on_native_path(needles: list[str]) -
 
 
 def test_fallback_never_drops_lines_without_retrieval_when_ccr_is_enabled() -> None:
-    """If the fallback excerpt is too large for CCR, return the original instead."""
+    """A fallback excerpt that drops lines carries a marker to the stored original."""
     lines = ["INFO waiting"] * 50
     lines[5:8] = ["Killed"] * 3
     lines[26] = "permission denied: " + "x" * 600
     content = "\n".join(lines)
     result = LogCompressor(LogCompressorConfig()).compress(content)
 
-    assert result.cache_key is None
-    assert result.compressed == content
-    assert result.compressed_line_count == result.original_line_count == 50
+    assert result.compressed_line_count < result.original_line_count == 50
+    assert result.cache_key is not None
+    assert f"Retrieve more: hash={result.cache_key}" in result.compressed
     assert result.stats["total"] == 50
-    assert result.stats["selected"] == 50
     assert result.stats["info"] == 46
 
 

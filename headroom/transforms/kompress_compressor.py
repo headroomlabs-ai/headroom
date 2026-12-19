@@ -2654,6 +2654,8 @@ class KompressCompressor(Transform):
                     if compressed_tokens >= original_tokens:
                         return self._passthrough(content, n_words)
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    return self._passthrough(content, n_words)
 
             ratio = compressed_tokens / original_tokens if original_tokens else 1.0
             result = KompressResult(
@@ -3097,6 +3099,9 @@ class KompressCompressor(Transform):
                         results[text_idx] = self._passthrough(content, n_words)
                         continue
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    results[text_idx] = self._passthrough(content, n_words)
+                    continue
 
             results[text_idx] = KompressResult(
                 compressed=compressed,

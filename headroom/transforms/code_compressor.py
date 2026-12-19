@@ -43,6 +43,7 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -1547,28 +1548,48 @@ class CodeAwareCompressor(Transform):
                     syntax_valid=True,
                 )
 
-            # Store in CCR if significant compression
+            # Every cut needs a stored original behind its marker. A cut the
+            # marker eats up, or one the store refuses, sends the code back whole.
             cache_key = None
-            if self.config.enable_ccr and ratio < 0.8:
-                cache_key = self._store_in_ccr(code, compressed, original_tokens)
-                if cache_key:
-                    from .compression_summary import summarize_compressed_code
+            if self.config.enable_ccr and compressed != code:
+                from .compression_summary import summarize_compressed_code
 
-                    code_summary = summarize_compressed_code(
-                        structure.function_bodies,
-                        len(structure.function_bodies),
-                    )
-                    summary_str = f" {code_summary}." if code_summary else ""
+                code_summary = summarize_compressed_code(
+                    structure.function_bodies,
+                    len(structure.function_bodies),
+                )
+                summary_str = f" {code_summary}." if code_summary else ""
+                ttl_min = max(1, self.config.ccr_ttl // 60)
+                comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
 
-                    # Use the actual config attribute (not the wrong name)
-                    ttl_min = max(1, self.config.ccr_ttl // 60)
-                    comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
-                    compressed += (
-                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens compressed."
-                        f"{summary_str}"
-                        f" Retrieve more: hash={cache_key}."
+                def _marker(key: str) -> str:
+                    return (
+                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens"
+                        f" compressed.{summary_str} Retrieve more: hash={key}."
                         f" Expires in {ttl_min}m.]"
                     )
+
+                # The store key is SHA-256(original)[:24], so the final marker
+                # is sized with its real hash before anything is stored: a
+                # stand-in of equal length can tokenize differently.
+                key = hashlib.sha256(code.encode()).hexdigest()[:24]
+                marked_tokens = self._estimate_tokens(compressed + _marker(key), tokenizer)
+                if marked_tokens < original_tokens:
+                    cache_key = self._store_in_ccr(code, compressed, original_tokens)
+                if cache_key != key:
+                    return CodeCompressionResult(
+                        compressed=code,
+                        original=code,
+                        original_tokens=original_tokens,
+                        compressed_tokens=original_tokens,
+                        compression_ratio=1.0,
+                        language=detected_lang,
+                        language_confidence=confidence,
+                        syntax_valid=True,
+                    )
+                compressed += _marker(cache_key)
+                compressed_tokens = marked_tokens
+                ratio = compressed_tokens / max(original_tokens, 1)
 
             return CodeCompressionResult(
                 compressed=compressed,

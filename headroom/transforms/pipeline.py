@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ..cache.compression_store import pin_request_entries
 from ..config import (
     DiffArtifact,
     HeadroomConfig,
@@ -357,7 +358,8 @@ class TransformPipeline:
             else nullcontext()
         )
 
-        with pipeline_span_context as pipeline_span:
+        # Every marker this pass emits must still resolve when it returns.
+        with pipeline_span_context as pipeline_span, pin_request_entries():
             # Track all transforms applied
             all_transforms: list[str] = []
             all_markers: list[str] = []
