@@ -222,6 +222,17 @@ jobs:
           command: build
           args: --release --out dist
           target: ${{ matrix.maturin-target }}
+      # Newer macOS dyld refuses an extension whose LINKEDIT string table is
+      # not 8-byte aligned ("mis-aligned LINKEDIT string pool"). Older macOS
+      # still loads it, so an import test on a runner can miss it; check the
+      # layout instead. See the headroom-py note in the root Cargo.toml.
+      - name: Check _core string table alignment (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          unzip -o -q dist/*.whl 'headroom/_core*.so' -d "$RUNNER_TEMP/whl"
+          stroff=$(otool -l "$RUNNER_TEMP"/whl/headroom/_core*.so | awk '$1 == "stroff" {print $2; exit}')
+          echo "stroff=$stroff"
+          [ -n "$stroff" ] && [ $((stroff % 8)) -eq 0 ]
       - name: Upload wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
