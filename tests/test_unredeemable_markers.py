@@ -445,6 +445,57 @@ def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
     assert "cache_control" in block
 
 
+def test_anthropic_restored_result_is_not_recounted_on_the_event_loop(monkeypatch):
+    # The restored result is the client's full output; counting it inline
+    # would stall every other request on the worker.
+    import asyncio
+
+    import headroom.proxy.token_counting as token_counting
+
+    on_loop: list[int] = []
+    resolve = token_counting._count_offloaded
+
+    class Watched:
+        def __init__(self, inner):  # noqa: ANN001
+            self._inner = inner
+
+        def __getattr__(self, name):  # noqa: ANN001, ANN204
+            return getattr(self._inner, name)
+
+        def count_messages(self, messages):  # noqa: ANN001, ANN201
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                if json.dumps(_LOG) in json.dumps(messages):
+                    on_loop.append(len(messages))
+            return self._inner.count_messages(messages)
+
+    async def watched(owner, model, count):  # noqa: ANN001, ANN202
+        tokenizer, total = await resolve(owner, model, count)
+        return Watched(tokenizer), total
+
+    monkeypatch.setattr(token_counting, "_count_offloaded", watched)
+    messages = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}],
+        },
+    ]
+    body = _forward_anthropic_cut(
+        monkeypatch, messages, tools=[{"name": "shell", "input_schema": {"type": "object"}}]
+    )
+
+    assert body["messages"][2]["content"][-1]["content"] == _LOG
+    assert on_loop == []
+
+
 def test_anthropic_restore_keeps_client_checkpoints_beside_ccr_instructions(monkeypatch):
     # CCR system instructions add a leading message the client never sent; the
     # breakpoints re-placed after a restore must still align with the client's.

@@ -3684,7 +3684,11 @@ class AnthropicHandlerMixin:
                         aligned_previous,
                         client_messages=aligned_client,
                     )
-                    optimized_tokens = tokenizer.count_messages(optimized_messages)
+                    # Off the event loop: the restored items are the client's
+                    # full outputs, too big for the tokenizer's memo.
+                    optimized_tokens = await asyncio.to_thread(
+                        tokenizer.count_messages, optimized_messages
+                    )
                     tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body
             body["messages"] = optimized_messages
