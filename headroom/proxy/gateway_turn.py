@@ -1108,6 +1108,7 @@ class RequestTransformer:
         caps: GatewayCapabilities,
         system: Any = None,
         conversation: str | None = None,
+        tool_choice: Any = None,
     ) -> None:
         self.provider = provider
         self.system = system
@@ -1118,6 +1119,7 @@ class RequestTransformer:
         self.caps = caps
         # ``TurnContext.conversation``: the gateway session, when one is named.
         self.conversation = conversation
+        self.tool_choice = tool_choice
         self.result: RequestTransformResult | None = None
         # Tool-definition tokens the request hooks ADDED (e.g. a search tool).
         # The compress handler adds it to ``tokens_after``: it is sent too.
@@ -1211,6 +1213,7 @@ class RequestTransformer:
             count_tools=count_tools,
             system=self.system,
             conversation=self.conversation,
+            tool_choice=self.tool_choice,
         )
         if hooks:
             msg_before = _safe_count(count_messages, messages)

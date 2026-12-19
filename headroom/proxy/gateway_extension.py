@@ -147,6 +147,7 @@ class GatewayTurn:
                 else None
             ),
             conversation=self.conversation,
+            tool_choice=None if self.native_shape else self.body.get("tool_choice"),
         )
 
     # -- executor side -----------------------------------------------------

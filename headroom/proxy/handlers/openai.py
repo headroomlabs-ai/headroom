@@ -3550,6 +3550,7 @@ class OpenAIHandlerMixin:
                 count_messages=lambda value: _counter().count_text(_json_debug_dumps(value)),
                 count_tools=_count_responses_tools,
                 conversation=conversation,
+                tool_choice=working.get("tool_choice"),
             )
 
             # A system item is sent as ctx.system once that differs from the
@@ -5388,6 +5389,7 @@ class OpenAIHandlerMixin:
                 count_messages=tokenizer.count_messages,
                 count_tools=_th_count_tools,
                 conversation=_th_conversation,
+                tool_choice=body.get("tool_choice"),
             )
             # Snapshot messages BEFORE the hook (same tokenizer) so we can tell whether
             # the hook itself folded — comparing against optimized_tokens instead
@@ -5711,6 +5713,7 @@ class OpenAIHandlerMixin:
                                     tools=tools,
                                     config=self.config,
                                     conversation=_th_conversation,
+                                    tool_choice=body.get("tool_choice"),
                                 ),
                                 final_resp_json,
                                 api_call_fn,
@@ -6004,6 +6007,7 @@ class OpenAIHandlerMixin:
                             config=self.config,
                             tags=tags,
                             conversation=_th_conversation,
+                            tool_choice=body.get("tool_choice"),
                         )
 
                         async def _hook_call_model(_msgs):
@@ -7701,6 +7705,7 @@ class OpenAIHandlerMixin:
                                 config=self.config,
                                 tags=tags,
                                 conversation=_turn_conversation,
+                                tool_choice=body.get("tool_choice"),
                             )
 
                             async def _resp_hook_call_model(

@@ -4017,6 +4017,7 @@ class AnthropicHandlerMixin:
                     or conversation_from(
                         "headroom-session", request.headers.get("x-headroom-session-id")
                     ),
+                    tool_choice=body.get("tool_choice"),
                 )
                 _th_sys_before = count_system_tokens(tokenizer.count_messages, body.get("system"))
                 # Snapshot BEFORE the hook (same tokenizer) so we can tell whether the
