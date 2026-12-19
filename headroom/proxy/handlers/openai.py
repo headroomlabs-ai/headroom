@@ -58,7 +58,7 @@ from headroom.proxy.provider_usage import (
 from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.readiness import WARMING_LABEL as READINESS_WARMING_LABEL
 from headroom.proxy.savings import ItemMeasure, get_item_ledger, prefix_key, responses_items
-from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG
+from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, drain_scope_savings
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
@@ -8240,6 +8240,25 @@ class OpenAIHandlerMixin:
                 },
             )
 
+    def _notify_ws_upstream_observers(
+        self, url: str, headers: dict[str, str], payload: str
+    ) -> None:
+        """Tell each registered observer about a frame just sent upstream on a
+        Responses WebSocket: its URL, the upstream headers (credentials
+        included) and the frame as sent, after compression. This is the only
+        place an extension can see what a WebSocket turn sent upstream; HTTP
+        turns are visible on ``http_client``. Observers are plain callables in
+        ``self.ws_upstream_observers`` and must return at once."""
+        for observer in getattr(self, "ws_upstream_observers", ()):
+            try:
+                observer(url, headers, payload)
+            except Exception:  # noqa: BLE001 - an extension must not break the user's turn
+                logger.warning(
+                    "WS upstream observer %s failed",
+                    getattr(observer, "__qualname__", type(observer).__name__),
+                    exc_info=True,
+                )
+
     async def handle_openai_responses_ws(self, websocket: WebSocket) -> None:
         """WebSocket proxy for /v1/responses (Codex gpt-5.4+).
 
@@ -9755,6 +9774,7 @@ class OpenAIHandlerMixin:
                                 getattr(exc, "rcvd", None), "code", None
                             )
                             raise
+                        self._notify_ws_upstream_observers(upstream_url, upstream_headers, payload)
 
                     await _send_upstream(_strip_codex_lite_metadata(first_msg_raw))
 
@@ -10462,6 +10482,12 @@ class OpenAIHandlerMixin:
                             # turn's own labels describe its output.
                             turn_tags = ws_tags
                             turn_transforms: tuple[str, ...] = ()
+                            # What an extension recorded on this socket's scope
+                            # (record_scope_savings) since the last turn.
+                            accumulate_savings(
+                                ws_turn_savings,
+                                drain_scope_savings(getattr(websocket, "scope", None)),
+                            )
                             if input_delta > 0:
                                 turn_tags = {**ws_tags, **ws_turn_tool_tags}
                                 if ws_turn_savings:
@@ -11152,6 +11178,9 @@ class OpenAIHandlerMixin:
             # Rows, tool-schema tags and labels no per-turn record claimed ride
             # with the residual, under the same input-usage gate as
             # ``residual_tokens_saved``.
+            accumulate_savings(
+                ws_turn_savings, drain_scope_savings(getattr(websocket, "scope", None))
+            )
             if residual_input_tokens > 0:
                 ws_session_tags.update(ws_turn_tool_tags)
                 if ws_turn_savings:
