@@ -2006,6 +2006,32 @@ def test_html_repair_escapes_an_opener_an_html_reader_could_not_close(tmp_path):
         assert [r.section for r in _parse_prior_recommendations(text)] == ["Output", "Testing"]
 
 
+def test_an_escaped_html_opener_keeps_literal_headings_in_its_rule(tmp_path):
+    """Escaping an opener that cannot be closed must not turn a literal "### " line it
+    held into a separate rule, or updating that heading deletes this rule's text."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    legacy = "Keep the legacy procedure for comparison."
+    _apply(
+        context_file,
+        [
+            _rec(
+                RecommendationTarget.CONTEXT_FILE,
+                "Recovery",
+                f'<pre class="sample\n### Deployment\n{legacy}',
+            ),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Deployment", "<pre>\nmake deploy\n</pre>"),
+        ],
+    )
+    for _ in range(2):
+        text = _apply(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Deployment", "- make ship")]
+        )
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Deployment", "Recovery"]
+        assert legacy in prior[1].content
+        assert "\\### Deployment" in prior[1].content
+
+
 def test_a_multiline_title_becomes_one_heading_line(tmp_path):
     """A title split across lines cannot leave a continuation that opens raw HTML."""
     context_file = tmp_path / "CLAUDE.local.md"

@@ -364,9 +364,9 @@ def _build_section(recommendations: list[Recommendation]) -> str:
             # An HTML block starts with "<" after at most three spaces: that is its opener.
             parts[line] = parts[line].replace("<", "&lt;", 1)
             escaped = "".join(parts)
-            bodies[index] = _close_open_fence(
-                escaped,
-                _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0),
+            after = _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
+            bodies[index] = _escape_headings(
+                _close_open_fence(escaped, after), after, line // 2
             )
         section, rows, heads = _render_section(recommendations, bodies)
     return section
@@ -405,6 +405,20 @@ def _html_block_closer(block: str) -> str | None:
         reader.close()
         return closer if reader.ends[-1:] == [match.group(1).lower()] else None
     return next((closer for pattern, closer in _HTML_BLOCK_CLOSERS if pattern.match(block)), None)
+
+
+def _escape_headings(body: str, after_paragraph: bool, start: int) -> str:
+    """Write each line from line *start* of *body* that would start a saved rule as
+    ``\\### ``: CommonMark shows it as the same literal text, and it stays in this
+    body instead of splitting off as a rule of its own."""
+    lead = "x\n" if after_paragraph else "# x\n"
+    parts = re.split(r"(\r\n|\r|\n)", body)
+    for token in _MARKDOWN.parse(lead + body):
+        if token.type == "heading_open" and token.level == 0 and token.map is not None:
+            line = 2 * (token.map[0] - 1)
+            if line >= 2 * start and parts[line].startswith("### "):
+                parts[line] = "\\" + parts[line]
+    return "".join(parts)
 
 
 def _one_line(section: str) -> str:
