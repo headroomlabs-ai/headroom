@@ -727,6 +727,20 @@ SETTINGS: tuple[SettingField, ...] = (
         tier="advanced",
     ),
     SettingField(
+        "HEADROOM_MEMORY_STORAGE_ROOT",
+        "memory_storage_root",
+        "Memory storage root",
+        "Memory",
+        "str",
+        default="",
+        help=(
+            "Directory holding the per-project memory stores (one subdirectory per "
+            "project) in project/user storage modes. Wins over the root derived "
+            "from memory_db_path; ignored in global mode, which uses the DB path."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
         "HEADROOM_MEMORY_PROJECT_ROOT",
         "memory_project_root",
         "Memory project root",
@@ -734,6 +748,23 @@ SETTINGS: tuple[SettingField, ...] = (
         "str",
         default="",
         help="Override the project root used for --memory-storage=project.",
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_MEMORY_PROJECT_KEY",
+        "memory_project_key",
+        "Memory project key strategy",
+        "Memory",
+        "enum",
+        default="cwd",
+        choices=("cwd", "git"),
+        help=(
+            "cwd: one memory DB per directory (default). git: one DB per git "
+            "repository, shared across worktrees and subdirectories (GH #4712). "
+            "Switching to git does not move or delete the directory-keyed stores: "
+            "memories saved under cwd stay on disk and come back if you switch back, "
+            "but they are not visible while git keying is active."
+        ),
         tier="advanced",
     ),
     SettingField(
