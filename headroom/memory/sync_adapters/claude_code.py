@@ -22,14 +22,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
 from headroom.learn._shared import claude_config_dir
+from headroom.managed_block import LINE, level2_headings, marker_lines
 from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
 
 _JSON_FRONTMATTER_MARKER = "# headroom-frontmatter: json-v1"
+
+# Records which working directory Headroom last synced a Claude project folder for.
+PROJECT_IDENTITY_FILE = ".headroom-project"
+
+logger = logging.getLogger("headroom.memory.sync")
 
 
 def _sanitize_for_filename(text: str) -> str:
@@ -42,16 +51,190 @@ def _sanitize_for_filename(text: str) -> str:
 def encode_claude_project_path(project_path: Path | str) -> str:
     """Encode a project path the way Claude Code names project directories.
 
-    POSIX absolute paths naturally become ``-Users-me-repo``. Windows drive
-    paths should become ``-C-Users-me-repo`` rather than ``C:-Users-me-repo``.
+    Claude Code replaces every character that is not an ASCII letter or digit
+    with ``-``, so ``C:\\Users\\me\\repo`` becomes ``C--Users-me-repo`` and
+    ``/home/me/my_app.v2`` becomes ``-home-me-my-app-v2``.
     """
-    rendered = str(project_path)
-    drive_match = re.match(r"^([A-Za-z]):[\\/](.*)$", rendered)
-    if drive_match:
-        drive, rest = drive_match.groups()
-        rest = rest.replace("\\", "-").replace("/", "-")
-        return f"-{drive.upper()}-{rest}" if rest else f"-{drive.upper()}"
-    return rendered.replace("/", "-").replace("\\", "-")
+    return re.sub(r"[^a-zA-Z0-9]", "-", str(project_path))
+
+
+def _normalize_project_path(path: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(str(path)))))
+
+
+def _list_files(directory: Path, suffix: str) -> list[Path]:
+    """Files in ``directory`` whose name ends in ``suffix`` in any letter case; none if it
+    does not exist.
+
+    The case-insensitive match covers every file a ``glob`` could return on any platform
+    (Windows matches ``Release.MD`` for ``*.md``), so the ownership evidence is never
+    narrower than what the reader imports. Unlike ``Path.glob``, a directory that exists
+    but cannot be listed raises ``OSError``: its contents, and so its owner, are unknown.
+    """
+    suffix = suffix.lower()
+    try:
+        with os.scandir(directory) as entries:
+            return sorted(Path(e.path) for e in entries if e.name.lower().endswith(suffix))
+    except FileNotFoundError:
+        return []
+
+
+def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
+    """Working directory each Claude Code session in the folder started in, and the
+    session files that could not be read (their owner is unknown). Raises ``OSError``
+    when the folder cannot be listed."""
+    paths: set[str] = set()
+    unreadable: list[Path] = []
+    for jsonl_path in _list_files(project_dir, ".jsonl"):
+        try:
+            with open(jsonl_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"cwd"' not in line:
+                        continue
+                    try:
+                        cwd = json.loads(line).get("cwd")
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                    if isinstance(cwd, str) and cwd:
+                        paths.add(cwd)
+                        break
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unreadable.append(jsonl_path)
+    return paths, unreadable
+
+
+# Lines only Headroom writes into MEMORY.md, each on a line of its own: the start of the block
+# the memory writer manages (headroom.memory.writers.base) and the heading of the index this
+# adapter keeps (_update_memory_md_index).
+_WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
+_ADAPTER_INDEX_HEADING = "## Headroom Shared Memory"
+_ADAPTER_INDEX_TITLE = _ADAPTER_INDEX_HEADING[3:]
+
+
+def _is_headroom_export(path: Path, text: str) -> bool:
+    """Whether a memory file was written by Headroom: a note synced by this adapter (it
+    carries a ``headroom_id``), a writer topic file (``headroom_<category>.md`` whose
+    frontmatter the writer generated), or a ``MEMORY.md`` holding the writer's block or this
+    adapter's index on lines of their own. A Claude note that merely mentions these strings,
+    or is named like a topic, is not."""
+    fields, _ = _parse_frontmatter(text)
+    if fields.get("headroom_id"):
+        return True
+    name = path.name.lower()
+    if name == "memory.md":
+        # Only what CommonMark reads as the writer's marker or the index heading counts:
+        # a note may quote either inside a code block.
+        lines = LINE.findall(text)
+        if any(lines[i].strip() == _WRITER_BLOCK_START for i in marker_lines(text)):
+            return True
+        return any(title == _ADAPTER_INDEX_TITLE for _, title in level2_headings(text))
+    if name.startswith("headroom_") and name.endswith(".md"):
+        category = path.name[len("headroom_") : -len(".md")]
+        return fields.get("name") == f"headroom-{category}" and fields.get(
+            "description", ""
+        ).startswith("Headroom-learned ")
+    return False
+
+
+def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str | None:
+    """Why ``memory_dir`` may belong to another project, or None when it is safe to use.
+
+    Claude Code folds every non-alphanumeric character to ``-``, so sibling
+    checkouts such as ``my-app`` and ``my_app`` share one project folder. The
+    folder's owners are the directories its sessions started in plus the
+    project Headroom recorded there. Any owner that is neither this project
+    nor a directory inside it makes the mapping shared or ambiguous. A folder
+    that already holds memory files but records no owner (written before
+    ownership was recorded) is ambiguous too; an empty folder is free to claim.
+    """
+    mine = _normalize_project_path(project_path)
+    try:
+        owners, unreadable = _session_project_paths(memory_dir.parent)
+        memory_files = _list_files(memory_dir, ".md")
+    except OSError as exc:
+        return f"cannot list {exc.filename or memory_dir.parent}, so the folder's owner is unknown"
+    if unreadable:
+        return f"cannot read Claude session {unreadable[0]}, so the folder's owner is unknown"
+    marker = memory_dir / PROJECT_IDENTITY_FILE
+    try:
+        raw: bytes | None = marker.read_bytes()
+    except FileNotFoundError:
+        raw = None
+    except OSError as exc:
+        return f"cannot read the owner record {marker} ({exc.strerror or exc})"
+    if raw is None:
+        # Files an earlier Headroom exported say nothing about the project they were exported
+        # for, and a session naming this project does not show they came from it: the sibling
+        # that exported them may never have opened Claude.
+        for note in memory_files:
+            try:
+                text = note.read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return (
+                    f"cannot read {note} ({exc.strerror or exc}), so the folder's owner is unknown"
+                )
+            if _is_headroom_export(note, text):
+                return (
+                    f"{memory_dir} holds notes exported by an earlier Headroom but records no owning "
+                    f"project; if they belong to {project_path}, write that path and a newline to {marker}"
+                )
+    else:
+        # The record is only ever published whole (see acquire_claude_project) and ends with a
+        # newline; anything else was not written by it. Only that newline is dropped: a path may
+        # end in spaces.
+        try:
+            recorded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            recorded = ""
+        if not recorded.endswith("\n") or recorded == "\n":
+            return f"{marker} is not a complete owner record; delete it to let a project claim the folder"
+        owners.add(recorded[:-1])
+    others = sorted(
+        o
+        for o in owners
+        if (n := _normalize_project_path(o)) != mine and not n.startswith(mine + os.sep)
+    )
+    if others:
+        return f"{memory_dir.parent} is also used by {', '.join(others)}"
+    if not owners and memory_files:
+        return f"{memory_dir} holds memory files but records no owning project"
+    return None
+
+
+def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | None:
+    """Claim ``memory_dir`` for ``project_path`` before writing; the conflict if it is not ours.
+
+    The owner record is written whole to a private file and published with
+    ``os.link``, which fails when the record already exists: of two checkouts
+    claiming an empty folder at once only one wins, and an interrupted claim
+    leaves no partial record behind. The check runs again after the attempt,
+    so the loser sees the winner's record and must not write. Every automatic
+    write needs that durable record: on a volume without hard links nothing
+    can be published, so the folder is skipped.
+    """
+    conflict = claude_project_conflict(project_path, memory_dir)
+    if conflict:
+        return conflict
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    marker = memory_dir / PROJECT_IDENTITY_FILE
+    if not marker.exists():
+        record = (str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n").encode()
+        tmp = memory_dir / f"{PROJECT_IDENTITY_FILE}.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            tmp.write_bytes(record)
+            try:
+                os.link(tmp, marker)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                return f"cannot record ownership of {memory_dir} on this volume ({exc.strerror or exc})"
+        finally:
+            tmp.unlink(missing_ok=True)
+    return claude_project_conflict(project_path, memory_dir)
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
@@ -136,12 +319,27 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
     agent_name = "claude"
 
-    def __init__(self, memory_dir: Path | str) -> None:
+    def __init__(self, memory_dir: Path | str, project_path: Path | str | None = None) -> None:
+        """``project_path``: the project this folder is synced for. When given,
+        reads and writes are skipped if the folder also belongs to another
+        project (see ``claude_project_conflict``)."""
         self._memory_dir = Path(memory_dir)
+        self._project_path = project_path
+        # Set when a write was skipped because the folder could not be claimed; reported once
+        # by fingerprint() so the sync that skipped is not recorded as up to date.
+        self._claim_failed: str | None = None
+
+    def _conflict(self) -> str | None:
+        if self._project_path is None:
+            return None
+        conflict = claude_project_conflict(self._project_path, self._memory_dir)
+        if conflict:
+            logger.warning("Skipping Claude memory sync: %s", conflict)
+        return conflict
 
     async def read_memories(self) -> list[AgentMemory]:
         """Read all .md memory files (except MEMORY.md index)."""
-        if not self._memory_dir.exists():
+        if not self._memory_dir.exists() or self._conflict():
             return []
 
         memories: list[AgentMemory] = []
@@ -172,6 +370,9 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
                 )
             )
 
+        # Another checkout may have claimed the folder while it was being read.
+        if self._conflict():
+            return []
         return memories
 
     async def write_memories(self, memories: list[dict[str, Any]]) -> int:
@@ -181,6 +382,12 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         """
         if not memories:
             return 0
+        if self._project_path is not None:
+            conflict = acquire_claude_project(self._project_path, self._memory_dir)
+            if conflict:
+                self._claim_failed = conflict
+                logger.warning("Skipping Claude memory sync: %s", conflict)
+                return 0
 
         self._memory_dir.mkdir(parents=True, exist_ok=True)
 
@@ -256,16 +463,23 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         """Append new entries to MEMORY.md under a Headroom section."""
         memory_md = self._memory_dir / "MEMORY.md"
 
-        section_marker = "## Headroom Shared Memory"
+        section_marker = _ADAPTER_INDEX_HEADING
         new_section = f"\n{section_marker}\n" + "\n".join(new_entries) + "\n"
 
         if memory_md.exists():
             content = memory_md.read_text(encoding="utf-8")
-            if section_marker in content:
-                # Append to existing section (before next ## or end)
-                idx = content.index(section_marker)
-                # Find end of section (next ## or end of file)
-                next_section = content.find("\n## ", idx + len(section_marker))
+            # Only a heading CommonMark reads at the top level is the index: a note may quote
+            # it inside a code block.
+            headings = level2_headings(content)
+            index = next(
+                (k for k, (_, title) in enumerate(headings) if title == _ADAPTER_INDEX_TITLE), None
+            )
+            if index is not None:
+                # The section ends at the next top-level ## heading, or at the end.
+                next_section = -1
+                if index + 1 < len(headings):
+                    next_line = headings[index + 1][0]
+                    next_section = sum(len(line) for line in LINE.findall(content)[:next_line]) - 1
                 if next_section == -1:
                     # Append at end
                     content = content.rstrip() + "\n" + "\n".join(new_entries) + "\n"
@@ -286,7 +500,21 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         memory_md.write_text(content, encoding="utf-8", newline="\n")
 
     def fingerprint(self) -> str:
-        """Hash of all .md filenames + contents for change detection."""
+        """Hash of all .md filenames + contents for change detection.
+
+        A folder skipped for ownership has its own fingerprint, so a sync that
+        skipped it is not taken as up to date once ownership is resolved.
+        """
+        if self._project_path is not None:
+            conflict = claude_project_conflict(self._project_path, self._memory_dir)
+            if self._claim_failed:
+                # A claim that failed this sync is reported once, whether or not a conflict is
+                # still visible (a refused link leaves none): the state saved after that sync
+                # then differs from the next sync's fingerprint, and the next sync runs.
+                conflict = conflict or self._claim_failed
+                self._claim_failed = None
+            if conflict:
+                return "skipped-" + hashlib.sha256(conflict.encode()).hexdigest()[:16]
         if not self._memory_dir.exists():
             return "empty"
 
