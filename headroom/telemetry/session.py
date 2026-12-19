@@ -516,7 +516,7 @@ _LAUNCH_NONE = "none"
 MAX_LAUNCH_ROWS = 12
 # (entrypoint, workload) as the current request's `system` stated them, or
 # None. Set by the Anthropic handler once the body is parsed and read when
-# that request's outcome is folded, the route `_request_agent` takes.
+# that request's outcome is folded, which for a stream is after its last event.
 _request_launch: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
     "headroom_beacon_request_launch", default=None
 )
@@ -2878,9 +2878,10 @@ def record_request_launch(entrypoint: Any, workload: Any) -> None:
 
     Called by the Anthropic handler with what
     :func:`headroom.cache.prefix_tracker.claude_code_launch` read from the
-    request's `system`, and by the proxy's HTTP middleware with two Nones
-    before any handler runs, so a request cannot inherit another's. Held for
-    the life of the request; `_launch_label` decides what is sent.
+    request's `system`. The handler runs in a task of its own for each request
+    (the proxy's HTTP middleware is a Starlette `BaseHTTPMiddleware`), so the
+    value ends with the request and the next one starts from the default.
+    `_launch_label` decides what is sent.
     """
     _request_launch.set(
         (entrypoint, workload) if entrypoint is not None or workload is not None else None

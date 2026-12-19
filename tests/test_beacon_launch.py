@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from headroom.cache.prefix_tracker import claude_code_launch
@@ -141,12 +142,9 @@ def test_the_rows_are_capped_and_the_overflow_still_adds_up():
     assert sum(row["uncached"] for row in rows.values()) == payload["tokens"]["uncached"]
 
 
-def test_the_proxy_reads_the_line_from_a_real_request_and_does_not_carry_it_over(monkeypatch):
-    """The wiring, end to end: the handler notes the line when the request
-    arrives and its outcome is folded later; the next request, which has no
-    line, must not inherit it."""
-    from tests.test_header_isolation import _make_anthropic_app
-
+@pytest.fixture
+def live_rows(monkeypatch):
+    """The beacon on, with the proxy's own aggregator emitting into a list."""
     monkeypatch.setenv("HEADROOM_BEACON", "on")
     monkeypatch.delenv("DO_NOT_TRACK", raising=False)
     monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
@@ -154,22 +152,108 @@ def test_the_proxy_reads_the_line_from_a_real_request_and_does_not_carry_it_over
     rows: list[dict[str, Any]] = []
     aggregator = S.SessionAggregator(rows.append)
     monkeypatch.setattr(S, "_aggregator", aggregator)
+    return aggregator, rows
 
+
+BODY = {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 16,
+    "messages": [{"role": "user", "content": "hi"}],
+}
+HEADERS = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+
+def test_the_proxy_reads_the_line_from_a_real_request(live_rows):
+    """The wiring, end to end: the handler notes the line when the request
+    arrives and its outcome is folded later. A request with no line, and a
+    Claude Code request whose `system` is a plain string, are the `none` row."""
+    from tests.test_header_isolation import _make_anthropic_app
+
+    aggregator, rows = live_rows
     client, _ = _make_anthropic_app()
-    body = {
-        "model": "claude-sonnet-4-6",
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
-    for request_system in (SCHEDULED, None):
-        request_body = {**body, "system": request_system} if request_system else body
-        response = client.post("/v1/messages", headers=headers, json=request_body)
+    for request_system in (SCHEDULED, None, "You are Claude Code."):
+        request_body = {**BODY, "system": request_system} if request_system else BODY
+        response = client.post("/v1/messages", headers=HEADERS, json=request_body)
         assert response.status_code == 200, response.text
     aggregator.flush_all()
 
     assert {key: row["n"] for key, row in by_launch(rows[-1]).items()} == {
         ("sdk-cli", "cron"): 1,
-        ("none", "none"): 1,
+        ("none", "none"): 2,
     }
     assert VERSION not in json.dumps(rows[-1])
+
+
+class _StreamingUpstream(httpx.AsyncBaseTransport):
+    """Answers every request with one Anthropic event stream that reports usage."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        events = [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {
+                        "input_tokens": 12,
+                        "cache_read_input_tokens": 30_000,
+                        "cache_creation_input_tokens": 900,
+                        "output_tokens": 1,
+                    },
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 40},
+            },
+            {"type": "message_stop"},
+        ]
+        frames = "".join(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+        )
+        return httpx.Response(
+            200, content=frames.encode(), headers={"content-type": "text/event-stream"}
+        )
+
+
+def test_a_streaming_request_keeps_its_labels_until_the_stream_ends(live_rows):
+    """Claude Code streams nearly every request, and a stream's outcome is
+    folded after the handler has returned, once the last event is through."""
+    from tests.test_header_isolation import _make_anthropic_app
+
+    aggregator, rows = live_rows
+    client, _ = _make_anthropic_app()
+    client.app.state.proxy.http_client = httpx.AsyncClient(transport=_StreamingUpstream())
+    with client.stream(
+        "POST", "/v1/messages", headers=HEADERS, json={**BODY, "stream": True, "system": SCHEDULED}
+    ) as response:
+        assert response.status_code == 200
+        received = b"".join(response.iter_bytes())
+    assert b"message_stop" in received
+    aggregator.flush_all()
+
+    assert list(by_launch(rows[-1])) == [("sdk-cli", "cron")]
+    row = rows[-1]["launch"][0]
+    assert (row["n"], row["uncached"], row["cache_read"], row["cache_write"], row["output"]) == (
+        1,
+        12,
+        30_000,
+        900,
+        40,
+    )

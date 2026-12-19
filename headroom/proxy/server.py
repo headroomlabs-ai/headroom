@@ -251,7 +251,6 @@ from headroom.telemetry.session import (
     record_client_version,
     record_credential,
     record_request_agent,
-    record_request_launch,
 )
 from headroom.telemetry.toin import get_toin
 from headroom.transforms import (
@@ -4878,9 +4877,6 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             record_request_agent(
                 headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id")
             )
-            # Cleared here and set by the Anthropic handler once it has the
-            # body, so a request with no launch line cannot inherit another's.
-            record_request_launch(None, None)
             # Login or API key, per harness, for the same beacon. Only the
             # kind leaves this call, never any part of the credential. `headers`
             # was copied before the Codex stamp above, so apply the stamp here:
