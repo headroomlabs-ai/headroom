@@ -58,11 +58,22 @@ ALLOWED_BASE_URLS_ENV = "HEADROOM_ALLOWED_BASE_URLS"
 # `socket.getaddrinfo` has no timeout parameter and runs on whatever thread
 # calls it -- which, for the proxy, is the event loop. A caller-supplied host
 # that resolves slowly therefore stalls every other in-flight request, so the
-# lookup is bounded here and fails closed when it overruns. Callers already in
-# async context should prefer `is_safe_upstream_url_async`, which keeps the
-# wait off the loop entirely.
+# lookup is bounded here and fails closed when it overruns. The bound applies
+# per attempt; a timed-out check retries once (see `_RESOLVE_ATTEMPTS`), so the
+# worst-case wait is two budgets. Callers already in async context should
+# prefer `is_safe_upstream_url_async`, which keeps the wait off the loop
+# entirely.
 RESOLVE_TIMEOUT_ENV = "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"
 _DEFAULT_RESOLVE_TIMEOUT_S = 3.0
+# An overrun lookup is abandoned, not cancelled, so a timed-out check retries
+# once without costing a second worker: the retry waits again on the same
+# in-flight future with a fresh budget, and never re-submits. What it buys is
+# a wider fail-closed window -- a name that answers during the second budget
+# is accepted instead of refused -- so a resolver that is merely slow is not
+# reported as a name that does not resolve. It cannot tell those apart for
+# good: a lookup still pending after both budgets is refused (or served from
+# the remembered answer, which now costs both budgets to reach).
+_RESOLVE_ATTEMPTS = 2
 _RESOLVER_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="hr-upstream-dns")
 
 # An overrun lookup is abandoned, not cancelled: `getaddrinfo` keeps its worker
@@ -652,6 +663,42 @@ def _decide(
     )
 
 
+def _inconclusive(outcome: list | BaseException | None) -> bool:
+    """Whether a lookup outcome leaves "is this name safe?" unanswered for now.
+
+    Only a timeout qualifies: ``concurrent.futures.TimeoutError``,
+    ``asyncio.TimeoutError`` and ``socket.timeout`` are all the builtin
+    ``TimeoutError`` on this repo's Python (>= 3.10), so one check covers both
+    loops. A transient resolver error (``EAI_AGAIN``, ``EAI_FAIL``) is left to
+    the remembered-answer policy in :func:`_decide`, which already serves a
+    previously public host through a resolver outage; retrying it here would
+    spend a second lookup per request and change what the memory is for. A
+    definitive no-address answer, or an address that turned out internal, is
+    a decision and is not retried either.
+    """
+    return isinstance(outcome, TimeoutError)
+
+
+def _settled(lookup: Future[list]) -> tuple[bool, list | BaseException | None]:
+    """Read ``lookup`` without waiting: is there an answer to judge yet?
+
+    The retry keeps waiting on the same future, never re-entering
+    ``_start_lookup``: once a lookup completes, ``_Resolver._finished`` drops
+    it from the in-flight table (on the resolver worker), so a retry that
+    asked for it again could submit a second resolution and throw away the
+    answer already in hand -- a second worker, a second per-client charge, a
+    second full budget, and (with a remembered answer) the fresh refusal that
+    answer might have carried. Returns ``(True, answer-or-error)`` when there
+    is something to judge, ``(False, None)`` while it is still running.
+    """
+    try:
+        return True, lookup.result(timeout=0)
+    except _FutureTimeout:
+        return False, None
+    except OSError as error:  # the resolver's own failure, already settled
+        return True, error
+
+
 def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = None) -> bool:
     """Return True if ``url`` is a safe client-chosen upstream destination.
 
@@ -673,13 +720,24 @@ def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = Non
     if isinstance(decided, bool):
         return decided
     remembered = _remembered(url, decided)
-    lookup = _start_lookup(decided, remembered)
     outcome: list | BaseException | None = None
-    if lookup is not None:
+    # The retry keeps waiting on the same future: once a lookup completes it
+    # leaves the in-flight table, so asking for it again could start a second
+    # resolution and discard the answer already in hand (see `_settled`).
+    lookup: Future[list] | None = _start_lookup(decided, remembered)
+    for _attempt in range(_RESOLVE_ATTEMPTS):
+        if lookup is None:
+            break
         try:
             outcome = lookup.result(timeout=_resolve_timeout_seconds())
         except (OSError, _FutureTimeout) as error:
             outcome = error
+        if not _inconclusive(outcome):
+            break
+        settled, landed = _settled(lookup)
+        if settled:
+            outcome = landed
+            break
     return _decide(decided, outcome, remembered, scope)
 
 
@@ -703,9 +761,12 @@ async def is_safe_upstream_url_async(url: str) -> bool:
     if isinstance(decided, bool):
         return decided
     remembered = _remembered(url, decided)
-    lookup = _start_lookup(decided, remembered)
     outcome: list | BaseException | None = None
-    if lookup is not None:
+    # Same future across attempts, for the reason in `_settled`.
+    lookup: Future[list] | None = _start_lookup(decided, remembered)
+    for _attempt in range(_RESOLVE_ATTEMPTS):
+        if lookup is None:
+            break
         try:
             # Shielded: the lookup may be shared with other callers, and timing
             # out or being cancelled here must not cancel it for them.
@@ -716,4 +777,10 @@ async def is_safe_upstream_url_async(url: str) -> bool:
             outcome = await asyncio.wait_for(asyncio.shield(waited), _resolve_timeout_seconds())
         except (OSError, asyncio.TimeoutError) as error:
             outcome = error
+        if not _inconclusive(outcome):
+            break
+        settled, landed = _settled(lookup)
+        if settled:
+            outcome = landed
+            break
     return _decide(decided, outcome, remembered, scope)
