@@ -241,6 +241,26 @@ def build_view(body: dict[str, Any]) -> ResponsesView:
     return ResponsesView(messages, slots)
 
 
+def build_recall_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Chat messages for memory recall: one per Responses item, all its text.
+
+    ``build_view`` emits one message per rewritable text slot so a compression
+    change maps back to its place. Recall needs whole turns instead: a
+    two-block user prompt must query with both blocks, and an assistant reply or
+    tool result must count once against the lookback, not once per block.
+    """
+    view = build_view(body)
+    messages: list[dict[str, Any]] = []
+    last_item = -1
+    for message, slot in zip(view.messages, view.slots, strict=True):
+        if slot.item >= 0 and slot.item == last_item and messages[-1]["role"] == message["role"]:
+            messages[-1]["content"] += "\n" + message["content"]
+        else:
+            messages.append(dict(message))
+        last_item = slot.item
+    return messages
+
+
 def _json_safe(original: Any, replacement: str) -> bool:
     """May *replacement* stand in for *original* in a call-input field?
 
