@@ -67,6 +67,7 @@ from headroom.proxy.gateway_responses import (
     view_maps_back,
 )
 from headroom.proxy.gateway_shared_turns import (
+    CLAIMED,
     GRACE_SECONDS,
     TAKEN,
     TOMBSTONE_SECONDS,
@@ -759,6 +760,9 @@ class PendingTurn:
     # A copy is in the shared store (usage-only turn, see gateway_shared_turns):
     # booking it means taking that copy first.
     shared: bool = False
+    # This replica claimed the shared record and must settle the claim once
+    # the turn is booked (see ``SharedTurns.settle``).
+    claimed: bool = False
     # The client's original /v1/compress body, held only for this turn:
     # headroom_retrieve is answered from it before the CCR store.
     history: Any = None
@@ -1395,6 +1399,7 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
         bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
         draft = bookings[0]
         bury_turn(proxy, turn, draft)
+        settle_claim(proxy, turn)
     to_record: list[RequestOutcome] = []
     if orphans:
         to_record.extend(orphans)
@@ -2376,6 +2381,11 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
         return True
     turn.shared = False
     record = shared.take(turn.turn_id)
+    if record is CLAIMED:
+        turn.shared = True  # another replica is booking it, or will lose its lease
+        return None
+    if isinstance(record, dict):
+        turn.claimed = True
     if record is UNAVAILABLE:
         discarded = shared.discard(turn.turn_id)
         if discarded is TAKEN:
@@ -2401,18 +2411,28 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
     return record is not TAKEN
 
 
-def turn_from_shared_store(proxy: Any, turn_id: str) -> PendingTurn | None:
+def settle_claim(proxy: Any, turn: PendingTurn) -> None:
+    """After booking ``turn``: its shared claim no longer needs the record."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if turn.claimed and shared is not None:
+        turn.claimed = False
+        shared.settle(turn.turn_id)
+
+
+def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None, bool]:
     """A usage-only turn another replica registered, taken from the shared
-    store so this replica books it; ``None`` when there is none."""
+    store so this replica books it; ``None`` when there is none. The flag is
+    True when Redis could not answer or another replica's claim is still
+    unsettled: the relay may yet be booked, so the gateway should retry."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     record = shared.take(turn_id) if shared is not None else None
     if not isinstance(record, dict):
-        return None
+        return None, record is UNAVAILABLE or record is CLAIMED
     try:
         draft = decode_outcome(record["outcome"])
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
-        return None
+        return None, False
     now = time.time()
     return PendingTurn(
         turn_id=turn_id,
@@ -2428,7 +2448,8 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> PendingTurn | None:
         deadline=now,
         client=record.get("client"),
         wire_shape=record.get("wire_shape"),
-    )
+        claimed=True,
+    ), False
 
 
 # --------------------------------------------------------------------------- #
@@ -2766,10 +2787,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
 
     registry = getattr(proxy, "gateway_turns", None)
     turn: PendingTurn | None = registry.get(turn_id) if registry is not None else None
+    claim_unsettled = False
     if turn is None and round_no in (None, 0):
         # A usage-only turn registered on another replica (no affinity). Taken
         # only once nothing below can reject the call, or the turn is lost.
-        turn = turn_from_shared_store(proxy, turn_id)
+        turn, claim_unsettled = turn_from_shared_store(proxy, turn_id)
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
@@ -2799,6 +2821,14 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             )
         if forwarded is not None:
             return forwarded
+        if claim_unsettled:
+            # The shared record may be claimed with nobody booking it yet (a
+            # claim whose reply was lost): a retry recovers or takes it over.
+            return _error(
+                503,
+                "shared_store_unavailable",
+                f"Turn {turn_id!r} cannot be confirmed as booked yet; retry the same relay.",
+            )
         return _error(
             404,
             "unknown_turn",
@@ -2911,6 +2941,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             turn.outcome_draft = None
             for outcome in bookings:
                 await proxy._record_request_outcome(outcome)
+            settle_claim(proxy, turn)
         _emit_response_received(
             proxy, turn, final_response if final_response is not None else response, status
         )

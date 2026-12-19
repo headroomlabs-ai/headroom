@@ -685,13 +685,16 @@ def test_a_relay_with_cache_counts_but_no_prompt_keeps_the_estimate(
 
 
 def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
-    from headroom.proxy.gateway_shared_turns import MINE, TAKEN, SharedTurns
+    from headroom.proxy.gateway_shared_turns import CLAIMED, MINE, TAKEN, SharedTurns
 
     turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     assert turns.put("r1.abc", {"outcome": {}}, 10)
     assert isinstance(turns.take("r1.abc"), dict)
     key = next(k for k in shared_redis.keys("*turn:r1.abc"))
     first = shared_redis.pttl(key)
+    assert other.take("r1.abc") is CLAIMED  # unsettled, within its lease
+    assert turns.take("r1.abc") == {"outcome": {}}  # the claimant recovers it
+    assert turns.settle("r1.abc")
     assert other.take("r1.abc") is TAKEN
     assert turns.take("r1.abc") is MINE
     assert shared_redis.pttl(key) <= first
@@ -967,12 +970,14 @@ def test_a_discard_after_a_failed_take_keeps_another_replicas_claim(shared_redis
     """The owner's take failed and it falls back to deleting the record: if
     another replica's taken marker is there, it must stay, and the owner must
     learn the turn was booked elsewhere."""
-    from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
+    from headroom.proxy.gateway_shared_turns import CLAIMED, TAKEN, SharedTurns
 
     turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     assert turns.put("r1.def", {"outcome": {}}, 10)
     assert isinstance(other.take("r1.def"), dict)  # another replica's claim
     assert turns.discard("r1.def") is TAKEN
+    assert turns.take("r1.def") is CLAIMED
+    assert other.settle("r1.def")
     assert turns.take("r1.def") is TAKEN
     assert other.discard("r1.def") is True  # its own claim stays its own
     assert other.take("r1.def") is not None
@@ -1152,7 +1157,9 @@ def test_an_owner_whose_take_fails_waits_to_confirm_its_claim(replicas, outcome_
     a_outcomes = outcome_spy(a)
     proxy = a.app.state.proxy
     turn_id = compress(a, _chat(big_tool_history(), "conv-claim")).json()["turn_id"]
-    assert isinstance(b.app.state.proxy.gateway_shared_turns.take(turn_id), dict)
+    b_shared = b.app.state.proxy.gateway_shared_turns
+    assert isinstance(b_shared.take(turn_id), dict)
+    assert b_shared.settle(turn_id)  # B booked it
 
     def unreachable(*args: Any, **kwargs: Any) -> Any:
         raise redis.ConnectionError("connection refused")
@@ -1276,6 +1283,60 @@ def test_an_owner_whose_take_reply_was_lost_books_its_own_claim(replicas, outcom
     a.portal.call(proxy.gateway_turns.sweep)
     a.portal.call(_yield_loop)
     assert len([o for spy in outcomes for o in spy]) == 1
+
+
+def _lose_the_take_reply(monkeypatch: Any, shared: Any) -> None:
+    import redis
+
+    take = shared._take_script
+
+    def take_then_lose_the_reply(*args: Any, **kwargs: Any) -> Any:
+        take(*args, **kwargs)
+        raise redis.ConnectionError("connection reset by peer")
+
+    monkeypatch.setattr(shared, "_take_script", take_then_lose_the_reply)
+
+
+def test_a_relay_whose_claim_reply_was_lost_is_booked_on_retry(replicas, outcome_spy, monkeypatch):
+    """B's take of A's usage-only turn committed in Redis but B lost the reply.
+    The gateway gets a retryable answer, not unknown_turn, and the retry books
+    the provider's usage once; A's expiry then books nothing."""
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = compress(a, _chat(big_tool_history(), "conv-lost-claim")).json()["turn_id"]
+    shared_b = b.app.state.proxy.gateway_shared_turns
+    with monkeypatch.context() as patch:
+        _lose_the_take_reply(patch, shared_b)
+        lost = _relay(b, turn_id)
+    assert lost.status_code == 503, lost.text
+    assert [o for spy in spies for o in spy] == []
+    shared_b._guard._skip_until = 0.0  # Redis answers again
+
+    assert _relay(b, turn_id).status_code == 200
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+def test_an_owner_books_a_claim_whose_claimant_never_came_back(replicas, outcome_spy, monkeypatch):
+    """B's take committed but B lost the reply and no retry came. Once the claim
+    has gone unsettled past its lease, A's expiry books the turn, once."""
+    from headroom.proxy.gateway_shared_turns import CLAIM_LEASE_SECONDS
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-orphan-claim")).json()["turn_id"]
+    with monkeypatch.context() as patch:
+        _lose_the_take_reply(patch, b.app.state.proxy.gateway_shared_turns)
+        assert _relay(b, turn_id).status_code == 503
+    clock.advance(max(proxy.gateway_turns.ttl_seconds, CLAIM_LEASE_SECONDS) + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert len([o for spy in spies for o in spy]) == 1
 
 
 def test_an_owners_relay_that_expires_its_turn_during_an_outage_can_retry(

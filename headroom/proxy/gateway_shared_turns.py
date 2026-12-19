@@ -20,6 +20,14 @@ when the owner's take fails it deletes the record instead, keeping another
 replica's marker; when Redis answers neither, the owner books nothing until it
 can tell whether another replica took the turn.
 
+A claim keeps the record inside its marker until the claimant has booked it
+and settles the claim (:meth:`SharedTurns.settle`). A claimant whose take
+committed but whose reply was lost therefore recovers the record on retry, and
+a claim left unsettled past :data:`CLAIM_LEASE_SECONDS` (its claimant never
+came back) can be taken over by any replica, the owner's expiry included. A
+claim still within its lease reads as :data:`CLAIMED`: the caller answers with a
+retryable error rather than dropping the turn.
+
 A turn booked on expiry (without usage) leaves a tombstone,
 ``<prefix>:turn:done:{turn_id}``, for :data:`TOMBSTONE_SECONDS`, so a relay that
 arrives later still books its usage as a correction on any replica.
@@ -30,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -49,11 +58,19 @@ TOMBSTONE_SECONDS = 3600.0
 UNAVAILABLE = object()
 #: Returned by :meth:`SharedTurns.take` when another replica took the record.
 TAKEN = object()
-#: Returned by :meth:`SharedTurns.take` when this replica already took it (a
-#: take whose reply was lost): the claim is this replica's.
+#: Returned by :meth:`SharedTurns.take` when this replica already took and
+#: booked it: the claim is this replica's.
 MINE = object()
+#: Returned by :meth:`SharedTurns.take` when another replica claimed the record
+#: but has not settled it yet, within :data:`CLAIM_LEASE_SECONDS`.
+CLAIMED = object()
+#: How long an unsettled claim is its claimant's alone. Booking takes
+#: milliseconds; a claim older than this lost its claimant (a lost reply and no
+#: retry), so another replica may take it over and book the turn.
+CLAIM_LEASE_SECONDS = 60.0
 # A taken marker is this prefix plus the claimant's id, so a claimant whose
-# take committed but whose reply was lost recognises its own claim.
+# take committed but whose reply was lost recognises its own claim. Until the
+# claimant settles it, the marker is ``<marker>|<claimed at, ms>|<record>``.
 _TAKEN_PREFIX = "__taken__"
 # GET, and when there was a record, replace it with the taken marker for the
 # record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
@@ -63,7 +80,9 @@ _TAKEN_PREFIX = "__taken__"
 _DISCARD = """
 local v = redis.call('GET', KEYS[1])
 if v and string.sub(v, 1, string.len(ARGV[2])) == ARGV[2] then
-  if v == ARGV[1] then return 1 end
+  if v == ARGV[1] or string.sub(v, 1, string.len(ARGV[1]) + 1) == ARGV[1] .. '|' then
+    return 1
+  end
   return 0
 end
 redis.call('DEL', KEYS[1])
@@ -86,14 +105,41 @@ end
 redis.call('DEL', KEYS[1])
 return {1, v}
 """
+# ARGV: marker, extra marker life (ms), taken prefix, now (ms), lease (ms).
+# Returns {1, record} when this call claims it (a fresh record, this replica's
+# own unsettled claim, or another's past its lease), {2, marker} for a settled
+# claim, {3, ''} for another replica's claim within its lease, nil when absent.
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
-if v and string.sub(v, 1, string.len(ARGV[3])) ~= ARGV[3] then
-  local left = redis.call('PTTL', KEYS[1])
-  if left < 0 then left = 0 end
-  redis.call('SET', KEYS[1], ARGV[1], 'PX', left + tonumber(ARGV[2]))
+if not v then return nil end
+local left = redis.call('PTTL', KEYS[1])
+if left < 0 then left = 0 end
+if string.sub(v, 1, string.len(ARGV[3])) ~= ARGV[3] then
+  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[4] .. '|' .. v, 'PX',
+             left + tonumber(ARGV[2]))
+  return {1, v}
 end
-return v
+local bar = string.find(v, '|', 1, true)
+if not bar then return {2, v} end
+local claimant = string.sub(v, 1, bar - 1)
+local rest = string.sub(v, bar + 1)
+local bar2 = string.find(rest, '|', 1, true)
+local claimed_at = tonumber(string.sub(rest, 1, bar2 - 1)) or 0
+local record = string.sub(rest, bar2 + 1)
+if claimant ~= ARGV[1] and tonumber(ARGV[4]) - claimed_at < tonumber(ARGV[5]) then
+  return {3, ''}
+end
+redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[4] .. '|' .. record, 'PX', left)
+return {1, record}
+"""
+# Strip the record from this replica's unsettled claim: the turn is booked.
+_SETTLE = """
+local v = redis.call('GET', KEYS[1])
+if not v or string.sub(v, 1, string.len(ARGV[1]) + 1) ~= ARGV[1] .. '|' then return 0 end
+local left = redis.call('PTTL', KEYS[1])
+if left < 1 then left = 1 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', left)
+return 1
 """
 
 # Transcript copies are left out: the record stays small, and full-message
@@ -132,27 +178,54 @@ class SharedTurns:
         self._take_script = client.register_script(_TAKE)
         self._discard_script = client.register_script(_DISCARD)
         self._dig_up_script = client.register_script(_DIG_UP)
+        self._settle_script = client.register_script(_SETTLE)
 
     def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         """Store ``record``; ``False`` when it is not JSON or Redis failed."""
         return self._put(self._prefix + turn_id, record, ttl_seconds + GRACE_SECONDS)
 
     def take(self, turn_id: str) -> Any:
-        """The record, replaced by a taken marker; :data:`TAKEN` when another
-        replica took it; :data:`MINE` when this one did (an earlier take whose
-        reply was lost); ``None`` when absent (never stored, or expired);
-        :data:`UNAVAILABLE` on a Redis error. An unreadable record is reported
-        absent."""
+        """The record, now claimed by this replica until :meth:`settle`; also
+        when this replica's own earlier take lost its reply, or another's claim
+        went unsettled past :data:`CLAIM_LEASE_SECONDS`. :data:`CLAIMED` while
+        another replica's claim is within its lease; :data:`TAKEN` when another
+        replica booked it; :data:`MINE` when this one did; ``None`` when absent
+        (never stored, or expired); :data:`UNAVAILABLE` on a Redis error. An
+        unreadable record is reported absent."""
         key = self._prefix + turn_id
-        marker_ms = int(TOMBSTONE_SECONDS * 1000)
-        raw = self._guard.call(
-            "read",
-            lambda: self._take_script(keys=[key], args=[self._marker, marker_ms, _TAKEN_PREFIX]),
-            UNAVAILABLE,
+        args = [
+            self._marker,
+            int(TOMBSTONE_SECONDS * 1000),
+            _TAKEN_PREFIX,
+            int(time.time() * 1000),
+            int(CLAIM_LEASE_SECONDS * 1000),
+        ]
+        found: Any = self._guard.call(
+            "read", lambda: self._take_script(keys=[key], args=args), UNAVAILABLE
         )
-        if raw is not None and raw is not UNAVAILABLE and _text(raw).startswith(_TAKEN_PREFIX):
+        if found is None or found is UNAVAILABLE:
+            return found
+        kind, raw = int(found[0]), found[1]
+        if kind == 3:
+            return CLAIMED
+        if kind == 2:
             return MINE if _text(raw) == self._marker else TAKEN
         return self._decode(key, raw)
+
+    def settle(self, turn_id: str) -> bool:
+        """Mark this replica's claim booked, dropping the record it kept for
+        recovery; ``False`` when Redis failed (the claim stays recoverable, and
+        after its lease another replica could book the turn again)."""
+        key = self._prefix + turn_id
+        done = self._guard.call(
+            "write", lambda: self._settle_script(keys=[key], args=[self._marker]), None
+        )
+        if done is None:
+            logger.warning(
+                "gateway turns: could not settle the claim on %s; it stays recoverable", key
+            )
+            return False
+        return True
 
     def discard(self, turn_id: str) -> Any:
         """Delete the record, atomically keeping any claim: :data:`TAKEN` when
