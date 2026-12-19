@@ -6485,35 +6485,51 @@ def wrap_selfheal(marker: str | None) -> None:
 _LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
-def _is_wrap_owned_loopback_url(url: str, *, port: int, source: str, wrap_source: str) -> bool:
-    """Whether ``url`` is a local proxy URL that wrap itself may have written.
-
-    That is a loopback URL on this proxy's port (forwarding to it would loop),
-    or any loopback URL in the project-local settings file wrap writes to
-    (left there by a wrap that did not restore it).
-    """
+def _is_this_proxy_url(url: str, *, port: int) -> bool:
+    """Whether ``url`` is a loopback URL on this proxy's port (forwarding to it would loop)."""
     try:
-        parsed = urllib.parse.urlsplit(url)
+        parsed = urllib.parse.urlsplit(url.strip())
         parsed_port = parsed.port
     except ValueError:
         return False
-    if (parsed.hostname or "").lower() not in _LOCAL_HOSTNAMES:
-        return False
-    return parsed_port == port or source == wrap_source
+    return (parsed.hostname or "").lower() in _LOCAL_HOSTNAMES and parsed_port == port
 
 
-def _recorded_wrap_original(settings_path: Path, key: str) -> tuple[bool, str | None]:
-    """The pre-wrap value of ``key`` that wrap recorded, if it recorded one.
+def _recorded_wrap_original(
+    settings_path: Path, key: str, current_url: str
+) -> tuple[bool, str | None]:
+    """The pre-wrap value of ``key`` that wrap recorded, if it wrote ``current_url``.
 
-    The owner record carries the true original across concurrent sessions; the
-    single-writer marker's ``previous`` is the fallback (#3205). ``None`` as the
-    value means the key was absent before wrap wrote it.
+    Only a URL equal to the proxy URL of a recorded writer counts, as in
+    stale-marker recovery: anything else was put there by the user or a newer
+    session and is not wrap's to replace. The owner record carries the true
+    original across concurrent sessions; the single-writer marker's
+    ``previous`` is the fallback (#3205). ``None`` as the value means the key
+    was absent before wrap wrote it.
     """
+
+    def wrote(port: object) -> bool:
+        if not isinstance(port, int) or isinstance(port, bool):
+            return False
+        expected = f"http://127.0.0.1:{port}"
+        if key == "ANTHROPIC_FOUNDRY_BASE_URL":
+            expected = _foundry_proxy_url(expected)
+        return current_url.strip() == expected
+
     entry = _read_wrap_owners(settings_path).get(key)
+    marker = _read_wrap_marker(settings_path)
+    marker = marker if marker is not None and marker.get("key") == key else None
+    holders = entry.get("holders") if isinstance(entry, dict) else None
+    ports = (
+        [h.get("port") for h in holders if isinstance(h, dict)] if isinstance(holders, list) else []
+    )
+    if marker is not None:
+        ports.append(marker.get("port"))
+    if not any(wrote(port) for port in ports):
+        return False, None
     if isinstance(entry, dict) and "original" in entry:
         return True, entry["original"]
-    marker = _read_wrap_marker(settings_path)
-    if marker is not None and marker.get("key") == key and "previous" in marker:
+    if marker is not None and "previous" in marker:
         return True, marker["previous"]
     return False, None
 
@@ -6529,29 +6545,27 @@ def _foundry_upstream_from_claude_env(
 
     Read from the same layers as ``CLAUDE_CODE_USE_FOUNDRY`` (shell and Claude
     settings): ``ANTHROPIC_FOUNDRY_BASE_URL``, else the URL derived from
-    ``ANTHROPIC_FOUNDRY_RESOURCE``. A wrap-owned loopback URL is never the
-    upstream. In the settings file wrap writes, it stands in for the value wrap
-    recorded before writing (``wrap_original``), so an original gateway, or an
+    ``ANTHROPIC_FOUNDRY_RESOURCE``. This proxy's own URL is never the upstream:
+    it is dropped from its layer, so a lower-precedence gateway it was hiding
+    still wins. ``wrap_original`` is ``_recorded_wrap_original`` for the
+    settings file wrap writes: when wrap wrote the URL there, the value it
+    recorded before writing stands in for it, so an original gateway, or an
     original empty value that clears lower layers, is honoured before crash
-    recovery restores it. Otherwise the URL is dropped from its layer, so a
-    lower-precedence gateway it was hiding still wins.
+    recovery restores it. Any other URL there is the user's and is kept.
     """
     key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    wrote, original = wrap_original
     layers = []
     for source, values in claude_env_layers:
         url = str(values.get(key) or "").strip()
-        if url and _is_wrap_owned_loopback_url(
-            url, port=port, source=source, wrap_source=wrap_settings_source
-        ):
+        in_wrap_file = source == wrap_settings_source
+        if url and (_is_this_proxy_url(url, port=port) or (in_wrap_file and wrote)):
             values = {k: v for k, v in values.items() if k != key}
-            recorded, original = wrap_original
             if (
-                source == wrap_settings_source
-                and recorded
+                in_wrap_file
+                and wrote
                 and isinstance(original, str)
-                and not _is_wrap_owned_loopback_url(
-                    original.strip(), port=port, source=source, wrap_source=wrap_settings_source
-                )
+                and not _is_this_proxy_url(original, port=port)
             ):
                 values[key] = original
         layers.append((source, values))
@@ -6805,7 +6819,12 @@ def claude(
                 port=port,
                 wrap_settings_source=str(_wrap_settings_path),
                 wrap_original=_recorded_wrap_original(
-                    _wrap_settings_path, "ANTHROPIC_FOUNDRY_BASE_URL"
+                    _wrap_settings_path,
+                    "ANTHROPIC_FOUNDRY_BASE_URL",
+                    str(
+                        _claude_settings_env(_wrap_settings_path).get("ANTHROPIC_FOUNDRY_BASE_URL")
+                        or ""
+                    ),
                 ),
             )
 
