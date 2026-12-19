@@ -767,6 +767,9 @@ class PendingTurn:
     # The exact steering block output shaping placed on this OpenAI chat or
     # Responses body; a re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
+    # Responses turns: how many messages the hooks' view of the pre-shaping
+    # body had, so a re-drive can tell the view from what a hook appended.
+    view_len: int | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -2325,6 +2328,11 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        view_len=(
+            len(ctx.messages)
+            if ctx is not None and wire_shape == "openai_responses" and ctx.messages is not None
+            else None
+        ),
     )
     registry.register(turn)
     shared = getattr(proxy, "gateway_shared_turns", None)
@@ -2621,25 +2629,42 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         # messages back the way the request half did, and when a step carries
         # none, leave the transcript exactly as it is.
         if step.messages is not None:
+            from headroom.proxy.gateway_responses import append_input, continuation_items
             from headroom.proxy.gateway_responses import apply_view as apply_responses_view
             from headroom.proxy.gateway_responses import build_view as build_responses_view
 
-            # Map the view against the pre-shaping layout: when shaping created
-            # the instructions slot, the hook's view has no slot for it. (Blank
-            # client instructions did get one, so the view's length decides.)
+            # The hook saw a view of the pre-shaping body: when shaping created
+            # the instructions slot, that view has no slot for it. (Blank client
+            # instructions did get one, so the view's length decides.) Anything
+            # after those slots is a continuation the hook appended.
+            hook_len = turn.view_len if turn.view_len is not None else len(step.messages)
+            base = redrive_body
             if (
                 turn.steering_block is not None
                 and redrive_body.get("instructions") == turn.steering_block
             ):
                 unshaped = {k: v for k, v in redrive_body.items() if k != "instructions"}
-                if len(build_responses_view(unshaped).messages) == len(step.messages):
-                    redrive_body = unshaped
-            redrive_body, applied = apply_responses_view(redrive_body, step.messages)
-            if not applied and not view_maps_back(redrive_body, step.messages):
+                if len(build_responses_view(unshaped).slots) == hook_len:
+                    base = unshaped
+            slots = len(build_responses_view(base).slots)
+            appended = (
+                continuation_items(step.messages[slots:]) if len(step.messages) >= slots else None
+            )
+            if appended is None:
                 logger.warning(
                     "gateway turn %s: re-drive view did not map back; sending the original input",
                     turn.turn_id,
                 )
+            else:
+                redrive_body, applied = apply_responses_view(base, step.messages[:slots])
+                if not applied and not view_maps_back(base, step.messages[:slots]):
+                    logger.warning(
+                        "gateway turn %s: re-drive view did not map back; "
+                        "sending the original input",
+                        turn.turn_id,
+                    )
+                if appended:
+                    redrive_body = append_input(redrive_body, appended)
             # The view's instructions slot predates output shaping: put the
             # block back on whatever instructions the hook left, or this round
             # busts the prefix the provider just cached.

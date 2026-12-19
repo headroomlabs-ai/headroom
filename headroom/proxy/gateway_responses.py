@@ -369,6 +369,70 @@ def view_maps_back(body: dict[str, Any], messages: list[dict[str, Any]]) -> bool
     return len(messages) == len(build_view(body).slots)
 
 
+def continuation_items(messages: list[Any]) -> list[dict[str, Any]] | None:
+    """Responses ``input`` items for messages a re-drive appended after the view.
+
+    A provider item (it has a ``type``: ``function_call``, ``reasoning``, ...)
+    goes back exactly as given, call ids and opaque fields included; a
+    chat-shaped message becomes the equivalent items. ``None`` when one cannot
+    be encoded, so the caller never forwards half a continuation.
+    """
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            return None
+        if "type" in message:
+            items.append(message)
+            continue
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            text = message_text(message)
+            if not isinstance(call_id, str) or text is None:
+                return None
+            items.append({"type": "function_call_output", "call_id": call_id, "output": text})
+            continue
+        if not isinstance(role, str) or not role:
+            return None
+        calls = message.get("tool_calls") or []
+        text = message_text(message) if message.get("content") is not None else ""
+        if text is None or (not text and not calls):
+            return None
+        if text:
+            part = "output_text" if role == "assistant" else "input_text"
+            items.append(
+                {"type": "message", "role": role, "content": [{"type": part, "text": text}]}
+            )
+        for call in calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(function, dict) or not isinstance(call.get("id"), str):
+                return None
+            items.append(
+                {
+                    "type": "function_call",
+                    "call_id": call["id"],
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments") or "",
+                }
+            )
+    return items
+
+
+def append_input(body: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    """A copy of *body* whose ``input`` ends with *items* (a bare string input
+    becomes its user message first)."""
+    data = body.get("input")
+    if isinstance(data, str):
+        data = (
+            [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": data}]}]
+            if data
+            else []
+        )
+    elif not isinstance(data, list):
+        data = []
+    return {**body, "input": [*data, *items]}
+
+
 def apply_view(
     body: dict[str, Any],
     messages: list[dict[str, Any]],

@@ -461,6 +461,130 @@ def test_a_responses_redrive_keeps_reloaded_tools_in_the_carrier():
     assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "headroom_retrieve"]
 
 
+_SEARCH_CALL = {
+    "type": "function_call",
+    "id": "fc_9",
+    "call_id": "call_search",
+    "name": "tool_search",
+    "arguments": '{"query": "wait"}',
+}
+_REASONING = {"type": "reasoning", "id": "rs_9", "summary": [], "encrypted_content": ENCRYPTED}
+_RESULT = "Loaded tools: wait."
+
+
+@pytest.mark.parametrize("shape", ["native", "chat"])
+def test_a_codex_redrive_carries_the_tool_exchange_a_hook_appended(shape: str):
+    """A re-drive hook reloads tools and appends the model's search call and its
+    result. The provider must get both, in Responses shape after the original
+    transcript (with the hook's edits), plus the reloaded carrier -- not the
+    original input alone."""
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+    original_len = len(body["input"])
+    view = build_view(body).messages
+    if shape == "native":  # what the CCR continuation appends
+        appended = [
+            _REASONING,
+            _SEARCH_CALL,
+            {"type": "function_call_output", "call_id": "call_search", "output": _RESULT},
+        ]
+    else:  # what a chat-shaped re-drive hook appends
+        appended = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_search",
+                        "type": "function",
+                        "function": {"name": "tool_search", "arguments": '{"query": "wait"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_search", "content": _RESULT},
+        ]
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=body,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+        view_len=len(view),
+    )
+    edited = [dict(view[1], content="EDITED"), *view[2:]]
+    step = Step(
+        kind="redrive",
+        messages=[view[0], *edited, *appended],
+        tools=[{"name": "a"}, {"name": "wait"}],
+    )
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert "messages" not in sent and "tools" not in sent
+    assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "wait"]
+    assert sent["input"][1]["content"][0]["text"] == "EDITED"
+    tail = sent["input"][original_len:]
+    calls = [i for i in tail if i.get("type") == "function_call"]
+    outputs = [i for i in tail if i.get("type") == "function_call_output"]
+    assert [(c["call_id"], c["name"], c["arguments"]) for c in calls] == [
+        ("call_search", "tool_search", '{"query": "wait"}')
+    ]
+    assert [(o["call_id"], o["output"]) for o in outputs] == [("call_search", _RESULT)]
+    assert tail.index(calls[0]) < tail.index(outputs[0])
+    if shape == "native":
+        assert tail == appended, "provider items go back exactly as the provider sent them"
+    assert body["input"][1]["content"][0]["text"] == "project instructions", "turn body untouched"
+
+
+def test_a_shaped_redrive_maps_the_prefix_and_keeps_the_appended_exchange():
+    """Shaping added an instructions slot the hook's view lacks; with an appended
+    exchange the view is longer than either layout, so the prefix must still be
+    mapped against the pre-shaping layout."""
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    del body["instructions"]
+    view = build_view(body).messages
+    shaped = dict(body, instructions="STEER")
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=shaped,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+        steering_block="STEER",
+        view_len=len(view),
+    )
+    output = {"type": "function_call_output", "call_id": "call_search", "output": _RESULT}
+    step = Step(
+        kind="redrive",
+        messages=[dict(view[0], content="EDITED"), *view[1:], _SEARCH_CALL, output],
+        tools=None,
+    )
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert sent["instructions"] == "STEER"
+    assert sent["input"][0]["content"][0]["text"] == "EDITED"
+    assert sent["input"][-2:] == [_SEARCH_CALL, output]
+
+
 def test_a_redrive_with_the_lift_off_adds_hook_tools_to_the_carrier(monkeypatch):
     from headroom.proxy.gateway_responses import set_responses_tools
 
