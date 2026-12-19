@@ -1444,6 +1444,35 @@ def test_psql_right_aligned_money_drops_alignment_padding():
     assert [row[1] for row in parsed[1][:2]] == ["$10.00", "$1.00"]
 
 
+def test_psql_leading_space_in_a_column_wider_than_its_values_is_data():
+    # Right alignment fills the display width (``----`` minus the two pad
+    # spaces); values narrower than it are left-aligned, so a leading space
+    # is data in an interior column and in the final one.
+    money = ["$10.00" if i % 2 else " $1.00" for i in range(1, 41)]
+    final = "\n".join(
+        [
+            " id |  role  | category_label",
+            "----+--------+----------------",
+            *[f"{i:3} | member | {value}" for i, value in enumerate(money, start=1)],
+            "(40 rows)",
+        ]
+    )
+    interior = "\n".join(
+        [
+            " id | category_label | role",
+            "----+----------------+--------",
+            *[f"{i:3} | {value:14} | member" for i, value in enumerate(money, start=1)],
+            "(40 rows)",
+        ]
+    )
+    for text, col in [(final, -1), (interior, 1)]:
+        headers, rows, _ = parse_tabular(text)
+        assert [row[col] for row in rows[:2]] == ["$10.00", " $1.00"]
+        assert [row[0] for row in rows[:2]] == ["1", "2"]
+        res = TabularCompressor().compress(text)
+        assert res.compressed == text or " $1.00" in res.compressed
+
+
 def test_psql_right_aligned_column_of_unknown_format_passes_through():
     # Equal-width cells with leading spaces could be alignment or data; psql's
     # display cannot tell, so the table is left as is.

@@ -159,8 +159,11 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     # matching footer rules it out; without a footer, stay conservative.
     if declared is None and any(raw[-1].rstrip().endswith("+") for raw in raw_rows):
         return None
+    # Each separator segment spans a column's display width plus its two pad
+    # spaces.
+    widths = [len(seg.strip()) - 2 for seg in lines[1].split("+")]
     columns = [
-        _psql_column_values(list(col), last=i == len(headers) - 1)
+        _psql_column_values(list(col), width=widths[i], last=i == len(headers) - 1)
         for i, col in enumerate(zip(*raw_rows))
     ]
     if any(col is None for col in columns):
@@ -168,15 +171,16 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     return headers, [list(row) for row in zip(*columns)]
 
 
-def _psql_column_values(cells: list[str], *, last: bool) -> list[str] | None:
+def _psql_column_values(cells: list[str], *, width: int, last: bool) -> list[str] | None:
     """Remove psql's display padding from one column's raw cells.
 
     psql writes one pad space after ``|``, left-aligns text and right-aligns
-    numbers, then right-pads every column but the last. So after the single
-    pad space, a leading space in a text value is data (`` C++``), while the
-    leading spaces of a right-aligned numeric column are alignment. Trailing
-    spaces in the last column are data too. Returns ``None`` when the
-    padding cannot be told from the data.
+    numbers to the column's display ``width``, then right-pads every column
+    but the last. So after the single pad space, a leading space is data
+    (`` C++``) unless the column is right-aligned: every value then fills the
+    display width exactly. Trailing spaces in the last column are data too;
+    in other columns they cannot be told from the padding and are dropped.
+    Returns ``None`` when the padding cannot be told from the data.
     """
     values = [c[1:] if c.startswith(" ") else c for c in cells]
     if not last:
@@ -184,11 +188,12 @@ def _psql_column_values(cells: list[str], *, last: bool) -> list[str] | None:
     stripped = [v.lstrip() for v in values]
     if stripped == values:
         return values
-    # Cells of different widths are left-aligned text: the spaces are data.
-    if len({len(v) for v in values if v}) > 1:
+    # A value narrower than the display width is left-aligned text: its
+    # leading spaces are data.
+    if any(v and len(v) != width for v in values):
         return values
-    # Equal widths: the leading spaces are right-alignment padding for a
-    # number, and indistinguishable from data otherwise.
+    # Every value fills the width: the leading spaces are right-alignment
+    # padding for a number, and indistinguishable from data otherwise.
     if all(s == "" or _PSQL_NUMERIC_CELL.fullmatch(s) for s in stripped):
         return stripped
     return None
