@@ -1395,3 +1395,35 @@ def test_psql_crlf_line_endings_do_not_leak_into_values():
     assert parsed is not None
     assert [row[1] for row in parsed[1][:2]] == ["C++ ", "member"]
     assert not any("\r" in cell for row in parsed[1] for cell in row)
+
+
+def _psql_language_table(values: list[str]) -> str:
+    return "\n".join(
+        [
+            " id |  role  | language",
+            "----+--------+----------",
+            *[f"{i:3} | member | {value}" for i, value in enumerate(values, start=1)],
+            f"({len(values)} rows)",
+        ]
+    )
+
+
+def test_psql_text_column_keeps_leading_spaces_after_the_pad():
+    # psql left-aligns text after exactly one pad space, so a value that
+    # starts with a space keeps it; a right-aligned numeric column loses its
+    # alignment padding.
+    values = [" C++" if i % 2 else "C++" for i in range(1, 41)]
+    headers, rows, _ = parse_tabular(_psql_language_table(values))
+    assert headers == ["id", "role", "language"]
+    assert [row[-1] for row in rows[:2]] == [" C++", "C++"]
+    assert [row[0] for row in rows[:2]] == ["1", "2"]
+    res = TabularCompressor().compress(_psql_language_table(values))
+    assert '"language":"C++"' not in res.compressed
+
+
+def test_psql_hoist_keeps_trailing_space_in_the_final_varying_cell():
+    values = ["C++" if i % 2 else "C++ " for i in range(1, 41)]
+    res = TabularCompressor().compress(_psql_language_table(values))
+    assert res.strategy == "tabular_const_hoist"
+    assert '"role":"member"' in res.compressed
+    assert res.compressed.endswith("C++ ")
