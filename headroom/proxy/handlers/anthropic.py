@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from headroom.ccr_files import bind_http_file_session
 from headroom.proxy.session_affinity import session_affinity_headers
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
 from headroom.proxy.tool_schema_savings_policy import (
@@ -42,6 +43,7 @@ import httpx
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
+from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
 from headroom.config import resolve_omlx_target_api_url
@@ -82,6 +84,7 @@ from headroom.proxy.helpers import (
     refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
@@ -453,6 +456,21 @@ def _looks_like_sse_response(response: httpx.Response) -> bool:
     return head.startswith(b"event:") or head.startswith(b"data:")
 
 
+def _prefix_mismatch_dump_dir() -> Path | None:
+    """The HEADROOM_DEBUG_PREFIX_MISMATCH directory, or None when dumps are off.
+
+    Read the way the provider-zdr preset validates it (stripped, so a blank
+    value is off), and never in stateless mode: a dump is the whole
+    conversation on disk.
+    """
+    from headroom.paths import persistence_allowed
+
+    raw = os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH", "").strip()
+    if not raw or not persistence_allowed("prefix-mismatch debug dumps"):
+        return None
+    return Path(raw)
+
+
 def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> None:
     """Debug aid (HEADROOM_DEBUG_PREFIX_MISMATCH=<dir>): log where the client's
     history stopped matching the last turn, and dump both sides for diffing.
@@ -465,6 +483,9 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         classify_history_relation,
     )
 
+    dump_dir = _prefix_mismatch_dump_dir()
+    if dump_dir is None:
+        return
     rel = classify_history_relation(current, previous)
     first = next(
         (
@@ -484,7 +505,7 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         len(previous),
     )
     try:
-        out = Path(os.environ["HEADROOM_DEBUG_PREFIX_MISMATCH"]) / f"{request_id}.json"
+        out = dump_dir / f"{request_id}.json"
         out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Owner-only: the dump holds the full conversation. The mode passed to
         # os.open applies only when the file is created, so tighten an existing
@@ -506,7 +527,7 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         logger.warning(
             "[%s] prefix_mismatch_debug dump to %s failed: %s",
             request_id,
-            os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH"),
+            dump_dir,
             describe_exception(e),
         )
 
@@ -769,6 +790,7 @@ class AnthropicHandlerMixin:
     def _outgoing_redeemable_markers(
         body: Any,
         previous_forwarded_messages: list[dict[str, Any]] | None = None,
+        history: HistoryIndex | None = None,
     ) -> tuple[bool, bool]:
         """Which owned markers does the outgoing body carry?
 
@@ -786,7 +808,8 @@ class AnthropicHandlerMixin:
         Ownership is verified rather than shape-matched: the marker shape is not
         unique to Headroom, and adopting another context tool's hash would send
         the model to an endpoint that is guaranteed to miss (#2836). A hash that
-        survives ``verify_ownership`` is redeemable right now.
+        survives ``verify_ownership`` is redeemable right now, from the store
+        or from ``history``, the client's original messages.
 
         Errors are swallowed deliberately and answered ``(True, True)``. This
         gates a wire-format decision, and the safe direction on an unexpected
@@ -810,7 +833,7 @@ class AnthropicHandlerMixin:
             probe.scan_for_markers(messages)
             if not probe.detected_hashes:
                 return False, False
-            probe.verify_ownership()
+            probe.verify_ownership(history=history)
             if not probe.detected_hashes:
                 return False, False
             return True, has_new_ccr_markers(
@@ -1776,6 +1799,8 @@ class AnthropicHandlerMixin:
                     )
             if input_event.tools is not None:
                 body["tools"] = input_event.tools
+            # One lazy index per request for the CCR ownership checks below.
+            ccr_history = HistoryIndex(original_client_messages)
 
             # Snapshot the client's cache_control breakpoints before any
             # transform runs; paired with the outbound count right before
@@ -2186,6 +2211,7 @@ class AnthropicHandlerMixin:
             session_id = self.session_tracker_store.compute_session_id(
                 request, model, session_messages
             )
+            await bind_http_file_session(self, request)
             # Prefix trackers must follow the provider's cache key, not just
             # message history.  Anthropic renders tools before system/messages;
             # parallel sub-calls commonly share model+system+history while
@@ -2875,7 +2901,7 @@ class AnthropicHandlerMixin:
                                 len(original_client_messages),
                                 len(previous_original_messages),
                             )
-                            if os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH"):
+                            if _prefix_mismatch_dump_dir() is not None:
                                 _dump_prefix_mismatch(
                                     request_id, original_client_messages, previous_original_messages
                                 )
@@ -3208,8 +3234,11 @@ class AnthropicHandlerMixin:
                 injector.scan_for_markers(optimized_messages)
                 # Shape-only scanning also matches markers from other context
                 # tools; drop hashes this proxy never actually stored before
-                # they can drive tool injection (issue #2836).
-                ccr_present_hashes = injector.verify_ownership()
+                # they can drive tool injection (issue #2836). Off the event
+                # loop: a store miss indexes the whole request's history.
+                ccr_present_hashes = await asyncio.to_thread(
+                    injector.verify_ownership, history=ccr_history
+                )
                 if inject_system_instructions and injector.has_compressed_content:
                     optimized_messages = injector.inject_into_system_message(
                         optimized_messages, tools=tools
@@ -4757,7 +4786,12 @@ class AnthropicHandlerMixin:
                 # turns stream with ``headroom_retrieve`` withheld from the
                 # client and served by the proxy in a continuation round.
                 owned_marker, new_owned_marker = (
-                    self._outgoing_redeemable_markers(body, previous_forwarded_messages)
+                    await asyncio.to_thread(
+                        self._outgoing_redeemable_markers,
+                        body,
+                        previous_forwarded_messages,
+                        ccr_history,
+                    )
                     if retrieve_tool_is_offered
                     else (False, False)
                 )
@@ -5119,8 +5153,8 @@ class AnthropicHandlerMixin:
                             logger.warning(
                                 f"[{request_id}] UPSTREAM_ERROR "
                                 f"status={response.status_code} "
-                                f"error_type={err_type} "
-                                f"error_msg={err_msg!r} "
+                                f"error_type={upstream_text_for_log(str(err_type))} "
+                                f"error_msg={upstream_text_for_log(repr(err_msg))} "
                                 f"model={safe_id(model)} "
                                 f"compressed={'yes' if transforms_applied else 'no'} "
                                 f"transforms={transforms_applied} "
@@ -5401,6 +5435,7 @@ class AnthropicHandlerMixin:
                                     tools,
                                     api_call_fn,
                                     provider="anthropic",
+                                    history=original_client_messages,
                                 )
                                 if final_resp_json is resp_json:
                                     # The handler intentionally returns the same
