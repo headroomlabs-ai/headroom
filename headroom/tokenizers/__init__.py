@@ -23,7 +23,7 @@ Usage:
 """
 
 from .base import BaseTokenizer, TokenCounter
-from .estimator import CharacterCounter, EstimatingTokenCounter
+from .estimator import CharacterCounter, EstimatingTokenCounter, FallbackTokenCounter
 from .registry import (
     TokenizerRegistry,
     get_tokenizer,
@@ -67,6 +67,7 @@ __all__ = [
     # Implementations
     "TiktokenCounter",
     "EstimatingTokenCounter",
+    "FallbackTokenCounter",
     "CharacterCounter",
     # Lazy loaders
     "get_huggingface_tokenizer",

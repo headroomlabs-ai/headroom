@@ -39,15 +39,15 @@ async def _count_offloaded(owner: Any, model: Any, count: Callable[[Any], int]) 
 
     ``count`` maps a resolved tokenizer to a token total. Returns
     ``(tokenizer, total)``; the returned tokenizer is fully initialized, so later
-    counts on it are pure CPU work. Fails open to ``EstimatingTokenCounter`` when
+    counts on it are pure CPU work. Fails open to ``FallbackTokenCounter`` when
     the owner has no compression executor, or on timeout/error.
     """
     from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
-    from headroom.tokenizers import EstimatingTokenCounter, get_tokenizer
+    from headroom.tokenizers import FallbackTokenCounter, get_tokenizer
 
     runner = getattr(owner, "_run_compression_in_executor", None)
     if runner is None:
-        estimator = EstimatingTokenCounter()
+        estimator = FallbackTokenCounter()
         return estimator, count(estimator)
 
     def _resolve_and_count() -> tuple[Any, int]:
@@ -64,7 +64,7 @@ async def _count_offloaded(owner: Any, model: Any, count: Callable[[Any], int]) 
             f"Token counting for model {safe_id(model)} failed or timed out "
             f"({e.__class__.__name__}); falling back to estimation",
         )
-        estimator = EstimatingTokenCounter()
+        estimator = FallbackTokenCounter()
         return estimator, count(estimator)
 
 
