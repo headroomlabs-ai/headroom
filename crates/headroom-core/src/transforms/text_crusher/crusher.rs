@@ -415,6 +415,16 @@ fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
         rest.strip_prefix(prefix)
             .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic()))
     };
+    // A tag name (letter, then letters, digits or hyphens) ends at whitespace,
+    // `>`, `/` or end of line; an autolink such as `<https://x>` does not.
+    let html_tag_name_end = |r: &str| {
+        let name = r
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        r.starts_with(|c: char| c.is_ascii_alphabetic())
+            && (r.len() == name || matches!(r.as_bytes()[name], b' ' | b'\t' | b'\r' | b'>' | b'/'))
+    };
     if rest.starts_with("<!--") {
         Some(HtmlBlockEnd::Marker("-->"))
     } else if rest.starts_with("<?") {
@@ -423,7 +433,7 @@ fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
         Some(HtmlBlockEnd::Marker("]]>"))
     } else if starts_tag("<!") {
         Some(HtmlBlockEnd::Marker(">"))
-    } else if starts_tag("<") || starts_tag("</") {
+    } else if html_tag_name_end(&rest[1..]) || html_tag_name_end(rest.get(2..).unwrap_or("")) {
         Some(HtmlBlockEnd::BlankLine)
     } else {
         None
@@ -1434,6 +1444,22 @@ Final sentence summarizing throughput and safety guarantees.\n";
                 );
             }
         }
+    }
+
+    /// Devin case: an autolink is not an HTML block, so a kept autolink right
+    /// above a kept fence does not force a passthrough.
+    #[test]
+    fn autolink_above_fence_still_compresses() {
+        let input = format!(
+            "{}<https://example.com/deployment>\n\n```sh\necho deploy\n```",
+            "Routine status line with enough words to rank.\n".repeat(4)
+        );
+        let out = TextCrusher::default().compress(&input, "", None).compressed;
+        assert!(out.len() < input.len(), "not compressed:\n{out}");
+        let in_blocks = fence_blocks(&input);
+        assert!(fence_blocks(&out).iter().all(|b| in_blocks.contains(b)));
+        assert!(html_block_start("<div class=\"x\">").is_some());
+        assert!(html_block_start("</details>").is_some());
     }
 
     /// Reviewer case: CJK prose takes the ICU path, which must keep a fenced
