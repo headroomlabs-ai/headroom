@@ -156,6 +156,36 @@ def test_client_marker_survives_when_compression_folds_tool_result_sub_blocks(fo
         assert block["cache_control"] == marker
 
 
+def test_folding_sub_blocks_keeps_the_longest_ttl():
+    # A one-hour sub-block and a five-minute one fold into one: the folded
+    # block keeps the hour, not whichever marker was restored last.
+    def fold(messages, frozen):
+        out = []
+        for i, m in enumerate(messages):
+            if i >= frozen and isinstance(m["content"], list):
+                inner = [{"type": "text", "text": "folded"}]
+                m = {**m, "content": [{**m["content"][0], "content": inner}]}
+            out.append(m)
+        return out, None
+
+    hour = {"type": "ephemeral", "ttl": "1h"}
+    result = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "text", "text": "first half", "cache_control": hour},
+                    {"type": "text", "text": "second half", "cache_control": {"type": "ephemeral"}},
+                ],
+            }
+        ],
+    }
+    final, _ = replay_compress([{"role": "user", "content": "go"}, result], fold, memo=None)
+    assert final[1]["content"][0]["content"][0]["cache_control"] == hour
+
+
 @pytest.mark.parametrize(
     "shortened",
     ["[3 lines. Retrieve original: hash=abc]", f"[3 lines. Read full output: /ccr/{'a' * 64}.txt]"],

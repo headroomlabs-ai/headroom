@@ -209,15 +209,31 @@ def _strip_cache_control(message: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _put_marker(holder: dict[str, Any], marker: Any) -> None:
+    """Set ``holder``'s cache_control, unless it already holds a longer TTL."""
+    held = holder.get("cache_control")
+    if _ttl_seconds(held) > _ttl_seconds(marker):
+        return
+    holder["cache_control"] = marker
+
+
+def _ttl_seconds(marker: Any) -> int:
+    if not isinstance(marker, dict):
+        return -1
+    return 3600 if marker.get("ttl") == "1h" else 300
+
+
 def _restore_cache_control(client: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
     """Put the client's markers back on ``out`` at the client's positions.
 
     A block that compression removed (or string content it produced) loses
     its position; its marker then goes on the last block, or on the message,
-    so the client's breakpoint is never dropped.
+    so the client's breakpoint is never dropped. When several markers land on
+    one holder, the longest TTL stays: that boundary must last as long as the
+    longest the client asked of any block folded into it.
     """
     if "cache_control" in client:
-        out["cache_control"] = client["cache_control"]
+        _put_marker(out, client["cache_control"])
     c_blocks, o_blocks = client.get("content"), out.get("content")
     if not isinstance(c_blocks, list):
         return out
@@ -229,12 +245,12 @@ def _restore_cache_control(client: dict[str, Any], out: dict[str, Any]) -> dict[
             marker = cb.get("cache_control")
             if marker is not None:
                 if isinstance(o_blocks, list) and o_blocks and isinstance(o_blocks[-1], dict):
-                    o_blocks[-1]["cache_control"] = marker
+                    _put_marker(o_blocks[-1], marker)
                 else:
-                    out["cache_control"] = marker
+                    _put_marker(out, marker)
             continue
         if "cache_control" in cb:
-            ob["cache_control"] = cb["cache_control"]
+            _put_marker(ob, cb["cache_control"])
         c_inner, o_inner = cb.get("content"), ob.get("content")
         if not isinstance(c_inner, list):
             continue
@@ -246,7 +262,7 @@ def _restore_cache_control(client: dict[str, Any], out: dict[str, Any]) -> dict[
             oi = o_inner[j] if isinstance(o_inner, list) and j < len(o_inner) else None
             if not isinstance(oi, dict) and isinstance(o_inner, list) and o_inner:
                 oi = o_inner[-1]
-            (oi if isinstance(oi, dict) else ob)["cache_control"] = ci["cache_control"]
+            _put_marker(oi if isinstance(oi, dict) else ob, ci["cache_control"])
     return out
 
 
