@@ -1442,6 +1442,36 @@ def test_an_owner_books_the_usage_of_its_interrupted_relay_on_expiry(
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
+def test_an_interrupted_failed_relay_keeps_its_late_correction(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """The owner's relay of a failed provider call (billed nothing) stopped
+    before booking; expiry books the usual estimate. A retry of that relay must
+    still find the tombstone and clear the estimate."""
+    from headroom.proxy import gateway_turn
+
+    a = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [a])
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-failed-stop")).json()["turn_id"]
+    usage = {"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 800}}
+    body = {"turn_id": turn_id, "status": 503, "usage": usage}
+
+    async def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("replica shutting down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", stopped)
+        with pytest.raises(RuntimeError):
+            a.post("/v1/compress/response", json=body)
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert proxy.cost_tracker.period_cost_breakdown()["estimated_usd"] > 0
+    assert a.post("/v1/compress/response", json=body).json()["status"] == "late"
+    assert proxy.cost_tracker.period_cost_breakdown()["estimated_usd"] == 0
+
+
 def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
     """B booked the relay but Redis dropped the settle. Neither a retry to B nor
     A's expiry after the claim's lease may book the turn a second time."""

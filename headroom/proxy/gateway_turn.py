@@ -1399,12 +1399,13 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
             draft = None  # another replica took the relay and booked it
         elif turn.interrupted is not None:
             # This replica's own relay stopped before booking and nobody
-            # retried it: book the provider usage it carried. That is billed
-            # usage, not an estimate, so no late correction is left for it.
+            # retried it: book the provider usage it carried. A billed call is
+            # usage, not an estimate, so no late correction is left for it; a
+            # failed call (none billed) keeps its correction tombstone.
             turn.usage, turn.billed, calls = turn.interrupted
             turn.call_usages.extend(calls)
             turn.interrupted = None
-            recovered = True
+            recovered = bool(calls)
     turn.outcome_draft = None
     if turn.runner is not None:
         _spawn(turn.runner.cancel())
