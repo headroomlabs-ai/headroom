@@ -805,6 +805,39 @@ parse_install_profile_arg() {
   done
 }
 
+parse_install_restart_args() {
+  local -n out_profile=$1
+  local -n out_pull=$2
+  shift 2
+
+  out_profile="default"
+  out_pull=0
+  while (($#)); do
+    case "$1" in
+      --profile)
+        require_option_value "$@"
+        out_profile="$2"
+        shift 2
+        ;;
+      --profile=*)
+        out_profile="${1#*=}"
+        shift
+        ;;
+      --pull)
+        out_pull=1
+        shift
+        ;;
+      --help|-?)
+        print_install_help
+        exit 0
+        ;;
+      *)
+        die "Unsupported option for 'headroom install restart': $1"
+        ;;
+    esac
+  done
+}
+
 parse_wrap_args() {
   local -n out_known=$1
   local -n out_host=$2
@@ -1428,9 +1461,12 @@ main() {
           printf "Stopped docker-native persistent deployment '%s'.\n" "${profile}"
           ;;
         restart)
-          local profile
-          parse_install_profile_arg profile "$@"
+          local profile pull_image
+          parse_install_restart_args profile pull_image "$@"
           load_persistent_state "${profile}"
+          if [[ "${pull_image}" -eq 1 ]]; then
+            docker pull "${IMAGE}" >/dev/null || die "Failed to pull ${IMAGE}"
+          fi
           start_persistent_docker_install "${PROFILE}" "${IMAGE}" "${PORT}" "${BACKEND}" "${ANYLLM_PROVIDER}" "${REGION}" "${PROXY_MODE}" "${MEMORY_ENABLED}" "${TELEMETRY_ENABLED}"
           printf "Restarted docker-native persistent deployment '%s'.\n" "${profile}"
           ;;
