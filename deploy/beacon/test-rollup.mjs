@@ -438,6 +438,12 @@ if (dir) {
   full.model_usage = [{ model: 'claude-haiku-4-5', ...usage }];
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
+  full.conversations.by_role = [
+    { role: 'helper', conversations: 2, started_alongside: 2, ...usage,
+      start_tokens: [0, 0, 0, 0, 2, 0, 0, 0], start_tokens_sum: 86000, calls: [2, 0, 0, 0, 0, 0] },
+    { role: 'main', conversations: 1, started_alongside: 0, ...usage,
+      start_tokens: [0, 0, 0, 0, 1, 0, 0, 0], start_tokens_sum: 43000, calls: [0, 1, 0, 0, 0, 0] },
+  ];
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
@@ -483,6 +489,8 @@ if (dir) {
   injected.client_usage[1].client = 'Acme Corp Billing';         // not a harness slug
   injected.client_versions[0].version = '2.1.311-host.internal'; // not a release number
   injected.install.hostname = 'build-7';
+  injected.conversations.by_role[0].agent_id = 'a625b241250efafc5'; // an id the client must never send
+  injected.conversations.by_role[1].role = 'code-reviewer';        // an agent type, not a role
   injected.install.age_days = 'twelve';
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
@@ -494,6 +502,7 @@ if (dir) {
   delete expected.client_usage[1].client;
   delete expected.client_versions[0].version;
   delete expected.install.age_days;
+  delete expected.conversations.by_role[1].role;
   expected.config.push({ key: 'endpoint' });
   expected.strata.push({ dim: 'arm', n: 1 });
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');

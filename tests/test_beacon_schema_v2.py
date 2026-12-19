@@ -90,6 +90,7 @@ V2_TOP = {
     "model_usage",
     "client_versions",
     "install",
+    "conversations",
 }
 
 

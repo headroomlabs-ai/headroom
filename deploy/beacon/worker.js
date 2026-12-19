@@ -112,6 +112,11 @@ const ALLOWED_KEYS = [
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
+  // Turns and tokens split between a harness's main conversation and the
+  // helper (sub-agent) conversations it started, with each conversation's
+  // opening size and call count as histograms. Counts only: the ids that group
+  // requests into a conversation never leave the client.
+  'conversations',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -212,6 +217,20 @@ const NESTED = {
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
+  conversations: {
+    by_role: [{
+      role: /^(?:main|helper|unknown)$/,
+      ...USAGE,
+      ...nums('conversations', 'started_alongside', 'start_tokens_sum'),
+      start_tokens: ['num'],
+      calls: ['num'],
+    }],
+    start_token_edges: ['num'],
+    call_edges: ['num'],
+    untracked_turns: 'num',
+    unkeyed_turns: 'num',
+    truncated: 'bool',
+  },
 };
 
 // A key allowed at the top but given no shape would be dropped in full. Fail

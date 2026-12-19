@@ -445,6 +445,15 @@ snapshot — not a delta — carrying:
   of 15 allow-listed `HEADROOM_*` variables, each reduced to a short slug; the list is
   `_CONFIG_ENV_KEYS` in `headroom/telemetry/session.py`). `headroom telemetry --show` prints
   the exact payload.
+- **Conversations** (`conversations`): how many separate conversations the session carried,
+  and its turns and tokens split three ways: a coding agent's `main` conversation, the
+  `helper` (sub-agent) conversations it started, and `unknown` for everything else. For each
+  group there are two small histograms: how many tokens a conversation's first request
+  carried, and how many model calls it made. A conversation is only called a helper when the
+  agent says so itself; today that is Claude Code, which marks a sub-agent's requests with an
+  `x-claude-code-agent-id` header. Headroom uses that header and
+  `x-claude-code-session-id` to group requests in memory and sends neither: the payload
+  holds the counts, never an id, an agent name or anything from the prompt.
 
 Alongside each report go resource attributes: a random per-install UUID, Headroom version,
 OS type, CPU architecture, and — when known — install mode and detected stack.

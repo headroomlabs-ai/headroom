@@ -108,6 +108,15 @@ them apart by presence):
   a later UTC day (``ended: "rollover"``), so an always-on proxy reports about
   one row per day instead of a single total that grows for weeks.
 
+* ``conversations`` — how many conversations the session carried and how its
+  turns and tokens divide between a harness's main conversation and the
+  helper (sub-agent) conversations it started, with how large each one was
+  when it opened and how many model calls it made. A helper re-reads its
+  opening context on every call, so this is the only way to see what that
+  fixed context costs. See :func:`_conversation` for how a request is
+  classified; whatever groups requests into a conversation stays in this
+  process and is never sent.
+
 Everything added is a counter, a ratio, or a slug from a vocabulary that is
 closed in code. Two things are still refused on principle: anything derived
 from prompt or file content (which is why ``turn_id`` and TOIN's
@@ -132,6 +141,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -439,6 +449,40 @@ _VERSION_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){0,2}$")
 ROLLOVER_MIN_AGE_S = 12 * 3600.0
 _INSTALL_AGE_CAP_DAYS = 9999
 
+# ---------------------------------------------------------- conversations --
+# Who a conversation belongs to. `main` and `helper` are only ever claimed on a
+# harness's own statement (see `_conversation`); everything else is `unknown`.
+_ROLE_MAIN = "main"
+_ROLE_HELPER = "helper"
+_ROLE_UNKNOWN = "unknown"
+# Input-side size of a conversation's opening request. Finer than
+# `turn_tokens` below 64K because that is where the answers lie: a helper
+# limited to a few tools opens near 10K and a general-purpose one near 50K.
+_START_TOKEN_EDGES: tuple[float, ...] = (2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000)
+# Model calls in one conversation: 1, 2-5, 6-20, 21-50, 51-100, over 100.
+_CALL_EDGES: tuple[float, ...] = (2, 6, 21, 51, 101)
+# A request with more messages than this is not a conversation's opening. An
+# opening is one user message, or two when a system message rides with it
+# (OpenAI chat, and Claude Code's trailing system reminder); the second call
+# of any conversation already carries three.
+_OPENING_MAX_MESSAGES = 2
+# A conversation "started alongside" another when it opened within this long
+# of any other conversation's latest request.
+_ALONGSIDE_WINDOW_S = 60.0
+# Conversations followed per session. Each costs two short strings and three
+# integers in memory; past the cap further ones still land in the per-role
+# token totals and are counted in `untracked_turns`.
+MAX_TRACKED_CONVERSATIONS = 4096
+# The ids a harness sends are caller-controlled header values.
+_AGENT_ID_CHARS = 64
+# (session id, agent id) as the harness stated them on the current request, or
+# None. Set by the proxy's HTTP middleware and read when that request's
+# outcome is folded, the same route `set_current_project` takes. Used only to
+# group requests inside this process: neither id is ever emitted.
+_request_agent: ContextVar[tuple[str, str] | None] = ContextVar(
+    "headroom_beacon_request_agent", default=None
+)
+
 # Environment variables whose values may be reported, by name. An allowlist,
 # never a dump of the environment: a variable absent from this tuple cannot
 # reach the wire whatever it holds, and every value that does is put through
@@ -578,6 +622,49 @@ def _add_usage(table: dict[str, list[int]], key: str, values: tuple[int, ...]) -
     row = table.setdefault(key, [0] * len(values))
     for index, value in enumerate(values):
         row[index] += value
+
+
+def _conversation(
+    agent: tuple[str, str] | None, conversation_key: Any
+) -> tuple[tuple[str, ...] | None, str]:
+    """The in-memory key of the conversation a request belongs to, and its role.
+
+    Claude Code states both facts in request headers: every request carries
+    `x-claude-code-session-id`, and a request made by a sub-agent also carries
+    `x-claude-code-agent-id`, one id per sub-agent (captured from Claude Code
+    2.1.353; the same requests say `cc_is_subagent=true` in their billing
+    line). So an agent id means `helper`, a session id alone means `main`, and
+    the pair is the conversation. The harness's own side requests (a title, a
+    summary) carry the session id and no agent id, and count toward `main`.
+
+    No other harness is known to state it, so their conversations are
+    `unknown`, grouped by the handler's savings-accounting key
+    (`RequestOutcome.conversation_key`). That key is absent on turns the
+    handler did not measure (uncompressed, or an incremental Responses body);
+    those are counted in `unkeyed_turns` and belong to no conversation, so an
+    `unknown` conversation count is a lower bound. Nothing is inferred from timing, size or tool lists: a
+    guess here would be read downstream as a measurement.
+    """
+    if agent is not None:
+        session, agent_id = agent
+        return ("harness", session, agent_id), _ROLE_HELPER if agent_id else _ROLE_MAIN
+    if conversation_key:
+        return ("proxy", str(conversation_key)), _ROLE_UNKNOWN
+    return None, _ROLE_UNKNOWN
+
+
+def _input_side_tokens(get: Callable[..., Any]) -> int:
+    """What one request sent, as the provider counted it.
+
+    Uncached, cache-read and cache-written input together: the whole prompt
+    with its system text and tool definitions, which `original_tokens` (the
+    messages, on Headroom's tokenizer) leaves out. An inferred write is the
+    uncached tokens again (see `_USAGE_FIELDS`) and is not added twice. Falls
+    back to `original_tokens` where the provider reported nothing.
+    """
+    written = 0 if get("cache_inferred", False) else int(get("cache_write_tokens") or 0)
+    reported = int(get("uncached_input_tokens") or 0) + int(get("cache_read_tokens") or 0) + written
+    return reported or int(get("original_tokens") or 0)
 
 
 def _known_client(value: Any) -> str:
@@ -926,6 +1013,54 @@ class _Session:
     client_usage: dict[str, list[int]] = field(default_factory=dict)
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    # role -> one count per `_USAGE_FIELDS` column.
+    role_usage: dict[str, list[int]] = field(default_factory=dict)
+    # conversation key -> [role, model calls, opening input-side tokens, still
+    # opening]. The
+    # keys hold ids and never leave the process: `_conversation_rows` reads
+    # the values only. Bounded by MAX_TRACKED_CONVERSATIONS.
+    conversations: dict[tuple[str, ...], list[Any]] = field(default_factory=dict)
+    started_alongside: dict[str, int] = field(default_factory=dict)
+    conversation_seen: float | None = None
+    untracked_turns: int = 0
+    unkeyed_turns: int = 0
+
+    def _conversation_rows(self) -> list[dict[str, Any]]:
+        """One row per role: its usage, and its conversations as two histograms.
+
+        Built from the per-conversation tallies at emit time, not counted as
+        requests arrive, because a conversation's call count and its opening
+        size both change after it is first seen and a histogram cannot move a
+        sample it has already placed.
+        """
+        tallies: dict[str, list[Any]] = {}
+        for role, calls, start, _opening in self.conversations.values():
+            tally = tallies.setdefault(
+                role, [0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1)]
+            )
+            tally[0] += 1
+            if start > 0:
+                tally[1][_bucket(_START_TOKEN_EDGES, start)] += 1
+                tally[2] += start
+            tally[3][_bucket(_CALL_EDGES, calls)] += 1
+        rows = []
+        for role in sorted(set(self.role_usage) | set(tallies)):
+            count, start_counts, start_sum, call_counts = tallies.get(
+                role, (0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1))
+            )
+            usage = self.role_usage.get(role, [0] * len(_USAGE_FIELDS))
+            rows.append(
+                {
+                    "role": role,
+                    "conversations": count,
+                    "started_alongside": self.started_alongside.get(role, 0),
+                    **dict(zip(_USAGE_FIELDS, usage, strict=True)),
+                    "start_tokens": start_counts,
+                    "start_tokens_sum": start_sum,
+                    "calls": call_counts,
+                }
+            )
+        return rows
 
     def observe(self, name: str, value: float) -> None:
         """Record one sample into a named histogram."""
@@ -1358,6 +1493,33 @@ class _Session:
                 for (client, version), count in sorted(self.client_versions.items())
             ],
             "install": _install_facts(),
+            # The session divided by who was talking: a harness's `main`
+            # conversation, the `helper` (sub-agent) conversations it started,
+            # and `unknown` for everything no harness labelled. `n` and the
+            # token columns are the same per-turn quantities as `client_usage`
+            # and sum to the session the same way.
+            #
+            # `conversations` counts distinct conversations, `calls` is how
+            # many model calls each made and `start_tokens` how much input its
+            # opening request carried (`start_tokens_sum` over the same
+            # conversations, so a mean needs no bucket midpoints). A
+            # conversation first seen mid-way has no opening and is in
+            # `conversations` and `calls` only. `started_alongside` counts the
+            # ones that opened within a minute of another conversation's
+            # request: the only concurrency signal for an `unknown` harness,
+            # and deliberately not called a helper count.
+            "conversations": {
+                "by_role": self._conversation_rows(),
+                "start_token_edges": list(_START_TOKEN_EDGES),
+                "call_edges": list(_CALL_EDGES),
+                # Turns of conversations past MAX_TRACKED_CONVERSATIONS. They
+                # are in the usage columns above and in no histogram.
+                "untracked_turns": self.untracked_turns,
+                # Turns that named no conversation at all. In the usage
+                # columns, in no conversation count and no histogram.
+                "unkeyed_turns": self.unkeyed_turns,
+                "truncated": self.untracked_turns > 0,
+            },
         }
 
 
@@ -1383,8 +1545,19 @@ class SessionAggregator:
         self._lock = threading.Lock()
         self._current: _Session | None = None
 
-    def record(self, outcome: Any, *, source: str = "proxy", now: float | None = None) -> None:
-        """Fold one request outcome into the live session. Never raises."""
+    def record(
+        self,
+        outcome: Any,
+        *,
+        source: str = "proxy",
+        now: float | None = None,
+        agent: tuple[str, str] | None = None,
+    ) -> None:
+        """Fold one request outcome into the live session. Never raises.
+
+        ``agent`` is the (session id, agent id) pair the harness stated on
+        this request, if it stated one. See :func:`_conversation`.
+        """
         now = time.time() if now is None else now
         pending: list[dict[str, Any]] = []
         try:
@@ -1416,7 +1589,7 @@ class SessionAggregator:
                         last_emit=now,
                     )
                     self._current = live
-                _fold(live, outcome, now, source)
+                _fold(live, outcome, now, source, agent)
                 # Heartbeat. Same session id, running totals — a later report
                 # supersedes an earlier one rather than adding to it.
                 if now - live.last_emit >= self._flush_s:
@@ -1459,7 +1632,13 @@ class SessionAggregator:
             logger.debug("telemetry: session emit failed", exc_info=True)
 
 
-def _fold(sess: _Session, outcome: Any, now: float, source: str = "proxy") -> None:
+def _fold(
+    sess: _Session,
+    outcome: Any,
+    now: float,
+    source: str = "proxy",
+    agent: tuple[str, str] | None = None,
+) -> None:
     """Duck-typed against RequestOutcome so field moves don't break the beacon.
 
     Duck-typing is what lets the MCP path reuse this: ``_McpCompression`` sets
@@ -1560,7 +1739,7 @@ def _fold(sess: _Session, outcome: Any, now: float, source: str = "proxy") -> No
     # `_fold` before the caller's heartbeat check and costs a whole emission,
     # which is a v1 consequence for a v2 fault.
     try:
-        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved)
+        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved, agent)
     except Exception:
         logger.debug("telemetry: v2 fold failed", exc_info=True)
 
@@ -1574,6 +1753,7 @@ def _fold_extra(
     status: int,
     source: str = "proxy",
     tool_saved: int = 0,
+    agent: tuple[str, str] | None = None,
 ) -> None:
     """Fold the schema-v2 signals. Additive by construction.
 
@@ -1626,6 +1806,7 @@ def _fold_extra(
     # A model id no public registry vouches for can carry an org name (see
     # `_public_model`), so it is pooled, never sent.
     _add_usage(sess.model_usage, _public_model(str(get("model", "") or "")) or "other", turn)
+    _fold_conversation(sess, get, now, status, turn, agent)
     for version_key, count in _drain_staged_client_versions().items():
         if version_key in sess.client_versions or len(sess.client_versions) < MAX_CLIENT_VERSIONS:
             sess.client_versions[version_key] = sess.client_versions.get(version_key, 0) + count
@@ -1751,6 +1932,44 @@ def _fold_extra(
             sess.tool_shapes[tool_key] = counts
         for i in range(3):
             counts[i] += staged[i]
+
+
+def _fold_conversation(
+    sess: _Session,
+    get: Callable[..., Any],
+    now: float,
+    status: int,
+    turn: tuple[int, ...],
+    agent: tuple[str, str] | None,
+) -> None:
+    """Attribute one turn to a role, and to its conversation when it has one."""
+    key, role = _conversation(agent, get("conversation_key", None))
+    _add_usage(sess.role_usage, role, turn)
+    if key is None:
+        sess.unkeyed_turns += 1
+        return
+    entry = sess.conversations.get(key)
+    if entry is None:
+        if len(sess.conversations) >= MAX_TRACKED_CONVERSATIONS:
+            sess.untracked_turns += 1
+            return
+        entry = sess.conversations[key] = [role, 0, 0, True]
+        seen = sess.conversation_seen
+        if seen is not None and now - seen <= _ALONGSIDE_WINDOW_S:
+            sess.started_alongside[role] = sess.started_alongside.get(role, 0) + 1
+    sess.conversation_seen = now
+    entry[1] += 1
+    # The largest opening-shaped request before the conversation's second
+    # call, not simply the first one seen: a harness can send a small side
+    # request (a title) under the same ids before the conversation proper
+    # begins. Once a longer request has been seen the opening is over, so a
+    # later side request or a restart after compaction cannot replace it. A
+    # refused request reports no usage.
+    msgs = int(get("num_messages") or 0)
+    if msgs > _OPENING_MAX_MESSAGES:
+        entry[3] = False
+    elif entry[3] and status < 400 and msgs >= 1:
+        entry[2] = max(entry[2], _input_side_tokens(get))
 
 
 # --------------------------------------------------------------------------
@@ -2418,6 +2637,21 @@ def record_client_version(client: Any, version: Any) -> None:
             _staged_client_versions[key] = _staged_client_versions.get(key, 0) + 1
 
 
+def record_request_agent(session_id: Any, agent_id: Any) -> None:
+    """Note which harness conversation the current request says it belongs to.
+
+    Called from the proxy's HTTP middleware with the values of Claude Code's
+    `x-claude-code-session-id` and `x-claude-code-agent-id` headers (either
+    may be missing). Held for the life of the request and read when its
+    outcome is folded; see :func:`_conversation` for what is made of them.
+    Always sets the variable, so a request without the headers cannot inherit
+    another's.
+    """
+    session = str(session_id or "")[:_AGENT_ID_CHARS]
+    agent = str(agent_id or "")[:_AGENT_ID_CHARS]
+    _request_agent.set((session, agent) if session or agent else None)
+
+
 def _drain_staged_client_versions() -> dict[tuple[str, str], int]:
     """Take every staged (harness, version) request count."""
     with _staged_lock:
@@ -2469,4 +2703,4 @@ def record_outcome(outcome: Any) -> None:
 
     if not is_beacon_enabled():
         return
-    get_session_aggregator().record(outcome)
+    get_session_aggregator().record(outcome, agent=_request_agent.get())

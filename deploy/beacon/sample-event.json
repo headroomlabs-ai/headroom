@@ -1086,6 +1086,252 @@
                           "values": []
                         }
                       }
+                    },
+                    {
+                      "key": "conversations",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "by_role",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "kvlistValue": {
+                                        "values": [
+                                          {
+                                            "key": "role",
+                                            "value": {
+                                              "stringValue": "main"
+                                            }
+                                          },
+                                          {
+                                            "key": "conversations",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          },
+                                          {
+                                            "key": "started_alongside",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "n",
+                                            "value": {
+                                              "intValue": "1"
+                                            }
+                                          },
+                                          {
+                                            "key": "original",
+                                            "value": {
+                                              "intValue": "1200"
+                                            }
+                                          },
+                                          {
+                                            "key": "saved",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "tool_saved",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "output",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "cache_read",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "cache_write",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "cache_write_inferred",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "cache_write_5m",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "cache_write_1h",
+                                            "value": {
+                                              "intValue": "0"
+                                            }
+                                          },
+                                          {
+                                            "key": "uncached",
+                                            "value": {
+                                              "intValue": "1200"
+                                            }
+                                          },
+                                          {
+                                            "key": "start_tokens",
+                                            "value": {
+                                              "arrayValue": {
+                                                "values": [
+                                                  {
+                                                    "intValue": "1"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          },
+                                          {
+                                            "key": "start_tokens_sum",
+                                            "value": {
+                                              "intValue": "1200"
+                                            }
+                                          },
+                                          {
+                                            "key": "calls",
+                                            "value": {
+                                              "arrayValue": {
+                                                "values": [
+                                                  {
+                                                    "intValue": "1"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  },
+                                                  {
+                                                    "intValue": "0"
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "start_token_edges",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "intValue": "2000"
+                                    },
+                                    {
+                                      "intValue": "4000"
+                                    },
+                                    {
+                                      "intValue": "8000"
+                                    },
+                                    {
+                                      "intValue": "16000"
+                                    },
+                                    {
+                                      "intValue": "32000"
+                                    },
+                                    {
+                                      "intValue": "64000"
+                                    },
+                                    {
+                                      "intValue": "128000"
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "call_edges",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "intValue": "2"
+                                    },
+                                    {
+                                      "intValue": "6"
+                                    },
+                                    {
+                                      "intValue": "21"
+                                    },
+                                    {
+                                      "intValue": "51"
+                                    },
+                                    {
+                                      "intValue": "101"
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "untracked_turns",
+                              "value": {
+                                "intValue": "0"
+                              }
+                            },
+                            {
+                              "key": "unkeyed_turns",
+                              "value": {
+                                "intValue": "0"
+                              }
+                            },
+                            {
+                              "key": "truncated",
+                              "value": {
+                                "boolValue": false
+                              }
+                            }
+                          ]
+                        }
+                      }
                     }
                   ]
                 }

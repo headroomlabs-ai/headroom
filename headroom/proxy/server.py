@@ -242,7 +242,7 @@ from headroom.subscription.tracker import (
 )
 from headroom.telemetry import get_telemetry_collector
 from headroom.telemetry.beacon import beacon_off_reason, is_beacon_enabled, is_telemetry_enabled
-from headroom.telemetry.session import record_client_version
+from headroom.telemetry.session import record_client_version, record_request_agent
 from headroom.telemetry.toin import get_toin
 from headroom.transforms import (
     CacheAligner,
@@ -4781,6 +4781,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     record_client_version(*harness)
             except Exception:
                 logger.debug("record_client_version failed", exc_info=True)
+            # Which conversation the harness says this request belongs to, so
+            # the beacon can count a sub-agent's turns apart from the main
+            # conversation's. Kept in this process; neither id is sent.
+            record_request_agent(
+                headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id")
+            )
         try:
             response = await call_next(request)
         except asyncio.CancelledError:
