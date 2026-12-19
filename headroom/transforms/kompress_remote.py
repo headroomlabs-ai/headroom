@@ -192,9 +192,13 @@ class RemoteKompressBatch:
     def submit(
         self, client: RemoteKompressCompressor, content: str, ratio: float | None, cap: float | None
     ) -> Any:
-        deadline = None if cap is None else time.monotonic() + cap
         key = (client, ratio)
         with self._lock:
+            # *cap* is what the router saw left after the time billed so far.
+            # Billing stops at the start of the current busy period's unbilled
+            # interval, so the budget ends cap after that, not after now.
+            start = self._unbilled_since if self._active else time.monotonic()
+            deadline = None if cap is None else start + cap
             group = self._pending.setdefault(key, _Group())
             index = len(group.contents)
             group.contents.append(content)

@@ -201,3 +201,30 @@ def test_router_projects_the_next_wave_at_the_batch_throughput(monkeypatch):
         assert result.messages[-1]["content"] == large[:30]
     finally:
         client.close()
+
+
+def test_a_later_group_cannot_outlast_the_active_budget(monkeypatch):
+    # One call has run unbilled since t=0 when this one submits at t=0.4 with
+    # the 1.0 s the router saw left. The billed budget ends at t=1.0, so the
+    # POST gets 0.6 s, not a fresh 1.0 s that would end at t=1.4.
+    from types import SimpleNamespace
+
+    now = [0.0]
+    monkeypatch.setattr(kompress_remote, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sent = []
+
+    class Client:
+        def _target(self, payload):
+            return "https://example.test/compress"
+
+        def _post_within(self, payload, left):
+            sent.append(left)
+            return {"compressed": "x"}
+
+    batch = RemoteKompressBatch(1, 1)
+    batch.start_timer(100)
+    now[0] = 0.4
+    batch.start_timer(100)
+    batch.submit(Client(), "text", 0.3, 1.0)
+
+    assert sent == [pytest.approx(0.6)]
