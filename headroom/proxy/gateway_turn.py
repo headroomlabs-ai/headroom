@@ -1295,10 +1295,13 @@ async def book_late_relay(
     second request, failure or saving, because the expiry booked those."""
     from fastapi.responses import JSONResponse
 
-    if usage is not None:
+    failed = status >= 400
+    # A failed call is billed nothing, usage or not: settle the estimate to that.
+    booking = NormalizedUsage() if usage is None and failed else usage
+    if booking is not None:
         completed = _usage_correction(
             f"{tombstone.get('request_id') or turn_id}:late",
-            usage,
+            booking,
             tombstone,
             status=status,
             latency_ms=latency_ms,
@@ -1307,8 +1310,8 @@ async def book_late_relay(
         ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
         # Settle only with an input count to settle to: a relay without one
         # (cache counts alone are not a prompt) leaves the estimate as the
-        # prompt's cost; an explicit 0 replaces it.
-        input_reported = usage.input_tokens is not None
+        # prompt's cost; an explicit 0, or a failed call, replaces it.
+        input_reported = booking.input_tokens is not None or failed
         here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
         registry = getattr(proxy, "gateway_turns", None)
         pending = registry.expiry_bookings.get(turn_id) if registry is not None else None

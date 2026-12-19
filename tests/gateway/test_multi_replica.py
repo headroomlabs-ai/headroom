@@ -766,6 +766,48 @@ def test_gw103_a_late_relay_leaves_the_budget_holding_the_bill(
     assert proxy.cost_tracker.get_period_cost() == pytest.approx(billed)
 
 
+def test_gw103_a_late_failed_relay_clears_the_expiry_estimate(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """A late relay confirming the provider call failed (billed nothing) takes
+    the expiry's estimate out of the budget, so a block policy is not held
+    shut by spend that never happened."""
+    late = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [late])
+    proxy = late.app.state.proxy
+    for conversation, usage in (("conv-103r", None), ("conv-103s", {"prompt_tokens": 0})):
+        turn_id = compress(late, _chat(big_tool_history(), conversation)).json()["turn_id"]
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        late.portal.call(proxy.gateway_turns.sweep)
+        late.portal.call(_yield_loop)
+        assert proxy.cost_tracker.period_cost_breakdown()["estimated_usd"] > 0
+        body = {"turn_id": turn_id, "status": 429, "usage": usage}
+        assert late.post("/v1/compress/response", json=body).json()["status"] == "late"
+        assert proxy.cost_tracker.period_cost_breakdown()["estimated_usd"] == 0, usage
+        assert proxy.cost_tracker.get_period_cost() == 0, usage
+
+
+def test_a_failed_correction_clears_only_the_matching_estimate():
+    import asyncio
+
+    from headroom.proxy.cost import CostTracker
+
+    tracker = CostTracker()
+    model = "claude-sonnet-4-5"
+    tracker.record_tokens(model, 0, 1_000, output_tokens=5, provider_reported=True)  # billed
+    billed, before = tracker.get_period_cost(), tracker.period_cost_breakdown()
+    tracker.record_tokens(model, 0, 10_000, budget_ref="req-1")  # the expiry's estimate
+    correction = _late_correction(
+        model=model,
+        status_code=429,
+        expiry_booked_input_tokens=10_000,
+        expiry_estimate_ref="req-1",
+    )
+    asyncio.run(_book(tracker, correction))
+    assert tracker.period_cost_breakdown() == pytest.approx(before)
+    assert tracker.get_period_cost() == pytest.approx(billed) and billed > 0
+
+
 async def _yield_loop() -> None:
     import asyncio
 

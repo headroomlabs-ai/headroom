@@ -535,11 +535,16 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
     """Add a late usage relay's tokens to the totals and the cost tracker. The
     request itself was booked when its turn expired, so no request, failure,
     beacon, request-log or savings counter moves; a failed late call adds
-    nothing (the provider billed nothing). The prompt the expiry estimated is
+    nothing (the provider billed nothing) and only clears the estimate. The prompt the expiry estimated is
     counted once, and in the budget the estimate is replaced by the bill."""
     from headroom.proxy.project_context import get_current_project
 
+    cost_tracker = getattr(handler, "cost_tracker", None)
     if relayed.status_code >= 400:
+        if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
+            # A failed call is billed nothing: the estimate goes, not to zero
+            # spend for the request (calls already billed keep their entries).
+            cost_tracker.settle_estimate(relayed.expiry_estimate_ref, relayed.model, 0)
         return
     outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)
     billed = outcome.provider_input_tokens
@@ -560,7 +565,6 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
             cache_inferred=outcome.cache_inferred,
             input_provider_reported=billed > 0,
         )
-    cost_tracker = getattr(handler, "cost_tracker", None)
     if cost_tracker is not None:
         cost_tracker.record_tokens(
             outcome.model,
