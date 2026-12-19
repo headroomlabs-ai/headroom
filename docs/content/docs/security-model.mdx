@@ -461,10 +461,10 @@ snapshot — not a delta — carrying:
   this in an attribution line at the top of its system prompt
   (`x-anthropic-billing-header: ... cc_entrypoint=cli; cc_workload=cron;`). Headroom reads
   those two fields and nothing else: not the Claude Code version or any other field on the
-  line, and no other part of the prompt. Each value is sent only if it is a short identifier
-  (at most 24 lowercase letters, digits, `_` or `-`); anything else is counted as `other`, a
-  request with no such line (every other client) as `none`, and a session reports at most 12
-  rows.
+  line, and no other part of the prompt. Each value is sent only if it is on a fixed list of
+  known Claude Code values (`cli`, `sdk-cli`, `sdk-ts`, `sdk-py`, `claude-vscode`,
+  `claude-code-github-action`; `cron`); anything else is counted as `other`, a request
+  with no such line (every other client) as `none`, and a session reports at most 12 rows.
 - **Credential kind** (`credentials`): how many requests each coding agent made with a login
   (`oauth`, for example a Claude subscription), with an API key (`api_key`), with some other
   credential (`other`) or with none. Headroom looks only at which header carried the

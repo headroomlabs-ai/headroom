@@ -132,14 +132,15 @@ def test_only_two_short_labels_from_the_line_can_reach_the_payload():
         assert leaked not in sent, leaked
 
 
-def test_the_rows_are_capped_and_the_overflow_still_adds_up():
-    turns = [(Turn(uncached=7), system(f"cc_entrypoint=made-up-{index};")) for index in range(40)]
-    payload = emit(*turns)
-    rows = by_launch(payload)
-    assert len(rows) == S.MAX_LAUNCH_ROWS
-    assert rows["other", "other"]["n"] == 40 - (S.MAX_LAUNCH_ROWS - 1)
-    assert sum(row["n"] for row in rows.values()) == 40
-    assert sum(row["uncached"] for row in rows.values()) == payload["tokens"]["uncached"]
+def test_a_value_shaped_like_a_label_but_not_a_known_one_is_not_sent():
+    """A caller can write anything in the line: a short identifier may be a
+    project or customer name, so only the listed values are passed on."""
+    payload = emit(
+        (Turn(uncached=7), system("cc_entrypoint=acme-billing; cc_workload=payroll-run;")),
+        (Turn(uncached=7), system("cc_entrypoint=sdk-cli; cc_workload=nightly-acme;")),
+    )
+    assert set(by_launch(payload)) == {("other", "other"), ("sdk-cli", "other")}
+    assert "acme" not in json.dumps(payload) and "payroll" not in json.dumps(payload)
 
 
 @pytest.fixture
@@ -257,3 +258,22 @@ def test_a_streaming_request_keeps_its_labels_until_the_stream_ends(live_rows):
         900,
         40,
     )
+
+
+def test_the_rows_are_capped_and_the_overflow_still_adds_up():
+    pairs = [
+        (entrypoint, workload)
+        for entrypoint in sorted(S._LAUNCH_ENTRYPOINTS)
+        for workload in ("cron", "", "x")
+    ]
+    assert len(pairs) > S.MAX_LAUNCH_ROWS
+    payload = emit(
+        *(
+            (Turn(uncached=7), system(f"cc_entrypoint={e};" + (f" cc_workload={w};" if w else "")))
+            for e, w in pairs
+        )
+    )
+    rows = by_launch(payload)
+    assert len(rows) == S.MAX_LAUNCH_ROWS
+    assert sum(row["n"] for row in rows.values()) == len(pairs)
+    assert sum(row["uncached"] for row in rows.values()) == 7 * len(pairs)

@@ -934,8 +934,8 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         for i in range(S.MAX_CREDENTIAL_ROWS)
     ]
     payload["launch"] = [
-        {"entrypoint": f"{i:x}" * 24, "workload": f"{i:x}" * 24, **big}
-        for i in range(S.MAX_LAUNCH_ROWS)
+        {"entrypoint": "claude-code-github-action", "workload": "other", **big}
+        for _ in range(S.MAX_LAUNCH_ROWS)
     ]
     # The images section cannot be shed either: every (media, source, origin)
     # row of its closed vocabulary, and a full compression table.

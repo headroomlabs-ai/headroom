@@ -503,16 +503,20 @@ _request_agent: ContextVar[tuple[str, str] | None] = ContextVar(
 )
 
 # ----------------------------------------------------------------- launch --
-# `cc_entrypoint` and `cc_workload` as Claude Code states them. The harness
-# owns the vocabulary and has grown it before, so a value is held to this
-# shape instead of a list: long enough for `sdk-cli`, too short and too narrow
-# to carry a path, a sentence or a key.
-_LAUNCH_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+# `cc_entrypoint` and `cc_workload` values that are sent as they are. The line
+# is text a caller controls, so a value is held to these lists and not to a
+# shape: a short identifier can still be a project or customer name. A value
+# Claude Code adds later counts as "other" until it is listed here and in the
+# Worker (LAUNCH_ENTRYPOINT / LAUNCH_WORKLOAD in deploy/beacon/worker.js).
+_LAUNCH_ENTRYPOINTS = frozenset(
+    {"cli", "sdk-cli", "sdk-ts", "sdk-py", "claude-vscode", "claude-code-github-action"}
+)
+_LAUNCH_WORKLOADS = frozenset({"cron"})
 # The request carried no such field: every client that is not Claude Code.
 _LAUNCH_NONE = "none"
-# Rows of `launch` before the rest pool into ("other", "other"). Two
-# entrypoints and one workload are known; twelve leaves room for the ones that
-# are not, and bounds what a caller inventing values can add to the payload.
+# Rows of `launch` before the rest pool into ("other", "other"). The lists
+# allow twice as many pairs; a session has two or three, and a full set of
+# rows would push the worst-case event past the oldest receiver's size limit.
 MAX_LAUNCH_ROWS = 12
 # (entrypoint, workload) as the current request's `system` stated them, or
 # None. Set by the Anthropic handler once the body is parsed and read when
@@ -756,16 +760,12 @@ def _add_usage(table: dict[str, list[int]], key: str, values: tuple[int, ...]) -
         row[index] += value
 
 
-def _launch_label(value: Any) -> str:
-    """One `launch` label: the value lowercased, "none" when absent, else "other".
-
-    The value is text a caller put in its prompt, so only one that looks like
-    the short identifiers Claude Code sends is passed on.
-    """
+def _launch_label(value: Any, known: frozenset[str]) -> str:
+    """One `launch` label: a *known* value, "none" when absent, else "other"."""
     if value is None:
         return _LAUNCH_NONE
     text = value.lower() if isinstance(value, str) else ""
-    return text if _LAUNCH_LABEL_RE.match(text) else "other"
+    return text if text in known else "other"
 
 
 def _conversation(
@@ -1999,7 +1999,10 @@ def _fold_extra(
     _add_usage(sess.model_usage, _public_model(str(get("model", "") or "")) or "other", turn)
     _fold_conversation(sess, get, now, status, turn, agent)
     entrypoint, workload = launch or (None, None)
-    launch_key = (_launch_label(entrypoint), _launch_label(workload))
+    launch_key = (
+        _launch_label(entrypoint, _LAUNCH_ENTRYPOINTS),
+        _launch_label(workload, _LAUNCH_WORKLOADS),
+    )
     # Pooled past the cap, like `_add_usage`, so the rows still add up.
     if launch_key not in sess.launch_usage and len(sess.launch_usage) >= MAX_LAUNCH_ROWS - 1:
         launch_key = ("other", "other")

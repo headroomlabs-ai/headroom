@@ -159,9 +159,11 @@ const nums = (...keys) => Object.fromEntries(keys.map((k) => [k, 'num']));
 // A harness name: the client only sends ones from a closed list, so hold the
 // field to that shape instead of the wider 'str'.
 const SLUG = /^[a-z][a-z0-9_]{0,31}$/;
-// `cc_entrypoint` / `cc_workload` as Claude Code states them (`cli`, `sdk-cli`,
-// `cron`), or the client's own `none` / `other`: _LAUNCH_LABEL_RE in session.py.
-const LAUNCH_LABEL = /^[a-z0-9_-]{1,24}$/;
+// `cc_entrypoint` / `cc_workload` values the client sends as they are, or its
+// own `none` / `other`: _LAUNCH_ENTRYPOINTS and _LAUNCH_WORKLOADS in session.py.
+// Closed lists: a short identifier could still be a project or customer name.
+const LAUNCH_ENTRYPOINT = /^(cli|sdk-cli|sdk-ts|sdk-py|claude-vscode|claude-code-github-action|none|other)$/;
+const LAUNCH_WORKLOAD = /^(cron|none|other)$/;
 // One turn-and-token row of `client_usage` / `model_usage`: _USAGE_FIELDS in
 // session.py.
 const USAGE = nums(
@@ -245,7 +247,7 @@ const NESTED = {
     unkeyed_turns: 'num',
     truncated: 'bool',
   },
-  launch: [{ entrypoint: LAUNCH_LABEL, workload: LAUNCH_LABEL, ...USAGE }],
+  launch: [{ entrypoint: LAUNCH_ENTRYPOINT, workload: LAUNCH_WORKLOAD, ...USAGE }],
   images: {
     ...nums('requests', 'new', 'max_per_request'),
     by_kind: [{
