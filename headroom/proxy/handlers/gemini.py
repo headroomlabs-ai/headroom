@@ -12,6 +12,8 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus
 
+from headroom.ccr_files import bind_http_file_session
+
 if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -96,7 +98,7 @@ class GeminiHandlerMixin:
             confirmed_frozen_count=frozen_count,
         )
 
-    def _gemini_resolve_prefix_tracker(self, request, model, messages):  # noqa: ANN001, ANN202
+    async def _gemini_resolve_prefix_tracker(self, request, model, messages):  # noqa: ANN001, ANN202
         """Session tracker + freeze floor for this Gemini conversation (#3394).
 
         Mirrors the Anthropic/OpenAI handlers: the tracker is fed from the
@@ -105,6 +107,7 @@ class GeminiHandlerMixin:
         ``_stream_response``) so the next turn freezes the forwarded prefix.
         """
         session_id = self.session_tracker_store.compute_session_id(request, model, messages)
+        await bind_http_file_session(self, request)
         tracker = self.session_tracker_store.resolve_tracker(
             session_id, "gemini", messages=messages
         )
@@ -551,7 +554,9 @@ class GeminiHandlerMixin:
                     ":generateContent", ":streamGenerateContent"
                 )
             passthrough_base = upstream_base_url or self.GEMINI_API_URL
-            passthrough_url = build_copilot_upstream_url(passthrough_base, passthrough_path)
+            passthrough_url = build_copilot_upstream_url(
+                passthrough_base, passthrough_path, openai_compatible=False
+            )
             if is_streaming:
                 passthrough_url = _stream_url(passthrough_url)
             elif request.url.query:
@@ -653,7 +658,9 @@ class GeminiHandlerMixin:
                 ":streamGenerateContent"
             )
             if upstream_base_url:
-                url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+                url = build_copilot_upstream_url(
+                    upstream_base_url, request.url.path, openai_compatible=False
+                )
                 if is_streaming:
                     url = url.replace(":generateContent", ":streamGenerateContent")
                 if request.url.query:
@@ -742,7 +749,7 @@ class GeminiHandlerMixin:
                 )
 
         # Prefix freeze floor + compressed-prefix replay (#3394).
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
@@ -971,8 +978,15 @@ class GeminiHandlerMixin:
                 inject_tool=True,
                 inject_system_instructions=ccr_inject_system_instructions,
             )
-            optimized_messages, injected_funcs, was_injected = injector.process_request(
-                optimized_messages, native_function_declarations
+            from headroom.ccr.history_index import HistoryIndex
+
+            # Off the event loop: verifying a marker the store misses indexes
+            # the whole request's history.
+            optimized_messages, injected_funcs, was_injected = await asyncio.to_thread(
+                injector.process_request,
+                optimized_messages,
+                native_function_declarations,
+                history=HistoryIndex(messages),
             )
             if was_injected:
                 native_function_declarations = injected_funcs
@@ -998,7 +1012,9 @@ class GeminiHandlerMixin:
         # routes use the request's full path under the Vertex base URL;
         # native Gemini uses the public Gemini API shape.
         if upstream_base_url:
-            url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+            url = build_copilot_upstream_url(
+                upstream_base_url, request.url.path, openai_compatible=False
+            )
             if is_streaming:
                 url = url.replace(":generateContent", ":streamGenerateContent")
             if request.url.query:
@@ -1135,6 +1151,9 @@ class GeminiHandlerMixin:
                         native_function_declarations,
                         api_call_fn,
                         provider="google",
+                        # The normalized messages hold each content's text parts
+                        # newline-joined, as compressed; the raw body holds the rest.
+                        history=[messages, json.loads(original_body_bytes)],
                     )
                     continuation_error = final_resp_json.get("_headroom_continuation_error")
                     if isinstance(continuation_error, dict):
@@ -1390,7 +1409,7 @@ class GeminiHandlerMixin:
         }
 
         # Prefix freeze floor + compressed-prefix replay (#3394).
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
@@ -1599,7 +1618,9 @@ class GeminiHandlerMixin:
             # All content has non-text parts, skip compression entirely
             # Just forward the countTokens request as-is
             if upstream_base_url:
-                url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+                url = build_copilot_upstream_url(
+                    upstream_base_url, request.url.path, openai_compatible=False
+                )
                 if request.url.query:
                     url = f"{url}?{request.url.query}"
             else:
@@ -1619,7 +1640,7 @@ class GeminiHandlerMixin:
         # Prefix freeze floor + compressed-prefix replay (#3394). Read-only:
         # countTokens feeds the shared session's freeze floor into the pipeline
         # but has no usage to feed back into the tracker.
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
@@ -1699,7 +1720,9 @@ class GeminiHandlerMixin:
 
         # Build URL
         if upstream_base_url:
-            url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+            url = build_copilot_upstream_url(
+                upstream_base_url, request.url.path, openai_compatible=False
+            )
             if request.url.query:
                 url = f"{url}?{request.url.query}"
         else:

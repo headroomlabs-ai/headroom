@@ -300,10 +300,13 @@ def test_sessionless_history_reference_forces_reinjection():
 # cache key).
 _ANTHROPIC_CCR_TOOL_SNAPSHOT_BYTES = (
     b'{"name":"headroom_retrieve",'
-    b'"description":"Retrieve original uncompressed content that was '
-    b"compressed to save tokens. Use this when you need more data than "
-    b"what's shown in compressed tool results. The hash is provided in "
-    b'compression markers like [N items compressed... hash=abc123].",'
+    b'"description":"Get back the exact original of content Headroom '
+    b"shortened. A marker such as [N lines compressed to M. Retrieve more: "
+    b"hash=...] or <<ccr:HASH ...>> means content was removed and is not "
+    b"shown. If your answer could depend on it, call this with that hash "
+    b"before answering; do not guess. It returns output that was already "
+    b"produced (it does not re-run a command or read a file) and is "
+    b'cheap.",'
     b'"input_schema":{"type":"object",'
     b'"properties":{'
     b'"hash":{"type":"string",'
@@ -315,10 +318,13 @@ _ANTHROPIC_CCR_TOOL_SNAPSHOT_BYTES = (
 _OPENAI_CCR_TOOL_SNAPSHOT_BYTES = (
     b'{"type":"function",'
     b'"function":{"name":"headroom_retrieve",'
-    b'"description":"Retrieve original uncompressed content that was '
-    b"compressed to save tokens. Use this when you need more data than "
-    b"what's shown in compressed tool results. The hash is provided in "
-    b'compression markers like [N items compressed... hash=abc123].",'
+    b'"description":"Get back the exact original of content Headroom '
+    b"shortened. A marker such as [N lines compressed to M. Retrieve more: "
+    b"hash=...] or <<ccr:HASH ...>> means content was removed and is not "
+    b"shown. If your answer could depend on it, call this with that hash "
+    b"before answering; do not guess. It returns output that was already "
+    b"produced (it does not re-run a command or read a file) and is "
+    b'cheap.",'
     b'"parameters":{"type":"object",'
     b'"properties":{'
     b'"hash":{"type":"string",'
