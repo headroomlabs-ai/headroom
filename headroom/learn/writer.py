@@ -309,11 +309,12 @@ def _build_section(recommendations: list[Recommendation]) -> str:
 
     A body that leaves raw HTML open (``<pre>``, ``<script>`` ... with no closing tag)
     swallows the end marker, and the block could never be found again; one closed by a
-    later body's tag swallows the headings between them. Only the ``<`` that opens an
-    HTML block holding the end marker or a heading is written as ``&lt;``, until none
-    does; code spans, fences and every other line stay as they are.
-    Escaping the opener can expose a code fence the HTML held, so that one body's fence
-    is balanced again, inside the body, so a later heading never becomes code.
+    later body's tag swallows the headings between them. An HTML block holding the end
+    marker or a heading is closed at the end of the body that opens it (``</pre>`` ...),
+    so every line it held, a literal ``### `` line included, stays that body's text.
+    A block with no closing tag has its opening ``<`` written as ``&lt;`` instead, and
+    the code fence that can expose is balanced inside the body, so a later heading
+    never becomes code.
     A section that still is not found whole is returned unchanged, and
     ``_merge_into_file`` refuses to write it.
     """
@@ -353,14 +354,40 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         line = 2 * (opener - rows[index])
         if line >= len(parts):
             break
-        # An HTML block starts with "<" after at most three spaces: that is its opener.
-        parts[line] = parts[line].replace("<", "&lt;", 1)
-        escaped = "".join(parts)
-        bodies[index] = _close_open_fence(
-            escaped, _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
-        )
+        closer = _html_block_closer(parts[line])
+        if closer is not None and not bodies[index].endswith(f"\n{closer}"):
+            # Close the block at the end of its own body: every line it held, a literal
+            # "### " line included, stays that body's text.
+            bodies[index] = f"{bodies[index]}\n{closer}"
+        else:
+            # An HTML block starts with "<" after at most three spaces: that is its opener.
+            parts[line] = parts[line].replace("<", "&lt;", 1)
+            escaped = "".join(parts)
+            bodies[index] = _close_open_fence(
+                escaped,
+                _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0),
+            )
         section, rows, heads = _render_section(recommendations, bodies)
     return section
+
+
+# CommonMark HTML blocks that run past blank lines, and the text that ends each one
+# (comments cannot occur: sanitize_block_text escapes them).
+_HTML_BLOCK_CLOSERS = (
+    (re.compile(r" {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE), "</{0}>"),
+    (re.compile(r" {0,3}<\?"), "?>"),
+    (re.compile(r" {0,3}<!\[CDATA\["), "]]>"),
+    (re.compile(r" {0,3}<![A-Za-z]"), ">"),
+)
+
+
+def _html_block_closer(opener: str) -> str | None:
+    """The line that ends the raw HTML block *opener* starts, or None if none exists."""
+    for pattern, closer in _HTML_BLOCK_CLOSERS:
+        match = pattern.match(opener)
+        if match:
+            return closer.format(*(g.lower() for g in match.groups()))
+    return None
 
 
 def _one_line(section: str) -> str:

@@ -474,6 +474,43 @@ class TestClaudeCodeWriter:
         ClaudeCodeWriter().write(recs, proj, dry_run=False)
         assert "make deploy" in local.read_text()
 
+    def test_html_repair_keeps_a_literal_heading_inside_the_rule(self, tmp_path):
+        """A literal "### Deployment" line inside Recovery's open <pre> stays Recovery's
+        text: updating Deployment must not take Recovery's example with it."""
+        proj = _project(tmp_path)
+        local = proj.project_path / "CLAUDE.local.md"
+        legacy = "Keep the legacy procedure for comparison."
+        recovery = f"Old notes:\n\n<pre>\n### Deployment\n{legacy}"
+        self._write_parsed(
+            proj,
+            "",
+            [
+                {"section": "Recovery", "content": recovery, "estimated_tokens_saved": 50},
+                {
+                    "section": "Deployment",
+                    "content": "Example:\n\n<pre>\nmake deploy\n</pre>",
+                    "estimated_tokens_saved": 50,
+                },
+            ],
+        )
+        prior = _parse_prior_recommendations(local.read_text())
+        assert [r.section for r in prior] == ["Recovery", "Deployment"]
+
+        from headroom.learn.analyzer import _parse_llm_response
+
+        recs = _parse_llm_response(
+            {"context_file_rules": [{"section": "Deployment", "content": "- Use make ship"}]}
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        text = local.read_text()
+        assert legacy in text
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Deployment", "Recovery"]
+        assert legacy in prior[1].content
+        html = MarkdownIt("commonmark").render(text)
+        assert "<h3>Deployment</h3>" in html
+        assert "<h3>Recovery</h3>" in html
+
     def test_a_saved_definition_only_rule_still_defines_its_link(self, tmp_path):
         """The savings line is paragraph text; a definition below it must not join it."""
         content = self._write_parsed(
@@ -1931,8 +1968,9 @@ def test_migration_with_an_html_body_that_hides_a_fence_keeps_every_learning(tmp
     assert "Testing" not in claude_md.read_text(encoding="utf-8")
 
 
-def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
-    """The fence the <pre> held is closed inside its own body; the next heading stays out."""
+def test_html_repair_closes_the_block_inside_its_own_body(tmp_path):
+    """The open <pre> is closed at the end of its body; the fence it held stays text and
+    the next heading stays out."""
     context_file = tmp_path / "CLAUDE.local.md"
     recommendations = [
         _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test"),
@@ -1945,7 +1983,7 @@ def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
         assert text.count(_MARKER_START) == 1
         assert text.count(_MARKER_END) == 1
         assert _find_managed_block(text) == (0, len(text) - 1)
-        assert "### Output\n&lt;pre>\n```sh\nmake test\n```\n" in text
+        assert "### Output\n<pre>\n```sh\nmake test\n</pre>\n" in text
         headings = [t.content for t in md.parse(text) if t.type == "inline" and t.level == 1]
         assert "Testing" in headings
         prior = _parse_prior_recommendations(text)
@@ -1985,8 +2023,8 @@ def test_titles_that_differ_only_in_inner_spaces_stay_separate(tmp_path):
 @pytest.mark.parametrize(
     "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
 )
-def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, command):
-    """A carried-forward "<" in code must stay literal: "&lt;" is not unescaped in code."""
+def test_html_repair_leaves_carried_commands_alone(tmp_path, command):
+    """A carried-forward "<" in code must stay literal: the repair touches no other rule."""
     context_file = tmp_path / "CLAUDE.local.md"
     _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Commands", command)])
     output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\nSample output")
@@ -1994,8 +2032,8 @@ def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, comm
     for _ in range(3):
         text = _apply(context_file, [output])
         assert f"### Commands\n{command}\n" in text
-        assert text.count("&lt;") == 1
-        assert "### Output\n&lt;pre>\nSample output\n" in text
+        assert "&lt;" not in text
+        assert "### Output\n<pre>\nSample output\n</pre>\n" in text
         assert text.count(_MARKER_START) == 1
         assert _find_managed_block(text) == (0, len(text) - 1)
 
