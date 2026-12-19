@@ -1427,3 +1427,33 @@ def test_psql_hoist_keeps_trailing_space_in_the_final_varying_cell():
     assert res.strategy == "tabular_const_hoist"
     assert '"role":"member"' in res.compressed
     assert res.compressed.endswith("C++ ")
+
+
+def test_psql_right_aligned_money_drops_alignment_padding():
+    # psql right-aligns money; ` $1.00` under `$10.00` is alignment, not data.
+    text = "\n".join(
+        [
+            " id | amount ",
+            "----+--------",
+            *[f"{i:3} | {'$10.00' if i % 2 else ' $1.00'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["$10.00", "$1.00"]
+
+
+def test_psql_right_aligned_column_of_unknown_format_passes_through():
+    # Equal-width cells with leading spaces could be alignment or data; psql's
+    # display cannot tell, so the table is left as is.
+    text = "\n".join(
+        [
+            " id | code ",
+            "----+------",
+            *[f"{i:3} | {'ab-1' if i % 2 else '  x1'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    res = TabularCompressor().compress(text)
+    assert res.compressed == text

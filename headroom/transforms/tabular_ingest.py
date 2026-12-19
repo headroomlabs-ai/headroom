@@ -26,7 +26,10 @@ from .content_detector import ContentType, detect_content_type
 _MD_SEP_CELL = re.compile(r"^:?-{2,}:?$")
 _PSQL_SEP_LINE = re.compile(r"^\s*-+(?:\+-+)+\s*$")
 _TABLE_FOOTER_LINE = re.compile(r"^\s*\((\d+)\s+rows?\)\s*$", re.IGNORECASE)
-_PSQL_NUMERIC_CELL = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|NaN|[-+]?Infinity")
+# What psql right-aligns: numbers, including ``money`` (``-$1,234.50``).
+_PSQL_NUMERIC_CELL = re.compile(
+    r"[-+]?[$€£¥]?[-+]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|NaN|[-+]?Infinity"
+)
 
 
 # ─── Public dataclasses (mirror SearchCompressor / LogCompressor surface) ────
@@ -155,27 +158,35 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
         _psql_column_values(list(col), last=i == len(headers) - 1)
         for i, col in enumerate(zip(*raw_rows))
     ]
+    if any(col is None for col in columns):
+        return None
     return headers, [list(row) for row in zip(*columns)]
 
 
-def _psql_column_values(cells: list[str], *, last: bool) -> list[str]:
+def _psql_column_values(cells: list[str], *, last: bool) -> list[str] | None:
     """Remove psql's display padding from one column's raw cells.
 
     psql writes one pad space after ``|``, left-aligns text and right-aligns
     numbers, then right-pads every column but the last. So after the single
     pad space, a leading space in a text value is data (`` C++``), while the
     leading spaces of a right-aligned numeric column are alignment. Trailing
-    spaces in the last column are data too.
+    spaces in the last column are data too. Returns ``None`` when the
+    padding cannot be told from the data.
     """
     values = [c[1:] if c.startswith(" ") else c for c in cells]
     if not last:
         values = [v.rstrip() for v in values]
     stripped = [v.lstrip() for v in values]
-    filled = [v for v in values if v]
-    right_aligned = len({len(v) for v in filled}) == 1 and all(
-        s == "" or _PSQL_NUMERIC_CELL.fullmatch(s) for s in stripped
-    )
-    return stripped if right_aligned else values
+    if stripped == values:
+        return values
+    # Cells of different widths are left-aligned text: the spaces are data.
+    if len({len(v) for v in values if v}) > 1:
+        return values
+    # Equal widths: the leading spaces are right-alignment padding for a
+    # number, and indistinguishable from data otherwise.
+    if all(s == "" or _PSQL_NUMERIC_CELL.fullmatch(s) for s in stripped):
+        return stripped
+    return None
 
 
 def parse_markdown_table(content: str) -> tuple[list[str], list[list[str]]]:
