@@ -1349,3 +1349,18 @@ def test_separator_inside_quoted_pipe_csv_header_is_not_psql():
     assert len(parsed[1]) == 20
     assert parsed[1][0][0] == "2"
     assert parsed[1][0][2] == "  note 2  "
+
+
+def test_psql_literal_trailing_plus_with_matching_footer_parses():
+    text = "\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | C++" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert len(parsed[1]) == 40
+    assert parsed[1][0] == ["1", "C++"]

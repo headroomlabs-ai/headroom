@@ -141,12 +141,14 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     # the next line puts ``+`` (or ``.`` in wrapped mode) there instead, and
     # the next line holds the rest under empty cells. Joining those lines back
     # is not supported, so leave the table verbatim.
-    if any(
-        not all(cell.endswith(" ") for cell in raw[:-1]) or raw[-1].rstrip().endswith("+")
-        for raw in raw_rows
-    ):
+    if any(not all(cell.endswith(" ") for cell in raw[:-1]) for raw in raw_rows):
         return None
     if declared is not None and declared != len(raw_rows):
+        return None
+    # A trailing ``+`` in the last column is either a continuation marker or a
+    # literal value such as ``C++``. A continuation adds a physical row, so a
+    # matching footer rules it out; without a footer, stay conservative.
+    if declared is None and any(raw[-1].rstrip().endswith("+") for raw in raw_rows):
         return None
     return headers, [[c.strip() for c in raw] for raw in raw_rows]
 
