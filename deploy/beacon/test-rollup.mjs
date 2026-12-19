@@ -445,6 +445,10 @@ if (dir) {
     { role: 'main', conversations: 1, started_alongside: 0, joined_midway: 0, ...usage,
       start_tokens: [0, 0, 0, 0, 1, 0, 0, 0], start_tokens_sum: 43000, calls: [0, 1, 0, 0, 0, 0] },
   ];
+  full.launch = [
+    { entrypoint: 'cli', workload: 'none', ...usage },
+    { entrypoint: 'sdk-cli', workload: 'cron', ...usage },
+  ];
   full.images = {
     requests: 1, new: 2, max_per_request: 2,
     by_kind: [{ media: 'png', source: 'base64', origin: 'message', n: 2, bytes: 4096 }],
@@ -502,6 +506,8 @@ if (dir) {
   injected.install.hostname = 'build-7';
   injected.conversations.by_role[0].agent_id = 'a625b241250efafc5'; // an id the client must never send
   injected.conversations.by_role[1].role = 'code-reviewer';        // an agent type, not a role
+  injected.launch[0].cc_version = '2.1.353.abc';                  // the rest of the line is never sent
+  injected.launch[1].entrypoint = 'Summarise /home/me/notes.txt'; // prompt text, not a label
   injected.install.age_days = 'twelve';
   injected.images.hist.synthetic = { edges: [1], counts: [1] }; // unknown histogram
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
@@ -516,6 +522,7 @@ if (dir) {
   delete expected.credentials[0].kind;
   delete expected.install.age_days;
   delete expected.conversations.by_role[1].role;
+  delete expected.launch[1].entrypoint;
   expected.config.push({ key: 'endpoint' });
   expected.strata.push({ dim: 'arm', n: 1 });
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');

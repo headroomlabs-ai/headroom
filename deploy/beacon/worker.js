@@ -119,6 +119,10 @@ const ALLOWED_KEYS = [
   // opening size and call count as histograms. Counts only: the ids that group
   // requests into a conversation never leave the client.
   'conversations',
+  // Turns and tokens by how Claude Code says it was started: interactive,
+  // headless or by a scheduled task. Two short labels per row; no other part
+  // of the line they come from is sent.
+  'launch',
   // Images through the proxy: for each image a turn added, its type, source kind, origin (message or tool result), byte
   // size and pixel-size buckets, plus the image-compression technique used. Facts only --
   // no pixels, hashes or URLs. See headroom/telemetry/images.py.
@@ -155,6 +159,9 @@ const nums = (...keys) => Object.fromEntries(keys.map((k) => [k, 'num']));
 // A harness name: the client only sends ones from a closed list, so hold the
 // field to that shape instead of the wider 'str'.
 const SLUG = /^[a-z][a-z0-9_]{0,31}$/;
+// `cc_entrypoint` / `cc_workload` as Claude Code states them (`cli`, `sdk-cli`,
+// `cron`), or the client's own `none` / `other`: _LAUNCH_LABEL_RE in session.py.
+const LAUNCH_LABEL = /^[a-z0-9_-]{1,24}$/;
 // One turn-and-token row of `client_usage` / `model_usage`: _USAGE_FIELDS in
 // session.py.
 const USAGE = nums(
@@ -238,6 +245,7 @@ const NESTED = {
     unkeyed_turns: 'num',
     truncated: 'bool',
   },
+  launch: [{ entrypoint: LAUNCH_LABEL, workload: LAUNCH_LABEL, ...USAGE }],
   images: {
     ...nums('requests', 'new', 'max_per_request'),
     by_kind: [{

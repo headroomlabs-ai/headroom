@@ -92,6 +92,7 @@ V2_TOP = {
     "credentials",
     "install",
     "conversations",
+    "launch",
     "images",
 }
 
@@ -931,6 +932,10 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
     payload["credentials"] = [
         {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
         for i in range(S.MAX_CREDENTIAL_ROWS)
+    ]
+    payload["launch"] = [
+        {"entrypoint": f"{i:x}" * 24, "workload": f"{i:x}" * 24, **big}
+        for i in range(S.MAX_LAUNCH_ROWS)
     ]
     # The images section cannot be shed either: every (media, source, origin)
     # row of its closed vocabulary, and a full compression table.

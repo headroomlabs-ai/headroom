@@ -1338,6 +1338,99 @@
                           ]
                         }
                       }
+                    },
+                    {
+                      "key": "launch",
+                      "value": {
+                        "arrayValue": {
+                          "values": [
+                            {
+                              "kvlistValue": {
+                                "values": [
+                                  {
+                                    "key": "entrypoint",
+                                    "value": {
+                                      "stringValue": "cli"
+                                    }
+                                  },
+                                  {
+                                    "key": "workload",
+                                    "value": {
+                                      "stringValue": "none"
+                                    }
+                                  },
+                                  {
+                                    "key": "n",
+                                    "value": {
+                                      "intValue": "1"
+                                    }
+                                  },
+                                  {
+                                    "key": "original",
+                                    "value": {
+                                      "intValue": "1200"
+                                    }
+                                  },
+                                  {
+                                    "key": "saved",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "tool_saved",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "output",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "cache_read",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "cache_write",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "cache_write_inferred",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "cache_write_5m",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "cache_write_1h",
+                                    "value": {
+                                      "intValue": "0"
+                                    }
+                                  },
+                                  {
+                                    "key": "uncached",
+                                    "value": {
+                                      "intValue": "1200"
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
                     }
                   ]
                 }

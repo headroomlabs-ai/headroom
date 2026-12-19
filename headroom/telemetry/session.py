@@ -121,6 +121,13 @@ them apart by presence):
   classified; whatever groups requests into a conversation stays in this
   process and is never sent.
 
+* ``launch`` — the session's turns and tokens by how Claude Code says it was
+  started: interactively, headless (``claude -p``, the GitHub Action, the
+  Agent SDK) or by a scheduled task. Two short labels from the attribution
+  line Claude Code puts at the top of its ``system`` prompt; no other part of
+  that line, and nothing else from the prompt, is read. See
+  :func:`_launch_label`.
+
 Everything added is a counter, a ratio, or a slug from a vocabulary that is
 closed in code. Two things are still refused on principle: anything derived
 from prompt or file content (which is why ``turn_id`` and TOIN's
@@ -495,6 +502,25 @@ _request_agent: ContextVar[tuple[str, str] | None] = ContextVar(
     "headroom_beacon_request_agent", default=None
 )
 
+# ----------------------------------------------------------------- launch --
+# `cc_entrypoint` and `cc_workload` as Claude Code states them. The harness
+# owns the vocabulary and has grown it before, so a value is held to this
+# shape instead of a list: long enough for `sdk-cli`, too short and too narrow
+# to carry a path, a sentence or a key.
+_LAUNCH_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+# The request carried no such field: every client that is not Claude Code.
+_LAUNCH_NONE = "none"
+# Rows of `launch` before the rest pool into ("other", "other"). Two
+# entrypoints and one workload are known; twelve leaves room for the ones that
+# are not, and bounds what a caller inventing values can add to the payload.
+MAX_LAUNCH_ROWS = 12
+# (entrypoint, workload) as the current request's `system` stated them, or
+# None. Set by the Anthropic handler once the body is parsed and read when
+# that request's outcome is folded, the route `_request_agent` takes.
+_request_launch: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
+    "headroom_beacon_request_launch", default=None
+)
+
 # Environment variables whose values may be reported, by name. An allowlist,
 # never a dump of the environment: a variable absent from this tuple cannot
 # reach the wire whatever it holds, and every value that does is put through
@@ -728,6 +754,18 @@ def _add_usage(table: dict[str, list[int]], key: str, values: tuple[int, ...]) -
     row = table.setdefault(key, [0] * len(values))
     for index, value in enumerate(values):
         row[index] += value
+
+
+def _launch_label(value: Any) -> str:
+    """One `launch` label: the value lowercased, "none" when absent, else "other".
+
+    The value is text a caller put in its prompt, so only one that looks like
+    the short identifiers Claude Code sends is passed on.
+    """
+    if value is None:
+        return _LAUNCH_NONE
+    text = value.lower() if isinstance(value, str) else ""
+    return text if _LAUNCH_LABEL_RE.match(text) else "other"
 
 
 def _conversation(
@@ -1125,6 +1163,8 @@ class _Session:
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
     images: _ImageTally = field(default_factory=_ImageTally)
     credentials: dict[tuple[str, str], int] = field(default_factory=dict)
+    # (entrypoint, workload) -> one count per `_USAGE_FIELDS` column.
+    launch_usage: dict[tuple[str, str], list[int]] = field(default_factory=dict)
     # role -> one count per `_USAGE_FIELDS` column.
     role_usage: dict[str, list[int]] = field(default_factory=dict)
     # conversation key -> [role, model calls, opening input-side tokens, still
@@ -1647,6 +1687,21 @@ class _Session:
                 "unkeyed_turns": self.unkeyed_turns,
                 "truncated": self.untracked_turns > 0,
             },
+            # The session divided by how Claude Code says it was started:
+            # `entrypoint` is `cli` for an interactive session and `sdk-cli`
+            # for a headless one, `workload` is `cron` on a turn a scheduled
+            # task started. Both are "none" for a request that did not say
+            # (every other client) and "other" for a value that is not a short
+            # identifier. `n` and the token columns are the per-turn quantities
+            # of `client_usage` and sum to the session the same way.
+            "launch": [
+                {
+                    "entrypoint": entrypoint,
+                    "workload": workload,
+                    **dict(zip(_USAGE_FIELDS, usage, strict=True)),
+                }
+                for (entrypoint, workload), usage in sorted(self.launch_usage.items())
+            ],
             # Images each turn added, counted once however often the history
             # resends them: their type, where they came from
             # (a user upload or a tool result), their size and dimensions, and
@@ -1684,11 +1739,13 @@ class SessionAggregator:
         source: str = "proxy",
         now: float | None = None,
         agent: tuple[str, str] | None = None,
+        launch: tuple[str | None, str | None] | None = None,
     ) -> None:
         """Fold one request outcome into the live session. Never raises.
 
         ``agent`` is the (session id, agent id) pair the harness stated on
-        this request, if it stated one. See :func:`_conversation`.
+        this request, if it stated one. See :func:`_conversation`. ``launch``
+        is the (entrypoint, workload) pair Claude Code stated on it, as sent.
         """
         now = time.time() if now is None else now
         pending: list[dict[str, Any]] = []
@@ -1721,7 +1778,7 @@ class SessionAggregator:
                         last_emit=now,
                     )
                     self._current = live
-                _fold(live, outcome, now, source, agent)
+                _fold(live, outcome, now, source, agent, launch)
                 # Heartbeat. Same session id, running totals — a later report
                 # supersedes an earlier one rather than adding to it.
                 if now - live.last_emit >= self._flush_s:
@@ -1770,6 +1827,7 @@ def _fold(
     now: float,
     source: str = "proxy",
     agent: tuple[str, str] | None = None,
+    launch: tuple[str | None, str | None] | None = None,
 ) -> None:
     """Duck-typed against RequestOutcome so field moves don't break the beacon.
 
@@ -1871,7 +1929,7 @@ def _fold(
     # `_fold` before the caller's heartbeat check and costs a whole emission,
     # which is a v1 consequence for a v2 fault.
     try:
-        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved, agent)
+        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved, agent, launch)
     except Exception:
         logger.debug("telemetry: v2 fold failed", exc_info=True)
 
@@ -1886,6 +1944,7 @@ def _fold_extra(
     source: str = "proxy",
     tool_saved: int = 0,
     agent: tuple[str, str] | None = None,
+    launch: tuple[str | None, str | None] | None = None,
 ) -> None:
     """Fold the schema-v2 signals. Additive by construction.
 
@@ -1939,6 +1998,14 @@ def _fold_extra(
     # `_public_model`), so it is pooled, never sent.
     _add_usage(sess.model_usage, _public_model(str(get("model", "") or "")) or "other", turn)
     _fold_conversation(sess, get, now, status, turn, agent)
+    entrypoint, workload = launch or (None, None)
+    launch_key = (_launch_label(entrypoint), _launch_label(workload))
+    # Pooled past the cap, like `_add_usage`, so the rows still add up.
+    if launch_key not in sess.launch_usage and len(sess.launch_usage) >= MAX_LAUNCH_ROWS - 1:
+        launch_key = ("other", "other")
+    launch_row = sess.launch_usage.setdefault(launch_key, [0] * len(turn))
+    for index, value in enumerate(turn):
+        launch_row[index] += value
     for version_key, count in _drain_staged_client_versions().items():
         if version_key in sess.client_versions or len(sess.client_versions) < MAX_CLIENT_VERSIONS:
             sess.client_versions[version_key] = sess.client_versions.get(version_key, 0) + count
@@ -2806,6 +2873,20 @@ def record_request_agent(session_id: Any, agent_id: Any) -> None:
     _request_agent.set((session, agent) if session or agent else None)
 
 
+def record_request_launch(entrypoint: Any, workload: Any) -> None:
+    """Note how the current request's harness says it was started.
+
+    Called by the Anthropic handler with what
+    :func:`headroom.cache.prefix_tracker.claude_code_launch` read from the
+    request's `system`, and by the proxy's HTTP middleware with two Nones
+    before any handler runs, so a request cannot inherit another's. Held for
+    the life of the request; `_launch_label` decides what is sent.
+    """
+    _request_launch.set(
+        (entrypoint, workload) if entrypoint is not None or workload is not None else None
+    )
+
+
 def record_credential(client: Any, kind: str) -> None:
     """Beacon entry point for one request's credential kind.
 
@@ -2953,4 +3034,6 @@ def record_outcome(outcome: Any) -> None:
 
     if not is_beacon_enabled():
         return
-    get_session_aggregator().record(outcome, agent=_request_agent.get())
+    get_session_aggregator().record(
+        outcome, agent=_request_agent.get(), launch=_request_launch.get()
+    )
