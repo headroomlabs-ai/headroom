@@ -365,7 +365,7 @@ def build_provider_section(
         "[model_providers.headroom]\n"
         f'name = "{name}"\n'
         f'base_url = "{proxy_base_url(port)}"\n'
-        f"supports_websockets = {str(codex_supports_websockets(environ or os.environ)).lower()}\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ if environ is None else environ)).lower()}\n"
         f"{build_codex_auth_config(auth_path, config_path=config_path)}"
     )
     if requires_openai_auth:
