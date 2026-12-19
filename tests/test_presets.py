@@ -303,6 +303,25 @@ def test_cli_validates_the_values_its_flags_resolve(args, env):
     assert config.stateless is True
 
 
+def test_cli_refuses_a_provider_zdr_stateless_opt_out_from_the_environment():
+    # HEADROOM_STATE=no_content keeps the process stateless, but the operator's
+    # HEADROOM_STATELESS=0 is still refused, as doctor and the worker factory do.
+    pytest.importorskip("fastapi")
+    env = {presets.PRESET_ENV: "provider-zdr", "HEADROOM_STATELESS": "0"}
+    result, config = _run_proxy_cli([], env)
+    assert result.exit_code == 2, result.output
+    assert "HEADROOM_STATELESS" in result.output and config is None
+
+
+def test_cli_reports_an_unknown_state_level_as_a_usage_error():
+    pytest.importorskip("fastapi")
+    env = {presets.PRESET_ENV: "provider-zdr", "HEADROOM_STATE": "no-content"}
+    result, config = _run_proxy_cli([], env)
+    assert result.exit_code == 2, result.output
+    assert "HEADROOM_STATE='no-content' is not a state level" in result.output
+    assert config is None
+
+
 @pytest.mark.parametrize(
     ("exported", "locked"), [(False, False), (True, True)], ids=["preset", "export"]
 )

@@ -1590,7 +1590,12 @@ def proxy(
     )
 
     # Stateless mode: CLI flag or env var. HEADROOM_STATE=none implies it.
-    _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    from headroom.exceptions import ConfigurationError
+
+    try:
+        _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
     is_stateless = stateless or _paths.process_is_stateless()
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
@@ -1609,11 +1614,12 @@ def proxy(
     # provider-zdr also refuses the content-keeping CLI flags (--telemetry
     # and --codex-wire-debug wrote their env vars just above).
     from headroom import presets
-    from headroom.exceptions import ConfigurationError
 
+    # Only the --stateless flag overrides HEADROOM_STATELESS here: a state
+    # level that implies stateless mode must not hide an exported opt-out.
     resolved_flags = {
         **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {}),
-        **({"HEADROOM_STATELESS": "1"} if is_stateless else {}),
+        **({"HEADROOM_STATELESS": "1"} if stateless else {}),
     }
     try:
         presets.refuse_loosening({**os.environ, **resolved_flags})
