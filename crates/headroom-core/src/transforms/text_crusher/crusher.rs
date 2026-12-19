@@ -433,7 +433,7 @@ fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
         Some(HtmlBlockEnd::Marker("]]>"))
     } else if starts_tag("<!") {
         Some(HtmlBlockEnd::Marker(">"))
-    } else if html_tag_name_end(&rest[1..]) || html_tag_name_end(rest.get(2..).unwrap_or("")) {
+    } else if html_tag_name_end(rest[1..].strip_prefix('/').unwrap_or(&rest[1..])) {
         Some(HtmlBlockEnd::BlankLine)
     } else {
         None
@@ -1460,6 +1460,8 @@ Final sentence summarizing throughput and safety guarantees.\n";
         assert!(fence_blocks(&out).iter().all(|b| in_blocks.contains(b)));
         assert!(html_block_start("<div class=\"x\">").is_some());
         assert!(html_block_start("</details>").is_some());
+        assert!(html_block_start("<@U0123456789>").is_none());
+        assert!(html_block_start("<https://example.com>").is_none());
     }
 
     /// Reviewer case: CJK prose takes the ICU path, which must keep a fenced
