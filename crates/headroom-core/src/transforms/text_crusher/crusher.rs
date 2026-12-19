@@ -512,8 +512,10 @@ fn has_fence_in_container(text: &str) -> bool {
         }
         // In an HTML block a fence marker is raw HTML, but the splitter would
         // read it as a fence. Elsewhere, text that is not a fence can still
-        // start a segment once trimmed (a non-breaking space before the
-        // backticks) or split mid-line at a sentence end.
+        // become a segment that opens one (a non-breaking space before the
+        // backticks, or a mid-line split at a sentence end). A segment that
+        // is no opener either (backticks in its info string, as in the
+        // inline span ```` ```sample``` ````) stays inline once joined.
         if line.contains("```") || line.contains("~~~") {
             if opening_fence(line).is_some() {
                 if in_html {
@@ -522,7 +524,7 @@ fn has_fence_in_container(text: &str) -> bool {
             } else {
                 let mut segs = Vec::new();
                 split_line(line, cjk, &mut segs);
-                if segs.iter().any(|s| is_fence(s)) {
+                if segs.iter().any(|s| opening_fence(s).is_some()) {
                     return true;
                 }
             }
@@ -1171,6 +1173,13 @@ Final sentence summarizing throughput and safety guarantees.\n";
         let inline_span = "```sample implementation```\nSentence one. Sentence two.";
         let span_segs = split_segments(inline_span);
         assert_eq!(span_segs.len(), 3);
+        // Nor send the whole document through uncompressed.
+        let span_doc = format!(
+            "```sample implementation```\n{}",
+            "Routine status line with enough words to rank.\n".repeat(20)
+        );
+        let span_out = TextCrusher::default().compress(&span_doc, "", Some(0.5));
+        assert!(span_out.compressed.len() < span_doc.len());
 
         // Inside a real fence, ```example is code, NOT a closing delimiter.
         let nested_text = "```md\n```example\nbody\n```\nAfter.";
