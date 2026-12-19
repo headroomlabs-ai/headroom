@@ -436,12 +436,14 @@ def test_label_rides_the_deferred_outcome_and_yields_output_savings(
         ("You are Codex.", "Hook rewrote the instructions.", None),
         (None, None, None),
         (None, None, "hi, edited by the hook"),
+        ("  ", None, "hi, edited by the hook"),
     ],
     ids=[
         "client-instructions",
         "hook-edit",
         "no-client-instructions",
         "no-client-instructions-input-edit",
+        "blank-client-instructions-input-edit",
     ],
 )
 def test_responses_redrive_keeps_the_steering_shaping_applied(

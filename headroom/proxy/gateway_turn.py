@@ -2583,14 +2583,18 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         # none, leave the transcript exactly as it is.
         if step.messages is not None:
             from headroom.proxy.gateway_responses import apply_view as apply_responses_view
+            from headroom.proxy.gateway_responses import build_view as build_responses_view
 
             # Map the view against the pre-shaping layout: when shaping created
-            # the instructions slot, the hook's view has no slot for it.
+            # the instructions slot, the hook's view has no slot for it. (Blank
+            # client instructions did get one, so the view's length decides.)
             if (
                 turn.steering_block is not None
                 and redrive_body.get("instructions") == turn.steering_block
             ):
-                del redrive_body["instructions"]
+                unshaped = {k: v for k, v in redrive_body.items() if k != "instructions"}
+                if len(build_responses_view(unshaped).messages) == len(step.messages):
+                    redrive_body = unshaped
             redrive_body, applied = apply_responses_view(redrive_body, step.messages)
             if not applied and not view_maps_back(redrive_body, step.messages):
                 logger.warning(
