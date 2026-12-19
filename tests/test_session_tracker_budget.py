@@ -45,6 +45,32 @@ def test_session_trackers_evict_oldest_by_bytes_across_sessions(monkeypatch):
     assert store.peek("session-0") is None
 
 
+def test_completed_turns_are_a_soft_overshoot_trimmed_by_the_next_lookup(monkeypatch):
+    """The documented contract: the byte budget is checked at lookup, not when a turn finishes.
+
+    Two finished turns of 300 KiB original plus 300 KiB forwarded messages hold
+    about 1.2 MB under a 1 MB budget (docs/content/docs/configuration.mdx); the
+    next lookup trims the store back under budget without dropping that tracker.
+    """
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_MB", "1")
+    store = SessionTrackerStore()
+    clock = [1000.0]
+    monkeypatch.setattr("headroom.cache.prefix_tracker.time.time", lambda: clock[0])
+    for session in ("a", "b"):
+        clock[0] += 1
+        tracker = store.get_or_create(session, "anthropic")
+        original = [{"role": "user", "content": f"{session}o:" + "x" * 300 * KB}]
+        forwarded = [{"role": "user", "content": f"{session}f:" + "y" * 300 * KB}]
+        tracker.record_returned(original, forwarded)
+
+    assert store.memory_stats().size_bytes > 1024 * KB  # soft: over budget after B finishes
+
+    clock[0] += 1
+    store.get_or_create("b", "anthropic")
+    assert store.memory_stats().size_bytes <= 1024 * KB
+    assert store.peek("b") is not None and store.peek("a") is None
+
+
 def test_session_trackers_cap_session_count(monkeypatch):
     monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "5")
     store = SessionTrackerStore()
