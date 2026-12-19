@@ -143,17 +143,20 @@ def test_embedding_encode_caps_the_onnx_batch(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("platform", "large_cache", "shrinks"),
-    [("darwin", "0", True), ("darwin", None, False), ("linux", "0", False)],
+    [("darwin", "0", True), ("darwin", None, False), ("linux", "0", False), ("win32", None, True)],
 )
 def test_embedding_encode_shrinks_the_arena_only_without_the_large_cache(
     monkeypatch, platform, large_cache, shrinks
 ) -> None:
-    # Shrinking under libmalloc's large cache re-grows the arena, so the run
-    # options are passed only on macOS with MallocLargeCache=0 (the CLI re-exec).
+    # Shrinking under libmalloc's large cache re-grows the arena, so on macOS the
+    # run options are passed only with MallocLargeCache=0 (the CLI re-exec).
     pytest.importorskip("onnxruntime")
     seen = []
 
     class Session:
+        def get_session_options(self):
+            return SimpleNamespace(enable_cpu_mem_arena=True)
+
         def run(self, names, feed, run_options=None):
             seen.append(
                 run_options
