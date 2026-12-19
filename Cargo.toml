@@ -83,7 +83,7 @@ aws-smithy-runtime-api = { version = "1", default-features = false, features = [
 # server, service-account JSON, workload-identity federation) without
 # us baking provider-specific knowledge in. The token source is wrapped
 # in a `TokenSource` trait so tests inject a static-token mock.
-gcp_auth = "0.12"
+gcp_auth = "0.13"
 
 
 # ── Release profile — wheel size optimization ───────────────────────
