@@ -440,6 +440,12 @@ fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
     }
 }
 
+/// A CommonMark blank line: only spaces and tabs (plus the CR of a CRLF).
+/// Unicode whitespace such as U+00A0 is text, so `str::trim` does not apply.
+fn is_blank_line(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
 /// True if `line` ends an HTML block that ends at `end`. `skip` bytes of the
 /// lowercased line are ignored (the opener on the block's first line).
 fn ends_html_block(line: &str, end: HtmlBlockEnd, skip: usize) -> bool {
@@ -448,7 +454,7 @@ fn ends_html_block(line: &str, end: HtmlBlockEnd, skip: usize) -> bool {
             .to_ascii_lowercase()
             .get(skip..)
             .is_some_and(|rest| rest.contains(m)),
-        HtmlBlockEnd::BlankLine => line.trim().is_empty(),
+        HtmlBlockEnd::BlankLine => is_blank_line(line),
     }
 }
 
@@ -506,7 +512,7 @@ fn has_fence_in_container(text: &str) -> bool {
         if html_block.is_some_and(|end| ends_html_block(line, end, 0)) {
             html_block = None;
         }
-        if line.trim_start().is_empty() {
+        if is_blank_line(line) {
             prev_blank = true;
             continue;
         }
@@ -1519,6 +1525,26 @@ Final sentence summarizing throughput and safety guarantees.\n";
             }
         }
         out
+    }
+
+    /// A line of only U+00A0 is not a CommonMark blank line: it neither ends
+    /// an HTML block nor ends a list item's paragraph.
+    #[test]
+    fn nbsp_only_line_is_not_a_blank_line() {
+        let prose = "Routine status line with enough words to rank.\n".repeat(20);
+        let example = "unique example text with important migration safeguards";
+        let input = format!("{prose}<div>\n\u{a0}\n~~~text\n{example}\n~~~\n</div>\n");
+        let out = TextCrusher::default().compress(&input, example, Some(0.05));
+        assert!(oracle_fences(&input).is_empty());
+        assert!(oracle_fences(&out.compressed).is_empty());
+
+        let prose: String = (0..20)
+            .map(|i| format!("Status line {i} reports routine progress on item {i}.\n"))
+            .collect();
+        let input = format!("{prose}- Item\n\u{a0}\nlazy text\n  ```sh\n  echo example\n  ```\n");
+        assert!(oracle_fences(&input).iter().all(|(_, nested)| *nested));
+        let out = TextCrusher::default().compress(&input, "echo example", Some(0.1));
+        assert_eq!(out.compressed, input);
     }
 
     /// Generated CommonMark container/fence combinations checked against a
