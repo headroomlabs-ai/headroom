@@ -46,7 +46,12 @@ def test_is_antigravity_user_agent(user_agent: str | None, expected: bool) -> No
 
 
 def test_cloudcode_passthrough_target_routes_antigravity_to_daily_host() -> None:
-    assert ANTIGRAVITY_DAILY_API_URL == "https://daily-cloudcode-pa.sandbox.googleapis.com"
+    from headroom.proxy.handlers.gemini import (
+        ANTIGRAVITY_DAILY_API_URL as GEMINI_ANTIGRAVITY_DAILY_API_URL,
+    )
+
+    assert ANTIGRAVITY_DAILY_API_URL == "https://daily-cloudcode-pa.googleapis.com"
+    assert GEMINI_ANTIGRAVITY_DAILY_API_URL == ANTIGRAVITY_DAILY_API_URL
     assert cloudcode_passthrough_target("Antigravity/1.2.3", "https://cloudcode.example.test") == (
         ANTIGRAVITY_DAILY_API_URL
     )

@@ -3,7 +3,7 @@
 Non-generateContent Cloud Code endpoints (fetchAvailableModels,
 loadCodeAssist) fall through to the catch-all passthrough route instead of
 the Gemini handler, so Antigravity requests must be resolved to the daily
-sandbox host at that seam as well.
+host at that seam as well.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from headroom.providers.proxy_routes import register_provider_routes
 
-DAILY_CLOUDCODE_TARGET = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+DAILY_CLOUDCODE_TARGET = "https://daily-cloudcode-pa.googleapis.com"
 CLOUDCODE_TARGET = "https://cloudcode.example.test"
 ANTHROPIC_TARGET = "https://anthropic.example.test"
 ANTIGRAVITY_UA = "Antigravity/1.2.3 Darwin/arm64"
