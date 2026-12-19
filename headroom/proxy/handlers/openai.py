@@ -12308,7 +12308,9 @@ class OpenAIHandlerMixin:
                 # into a sidecar session's tracker or replay cache (the same
                 # trick SessionTrackerStore uses for its synthetic lineage
                 # keys). A plain "compress:" string prefix was spoofable.
-                _session_key = f"compress\x00{session_id}"
+                from headroom.ccr_http import session_key
+
+                _session_key = session_key(session_id)
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
                 session_tracker = self.session_tracker_store.get_or_create(
@@ -12624,6 +12626,15 @@ class OpenAIHandlerMixin:
             }
             if session_info is not None:
                 _payload["session"] = session_info
+            if (
+                mode == "ccr"
+                and getattr(self, "gateway_retrieval", None) is not None
+                and not _response_ccr_hashes(final_messages, [])
+            ):
+                # Every marker in these messages is a gateway URL: none is a legacy
+                # hash (the renderer leaves e.g. role "function" results as they
+                # are). The LiteLLM callback uses the result only when this is set.
+                _payload["ccr_retrieval"] = "http"
             if _turn is not None:
                 # Tool definitions kept out of the context (deferral, a hook's
                 # tool shrink), which the message counts never see. The headline
@@ -12836,7 +12847,9 @@ class OpenAIHandlerMixin:
         # session is answered without leaving a footprint, and the session
         # keeps the provider its compress call inferred rather than a default
         # from here.
-        _session_key = f"compress\x00{session_id}"
+        from headroom.ccr_http import session_key
+
+        _session_key = session_key(session_id)
         tracker = self.session_tracker_store.peek(_session_key)
         shared = self.shared_compress_sessions
         if shared is not None:
