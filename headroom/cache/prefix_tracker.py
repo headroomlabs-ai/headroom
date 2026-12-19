@@ -29,7 +29,12 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
+
+if TYPE_CHECKING:
+    from headroom.memory.tracker import ComponentStats
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,14 @@ _PREFIX_STATE_VERSION = 1
 # Newest trackers first; whatever does not fit starts cold, as all did before.
 _PREFIX_STATE_MAX_TRACKERS = 256
 _PREFIX_STATE_MAX_BYTES = 64 * 1024 * 1024
+# In-memory budget for live trackers: approximate bytes of each tracker's last
+# original + forwarded messages, and a session count. Over either, the least
+# recently used trackers are dropped (their next request starts cold: a cache
+# re-write upstream, never a wrong answer).
+SESSION_TRACKER_MAX_MB_ENV = "HEADROOM_SESSION_TRACKER_MAX_MB"
+SESSION_TRACKER_MAX_SESSIONS_ENV = "HEADROOM_SESSION_TRACKER_MAX_SESSIONS"
+DEFAULT_SESSION_TRACKER_MAX_MB = 1024
+DEFAULT_SESSION_TRACKER_MAX_SESSIONS = 2048
 # Any CCR reference in saved messages: ``hash=<hex>`` markers (Retrieve
 # more/original, compressed-item counts) and SmartCrusher's ``<<ccr:<hex>``.
 # Keep the whole reference: explicit producer hashes can exceed the store's
@@ -1867,6 +1880,14 @@ class SessionTrackerStore:
         # snapshot is the one in ``_lineages``.
         self._lineage_history: dict[str, deque[tuple[list[Any], int]]] = {}
         self._turn_counter = itertools.count(1)
+        self._max_bytes = budget_bytes(SESSION_TRACKER_MAX_MB_ENV, DEFAULT_SESSION_TRACKER_MAX_MB)
+        self._max_sessions = count_limit(
+            SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
+        )
+        # tracker key -> (ids of the message lists it holds, approx bytes): a
+        # tracker is re-measured only after those lists change.
+        self._sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        self._budget_evictions = 0
 
     def peek(self, session_id: str) -> PrefixCacheTracker | None:
         """Return the live tracker for ``session_id``, else None.
@@ -1905,13 +1926,94 @@ class SessionTrackerStore:
             # Snapshot idle-since-last-response BEFORE bumping the access clock.
             tracker._idle_seconds_at_fetch = max(0.0, time.time() - tracker._last_activity)
             tracker._last_activity = time.time()
+            self._enforce_budget(keep=session_id)
             return tracker
 
+        self._enforce_budget(keep=session_id)
         tracker = PrefixCacheTracker(provider, self._default_config)
         tracker.observe_cache_ttl(cache_ttl_seconds)
         tracker._idle_seconds_at_fetch = 0.0
         self._trackers[session_id] = tracker
         return tracker
+
+    def _tracked_bytes(self) -> int:
+        """Approximate bytes the live trackers hold; refreshes ``_sizes``.
+
+        Counts each tracker's latest original/forwarded messages, the older
+        turns it keeps for forks (``_turn_states``) and its lineage snapshots,
+        each list once.
+        """
+        sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        for key, tracker in self._trackers.items():
+            lists = {
+                id(messages): messages
+                for state in (tracker._turn_state(), *tracker._turn_states.values())
+                if state is not None
+                for messages in (state[3], state[4])
+            }
+            for snapshot, _ in self._lineage_history.get(key, ()):
+                lists[id(snapshot)] = snapshot
+            ids = tuple(lists)
+            cached = self._sizes.get(key)
+            if cached is None or cached[0] != ids:
+                cached = (ids, sum(approx_bytes(messages) for messages in lists.values()))
+            sizes[key] = cached
+        self._sizes = sizes
+        return sum(size for _, size in sizes.values())
+
+    def _enforce_budget(self, keep: str | None) -> None:
+        """Drop least recently used trackers until within the byte and session budget.
+
+        ``keep`` (the tracker this request uses) is never dropped. A ``keep``
+        that alone exceeds the byte budget is left out of the byte count, so it
+        does not empty the store, while the other trackers must still fit the
+        budget. Losing a tracker costs cache stability only: that
+        conversation's next request starts a fresh tracker, exactly as a new
+        or idle-expired session does.
+        """
+        total = self._tracked_bytes()
+        byte_limit = self._max_bytes
+        if keep is not None and byte_limit > 0:
+            keep_size = self._sizes.get(keep, ((), 0))[1]
+            if keep_size > byte_limit:
+                total -= keep_size
+        admitting = keep is not None and keep not in self._trackers
+        over_sessions = len(self._trackers) + admitting - self._max_sessions
+        if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
+            return
+        victims = sorted(
+            (tracker._last_activity, key) for key, tracker in self._trackers.items() if key != keep
+        )
+        evicted = 0
+        for _, key in victims:
+            if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
+                break
+            total -= self._sizes.pop(key, ((), 0))[1]
+            self._discard_tracker(key)
+            over_sessions -= 1
+            evicted += 1
+        self._budget_evictions += evicted
+        logger.debug(
+            "SessionTrackerStore: evicted %d trackers to stay within %d sessions / %d bytes "
+            "(%d trackers, ~%d bytes left)",
+            evicted,
+            self._max_sessions,
+            self._max_bytes,
+            len(self._trackers),
+            total,
+        )
+
+    def memory_stats(self) -> ComponentStats:
+        """Entry count and approximate bytes for ``/debug/memory``."""
+        from headroom.memory.tracker import ComponentStats
+
+        return ComponentStats(
+            name="session_tracker",
+            entry_count=len(self._trackers),
+            size_bytes=self._tracked_bytes(),
+            budget_bytes=self._max_bytes or None,
+            evictions=self._budget_evictions,
+        )
 
     def _discard_tracker(self, tracker_key: str) -> None:
         """Remove a tracker and any lineage indexes that point to it."""
@@ -2380,6 +2482,7 @@ class SessionTrackerStore:
             os.remove(path)
         except OSError as exc:
             logger.warning("SessionTrackerStore: could not remove %s: %s", path, exc)
+        self._enforce_budget(keep=None)  # a smaller budget than the saving run had
         logger.info(
             "SessionTrackerStore: restored %d of %d prefix trackers from %s",
             restored,
@@ -2436,10 +2539,29 @@ class SessionTrackerStore:
         return self._decode_tracker({"meta": meta, "messages": messages}, now)
 
     def install(self, key: str, tracker: PrefixCacheTracker) -> None:
-        """Make ``tracker`` the one under ``key``. Call on the event loop, or
-        from a worker thread only for a key already present (replacing a value
-        does not resize the dict the loop may be iterating)."""
+        """Make ``tracker`` the one under ``key``. Call on the event loop, which
+        owns admission and eviction (see :meth:`install_if_current`). A new key is
+        admitted with its own messages counted, so an incoming tracker that
+        tips the store over budget evicts older ones, never itself."""
+        admitting = key not in self._trackers
         self._trackers[key] = tracker
+        if admitting:
+            self._enforce_budget(keep=key)
+
+    def install_if_current(
+        self, key: str, expected: PrefixCacheTracker, tracker: PrefixCacheTracker
+    ) -> bool:
+        """Replace ``expected`` under ``key`` with ``tracker``; on the event loop.
+
+        Does nothing, and returns False, when ``key`` no longer maps to
+        ``expected``: the session was evicted or replaced since the caller
+        read it, and a stale publication must neither re-admit it nor evict
+        the trackers admitted since.
+        """
+        if self._trackers.get(key) is not expected:
+            return False
+        self._trackers[key] = tracker
+        return True
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

@@ -12156,6 +12156,7 @@ class OpenAIHandlerMixin:
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider
                 )
+                _loop = asyncio.get_running_loop()
 
             await bind_file_session(self, _session_key if session_id else None)
             # A claimed turn prepares its executor-side work here (tokenizer,
@@ -12236,8 +12237,16 @@ class OpenAIHandlerMixin:
                             self.session_tracker_store, _session_key, session_tracker
                         )
                         if newer is not None:
-                            # The key is present (get_or_create above).
-                            self.session_tracker_store.install(_session_key, newer)
+                            # Published on the event loop, which owns admission
+                            # and eviction, and only while the tracker this turn
+                            # started from is still the one under the key: a
+                            # session evicted meanwhile stays evicted.
+                            _loop.call_soon_threadsafe(
+                                self.session_tracker_store.install_if_current,
+                                _session_key,
+                                session_tracker,
+                                newer,
+                            )
                             session_tracker = newer
                     seed_restored_compression_cache(session_tracker, comp_cache)
                     prev_original = session_tracker.get_last_original_messages()
