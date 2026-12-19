@@ -1,0 +1,6 @@
+# The builder runs uv before anything else is verified, so it comes from a
+# wheel whose sha256 is committed here: manylinux x86_64, then both aarch64
+# wheels (pip on Debian picks manylinux_2_28; the other is the 2_17 build).
+# Change the version and the hashes together.
+# Published digests: https://pypi.org/pypi/uv/<version>/json (urls[].digests.sha256)
+uv==0.13.13 --hash=sha256:282acd989aab172885143c209d8ecf3b5cce1d38a8756f243567853039f26dde --hash=sha256:ce3efdfd8ad9db1fc1f4a091695b9c8ad39451d75e4e780dc41e9ef066a932f4 --hash=sha256:7b692e532e5246ff64ebe32dbe02fa5e06f80ef4a24dae7a96b8da6abecf837d
