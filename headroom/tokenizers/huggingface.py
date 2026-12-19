@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from .base import BaseTokenizer
@@ -415,6 +416,68 @@ def _load_tokenizer(tokenizer_name: str):
     return result[0] if result else None
 
 
+@lru_cache(maxsize=16)
+def _load_local_tokenizer(path: str) -> Any | None:
+    """Load an operator-configured tokenizer from local disk, never the network.
+
+    ``path`` comes only from operator configuration (``tokenizers`` in
+    ``HEADROOM_MODEL_LIMITS`` / ``models.json``), never from a request. A
+    ``tokenizer.json`` file loads as a bare fast tokenizer (no chat template,
+    so message overhead is the per-message estimate). A model directory loads
+    with ``AutoTokenizer`` from that directory only, which also picks up its
+    ``tokenizer_config.json`` chat template, so message counts include the
+    template as they do for a Hub tokenizer.
+
+    Cached per path, failures included: a missing or unreadable file warns once
+    and returns None, and the caller counts with the built-in tokenizer.
+    """
+    try:
+        # expanduser() raises RuntimeError for an unknown ``~user``;
+        # Path.exists() raises PermissionError on Python 3.11/3.12.
+        target = Path(path).expanduser()
+        exists = target.exists()
+    except (OSError, RuntimeError) as e:
+        logger.warning(
+            "Cannot read configured tokenizer %s (%s); counting with the built-in "
+            "tokenizer for this model instead",
+            path,
+            e,
+        )
+        return None
+    if not exists:
+        logger.warning(
+            "Configured tokenizer %s does not exist; counting with the built-in "
+            "tokenizer for this model instead (fix the 'tokenizers' entry in "
+            "HEADROOM_MODEL_LIMITS or models.json)",
+            path,
+        )
+        return None
+    try:
+        if target.is_dir():
+            from transformers import AutoTokenizer
+
+            return AutoTokenizer.from_pretrained(
+                str(target),
+                trust_remote_code=False,  # see _load_tokenizer
+                local_files_only=True,
+            )
+        from transformers import PreTrainedTokenizerFast
+
+        return PreTrainedTokenizerFast(tokenizer_file=str(target))
+    except Exception as e:
+        # Broad on purpose: the Rust ``tokenizers`` parser raises a bare
+        # Exception for a malformed tokenizer.json, transformers raises
+        # OSError/ValueError for an incomplete directory. Any of them means
+        # "this file cannot count", and counting must go on.
+        logger.warning(
+            "Cannot load configured tokenizer %s (%s); counting with the built-in "
+            "tokenizer for this model instead",
+            path,
+            e,
+        )
+        return None
+
+
 def get_tokenizer_name(model: str) -> str:
     """Get HuggingFace tokenizer name for a model.
 
@@ -492,21 +555,28 @@ class HuggingFaceTokenizer(BaseTokenizer):
     MESSAGE_OVERHEAD = 4
     REPLY_OVERHEAD = 3
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, tokenizer_file: str | None = None):
         """Initialize HuggingFace tokenizer.
 
         Args:
             model: Model name (e.g., 'llama-3-8b', 'mistral-7b').
+            tokenizer_file: Operator-configured local ``tokenizer.json`` or model
+                directory to count with instead of the allowlisted Hub
+                tokenizer for ``model``. Never derive it from a request.
         """
         self.model = model
-        self.tokenizer_name = get_tokenizer_name(model)
+        self.tokenizer_file = tokenizer_file
+        self.tokenizer_name = tokenizer_file or get_tokenizer_name(model)
         self._tokenizer = None  # Lazy load
 
     @property
     def tokenizer(self):
         """Lazy-load the tokenizer."""
         if self._tokenizer is None:
-            loaded = _load_tokenizer(self.tokenizer_name)
+            if self.tokenizer_file is not None:
+                loaded = _load_local_tokenizer(self.tokenizer_file)
+            else:
+                loaded = _load_tokenizer(self.tokenizer_name)
             if loaded is not None:
                 self._tokenizer = loaded
             else:
