@@ -146,6 +146,8 @@ def test_operator_rule_file_changes_the_version(tmp_path: Path) -> None:
         "rewrite: '(?P<status>OK)'\n    to: '\\g<statuz>'",
         "drop: '^tool:'\n    allow_error: \"false\"",
         "drop: '^tool:'\n    keep_first: 1",
+        "drop: null",
+        "rewrite: '(foo)'\n    to: null",
     ],
     ids=[
         "bad-regex",
@@ -153,12 +155,34 @@ def test_operator_rule_file_changes_the_version(tmp_path: Path) -> None:
         "bad-named-group-reference",
         "quoted-boolean-flag",
         "non-boolean-flag",
+        "null-drop-pattern",
+        "null-rewrite-target",
     ],
 )
 def test_bad_rule_file_fails_at_load_and_names_the_file(tmp_path: Path, rule: str) -> None:
     bad = tmp_path / "bad.yaml"
     bad.write_text(f"rules:\n  - id: bad.rule\n    {rule}\n")
     with pytest.raises(ConfigurationError, match=r"bad\.rule.*bad\.yaml"):
+        lite.load([str(bad)])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "scope: false\nrules: [{id: ok.rule, drop: '^noise'}]",
+        "scope: {}\nrules: [{id: ok.rule, drop: '^noise'}]",
+        "scope: ''\nrules: [{id: ok.rule, drop: '^noise'}]",
+        "domain: false\nrules: [{id: ok.rule, drop: '^noise'}]",
+        "rules: [{id: true, drop: '^noise'}]",
+    ],
+    ids=["false-scope", "mapping-scope", "empty-string-scope", "false-domain", "boolean-id"],
+)
+def test_wrongly_typed_file_field_fails_at_load_and_names_the_file(
+    tmp_path: Path, text: str
+) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(text + "\n")
+    with pytest.raises(ConfigurationError, match=r"bad\.yaml"):
         lite.load([str(bad)])
 
 
@@ -169,7 +193,10 @@ def test_null_rule_entry_fails_at_load_and_names_the_file(tmp_path: Path) -> Non
         lite.load([str(bad)])
 
 
-@pytest.mark.parametrize("examples", ["[null]", "'not a list'", "[{in: a, out: b}, 3]"])
+@pytest.mark.parametrize(
+    "examples",
+    ["[null]", "'not a list'", "[{in: a, out: b}, 3]", "false", "0", "{}", "''", "null"],
+)
 def test_malformed_examples_fail_at_load_and_name_the_file_and_rule(
     tmp_path: Path, examples: str
 ) -> None:

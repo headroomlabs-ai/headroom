@@ -136,9 +136,11 @@ def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
         raise ConfigurationError(
             f"Kompress-lite rule file {source} has a rule that is not a mapping: {raw!r}."
         )
-    rule_id = str(raw.get("id") or "")
-    if not rule_id:
-        raise ConfigurationError(f"A Kompress-lite rule in {source} has no id.")
+    rule_id = raw.get("id")
+    if not isinstance(rule_id, str) or not rule_id:
+        raise ConfigurationError(
+            f"A Kompress-lite rule in {source} has id {rule_id!r}; it needs a non-empty string id."
+        )
     actions = [k for k in ("drop", "rewrite") if k in raw]
     if len(actions) != 1:
         raise ConfigurationError(
@@ -148,16 +150,22 @@ def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
     kind = actions[0]
     if kind == "rewrite" and "to" not in raw:
         raise ConfigurationError(f"Kompress-lite rule {rule_id!r} in {source} needs `to`.")
-    pattern = _compile(source, rule_id, str(raw[kind]))
+    for key in (kind, "to") if kind == "rewrite" else (kind,):
+        if not isinstance(raw[key], str):
+            raise ConfigurationError(
+                f"Kompress-lite rule {rule_id!r} in {source} has {key}: {raw[key]!r}; "
+                "it must be a string. Fix it and run `headroom lite check`."
+            )
+    pattern = _compile(source, rule_id, raw[kind])
     if kind == "rewrite":
         try:
-            pattern.sub(str(raw["to"]), "")  # re checks the template's group references here
+            pattern.sub(raw["to"], "")  # re checks the template's group references here
         except (re.error, IndexError) as exc:  # IndexError: unknown \g<name> reference
             raise ConfigurationError(
                 f"Kompress-lite rule {rule_id!r} in {source} has a bad `to`: {exc}. "
                 "Fix it and run `headroom lite check`.",
             ) from exc
-    raw_examples = raw.get("examples") or []
+    raw_examples = raw.get("examples", [])  # default only when absent; false/0/{} are errors
     if not isinstance(raw_examples, list) or not all(isinstance(ex, dict) for ex in raw_examples):
         raise ConfigurationError(
             f"Kompress-lite rule {rule_id!r} in {source} has bad `examples`: it must be a list "
@@ -169,7 +177,7 @@ def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
         domain=domain,
         kind=kind,
         pattern=pattern,
-        to=str(raw.get("to", "")),
+        to=raw.get("to", ""),
         with_indented=_flag(raw, "with_indented", rule_id, source),
         allow_error=_flag(raw, "allow_error", rule_id, source),
         keep_first=_flag(raw, "keep_first", rule_id, source),
@@ -188,10 +196,18 @@ def load_file(path: Path) -> RuleFile:
         raise ConfigurationError(
             f"Kompress-lite rule file {path} must be a mapping with a `rules` list."
         )
-    domain = str(data.get("domain") or path.stem)
-    scope = tuple(
-        _compile(str(path), f"{domain}.scope", s, re.MULTILINE) for s in data.get("scope") or []
-    )
+    domain = data.get("domain", path.stem)
+    if not isinstance(domain, str) or not domain:
+        raise ConfigurationError(
+            f"Kompress-lite rule file {path} has domain: {domain!r}; use a non-empty string."
+        )
+    raw_scope = data.get("scope", [])
+    if not isinstance(raw_scope, list) or not all(isinstance(s, str) for s in raw_scope):
+        raise ConfigurationError(
+            f"Kompress-lite rule file {path} has scope: {raw_scope!r}; "
+            "it must be a list of regex strings."
+        )
+    scope = tuple(_compile(str(path), f"{domain}.scope", s, re.MULTILINE) for s in raw_scope)
     rules = tuple(_parse_rule(r, domain, str(path)) for r in data["rules"])
     return RuleFile(domain=domain, source=str(path), scope=scope, rules=rules)
 
