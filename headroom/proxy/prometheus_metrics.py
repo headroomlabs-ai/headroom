@@ -928,6 +928,10 @@ class PrometheusMetrics:
         # (``--no-cost``); ``pricing_override`` marks it operator-selected.
         selected_pricing: tuple[float, float] | None = None,
         pricing_override: bool = False,
+        # True when ``selected_pricing`` is the unknown-model default
+        # guess: savings keep the labelled fallback counterfactual
+        # instead of pricing at the guess as if it were selected.
+        selected_price_estimated: bool = False,
     ):
         """Record metrics for a request.
 
@@ -983,6 +987,12 @@ class PrometheusMetrics:
             # above-200k price tier when the provider reported no breakdown.
             local_input_tokens=ledger_input_tokens,
             provider=provider,
+            # The request's selected price, so the savings handed to
+            # history price on the same basis as the selected spend
+            # recorded beside them (#3825 re-review).
+            selected_pricing=selected_pricing,
+            pricing_override=pricing_override,
+            selected_price_estimated=selected_price_estimated,
         )
         async with self._lock:
             self.requests_total += 1
@@ -1186,6 +1196,7 @@ class PrometheusMetrics:
                 selected_output_cost_usd=selected_output_cost_usd,
                 selected_pricing=selected_pricing,
                 pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
             )
             total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
             self.savings_tracker.record_request(
@@ -1216,6 +1227,7 @@ class PrometheusMetrics:
                 selected_output_cost_usd=selected_output_cost_usd,
                 selected_pricing=selected_pricing,
                 pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
                 output_tokens_saved=output_tokens_saved,
                 output_tokens_saved_high=output_tokens_saved_high,
                 output_tokens=output_tokens,

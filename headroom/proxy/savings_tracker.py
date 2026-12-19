@@ -452,11 +452,19 @@ def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
 
 
-def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
+def _estimate_output_savings_usd(
+    model: str, tokens_saved: int, *, long_context: bool = False
+) -> float:
     """Estimate output-shaping savings in USD from saved *output* tokens.
 
     Mirrors ``_estimate_compression_savings_usd`` but prices at the model's
     output rate, since the shaper reduces generated (output) tokens, not input.
+    ``long_context`` prices at the completion rate of the context tier the
+    request was billed in, through the selector the cost ledger shares
+    (:func:`headroom.pricing.counterfactual.resolve_output_rate`): the
+    input buckets already switch tiers on a long prompt, and pricing the
+    completion tokens at the base rate mixed two tiers in one total
+    (#3825 re-review).
     """
     litellm = _get_litellm_module()
     if tokens_saved <= 0:
@@ -464,9 +472,11 @@ def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
     if litellm is None:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN)
     try:
+        from headroom.pricing.counterfactual import output_rate_from_row
+
         resolved = _resolve_litellm_model(model)
         info = litellm.model_cost.get(resolved, {})
-        output_cost_per_token = info.get("output_cost_per_token")
+        output_cost_per_token = output_rate_from_row(info, long_context=long_context)
         # Distinguish "price unknown" (missing key -> fall back to the estimate)
         # from a model that is legitimately free (output_cost_per_token == 0.0).
         # `if not ...` treated a real 0.0 as unavailable and billed the fallback
@@ -485,15 +495,18 @@ def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN)
 
 
-def _estimate_output_cost_usd(model: str, output_tokens: int) -> float:
+def _estimate_output_cost_usd(
+    model: str, output_tokens: int, *, long_context: bool = False
+) -> float:
     """Estimate what EMITTED output tokens cost, at the model's output rate.
 
     Same rate table as ``_estimate_output_savings_usd``, which prices the
     tokens the shaper kept the model from emitting; this prices the ones it
     did emit. Split out so the call sites read as spend and saving rather than
-    one function doing double duty.
+    one function doing double duty. ``long_context`` carries the billed
+    context tier, exactly as the cost ledger prices the same tokens.
     """
-    return _estimate_output_savings_usd(model, output_tokens)
+    return _estimate_output_savings_usd(model, output_tokens, long_context=long_context)
 
 
 def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
@@ -553,12 +566,23 @@ def estimate_request_savings_usd(
     cache_inferred: bool = False,
     local_input_tokens: int = 0,
     provider: str | None = None,
+    selected_pricing: tuple[float, float] | None = None,
+    pricing_override: bool = False,
+    selected_price_estimated: bool = False,
 ) -> dict[str, Any]:
     """Price one request's distinct savings layers for external telemetry.
 
     The layers stay separate because provider-cache benefit is not caused by
     compression, and extension attribution can be explanatory rather than
     additive.
+
+    ``selected_pricing``/``pricing_override`` carry the price selected
+    for this request (the same pair the spend derivation takes): when
+    the request selected a fixed price, every layer prices at that
+    price — the cache-bucket split is retained, only the rates change —
+    so the savings history never adds catalog-priced savings to
+    override-priced spend (#3825 re-review). Catalog-priced requests
+    keep the catalog counterfactual, tier-crossing premium included.
 
     The two input-side layers are priced CACHE-AWARE, each against the region of
     the request it actually came out of (see
@@ -625,6 +649,19 @@ def estimate_request_savings_usd(
         and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
+    # The price this request selected, when it is a fixed one. The
+    # catalog check inside mirrors the spend derivation, so savings and
+    # spend select the same basis for the same request.
+    fixed = _selected_fixed_price(
+        model,
+        selected_pricing,
+        pricing_override,
+        long_context=long_context,
+        provider=provider,
+        price_estimated=selected_price_estimated,
+    )
+    fixed_rates = fixed[0] if fixed is not None else None
+
     def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
         return price_savings(
             max(_coerce_int(tokens), 0),
@@ -637,6 +674,7 @@ def estimate_request_savings_usd(
             # catalog lacks, it is split by the model family's cache ratios when
             # the request reported a cache breakdown, and charged flat otherwise.
             fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+            fixed_rates=fixed_rates,
         )
 
     compression_tokens = max(_coerce_int(compression_tokens_saved), 0)
@@ -650,12 +688,16 @@ def estimate_request_savings_usd(
         mix=mix,
         provider=provider,
         fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+        fixed_rates=fixed_rates,
     )
     # Same tier as the fresh share: the uncompressed prompt would have carried
     # both across the threshold.
     replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)
     compression_usd = compression.usd + (replayed.usd if mix.has_signal() else 0.0)
-    if crossed:
+    if crossed and fixed is None:
+        # A fixed selected price has no long tier, so its avoided
+        # premium is zero by construction; only catalog pricing earns
+        # the tier-crossing premium.
         compression_usd += long_context_premium_avoided_usd(
             model,
             mix,
@@ -664,17 +706,33 @@ def estimate_request_savings_usd(
             provider=provider,
         )
 
+    output_saved = max(_coerce_int(output_tokens_saved), 0)
+    cache_read = max(_coerce_int(cache_read_tokens), 0)
+    if fixed is not None:
+        # Output shaping at the selected output rate; the provider-cache
+        # benefit is the selected price's own read discount (input rate
+        # minus the 50% read convention), never the catalog's.
+        output_shaping_usd = float(output_saved) * fixed[1]
+        provider_cache_usd = float(cache_read) * max(fixed[0].uncached - fixed[0].read, 0.0)
+    else:
+        # Shaped-away tokens would have billed at the tier of the
+        # prompt as forwarded -- the billed count where the provider
+        # reported one. The tier-crossing premium on the tokens that
+        # WERE emitted is priced separately above; pricing the shaped
+        # share at the crossed tier too would count it twice.
+        billed_long = mix.is_long_context(threshold=threshold) if mix.has_signal() else long_context
+        output_shaping_usd = _estimate_output_savings_usd(
+            model, output_saved, long_context=billed_long
+        )
+        provider_cache_usd = _estimate_cache_savings_usd(model, cache_read)
+
     return {
         "compression": compression_usd,
         "compression_list": compression.usd_list + replayed.usd_list,
         "tool_schema": tool_schema.usd,
         "tool_schema_list": tool_schema.usd_list,
-        "output_shaping": _estimate_output_savings_usd(
-            model, max(_coerce_int(output_tokens_saved), 0)
-        ),
-        "provider_cache": _estimate_cache_savings_usd(
-            model, max(_coerce_int(cache_read_tokens), 0)
-        ),
+        "output_shaping": output_shaping_usd,
+        "provider_cache": provider_cache_usd,
         # An aggregate is only as sound as its weakest input, so a request whose
         # tool-schema layer priced from the catalog but whose compression layer
         # had no mix to work with reports the weaker of the two.
@@ -708,6 +766,49 @@ def _fallback_unknown_input_cost_usd(
     if use_breakdown:
         return float(cache_read) * 0.5 * fallback + float(cache_write + uncached) * fallback
     return float(total_input_tokens) * fallback
+
+
+def _selected_fixed_price(
+    model: str,
+    selected_pricing: tuple[float, float] | None,
+    pricing_override: bool,
+    *,
+    long_context: bool = False,
+    provider: str | None = None,
+    price_estimated: bool = False,
+) -> tuple[Any, float] | None:
+    """``(input bucket rates, per-token output rate)`` for a fixed-priced request.
+
+    The savings-side mirror of the selection ``_selected_spend_usd``
+    makes for spend: an operator override always selects its fixed
+    price; a provider-resolved price selects it only when the catalog
+    has no row for the model (a catalog row keeps its native cache and
+    context tiers). ``None`` means the request is catalog-priced (or no
+    price was selected), so savings keep the catalog counterfactual.
+    Returning the fixed rates here is what keeps a request's savings on
+    the same price basis as its spend (#3825 re-review).
+
+    A price stamped estimated (the unknown-model default guess) is not
+    a selection: spend books it as a guess, and savings keep the
+    labelled fallback counterfactual rather than dressing the guess
+    up as an exact selected rate.
+    """
+    if selected_pricing is None or price_estimated:
+        return None
+    if not pricing_override:
+        try:
+            from headroom.pricing.counterfactual import resolve_rates
+
+            catalog = resolve_rates(
+                model, long_context=long_context, provider=provider, for_billing=True
+            )
+        except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+            catalog = None
+        if catalog is not None:
+            return None
+    from headroom.pricing.counterfactual import fixed_price_rates
+
+    return fixed_price_rates(float(selected_pricing[0])), float(selected_pricing[1]) / 1_000_000
 
 
 def _selected_spend_usd(
@@ -762,6 +863,10 @@ def _selected_spend_usd(
 
     rates: tuple[float, float, float, float] | None = None
     output_rate: float | None = None
+    # The billed context tier, carried to the completion estimator: the
+    # input buckets switch to the long card on a long prompt, and the
+    # output tokens must price in the same tier the ledger uses.
+    long_context = False
     if pricing_override:
         input_price = float(selected_pricing[0]) / 1_000_000
         rates = (0.5 * input_price, input_price, input_price, input_price)
@@ -770,6 +875,7 @@ def _selected_spend_usd(
         try:
             from headroom.pricing.counterfactual import (
                 long_context_threshold,
+                resolve_output_rate,
                 resolve_rates,
             )
 
@@ -781,9 +887,14 @@ def _selected_spend_usd(
             catalog = None
         if catalog is not None:
             rates = (catalog.read, catalog.write_5m, catalog.write_1h, catalog.uncached)
-            # The catalog priced the input buckets, so the output estimator
-            # reads the same row's output rate (a free row stays $0).
-            output_rate = None
+            # The catalog priced the input buckets at the billed tier, so
+            # the completion tokens price at that tier's output rate
+            # through the selector the ledger shares -- not the base
+            # rate the estimator used to read, which understated
+            # long-context completion spend in history (#3825 re-review).
+            # A missing output rate stays None and the estimator's
+            # fallback stands; an explicit $0 books $0.
+            output_rate = resolve_output_rate(model, long_context=long_context)
         elif selected_pricing is not None:
             input_price = float(selected_pricing[0]) / 1_000_000
             rates = (0.5 * input_price, input_price, input_price, input_price)
@@ -806,7 +917,9 @@ def _selected_spend_usd(
     if output_rate is not None:
         output_usd: float | None = float(max(_coerce_int(output_tokens), 0)) * output_rate
     else:
-        output_usd = _estimate_output_cost_usd(model, max(_coerce_int(output_tokens), 0))
+        output_usd = _estimate_output_cost_usd(
+            model, max(_coerce_int(output_tokens), 0), long_context=long_context
+        )
     return input_usd, read_usd, output_usd
 
 
@@ -1362,6 +1475,10 @@ class SavingsTracker:
         # (``--no-cost``). ``pricing_override`` marks it operator-selected.
         selected_pricing: tuple[float, float] | None = None,
         pricing_override: bool = False,
+        # True when ``selected_pricing`` is the unknown-model default
+        # guess rather than a resolved price: savings then keep the
+        # labelled fallback counterfactual (see ``_selected_fixed_price``).
+        selected_price_estimated: bool = False,
         # Mixed value types: per-layer dollars plus the string `basis` label
         # that says how soundly they were priced. See
         # ``estimate_request_savings_usd``, which produces it.
@@ -1390,6 +1507,33 @@ class SavingsTracker:
         )
         delta_output_tokens = max(_coerce_int(output_tokens), 0)
         delta_cache_read_tokens = _coerce_int(cache_read_tokens)
+        # The price basis every fallback below shares with the spend
+        # derivation: the billed context tier, and the request's
+        # selected fixed price when it has one. Without these, a
+        # caller that hands over no priced breakdown recorded
+        # catalog-priced savings beside override-priced spend, and
+        # base-tier completion dollars beside long-tier input dollars
+        # (#3825 re-review).
+        billed_prompt = (
+            max(_coerce_int(cache_read_tokens), 0)
+            + (0 if cache_inferred else max(_coerce_int(cache_write_tokens), 0))
+            + max(_coerce_int(uncached_input_tokens), 0)
+        )
+        billed_tokens = billed_prompt if billed_prompt > 0 else delta_input_tokens
+        try:
+            from headroom.pricing.counterfactual import long_context_threshold
+
+            long_tier = billed_tokens > long_context_threshold(model)
+        except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+            long_tier = False
+        fixed = _selected_fixed_price(
+            model,
+            selected_pricing,
+            pricing_override,
+            long_context=long_tier,
+            provider=provider,
+            price_estimated=selected_price_estimated,
+        )
         priced = estimated_savings_usd
         # ``estimate_request_savings_usd`` prices FOUR buckets, but this method
         # only ever read three — ``tool_schema`` was computed and dropped on the
@@ -1440,6 +1584,33 @@ class SavingsTracker:
                     compression=compression_usd,
                     tool_schema=tool_schema_usd,
                 )
+        elif fixed is not None:
+            # No priced breakdown, but the request selected a fixed
+            # price: price the message savings at that price, bucketed
+            # by this request's own cache mix, so history stays on the
+            # spend's price basis instead of falling back to catalog
+            # list rates (#3825 re-review).
+            from headroom.pricing.counterfactual import CacheMix, Region, price_savings
+
+            fixed_priced = price_savings(
+                max(delta_tokens_saved, 0),
+                model=model,
+                mix=CacheMix.from_usage(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    cache_write_5m_tokens=cache_write_5m_tokens,
+                    cache_write_1h_tokens=cache_write_1h_tokens,
+                    uncached_input_tokens=uncached_input_tokens,
+                    cache_inferred=cache_inferred,
+                ),
+                region=Region.LIVE_ZONE,
+                long_context=long_tier,
+                provider=provider,
+                fixed_rates=fixed[0],
+            )
+            delta_savings_usd = fixed_priced.usd
+            delta_savings_list_usd = fixed_priced.usd_list
+            delta_basis = fixed_priced.basis if delta_tokens_saved > 0 else None
         else:
             # No priced breakdown available: only message savings are known here,
             # so this path stays message-only exactly as before — and at list
@@ -1450,11 +1621,21 @@ class SavingsTracker:
         delta_output_savings_usd = (
             max(_coerce_float(priced.get("output_shaping")), 0.0)
             if priced is not None
-            else _estimate_output_savings_usd(model, delta_output_tokens_saved)
+            else (
+                float(delta_output_tokens_saved) * fixed[1]
+                if fixed is not None
+                else _estimate_output_savings_usd(
+                    model, delta_output_tokens_saved, long_context=long_tier
+                )
+            )
         )
         # Same per-token rate table that priced the low end.
-        delta_output_savings_usd_high = _estimate_output_savings_usd(
-            model, delta_output_tokens_saved_high
+        delta_output_savings_usd_high = (
+            float(delta_output_tokens_saved_high) * fixed[1]
+            if fixed is not None
+            else _estimate_output_savings_usd(
+                model, delta_output_tokens_saved_high, long_context=long_tier
+            )
         )
         # Completion spend. ``total_input_cost_usd`` has never had an output
         # counterpart, so anything answering "what share of my bill did
@@ -1499,12 +1680,17 @@ class SavingsTracker:
             else _estimate_output_cost_usd(
                 model,
                 max(_coerce_int(output_tokens), 0),
+                long_context=long_tier,
             )
         )
         delta_cache_savings_usd = (
             max(_coerce_float(priced.get("provider_cache")), 0.0)
             if priced is not None
-            else _estimate_cache_savings_usd(model, delta_cache_read_tokens)
+            else (
+                float(max(delta_cache_read_tokens, 0)) * max(fixed[0].uncached - fixed[0].read, 0.0)
+                if fixed is not None
+                else _estimate_cache_savings_usd(model, delta_cache_read_tokens)
+            )
         )
         # The same figure that was just folded into ``delta_savings_usd``, kept
         # as its own delta so the layer is also recorded disjointly below. A
@@ -1768,6 +1954,7 @@ class SavingsTracker:
         metrics.pop("selected_output_cost_usd", None)
         selected_pricing = metrics.pop("selected_pricing", None)
         pricing_override = bool(metrics.pop("pricing_override", False))
+        selected_price_estimated = bool(metrics.pop("selected_price_estimated", False))
         if selected_input_usd is None:
             selected_input_usd, _, _ = _selected_spend_usd(
                 model,
@@ -1815,13 +2002,29 @@ class SavingsTracker:
                 cache_inferred=cache_inferred,
                 local_input_tokens=input_tokens,
                 provider=metrics.get("provider"),
+                # The same selected price that priced input_usd above,
+                # so this aggregate's savings sit on its spend's price
+                # basis (#3825 re-review).
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
             )
             metrics["compression_savings_usd"] = priced["compression"]
             metrics["compression_savings_list_usd"] = priced["compression_list"]
             metrics["savings_basis"] = priced["basis"]
-        metrics.setdefault(
-            "cache_savings_usd", _estimate_cache_savings_usd(model, cache_read_tokens)
-        )
+        if "cache_savings_usd" not in metrics:
+            fixed = _selected_fixed_price(
+                model,
+                selected_pricing,
+                pricing_override,
+                provider=metrics.get("provider"),
+                price_estimated=selected_price_estimated,
+            )
+            metrics["cache_savings_usd"] = (
+                float(max(cache_read_tokens, 0)) * max(fixed[0].uncached - fixed[0].read, 0.0)
+                if fixed is not None
+                else _estimate_cache_savings_usd(model, cache_read_tokens)
+            )
         with self._lock:
             self._persistent_metrics.record_request(**metrics)
             if persist:

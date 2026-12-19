@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
+from headroom.proxy.budget_basis_policy import PRICE_BASIS_ESTIMATED
 from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -910,6 +911,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         selected_output_cost_usd=booked_output_usd,
         selected_pricing=pricing,
         pricing_override=pricing_override,
+        # The guess keeps its estimated provenance on the savings side
+        # too: savings price through the labelled fallback, never at
+        # the default as if it were a selected rate.
+        selected_price_estimated=price_basis == PRICE_BASIS_ESTIMATED,
     )
 
     # 3. Per-request log (optional). The ``client`` outcome field is

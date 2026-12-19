@@ -1280,6 +1280,8 @@ class CostTracker:
             pricing_override: Treat supplied rates as the operator-selected fixed price,
                 ahead of LiteLLM. Uses the provider's 50% cache-read convention;
                 catalog pricing otherwise retains native cache/context tiers.
+                The selected price also values this request's tool-schema
+                savings, so spend and savings share one price basis.
             provider: The request's wire provider. It places a model the name
                 does not identify in its cache-pricing family, as for the
                 savings tracker.
@@ -1402,42 +1404,10 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="history",
             )
-        if tool_schema_saved > 0:
-            # Deferred schemas sit in the cached PREFIX, ahead of every cache
-            # breakpoint, so on a warm turn they are entirely a cache read.
-            # Priced here, per request, by the same call and inputs (provider,
-            # cache mix, fallback rate, billed tier) the savings tracker and the
-            # ledger use, so the session summary cannot disagree with either.
-            from headroom.pricing.counterfactual import (
-                CacheMix,
-                price_deferred_tool_savings,
-                weakest_basis,
-            )
-            from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
-
-            priced = price_deferred_tool_savings(
-                tool_schema_saved,
-                model=model,
-                mix=CacheMix.from_usage(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    cache_write_5m_tokens=cache_write_5m_tokens,
-                    cache_write_1h_tokens=cache_write_1h_tokens,
-                    uncached_input_tokens=uncached_tokens,
-                    cache_inferred=cache_inferred,
-                ),
-                provider=provider,
-                fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
-            )
-            self._tool_savings_usd_by_model[key] = (
-                self._tool_savings_usd_by_model.get(key, 0.0) + priced.usd
-            )
-            self._tool_savings_basis = weakest_basis(self._tool_savings_basis, priced.basis)
-            # Whether these savings outran the spend is decided below, once
-            # this request's selected pricing provenance is known. Deciding
-            # here re-resolved prices with stored fixed pricing included, so
-            # a guessed price stored for an earlier request made this
-            # request's estimated spend look catalog-covered (#3825).
+        # Tool-schema savings are priced below, once this request's
+        # selected price is resolved: pricing them here valued an
+        # override-priced request's removed schemas at catalog rates
+        # while its spend booked at the override (#3825 re-review).
         self._tokens_sent_by_model[key] = self._tokens_sent_by_model.get(key, 0) + tokens_sent
         if provider_reported:
             self._provider_tokens_sent_by_model[key] = (
@@ -1570,6 +1540,57 @@ class CostTracker:
             self._costs.append(entry)
             self._record_budget_cost(entry)
             self._prune_old_costs()
+
+        if tool_schema_saved > 0:
+            # Deferred schemas sit in the cached PREFIX, ahead of every cache
+            # breakpoint, so on a warm turn they are entirely a cache read.
+            # Priced per request by the same call and inputs (provider,
+            # cache mix, fallback rate, billed tier) the savings tracker and
+            # the ledger use, so the session summary cannot disagree with
+            # either — and, when this request selected a fixed price, at
+            # that price's bucket rates (the same 50% cache-read
+            # convention spend just used), so the summary never adds
+            # catalog-priced savings to override-priced spend (#3825
+            # re-review). Catalog-priced requests keep the catalog
+            # counterfactual.
+            from headroom.pricing.counterfactual import (
+                CacheMix,
+                fixed_price_rates,
+                price_deferred_tool_savings,
+                weakest_basis,
+            )
+            from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
+
+            # A guessed price (unknown-model default, stamped estimated)
+            # is not a selection: its savings keep the labelled fallback
+            # counterfactual the savings tracker and ledger share, rather
+            # than pricing at the guess as if it were exact.
+            selected_fixed = (
+                fixed_pricing
+                if fixed_pricing is not None and entry_price_basis != PRICE_BASIS_ESTIMATED
+                else None
+            )
+            priced = price_deferred_tool_savings(
+                tool_schema_saved,
+                model=model,
+                mix=CacheMix.from_usage(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    cache_write_5m_tokens=cache_write_5m_tokens,
+                    cache_write_1h_tokens=cache_write_1h_tokens,
+                    uncached_input_tokens=uncached_tokens,
+                    cache_inferred=cache_inferred,
+                ),
+                provider=provider,
+                fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+                fixed_rates=(
+                    fixed_price_rates(selected_fixed[0]) if selected_fixed is not None else None
+                ),
+            )
+            self._tool_savings_usd_by_model[key] = (
+                self._tool_savings_usd_by_model.get(key, 0.0) + priced.usd
+            )
+            self._tool_savings_basis = weakest_basis(self._tool_savings_basis, priced.basis)
 
         # Spend completeness for the savings rate is decided from THIS
         # request's selected pricing provenance (#3825): operator-fixed and
@@ -1736,7 +1757,7 @@ class CostTracker:
                         )
                         long_out = self._get_output_price(model, long_context=True)
                         base_out = self._get_output_price(model)
-                        if long_out and base_out:
+                        if long_out is not None and base_out is not None:
                             premium += crossing_tokens[4] * max(0.0, long_out - base_out)
                         self._tier_crossing_premium_usd += premium
             booked_usd = (booked_input_usd, booked_read_usd, booked_output_usd)
@@ -2006,27 +2027,19 @@ class CostTracker:
 
         ``long_context`` selects the completion rate of the model's
         long-context tier where it publishes one (Sonnet 4.5 above 200K: 1.5x;
-        Haiku 5.5 above 100K: 5x).
+        Haiku 5.5 above 100K: 5x). The catalog read itself is
+        :func:`headroom.pricing.counterfactual.resolve_output_rate`, the
+        selector the savings history shares, so both surfaces price
+        completion tokens in the same tier and an explicit $0 output
+        rate books $0 rather than reading as unpriced (#3825 re-review).
         """
         fixed_key = bounded_model_key(model, self._requests_by_model)
         if fixed_key in self._fixed_pricing_by_model:
             return self._fixed_pricing_by_model[fixed_key][1] / 1_000_000
-        litellm = _get_litellm_module()
-        if litellm is None:
-            return None
         try:
-            from headroom.pricing.litellm_pricing import resolve_litellm_model
+            from headroom.pricing.counterfactual import resolve_output_rate
 
-            resolved = resolve_litellm_model(model)
-            info = litellm.model_cost.get(resolved, {})
-            base = info.get("output_cost_per_token")
-            if long_context:
-                from headroom.pricing.counterfactual import long_context_tier
-
-                tier = long_context_tier(info)
-                if tier:
-                    return info.get(f"output_cost_per_token{tier[1]}") or base or None
-            return base or None
+            return resolve_output_rate(model, long_context=long_context)
         except Exception as e:
             _warn_pricing_once("output_price", "Failed to get output price", model, e)
             return None
