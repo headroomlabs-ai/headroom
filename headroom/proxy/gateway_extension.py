@@ -387,6 +387,7 @@ class GatewayTurn:
             wire_shape="openai_responses" if self.responses_shape else None,
             history=self.body,
             steering_block=self._steering_block,
+            client_uses_1h=self._client_uses_1h,
         )
         return defer
 
