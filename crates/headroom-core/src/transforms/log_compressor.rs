@@ -711,6 +711,17 @@ fn is_progress_update_of(segment: &str, next: &str) -> bool {
     shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
 }
 
+/// True when `segment` reads as a progress frame: it ends in a progress
+/// indicator (`Downloading libc: 100%`, `3/10`, a bar) or is a curl meter
+/// row, unlike a message that only mentions one (`disk full (100% used)`).
+fn is_progress_frame(segment: &str) -> bool {
+    segment
+        .split_whitespace()
+        .last()
+        .is_some_and(shows_progress)
+        || is_curl_meter_row(segment)
+}
+
 /// True when `segment` carries a progress indicator: `%`, a digit `/` digit
 /// count (`3/10`), a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`, or
 /// a curl meter row.
@@ -2018,14 +2029,14 @@ impl LogCompressor {
         // never shares a shape with a classified one. A labeled line with an
         // unlabeled `\r` segment also counts, ranked by the shape of that
         // segment alone, so an `INFO` frame cannot hide the cause after it
-        // (`INFO Checking cache\rNo space left on device`), while progress
-        // frames beside distinct `INFO` lines share one shape and rank below
-        // a rarer cause.
-        let unclassified: Vec<(&LogLine, String)> = log_lines
+        // (`INFO Checking cache\rNo space left on device`). When that text is
+        // only progress frames (`Downloading libc: 100%\rINFO Cached libc`),
+        // it ranks below every diagnostic candidate.
+        let unclassified: Vec<(&LogLine, String, bool)> = log_lines
             .iter()
             .filter_map(|l| {
-                let shape = if l.level == LogLevel::Unknown {
-                    line_shape(&l.content)
+                let (shape, progress_only) = if l.level == LogLevel::Unknown {
+                    (line_shape(&l.content), false)
                 } else {
                     let body = l.content.trim_end_matches('\r');
                     if !body.contains('\r') {
@@ -2037,32 +2048,39 @@ impl LogCompressor {
                             self.levels.classify_with_confidence(segment).0 == LogLevel::Unknown
                         })
                         .collect();
-                    line_shape(&causes.join(" "))
+                    let progress_only = causes.iter().all(|segment| is_progress_frame(segment));
+                    (line_shape(&causes.join(" ")), progress_only)
                 };
-                (!shape.is_empty()).then_some((l, shape))
+                (!shape.is_empty()).then_some((l, shape, progress_only))
             })
             .collect();
         let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
-        for (_, shape) in &unclassified {
+        for (_, shape, _) in &unclassified {
             *counts.entry(shape.as_str()).or_insert(0) += 1;
         }
         let rare_limit = (log_lines.len() / 10).max(1);
-        // Rank by (count, latest first) on references; clone only what is kept.
-        let mut ranked: Vec<(usize, &LogLine)> = unclassified
+        // Rank by (progress only, count, latest first) on references; clone
+        // only what is kept.
+        let mut ranked: Vec<(bool, usize, &LogLine)> = unclassified
             .iter()
-            .filter_map(|(line, shape)| {
+            .filter_map(|(line, shape, progress_only)| {
                 let count = counts[shape.as_str()];
-                (count <= rare_limit).then_some((count, *line))
+                (count <= rare_limit).then_some((*progress_only, count, *line))
             })
             .collect();
         if ranked.is_empty() {
-            if let Some((last, _)) = unclassified.last() {
-                ranked.push((0, *last));
+            if let Some((last, _, _)) = unclassified.last() {
+                ranked.push((false, 0, *last));
             }
         }
-        ranked.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
+        ranked.sort_by_key(|(progress_only, count, line)| {
+            (*progress_only, *count, std::cmp::Reverse(line.line_number))
+        });
         ranked.truncate(cap);
-        let mut outliers: Vec<LogLine> = ranked.into_iter().map(|(_, line)| line.clone()).collect();
+        let mut outliers: Vec<LogLine> = ranked
+            .into_iter()
+            .map(|(_, _, line)| line.clone())
+            .collect();
         outliers.sort_by_key(|l| l.line_number);
         outliers
     }
@@ -4320,5 +4338,21 @@ mod tests {
         );
         assert!(out.contains("HTTP 503 total 0:00:03"), "{out}");
         assert!(out.contains("HTTP 200 total 0:00:04"), "{out}");
+    }
+
+    #[test]
+    fn distinct_download_frames_beside_info_rank_below_unlabeled_diagnostic() {
+        let mut special = vec![(40, "permission denied: /cache".to_string())];
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        special.extend(deps.iter().enumerate().map(|(i, dep)| {
+            (
+                60 + i * 12,
+                format!("Downloading {dep}: 100%\rINFO Cached {dep}"),
+            )
+        }));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache"), "{out}");
     }
 }
