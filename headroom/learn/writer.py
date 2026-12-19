@@ -12,6 +12,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import replace
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -354,7 +355,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         line = 2 * (opener - rows[index])
         if line >= len(parts):
             break
-        closer = _html_block_closer(parts[line])
+        closer = _html_block_closer("".join(parts[line:]))
         if closer is not None and not bodies[index].endswith(f"\n{closer}"):
             # Close the block at the end of its own body: every line it held, a literal
             # "### " line included, stays that body's text.
@@ -373,21 +374,37 @@ def _build_section(recommendations: list[Recommendation]) -> str:
 
 # CommonMark HTML blocks that run past blank lines, and the text that ends each one
 # (comments cannot occur: sanitize_block_text escapes them).
+_HTML_TAG_BLOCK = re.compile(r" {0,3}<(pre|script|style|textarea)(?=[ \t>\r\n]|$)", re.IGNORECASE)
 _HTML_BLOCK_CLOSERS = (
-    (re.compile(r" {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE), "</{0}>"),
     (re.compile(r" {0,3}<\?"), "?>"),
     (re.compile(r" {0,3}<!\[CDATA\["), "]]>"),
     (re.compile(r" {0,3}<![A-Za-z]"), ">"),
 )
 
 
-def _html_block_closer(opener: str) -> str | None:
-    """The line that ends the raw HTML block *opener* starts, or None if none exists."""
-    for pattern, closer in _HTML_BLOCK_CLOSERS:
-        match = pattern.match(opener)
-        if match:
-            return closer.format(*(g.lower() for g in match.groups()))
-    return None
+class _EndTags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.ends: list[str] = []
+
+    def handle_endtag(self, tag: str) -> None:
+        self.ends.append(tag)
+
+
+def _html_block_closer(block: str) -> str | None:
+    """The line that ends the raw HTML block *block* starts, or None if none does.
+
+    A closing tag counts only if an HTML reader also sees it close the block: after
+    an unfinished attribute such as ``<pre class="x`` it would read the closer, and
+    every rule after it, as attribute text."""
+    match = _HTML_TAG_BLOCK.match(block)
+    if match:
+        closer = f"</{match.group(1).lower()}>"
+        reader = _EndTags()
+        reader.feed(f"{block}\n{closer}")
+        reader.close()
+        return closer if reader.ends[-1:] == [match.group(1).lower()] else None
+    return next((closer for pattern, closer in _HTML_BLOCK_CLOSERS if pattern.match(block)), None)
 
 
 def _one_line(section: str) -> str:

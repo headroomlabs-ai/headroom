@@ -1990,6 +1990,22 @@ def test_html_repair_closes_the_block_inside_its_own_body(tmp_path):
         assert [r.section for r in prior] == ["Output", "Testing"]
 
 
+def test_html_repair_escapes_an_opener_an_html_reader_could_not_close(tmp_path):
+    """An unfinished attribute quote would swallow an appended </pre> and every later
+    rule in an HTML preview, so that opener is escaped instead."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output", '<pre class="sample\nSample output'),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert '### Output\n&lt;pre class="sample\nSample output\n' in text
+        assert "</pre>" not in text
+        assert [r.section for r in _parse_prior_recommendations(text)] == ["Output", "Testing"]
+
+
 def test_a_multiline_title_becomes_one_heading_line(tmp_path):
     """A title split across lines cannot leave a continuation that opens raw HTML."""
     context_file = tmp_path / "CLAUDE.local.md"
