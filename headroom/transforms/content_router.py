@@ -2505,7 +2505,14 @@ class CompressionCache:
         strategy: str,
         marker_hashes: tuple[str, ...] = (),
     ) -> None:
-        """Store a compressed result (Tier 2).  Thread-safe."""
+        """Store a compressed result (Tier 2).  Thread-safe.
+
+        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        """
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return
         with self._lock:
             self._disk_reads.pop(key, None)
             self._skip.pop(key, None)

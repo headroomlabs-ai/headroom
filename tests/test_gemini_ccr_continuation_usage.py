@@ -50,7 +50,9 @@ class _CcrHandler:
     def has_ccr_tool_calls(self, resp_json, provider) -> bool:  # noqa: ANN001
         return True
 
-    async def handle_response(self, resp_json, contents, native_fns, api_call_fn, provider):  # noqa: ANN001, ANN201
+    async def handle_response(
+        self, resp_json, contents, native_fns, api_call_fn, provider, history=None
+    ):  # noqa: ANN001, ANN201
         return {
             "candidates": [{"content": {"parts": [{"text": "resolved"}]}}],
             # The continuation turn omits real counts as JSON null.
