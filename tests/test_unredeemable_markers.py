@@ -205,7 +205,11 @@ def test_responses_declared_retrieval_the_model_cannot_call_restores_the_cut():
             "type": "allowed_tools",
             "mode": "required",
             "tools": [
-                {"type": "mcp", "server_label": "sentry", "name": "mcp__headroom__headroom_retrieve"}
+                {
+                    "type": "mcp",
+                    "server_label": "sentry",
+                    "name": "mcp__headroom__headroom_retrieve",
+                }
             ],
         },
     ]
