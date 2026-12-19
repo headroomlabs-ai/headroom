@@ -14,6 +14,10 @@ fidelity is the feature; the token saving is the easy part.
 from __future__ import annotations
 
 import copy
+import json
+import logging
+
+import pytest
 
 from headroom.proxy.gateway_responses import (
     VIEW_MARKER,
@@ -382,3 +386,398 @@ def test_a_view_that_cannot_map_back_forwards_the_original_transcript():
 
     assert "messages" not in out
     assert out["input"] == codex_body()["input"], "the original goes out untouched"
+
+
+class _ShortenToolDescriptions:
+    """A turn hook that trims every tool description (tool-search's trim tier)."""
+
+    name = savings_source = "tool_search"
+    stream_safe = True
+
+    def __init__(self) -> None:
+        self.seen: list = []
+
+    def on_request(self, ctx) -> None:
+        self.seen = list(ctx.tools or [])
+        ctx.tools = [dict(t, description="short") for t in ctx.tools or []]
+
+
+def test_codex_additional_tools_reach_the_tool_hooks_and_go_back_as_carriers(
+    make_headroom_client,
+):
+    """Codex >= 0.149 sends its tools as an ``additional_tools`` input item, not
+    top-level ``tools``. The gateway turn never lifted them, so tool hooks and
+    compaction saw no Codex tool (the LiteLLM POC: 1% saved on Codex vs 24% on
+    Claude Code). The provider must still get the carrier, never top-level tools.
+    """
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    hook = _ShortenToolDescriptions()
+    register_turn_hook(hook)
+    body = codex_body()
+    tool = {"type": "function", "name": "wait", "description": "Waits. " * 200, "parameters": {}}
+    body["input"].insert(
+        0, {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [tool]}
+    )
+    body["gateway"] = {"can_redrive": False, "can_relay_response": False}
+
+    resp = make_headroom_client(optimize=False).post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    sent = resp.json()["body"]
+    assert [t["name"] for t in hook.seen] == ["wait"]
+    assert "tools" not in sent, "Codex declared its tools in input; keep them there"
+    carrier = sent["input"][0]
+    assert carrier["type"] == "additional_tools" and carrier["id"] == "at_1"
+    assert carrier["tools"][0]["description"] == "short"
+    assert [i["type"] for i in sent["input"]] == [i["type"] for i in body["input"]]
+    assert not any(k.startswith("_headroom") for k in sent)
+
+
+def test_a_responses_redrive_keeps_reloaded_tools_in_the_carrier():
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=body,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+    )
+    step = Step(kind="redrive", messages=None, tools=[{"name": "a"}, {"name": "headroom_retrieve"}])
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert "tools" not in sent
+    assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "headroom_retrieve"]
+
+
+_SEARCH_CALL = {
+    "type": "function_call",
+    "id": "fc_9",
+    "call_id": "call_search",
+    "name": "tool_search",
+    "arguments": '{"query": "wait"}',
+}
+_REASONING = {"type": "reasoning", "id": "rs_9", "summary": [], "encrypted_content": ENCRYPTED}
+_RESULT = "Loaded tools: wait."
+
+
+@pytest.mark.parametrize("shape", ["native", "chat"])
+def test_a_codex_redrive_carries_the_tool_exchange_a_hook_appended(shape: str):
+    """A re-drive hook reloads tools and appends the model's search call and its
+    result. The provider must get both, in Responses shape after the original
+    transcript (with the hook's edits), plus the reloaded carrier -- not the
+    original input alone."""
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+    original_len = len(body["input"])
+    view = build_view(body).messages
+    if shape == "native":  # what the CCR continuation appends
+        appended = [
+            _REASONING,
+            _SEARCH_CALL,
+            {"type": "function_call_output", "call_id": "call_search", "output": _RESULT},
+        ]
+    else:  # what a chat-shaped re-drive hook appends
+        appended = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_search",
+                        "type": "function",
+                        "function": {"name": "tool_search", "arguments": '{"query": "wait"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_search", "content": _RESULT},
+        ]
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=body,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+        view_len=len(view),
+    )
+    edited = [dict(view[1], content="EDITED"), *view[2:]]
+    step = Step(
+        kind="redrive",
+        messages=[view[0], *edited, *appended],
+        tools=[{"name": "a"}, {"name": "wait"}],
+    )
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert "messages" not in sent and "tools" not in sent
+    assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "wait"]
+    assert sent["input"][1]["content"][0]["text"] == "EDITED"
+    tail = sent["input"][original_len:]
+    calls = [i for i in tail if i.get("type") == "function_call"]
+    outputs = [i for i in tail if i.get("type") == "function_call_output"]
+    assert [(c["call_id"], c["name"], c["arguments"]) for c in calls] == [
+        ("call_search", "tool_search", '{"query": "wait"}')
+    ]
+    assert [(o["call_id"], o["output"]) for o in outputs] == [("call_search", _RESULT)]
+    assert tail.index(calls[0]) < tail.index(outputs[0])
+    if shape == "native":
+        assert tail == appended, "provider items go back exactly as the provider sent them"
+    assert body["input"][1]["content"][0]["text"] == "project instructions", "turn body untouched"
+
+
+def test_a_shaped_redrive_maps_the_prefix_and_keeps_the_appended_exchange():
+    """Shaping added an instructions slot the hook's view lacks; with an appended
+    exchange the view is longer than either layout, so the prefix must still be
+    mapped against the pre-shaping layout."""
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    del body["instructions"]
+    view = build_view(body).messages
+    shaped = dict(body, instructions="STEER")
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=shaped,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+        steering_block="STEER",
+        view_len=len(view),
+    )
+    output = {"type": "function_call_output", "call_id": "call_search", "output": _RESULT}
+    step = Step(
+        kind="redrive",
+        messages=[dict(view[0], content="EDITED"), *view[1:], _SEARCH_CALL, output],
+        tools=None,
+    )
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert sent["instructions"] == "STEER"
+    assert sent["input"][0]["content"][0]["text"] == "EDITED"
+    assert sent["input"][-2:] == [_SEARCH_CALL, output]
+
+
+def test_a_redrive_with_the_lift_off_adds_hook_tools_to_the_carrier(monkeypatch):
+    from headroom.proxy.gateway_responses import set_responses_tools
+
+    monkeypatch.setenv("HEADROOM_CODEX_ADDITIONAL_TOOLS_LIFT", "0")
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+
+    set_responses_tools(body, [{"name": "headroom_retrieve"}])
+
+    assert "tools" not in body
+    assert [t["name"] for t in body["input"][0]["tools"]] == ["a", "headroom_retrieve"]
+
+
+def test_a_codex_reread_gets_no_dedup_pointer_into_view_messages(make_headroom_client, monkeypatch):
+    """`[↑NL same as msg M]` numbers Headroom's view messages. In the LiteLLM
+    POC the second read of a file became `same as msg 10` while input item 10
+    was an empty reasoning item (the read was item 9) and nothing numbers
+    Responses items, so the model could not follow it to the file."""
+    monkeypatch.setenv("HEADROOM_DEDUPE", "1")
+    client = make_headroom_client()
+    source = "\n".join(f"def handler_{i}(value):\n    return value * {i}" for i in range(200))
+    items: list[dict] = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix it."}]}
+    ]
+    for n in (1, 2):
+        items.append(
+            {"type": "reasoning", "id": f"rs_{n}", "summary": [], "encrypted_content": ENCRYPTED}
+        )
+        items.append(
+            {
+                "type": "custom_tool_call",
+                "call_id": f"call_{n}",
+                "name": "exec",
+                "input": 'const r = await tools.exec_command({cmd:"cat app.py"});',
+            }
+        )
+        items.append(
+            {
+                "type": "custom_tool_call_output",
+                "call_id": f"call_{n}",
+                "output": [{"type": "input_text", "text": source}],
+            }
+        )
+    body = {
+        "model": "gpt-5-codex",
+        "input": items,
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+
+    resp = client.post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    assert "same as msg" not in json.dumps(resp.json()["body"])
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_a_plain_string_input_goes_through_without_a_map_back_warning(make_headroom_client):
+    """Every short Responses request (`input` a plain string, or a turn with
+    nothing to shorten) logged "view did not map back": `apply_view` reports
+    "nothing changed" and "misaligned" the same way."""
+    client = make_headroom_client()
+    records = _Records()
+    gateway_log = logging.getLogger("headroom.proxy.gateway_turn")
+    gateway_log.addHandler(records)  # after startup: the proxy reconfigures logging
+    try:
+        resp = client.post(
+            "/v1/compress",
+            json={
+                "model": "gpt-5-codex",
+                "input": "Reply with the single word OK.",
+                "gateway": {"can_redrive": False, "can_relay_response": False},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["body"]["input"] == "Reply with the single word OK."
+        assert resp.json()["wire_shape"] == "openai_responses"
+        assert not [m for m in records.messages if "map back" in m]
+
+        # A view that really does not line up still says so.
+        body = codex_body()
+        body["messages"] = build_view(body).messages
+        mark_view(body)
+        build_provider_body(body, body["messages"][:-1], None)
+        assert [m for m in records.messages if "map back" in m]
+    finally:
+        gateway_log.removeHandler(records)
+
+
+class _CondenseFromTurnTwo:
+    """A hook whose answer changes between turns, as skill-search's listing
+    condense did on a cold model: turn 1 leaves the developer message as
+    written, later turns shorten it."""
+
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def __init__(self) -> None:
+        self.turns = 0
+
+    def on_request(self, ctx) -> None:
+        self.turns += 1
+        if self.turns == 1:
+            return
+        out = []
+        for item in ctx.messages:
+            if item.get("role") in ("developer", "system") and "skills" in json.dumps(item):
+                item = {**item, "content": "skills: short"}
+            out.append(item)
+        ctx.messages = out
+
+
+class _CondenseInPlaceFromTurnTwo(_CondenseFromTurnTwo):
+    """The same rewrite, replacing the slot in the list it was handed."""
+
+    def on_request(self, ctx) -> None:
+        self.turns += 1
+        if self.turns == 1:
+            return
+        for i, item in enumerate(ctx.messages):
+            if item.get("role") in ("developer", "system") and "skills" in json.dumps(item):
+                ctx.messages[i] = {**item, "content": "skills: short"}
+
+
+@pytest.mark.parametrize("hook", [_CondenseFromTurnTwo, _CondenseInPlaceFromTurnTwo])
+def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(make_headroom_client, hook):
+    """Codex via LiteLLM: on turn 2 a hook rewrote turn 1's developer message
+    (the skill listing), so OpenAI's prompt cache missed from item 1 on in 16
+    of 20 bench trials. On a session turn, every item the caller already sent
+    must go out byte-identical, and prompt_cache_key is kept."""
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    register_turn_hook(hook())
+    client = make_headroom_client(optimize=False)
+    listing = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "<skills_instructions> " + "skills " * 80}],
+    }
+    turn1 = codex_body()
+    turn1["input"].insert(1, listing)
+    turn1["prompt_cache_key"] = "thread-1"
+    turn1["config"] = {"session_id": "thread-1"}
+    turn1["gateway"] = {"can_redrive": False, "can_relay_response": False}
+
+    first = client.post("/v1/compress", json=turn1)
+    assert first.status_code == 200, first.text
+    sent1 = first.json()["body"]
+
+    turn2 = copy.deepcopy(turn1)
+    turn2["input"].append(
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}
+    )
+    second = client.post("/v1/compress", json=turn2)
+    assert second.status_code == 200, second.text
+    sent2 = second.json()["body"]
+
+    assert sent2["prompt_cache_key"] == "thread-1"
+    assert sent2["input"][: len(sent1["input"])] == sent1["input"]
+
+
+class _TagListing:
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def on_request(self, ctx) -> None:
+        ctx.tags["skill_listing"] = "as_written_pinned"
+
+
+def test_stats_count_conversations_pinned_as_written(make_headroom_client):
+    """A conversation whose first request missed the condense wait keeps its
+    text as written; /stats/savings must show how many did."""
+    from headroom.proxy.condense_outcomes import get_condense_outcomes
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    get_condense_outcomes().reset()
+    register_turn_hook(_TagListing())
+    client = make_headroom_client(optimize=False)
+    body = codex_body()
+    body["config"] = {"session_id": "thread-9"}
+    body["gateway"] = {"can_redrive": False, "can_relay_response": False}
+    for _ in range(2):
+        assert client.post("/v1/compress", json=body).status_code == 200
+
+    counts = client.get("/stats/savings").json()["condense_since_start"]["skill_listing"]
+    assert counts == {
+        "requests": {"as_written_pinned": 2},
+        "conversations": {"as_written_pinned": 1},
+    }

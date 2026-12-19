@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -73,6 +74,19 @@ redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1
 """
 
+# Delete the turn lock KEYS[1] only while it still holds this replica's token
+# ARGV[1]: after it expired, another replica may hold it.
+_UNLOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+#: A turn lock expires on its own after at least this (longer when the caller
+#: holds turns longer), so a replica that dies mid-turn blocks its session
+#: for no more than that.
+LOCK_TTL_MS = 30_000
+_LOCK_POLL_SECONDS = 0.05
+
 _FAILED = object()
 
 
@@ -82,8 +96,14 @@ class SharedSessions:
     def __init__(self, client: Any) -> None:
         self._client = client
         self._cas = client.register_script(_CAS)
+        self._unlock = client.register_script(_UNLOCK)
         self._guard = Guard("compress sessions", "compress_session")
         self._prefix = f"{key_prefix()}:session:"
+
+    @property
+    def client(self) -> Any:
+        """The Redis client, for other state kept on the same store."""
+        return self._client
 
     def close(self) -> None:
         """Close the shared session store and unregister its guard."""
@@ -95,6 +115,43 @@ class SharedSessions:
                 client.close()
             except Exception:
                 pass
+
+    def lock(self, key: str, wait_seconds: float, hold_seconds: float) -> str:
+        """Take the session's turn lock, shared by every replica, waiting up to
+        ``wait_seconds`` for another replica's turn to finish. It expires after
+        ``hold_seconds`` (30 s at least): the longest a turn may run.
+
+        Returns the token :meth:`unlock` needs, or ``""`` when Redis is
+        unavailable: the turn then runs under the in-process lock alone.
+        Raises :class:`TimeoutError` when another replica still holds it."""
+        lock_key = self._lock_key(key)
+        token = uuid.uuid4().hex
+        ttl_ms = max(LOCK_TTL_MS, int(hold_seconds * 1000))
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            taken = self._guard.call(
+                "lock",
+                lambda: self._client.set(lock_key, token, nx=True, px=ttl_ms),
+                _FAILED,
+            )
+            if taken is _FAILED:
+                return ""
+            if taken:
+                return token
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"another replica is running a turn of this session ({lock_key}); "
+                    "retry the turn"
+                )
+            time.sleep(_LOCK_POLL_SECONDS)
+
+    def unlock(self, key: str, token: str) -> None:
+        """Release the turn lock :meth:`lock` returned ``token`` for, unless it
+        expired and another replica took it since."""
+        if token:
+            self._guard.call(
+                "lock", lambda: self._unlock(keys=[self._lock_key(key)], args=[token]), None
+            )
 
     def fetch(
         self, store: SessionTrackerStore, key: str, local: PrefixCacheTracker | None
@@ -244,6 +301,9 @@ class SharedSessions:
         # Cluster allows only within one slot.
         base = f"{self._prefix}{{{hashlib.blake2b(key.encode(), digest_size=16).hexdigest()}}}"
         return f"{base}:meta", f"{base}:msgs"
+
+    def _lock_key(self, key: str) -> str:
+        return self._keys(key)[0].removesuffix(":meta") + ":lock"
 
     @staticmethod
     def _held(

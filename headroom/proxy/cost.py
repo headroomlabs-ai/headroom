@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -124,6 +125,8 @@ class CostEntry(NamedTuple):
     timestamp: datetime
     cost_usd: float
     basis: str
+    #: The request the cost belongs to, so a late usage relay can settle it.
+    ref: str | None = None
 
 
 # Provider-specific cache discount multipliers (what fraction of input price).
@@ -928,6 +931,9 @@ class CostTracker:
         estimated_basis_policy: str = DEFAULT_POLICY,
     ):
         self.budget_limit_usd = budget_limit_usd
+        #: Names this ledger, so a late gateway relay settles an estimate only
+        #: on the replica (ledger) that booked it.
+        self.ledger_id = uuid.uuid4().hex
         self.budget_period = budget_period
         # What estimated-basis spend does to enforcement. Normalized here so a
         # bad value degrades to the default instead of quietly disabling the
@@ -1134,8 +1140,21 @@ class CostTracker:
         provider: str | None = None,
         replayed_saved: int = 0,
         local_tokens: int = 0,
+        count_request: bool = True,
+        budget_ref: str | None = None,
+        book_cost: bool = True,
+        tier_prompt_tokens: int = 0,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
+
+        ``count_request=False`` books tokens that belong to a request already
+        counted (a late gateway usage relay): cost, no extra request.
+        ``budget_ref`` labels the request's budget entry (its request id) for
+        :meth:`settle_estimate`; ``book_cost=False`` books tokens only, leaving
+        the budget to a :meth:`settle_estimate` call. ``tier_prompt_tokens``:
+        the provider's whole prompt when the counts booked here are only part
+        of it (a late relay's net volume), so the long-context tier follows
+        what the provider billed.
 
         Args:
             model: Model name.
@@ -1207,7 +1226,7 @@ class CostTracker:
         billed_prompt = max(0, cache_read_tokens) + write_eff + max(0, uncached_tokens)
         threshold = _long_context_threshold(model)
         # Spend is billed by the provider's tier, set by its own count.
-        billed_forwarded = max(billed_prompt, tokens_sent)
+        billed_forwarded = max(billed_prompt, tokens_sent, tier_prompt_tokens)
         long_context = billed_forwarded > threshold
         # Removed tokens are valued at the larger of that and Headroom's local
         # count, as the savings tracker does, so the session summary and
@@ -1313,12 +1332,16 @@ class CostTracker:
             self._provider_tokens_sent_by_model[key] = (
                 self._provider_tokens_sent_by_model.get(key, 0) + tokens_sent
             )
-            self._provider_requests_by_model[key] = self._provider_requests_by_model.get(key, 0) + 1
+            if count_request:
+                self._provider_requests_by_model[key] = (
+                    self._provider_requests_by_model.get(key, 0) + 1
+                )
         okey = (key, long_context)
         self._output_tokens_by_tier[okey] = self._output_tokens_by_tier.get(okey, 0) + max(
             0, output_tokens
         )
-        self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
+        if count_request:
+            self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
         self._api_cache_read_by_model[key] = (
             self._api_cache_read_by_model.get(key, 0) + cache_read_tokens
         )
@@ -1373,25 +1396,149 @@ class CostTracker:
         # ``uncached_tokens``. Adding it to the total would double-count the
         # prompt, and charging it at the write premium would invent a cost OpenAI
         # does not have — so it is excluded from both.
-        effective_cache_write = write_eff
+        if not book_cost:
+            return
+        entry = self._cost_entry(
+            model,
+            tokens_sent,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=write_eff,
+            uncached_tokens=uncached_tokens,
+            output_tokens=output_tokens,
+            ref=budget_ref,
+            # A provider-reported zero prompt is a measurement too: only the
+            # output was billed, so there is no prompt left to estimate.
+            measured=bool(
+                uncached_tokens
+                or cache_read_tokens
+                or cache_write_tokens
+                or (provider_reported and tokens_sent == 0)
+            ),
+        )
+        if entry is not None:
+            if entry.basis == COST_BASIS_ESTIMATED:
+                _warn_estimated_basis_once(key)
+            self._book_cost(entry)
+
+    def _cost_entry(
+        self,
+        model: str,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int,
+        cache_write_tokens: int,
+        uncached_tokens: int,
+        output_tokens: int,
+        ref: str | None,
+        measured: bool,
+    ) -> CostEntry | None:
+        """The budget entry for one request; ``cache_write_tokens`` must
+        already exclude an inferred write (see :meth:`record_tokens`).
+        ``measured``: the provider reported a usage breakdown; without one,
+        ``tokens_sent`` stands in for the prompt and the entry is estimated."""
         basis = COST_BASIS_MEASURED
-        input_tokens = uncached_tokens + cache_read_tokens + effective_cache_write
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
+        input_tokens = uncached_tokens + cache_read_tokens + cache_write_tokens
+        if not measured:
             input_tokens = tokens_sent
             basis = COST_BASIS_ESTIMATED
-            _warn_estimated_basis_once(key)
         cost = self.estimate_cost(
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=effective_cache_write,
+            cache_write_tokens=cache_write_tokens,
         )
-        if cost is not None:
-            entry = CostEntry(datetime.now(), cost, basis)
-            self._costs.append(entry)
-            self._record_budget_cost(entry)
-            self._prune_old_costs()
+        return None if cost is None else CostEntry(datetime.now(), cost, basis, ref)
+
+    def _book_cost(self, entry: CostEntry) -> None:
+        self._costs.append(entry)
+        self._record_budget_cost(entry)
+        self._prune_old_costs()
+
+    def book_beyond_estimate(
+        self,
+        model: str,
+        estimated_input_tokens: int,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        uncached_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_inferred: bool = False,
+    ) -> None:
+        """Book a late relay's spend where another ledger (or none) holds the
+        expiry's estimate of ``estimated_input_tokens``, which was priced as
+        uncached input: the provider-reported prompt's cost beyond that
+        estimate (never below zero), plus the output. Provider-reported, so
+        measured, even when only the output is left to add."""
+        write = 0 if cache_inferred else max(0, cache_write_tokens)
+        measured = bool(uncached_tokens or cache_read_tokens or cache_write_tokens)
+
+        def priced(output: int) -> float:
+            entry = self._cost_entry(
+                model,
+                tokens_sent,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=write,
+                uncached_tokens=uncached_tokens,
+                output_tokens=output,
+                ref=None,
+                measured=measured,
+            )
+            return entry.cost_usd if entry else 0.0
+
+        # One prompt size for both parts: an output rate can depend on it
+        # (long-context tiers), so the output is priced against the full prompt.
+        prompt = priced(0)
+        output = priced(output_tokens) - prompt
+        estimate = self.estimate_cost(
+            model=model, input_tokens=max(0, estimated_input_tokens), output_tokens=0
+        )
+        amount = max(0.0, prompt - (estimate or 0.0)) + max(0.0, output)
+        if amount > 0:
+            self._book_cost(CostEntry(datetime.now(), amount, COST_BASIS_MEASURED))
+
+    def settle_estimate(
+        self,
+        ref: str,
+        model: str,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        uncached_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_inferred: bool = False,
+    ) -> None:
+        """Replace the estimated cost booked for request ``ref`` (a gateway turn
+        that expired before its usage arrived) with the cost of the usage the
+        provider reported, so the budget holds the bill, not the estimate."""
+        self._costs = deque(
+            (e for e in self._costs if not (e.ref == ref and e.basis == COST_BASIS_ESTIMATED)),
+            maxlen=self._costs.maxlen,
+        )
+        kept: deque[CostEntry] = deque()
+        for entry in self._budget_costs:
+            if entry.ref == ref and entry.basis == COST_BASIS_ESTIMATED:
+                self._subtract_budget_cost(entry)
+            else:
+                kept.append(entry)
+        self._budget_costs = kept
+        settled = self._cost_entry(
+            model,
+            tokens_sent,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=0 if cache_inferred else max(0, cache_write_tokens),
+            uncached_tokens=uncached_tokens,
+            output_tokens=output_tokens,
+            ref=ref,
+            # Called only when the relay reported an input count: an explicit
+            # zero is a measurement too.
+            measured=True,
+        )
+        if settled is not None:
+            self._book_cost(settled)
 
     def _period_cutoff(self, now: datetime | None = None) -> datetime:
         """Start of the current budget period."""

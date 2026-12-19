@@ -103,6 +103,19 @@ class TurnContext:
     # Keys compare within one endpoint: the same session header gives a
     # different key on /v1/messages and /v1/responses.
     conversation: str | None = None
+    # Names of hooks that asked, in ``on_request``, to see this turn's response
+    # (see :meth:`request_redrive`). Read by the gateway contract to decide
+    # whether the turn carries the ``redrive`` obligation.
+    redrive_requests: set[str] = field(default_factory=set)
+
+    def request_redrive(self, hook_name: str) -> None:
+        """Ask for this turn's response half: ``hook_name`` changed the request
+        in a way its ``on_response`` may need to re-drive. Pass the hook's
+        ``name``, or its class name if the hook has no ``name``.
+
+        Only consulted for hooks that set ``declares_redrive = True``; a hook
+        without it is assumed to need every turn's response, as before."""
+        self.redrive_requests.add(hook_name)
 
     def record_savings(
         self,
@@ -161,6 +174,11 @@ class TurnHook(Protocol):
     # re-drive in ``on_response`` leave it unset and run buffered-only. Absent ⇒
     # False (conservative). See :func:`run_request_hooks`.
     stream_safe: bool
+
+    # Optional: set True if this hook calls ``ctx.request_redrive(self.name)`` in
+    # ``on_request`` on exactly the turns its ``on_response`` may need to
+    # re-drive. Absent ⇒ False: every buffered turn is assumed to need it.
+    declares_redrive: bool
 
     # Optional: run order among registered hooks, lowest first (stable for
     # ties; absent ⇒ DEFAULT_HOOK_PRIORITY). Convention: routers 10-49 (an

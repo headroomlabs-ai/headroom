@@ -26,12 +26,14 @@ actually reports.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
+from headroom.proxy.condense_outcomes import get_condense_outcomes
 from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -101,6 +103,10 @@ class RequestOutcome:
     # no provider count (or whose optimized_tokens is already provider-scaled)
     # leaves it 0 and billing falls back to optimized_tokens, exactly as before.
     provider_input_tokens: int = 0
+    # True when the provider reported an input count, even 0. An explicit 0 is
+    # then billed as 0 instead of falling back to ``optimized_tokens``; the
+    # fallback is for a count the provider omitted.
+    provider_input_reported: bool = False
 
     # ── Cache (provider-agnostic; unused fields stay 0) ───────────────
     # Anthropic populates all five (read + write + 5m + 1h + uncached).
@@ -230,6 +236,16 @@ class RequestOutcome:
     tags: dict[str, Any] = field(default_factory=dict)
     client: str | None = None
     project: str | None = None
+    # Usage for a request already booked (a gateway relay that arrived after
+    # its turn expired): adds tokens and cost, never a request, failure or
+    # saving. See ``_book_usage_correction``.
+    usage_correction: bool = False
+    # For a usage correction: the prompt tokens its turn's expiry already
+    # booked as an estimate, so the correction counts only the rest.
+    expiry_booked_input_tokens: int = 0
+    # For a usage correction on the replica whose budget booked the expiry's
+    # estimate: that request id, so the estimate is replaced by the bill.
+    expiry_estimate_ref: str | None = None
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -481,6 +497,125 @@ def _warn_estimated_input(provider: str, model: str) -> None:
     )
 
 
+def net_of_booked_input(outcome: RequestOutcome, booked: int) -> RequestOutcome:
+    """``outcome``'s prompt tokens less ``booked``, the estimate its expiry
+    already counted, so the turn's prompt is counted once. The estimate was
+    priced as uncached input, so it is taken from the uncached share first,
+    then from cache writes, then from cache reads; the priced spend can still
+    run slightly high when the real prompt was cached. Output tokens are untouched
+    (the expiry booked none). Never negative: an estimate above the provider's
+    count stays as booked."""
+    left = max(0, booked)
+
+    def take(have: int) -> int:
+        nonlocal left
+        taken = min(have, left)
+        left -= taken
+        return have - taken
+
+    uncached = take(outcome.uncached_input_tokens)
+    writes = take(outcome.cache_write_tokens)
+    reads = take(outcome.cache_read_tokens)
+    # The 5m/1h split is a breakdown of cache_write_tokens: shrink it to match.
+    writes_taken = outcome.cache_write_tokens - writes
+    writes_5m = max(0, outcome.cache_write_5m_tokens - writes_taken)
+    writes_taken -= outcome.cache_write_5m_tokens - writes_5m
+    return dataclasses.replace(
+        outcome,
+        uncached_input_tokens=uncached,
+        cache_write_tokens=writes,
+        cache_read_tokens=reads,
+        cache_write_5m_tokens=writes_5m,
+        cache_write_1h_tokens=max(0, outcome.cache_write_1h_tokens - writes_taken),
+        provider_input_tokens=max(0, outcome.provider_input_tokens - max(0, booked)),
+    )
+
+
+async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
+    """Add a late usage relay's tokens to the totals and the cost tracker. The
+    request itself was booked when its turn expired, so no request, failure,
+    beacon, request-log or savings counter moves; a failed late call adds
+    nothing (the provider billed nothing) and only clears the estimate. The prompt the expiry estimated is
+    counted once, and in the budget the estimate is replaced by the bill."""
+    from headroom.proxy.project_context import get_current_project
+
+    cost_tracker = getattr(handler, "cost_tracker", None)
+    if relayed.status_code >= 400:
+        if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
+            # A failed call is billed nothing: the estimate goes, not to zero
+            # spend for the request (calls already billed keep their entries).
+            cost_tracker.settle_estimate(relayed.expiry_estimate_ref, relayed.model, 0)
+        return
+    outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)
+    billed = outcome.provider_input_tokens
+    record = getattr(handler.metrics, "record_usage_correction", None)
+    if record is not None:
+        await record(
+            outcome.provider,
+            model=outcome.model,
+            project=outcome.project or get_current_project(),
+            client=outcome.client,
+            input_tokens=billed,
+            output_tokens=outcome.output_tokens,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_input_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            input_provider_reported=billed > 0,
+        )
+    if cost_tracker is not None:
+        cost_tracker.record_tokens(
+            outcome.model,
+            0,
+            billed,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            output_tokens=outcome.output_tokens,
+            provider_reported=billed > 0,
+            count_request=False,
+            book_cost=False,  # the budget is booked below, from the full usage
+            tier_prompt_tokens=relayed.provider_input_tokens,
+        )
+    if cost_tracker is not None and relayed.expiry_estimate_ref is None:
+        # The estimate is in another replica's budget (or was kept): add only
+        # the spend beyond it.
+        cost_tracker.book_beyond_estimate(
+            relayed.model,
+            relayed.expiry_booked_input_tokens,
+            relayed.provider_input_tokens,
+            cache_read_tokens=relayed.cache_read_tokens,
+            cache_write_tokens=relayed.cache_write_tokens,
+            uncached_tokens=relayed.uncached_input_tokens,
+            output_tokens=relayed.output_tokens,
+            cache_inferred=relayed.cache_inferred,
+        )
+    if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
+        cost_tracker.settle_estimate(
+            relayed.expiry_estimate_ref,
+            relayed.model,
+            relayed.provider_input_tokens,
+            cache_read_tokens=relayed.cache_read_tokens,
+            cache_write_tokens=relayed.cache_write_tokens,
+            uncached_tokens=relayed.uncached_input_tokens,
+            output_tokens=relayed.output_tokens,
+            cache_inferred=relayed.cache_inferred,
+        )
+    logger.info(
+        "event=usage_correction request_id=%s provider=%s model=%s in=%d out=%d",
+        log_token(outcome.request_id),
+        log_token(outcome.provider),
+        log_token(outcome.model),
+        billed,
+        outcome.output_tokens,
+    )
+
+
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     """Single funnel for per-request bookkeeping. The contract.
 
@@ -538,6 +673,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
 
         outcome = dataclasses.replace(outcome, provider="copilot")
 
+    if outcome.usage_correction:
+        await _book_usage_correction(handler, outcome)
+        return
+
     # 0. Anonymous session beacon. Opt-in and a no-op unless HEADROOM_TELEMETRY
     #    is explicitly on, in which case it folds this outcome into an in-memory
     #    per-session aggregate and POSTs one content-free event when the session
@@ -588,6 +727,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         else:
             await handler.metrics.record_failed(provider=outcome.provider)
         return
+
+    # How plugin condensing went (skill listing, tool descriptions): counted
+    # per request and per conversation for /stats and /stats/savings.
+    get_condense_outcomes().record(outcome.conversation_key, outcome.tags)
 
     # Output-shaping savings ledger (counterfactual estimator). The shaper
     # tags each request's (arm, stratum) onto ``transforms_applied``; feed the
@@ -731,8 +874,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #
     # Deliberately NOT used for any delta: differencing this against
     # ``original_tokens`` mixes tokenizer scales. See the field docs.
-    billed_input_tokens = outcome.provider_input_tokens or outcome.optimized_tokens
-    input_provider_reported = outcome.provider_input_tokens > 0
+    input_provider_reported = outcome.provider_input_tokens > 0 or outcome.provider_input_reported
+    billed_input_tokens = (
+        outcome.provider_input_tokens if input_provider_reported else outcome.optimized_tokens
+    )
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
@@ -797,6 +942,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # The savings tier follows the local count too, as it does for
             # metrics.record_request; spend stays on the billed count above.
             local_tokens=outcome.optimized_tokens,
+            budget_ref=outcome.request_id,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
