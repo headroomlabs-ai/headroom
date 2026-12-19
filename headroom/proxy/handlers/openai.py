@@ -43,6 +43,7 @@ from headroom.proxy.helpers import (
     refuse_if_over_budget,
     resolve_context_limit,
     sanitize_forwarded_response_headers,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
@@ -2342,6 +2343,10 @@ class OpenAIHandlerMixin:
         return _openai_responses_result_with_cache_hit(result)
 
     def _store_openai_responses_cached_unit(self, key: str, result: Any) -> None:
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return  # HEADROOM_STATE=none: the result holds the unit's text
         lock, cache = self._openai_responses_unit_cache()
         with lock:
             cache[key] = result
@@ -6082,8 +6087,8 @@ class OpenAIHandlerMixin:
                     logger.warning(
                         f"[{request_id}] UPSTREAM_ERROR "
                         f"status={response.status_code} "
-                        f"error_type={err_type} "
-                        f"error_msg={err_msg!r} "
+                        f"error_type={upstream_text_for_log(str(err_type))} "
+                        f"error_msg={upstream_text_for_log(repr(err_msg))} "
                         f"model={safe_id(model)} "
                         f"compressed={'yes' if transforms_applied else 'no'} "
                         f"transforms={transforms_applied} "
@@ -11042,7 +11047,9 @@ class OpenAIHandlerMixin:
                     if resp_body:
                         from headroom.proxy.helpers import safe_decode_for_logging
 
-                        _ws_detail += f" | {safe_decode_for_logging(resp_body, max_bytes=300)}"
+                        _ws_detail += " | " + upstream_text_for_log(
+                            safe_decode_for_logging(resp_body, max_bytes=300)
+                        )
                 logger.warning(
                     f"[{request_id}] WS upstream failed ({_ws_detail}), "
                     f"falling back to HTTP POST streaming"
@@ -11243,8 +11250,8 @@ class OpenAIHandlerMixin:
                         if body_bytes:
                             from headroom.proxy.helpers import safe_decode_for_logging
 
-                            error_detail += (
-                                f" | body: {safe_decode_for_logging(body_bytes, max_bytes=500)}"
+                            error_detail += " | body: " + upstream_text_for_log(
+                                safe_decode_for_logging(body_bytes, max_bytes=500)
                             )
                     except Exception:
                         pass
@@ -11472,7 +11479,7 @@ class OpenAIHandlerMixin:
                             error_text = safe_decode_for_logging(error_body)
                             logger.error(
                                 f"[{request_id}] WS→HTTP fallback got {response.status_code}: "
-                                f"{error_text[:500]}"
+                                f"{upstream_text_for_log(error_text[:500])}"
                             )
                             # Send error as WS message so client sees it
                             error_event = {
@@ -12671,6 +12678,19 @@ class OpenAIHandlerMixin:
                     tracker = current
         if tracker is None:
             return self._compress_usage_unknown_session(session_id)
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            # HEADROOM_STATE=none keeps no transcript to apply usage against;
+            # the session is live, so say "not applied" rather than 404.
+            return JSONResponse(
+                {
+                    "session_id": session_id,
+                    "frozen_message_count": tracker.get_frozen_message_count(),
+                    "applied": False,
+                    "reason": "no_transcript_retained",
+                }
+            )
         # No create, no LRU bump: the cache is only needed for its turn lock.
         comp_cache = self._peek_compression_cache(_session_key)
 

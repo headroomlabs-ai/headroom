@@ -186,6 +186,10 @@ def _cache_get(key: str) -> tuple[dict[str, Any], int, int] | None:
 
 
 def _cache_put(key: str, compacted: dict[str, Any], before: int, after: int) -> None:
+    from headroom.paths import retains_content
+
+    if not retains_content():
+        return  # HEADROOM_STATE=none: schemas are request content
     with _cache_lock:
         if len(_compaction_cache) >= _CACHE_MAX_ENTRIES:
             # Evict oldest entry (first key).
