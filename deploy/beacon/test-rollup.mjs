@@ -445,6 +445,15 @@ if (dir) {
     { role: 'main', conversations: 1, started_alongside: 0, joined_midway: 0, ...usage,
       start_tokens: [0, 0, 0, 0, 1, 0, 0, 0], start_tokens_sum: 43000, calls: [0, 1, 0, 0, 0, 0] },
   ];
+  full.images = {
+    requests: 1, new: 2, max_per_request: 2,
+    by_kind: [{ media: 'png', source: 'base64', origin: 'message', n: 2, bytes: 4096 }],
+    hist: {
+      bytes: { edges: [16384, 65536], counts: [2, 0, 0] },
+      long_side_px: { edges: [256, 512], counts: [0, 2, 0] },
+    },
+    compression: [{ technique: 'downscale', n: 1 }],
+  };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
@@ -494,6 +503,7 @@ if (dir) {
   injected.conversations.by_role[0].agent_id = 'a625b241250efafc5'; // an id the client must never send
   injected.conversations.by_role[1].role = 'code-reviewer';        // an agent type, not a role
   injected.install.age_days = 'twelve';
+  injected.images.hist.synthetic = { edges: [1], counts: [1] }; // unknown histogram
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);

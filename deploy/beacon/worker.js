@@ -119,6 +119,10 @@ const ALLOWED_KEYS = [
   // opening size and call count as histograms. Counts only: the ids that group
   // requests into a conversation never leave the client.
   'conversations',
+  // Images through the proxy: for each image a turn added, its type, source kind, origin (message or tool result), byte
+  // size and pixel-size buckets, plus the image-compression technique used. Facts only --
+  // no pixels, hashes or URLs. See headroom/telemetry/images.py.
+  'images',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -233,6 +237,21 @@ const NESTED = {
     untracked_turns: 'num',
     unkeyed_turns: 'num',
     truncated: 'bool',
+  },
+  images: {
+    ...nums('requests', 'new', 'max_per_request'),
+    by_kind: [{
+      media: /^(?:png|jpeg|gif|webp|other)$/,
+      source: /^(?:base64|url|file|other)$/,
+      origin: /^(?:message|tool_result)$/,
+      ...nums('n', 'bytes'),
+    }],
+    // Named, not mapOf: these two are the only histograms the client sends.
+    hist: {
+      bytes: { edges: ['num'], counts: ['num'] },
+      long_side_px: { edges: ['num'], counts: ['num'] },
+    },
+    compression: [{ technique: SLUG, n: 'num' }],
   },
 };
 

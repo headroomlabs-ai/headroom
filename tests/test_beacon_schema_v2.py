@@ -92,6 +92,7 @@ V2_TOP = {
     "credentials",
     "install",
     "conversations",
+    "images",
 }
 
 
@@ -145,6 +146,7 @@ def _clean_staging():
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
     S._staged_credentials.clear()
+    S._staged_images.clear()
     yield
     S._staged_strategies.clear()
     S._staged_stacks.clear()
@@ -152,6 +154,7 @@ def _clean_staging():
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
     S._staged_credentials.clear()
+    S._staged_images.clear()
 
 
 @pytest.fixture
@@ -929,6 +932,16 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
         for i in range(S.MAX_CREDENTIAL_ROWS)
     ]
+    # The images section cannot be shed either: every (media, source, origin)
+    # row of its closed vocabulary, and a full compression table.
+    images = S._ImageTally()
+    for media in ("png", "jpeg", "gif", "webp", "other"):
+        for source in ("base64", "url", "file", "other"):
+            for origin in ("message", "tool_result"):
+                images.kinds[(media, source, origin)] = [987_654_321, 987_654_321_987]
+    for index in range(S.MAX_STRATEGIES):
+        images.add_compression(f"technique_{index}", 987_654_321)
+    payload["images"] = images.payload()
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
     assert len(sent) <= 64 * 1024, f"sent {len(sent):,} B, over the 64KB receiver cap"

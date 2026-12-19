@@ -18,7 +18,7 @@ import ssl
 import threading
 import time
 import uuid
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime
@@ -36,6 +36,7 @@ from headroom.proxy.helpers import (
     RequestBodyTooLarge,
     _headroom_bypass_enabled,
     _path_for_log,
+    apply_openai_api_key_fallback,
     extract_tags,
     gateway_kompress_setting,
     invalid_request_body_message,
@@ -166,6 +167,11 @@ from headroom.proxy.token_counting import gemini_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog_timeout
 
 logger = logging.getLogger("headroom.proxy")
+
+# A valid Responses WebSocket stream_id (OpenAI websocket-mode guide).
+_WS_STREAM_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+# The queue for creates whose stream_id upstream refuses; no valid id matches.
+_WS_MALFORMED_LANE = "<malformed stream_id>"
 
 # POST sub-paths a passthrough forwards that the provider bills; GET and
 # metadata calls are not listed, so they keep working once the budget is spent.
@@ -3958,6 +3964,10 @@ class OpenAIHandlerMixin:
             )
         model = body.get("model", "unknown")
         messages = body.get("messages", [])
+        from headroom.telemetry.session import record_images
+
+        # Before the soft-limit passthrough below, which skips the image stage.
+        record_images(messages, request_id)
         custom_upstream_base_url = await _resolve_openai_upstream_base_async(request.headers)
         upstream_base_url = self._openai_upstream_from(request, custom_upstream_base_url)
         # Ghost text and next edits: CAPI does not serve these models. A
@@ -4101,6 +4111,7 @@ class OpenAIHandlerMixin:
                 upstream_base_url,
                 endpoint_name="chat/completions",
                 provider=openai_chat_outcome_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=passthrough_model,
                 _start_time=start_time,
@@ -4164,6 +4175,7 @@ class OpenAIHandlerMixin:
         # as CompressionDecision + MemoryDecision; locks bypass-respect
         # in tests so a future site can't drift.
         from headroom.proxy.image_compression_decision import ImageCompressionDecision
+        from headroom.telemetry.session import record_image_compression
 
         _image_decision = ImageCompressionDecision.decide(
             headers=request.headers, config=self.config, messages=messages
@@ -4186,6 +4198,7 @@ class OpenAIHandlerMixin:
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
                     if image_result is not None:
+                        record_image_compression(image_result["technique"], request_id)
                         logger.info(
                             f"[{request_id}] Image: {image_result['technique']} "
                             f"({image_result['savings_percent']:.0f}% saved, "
@@ -5960,6 +5973,12 @@ class OpenAIHandlerMixin:
                 # a non-streaming one instead of through a second copy.
                 nonlocal headers, buffered_chat_continuation_status
                 headers = await apply_copilot_api_auth(headers, url=url)
+                headers = apply_openai_api_key_fallback(
+                    headers,
+                    upstream_url=upstream_base_url,
+                    config=self.config,
+                    request_id=request_id,
+                )
                 response = await self._retry_request("POST", url, headers, body)
 
                 # Turn hooks: a registered extension may re-drive this turn
@@ -6762,6 +6781,9 @@ class OpenAIHandlerMixin:
             body_mutation_tracker.mark_mutated("responses_web_search_history")
         input_data = body.get("input", "")
         instructions = body.get("instructions")
+        from headroom.telemetry.session import record_images
+
+        record_images(input_data, request_id)
 
         messages: list[dict[str, Any]] = []
         if instructions:
@@ -6907,6 +6929,7 @@ class OpenAIHandlerMixin:
                 openai_upstream_base_url,
                 endpoint_name="responses",
                 provider=passthrough_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=model if isinstance(model, str) else "unknown",
                 _start_time=start_time,
@@ -7625,6 +7648,12 @@ class OpenAIHandlerMixin:
                 async def _buffered_ccr_operation():
                     nonlocal headers
                     headers = await apply_copilot_api_auth(headers, url=url)
+                    headers = apply_openai_api_key_fallback(
+                        headers,
+                        upstream_url=url,
+                        config=self.config,
+                        request_id=request_id,
+                    )
                     response = await self._retry_request(
                         "POST",
                         url,
@@ -9434,7 +9463,118 @@ class OpenAIHandlerMixin:
                     logger.warning(f"[{request_id}] WS Memory injection failed: {e!r}")
                     return frame_raw
 
+            from headroom.telemetry.session import record_images, settle_image_turn
+
+            # Each response.create stages its images under its own key, since
+            # the turns' outcomes share this connection's id. Upstream runs
+            # each stream_id lane (None: the default lane) first-in, first-out,
+            # while different lanes run concurrently and their events
+            # interleave. So a create queues its key on its lane,
+            # response.created binds the lane's oldest key to that response,
+            # and a terminal event settles the key of the response it ends.
+            # A create whose stream_id upstream will refuse queues on
+            # _WS_MALFORMED_LANE, a name no valid stream_id can take.
+            ws_image_queued: dict[str | None, deque[str]] = {}
+            # Lane -> key of the response running on it (one at a time).
+            ws_image_running: dict[str | None, str] = {}
+            # Response id -> its lane, for events that omit stream_id.
+            ws_image_lane_of: dict[str, str | None] = {}
+
+            def _ws_lane(frame: Any) -> str | None:
+                """The stream_id a server event names, None for the default
+                lane (events only ever name valid lanes)."""
+                if isinstance(frame, dict):
+                    for holder in (frame, frame.get("response")):
+                        if isinstance(holder, dict):
+                            lane = holder.get("stream_id")
+                            if isinstance(lane, str) and lane:
+                                return lane
+                return None
+
+            def _ws_create_lane(frame: Any) -> str | None:
+                """The lane a create queues on: its stream_id, None when it
+                omits one, _WS_MALFORMED_LANE when upstream will refuse it."""
+                if isinstance(frame, dict):
+                    for holder in (frame, frame.get("response")):
+                        if isinstance(holder, dict) and holder.get("stream_id") is not None:
+                            lane = holder["stream_id"]
+                            if isinstance(lane, str) and _WS_STREAM_ID_RE.fullmatch(lane):
+                                return lane
+                            return _WS_MALFORMED_LANE
+                return None
+
+            def _ws_response_id(event: dict[str, Any]) -> str | None:
+                response = event.get("response")
+                rid = response.get("id") if isinstance(response, dict) else None
+                return rid if isinstance(rid, str) and rid else None
+
+            def _ws_dequeue(lane: str | None) -> str | None:
+                """Pop the lane's oldest queued key, dropping the lane once
+                empty so a connection's many short-lived lanes don't pile up."""
+                queue = ws_image_queued.get(lane)
+                if not queue:
+                    return None
+                key = queue.popleft()
+                if not queue:
+                    del ws_image_queued[lane]
+                return key
+
+            def _stage_ws_images(frame: Any, key: str | None = None) -> None:
+                """Queue a create's turn on its lane; `key` names a turn that
+                stages no images (a memory continuation)."""
+                staged = key is None
+                if key is None:
+                    key = f"{request_id}:turn{ws_response_create_frames}"
+                ws_image_queued.setdefault(_ws_create_lane(frame), deque()).append(key)
+                create = frame.get("response", frame) if isinstance(frame, dict) else None
+                if staged and isinstance(create, dict):
+                    record_images(create.get("input"), key)
+
+            def _ws_image_turn_started(event: dict[str, Any]) -> None:
+                lane = _ws_lane(event)
+                previous = ws_image_running.pop(lane, None)
+                if previous is not None:
+                    # A lane runs one response at a time: one that never sent a
+                    # terminal event has ended and records no outcome.
+                    settle_image_turn(previous, None)
+                key = _ws_dequeue(lane)
+                if key is not None:
+                    ws_image_running[lane] = key
+                rid = _ws_response_id(event)
+                if rid is not None:
+                    ws_image_lane_of[rid] = lane
+
+            def _ws_image_turn_ended(event: dict[str, Any]) -> str | None:
+                """The key of the turn whose response `event` ends."""
+                rid = _ws_response_id(event)
+                if rid is not None and rid in ws_image_lane_of:
+                    lane = ws_image_lane_of.pop(rid)
+                else:
+                    lane = _ws_lane(event)
+                key = ws_image_running.pop(lane, None)
+                if key is None:
+                    # Ended without response.created.
+                    key = _ws_dequeue(lane)
+                return key
+
+            def _ws_image_create_rejected(event: dict[str, Any]) -> None:
+                """An error on a lane with no running response rejected that
+                lane's oldest create: it gets no response, so drop its images."""
+                lane = _ws_lane(event)
+                error = event.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if lane is None and code == "invalid_stream_id":
+                    # Upstream cannot name the lane it refused: the refused
+                    # create is the oldest with a malformed stream_id. With
+                    # none queued, no valid lane is guessed at.
+                    lane = _WS_MALFORMED_LANE
+                if lane not in ws_image_running:
+                    key = _ws_dequeue(lane)
+                    if key is not None:
+                        settle_image_turn(key, None)
+
             if first_frame_is_create:
+                _stage_ws_images(body)
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -10201,6 +10341,7 @@ class OpenAIHandlerMixin:
                                         if isinstance(inbound_response, dict)
                                         else None
                                     )
+                                    _stage_ws_images(_inbound_frame_body)
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,
@@ -10376,6 +10517,9 @@ class OpenAIHandlerMixin:
                             response_output_items.clear()
 
                         response_started_ms: float | None = None
+                        # Image turn of the response the current terminal
+                        # event ends, settled with that response's outcome.
+                        ended_image_turn: str | None = None
                         completed_response_model = "unknown"
                         # Output of hidden memory-tool completions, waiting for
                         # the continuation's final completion: the output-savings
@@ -10400,6 +10544,8 @@ class OpenAIHandlerMixin:
                             nonlocal ws_recorded_attempted_input_tokens_total
                             nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
 
+                            if ended_image_turn is not None:
+                                settle_image_turn(ended_image_turn, request_id)
                             input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
                             output_delta = ws_output_tokens_total - ws_recorded_output_tokens_total
                             cache_read_delta = (
@@ -10648,7 +10794,9 @@ class OpenAIHandlerMixin:
                                     else "unknown"
                                 )
 
+                                ended_image_turn = None
                                 if event_type == "response.created":
+                                    _ws_image_turn_started(event)
                                     response_started_ms = time.perf_counter() * 1000.0
                                     response_memory_generation = ws_memory_generation
                                     response_memory_user_id = memory_user_id
@@ -10661,7 +10809,10 @@ class OpenAIHandlerMixin:
                                     "response.failed",
                                     "response.incomplete",
                                 }:
+                                    ended_image_turn = _ws_image_turn_ended(event)
                                     ws_memory_response_pending = False
+                                elif event_type == "error":
+                                    _ws_image_create_rejected(event)
                                 (
                                     usage_input_tokens,
                                     usage_output_tokens,
@@ -10688,6 +10839,8 @@ class OpenAIHandlerMixin:
                                     # turn, so hidden output is dropped too.
                                     transforms_applied.clear()
                                     hidden_output_tokens = 0
+                                    if ended_image_turn is not None:
+                                        settle_image_turn(ended_image_turn, None)
                                     for buffered_event in event_buffer:
                                         await websocket.send_text(buffered_event)
                                     _reset()
@@ -10847,6 +11000,11 @@ class OpenAIHandlerMixin:
                                 }
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
+                                # The continuation runs on the hidden response's
+                                # lane, so its terminal event must settle its own
+                                # turn, not a later client turn. It stages
+                                # nothing: the images went with the hidden outcome.
+                                _stage_ws_images(cont, key=f"{request_id}:continuation")
                                 await _send_upstream(
                                     _normalize_ws_response_create_for_upstream(continuation_raw)
                                 )
@@ -12992,6 +13150,7 @@ class OpenAIHandlerMixin:
         provider: str | None = None,
         *,
         verbatim: bool = False,
+        openai_key_fallback: bool = False,
         _upstream_request: httpx.Request | None = None,
         _model: str | None = None,
         _start_time: float | None = None,
@@ -13005,6 +13164,8 @@ class OpenAIHandlerMixin:
             provider: Optional provider name for stats (e.g., "openai", "anthropic", "gemini")
             verbatim: Skip the opt-in ``compress_passthrough`` Responses
                 compressor, so the body reaches the upstream unchanged.
+            openai_key_fallback: Apply the destination-scoped ``OPENAI_API_KEY``
+                fallback after Copilot auth (native OpenAI handlers only).
         """
         from fastapi.responses import Response
 
@@ -13128,6 +13289,10 @@ class OpenAIHandlerMixin:
                     headers.pop(_hk, None)
 
         headers = await apply_copilot_api_auth(headers, url=url)
+        if openai_key_fallback:
+            headers = apply_openai_api_key_fallback(
+                headers, upstream_url=url, config=getattr(self, "config", None)
+            )
         # Cloudflare bot-management challenges our HTTP/2 fingerprint on
         # ChatGPT's sensitive account endpoints (/backend-api/me,
         # /backend-api/accounts/check), returning a 403 challenge page instead
