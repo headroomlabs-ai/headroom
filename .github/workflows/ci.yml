@@ -762,7 +762,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest 'opentelemetry-api>=1.24.0'
       - name: Run native installer wrapper tests
-        run: pytest tests/test_install/test_native_installers.py -q
+        shell: pwsh
+        run: |
+          Write-Host "PowerShell $($PSVersionTable.PSVersion)"
+          if ($PSVersionTable.PSVersion.Major -ne 7) { throw "PowerShell 7 is required" }
+          $checkWindowsPowerShell = @'
+          $PSVersionTable.PSVersion.ToString()
+          [System.Text.Encoding]::Default.CodePage
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 is required'
+          }
+          '@
+          powershell.exe -NoProfile -Command $checkWindowsPowerShell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pytest tests/test_install/test_native_installers.py -q
 
   # Runtime coverage for pure-Python proxy logic on Windows, kept separate
   # from windows-native-wrapper (above), which is deliberately
