@@ -286,11 +286,15 @@ def _forward_anthropic_cut(  # noqa: ANN202
     tool_choice=None,  # noqa: ANN001
     *,
     stored: bool = False,
+    instructions_message: bool = False,
+    previous_forwarded=None,  # noqa: ANN001
     **config_kw,  # noqa: ANN003
 ):
     """Send ``messages`` through /v1/messages with the pipeline cutting the
     result in ``messages[2]`` to a marker (one the CCR store holds when
-    ``stored``); return the forwarded body."""
+    ``stored``) and, with ``instructions_message``, prepending a system
+    message of CCR instructions; ``previous_forwarded`` is the session's last
+    forwarded history. Returns the forwarded body."""
     from types import SimpleNamespace
 
     import httpx
@@ -314,6 +318,8 @@ def _forward_anthropic_cut(  # noqa: ANN202
     def cut(**kwargs):  # noqa: ANN003, ANN202
         out = copy.deepcopy(kwargs["messages"])
         out[2]["content"][0] = {**out[2]["content"][0], "content": marker}
+        if instructions_message:
+            out.insert(0, {"role": "system", "content": "Compressed Context Available"})
         return SimpleNamespace(
             messages=out,
             transforms_applied=["router:log"],
@@ -321,6 +327,12 @@ def _forward_anthropic_cut(  # noqa: ANN202
             tokens_before=1000,
             tokens_after=100,
             waste_signals=None,
+        )
+
+    if previous_forwarded is not None:
+        monkeypatch.setattr(
+            "headroom.cache.prefix_tracker.PrefixCacheTracker.get_last_forwarded_messages",
+            lambda self: copy.deepcopy(previous_forwarded),
         )
 
     captured: dict = {}
@@ -438,3 +450,38 @@ def test_anthropic_restore_keeps_client_checkpoints_beside_ccr_instructions(monk
     assert result["content"] == _LOG
     assert call.get("cache_control") == one_hour
     assert result.get("cache_control") == five_min
+
+
+def test_anthropic_restore_anchors_a_rewritten_tail_beside_ccr_instructions(monkeypatch):
+    # Last turn forwarded a 25-block user message; this turn rewrites block 16
+    # and the CCR instructions add a leading message last turn's history lacks.
+    # The re-placed breakpoint stays on the stable run (block 15), not block 24.
+    def blocks(rewritten: bool) -> list[dict]:
+        out = [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}]
+        out += [{"type": "text", "text": f"note {i}"} for i in range(1, 25)]
+        if rewritten:
+            out[16] = {"type": "text", "text": "note 16, edited"}
+        return out
+
+    head = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
+        },
+    ]
+    previous = head + [{"role": "user", "content": blocks(rewritten=False)}]
+    current = blocks(rewritten=True)
+    current[-1] = {**current[-1], "cache_control": {"type": "ephemeral"}}
+    body = _forward_anthropic_cut(
+        monkeypatch,
+        head + [{"role": "user", "content": current}],
+        tools=[{"name": "shell", "input_schema": {"type": "object"}}],
+        instructions_message=True,
+        previous_forwarded=previous,
+    )
+
+    restored = body["messages"][-1]["content"]
+    assert restored[0]["content"] == _LOG
+    marked = [i for i, block in enumerate(restored) if "cache_control" in block]
+    assert marked == [15]

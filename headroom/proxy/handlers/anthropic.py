@@ -211,6 +211,16 @@ def _build_outbound_anthropic_headers(
     )
 
 
+def _leading_system_count(messages: list[Any]) -> int:
+    """How many messages at the start are ``system`` messages Headroom added."""
+    count = 0
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "system"):
+            break
+        count += 1
+    return count
+
+
 def _normalize_omlx_upstream_path(path: str) -> str:
     """Normalize ``/omlx/...`` proxy route prefixes to the upstream Anthropic path."""
     if path.startswith("/omlx"):
@@ -3656,15 +3666,22 @@ class AnthropicHandlerMixin:
                     # The restored items carry the client's markers, not the
                     # breakpoint placed on the cut, so place them again.
                     # CCR instructions may ride in a leading system message the
-                    # client never sent; align past it so every client
-                    # checkpoint keeps its own position and TTL.
+                    # client never sent; align the client's messages and last
+                    # turn's forwarded ones past it, so every client checkpoint
+                    # keeps its own position and TTL and a rewritten tail is
+                    # compared with its own previous message.
                     aligned_client = original_client_messages
+                    aligned_previous = previous_forwarded_messages
                     extra = len(restored) - len(original_client_messages)
                     if extra > 0 and all(m.get("role") == "system" for m in restored[:extra]):
                         aligned_client = restored[:extra] + original_client_messages
+                        if aligned_previous:
+                            missing = extra - _leading_system_count(aligned_previous)
+                            if missing > 0:
+                                aligned_previous = restored[:missing] + aligned_previous
                     optimized_messages = normalize_message_cache_control(
                         restored,
-                        previous_forwarded_messages,
+                        aligned_previous,
                         client_messages=aligned_client,
                     )
                     optimized_tokens = tokenizer.count_messages(optimized_messages)
