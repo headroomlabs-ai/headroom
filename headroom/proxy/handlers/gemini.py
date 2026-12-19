@@ -999,8 +999,15 @@ class GeminiHandlerMixin:
                 inject_tool=True,
                 inject_system_instructions=ccr_inject_system_instructions,
             )
-            optimized_messages, injected_funcs, was_injected = injector.process_request(
-                optimized_messages, native_function_declarations
+            from headroom.ccr.history_index import HistoryIndex
+
+            # Off the event loop: verifying a marker the store misses indexes
+            # the whole request's history.
+            optimized_messages, injected_funcs, was_injected = await asyncio.to_thread(
+                injector.process_request,
+                optimized_messages,
+                native_function_declarations,
+                history=HistoryIndex(messages),
             )
             if was_injected:
                 retrieval_tool_injected = True
@@ -1179,6 +1186,9 @@ class GeminiHandlerMixin:
                         native_function_declarations,
                         api_call_fn,
                         provider="google",
+                        # The normalized messages hold each content's text parts
+                        # newline-joined, as compressed; the raw body holds the rest.
+                        history=[messages, json.loads(original_body_bytes)],
                     )
                     continuation_error = final_resp_json.get("_headroom_continuation_error")
                     if isinstance(continuation_error, dict):

@@ -1511,6 +1511,17 @@ def get_body_too_large_status() -> int:
     )
 
 
+def upstream_text_for_log(text: str) -> str:
+    """Upstream error text for a log line, or only its size when it may not be logged.
+
+    Below ``HEADROOM_STATE=full`` an upstream error body can echo request
+    content, so logs carry its length instead (see ``paths.logs_content``).
+    """
+    from headroom.paths import logs_content
+
+    return text if logs_content() else f"<{len(text)} chars withheld>"
+
+
 def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
     """Decode bytes to a string for **log/diagnostic display only**.
 

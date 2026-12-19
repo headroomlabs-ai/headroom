@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr_files import bind_file_session, bind_http_file_session
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
@@ -42,6 +43,7 @@ from headroom.proxy.helpers import (
     refuse_if_over_budget,
     resolve_context_limit,
     sanitize_forwarded_response_headers,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
@@ -56,7 +58,7 @@ from headroom.proxy.provider_usage import (
 from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.readiness import WARMING_LABEL as READINESS_WARMING_LABEL
 from headroom.proxy.savings import ItemMeasure, get_item_ledger, prefix_key, responses_items
-from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG
+from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, drain_scope_savings
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
@@ -2408,6 +2410,10 @@ class OpenAIHandlerMixin:
         return _openai_responses_result_with_cache_hit(result)
 
     def _store_openai_responses_cached_unit(self, key: str, result: Any) -> None:
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return  # HEADROOM_STATE=none: the result holds the unit's text
         lock, cache = self._openai_responses_unit_cache()
         with lock:
             cache[key] = result
@@ -4991,8 +4997,11 @@ class OpenAIHandlerMixin:
             injector.scan_for_markers(optimized_messages)
             # Shape-only scanning also matches markers from other context
             # tools; drop hashes this proxy never actually stored before
-            # they can drive tool injection (issue #2836).
-            injector.verify_ownership()
+            # they can drive tool injection (issue #2836). Off the event loop:
+            # a store miss indexes the whole request's history.
+            await asyncio.to_thread(
+                injector.verify_ownership, history=HistoryIndex(original_client_messages)
+            )
             if (
                 self.config.ccr_inject_system_instructions
                 and (not stream or chat_stream_retrieval_eligible)
@@ -5778,6 +5787,7 @@ class OpenAIHandlerMixin:
                                 tools,
                                 api_call_fn,
                                 provider="openai",
+                                history=original_client_messages,
                             )
                             # Turn hooks (opt-in extensions) may inspect the turn
                             # or re-drive the model before we hand back the
@@ -6184,8 +6194,8 @@ class OpenAIHandlerMixin:
                     logger.warning(
                         f"[{request_id}] UPSTREAM_ERROR "
                         f"status={response.status_code} "
-                        f"error_type={err_type} "
-                        f"error_msg={err_msg!r} "
+                        f"error_type={upstream_text_for_log(str(err_type))} "
+                        f"error_msg={upstream_text_for_log(repr(err_msg))} "
                         f"model={safe_id(model)} "
                         f"compressed={'yes' if transforms_applied else 'no'} "
                         f"transforms={transforms_applied} "
@@ -6346,6 +6356,7 @@ class OpenAIHandlerMixin:
                                 tools,
                                 _ccr_api_call_fn,
                                 provider="openai",
+                                history=original_client_messages,
                             )
                             # `handle_response` swallows a continuation failure
                             # and hands back the response it already had, so a
@@ -8129,6 +8140,7 @@ class OpenAIHandlerMixin:
                                 answer_client_calls=not (
                                     body.get("previous_response_id") or body.get("conversation")
                                 ),
+                                history=json.loads(original_body_bytes),
                             )
                             resp_json = final_resp_json
                             # Remove encoding headers since content is now
@@ -8447,6 +8459,25 @@ class OpenAIHandlerMixin:
                     }
                 },
             )
+
+    def _notify_ws_upstream_observers(
+        self, url: str, headers: dict[str, str], payload: str
+    ) -> None:
+        """Tell each registered observer about a frame just sent upstream on a
+        Responses WebSocket: its URL, the upstream headers (credentials
+        included) and the frame as sent, after compression. This is the only
+        place an extension can see what a WebSocket turn sent upstream; HTTP
+        turns are visible on ``http_client``. Observers are plain callables in
+        ``self.ws_upstream_observers`` and must return at once."""
+        for observer in getattr(self, "ws_upstream_observers", ()):
+            try:
+                observer(url, headers, payload)
+            except Exception:  # noqa: BLE001 - an extension must not break the user's turn
+                logger.warning(
+                    "WS upstream observer %s failed",
+                    getattr(observer, "__qualname__", type(observer).__name__),
+                    exc_info=True,
+                )
 
     async def handle_openai_responses_ws(self, websocket: WebSocket) -> None:
         """WebSocket proxy for /v1/responses (Codex gpt-5.4+).
@@ -9966,6 +9997,7 @@ class OpenAIHandlerMixin:
                                 getattr(exc, "rcvd", None), "code", None
                             )
                             raise
+                        self._notify_ws_upstream_observers(upstream_url, upstream_headers, payload)
 
                     await _send_upstream(_strip_codex_lite_metadata(first_msg_raw))
 
@@ -10674,6 +10706,12 @@ class OpenAIHandlerMixin:
                             # turn's own labels describe its output.
                             turn_tags = ws_tags
                             turn_transforms: tuple[str, ...] = ()
+                            # What an extension recorded on this socket's scope
+                            # (record_scope_savings) since the last turn.
+                            accumulate_savings(
+                                ws_turn_savings,
+                                drain_scope_savings(getattr(websocket, "scope", None)),
+                            )
                             if input_delta > 0:
                                 turn_tags = {**ws_tags, **ws_turn_tool_tags}
                                 if ws_turn_savings:
@@ -11259,7 +11297,9 @@ class OpenAIHandlerMixin:
                     if resp_body:
                         from headroom.proxy.helpers import safe_decode_for_logging
 
-                        _ws_detail += f" | {safe_decode_for_logging(resp_body, max_bytes=300)}"
+                        _ws_detail += " | " + upstream_text_for_log(
+                            safe_decode_for_logging(resp_body, max_bytes=300)
+                        )
                 logger.warning(
                     f"[{request_id}] WS upstream failed ({_ws_detail}), "
                     f"falling back to HTTP POST streaming"
@@ -11362,6 +11402,9 @@ class OpenAIHandlerMixin:
             # Rows, tool-schema tags and labels no per-turn record claimed ride
             # with the residual, under the same input-usage gate as
             # ``residual_tokens_saved``.
+            accumulate_savings(
+                ws_turn_savings, drain_scope_savings(getattr(websocket, "scope", None))
+            )
             if residual_input_tokens > 0:
                 ws_session_tags.update(ws_turn_tool_tags)
                 if ws_turn_savings:
@@ -11460,8 +11503,8 @@ class OpenAIHandlerMixin:
                         if body_bytes:
                             from headroom.proxy.helpers import safe_decode_for_logging
 
-                            error_detail += (
-                                f" | body: {safe_decode_for_logging(body_bytes, max_bytes=500)}"
+                            error_detail += " | body: " + upstream_text_for_log(
+                                safe_decode_for_logging(body_bytes, max_bytes=500)
                             )
                     except Exception:
                         pass
@@ -11689,7 +11732,7 @@ class OpenAIHandlerMixin:
                             error_text = safe_decode_for_logging(error_body)
                             logger.error(
                                 f"[{request_id}] WS→HTTP fallback got {response.status_code}: "
-                                f"{error_text[:500]}"
+                                f"{upstream_text_for_log(error_text[:500])}"
                             )
                             # Send error as WS message so client sees it
                             error_event = {
@@ -12888,6 +12931,19 @@ class OpenAIHandlerMixin:
                     tracker = current
         if tracker is None:
             return self._compress_usage_unknown_session(session_id)
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            # HEADROOM_STATE=none keeps no transcript to apply usage against;
+            # the session is live, so say "not applied" rather than 404.
+            return JSONResponse(
+                {
+                    "session_id": session_id,
+                    "frozen_message_count": tracker.get_frozen_message_count(),
+                    "applied": False,
+                    "reason": "no_transcript_retained",
+                }
+            )
         # No create, no LRU bump: the cache is only needed for its turn lock.
         comp_cache = self._peek_compression_cache(_session_key)
 
