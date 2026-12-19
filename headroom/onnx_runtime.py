@@ -6,6 +6,7 @@ import ctypes
 import logging
 import os
 import sys
+import weakref
 from typing import Any
 
 from headroom.offline import guard_egress
@@ -102,9 +103,18 @@ def shrink_cpu_arena_after_each_run(session: Any) -> None:
         options = ort.RunOptions()
         options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
         run = session.run
-        session.run = lambda names, feed, run_options=None: run(
-            names, feed, options if run_options is None else run_options
-        )
+        func = getattr(run, "__func__", None)
+        if func is None:  # shortcut: a plain function cannot be held weakly, so it keeps a cycle
+            session.run = lambda names, feed, run_options=None: run(
+                names, feed, options if run_options is None else run_options
+            )
+        else:
+            # A bound `run` captured here would make session -> run -> session a
+            # cycle, so a dropped session would live until the cyclic GC ran.
+            ref = weakref.ref(session)
+            session.run = lambda names, feed, run_options=None: func(
+                ref(), names, feed, options if run_options is None else run_options
+            )
     except Exception as exc:  # noqa: BLE001 - memory only, the arena keeps its high-water mark
         logger.debug("ORT arena shrinkage unavailable: %s", exc)
 

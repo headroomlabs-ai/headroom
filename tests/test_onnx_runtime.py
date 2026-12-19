@@ -297,3 +297,27 @@ def test_shrink_cpu_arena_after_each_run_skips_an_arena_off_session(monkeypatch)
 
     assert session.run(None, {"x": np.array([2.0], dtype=np.float32)})[0][0] == 2.0
     assert seen == [None]
+
+
+def test_shrink_cpu_arena_after_each_run_does_not_keep_a_dropped_session_alive(monkeypatch):
+    # With cyclic GC off, a session must die when its last owner drops it.
+    import gc
+    import weakref
+
+    ort = pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv(ONNX_ARENA_SHRINK_ENV, raising=False)
+    options = ort.SessionOptions()
+    session = ort.InferenceSession(_IDENTITY_ONNX, options, providers=["CPUExecutionProvider"])
+    shrink_cpu_arena_after_each_run(session)
+    assert "run" in vars(session)  # the wrapper is installed
+    assert session.run(None, {"x": np.array([2.0], dtype=np.float32)})[0][0] == 2.0
+    ref = weakref.ref(session)
+    gc.disable()
+    try:
+        del session
+        assert ref() is None
+    finally:
+        gc.enable()
