@@ -361,6 +361,7 @@ def test_whole_markdown_table_needs_a_piped_header_then_a_separator() -> None:
 def test_markdown_table_needs_multiple_columns() -> None:
     # Valid separator below, but the header is a single column -> not a table.
     assert _try_detect_markdown_table(["x|", "---|---", "y|"]) is None
+    assert not _is_md_separator("| --- || --- |")
 
 
 def test_delimited_needs_three_rows() -> None:
@@ -463,6 +464,77 @@ def test_parse_markdown_table_keeps_separator_like_body_row() -> None:
     headers, rows = parse_markdown_table("| a | b |\n|---|---|\n| 1 | 2 |\n| --- | --- |")
     assert headers == ["a", "b"]
     assert rows == [["1", "2"], ["---", "---"]]
+
+
+def test_parse_markdown_table_preserves_pipes_in_inline_code_and_escapes() -> None:
+    md = (
+        "| Name | Type | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| id | `string | number` | ``a | `b` | c`` |\n"
+        "| mask | `a \\| b` | plain \\| pipe |\n"
+        "| trail | path\\\\| exact |\n"
+        "| lit | literal \\` | `string | number` |\n"
+        "| stray | `unclosed | still_splits |"
+    )
+    headers, rows = parse_markdown_table(md)
+    assert headers == ["Name", "Type", "Notes"]
+    assert rows[0] == ["id", "`string | number`", "``a | `b` | c``"]
+    assert rows[1] == ["mask", "`a | b`", "plain | pipe"]
+    assert rows[2] == ["trail", "path\\\\", "exact"]
+    assert rows[3] == ["lit", "literal \\`", "`string | number`"]
+    assert rows[4] == ["stray", "`unclosed", "still_splits"]
+
+
+def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consistent() -> None:
+    # Two-cell row whose inline code contains `|` must NOT pass a 3-col check as 3 cells.
+    ragged = (
+        "| Name | Type | Default |\n"
+        "| --- | --- | --- |\n"
+        + "\n".join(f"| f_{i} | string | none |" for i in range(40))
+        + "\n| x | `string | number` |"
+    )
+    assert detect_content_type(ragged).metadata.get("format") != "markdown"
+    assert parse_tabular(ragged) is None
+
+    # Escaped pipe in header must still reject mismatched separator column count.
+    mismatched_sep = "| Region \\| Zone | Status |\n| --- | --- | --- |\n" + "\n".join(
+        f"| us-east | ok_{i} |" for i in range(40)
+    )
+    assert detect_content_type(mismatched_sep).metadata.get("format") != "markdown"
+    assert parse_tabular(mismatched_sep) is None
+
+    # Escaped/inline-code header collapsing to <2 columns must not fall back to pipe CSV.
+    escaped_single_col_header = "A \\| B\n---|---\nx|y\na|b"
+    assert detect_content_type(escaped_single_col_header).content_type is not ContentType.TABULAR
+    assert parse_tabular(escaped_single_col_header) is None
+
+    # Separator row with an empty internal cell (| --- || --- |) is not a valid table.
+    empty_sep_cell = "| Key \\| Alias | Status | Notes |\n| --- || --- |\n| a | ready | ok |\n| b | active | fine |"
+    assert detect_content_type(empty_sep_cell).metadata.get("format") != "markdown"
+    assert parse_tabular(empty_sep_cell) is None
+
+    # Valid pipe-delimited CSV export with empty first field before a dash row must still parse.
+    pipe_export = "name|status\n|unknown\n---|---\nAlice|ready\nBob|pending"
+    parsed_export = parse_tabular(pipe_export)
+    assert parsed_export == (
+        ["name", "status"],
+        [["", "unknown"], ["---", "---"], ["Alice", "ready"], ["Bob", "pending"]],
+        "csv",
+    )
+
+    # Valid uniform table with inline-code and escaped pipes compresses as markdown.
+    valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
+        f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
+    )
+    detected = detect_content_type(valid)
+    assert detected.content_type is ContentType.TABULAR
+    assert detected.metadata.get("format") == "markdown"
+    parsed = parse_tabular(valid)
+    assert parsed is not None
+    assert parsed[1][0] == ["field_0", "`string | number`", "union | type"]
+    compressed = TabularCompressor().compress(valid)
+    assert compressed.was_modified
+    assert "`string | number`" in compressed.compressed
 
 
 def test_parse_tabular_rejects_ragged_fixed_width(monkeypatch) -> None:
