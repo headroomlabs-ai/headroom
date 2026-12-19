@@ -351,6 +351,8 @@ class RemoteKompressCompressor:
                 result.compression_ratio = (
                     compressed_tokens / original_tokens if original_tokens else 1.0
                 )
+            else:  # the store refused it: no marker, so nothing may be cut
+                return self._passthrough(content, n_words)
 
         return result
 
