@@ -57,6 +57,7 @@ def tokenizer():
         "/usr/bin/grep -rn foo .",  # absolute path
         'bash -lc "grep -rn foo ."',  # Codex-style shell -c
         "nice -n 5 ack pattern",  # wrapper with option arg
+        "cd repo \\\n  && rg -n TODO",  # a line continued before "&&"
     ],
 )
 def test_detects_search_commands(command):
@@ -371,6 +372,53 @@ def test_path_fold_safe_passthrough_on_non_path_shapes():
     # trailing-slash dir entries and single paths -> unchanged
     assert _cl("./a/b/\n./a/c/", "paths") == "./a/b/\n./a/c/"
     assert _cl("./only/one.py", "paths") == "./only/one.py"
+
+
+# `find .` prints a top-level file as `./setup.py`: a row under its root alone.
+_FIND_DOT = (
+    "./README.md\n"
+    "./headroom/cli/main.py\n"
+    "./headroom/cli/wrap.py\n"
+    "./headroom/cli/proxy.py\n"
+    "./pyproject.toml\n"
+    "./tests/test_cli/test_wrap.py\n"
+    "./tests/test_cli/test_proxy.py\n"
+)
+
+
+def test_path_fold_takes_a_row_under_a_dot_root_alone_in_a_known_listing():
+    folded = _cl(_FIND_DOT, "paths", listing=True)
+    assert folded == (
+        "./\nREADME.md\n./headroom/cli/\nmain.py\nwrap.py\nproxy.py\n"
+        "./\npyproject.toml\n./tests/test_cli/\ntest_wrap.py\ntest_proxy.py\n"
+    )
+    assert _puh(folded) == _FIND_DOT
+    assert _cl(_FIND_DOT, "paths") == _FIND_DOT
+
+
+@pytest.mark.parametrize("root", ["./", "../", "." + chr(92), ".." + chr(92)])
+def test_dot_root_rows_fold_only_when_known_to_be_a_listing(root):
+    # As plain text these may be commands to run. Folded, `prepare` alone is a
+    # different command: the one on PATH.
+    rows = f"{root}prepare\n{root}compile\n{root}check\n"
+    assert _cl(rows, "paths") == rows
+    folded = _cl(rows, "paths", listing=True)
+    assert folded == f"{root}\nprepare\ncompile\ncheck\n"
+    assert _puh(folded, backslash=True) == rows
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/vmlinuz\n/usr/lib/a.so\n/usr/lib/b.so\n",  # "/" alone is no root for a row
+        "README.md\n./src/a.py\n./src/b.py\n",  # a bare name is not a row
+        "./configure\nmake\n",
+        "./\n./src/a.py\n./src/b.py\n",  # "./" alone has no basename
+    ],
+)
+def test_path_fold_keeps_text_with_rows_that_are_still_not_paths(text):
+    assert _cl(text, "paths") == text
+    assert _cl(text, "paths", listing=True) == text
 
 
 def test_path_fold_mixed_content_roundtrips_or_passes_through():
@@ -716,6 +764,23 @@ def test_paths_fold_bounds_its_verification(monkeypatch) -> None:
 
 
 _LISTING_COMMANDS = [
+    "find .",
+    "find . -type f -name '*.py' -not -path './.git/*'",
+    "find . \\( -name '*.py' -o -name '*.rs' \\) -print | sort | head -n 50",
+    "find .. -maxdepth 2 -mtime -7 2>/dev/null",
+    "cd repo && find src tests -newer setup.py",
+    "bash -lc 'find . -type f'",
+    "cd . && find . -name '*.py'",
+    "cd a; cd b &&\nfind .",  # a line break after "&&" continues the command
+    "find . -name 'a&b'",  # a quoted "&" ends no command
+    "find . -name '*.py' 2>&1 | sort",  # nor does one in a redirect
+    "find . -type f 2>&1",
+    "find . -type f 2>&1|sort 2>/dev/null",
+    "find . -type f </dev/null",
+    "find . -regex '.*\\.py$'",  # a quoted "$" or brace list expands to nothing
+    "find . -name '{-exec,cat}'",
+    'cd "$(git rev-parse --show-toplevel)" && rg --files',
+    "cd repo \\\n  && rg --files",  # a line continued before "&&"
     "rg --files",
     "rg --files src tests",
     "rg -l HashMap crates",
@@ -747,6 +812,26 @@ _LISTING_COMMANDS = [
     "grep -r --files-with-matches foo .",
     "fd",
     "fd -e py",
+    "fd '\\.py$' 2>$null",
+    "fd .py$",
+    'fd "\\.(py|rs)$"',
+    'rg "a$|b$" -l src',
+    'rg -l "[$]" .',
+    "rg -l [$] .",
+    "bash -lc \"rg -l 'foo$' .\"",
+    "rg -l foo -g *.{ts,tsx}",  # brace lists and globs that can't make an option
+    "find . -name *.py -o -path src/*",
+    "grep -rl foo --include=*.py *",
+    "LC_ALL=C timeout 30 /usr/bin/find . -type f",
+    "/bin/timeout 5 find . -type f",
+    "find . -type f |\n\tsort",
+    "find . -type f | sort '-k1.2'",
+    "grep --color=never --exclude-dir x -l foo .",
+    "find src/{a,b} -name '*.py'",
+    "Get-ChildItem -Recurse -Name -Exclude @('a', \"b\")",
+    "gci -Recurse -Name -Include '*.py', '*.rs' | select -First 50",
+    "find . \\( ! -name '*.py' -o \\( -name a \\) \\)",
+    'cd "$HOME/repo" && rg --files',
     "fdfind -H rs crates",
     "cd repo && rg --files",
     "sudo rg --files",
@@ -778,6 +863,8 @@ _LISTING_COMMANDS = [
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
     "pwsh -Command 'rg --files'",
+    "pwsh -NoProfile -ExecutionPolicy Bypass -c 'rg --files'",
+    "pwsh -c 'rg --files .\\R`&D'",  # PowerShell's escape: "&" is a character
     "powershell.exe -c 'Get-ChildItem -Recurse -Name'",
     "Get-ChildItem -Recurse -File -Name headroom",
     "gci -r -name",
@@ -809,7 +896,147 @@ _OTHER_COMMANDS = [
     "grep -h foo rules.txt",
     "grep -e -l rules.txt",
     "grep -f l rules.txt",
+    # find's actions that run a command or print something else than the path.
+    "find . -name steps.sh -exec cat {} +",
+    "find . -name steps.sh -execdir cat {} ';'",
+    "find . -name steps.sh -ok cat {} ';'",
+    "find . -name steps.sh -okdir cat {} ';'",
+    "find . -exec cat steps.sh ';'",
+    "find . -execdir cat steps.sh ';'",
+    "find . -ok cat steps.sh ';'",
+    "find . -okdir cat steps.sh ';'",
+    "find . '-exec' cat steps.sh ';'",
+    "find . -ex\\ec cat steps.sh ';'",
+    # Bash ends a word at a redirect, so these run cat or take "--files" as a pattern.
+    "find . -name steps.sh -exec>&1 cat {} +",
+    "find . -name steps.sh -exec >&1 cat {} +",
+    "find . -exec>&1 cat steps.sh ';'",
+    "find . -exec >&1 cat steps.sh ';'",
+    "find . -exec 2>/dev/null cat steps.sh ';'",
+    "find . -exec>/dev/stderr cat steps.sh ';'",
+    "find . -print0>&1",  # the 0 is the option's
+    "rg --no-filename foo 2>/dev/null--files",  # and this is one file name
+    "rg -e>&1 --files steps.sh",
+    "rg -e 2>/dev/null --files steps.sh",
+    "rg --files | sort>&1 steps.sh",
+    "rg --files | sort < steps.sh",
+    "find . &>/dev/stdout cat steps.sh",  # dash: "&", then a redirect of cat
+    # Bash's other ways to make an option, or a quote, out of something else.
+    "find . {-exec,cat} steps.sh ';'",
+    "find . -ex{ec,} cat steps.sh ';'",
+    "rg --files (Write-Host x)",
+    "rg --files @(e:'cat steps.sh':)",
+    "find . $'-exec' cat steps.sh ';'",
+    "find . $\"-exec\" cat steps.sh ';'",
+    "find . -ex$@ec cat steps.sh ';'",  # "$@" is empty
+    "find . -exec$false cat steps.sh ';'",  # and so is "$false" in Bash
+    'fd $"-x" cat steps.sh',
+    "rg -e$EMPTY --files steps.sh",
+    'rg -e "$EMPTY" --files steps.sh',
+    "rg --files $'\\'' & cat steps.sh #'",
+    'find . "$ACTION" steps.sh',
+    "grep -h -m $[100 -LINENO] '^\\./' steps.sh",  # Bash's arithmetic
+    'grep -h -m "$[100]" -l steps.sh',
+    # xargs and `env -S` add arguments, a variable can change the program or how it reads
+    # its options, and a program in the project may be a script.
+    "xargs --arg-file=actions.txt find .",
+    "/usr/bin/xargs -a actions.txt find .",
+    "env -Scat find steps.sh",
+    "env --split-string=cat find steps.sh",
+    "env --s=cat find steps.sh",
+    "PATH=. find .",
+    "POSIXLY_CORRECT=1 grep -h step -l steps.sh",
+    "./find .",
+    "tools/rg --files",
+    ".\\find .",
+    # grep takes a shortened option name, so "-l" is the pattern.
+    "grep --reg -l steps.sh",
+    "grep --regexp -l steps.sh",
+    "grep --lab -l step steps.sh",
+    "rg --hostname-bin -l step steps.sh",
+    # A glob may match a file named like an option, or add files to read.
+    "find . -ex* cat steps.sh ';'",
+    "find . -exe[c] cat steps.sh ';'",
+    "find *",
+    "find . [-.]exec cat steps.sh ';'",
+    "find . *{c,x} cat steps.sh ';'",
+    "fd *.sh",
+    "grep -h * -l steps.sh",
+    "grep -m * -l steps.sh",
+    "rg -* -l steps.sh",
+    "rg --files | sort -t *",
+    "rg --files | head -n 5 *",
+    "fd --format ./step-{}",
+    "find . -fls\\",  # zsh drops the last "\"
+    "find . \\' \\\n'-exec' cat steps.sh '{}' +",  # Bash joins the lines
+    "find . \\' -ex\\\nec' cat steps.sh '{}' +",
+    # PowerShell makes other words out of these.
+    "find . @('-name', 'steps.sh', '-exec', 'cat', '{}', '+')",
+    "rg --files | head -n @('5', 'steps.sh')",
+    "Get-ChildItem -Name -Exclude @(./show.sh)",
+    "find 'a -exec cat steps.sh ; ',b",
+    "find b,'a -exec cat steps.sh ; '",
+    "rg 'x'-e -l steps.sh",
+    "find .'-exec' cat steps.sh ';'",
+    "find . -name.'-exec' cat steps.sh ';'",
+    "find . ]-exec cat steps.sh ';'",
+    "rg -e @x --files steps.sh",
+    "rg -e --% --files steps.sh",
+    "grep -h.l steps.sh",
+    "rg --files | head -n5./steps.sh",
+    "rg --files | sort -k1./steps.sh",
+    "rg -e x ,\t--files steps.sh",
+    "rg -e x\t,--files steps.sh",
+    "find ./* cat steps.sh ';'",  # expands to "-exec", without the "./"
+    "grep -h ./* -l steps.sh",
+    "find . \\( ./show.sh \\)",
+    "find . \u201c-exec\u201d cat steps.sh ';'",
+    "rg x\u00a0-e -l steps.sh",
+    "rg --files\rcat steps.sh",
+    # Bash reads "\'" as a character, PowerShell as a path and a quote.
+    "find . \\' $ACTION \\'",
+    "find . \\' ' $ACTION ' \\'",
+    "find . \\' ' -exec>/dev/stderr cat \"{}\" + ' \\'",
+    "rg --files \\' $(./show.sh) \\'",
+    "rg --files \\' '$(./show.sh)' \\'",
+    "find . -type f -ls",
+    "find . -type f -printf '%f\\n'",
+    "find . -type f -print0",
+    "find . -type f $ACTION",  # what it expands to is not known
+    "rg --files *(e:'cat steps.sh':)",  # zsh runs the code of such a pattern
+    "find . $(cat action.txt)",
+    "find . `cat action.txt`",
+    'rg --files "$(cat steps.sh >&2)"',  # a substitution's errors are printed too
+    'rg --files "`cat steps.sh >&2`"',
+    'cd "$(cat steps.sh)"; find .',
+    # The quoted path of the cd holds the "&& find", and show.sh runs after it.
+    "cd 'a && find . #' ; ./show.sh",
+    "cd $'\\' && find . #' ; ./show.sh",
+    "cd .\\' && find . #' ; ./show.sh",  # in PowerShell
+    "cd \\' $(./show.sh) \\' ; find .",  # in Bash
+    "cd \\' '$(./show.sh)' \\' ; find .",  # in PowerShell
+    'find "prepare" < steps.sh',  # Windows' find prints the matching lines
+    "find . -type f | xargs cat",
+    "find . -type f; cat steps.sh",
+    # The line break ends the cd, so cat runs too.
+    "cd .\ncat steps.sh && find . -name '*.py'",
+    "cd\ncat steps.sh && find . -name '*.py'",
+    "cd . && cd sub\ncat steps.sh; find . -name '*.py'",
+    # A single "&" ends the command and runs it in the background.
+    "find . -name '*.py' 2>&1 & cat steps.sh",
+    "find . -type f > inventory.txt & cat steps.sh",
+    "find . -type f&cat steps.sh",
+    "rg --files & cat steps.sh",
+    "bash -c 'find . -type f & cat steps.sh'",
+    # So does one after PowerShell's escaped "`", or whose "`" the outer shell takes.
+    "pwsh -c 'rg --files . ``& cat steps.sh'",
+    'pwsh -c "rg --files . `& cat steps.sh"',
+    "pwsh -c 'rg --files a`\" & cat steps.sh #\"'",
+    "cd .\\\ncat steps.sh && find .",  # PowerShell: the "\" is part of the path
     "fd -x cat",
+    "fd '-x' cat",
+    "fd -\\x cat",
+    "fd $ACTION",
     "fd --exec-batch cat",
     "fd -HX cat",
     "rg --files | xargs cat",
@@ -861,6 +1088,10 @@ _OTHER_COMMANDS = [
     "cat files.txt | xargs rg -l x",
     'bash -lc "cat rules.txt"',
     "bash list_files.sh",
+    "bash show.sh -c 'rg --files'",  # the arguments of show.sh
+    "bash -c 'grep -h step steps.sh' 'x -l'",  # the script is one word
+    "bash -c grep -l steps.sh",
+    'bash -c "find . \\"-exec\\" cat steps.sh"',
     "Get-ChildItem -Recurse",
     "Get-ChildItem | Resolve-Path",
     "Get-Content rules.txt | Resolve-Path -Relative",
@@ -965,9 +1196,54 @@ def test_windows_listing_that_does_not_fold_takes_the_general_path(tokenizer) ->
     assert "router:bash:lossless_paths" not in transforms
 
 
-def test_posix_listing_is_left_to_the_general_path(tokenizer) -> None:
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+def test_posix_listing_takes_the_lossless_paths_fold(send, tokenizer) -> None:
     posix = "".join(f"crates/core/src/module_{i:03}.rs\n" for i in range(120))
-    out, transforms = _anthropic("rg --files crates", posix, tokenizer)
-    assert "router:bash:lossless_paths" not in transforms
-    assert "router:tool_result:lossless_paths" in transforms
+    out, transforms = send("rg --files crates", posix, tokenizer)
+    assert "router:bash:lossless_paths" in transforms
     assert _puh(out) == posix
+
+
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+@pytest.mark.parametrize("root", ["./", "../"])
+def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, tokenizer) -> None:
+    # The same rows, once as a file's text and once as a listing's output.
+    rows = "".join(f"{root}step-{i:03}.sh\n" for i in range(200))
+    for command in (
+        "cat steps.sh",
+        "find . -name steps.sh -exec cat {} +",
+        "find . -name steps.sh -exec>&1 cat {} +",
+        "find . -name steps.sh -exec >&1 cat {} +",
+        "find . @('-name', 'steps.sh', '-exec', 'cat', '{}', '+')",
+        "find . -ex* cat steps.sh ';'",
+        "xargs --arg-file=actions.txt find .",
+        "grep --reg -l steps.sh",
+        "grep --regexp -l steps.sh",
+        "grep -h -m $[100 -LINENO] '^\\./' steps.sh",
+        "rg --files | sort -t *",
+        "cd .\ncat steps.sh && find . -name '*.py'",
+        "find . -name '*.py' 2>&1 & cat steps.sh",
+    ):
+        out, transforms = send(command, rows, tokenizer)
+        assert out == rows
+        assert not any("lossless_paths" in t for t in transforms)
+    for command in (
+        f"find {root} -type f",
+        f"find {root} -name '*.sh'",
+        f"rg --files {root}",
+        f"cd . && find {root} -name '*.sh' 2>&1",
+        f"find {root} -not -name 'a&b'",
+    ):
+        out, transforms = send(command, rows, tokenizer)
+        assert "router:bash:lossless_paths" in transforms
+        assert out == root + "\n" + rows.replace(root, "")
+        assert _puh(out) == rows
+
+
+def test_router_folds_a_find_listing_with_top_level_files(tokenizer) -> None:
+    listing = "".join(f"./src/app/mod_{i}.py\n" for i in range(60))
+    listing += "./setup.py\n" + "".join(f"./tests/unit/test_{i}.py\n" for i in range(60))
+    out, transforms = _anthropic("find . -name '*.py'", listing, tokenizer)
+    assert "router:bash:lossless_paths" in transforms
+    assert len(out) < len(listing)
+    assert _puh(out) == listing

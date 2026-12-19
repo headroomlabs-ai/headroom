@@ -22,6 +22,9 @@
 //! Python's router runs it only on small shell results (`_small_result_fold`):
 //! its large path compresses through a content-keyed cache that never sees
 //! the command, so above the small-result floor it keeps colour codes.
+//!
+//! The same request walk finds file listings ([`command_lists_files`]):
+//! only the command tells a listing's `./setup.py` row from a command to run.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,11 +36,11 @@ const SHELL_TOOLS: [&str; 2] = ["Bash", "bash"];
 /// Python environment runners: `uv run pytest` is judged as `pytest`.
 const RUNNERS: [&str; 4] = ["hatch", "pdm", "poetry", "uv"];
 
-/// `tool_use` ids in `messages` whose result may get terminal cleanup: a
-/// shell tool call whose command passes [`command_allows_cleanup`]. An id
+/// `tool_use` ids in `messages` of shell tool calls whose command passes
+/// `rule` ([`command_allows_cleanup`] or [`command_lists_files`]). An id
 /// that more than one `tool_use` carries is left out: its result cannot be
 /// tied to one command.
-pub fn cleanable_tool_use_ids(messages: &[Value]) -> HashSet<String> {
+pub fn shell_tool_use_ids(messages: &[Value], rule: fn(&str) -> bool) -> HashSet<String> {
     let tool_uses: Vec<&Value> = messages
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
@@ -62,7 +65,7 @@ pub fn cleanable_tool_use_ids(messages: &[Value]) -> HashSet<String> {
         .filter(|b| {
             b.pointer("/input/command")
                 .and_then(Value::as_str)
-                .is_some_and(command_allows_cleanup)
+                .is_some_and(rule)
         })
         .filter_map(|b| b.get("id").and_then(Value::as_str))
         .filter(|id| seen.get(id) == Some(&1))
@@ -76,26 +79,83 @@ pub fn cleanable_tool_use_ids(messages: &[Value]) -> HashSet<String> {
 /// output: `head` / `tail` with a line count, or `grep` / `rg` with plain
 /// flags and one pattern, never a file operand.
 pub fn command_allows_cleanup(command: &str) -> bool {
-    let Some(segments) = split_commands(command) else {
-        return false;
+    split_commands(command).is_some_and(|c| every_command(&c, build_run, stdin_filter))
+}
+
+/// True when `command` prints file paths, one per row: every command in it
+/// is a `find` that only prints its paths or an `rg --files` (after `cd`, as
+/// above), piped at most through `head`, `tail` or a plain `sort`. Narrower
+/// than Python's `_bash_command_lists_files`: a false "no" only leaves a
+/// listing with top-level `./` rows unfolded.
+pub fn command_lists_files(command: &str) -> bool {
+    let row_filter = |name: &str, args: &[&str]| match name {
+        "head" | "tail" => stdin_filter(name, args),
+        "sort" => args.is_empty(),
+        _ => false,
     };
-    let mut ran_build = false;
-    for stages in &segments {
+    // `&>` is one redirect to Bash. To dash its `&` ends the command, and
+    // another can follow.
+    !command.contains("&>")
+        && unquote(command)
+            .and_then(|c| split_commands(&c))
+            .is_some_and(|c| {
+                c.iter().flatten().all(|stage| plain_start(stage))
+                    && every_command(&c, lists_files, row_filter)
+            })
+}
+
+/// False when the words up to the program of `stage` set a variable, which
+/// can change what runs (`PATH=. find .`), or name a program in the project,
+/// which may be a script (`./find .`).
+fn plain_start(stage: &str) -> bool {
+    let words: Vec<&str> = stage.split_whitespace().collect();
+    let args = program(&words).map_or(0, |(_, args)| args.len());
+    words[..words.len() - args]
+        .iter()
+        .all(|w| !is_assignment(w) && (w.starts_with('/') || !w.contains('/')))
+}
+
+fn lists_files(program: &str, args: &[&str]) -> bool {
+    match program {
+        // `-exec`, `-ok` and their `dir` forms run a command; `-ls`, `-printf`
+        // and the like print something else.
+        "find" => !args.iter().any(|a| {
+            [
+                "-exec", "-ok", "-ls", "-fls", "-print0", "-printf", "-fprint",
+            ]
+            .iter()
+            .any(|action| a.starts_with(action))
+        }),
+        // First, so it cannot be another option's value (`rg -e --files`).
+        "rg" => args.first() == Some(&"--files"),
+        _ => false,
+    }
+}
+
+/// True when `first` accepts the first stage of every command but `cd`, at
+/// least once, and `filter` accepts every later stage.
+fn every_command(
+    segments: &[Vec<String>],
+    first: fn(&str, &[&str]) -> bool,
+    filter: fn(&str, &[&str]) -> bool,
+) -> bool {
+    let mut accepted = false;
+    for stages in segments {
         let words: Vec<&str> = stages[0].split_whitespace().collect();
         match program(&words) {
             Some(("cd", _)) if stages.len() == 1 => {}
-            Some((name, args)) if build_run(name, args) => ran_build = true,
+            Some((name, args)) if first(name, args) => accepted = true,
             _ => return false,
         }
         let filters_only = stages[1..].iter().all(|stage| {
             let words: Vec<&str> = stage.split_whitespace().collect();
-            program(&words).is_some_and(|(name, args)| stdin_filter(name, args))
+            program(&words).is_some_and(|(name, args)| filter(name, args))
         });
         if !filters_only {
             return false;
         }
     }
-    ran_build
+    accepted
 }
 
 /// The allowlisted (program, subcommand) pairs.
@@ -311,6 +371,27 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// `command` without its quote marks, and with `_` for each quoted character
+/// the shell could read as syntax, so that [`split_commands`] reads the words
+/// of `find . -name '*.py'`. `None` for an expansion, escape or comment, or
+/// an open quote.
+fn unquote(command: &str) -> Option<String> {
+    let mut quote = None;
+    let mut out = String::with_capacity(command.len());
+    for c in command.chars() {
+        match quote {
+            _ if matches!(c, '$' | '`' | '\\') => return None,
+            Some(q) if c == q => quote = None,
+            Some(_) if c.is_alphanumeric() || "-./_".contains(c) => out.push(c),
+            Some(_) => out.push('_'),
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if c == '#' => return None,
+            None => out.push(c),
+        }
+    }
+    quote.is_none().then_some(out)
+}
+
 /// Split a shell string into commands (on `;`, `&&`, `||`, `&`, newline),
 /// each a list of pipeline stages (on `|`, `|&`). `None` when the string
 /// holds quotes, escapes, substitutions, subshells, an input redirect, a
@@ -381,8 +462,72 @@ mod tests {
                 {"type": "tool_use", "id": "other", "name": "run", "input": {"command": "cargo build"}},
             ]}),
         ];
-        let ids = cleanable_tool_use_ids(&messages);
+        let ids = shell_tool_use_ids(&messages, command_allows_cleanup);
         assert_eq!(ids, HashSet::from(["build".to_string()]));
+    }
+
+    #[test]
+    fn commands_that_list_files() {
+        for command in [
+            "find .",
+            "find . -type f -name '*.py' -not -path \"./.git/*\"",
+            "cd repo && find .. -maxdepth 2 | sort | head -n 50",
+            "timeout 5 find src tests -newer a.txt 2>/dev/null | tail -20",
+            "find . -name 'a&b' 2>&1",
+            "rg --files",
+            "rg --files --hidden -g '!*.lock' .",
+            "timeout 5 /usr/bin/find .",
+        ] {
+            assert!(command_lists_files(command), "{command}");
+        }
+        for command in [
+            "",
+            "cd repo",
+            "cat steps.sh",
+            "./prepare",
+            "echo 'find .'",
+            "find . -name steps.sh -exec cat {} +",
+            "find . -name steps.sh -execdir cat {} +",
+            "find . -name steps.sh -ok cat {} +",
+            "find . '-exec' cat steps.sh ';'",
+            "find . -ex\"ec\" cat steps.sh ';'",
+            "find . -type f -ls",
+            "find . -printf '%f\\n'",
+            "find . -printf %f",
+            "find . -print0",
+            "find . $ACTION",
+            "find . | xargs cat",
+            "xargs --arg-file=actions.txt find .",
+            "PATH=. find .",
+            "./find .",
+            "timeout 5 tools/rg --files",
+            "grep --reg -l steps.sh",
+            "find . -ex* cat steps.sh ';'",
+            "find . | sort -t *",
+            "find . | ./head -5",
+            "find . | head -5 steps.sh",
+            "find . | sort steps.sh",
+            "find . | grep -o x",
+            "find . ; cat steps.sh",
+            "find .\ncat steps.sh",
+            "cd .\ncat steps.sh && find . -name '*.py'",
+            "find . -name '*.py' 2>&1 & cat steps.sh",
+            "find .&cat steps.sh",
+            "find . # don't\ncat steps.sh # don't",
+            "find . &>/dev/stdout cat steps.sh",
+            // A redirect ends the word before it.
+            "find . -name steps.sh -exec>&1 cat steps.sh ';'",
+            "find . -name steps.sh -exec >&1 cat steps.sh ';'",
+            "rg -e>&1 --files steps.sh",
+            "rg -e 2>/dev/null --files steps.sh",
+            "find . | sort>&1 steps.sh",
+            "find . 'open",
+            "find prepare < steps.sh",
+            "rg -e --files steps.sh",
+            "rg foo",
+        ] {
+            assert!(!command_lists_files(command), "{command}");
+        }
     }
 
     #[test]
@@ -395,6 +540,6 @@ mod tests {
                 {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.log"}},
             ]}),
         ];
-        assert!(cleanable_tool_use_ids(&messages).is_empty());
+        assert!(shell_tool_use_ids(&messages, command_allows_cleanup).is_empty());
     }
 }

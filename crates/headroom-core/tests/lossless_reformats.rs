@@ -54,10 +54,18 @@ fn rust_folds_match_python_byte_for_byte() {
             "{name}"
         );
         assert_eq!(
-            path_heading(input),
+            path_heading(input, false),
             py["path_heading"].as_str().unwrap(),
             "{name}"
         );
+        // Recorded for a listing whose rows fold only when it is known to be one.
+        if let Some(listing) = py.get("path_heading_listing") {
+            assert_eq!(
+                path_heading(input, true),
+                listing.as_str().unwrap(),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -130,6 +138,7 @@ fn line() -> impl Strategy<Value = String> {
         Just("12:00 lunch".to_string()),
         Just("src/".to_string()),
         Just("./src/x/y.py".to_string()),
+        Just("./setup.py".to_string()),
         Just("... (repeated 3 times)".to_string()),
         Just("2026-09-02 14:30:00 a:1:b".to_string()),
         "[a-z:/. 0-9]{0,12}",
@@ -147,8 +156,8 @@ proptest! {
         if let Some(out) = SearchHeading.fold(&text) {
             prop_assert!(search_unheading(&out) == text || search_dir_unheading(&out, false) == text);
         }
-        if let Some(out) = PathHeading.fold(&text) {
-            prop_assert_eq!(path_unheading(&out), text);
+        for out in [PathHeading.fold(&text), PathHeading.fold_listing(&text)].into_iter().flatten() {
+            prop_assert_eq!(path_unheading(&out), text.as_str());
         }
     }
 

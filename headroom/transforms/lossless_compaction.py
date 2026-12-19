@@ -548,11 +548,14 @@ def diff_strip_index(text: str) -> str:
 _PATH_ROW_RE = re.compile(
     r"^(?P<dir>(?:\.{0,2}/)?(?:(?=[^/]*\w)[^/\s:<>;]+/)+)(?P<base>[^/\s:<>;]+)$"
 )
-# The same with ``\`` also a separator, for the paths Windows tools print
-# (ripgrep, PowerShell). Only for text known to be a listing: row by row a list of
-# regexes (``id\d``, ``foo\tday.txt``) looks the same.
-_PATH_ROW_BACKSLASH_RE = re.compile(
-    r"^(?P<dir>(?:\.{0,2}/|\.{1,2}\\)?(?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])+)"
+# The rows of text known to be a listing, where two more shapes are paths. ``\`` is
+# also a separator, for the paths Windows tools print (ripgrep, PowerShell), and a
+# ``./`` or ``../`` root needs no directory after it: ``find .`` prints a top-level
+# file as ``./setup.py``. In other text the same rows can be a list of regexes
+# (``id\d``, ``foo\tday.txt``) or commands to run (``./configure``).
+_LISTING_ROW_RE = re.compile(
+    r"^(?P<dir>\.{1,2}[/\\](?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])*"
+    r"|/?(?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])+)"
     r"(?P<base>[^/\\\s:<>;]+)$"
 )
 
@@ -571,10 +574,11 @@ def path_heading(text: str, *, backslash: bool = False) -> str:
     Complements ``search_heading``, which only handles the ``path:line:content``
     grep shape, not plain path lists.
 
-    With ``backslash=True`` a ``\\`` also ends a directory, as in the paths that
-    Windows tools print. Pass the same flag to :func:`path_unheading`.
+    With ``backslash=True``, for text known to be a listing, a ``\\`` also ends a
+    directory, as in the paths that Windows tools print, and ``./setup.py`` is a row.
+    Pass the same flag to :func:`path_unheading`.
     """
-    row_re = _PATH_ROW_BACKSLASH_RE if backslash else _PATH_ROW_RE
+    row_re = _LISTING_ROW_RE if backslash else _PATH_ROW_RE
     lines, had_trailing = _split_keep_trailing(text)
     matches = []
     for ln in lines:
@@ -664,7 +668,8 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     raises; unknown kinds pass through.
 
     ``listing=True`` says the content is known to be a file listing (the command
-    printed one), which lets the ``paths`` fold read ``\\`` as a separator.
+    printed one), which lets the ``paths`` fold read ``\\`` as a separator and
+    take rows directly under ``./`` or ``../``.
 
     Set ``HEADROOM_LOSSLESS_COMPACTION=0`` to disable every fold here while
     leaving the rest of the pipeline (Kompress, SmartCrusher, CCR) active. The
@@ -723,10 +728,10 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
 
         if kind == "paths":
             # Pure path listings (find/ls -1/rg -l): fold repeated parent dirs.
-            # As in "search", the "\" fold for Windows paths is an extra
-            # candidate and the smallest exact round-trip wins.
+            # As in "search", the fold for known listings is an extra candidate
+            # and the smallest exact round-trip wins.
             best = content
-            for backslash in (False, True) if listing and "\\" in content else (False,):
+            for backslash in (False, True) if listing else (False,):
                 candidate = path_heading(content, backslash=backslash)
                 # Size first: text that is not a pure listing comes back
                 # unchanged, and decoding it would copy a line that ends in a
