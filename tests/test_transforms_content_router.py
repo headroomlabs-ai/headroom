@@ -2120,6 +2120,27 @@ def test_freeze_on_pins_passthrough_verdict_across_turns(
     assert router._freeze_pin_hits > 0, "freeze must pin compress over a tightening min_ratio"
 
 
+def test_freeze_is_off_under_prefix_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under prefix replay a warm router must send what a cold replica sends:
+    a verdict frozen by an earlier, lower-pressure conversation must not pin
+    a result the current tail's threshold rejects."""
+    monkeypatch.setenv("HEADROOM_FREEZE_BLOCK_DECISION", "1")
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    content = _content_of_n_words(200)
+
+    def send(router: ContentRouter, limit: int) -> str:
+        return router.apply(
+            [{"role": "tool", "tool_call_id": "t1", "content": content}],
+            _ChurnTokenizer(),
+            model_limit=limit,
+        ).messages[0]["content"]
+
+    warm = _churn_router(monkeypatch, ratio=0.75)
+    assert send(warm, 100000).startswith("[C]")  # low pressure: compressed, verdict frozen
+    cold = _churn_router(monkeypatch, ratio=0.75)
+    assert send(warm, 100) == send(cold, 100) == content
+
+
 def test_model_not_ready_passthrough_is_not_frozen(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

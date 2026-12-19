@@ -3780,7 +3780,11 @@ class ContentRouter(Transform):
         Reads ``HEADROOM_FREEZE_BLOCK_DECISION`` each call so it can be
         toggled per-process without restart in tests. Default off → the
         verdict store is never touched and behaviour is byte-identical.
+        Always off under prefix replay: a verdict frozen in this process would
+        pin bytes a cold replica, applying the tail's own threshold, rejects.
         """
+        if prefix_replay_enabled():
+            return False
         return os.environ.get("HEADROOM_FREEZE_BLOCK_DECISION", "").strip().lower() in {
             "1",
             "true",
