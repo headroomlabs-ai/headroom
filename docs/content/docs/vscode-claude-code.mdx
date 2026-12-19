@@ -41,16 +41,17 @@ user settings file:
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787/p/your-project",
-    "ENABLE_TOOL_SEARCH": "true"
+    "ENABLE_TOOL_SEARCH": "false"
   }
 }
 ```
 
 `ANTHROPIC_BASE_URL` changes the endpoint, not the selected model.
-`ENABLE_TOOL_SEARCH` keeps Claude Code's on-demand tool loading enabled when it
-uses a custom endpoint. Existing settings and prior values for both variables are
-preserved for restoration. Headroom does not store or replace your Anthropic
-credentials.
+`ENABLE_TOOL_SEARCH` turns off Claude Code's deferred tool search for the
+extension, because the VS Code webview cannot render its tool-search result
+blocks ([issue #2028](https://github.com/headroomlabs-ai/headroom/issues/2028)).
+Existing settings and prior values for both variables are preserved for
+restoration. Headroom does not store or replace your Anthropic credentials.
 
 To opt into Claude Code's 1M context selector, run:
 
