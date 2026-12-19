@@ -996,6 +996,69 @@ def _is_refused_browser_request(request: Request) -> bool:
     return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
+def _check_state_level(config: ProxyConfig, level: str) -> None:
+    """Refuse settings a ``HEADROOM_STATE`` level forbids (``no_content``, ``none``).
+
+    Both levels forbid content on disk, in shared stores and in logs; ``none``
+    also forbids keeping it in memory for a later turn. The one check:
+    ``run_server`` calls it before uvicorn forks workers (a worker that raises
+    is respawned forever) and ``_apply_state_level`` calls it for embedders
+    that build the app directly.
+    """
+    from headroom.cache.compression_store import PAYLOAD_PREVIEW_ENV, payload_preview_enabled
+    from headroom.cache.shared_sessions import STORE_ENV
+    from headroom.proxy.helpers import codex_wire_debug_enabled
+    from headroom.proxy.probe_recorder import RECORD_DIR_ENV
+
+    ccr_backend = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    ccr_retrieval = (os.environ.get("HEADROOM_CCR_RETRIEVAL") or "").strip().lower()
+    keepers = {
+        "--log-messages / HEADROOM_LOG_MESSAGES": config.log_full_messages,
+        "--codex-wire-debug / HEADROOM_CODEX_WIRE_DEBUG": codex_wire_debug_enabled(),
+        RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
+        f"{PAYLOAD_PREVIEW_ENV} (tool output in logs)": payload_preview_enabled(),
+        f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
+        "HEADROOM_CCR_RETRIEVAL=file (originals on disk)": ccr_retrieval == "file",
+        f"{STORE_ENV} (session transcripts in Redis)": bool(os.environ.get(STORE_ENV, "").strip()),
+        # Kept in process memory for the next turn: allowed in no_content only.
+        "HEADROOM_BACKGROUND_COMPRESSION": level == "none"
+        and os.environ.get("HEADROOM_BACKGROUND_COMPRESSION", "").strip().lower()
+        in ("1", "true", "yes", "on"),
+    }
+    for setting, enabled in keepers.items():
+        if enabled:
+            raise ConfigurationError(
+                f"{setting} keeps request content where HEADROOM_STATE={level} "
+                "forbids it; unset one of them."
+            )
+
+
+def _apply_state_level(config: ProxyConfig, level: str) -> None:
+    """Apply a ``HEADROOM_STATE`` stricter than ``full``.
+
+    Both levels write nothing to disk (the JSONL request log included, however
+    the config was built) and turn the semantic cache off (it holds whole
+    responses and adds nothing to savings). ``none`` also stops every
+    in-memory store that keeps content for a later turn; those stores consult
+    ``paths.retains_content()`` directly.
+    """
+    _check_state_level(config, level)
+    config.stateless = True
+    config.cache_enabled = False
+    config.log_file = None
+    if level == "none":
+        logger.info(
+            "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "
+            "snapshots and compression caches request-scoped, router result and "
+            "thinking caches off"
+        )
+    else:
+        logger.info(
+            "HEADROOM_STATE=no_content: no disk writes, semantic cache off; session "
+            "and compression state kept in process memory only"
+        )
+
+
 def _apply_stateless_persistence(config: ProxyConfig) -> None:
     """When the proxy runs stateless, force global persisters to in-memory so no
     files are written to the workspace.
@@ -1206,6 +1269,9 @@ class HeadroomProxy(
         # (output-savings recorder, etc.) can skip workspace writes.
         from headroom import paths as _hr_paths
 
+        _state = _hr_paths.state_level()
+        if _state != "full":
+            _apply_state_level(config, _state)
         _hr_paths.set_process_stateless(config.stateless)
         # Stateless: keep TOIN learning in-memory; never touch toin.json.
         _apply_stateless_persistence(self.config)
@@ -1492,7 +1558,8 @@ class HeadroomProxy(
 
         self.logger = (
             RequestLogger(
-                log_file=config.log_file,
+                # Stateless mode writes nothing to disk, whatever the launch path.
+                log_file=None if config.stateless else config.log_file,
                 log_full_messages=config.log_full_messages,
             )
             if config.log_requests
@@ -1507,6 +1574,9 @@ class HeadroomProxy(
         # HTTP/1.1-only client for ChatGPT passthrough (Cloudflare challenges
         # our HTTP/2 fingerprint on its sensitive account endpoints).
         self.http_client_h1: httpx.AsyncClient | None = None
+        # Extensions append ``observer(url, headers, payload)`` to see each frame
+        # sent upstream on a Responses WebSocket (see _notify_ws_upstream_observers).
+        self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
         self._upstream_retirer = UpstreamClientRetirer()
@@ -2147,13 +2217,17 @@ class HeadroomProxy(
         gone quiet. Losing one costs at most a single cache-write turn
         upstream; it never fails a request.
         """
+        from headroom.cache.compression_cache import CompressionCache
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            # HEADROOM_STATE=none: the cache lives only as long as the request.
+            return CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
         with self._compression_caches_lock:
             now = time.time()
             self._maybe_cleanup_compression_caches(now)
             cache = self._compression_caches.get(session_id)
             if cache is None:
-                from headroom.cache.compression_cache import CompressionCache
-
                 # Evict the least-recently-used quarter at capacity. The
                 # OrderedDict is maintained in access order, so the front is
                 # always the idlest session — never a busy long-lived one.
@@ -3232,6 +3306,9 @@ def _register_memory_components(proxy: HeadroomProxy, tracker: MemoryTracker) ->
     if proxy.logger and "request_logger" not in tracker.registered_components:
         tracker.register("request_logger", proxy.logger.get_memory_stats)
 
+    if "session_tracker" not in tracker.registered_components:
+        tracker.register("session_tracker", proxy.session_tracker_store.memory_stats)
+
     # Register batch context store (global singleton)
     if "batch_context_store" not in tracker.registered_components:
         try:
@@ -3765,8 +3842,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # in tests or library contexts does not silently attach a RotatingFileHandler
     # to the user's live proxy log. Multi-worker processes add their PID so
     # same-port workers never share a RotatingFileHandler target. Stateless
-    # mode must not create a log directory or file.
-    if not config.stateless:
+    # mode must not create a log directory or file; read the process flag too,
+    # since an ASGI factory caller may set it only through the environment
+    # (HEADROOM_STATELESS, or any HEADROOM_STATE but full).
+    from headroom import paths as _hr_paths
+
+    if not config.stateless and not _hr_paths.process_is_stateless():
         _setup_file_logging(
             config.port,
             process_id=os.getpid() if config.worker_processes > 1 else None,
@@ -5414,9 +5495,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     )
     async def settings_schema(_request: Request):
         """Registry + grouped fields + effective values for the settings form."""
+        from headroom.presets import preset_set_env_keys
+
+        # Values the profile or the preset generated are not operator exports,
+        # so they stay editable. Workers inherit the preset's record.
         schema = settings_store.to_schema(
             runtime_values=_settings_runtime_values(config),
-            env_override_exclusions=config.profile_seeded_env_keys,
+            env_override_exclusions=config.profile_seeded_env_keys | preset_set_env_keys(),
         )
         # Tell the UI whether this is a supervised (docker/service) install, where
         # manifest-baked knobs (HEADROOM_PORT/HEADROOM_HOST) are owned by the
@@ -7372,10 +7457,19 @@ def create_app_from_env() -> FastAPI:
     # Seed the coding-profile defaults into the process env BEFORE reading config,
     # so the uvicorn factory launch gets Headroom's out-of-box posture (cache mode,
     # tool-search, dedupe, read protection, …). setdefault → explicit env wins.
+    from headroom import presets
     from headroom.agent_savings import seed_proxy_env_defaults
 
+    # A uvicorn worker inherits the parent's preset; a factory launched
+    # directly (uvicorn --factory) applies HEADROOM_PRESET here.
+    presets.apply_preset()
+    presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
+    # HEADROOM_STATELESS (or a stateless preset) must also stop file logging.
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     config.profile_seeded_env_keys = frozenset(
         set(config.profile_seeded_env_keys) | set(seeded_env_keys)
     )
@@ -7472,6 +7566,17 @@ def run_server(
     _bind = evaluate_bind_policy(config.host, config.proxy_token)
     if _bind.refused:
         print(f"ERROR: {_bind.message()}", file=sys.stderr)
+        sys.exit(2)
+    # Same for HEADROOM_STATE: uvicorn respawns a worker that fails in
+    # create_app, so a bad combination must stop the parent instead.
+    from headroom import paths as _hr_paths
+
+    try:
+        _state = _hr_paths.state_level()
+        if _state != "full":
+            _check_state_level(config, _state)
+    except ConfigurationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     if workers < 1:
         raise ValueError("workers must be >= 1")
@@ -8121,6 +8226,17 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    from headroom import presets
+
+    try:
+        presets.apply_preset()  # before the env reads below; explicit env wins
+        presets.refuse_loosening(
+            {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if args.log_messages else {})}
+        )
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+    presets.log_active_preset()
+
     # Environment variable defaults (HEADROOM_* prefix)
     # CLI args override env vars, env vars override ProxyConfig defaults
     env_code_aware = _get_env_bool("HEADROOM_CODE_AWARE_ENABLED", True)
@@ -8298,4 +8414,7 @@ if __name__ == "__main__":
     workers = _get_env_int("HEADROOM_WORKERS", args.workers)
     limit_concurrency = _get_env_int("HEADROOM_LIMIT_CONCURRENCY", args.limit_concurrency)
 
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     run_server(config, workers=workers, limit_concurrency=limit_concurrency)
