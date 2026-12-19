@@ -538,7 +538,9 @@ def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply, ccr_mark
         tcs = (response.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
         return any(tc.get("function", {}).get("name") == "headroom_retrieve" for tc in tcs)
 
-    async def handle_retrieve(response, messages, tools, api_call_fn, provider="openai"):
+    async def handle_retrieve(
+        response, messages, tools, api_call_fn, provider="openai", history=None
+    ):
         return await api_call_fn(
             messages
             + [
@@ -824,7 +826,9 @@ def test_backend_path_resolves_retrieval_after_ccr_and_hook_redrive(ccr_marker):
         tcs = (response.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
         return any(tc.get("function", {}).get("name") == "headroom_retrieve" for tc in tcs)
 
-    async def handle_retrieve(response, messages, tools, api_call_fn, provider="openai"):
+    async def handle_retrieve(
+        response, messages, tools, api_call_fn, provider="openai", history=None
+    ):
         return await api_call_fn(
             messages
             + [{"role": "tool", "tool_call_id": "call_retrieve", "content": "full content"}],

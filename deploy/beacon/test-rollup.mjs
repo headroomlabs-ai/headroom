@@ -438,6 +438,15 @@ if (dir) {
   full.model_usage = [{ model: 'claude-haiku-4-5', ...usage }];
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
+  full.images = {
+    requests: 1, new: 2, max_per_request: 2,
+    by_kind: [{ media: 'png', source: 'base64', origin: 'message', n: 2, bytes: 4096 }],
+    hist: {
+      bytes: { edges: [16384, 65536], counts: [2, 0, 0] },
+      long_side_px: { edges: [256, 512], counts: [0, 2, 0] },
+    },
+    compression: [{ technique: 'downscale', n: 1 }],
+  };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
@@ -484,6 +493,7 @@ if (dir) {
   injected.client_versions[0].version = '2.1.311-host.internal'; // not a release number
   injected.install.hostname = 'build-7';
   injected.install.age_days = 'twelve';
+  injected.images.hist.synthetic = { edges: [1], counts: [1] }; // unknown histogram
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
