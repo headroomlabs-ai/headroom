@@ -455,6 +455,11 @@ snapshot — not a delta — carrying:
   `x-claude-code-agent-id` header. Headroom uses that header and
   `x-claude-code-session-id` to group requests in memory and sends neither: the payload
   holds the counts, never an id, an agent name or anything from the prompt.
+- **Credential kind** (`credentials`): how many requests each coding agent made with a login
+  (`oauth`, for example a Claude subscription), with an API key (`api_key`), with some other
+  credential (`other`) or with none. Headroom looks only at which header carried the
+  credential and at its public prefix (`sk-ant-oat`, `sk-`); no part of the credential is
+  sent or logged.
 
 Alongside each report go resource attributes: a random per-install UUID, Headroom version,
 OS type, CPU architecture, and — when known — install mode and detected stack.

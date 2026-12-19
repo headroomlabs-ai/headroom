@@ -89,6 +89,7 @@ V2_TOP = {
     "client_usage",
     "model_usage",
     "client_versions",
+    "credentials",
     "install",
     "conversations",
 }
@@ -143,12 +144,14 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
     yield
     S._staged_strategies.clear()
     S._staged_stacks.clear()
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
 
 
 @pytest.fixture
@@ -921,6 +924,11 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
         for i in range(S.MAX_CLIENT_VERSIONS)
     ]
+    kinds = sorted(S._CREDENTIAL_KINDS)
+    payload["credentials"] = [
+        {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
+        for i in range(S.MAX_CREDENTIAL_ROWS)
+    ]
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
     assert len(sent) <= 64 * 1024, f"sent {len(sent):,} B, over the 64KB receiver cap"
@@ -1056,6 +1064,38 @@ def test_a_caller_supplied_client_name_never_reaches_the_usage_tables(beacon_on)
     assert payload["client_versions"] == []
 
 
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"authorization": "Bearer sk-ant-oat01-abc"}, "oauth"),
+        ({"authorization": "bearer  aaa.bbb.ccc"}, "oauth"),
+        ({"authorization": "Bearer sk-proj-abc"}, "api_key"),
+        ({"x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({"x-goog-api-key": "abc"}, "api_key"),
+        ({"authorization": "Bearer gateway-token"}, "other"),
+        ({"authorization": "AWS4-HMAC-SHA256 Credential=x"}, "other"),
+        ({"authorization": "Bearer gateway-token", "x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({}, "none"),
+    ],
+)
+def test_credential_kind_ignores_the_user_agent(headers, expected):
+    from headroom.proxy.auth_mode import classify_credential
+
+    assert classify_credential({"user-agent": "claude-cli/2.1.311", **headers}) == expected
+
+
+def test_only_a_known_credential_kind_is_staged_and_the_harness_is_pooled(beacon_on):
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("acme-corp-billing", "api_key")
+    S.record_credential("claude-code", "sk-ant-api03-abc")
+    payload = emit(Outcome())
+    assert payload["credentials"] == [
+        {"client": "claude_code", "kind": "oauth", "n": 2},
+        {"client": "other", "kind": "api_key", "n": 1},
+    ]
+
+
 def test_the_known_client_list_covers_every_harness_the_proxy_can_name():
     from headroom.proxy.auth_policy import CLIENT_UA_MAP
     from headroom.telemetry.context import _KNOWN_WRAP_AGENTS
@@ -1161,5 +1201,6 @@ def test_the_proxy_reports_the_harness_release_it_was_called_by(beacon_on):
     rows: list[dict[str, Any]] = []
     S.get_session_aggregator().flush_all(emit=rows.append)
     assert rows[-1]["client_versions"] == [{"client": "claude_code", "version": "2.1.311", "n": 1}]
+    assert rows[-1]["credentials"] == [{"client": "claude_code", "kind": "api_key", "n": 1}]
     assert rows[-1]["client_usage"][0]["client"] == "claude_code"
     assert "host-a" not in json.dumps(rows[-1])

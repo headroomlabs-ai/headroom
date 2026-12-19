@@ -437,6 +437,7 @@ if (dir) {
   full.client_usage = [{ client: 'claude_code', ...usage }, { client: 'via_compress_api', ...usage }];
   full.model_usage = [{ model: 'claude-haiku-4-5', ...usage }];
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
+  full.credentials = [{ client: 'claude_code', kind: 'oauth', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
   full.conversations.by_role = [
     { role: 'helper', conversations: 2, started_alongside: 2, joined_midway: 0, ...usage,
@@ -488,6 +489,7 @@ if (dir) {
   injected.client_usage[0].prompt = 'x';                         // unknown key in a usage row
   injected.client_usage[1].client = 'Acme Corp Billing';         // not a harness slug
   injected.client_versions[0].version = '2.1.311-host.internal'; // not a release number
+  injected.credentials[0].kind = 'sk-ant-api03-abc';             // not a credential kind
   injected.install.hostname = 'build-7';
   injected.conversations.by_role[0].agent_id = 'a625b241250efafc5'; // an id the client must never send
   injected.conversations.by_role[1].role = 'code-reviewer';        // an agent type, not a role
@@ -501,6 +503,7 @@ if (dir) {
   delete expected.trajectory.kinds;
   delete expected.client_usage[1].client;
   delete expected.client_versions[0].version;
+  delete expected.credentials[0].kind;
   delete expected.install.age_days;
   delete expected.conversations.by_role[1].role;
   expected.config.push({ key: 'endpoint' });

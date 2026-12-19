@@ -101,6 +101,10 @@ them apart by presence):
   a visible row instead of a silent gap.
 * ``client_versions`` — the harness's own release (``claude-code 2.1.311``).
   Harness releases change request shape far more often than Headroom does.
+* ``credentials`` — requests by harness and by kind of credential (``oauth``
+  for a subscription or ChatGPT login, ``api_key``, ``other``, ``none``). The
+  proxy's ``AuthMode`` cannot answer this: it reads every known coding harness
+  as ``subscription`` from the User-Agent, whatever key it carries.
 * ``install`` — how old this install id is, and whether it lives in a
   container or CI job. Separates a returning user from an id that is minted
   fresh on every run.
@@ -405,6 +409,9 @@ _USAGE_FIELDS = (
 # these rows, so the cap is what bounds them.
 MAX_USAGE_ROWS = 8
 MAX_CLIENT_VERSIONS = 16
+MAX_CREDENTIAL_ROWS = 16
+# Mirrors the return values of `credential_kind` in headroom/proxy/auth_policy.py.
+_CREDENTIAL_KINDS = frozenset({"oauth", "api_key", "other", "none"})
 # Every harness name `client_usage` and `client_versions` may carry. The value
 # comes from `classify_client`, which returns the caller's own `X-Client`
 # header when one is sent, so a shape check alone would put whatever a caller
@@ -556,6 +563,9 @@ _staged_tool_shapes: dict[str, list[int]] = {}
 # the User-Agent, and it runs before any outcome exists. See
 # `record_client_version`.
 _staged_client_versions: dict[tuple[str, str], int] = {}
+# (harness, credential kind) -> requests. Staged for the same reason. See
+# `record_credential`.
+_staged_credentials: dict[tuple[str, str], int] = {}
 
 
 def _pct(numerator: float, denominator: float) -> float:
@@ -1021,6 +1031,7 @@ class _Session:
     client_usage: dict[str, list[int]] = field(default_factory=dict)
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    credentials: dict[tuple[str, str], int] = field(default_factory=dict)
     # role -> one count per `_USAGE_FIELDS` column.
     role_usage: dict[str, list[int]] = field(default_factory=dict)
     # conversation key -> [role, model calls, opening input-side tokens, still
@@ -1505,6 +1516,13 @@ class _Session:
                 {"client": client, "version": version, "n": count}
                 for (client, version), count in sorted(self.client_versions.items())
             ],
+            # Requests by harness and credential kind: a subscription login or
+            # an API key. Counted at the HTTP layer like `client_versions`, so
+            # the same reading applies: requests, not turns.
+            "credentials": [
+                {"client": client, "kind": kind, "n": count}
+                for (client, kind), count in sorted(self.credentials.items())
+            ],
             "install": _install_facts(),
             # The session divided by who was talking: a harness's `main`
             # conversation, the `helper` (sub-agent) conversations it started,
@@ -1826,6 +1844,9 @@ def _fold_extra(
     for version_key, count in _drain_staged_client_versions().items():
         if version_key in sess.client_versions or len(sess.client_versions) < MAX_CLIENT_VERSIONS:
             sess.client_versions[version_key] = sess.client_versions.get(version_key, 0) + count
+    for credential_key, count in _drain_staged(_staged_credentials).items():
+        if credential_key in sess.credentials or len(sess.credentials) < MAX_CREDENTIAL_ROWS:
+            sess.credentials[credential_key] = sess.credentials.get(credential_key, 0) + count
 
     # -- distributions ------------------------------------------------------
     sess.observe("turn_tokens", original)
@@ -2682,14 +2703,36 @@ def record_request_agent(session_id: Any, agent_id: Any) -> None:
     _request_agent.set((session, agent) if session or agent else None)
 
 
+def record_credential(client: Any, kind: str) -> None:
+    """Beacon entry point for one request's credential kind.
+
+    Called from the proxy's HTTP middleware beside `record_client_version`.
+    The harness pools into "other" unless it is a known name, and a kind
+    outside `_CREDENTIAL_KINDS` contributes nothing.
+    """
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled() or kind not in _CREDENTIAL_KINDS:
+        return
+    key = (_known_client(client), kind)
+    with _staged_lock:
+        if key in _staged_credentials or len(_staged_credentials) < MAX_CREDENTIAL_ROWS:
+            _staged_credentials[key] = _staged_credentials.get(key, 0) + 1
+
+
+def _drain_staged(staged: dict[tuple[str, str], int]) -> dict[tuple[str, str], int]:
+    """Take every request count from one staging table."""
+    with _staged_lock:
+        if not staged:
+            return {}
+        drained = dict(staged)
+        staged.clear()
+        return drained
+
+
 def _drain_staged_client_versions() -> dict[tuple[str, str], int]:
     """Take every staged (harness, version) request count."""
-    with _staged_lock:
-        if not _staged_client_versions:
-            return {}
-        drained = dict(_staged_client_versions)
-        _staged_client_versions.clear()
-        return drained
+    return _drain_staged(_staged_client_versions)
 
 
 def _drain_staged_strategies() -> dict[str, list[int]]:

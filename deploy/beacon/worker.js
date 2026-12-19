@@ -109,6 +109,8 @@ const ALLOWED_KEYS = [
   'model_usage',
   // The harness's own release, numeric parts only.
   'client_versions',
+  // Requests by harness and kind of credential: login, API key, other, none.
+  'credentials',
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
@@ -216,6 +218,7 @@ const NESTED = {
   client_usage: [{ client: SLUG, ...USAGE }],
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
+  credentials: [{ client: SLUG, kind: /^(?:oauth|api_key|other|none)$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
   conversations: {
     by_role: [{
