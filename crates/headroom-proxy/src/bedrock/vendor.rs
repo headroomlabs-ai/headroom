@@ -21,8 +21,10 @@
 /// `is_anthropic_model_id` return false, silently skipping
 /// compression for that region's inference profiles (`au.`/`jp.`/
 /// `us-gov.` were missing until review of the stats work caught it).
-pub(crate) const GEO_PREFIXES: [&str; 7] =
-    ["eu.", "us.", "us-gov.", "apac.", "au.", "jp.", "global."];
+/// `ca.` fronts Canada profiles in the `llm-prices` Bedrock catalog.
+pub(crate) const GEO_PREFIXES: [&str; 8] = [
+    "eu.", "us.", "us-gov.", "apac.", "au.", "jp.", "ca.", "global.",
+];
 
 /// Strip a cross-region inference-profile geo prefix, if present.
 /// `eu.anthropic.claude-…` → `anthropic.claude-…`; ids without a
