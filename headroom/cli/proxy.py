@@ -371,7 +371,36 @@ def dashboard(port: int | None, no_open: bool) -> None:
             pass
 
 
+def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    """Fill in --preset / HEADROOM_PRESET before Click reads other options' env vars.
+
+    Validation waits for the resolved flags (--no-telemetry, --stateless) in
+    the proxy command, before any startup work.
+    """
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    if value:
+        os.environ[presets.PRESET_ENV] = value
+    try:
+        presets.fill_preset()
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
+
+
 @main.command()
+@click.option(
+    "--preset",
+    envvar="HEADROOM_PRESET",
+    is_eager=True,
+    expose_value=False,
+    callback=_apply_preset_option,
+    help=(
+        "Configure Headroom for a deployment type: laptop, provider, provider-zdr or "
+        "gateway-stateless. Explicit settings win, except values provider-zdr refuses "
+        "(env: HEADROOM_PRESET)"
+    ),
+)
 @click.option(
     "--headroom-deployment-profile",
     hidden=True,
@@ -1561,7 +1590,12 @@ def proxy(
     )
 
     # Stateless mode: CLI flag or env var. HEADROOM_STATE=none implies it.
-    _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    from headroom.exceptions import ConfigurationError
+
+    try:
+        _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
     is_stateless = stateless or _paths.process_is_stateless()
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
@@ -1576,6 +1610,22 @@ def proxy(
         os.environ["HEADROOM_CODEX_WIRE_DEBUG_DIR"] = codex_wire_debug_dir or str(
             _paths.codex_wire_debug_dir()
         )
+
+    # provider-zdr also refuses the content-keeping CLI flags (--telemetry
+    # and --codex-wire-debug wrote their env vars just above).
+    from headroom import presets
+
+    # Only the --stateless flag overrides HEADROOM_STATELESS here: a state
+    # level that implies stateless mode must not hide an exported opt-out.
+    resolved_flags = {
+        **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {}),
+        **({"HEADROOM_STATELESS": "1"} if stateless else {}),
+    }
+    try:
+        presets.refuse_loosening({**os.environ, **resolved_flags})
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    presets.log_active_preset()
 
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and
