@@ -711,23 +711,71 @@ fn is_progress_update_of(segment: &str, next: &str) -> bool {
     shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
 }
 
-/// True when `segment` reads as a progress frame: its last token is a whole
-/// progress counter (`100%`, `3/10`, `[=====>`) or it is a curl meter row,
-/// unlike a message that only mentions one (`disk full (100% used)`,
-/// `No space left on device: /cache/2026/12`).
+/// True when `segment` reads as a progress frame, on affirmative evidence
+/// only: it is a bar (`[=====>`) or a curl meter row, or it ends in a whole
+/// counter (`100%`, `3/10`) and is either nothing but counters or carries a
+/// progress verb (`Downloading libc: 100%`). A message that only ends in a
+/// number keeps its diagnostic rank (`No space left on device (used: 100%)`,
+/// `No space left on device: ../..`).
 fn is_progress_frame(segment: &str) -> bool {
     let Some(last) = segment.split_whitespace().last() else {
         return false;
     };
     let uncolored = without_sgr(last);
     let token = uncolored.trim_matches(['(', ')', '[', ']']);
-    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let is_percent = token.strip_suffix('%').is_some_and(is_number);
-    let is_count = token
-        .split_once('/')
-        .is_some_and(|(done, total)| is_number(done) && is_number(total));
+    let is_counter = token.strip_suffix('%').is_some_and(is_decimal)
+        || token
+            .split_once('/')
+            .is_some_and(|(done, total)| is_decimal(done) && is_decimal(total));
     let is_bar = token.chars().all(|c| "#=█▓▒░>-.".contains(c)) && shows_progress(token);
-    is_percent || is_count || is_bar || is_curl_meter_row(segment)
+    let words: Vec<String> = without_sgr(segment)
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let names_progress =
+        words.is_empty() || words.iter().any(|w| PROGRESS_VERBS.contains(&w.as_str()));
+    (is_counter && names_progress) || is_bar || is_curl_meter_row(segment)
+}
+
+/// Words that announce a progress update (`Downloading`, git's `Receiving
+/// objects`, `Progress:`), the evidence `is_progress_frame` needs before it
+/// reads a trailing counter as a progress frame.
+const PROGRESS_VERBS: &[&str] = &[
+    "building",
+    "cloning",
+    "compiling",
+    "compressing",
+    "copying",
+    "counting",
+    "downloaded",
+    "downloading",
+    "extracting",
+    "fetching",
+    "indexing",
+    "installing",
+    "progress",
+    "pulling",
+    "pushing",
+    "receiving",
+    "resolving",
+    "syncing",
+    "transferring",
+    "unpacking",
+    "uploading",
+    "verifying",
+    "writing",
+];
+
+/// True for a plain decimal amount: at least one digit and at most one `.`
+/// (`100`, `12.5`), so a path such as `../..` is not a number.
+fn is_decimal(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().filter(|b| *b == b'.').count() <= 1
 }
 
 /// `token` without ANSI color sequences (`ESC [ digits/; m`), so a colored
@@ -775,10 +823,7 @@ fn shows_progress(segment: &str) -> bool {
 /// current speed). It has no `%`, unlike the meter header.
 fn is_curl_meter_row(segment: &str) -> bool {
     let columns: Vec<&str> = segment.split_whitespace().collect();
-    let is_amount = |token: &str| {
-        let digits = token.trim_end_matches(['k', 'M', 'G', 'T', 'P']);
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    };
+    let is_amount = |token: &str| is_decimal(token.trim_end_matches(['k', 'M', 'G', 'T', 'P']));
     let is_time = |token: &str| {
         let parts: Vec<&str> = token.split(':').collect();
         parts.len() == 3
@@ -4387,8 +4432,10 @@ mod tests {
         assert!(out.contains("permission denied: /cache"), "{out}");
     }
 
-    #[test]
-    fn numeric_path_in_cause_is_not_a_progress_counter() {
+    /// Ten standalone download frames on lines 10..100, then `INFO Checking
+    /// cache` and `cause` on one carriage-return line at 180, compressed with
+    /// CCR off.
+    fn compress_downloads_then_cache_cause(cause: &str) -> String {
         let pkgs = [
             "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
         ];
@@ -4397,15 +4444,29 @@ mod tests {
             .enumerate()
             .map(|(i, pkg)| (10 + i * 10, format!("Downloading {pkg}: 100%")))
             .collect();
-        special.push((
-            180,
-            "INFO Checking cache\rNo space left on device: /cache/2026/12".to_string(),
-        ));
-        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
-        assert!(
-            out.contains("No space left on device: /cache/2026/12"),
-            "{out}"
-        );
+        special.push((180, format!("INFO Checking cache\r{cause}")));
+        compress_without_ccr(&routine_log_with(&special, 200), Default::default())
+    }
+
+    #[test]
+    fn numeric_path_in_cause_is_not_a_progress_counter() {
+        let cause = "No space left on device: /cache/2026/12";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn parent_directory_path_in_cause_is_not_a_progress_counter() {
+        let cause = "No space left on device: ../..";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn colored_percentage_in_cause_is_not_a_progress_frame() {
+        let cause = "No space left on device (used: \x1b[31m100%\x1b[0m)";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
     }
 
     #[test]
