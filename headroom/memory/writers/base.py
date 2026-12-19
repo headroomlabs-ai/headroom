@@ -14,7 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ...managed_block import block_pattern, find_managed_block, sanitize_block_text
+from ...managed_block import (
+    block_pattern,
+    close_open_fence,
+    find_managed_block,
+    sanitize_block_text,
+)
 
 # Marker delimiters for Headroom-managed sections (matches learn/writer.py).
 # Same block pattern and same content sanitising: memory content is
@@ -149,7 +154,9 @@ class AgentWriter(ABC):
 
         # Format in agent-specific way, then make sure nothing in the memory
         # text can close our markers or hide itself from the reader.
-        formatted = sanitize_block_text(self.format_memories(budgeted))
+        # A memory may end inside an unclosed code fence; left open, the fence would swallow the
+        # end marker and the next export could no longer find (and replace) this section.
+        formatted = close_open_fence(sanitize_block_text(self.format_memories(budgeted)))
 
         # Wrap in markers
         section = f"{MARKER_START}\n{formatted}\n{MARKER_END}"

@@ -14,11 +14,16 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from markdown_it.token import Token
-
 from headroom._subprocess import run
 
-from ..managed_block import LINE, MARKDOWN, find_managed_block, sanitize_block_text
+from ..managed_block import (
+    LINE,
+    MARKDOWN,
+    close_open_fence,
+    find_managed_block,
+    sanitize_block_text,
+    unclosed_fence,
+)
 from ._shared import claude_config_dir
 from .models import (
     ProjectInfo,
@@ -40,58 +45,9 @@ _MARKDOWN = MARKDOWN
 _LINE = LINE
 
 
-def _unclosed_fence(text: str) -> Token | None:
-    """Return the code fence that *text* ends inside without a closing line, or None."""
-    source = text + "\n"
-    lines = len(_LINE.findall(source))
-    # With a final line break every content line of a fence ends with one, so a fence
-    # without a closer holds one content line more than a closed fence of the same span.
-    for token in _MARKDOWN.parse(source):
-        if (
-            token.type == "fence"
-            and token.map is not None
-            and token.map[1] == lines
-            and token.content.count("\n") == token.map[1] - token.map[0] - 1
-        ):
-            return token
-    return None
-
-
-def _block_shape(text: str) -> list[tuple[str, int | None, str]]:
-    return [
-        (t.type, t.map[0] if t.map else None, t.content if t.type == "fence" else "")
-        for t in _MARKDOWN.parse(text + "\n")
-    ]
-
-
-def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
-    """Append the closing fence if *text* ends inside an unclosed code fence.
-
-    Recommendation bodies are transcript-derived. An unclosed fence would keep
-    ``_find_managed_block`` inside a code block up to the end marker, so the
-    block would not be found and every apply would append another one.
-    ``after_paragraph`` says the line before *text* in the file is paragraph text,
-    which decides whether a line such as ``2. ```sh`` continues it or starts a list.
-
-    The closer repeats the opener's fence run behind the container prefix of the
-    opener's line (list markers become spaces, ``>`` stays), and is kept only if the
-    parser then reads it as that fence's closing line and nothing else changes. When
-    it does not, the text is returned unchanged: a fence that ends inside a list item
-    or a blockquote is also ended by the next unindented line, so nothing is swallowed.
-    """
-    lead = "x\n" if after_paragraph else "# x\n"
-    fence = _unclosed_fence(lead + text)
-    if fence is None or fence.map is None:
-        return text
-    opener = re.split(r"\r\n|\r|\n", lead + text)[fence.map[0]]
-    prefix = opener[: opener.index(fence.markup)]
-    closer = "".join(c if c in " \t>" else " " for c in prefix) + fence.markup
-    closed = f"{text}\n{closer}"
-    if _unclosed_fence(lead + closed) is None and _block_shape(lead + closed) == _block_shape(
-        lead + text
-    ):
-        return closed
-    return text
+# Moved to headroom.managed_block so the memory writers close fences the same way.
+_unclosed_fence = unclosed_fence
+_close_open_fence = close_open_fence
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
