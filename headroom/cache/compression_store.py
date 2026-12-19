@@ -48,6 +48,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..exceptions import StorageError
 from ..log_safety import describe_exception, safe_id
+from .backends.memory import entry_bytes
+from .memory_budget import budget_bytes
 
 if TYPE_CHECKING:
     from ..memory.tracker import ComponentStats
@@ -57,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CCR_TTL_SECONDS = 1800  # session-scale; override via HEADROOM_CCR_TTL_SECONDS
 CCR_TTL_SECONDS_ENV = "HEADROOM_CCR_TTL_SECONDS"
+# Byte budget for an in-process backend: original + compressed text held.
+CCR_MEMORY_MAX_MB_ENV = "HEADROOM_CCR_MEMORY_MAX_MB"
+DEFAULT_CCR_MEMORY_MAX_MB = 256
 
 _RETRIEVAL_LOG_PREVIEW_CHARS = 4096
 # Previews carry verbatim tool-result content (post-redaction) — source code,
@@ -243,6 +248,7 @@ class CompressionStore:
         default_ttl: int = DEFAULT_CCR_TTL_SECONDS,
         enable_feedback: bool = True,
         backend: CompressionStoreBackend | None = None,
+        max_bytes: int | None = None,
     ):
         """Initialize the compression store.
 
@@ -255,6 +261,9 @@ class CompressionStore:
                      defaults to SQLiteBackend for restart/multi-worker
                      safety. Custom backends can be passed for
                      persistence (MongoDB, Redis).
+            max_bytes: Byte budget for an in-process backend (one that
+                     reports ``content_bytes``); 0 = none. Default
+                     ``HEADROOM_CCR_MEMORY_MAX_MB`` (256 MB).
         """
         # Import here to avoid circular imports
         from .backends import InMemoryBackend
@@ -262,6 +271,17 @@ class CompressionStore:
         self._backend: CompressionStoreBackend = backend or InMemoryBackend()
         self._lock = threading.Lock()
         self._max_entries = max_entries
+        self._max_bytes = (
+            budget_bytes(CCR_MEMORY_MAX_MB_ENV, DEFAULT_CCR_MEMORY_MAX_MB)
+            if max_bytes is None
+            else max_bytes
+        )
+        content_bytes = getattr(self._backend, "content_bytes", None)
+        self._content_bytes = content_bytes if callable(content_bytes) else None
+        self._evictions = 0
+        # Entries stored while larger than the whole byte budget: evicted
+        # first, so one never pushes out the regular entries stored after it.
+        self._oversized: set[str] = set()
         self._default_ttl = default_ttl
         self._enable_feedback = enable_feedback
 
@@ -451,10 +471,57 @@ class CompressionStore:
             # The CCR mirror bridge re-stores the same explicit_hash on every
             # turn a marker is re-encountered, so duplicate stores are common.
             existing = self._backend.get(hash_key)
-            if existing is None:
-                if not self._backend_expires_entries:
-                    self._evict_if_needed()
-            else:
+            size = len(original) + len(compressed)
+            pass_pins = _request_pins.get()
+            pins = pass_pins.hashes if pass_pins is not None else None
+            oversized = self._content_bytes is not None and 0 < self._max_bytes < size
+            needs_room = existing is None or size > entry_bytes(existing)
+            if pass_pins is not None and pins and needs_room:
+                # Keeping only the newest entry larger than the budget would
+                # drop one this pass already returned a marker for; and when
+                # this pass's entries alone leave no room, evicting the rest
+                # would lose their originals without making this one fit.
+                if (
+                    oversized
+                    and any(
+                        k in pins and self._backend.exists(k) for k in self._oversized - {hash_key}
+                    )
+                ) or (
+                    not self._backend_expires_entries
+                    and self._pins_leave_no_room(size, hash_key, pins)
+                ):
+                    pass_pins.refused = True
+                    raise StorageError(
+                        f"CCR store has no room for hash={hash_key} beside the entries "
+                        "this pass points at; keep the original content"
+                    )
+            kept_pinned = False
+            if (
+                existing is not None
+                and size > entry_bytes(existing)
+                and self._over_bytes(size, replacing=hash_key)
+            ):
+                # A longer re-store needs byte room, not a new slot. The expiry
+                # sweep may delete the old entry, so look it up again.
+                kept_pinned = self._evict_if_needed(size, replacing=hash_key)
+                existing = self._backend.get(hash_key)
+            if existing is None and not self._backend_expires_entries:
+                kept_pinned = self._evict_if_needed(size) or kept_pinned
+            if (
+                kept_pinned
+                and (existing is None or size > entry_bytes(existing))
+                and self._over_capacity(size, replacing=hash_key)
+            ):
+                # The only room left is held by entries this request already
+                # returned markers for. Evicting one would leave its marker
+                # unredeemable, so this output stays verbatim instead.
+                if pass_pins is not None:
+                    pass_pins.refused = True
+                raise StorageError(
+                    f"CCR store is full of entries this request points at; not "
+                    f"storing hash={hash_key}, keep the original content"
+                )
+            if existing is not None:
                 # Hash already present. Different content means a true (extremely
                 # rare with SHA256[:24]) collision; same content is a duplicate
                 # re-store. Either way we overwrite in place.
@@ -473,6 +540,15 @@ class CompressionStore:
                     )
                 # Mark old heap entry as stale since we're replacing it.
                 self._mark_heap_entries_stale()
+            if oversized:
+                # Rare. Keep one entry larger than the budget: the newest.
+                for other in self._oversized - {hash_key}:
+                    if self._backend.delete(other):
+                        self._mark_heap_entries_stale()
+                        self._evictions += 1
+                self._oversized = {hash_key}
+            else:
+                self._oversized.discard(hash_key)  # a re-store that shrank
 
             if self._backend.set(hash_key, entry) is False:
                 # Only a backend that absorbs its errors (Redis) returns False;
@@ -481,6 +557,8 @@ class CompressionStore:
                 raise StorageError(
                     f"CCR store did not keep hash={hash_key}; keep the original content"
                 )
+            if pins is not None:
+                pins.add(hash_key)
             self._write_seq += 1
             if self._backend_expires_entries:
                 if existing is None:
@@ -708,7 +786,12 @@ class CompressionStore:
         alone. A key-only ``live`` probe reports that itself; the
         ``get`` fallback asks ``available`` after the lookups, so its state
         reflects whether they actually reached the store.
+
+        Inside a compression pass, keys found live are pinned
+        (:func:`pin_request_entries`): the caller is about to reuse their
+        markers, so later writes in the pass must not evict them.
         """
+        hash_keys = list(hash_keys)
         with self._lock:
             for hash_key in hash_keys:
                 # ``live`` is the key-only probe: the entry's original can be
@@ -736,6 +819,7 @@ class CompressionStore:
                 if entry is None or entry.is_expired():
                     break
             else:
+                self._pin_locked(hash_keys)
                 return True
         # Only the ``get`` fallback is ambiguous: both backends report a failed
         # read as "not found", so ask whether the backend could answer at all.
@@ -855,13 +939,13 @@ class CompressionStore:
                 if self._backend_expires_entries
                 else self._backend.count(),
                 size_bytes=bytes_used,
-                budget_bytes=None,  # No budget set yet
+                budget_bytes=(self._max_bytes or None) if self._content_bytes else None,
                 # A shared store would be read whole to count these.
                 hits=0
                 if self._backend_expires_entries
                 else sum(1 for _, e in self._backend.items() if e.retrieval_count > 0),
                 misses=0,  # CompressionStore doesn't track misses directly
-                evictions=0,  # Would need to track this separately
+                evictions=self._evictions,
             )
 
     def get_retrieval_events(
@@ -938,6 +1022,7 @@ class CompressionStore:
             self._retrieval_events.clear()
             self._pending_feedback_events.clear()
             self._eviction_heap.clear()  # MEDIUM FIX #16: Clear heap too
+            self._oversized.clear()
             self._expiration_heap.clear()
             self._stale_heap_entries = 0  # CRITICAL FIX: Reset stale counter
             self._stale_expiration_heap_entries = 0
@@ -958,18 +1043,77 @@ class CompressionStore:
                 except Exception:
                     pass
 
-    def _evict_if_needed(self) -> None:
-        """Evict expired, then oldest live entries until below capacity.
+    def _over_capacity(self, incoming_bytes: int, replacing: str | None = None) -> bool:
+        """No room for an entry of ``incoming_bytes`` (stored under ``replacing``, if live)."""
+        need_slot = replacing is None or not self._backend.exists(replacing)
+        return (need_slot and self._backend.count() >= self._max_entries) or self._over_bytes(
+            incoming_bytes, replacing
+        )
+
+    def _over_bytes(self, incoming_bytes: int, replacing: str | None = None) -> bool:
+        """An in-process backend would pass its byte budget with an entry of ``incoming_bytes``.
+
+        The live entry under ``replacing`` is about to be overwritten, so its
+        bytes do not count. An entry larger than the whole budget is stored
+        without evicting the rest: emptying the store for it would 404 every
+        live marker.
+        """
+        if (
+            self._content_bytes is None
+            or not 0 < self._max_bytes
+            or incoming_bytes > self._max_bytes
+        ):
+            return False
+        old = self._backend.get(replacing) if replacing is not None else None
+        held: int = self._content_bytes() - (entry_bytes(old) if old is not None else 0)
+        return held + incoming_bytes > self._max_bytes
+
+    def _pin_locked(self, hash_keys: Iterable[str]) -> None:
+        """Pin ``hash_keys`` for the current compression pass, if one is running."""
+        pass_pins = _request_pins.get()
+        if pass_pins is not None:
+            pass_pins.hashes.update(k.lower() for k in hash_keys)
+
+    def _pins_leave_no_room(self, size: int, hash_key: str, pins: set[str]) -> bool:
+        """The pass's other live entries alone leave no room for ``size`` bytes under ``hash_key``."""
+        if not self._over_capacity(size, replacing=hash_key):
+            return False
+        live = [
+            entry
+            for key in pins
+            if key != hash_key
+            and (entry := self._backend.get(key)) is not None
+            and not entry.is_expired()
+        ]
+        if not self._backend.exists(hash_key) and len(live) >= self._max_entries:
+            return True
+        if self._content_bytes is None or not 0 < self._max_bytes or size > self._max_bytes:
+            return False  # no byte budget, or an oversized entry (admitted on its own)
+        return sum(entry_bytes(entry) for entry in live) + size > self._max_bytes
+
+    def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> bool:
+        """Evict expired, then oversized, then oldest live entries until there is room.
+
+        ``replacing`` is a key being re-stored larger: while it is live it
+        needs byte room only, and it is never evicted to make it. Nor is an
+        entry pinned by :func:`pin_request_entries`: its marker is in the
+        output being built. Returns whether a pinned entry was kept.
 
         MEDIUM FIX #16: Use heap for O(log n) eviction instead of O(n) scan.
         CRITICAL FIX: Track and clean stale heap entries to prevent memory leak.
         """
+        pass_pins = _request_pins.get()
+        pins: set[str] | frozenset[str] = pass_pins.hashes if pass_pins else frozenset()
+        kept_pinned = False
         # Avoid the old full backend items() scan per new-key store().
         # The expiration heap keeps cleanup proportional to expired roots.
 
         backend_count = self._backend.count()
         indexed_count = max(0, len(self._eviction_heap) - self._stale_heap_entries)
-        at_capacity = backend_count >= self._max_entries
+        need_slot = replacing is None or not self._backend.exists(replacing)
+        at_capacity = (need_slot and backend_count >= self._max_entries) or self._over_bytes(
+            incoming_bytes, replacing
+        )
         if at_capacity:
             backend_revision = self._read_backend_revision()
             backend_changed = self._backend_revision_reader is not None and (
@@ -992,9 +1136,11 @@ class CompressionStore:
 
             entry = self._backend.get(hash_key)
             if entry is None and at_capacity:
+                # Retry once: a backend may miss transiently. Stop only while
+                # it still reports the key; a key evicted for room is gone.
                 entry = self._backend.get(hash_key)
-                if entry is None:
-                    return
+                if entry is None and self._backend.exists(hash_key):
+                    return False
             heapq.heappop(self._expiration_heap)
             if (
                 entry is not None
@@ -1009,30 +1155,62 @@ class CompressionStore:
                 # Backend-side TTL purges leave the matching eviction tuple stale.
                 self._stale_heap_entries += 1
 
-            if not at_capacity or self._backend.count() < self._max_entries:
-                return
+            if not at_capacity or not self._over_capacity(incoming_bytes, replacing):
+                return False
 
         if not at_capacity:
-            return
+            return False
+
+        evicted = 0
+        for hash_key in list(self._oversized):
+            if not self._over_capacity(incoming_bytes, replacing):
+                break
+            if hash_key in pins and self._backend.exists(hash_key):
+                kept_pinned = True
+                continue
+            self._oversized.discard(hash_key)
+            if hash_key != replacing and self._backend.delete(hash_key):
+                self._mark_heap_entries_stale()
+                evicted += 1
 
         # If still at capacity, remove oldest entries using heap
-        while self._backend.count() >= self._max_entries and self._eviction_heap:
+        skipped: list[tuple[float, str]] = []
+        while self._over_capacity(incoming_bytes, replacing) and self._eviction_heap:
             # Pop oldest from heap (O(log n))
             created_at, hash_key = heapq.heappop(self._eviction_heap)
+            if hash_key == replacing:
+                skipped.append((created_at, hash_key))
+                continue
 
             # Check if entry still exists and matches timestamp
             # (entry might have been deleted or replaced)
             entry = self._backend.get(hash_key)
             if entry is not None and entry.created_at == created_at:
+                if hash_key in pins:
+                    skipped.append((created_at, hash_key))
+                    kept_pinned = True
+                    continue
                 if not entry.is_expired() and self._enable_feedback and entry.retrieval_count == 0:
                     self._record_eviction_success(entry)
                 self._backend.delete(hash_key)
                 self._stale_expiration_heap_entries += 1
+                evicted += 1
             else:
                 # CRITICAL FIX: This was a stale entry, decrement counter
                 # (we already popped it, so the stale entry is now gone)
                 if self._stale_heap_entries > 0:
                     self._stale_heap_entries -= 1
+        for item in skipped:
+            heapq.heappush(self._eviction_heap, item)
+        self._evictions += evicted
+        if evicted:
+            logger.debug(
+                "CCR store: evicted %d entries to stay within %d entries / %d bytes",
+                evicted,
+                self._max_entries,
+                self._max_bytes,
+            )
+        return kept_pinned
 
     def _mark_heap_entries_stale(self) -> None:
         """Record lazy tuples invalidated by deleting or replacing an entry."""
@@ -1316,6 +1494,49 @@ def ccr_ttl_at_least(seconds: float) -> Iterator[None]:
         _ttl_floor.reset(token)
 
 
+@dataclass
+class _PassPins:
+    """Hashes stored during one compression pass, and whether a store was refused."""
+
+    hashes: set[str] = field(default_factory=set)
+    refused: bool = False
+
+
+# The current compression pass's pins (``None`` outside one). A holder, not a
+# value: worker threads run in copies of the context and must update the same one.
+_request_pins: ContextVar[_PassPins | None] = ContextVar("headroom_ccr_request_pins", default=None)
+
+
+def store_refused_this_pass() -> bool:
+    """Whether this pass had a CCR write refused for lack of room beside its own entries.
+
+    An output kept verbatim for that reason is not incompressible: the next
+    pass may have room, so it must not be cached as a skip.
+    """
+    pass_pins = _request_pins.get()
+    return pass_pins is not None and pass_pins.refused
+
+
+@contextmanager
+def pin_request_entries() -> Iterator[None]:
+    """Keep every CCR entry stored in this block from being evicted by a later store in it.
+
+    One compression pass returns a marker for each entry it stores, so making
+    room by evicting an earlier one would hand the model a marker that is
+    already dead. A store that finds no other room raises ``StorageError``
+    and its producer keeps that output verbatim. Nested blocks share the
+    outermost pass's pins.
+    """
+    if _request_pins.get() is not None:
+        yield
+        return
+    token = _request_pins.set(_PassPins())
+    try:
+        yield
+    finally:
+        _request_pins.reset(token)
+
+
 # Global store instance (lazy initialization)
 _compression_store: CompressionStore | None = None
 _store_lock = threading.Lock()
@@ -1354,6 +1575,33 @@ def request_compression_store(store: CompressionStore | None) -> Iterator[None]:
         _request_ccr_store.reset(token)
 
 
+def refuse_shared_store_when_stateless(stateless: bool) -> None:
+    """Stateless mode keeps retrieval content in this process only.
+
+    A shared CCR backend (Redis or a plugin) or the shared ``/v1/compress``
+    session store would send original content off the host, so either one
+    with ``--stateless`` / ``HEADROOM_STATELESS`` is a startup error.
+
+    Raises:
+        ConfigurationError: ``stateless`` and a shared store is configured.
+    """
+    from ..exceptions import ConfigurationError
+
+    if not stateless:
+        return
+    backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    if backend_type not in ("", "memory", "sqlite"):
+        setting = f"HEADROOM_CCR_BACKEND={backend_type}"
+    elif os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip():
+        setting = "HEADROOM_COMPRESS_SESSION_STORE"
+    else:
+        return
+    raise ConfigurationError(
+        f"{setting} keeps request content outside this process, which stateless mode "
+        "(--stateless / HEADROOM_STATELESS) forbids; unset it or run without --stateless."
+    )
+
+
 def _create_default_ccr_backend() -> CompressionStoreBackend | None:
     """Create a CCR backend from env (e.g. HEADROOM_CCR_BACKEND=redis).
 
@@ -1371,11 +1619,12 @@ def _create_default_ccr_backend() -> CompressionStoreBackend | None:
     stateless deployments run stateless to keep off disk. The default and an
     explicit ``sqlite`` both fall back to the in-process store (retrieval then
     does not survive a restart or cross workers, which is the documented
-    stateless trade-off). A named entry-point backend is still honoured — the
-    operator chose it explicitly, and it is how a stateless multi-worker
-    deployment gets a non-file (e.g. redis) store.
+    stateless trade-off). A shared backend (redis, an entry point) or the
+    shared session store is refused: see :func:`refuse_shared_store_when_stateless`.
     """
-    from ..paths import persistence_allowed
+    from ..paths import persistence_allowed, process_is_stateless
+
+    refuse_shared_store_when_stateless(process_is_stateless())
 
     backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
     session_store = os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
