@@ -1356,6 +1356,35 @@ def test_wrap_claude_foundry_recovers_a_legacy_owner_record_without_written(
     assert captured["ensure_kwargs"]["anthropic_api_url"] == expected
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_stale_wrap_cleanup_leaves_a_url_cleared_with_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool
+) -> None:
+    # After a crash the user clears the key with JSON false. Cleanup must keep
+    # that override instead of failing on a non-string value.
+    key = "ANTHROPIC_BASE_URL"
+    settings = tmp_path / ".claude" / "settings.local.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"env": {}}), encoding="utf-8")
+    pid = [1111]
+    alive = {1111}
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+    _REAL_WRITE_CLAUDE_WRAP_BASE_URL("http://127.0.0.1:8787", settings_path=settings, port=8787)
+    alive.discard(1111)
+    if legacy:
+        owners = wrap_mod._read_wrap_owners(settings)
+        del owners[key]["written"]
+        wrap_mod._write_wrap_owners(settings, owners)
+    settings.write_text(json.dumps({"env": {key: False}}), encoding="utf-8")
+
+    pid[0] = 2222
+    alive.add(2222)
+    assert wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key) is None
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] is False
+
+
 def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

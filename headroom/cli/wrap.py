@@ -1763,7 +1763,7 @@ def _claim_wrap_key(
     _write_wrap_owners(settings_path, owners)
 
 
-def _is_recorded_wrap_write(entry: object, value: str | None, *, key: str) -> bool:
+def _is_recorded_wrap_write(entry: object, value: object, *, key: str) -> bool:
     """Whether ``value`` is the URL the owner record says wrap last wrote.
 
     Records from before ``written`` was stored do not say which URL wrap wrote.
@@ -1772,7 +1772,8 @@ def _is_recorded_wrap_write(entry: object, value: str | None, *, key: str) -> bo
     it on a port the record no longer lists, and its proxy is gone. A gateway
     the user set has another form or is still running, so it is kept.
     """
-    if not isinstance(entry, dict) or value is None:
+    if not isinstance(entry, dict) or not isinstance(value, str):
+        # Settings can clear a URL with JSON false; only a string can be wrap's.
         return False
     if "written" in entry:
         written = entry.get("written")
