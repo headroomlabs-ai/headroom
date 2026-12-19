@@ -55,6 +55,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from headroom.ccr_files import FileRetrieval
+
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
     DEFAULT_EXCLUDE_TOOLS,
@@ -141,6 +143,7 @@ _PROVIDER_KIND_FALLBACK = "provider"
 _ALREADY_COMPRESSED_MARKERS = (
     "Retrieve more: hash=",
     "Retrieve original: hash=",
+    "Read full output: ",
     "<<ccr:",
 )
 
@@ -2503,7 +2506,14 @@ class CompressionCache:
         strategy: str,
         marker_hashes: tuple[str, ...] = (),
     ) -> None:
-        """Store a compressed result (Tier 2).  Thread-safe."""
+        """Store a compressed result (Tier 2).  Thread-safe.
+
+        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        """
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return
         with self._lock:
             self._disk_reads.pop(key, None)
             self._skip.pop(key, None)
@@ -2532,7 +2542,15 @@ class CompressionCache:
                     del self._disk_writes[key]
 
     def mark_skip(self, key: str) -> None:
-        """Mark content as non-compressible (Tier 1).  Thread-safe."""
+        """Mark content as non-compressible (Tier 1).  Thread-safe.
+
+        Not after a CCR write was refused for room in this pass: the output
+        may have stayed verbatim for that reason alone.
+        """
+        from ..cache.compression_store import store_refused_this_pass
+
+        if store_refused_this_pass():
+            return
         with self._lock:
             self._skip_locked(key)
 
@@ -3070,6 +3088,7 @@ class ContentRouterConfig:
 
     # CCR (Compress-Cache-Retrieve) settings for SmartCrusher
     ccr_enabled: bool = True  # Enable CCR marker injection for reversible compression
+    file_retrieval: FileRetrieval | None = None
     ccr_inject_marker: bool = True  # Add retrieval markers to compressed content
     smart_crusher_max_items_after_crush: int | None = None
     smart_crusher_with_compaction: bool = True
@@ -5754,6 +5773,7 @@ class ContentRouter(Transform):
         context: str,
         question: str | None = None,
         target_ratio: float | None = None,
+        ccr_original: str | None = None,
     ) -> tuple[str, int]:
         """ML-based compression using Kompress.
 
@@ -5768,6 +5788,9 @@ class ContentRouter(Transform):
             content: Content to compress.
             context: User context.
             question: Optional question for QA-aware compression.
+            ccr_original: The whole block ``content`` was cut from. Its marker
+                then points at that block, whose hash a reader can recompute
+                from the tool output alone; a section's hash it cannot.
 
         Returns:
             Tuple of (compressed, token_count).
@@ -5973,7 +5996,9 @@ class ContentRouter(Transform):
                         # protected block is lost from the retrieval path. Only set
                         # it when tags were protected so callers/compressors that
                         # don't accept the kwarg are unaffected on the common path.
-                        if protected:
+                        if ccr_original is not None:
+                            compress_kwargs["ccr_original"] = ccr_original
+                        elif protected:
                             compress_kwargs["ccr_original"] = content
                         # F2.2: forward the request's TOIN read-only gate per
                         # call, as _invoke_smart_crusher does for crush() —
@@ -6301,7 +6326,7 @@ class ContentRouter(Transform):
                 out_parts.append(compact_lossless(text, kind))
                 continue
             try:
-                compressed, _ = self._try_ml_compressor(text, query)
+                compressed, _ = self._try_ml_compressor(text, query, ccr_original=content)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
@@ -7020,6 +7045,8 @@ class ContentRouter(Transform):
             )
         )
 
+        originals = messages
+        files = self.config.file_retrieval if self.config.ccr_inject_marker else None
         # Pre-process: Read lifecycle management (stale/superseded detection).
         # Lossless mode keeps every Read: a stale notice drops the bytes.
         if self.config.read_lifecycle.enabled and not self.config.lossless:
@@ -7427,6 +7454,29 @@ class ContentRouter(Transform):
         # only, and the per-block cache_control contract in
         # _process_content_blocks is not net-cost aware, so opening them here
         # would mutate cached blocks ungated.
+        # The gate discounts later edits only when a shallower edit actually
+        # survives publication. Keep the shared cache's raw markers intact.
+        def render_candidate(index: int, candidate: str) -> str:
+            original = originals[index]
+            if netcost_enabled and files is not None and original.get("role") == "tool":
+                source = original.get("content")
+                if isinstance(source, str):
+                    return files.preview(source, candidate)
+            return candidate
+
+        # A gate admission is provisional until its file is published. When
+        # publication fails the slot stays verbatim, so it must not open the
+        # batch floor or count as admitted.
+        def netcost_checkpoint() -> tuple[int | None, dict[str, int], int]:
+            return netcost_batch_state.get("floor"), dict(route_counts), len(transforms_applied)
+
+        def netcost_rollback(checkpoint: tuple[int | None, dict[str, int], int]) -> None:
+            floor, counts, applied = checkpoint
+            netcost_batch_state["floor"] = floor
+            route_counts.clear()
+            route_counts.update(counts)
+            del transforms_applied[applied:]
+
         frozen_unlock_slots: set[int] = set()
         for i, message in enumerate(messages):
             if i < frozen_message_count:
@@ -7827,6 +7877,8 @@ class ContentRouter(Transform):
                 # Re-check ratio against the active threshold (shifts with
                 # context pressure unless pinned by a frozen verdict).
                 if cached_ratio < accept_threshold:
+                    cached_compressed = render_candidate(i, cached_compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=i,
                         original_tokens=tokenizer.count_text(content),
@@ -7844,6 +7896,17 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[i] = "passthrough:netcost_blocked"
                     else:
+                        if files is not None and message.get("role") == "tool":
+                            source = originals[i].get("content")
+                            if isinstance(source, str):
+                                published = files.render(source, cached[0])
+                                if published == source:
+                                    netcost_rollback(checkpoint)
+                                    result_slots[i] = message
+                                    if collect_diagnostics:
+                                        _diag[i] = "passthrough:file_unpublished"
+                                    continue
+                                cached_compressed = published
                         result_slots[i] = {**message, "content": cached_compressed}
                         transforms_applied.append(f"router:{cached_strategy}:{cached_ratio:.2f}")
                         compressed_details.append(f"{cached_strategy}:{cached_ratio:.2f}")
@@ -8099,10 +8162,12 @@ class ContentRouter(Transform):
                     # re-applies a tighter min_ratio to this block.
                     if freeze_decision:
                         self._record_frozen_verdict(content_key, True)
+                    candidate = render_candidate(slot_idx, result.compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=slot_idx,
                         original_tokens=tokenizer.count_text(task_content),
-                        compressed_tokens=tokenizer.count_text(result.compressed),
+                        compressed_tokens=tokenizer.count_text(candidate),
                         suffix_tokens=netcost_suffix_tokens,
                         route_counts=route_counts,
                         transforms_applied=transforms_applied,
@@ -8114,7 +8179,17 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[slot_idx] = "passthrough:netcost_blocked"
                         continue
-                    result_slots[slot_idx] = {**message, "content": result.compressed}
+                    if files is not None and message.get("role") == "tool":
+                        source = originals[slot_idx].get("content")
+                        if isinstance(source, str):
+                            candidate = files.render(source, result.compressed)
+                            if candidate == source:
+                                netcost_rollback(checkpoint)
+                                result_slots[slot_idx] = message
+                                if collect_diagnostics:
+                                    _diag[slot_idx] = "passthrough:file_unpublished"
+                                continue
+                    result_slots[slot_idx] = {**message, "content": candidate}
                     transforms_applied.append(
                         f"router:{result.strategy_used.value}:{accept_ratio:.2f}"
                     )
@@ -8141,6 +8216,13 @@ class ContentRouter(Transform):
                     # entry can still expire/refresh per the existing TTL).
                     if freeze_decision and model_ready:
                         self._record_frozen_verdict(content_key, False)
+
+        if files is not None:
+            for index, slot in enumerate(result_slots):
+                if slot is not None and (
+                    index >= frozen_message_count or index in frozen_unlock_slots
+                ):
+                    result_slots[index] = files.message(originals[index], slot)
 
         # Build final message list from slots
         transformed_messages = [m for m in result_slots if m is not None]
@@ -8280,7 +8362,7 @@ class ContentRouter(Transform):
             tokens_before=tokens_before,
             tokens_after=tokens_after,
             transforms_applied=all_transforms if all_transforms else ["router:noop"],
-            markers_inserted=lifecycle_ccr_hashes,
+            markers_inserted=[] if files is not None else lifecycle_ccr_hashes,
             warnings=warnings,
             timing=compressor_timing,
             message_decisions=message_decisions,
