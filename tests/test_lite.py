@@ -328,6 +328,15 @@ def test_rewrite_that_expands_to_empty_keeps_the_error_line(tmp_path: Path) -> N
     assert lite.compress(text, rules) == text
 
 
+def test_whitespace_normalization_keeps_a_blank_separator(tmp_path: Path) -> None:
+    """A rewrite that only shortens a spaces-only line must not delete the separator."""
+    (tmp_path / "ws.yaml").write_text(
+        "rules:\n  - id: ws.collapse\n    rewrite: ' {2,}'\n    to: ' '\n"
+    )
+    rules = lite.load([str(tmp_path)])
+    assert lite.compress("Summary\n    \nDetails", rules) == "Summary\n \nDetails"
+
+
 def _route(messages: list[dict], router=None, **kwargs):
     from headroom.tokenizer import Tokenizer
     from headroom.tokenizers.estimator import EstimatingTokenCounter

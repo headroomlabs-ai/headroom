@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).with_name("rules")
 # Bump when the engine's behaviour changes for the same rules (it is part of the digest).
-ENGINE_REVISION = "2"
+ENGINE_REVISION = "3"
 ENV_ENABLE = "HEADROOM_LITE"
 ENV_RULES = "HEADROOM_LITE_RULES"
 
@@ -299,7 +299,9 @@ def _apply_rewrite(lines: list[str], rule: Rule) -> list[str]:
         new = rule.pattern.sub(rule.to, body)
         # Judged on the line the rewrite produces: a non-empty template such
         # as '\1' can still expand to nothing when its group did not match.
-        if new != body and not new.strip():
+        # A blank separator whose spaces a rule merely collapsed stays; an
+        # explicit empty replacement still deletes it.
+        if new != body and not new.strip() and (body.strip() or not rule.to):
             if rule.allow_error or not _ERROR_GUARD.search(body):
                 continue  # a rewrite that empties a line removes it, like a drop
             new = body  # an error line survives, as it would a drop rule
