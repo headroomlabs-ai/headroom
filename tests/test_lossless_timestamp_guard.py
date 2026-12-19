@@ -164,6 +164,7 @@ def test_colon_form_truecolor_level_still_detects() -> None:
 
     assert detect_content_type(plain).content_type == ContentType.BUILD_OUTPUT
     assert detect_content_type(colon).content_type == ContentType.BUILD_OUTPUT
+    assert detect_content_type(colon).metadata["error_matches"] == 40
     assert compact_lossless(colon, "search") == colon
 
 
