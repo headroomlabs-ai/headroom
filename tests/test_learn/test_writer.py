@@ -445,6 +445,35 @@ class TestClaudeCodeWriter:
         assert 'Deploy using <a href="docs/recovery.md">runbook</a>' in html
         assert "docs/deploy.md" not in html
 
+    def test_raw_html_left_open_never_hides_a_later_heading(self, tmp_path):
+        """A later body's closing tag can end an earlier body's open ``<pre>`` with the
+        end marker visible; the heading between them must still be a heading."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        proj = _project(tmp_path)
+        self._write_parsed(
+            proj,
+            "",
+            [
+                rule("Recovery", "Use [runbook]\n\n[runbook]: docs/recovery.md", 100),
+                rule("Recovery", "Raw notes\n\n<pre>\nleft open", 50),
+                rule("Deployment", "Example:\n\n<pre>\nmake deploy\n</pre>", 50),
+            ],
+        )
+        local = proj.project_path / "CLAUDE.local.md"
+        sections = [r.section for r in _parse_prior_recommendations(local.read_text())]
+        assert sections == ["Recovery", "Recovery", "Deployment"]
+
+        from headroom.learn.analyzer import _parse_llm_response
+
+        recs = _parse_llm_response(
+            {"context_file_rules": [{"section": "Recovery", "content": "- New"}]}
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        assert "make deploy" in local.read_text()
+
     def test_a_saved_definition_only_rule_still_defines_its_link(self, tmp_path):
         """The savings line is paragraph text; a definition below it must not join it."""
         content = self._write_parsed(

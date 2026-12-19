@@ -308,9 +308,10 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     """Build the marker-delimited section content from recommendations.
 
     A body that leaves raw HTML open (``<pre>``, ``<script>`` ... with no closing tag)
-    swallows the end marker, and the block could never be found again. Only the ``<``
-    that opens the HTML block holding the end marker is written as ``&lt;``, until the
-    section is found whole; code spans, fences and every other line stay as they are.
+    swallows the end marker, and the block could never be found again; one closed by a
+    later body's tag swallows the headings between them. Only the ``<`` that opens an
+    HTML block holding the end marker or a heading is written as ``&lt;``, until none
+    does; code spans, fences and every other line stay as they are.
     Escaping the opener can expose a code fence the HTML held, so that one body's fence
     is balanced again, inside the body, so a later heading never becomes code.
     A section that still is not found whole is returned unchanged, and
@@ -324,11 +325,12 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         _close_open_fence(body, _after_paragraph(body, r.estimated_tokens_saved > 0))
         for r, body in zip(recommendations, safe)
     ]
-    section, rows = _render_section(recommendations, bodies)
+    section, rows, heads = _render_section(recommendations, bodies)
     for _ in range(section.count("\n")):
-        if _find_managed_block(section) == (0, len(section)):
-            break
         last = len(_LINE.findall(section)) - 1  # the end marker line
+        # Raw HTML a body leaves open hides every line up to a closing tag, which a
+        # later body can supply: then the end marker shows but a heading does not.
+        covered = [*heads, last]
         opener = next(
             (
                 token.map[0]
@@ -336,7 +338,8 @@ def _build_section(recommendations: list[Recommendation]) -> str:
                 if token.type == "html_block"
                 and token.level == 0
                 and token.map is not None
-                and 0 < token.map[0] <= last < token.map[1]
+                and 0 < token.map[0]
+                and any(token.map[0] <= line < token.map[1] for line in covered)
             ),
             None,
         )
@@ -356,7 +359,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         bodies[index] = _close_open_fence(
             escaped, _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
         )
-        section, rows = _render_section(recommendations, bodies)
+        section, rows, heads = _render_section(recommendations, bodies)
     return section
 
 
@@ -370,8 +373,9 @@ def _one_line(section: str) -> str:
 
 def _render_section(
     recommendations: list[Recommendation], bodies: list[str]
-) -> tuple[str, list[int]]:
-    """Render the section; also return the line number each body starts on."""
+) -> tuple[str, list[int], list[int]]:
+    """Render the section; also return the line number each body and each heading
+    starts on."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
@@ -380,7 +384,9 @@ def _render_section(
         "",
     ]
     rows: list[int] = []
+    heads: list[int] = []
     for rec, body in zip(recommendations, bodies):
+        heads.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(f"### {sanitize_block_text(_one_line(rec.section))}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
@@ -391,7 +397,7 @@ def _render_section(
         lines.append("")
 
     lines.append(_MARKER_END)
-    return "\n".join(lines), rows
+    return "\n".join(lines), rows, heads
 
 
 # Matches the "*~N tokens/session saved*" annotation emitted by _build_section.
