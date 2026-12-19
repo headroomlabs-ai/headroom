@@ -130,6 +130,18 @@ _CODEX_WIRE_DEBUG_ENV = "HEADROOM_CODEX_WIRE_DEBUG"
 _CODEX_WIRE_DEBUG_DIR_ENV = "HEADROOM_CODEX_WIRE_DEBUG_DIR"
 
 
+GATEWAY_KOMPRESS_ENV = "HEADROOM_GATEWAY_KOMPRESS"
+
+
+def gateway_kompress_setting() -> bool | None:
+    """``HEADROOM_GATEWAY_KOMPRESS`` as on (True), off (False) or unset (None)."""
+
+    raw = os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
+
+
 def codex_wire_debug_enabled() -> bool:
     """Return whether opt-in Codex wire capture is enabled."""
 
@@ -1498,6 +1510,17 @@ def get_body_too_large_status() -> int:
     return request_limit_policy.resolve_body_too_large_status(
         os.environ.get(_BODY_TOO_LARGE_STATUS_ENV)
     )
+
+
+def upstream_text_for_log(text: str) -> str:
+    """Upstream error text for a log line, or only its size when it may not be logged.
+
+    Below ``HEADROOM_STATE=full`` an upstream error body can echo request
+    content, so logs carry its length instead (see ``paths.logs_content``).
+    """
+    from headroom.paths import logs_content
+
+    return text if logs_content() else f"<{len(text)} chars withheld>"
 
 
 def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
