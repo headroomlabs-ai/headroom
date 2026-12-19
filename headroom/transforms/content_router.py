@@ -9164,11 +9164,19 @@ class ContentRouter(Transform):
                         )
                         if search_guard and not search_verbatim:
                             # Other blocks broke the whole-result check, so judge
-                            # each block alone.
+                            # each block alone. A block after an unterminated one
+                            # may start with the tail of that row, so it also
+                            # qualifies without its first line.
+                            prev = "\n"
                             for b in texts:
+                                text = b["text"]
                                 search_block_verbatim[id(b)] = self._bash_search_rows_verbatim(
-                                    b["text"]
+                                    text
+                                ) or (
+                                    not prev.endswith("\n")
+                                    and self._bash_search_rows_verbatim(text.partition("\n")[2])
                                 )
+                                prev = text or prev
                     if search_verbatim or search_block_verbatim.get(id(block), False):
                         new_blocks.append(block)
                         transforms_applied.append("router:bash:search_verbatim")

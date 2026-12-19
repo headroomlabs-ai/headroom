@@ -295,6 +295,23 @@ def test_text_block_starting_on_a_row_after_unterminated_block_stays_whole(ccr_e
     assert [block["text"] for block in out] == [first, second]
 
 
+@pytest.mark.parametrize("ccr_enabled", [True, False], ids=["no-ccr", "ccr-disabled"])
+def test_text_block_whose_sample_is_filled_by_a_partial_row_and_frames_stays_whole(
+    ccr_enabled, tokenizer
+):
+    # Each 100-row sample holds one complete log row and its stack frames. The
+    # second block only reaches its next match once the partial first row is
+    # skipped.
+    rows = TOMCAT_LOG.split("\n")
+    first = "\n".join([rows[0], *[JAVA_FRAME] * 99, rows[1][:20]])
+    second = "\n".join([rows[1][20:], rows[2], *[JAVA_FRAME] * 98, *rows[3:]])
+    blocks = [{"type": "text", "text": first}, {"type": "text", "text": second}]
+    config = ContentRouterConfig(ccr_enabled=ccr_enabled, ccr_inject_marker=False)
+    out, transforms = _openai("grep -A99 INFO logs/catalina.out", blocks, tokenizer, config)
+    assert "router:bash:search_verbatim" in transforms
+    assert out[1]["text"] == second
+
+
 _tomcat_rows = TOMCAT_LOG.split("\n")
 
 
