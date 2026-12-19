@@ -766,6 +766,46 @@ def test_install_restart_preserves_env_across_stop_and_recreate(monkeypatch, tmp
     assert "sk-ant-secret" not in " ".join(run_calls[-1])
 
 
+def test_install_restart_keeps_session_token_for_unchanged_manifest_aws_keys(
+    monkeypatch, tmp_path
+) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    manifest = docker_manifest(
+        base_env={
+            "HEADROOM_BACKEND": "bedrock",
+            "HEADROOM_PORT": "8787",
+            "AWS_ACCESS_KEY_ID": "same-key",
+            "AWS_SECRET_ACCESS_KEY": "same-secret",
+        }
+    )
+    fake.containers["headroom-default"] = {
+        "env": {
+            "AWS_ACCESS_KEY_ID": "same-key",
+            "AWS_SECRET_ACCESS_KEY": "same-secret",
+            "AWS_SESSION_TOKEN": "snapshot-token",
+        },
+        "running": True,
+    }
+    monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(
+        "headroom.cli.install._deactivate_deployment_mutations", lambda m, **k: None
+    )
+    monkeypatch.setattr("headroom.cli.install._activate_deployment_mutations", lambda m: None)
+
+    result = CliRunner().invoke(main, ["install", "restart"])
+
+    assert result.exit_code == 0, result.output
+    env = fake.containers["headroom-default"]["env"]
+    assert env["AWS_ACCESS_KEY_ID"] == "same-key"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "same-secret"
+    assert env["AWS_SESSION_TOKEN"] == "snapshot-token"
+
+
 def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
     runner = CliRunner()
     calls: list[str] = []

@@ -810,10 +810,13 @@ def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
     return env
 
 
-# Env vars that form one rotating credential set. Replacing any member (via
-# the manifest or the caller's env) must not keep other members from the
-# previous container: new AWS keys plus an old AWS_SESSION_TOKEN makes Bedrock
-# select temporary-credential auth and reject every request.
+# Env vars that form one rotating credential set. A member that would be
+# supplied with a different value (via the manifest or the caller's env) means
+# the set rotated: keeping other members from the previous container would pair
+# new AWS keys with an old AWS_SESSION_TOKEN, which makes Bedrock select
+# temporary-credential auth and reject every request. Supplied values equal to
+# the snapshot are unchanged credentials, so snapshot-only members such as the
+# matching session token are kept.
 _CREDENTIAL_ENV_GROUPS = (("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"),)
 
 
@@ -829,20 +832,30 @@ def _preserved_env_to_pass(
     """
 
     runtime_env = {**manifest.base_env, **_deployment_env(manifest)}
-    replaced: set[str] = set()
+
+    def supplied(name: str) -> str | None:
+        # build_runtime_command pins the manifest value and skips a host
+        # passthrough for the same name, so the manifest wins here too.
+        for source in (runtime_env, os.environ):
+            value = str(source.get(name) or "")
+            if value.strip():
+                return value
+        return None
+
+    rotated: set[str] = set()
     for group in _CREDENTIAL_ENV_GROUPS:
-        if any(
-            str(runtime_env.get(name) or "").strip() or str(os.environ.get(name) or "").strip()
-            for name in group
+        supplied_group = {name: value for name in group if (value := supplied(name)) is not None}
+        if supplied_group and any(
+            existing.get(name) != value for name, value in supplied_group.items()
         ):
-            replaced.update(group)
+            rotated.update(group)
     return {
         name: value
         for name, value in existing.items()
         if name.startswith(PASSTHROUGH_ENV_PREFIXES)
         and name not in runtime_env
         and name not in os.environ
-        and name not in replaced
+        and name not in rotated
     }
 
 
