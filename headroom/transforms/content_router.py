@@ -7416,6 +7416,12 @@ class ContentRouter(Transform):
         # cache-miss message is not re-detected inside compress().
         _PendingTask = tuple[int, str, str, float, str, bool, "DetectionResult | None"]
         pending_tasks: list[_PendingTask] = []
+        # Prefix replay must forward the same bytes from every replica. When
+        # the CCR store has room for only some of this pass's entries, the
+        # entries admitted are the first to store: so misses compress one at a
+        # time in message order, and the result cache (a hit pins its entry
+        # ahead of earlier misses) is not read.
+        replay_admission_in_order = prefix_replay_enabled()
 
         # #856 P2b (flag-gated, default off): net-cost frozen-floor unlock.
         # Without the flag, every message in the provider's prefix cache
@@ -7828,7 +7834,11 @@ class ContentRouter(Transform):
                 continue
 
             # Tier 2: result cache — reuse compressed output
-            cached = self._cache.get(content_key, kwargs.get("compression_store"))
+            cached = (
+                None
+                if replay_admission_in_order
+                else self._cache.get(content_key, kwargs.get("compression_store"))
+            )
             if cached is not None and not self._cached_markers_retrievable(
                 content_key,
                 compression_store=kwargs.get("compression_store"),
@@ -7943,7 +7953,9 @@ class ContentRouter(Transform):
             _ccr_write_seq_before = (
                 getattr(_ccr_store, "write_seq", None) if _ccr_store is not None else None
             )
-            max_workers = min(len(pending_tasks), _compress_workers())
+            max_workers = (
+                1 if replay_admission_in_order else min(len(pending_tasks), _compress_workers())
+            )
             t_parallel_start = time.perf_counter()
 
             if max_workers <= 1 or len(pending_tasks) == 1:

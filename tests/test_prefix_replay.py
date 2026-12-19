@@ -734,3 +734,99 @@ def test_replay_markers_resolve_under_a_small_ccr_budget_and_replay_after_a_refu
     resent = forward(grown, store)
     assert resent[: len(sent)] == sent
     assert all(store.retrieve(h) is not None for h in _ccr_hashes(resent))
+
+
+def _two_result_tail_conversation():
+    def call(n):
+        return {
+            "id": f"call_{n}",
+            "type": "function",
+            "function": {"name": "log", "arguments": "{}"},
+        }
+
+    def logs(n):
+        return json.dumps([f"GET /api/{n}/items/{i} 200 {10 + i % 50}ms" for i in range(300)])
+
+    return [
+        {"role": "user", "content": "Show the access logs."},
+        {"role": "assistant", "content": None, "tool_calls": [call(0)]},
+        {"role": "tool", "tool_call_id": "call_0", "content": logs(0)},
+        {"role": "assistant", "content": None, "tool_calls": [call(1), call(2)]},
+        {"role": "tool", "tool_call_id": "call_1", "content": logs(1)},
+        {"role": "tool", "tool_call_id": "call_2", "content": logs(2)},
+        {"role": "user", "content": "Summarize."},
+    ]
+
+
+@pytest.mark.parametrize("start", ["call_1_first", "call_2_first", "call_2_cached"])
+def test_two_results_competing_for_the_last_ccr_room_are_admitted_in_message_order(
+    monkeypatch, start
+):
+    # An earlier tail pins one entry and the later tail has two results with
+    # room for only one more. Which one is cut must not depend on which
+    # router worker stores first, or on the router cache already holding the
+    # later one: every replica forwards the same bytes.
+    import threading
+
+    from headroom.cache import compression_store as cs
+    from headroom.cache.prefix_replay import replay_apply
+    from headroom.transforms.content_router import ContentRouter
+    from headroom.transforms.pipeline import TransformPipeline
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    messages = _two_result_tail_conversation()
+
+    def forward(msgs, store, pipeline):
+        kwargs = {"model_limit": 128_000}
+        with cs.request_compression_store(store):
+            return replay_apply(
+                lambda m, frozen: pipeline.apply(
+                    m, "gpt-4o", frozen_message_count=frozen, **kwargs
+                ),
+                msgs,
+                tenant="t",
+                pipeline="openai",
+                model="gpt-4o",
+                kwargs=kwargs,
+                use_memo=False,
+            ).messages
+
+    roomy = cs.CompressionStore(max_entries=1000)
+    cut = forward(messages, roomy, TransformPipeline())
+    assert len(_ccr_hashes(cut)) == 3, "each tool result should be cut behind a marker"
+    sizes = {h: cs.entry_bytes(roomy._backend.get(h)) for h in _ccr_hashes(cut)}
+    budget = sum(sizes.values()) - min(sizes.values()) // 2  # room for two of the three
+
+    def run(order):
+        store = cs.CompressionStore(max_entries=1000, max_bytes=budget)
+        pipeline = TransformPipeline()
+        if order == "call_2_cached":
+            # A request whose live tail is only the second result warms the
+            # router cache and the store with its entry.
+            forward(messages[:4] + [messages[5], messages[6]], store, pipeline)
+        late = "/api/1/" if order == "call_2_first" else "/api/2/"
+        original = ContentRouter._timed_compress
+        gate = threading.Event()
+
+        def timed(self, content, *args, **kw):
+            if late in content:
+                gate.wait(0.5)  # finish after the other worker
+            try:
+                return original(self, content, *args, **kw)
+            finally:
+                if late not in content:
+                    gate.set()
+
+        monkeypatch.setattr(ContentRouter, "_timed_compress", timed)
+        try:
+            sent = forward(messages, store, pipeline)
+        finally:
+            monkeypatch.setattr(ContentRouter, "_timed_compress", original)
+        assert all(store.retrieve(h) is not None for h in _ccr_hashes(sent))
+        return sent
+
+    reference = run("call_1_first")
+    assert len(_ccr_hashes(reference)) == 2  # one of the two later writes was refused
+    assert _ccr_hashes([reference[4]])  # the first in message order got the room
+    assert run(start) == reference
