@@ -130,7 +130,12 @@ from headroom.providers.registry import (
 )
 from headroom.proxy import runtime_env
 from headroom.proxy.audit import is_auditable_path, record_admin_action
-from headroom.proxy.auth_mode import CLIENT_UA_MAP, should_stamp_codex_client
+from headroom.proxy.auth_mode import (
+    CLIENT_UA_MAP,
+    classify_client,
+    classify_credential,
+    should_stamp_codex_client,
+)
 from headroom.proxy.auth_policy import client_version_from_user_agent
 from headroom.proxy.background_compression import BackgroundCompressor
 from headroom.proxy.budget_basis_policy import resolve_estimated_basis_policy
@@ -243,7 +248,11 @@ from headroom.subscription.tracker import (
 )
 from headroom.telemetry import get_telemetry_collector
 from headroom.telemetry.beacon import beacon_off_reason, is_beacon_enabled, is_telemetry_enabled
-from headroom.telemetry.session import record_client_version
+from headroom.telemetry.session import (
+    record_client_version,
+    record_credential,
+    record_request_agent,
+)
 from headroom.telemetry.toin import get_toin
 from headroom.transforms import (
     CacheAligner,
@@ -4864,6 +4873,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     record_client_version(*harness)
             except Exception:
                 logger.debug("record_client_version failed", exc_info=True)
+            # Which conversation the harness says this request belongs to, so
+            # the beacon can count a sub-agent's turns apart from the main
+            # conversation's. Kept in this process; neither id is sent.
+            record_request_agent(
+                headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id")
+            )
+            # Login or API key, per harness, for the same beacon. Only the
+            # kind leaves this call, never any part of the credential. `headers`
+            # was copied before the Codex stamp above, so apply the stamp here:
+            # the harness row must be the one the handlers will see.
+            try:
+                client_headers = (
+                    {**headers, "x-client": "codex"}
+                    if request.scope.get("headroom_codex_client_stamped")
+                    else headers
+                )
+                record_credential(classify_client(client_headers), classify_credential(headers))
+            except Exception:
+                logger.debug("record_credential failed", exc_info=True)
         try:
             response = await call_next(request)
         except asyncio.CancelledError:

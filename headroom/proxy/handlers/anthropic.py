@@ -1645,9 +1645,16 @@ class AnthropicHandlerMixin:
                 )
             # Before the soft-limit passthrough: the biggest bodies are the
             # image-heavy ones, and every provider handler counts them.
-            from headroom.telemetry.session import record_images
+            from headroom.telemetry.session import record_images, record_request_launch
 
             record_images(body.get("messages") if isinstance(body, dict) else None, request_id)
+            # How Claude Code says it was started (interactive, headless,
+            # scheduled), for the same beacon. Two labels; the line is not logged.
+            from headroom.cache.prefix_tracker import claude_code_launch
+
+            record_request_launch(
+                *claude_code_launch(body.get("system") if isinstance(body, dict) else None)
+            )
             if len(original_body_bytes) > COMPRESSION_BODY_MAX_BYTES:
                 logger.info(
                     "[%s] event=compression_passthrough reason=request_body_soft_limit "
@@ -5304,6 +5311,12 @@ class AnthropicHandlerMixin:
                                     f"handling: {e}"
                                 )
 
+                        # Extra model requests made below inside this turn: CCR
+                        # retrievals, the memory continuation and response-hook
+                        # re-drives. The outcome is tagged with the count, as
+                        # the streaming path does, so the beacon counts every call.
+                        continuation_rounds = 0
+
                         # CCR Response Handling: Handle headroom_retrieve tool calls automatically
                         if (
                             self.ccr_response_handler
@@ -5403,6 +5416,8 @@ class AnthropicHandlerMixin:
                                         url=url,
                                         request_id=request_id,
                                     )
+                                    nonlocal continuation_rounds
+                                    continuation_rounds += 1
                                     logger.info(
                                         f"[{request_id}] CCR: Got response "
                                         f"status={cont_response.status_code}, "
@@ -5633,6 +5648,7 @@ class AnthropicHandlerMixin:
                                         url=url,
                                         request_id=request_id,
                                     )
+                                    continuation_rounds += 1
 
                                     # Update response with continuation
                                     resp_json = cont_response.json()
@@ -5720,6 +5736,8 @@ class AnthropicHandlerMixin:
                                     url=url,
                                     request_id=request_id,
                                 )
+                                nonlocal continuation_rounds
+                                continuation_rounds += 1
                                 if not 200 <= continuation_response.status_code < 300:
                                     raise RuntimeError(
                                         "turn hook re-drive returned non-success status "
@@ -5968,7 +5986,11 @@ class AnthropicHandlerMixin:
                                 waste_signals=waste_signals_dict,
                                 transforms_applied=tuple(transforms_applied),
                                 num_messages=len(messages),
-                                tags=tags,
+                                tags=(
+                                    {**(tags or {}), "continuation_rounds": continuation_rounds}
+                                    if continuation_rounds
+                                    else tags
+                                ),
                                 client=client,
                                 turn_id=compute_turn_id(
                                     model, body.get("system"), body.get("messages")
