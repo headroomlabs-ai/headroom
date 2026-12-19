@@ -2505,7 +2505,14 @@ class CompressionCache:
         strategy: str,
         marker_hashes: tuple[str, ...] = (),
     ) -> None:
-        """Store a compressed result (Tier 2).  Thread-safe."""
+        """Store a compressed result (Tier 2).  Thread-safe.
+
+        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        """
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return
         with self._lock:
             self._disk_reads.pop(key, None)
             self._skip.pop(key, None)
@@ -2534,7 +2541,15 @@ class CompressionCache:
                     del self._disk_writes[key]
 
     def mark_skip(self, key: str) -> None:
-        """Mark content as non-compressible (Tier 1).  Thread-safe."""
+        """Mark content as non-compressible (Tier 1).  Thread-safe.
+
+        Not after a CCR write was refused for room in this pass: the output
+        may have stayed verbatim for that reason alone.
+        """
+        from ..cache.compression_store import store_refused_this_pass
+
+        if store_refused_this_pass():
+            return
         with self._lock:
             self._skip_locked(key)
 
@@ -5742,6 +5757,7 @@ class ContentRouter(Transform):
         context: str,
         question: str | None = None,
         target_ratio: float | None = None,
+        ccr_original: str | None = None,
     ) -> tuple[str, int]:
         """ML-based compression using Kompress.
 
@@ -5756,6 +5772,9 @@ class ContentRouter(Transform):
             content: Content to compress.
             context: User context.
             question: Optional question for QA-aware compression.
+            ccr_original: The whole block ``content`` was cut from. Its marker
+                then points at that block, whose hash a reader can recompute
+                from the tool output alone; a section's hash it cannot.
 
         Returns:
             Tuple of (compressed, token_count).
@@ -5961,7 +5980,9 @@ class ContentRouter(Transform):
                         # protected block is lost from the retrieval path. Only set
                         # it when tags were protected so callers/compressors that
                         # don't accept the kwarg are unaffected on the common path.
-                        if protected:
+                        if ccr_original is not None:
+                            compress_kwargs["ccr_original"] = ccr_original
+                        elif protected:
                             compress_kwargs["ccr_original"] = content
                         # F2.2: forward the request's TOIN read-only gate per
                         # call, as _invoke_smart_crusher does for crush() —
@@ -6274,7 +6295,7 @@ class ContentRouter(Transform):
                 out_parts.append(compact_lossless(text, kind))
                 continue
             try:
-                compressed, _ = self._try_ml_compressor(text, query)
+                compressed, _ = self._try_ml_compressor(text, query, ccr_original=content)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
