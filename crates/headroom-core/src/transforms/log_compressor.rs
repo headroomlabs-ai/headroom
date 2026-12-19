@@ -719,7 +719,8 @@ fn is_progress_frame(segment: &str) -> bool {
     let Some(last) = segment.split_whitespace().last() else {
         return false;
     };
-    let token = last.trim_matches(['(', ')', '[', ']']);
+    let uncolored = without_sgr(last);
+    let token = uncolored.trim_matches(['(', ')', '[', ']']);
     let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     let is_percent = token.strip_suffix('%').is_some_and(is_number);
     let is_count = token
@@ -727,6 +728,29 @@ fn is_progress_frame(segment: &str) -> bool {
         .is_some_and(|(done, total)| is_number(done) && is_number(total));
     let is_bar = token.chars().all(|c| "#=█▓▒░>-.".contains(c)) && shows_progress(token);
     is_percent || is_count || is_bar || is_curl_meter_row(segment)
+}
+
+/// `token` without ANSI color sequences (`ESC [ digits/; m`), so a colored
+/// counter (`100%\x1b[0m`) still reads as a counter.
+fn without_sgr(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find("\x1b[") {
+        let after = &rest[start + 2..];
+        let params = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b';')
+            .count();
+        if after.as_bytes().get(params) != Some(&b'm') {
+            out.push_str(&rest[..start + 2]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        rest = &after[params + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// True when `segment` carries a progress indicator: `%`, a digit `/` digit
@@ -4382,5 +4406,21 @@ mod tests {
             out.contains("No space left on device: /cache/2026/12"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn colored_download_frames_beside_info_rank_below_unlabeled_diagnostic() {
+        let mut special = vec![(40, "permission denied: /cache".to_string())];
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        special.extend(deps.iter().enumerate().map(|(i, dep)| {
+            (
+                60 + i * 12,
+                format!("Downloading {dep}: \x1b[32m100%\x1b[0m\rINFO Cached {dep}"),
+            )
+        }));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache"), "{out}");
     }
 }
