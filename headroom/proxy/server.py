@@ -1551,7 +1551,8 @@ class HeadroomProxy(
 
         self.logger = (
             RequestLogger(
-                log_file=config.log_file,
+                # Stateless mode writes nothing to disk, whatever the launch path.
+                log_file=None if config.stateless else config.log_file,
                 log_full_messages=config.log_full_messages,
             )
             if config.log_requests
@@ -3306,6 +3307,9 @@ def _register_memory_components(proxy: HeadroomProxy, tracker: MemoryTracker) ->
     # Register request logger (instance on proxy)
     if proxy.logger and "request_logger" not in tracker.registered_components:
         tracker.register("request_logger", proxy.logger.get_memory_stats)
+
+    if "session_tracker" not in tracker.registered_components:
+        tracker.register("session_tracker", proxy.session_tracker_store.memory_stats)
 
     # Register batch context store (global singleton)
     if "batch_context_store" not in tracker.registered_components:
@@ -5481,9 +5485,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     )
     async def settings_schema(_request: Request):
         """Registry + grouped fields + effective values for the settings form."""
+        from headroom.presets import preset_set_env_keys
+
+        # Values the profile or the preset generated are not operator exports,
+        # so they stay editable. Workers inherit the preset's record.
         schema = settings_store.to_schema(
             runtime_values=_settings_runtime_values(config),
-            env_override_exclusions=config.profile_seeded_env_keys,
+            env_override_exclusions=config.profile_seeded_env_keys | preset_set_env_keys(),
         )
         # Tell the UI whether this is a supervised (docker/service) install, where
         # manifest-baked knobs (HEADROOM_PORT/HEADROOM_HOST) are owned by the
@@ -7463,10 +7471,19 @@ def create_app_from_env() -> FastAPI:
     # Seed the coding-profile defaults into the process env BEFORE reading config,
     # so the uvicorn factory launch gets Headroom's out-of-box posture (cache mode,
     # tool-search, dedupe, read protection, …). setdefault → explicit env wins.
+    from headroom import presets
     from headroom.agent_savings import seed_proxy_env_defaults
 
+    # A uvicorn worker inherits the parent's preset; a factory launched
+    # directly (uvicorn --factory) applies HEADROOM_PRESET here.
+    presets.apply_preset()
+    presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
+    # HEADROOM_STATELESS (or a stateless preset) must also stop file logging.
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     config.profile_seeded_env_keys = frozenset(
         set(config.profile_seeded_env_keys) | set(seeded_env_keys)
     )
@@ -8223,6 +8240,17 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    from headroom import presets
+
+    try:
+        presets.apply_preset()  # before the env reads below; explicit env wins
+        presets.refuse_loosening(
+            {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if args.log_messages else {})}
+        )
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+    presets.log_active_preset()
+
     # Environment variable defaults (HEADROOM_* prefix)
     # CLI args override env vars, env vars override ProxyConfig defaults
     env_code_aware = _get_env_bool("HEADROOM_CODE_AWARE_ENABLED", True)
@@ -8400,4 +8428,7 @@ if __name__ == "__main__":
     workers = _get_env_int("HEADROOM_WORKERS", args.workers)
     limit_concurrency = _get_env_int("HEADROOM_LIMIT_CONCURRENCY", args.limit_concurrency)
 
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     run_server(config, workers=workers, limit_concurrency=limit_concurrency)

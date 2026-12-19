@@ -1226,9 +1226,9 @@ def _next_turn(history: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("path", ["request", "relay"])
 def test_a_fetched_tracker_does_not_undo_an_eviction(replicas, monkeypatch, path):
-    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX", "1")
     a, b, _ = replicas
     store = a.app.state.proxy.session_tracker_store
+    monkeypatch.setattr(store, "_max_sessions", 1)  # read when the store is built
     history = big_tool_history()
     turn = compress(a, _chat(history, "conv-cap")).json()
     history = _next_turn(history, 1)

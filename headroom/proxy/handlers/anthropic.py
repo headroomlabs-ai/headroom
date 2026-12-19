@@ -458,6 +458,21 @@ def _looks_like_sse_response(response: httpx.Response) -> bool:
     return head.startswith(b"event:") or head.startswith(b"data:")
 
 
+def _prefix_mismatch_dump_dir() -> Path | None:
+    """The HEADROOM_DEBUG_PREFIX_MISMATCH directory, or None when dumps are off.
+
+    Read the way the provider-zdr preset validates it (stripped, so a blank
+    value is off), and never in stateless mode: a dump is the whole
+    conversation on disk.
+    """
+    from headroom.paths import persistence_allowed
+
+    raw = os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH", "").strip()
+    if not raw or not persistence_allowed("prefix-mismatch debug dumps"):
+        return None
+    return Path(raw)
+
+
 def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> None:
     """Debug aid (HEADROOM_DEBUG_PREFIX_MISMATCH=<dir>): log where the client's
     history stopped matching the last turn, and dump both sides for diffing.
@@ -470,6 +485,9 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         classify_history_relation,
     )
 
+    dump_dir = _prefix_mismatch_dump_dir()
+    if dump_dir is None:
+        return
     rel = classify_history_relation(current, previous)
     first = next(
         (
@@ -489,7 +507,7 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         len(previous),
     )
     try:
-        out = Path(os.environ["HEADROOM_DEBUG_PREFIX_MISMATCH"]) / f"{request_id}.json"
+        out = dump_dir / f"{request_id}.json"
         out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Owner-only: the dump holds the full conversation. The mode passed to
         # os.open applies only when the file is created, so tighten an existing
@@ -511,7 +529,7 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
         logger.warning(
             "[%s] prefix_mismatch_debug dump to %s failed: %s",
             request_id,
-            os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH"),
+            dump_dir,
             describe_exception(e),
         )
 
@@ -2885,7 +2903,7 @@ class AnthropicHandlerMixin:
                                 len(original_client_messages),
                                 len(previous_original_messages),
                             )
-                            if os.environ.get("HEADROOM_DEBUG_PREFIX_MISMATCH"):
+                            if _prefix_mismatch_dump_dir() is not None:
                                 _dump_prefix_mismatch(
                                     request_id, original_client_messages, previous_original_messages
                                 )

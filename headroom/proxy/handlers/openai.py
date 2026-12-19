@@ -12437,6 +12437,7 @@ class OpenAIHandlerMixin:
                 from headroom.utils import extract_user_query
 
                 pipeline_kwargs["context"] = extract_user_query(messages)
+                _loop = asyncio.get_running_loop()
 
             await bind_file_session(self, _session_key if session_id else None)
             # A claimed turn prepares its executor-side work here (tokenizer,
@@ -12571,10 +12572,16 @@ class OpenAIHandlerMixin:
                             self.session_tracker_store, _session_key, session_tracker
                         )
                         if newer is not None:
-                            # This turn runs on (and publishes) the newer copy;
-                            # it replaces the local one only while that is still
-                            # there, so an eviction meanwhile stands.
-                            self.session_tracker_store.replace(_session_key, session_tracker, newer)
+                            # Published on the event loop, which owns admission
+                            # and eviction, and only while the tracker this turn
+                            # started from is still the one under the key: a
+                            # session evicted meanwhile stays evicted.
+                            _loop.call_soon_threadsafe(
+                                self.session_tracker_store.install_if_current,
+                                _session_key,
+                                session_tracker,
+                                newer,
+                            )
                             session_tracker = newer
                             # The last turn ran on another replica: the idle gap
                             # is since then, not since this replica's fetch.

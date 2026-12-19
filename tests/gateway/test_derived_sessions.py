@@ -407,7 +407,7 @@ def test_without_declared_affinity_the_marked_tail_is_forwarded_raw(headroom_cli
 def test_the_tracker_store_evicts_the_idlest_tracker_at_its_cap(monkeypatch) -> None:
     from headroom.cache.prefix_tracker import SessionTrackerStore
 
-    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX", "2")
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "2")
     store = SessionTrackerStore()
     for key in ("a", "b"):
         store.get_or_create(key, "anthropic")
