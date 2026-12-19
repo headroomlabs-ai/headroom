@@ -6722,12 +6722,11 @@ def claude(
         # the session goes to ANTHROPIC_BASE_URL.
         foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
         if foundry_on and not bedrock_on:
-            # The endpoint comes from the same layers as the flag.
-            foundry_upstream = (
-                _claude_env.get("ANTHROPIC_FOUNDRY_BASE_URL", ("", ""))[0].strip() or None
-            )
+            # The endpoint stays on the shell: project-local settings can hold
+            # the loopback URL that an earlier wrap wrote there.
+            foundry_upstream = os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
             if not foundry_upstream:
-                resource = _claude_env.get("ANTHROPIC_FOUNDRY_RESOURCE", ("", ""))[0].strip()
+                resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE", "").strip()
                 if resource:
                     foundry_upstream = _foundry_upstream_url(resource)
 

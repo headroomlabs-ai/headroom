@@ -1041,20 +1041,3 @@ def test_wrap_claude_foundry_on_in_settings_wins_over_shell_off(
     child_env = captured["child_env"]
     assert child_env["ANTHROPIC_FOUNDRY_BASE_URL"].startswith("http://127.0.0.1:8787")
     assert child_env["ENABLE_TOOL_SEARCH"] == wrap_mod._TOOL_SEARCH_FOUNDRY_DEFAULT
-
-
-def test_wrap_claude_foundry_resource_in_settings_wins_over_shell(
-    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _bedrock_settings(
-        monkeypatch,
-        tmp_path,
-        user_env={"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "prod"},
-    )
-    captured, _output = _invoke_wrap_claude(
-        runner,
-        monkeypatch,
-        env={"CLAUDE_CODE_USE_FOUNDRY": "0", "ANTHROPIC_FOUNDRY_RESOURCE": "dev"},
-    )
-
-    assert captured["ensure_kwargs"]["anthropic_api_url"] == wrap_mod._foundry_upstream_url("prod")
