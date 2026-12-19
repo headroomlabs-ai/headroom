@@ -863,15 +863,23 @@ class PendingTurnRegistry:
         """Keep ``turn`` for another expiry in ``seconds``: its owner could not
         yet confirm that it, and not another replica, books it. Kept apart from
         the live turns, at most ``max_entries`` of them; past that the oldest is
-        dropped with a WARNING (a missing row is safer than a double booking)."""
+        dropped with a WARNING (a missing row is safer than a double booking).
+
+        Only a usage-only turn is shared, so only one gets here, and booking it
+        needs its claim and usage, not the request: the retry keeps a copy
+        without the body, history or hook context, so retries never hold
+        request content beyond the byte budget."""
+        record = dataclasses.replace(
+            turn, body={}, ctx=None, history=None, runner=None, steering_block=None
+        )
+        record.size_bytes = _held_bytes(record)
         with self._lock:
-            turn.deadline = self._clock() + seconds
-            # Its body is still held, so it stays charged to the byte budget
-            # (admission counts it; only the count bound drops a retry).
-            if self._awaiting_claim.get(turn.turn_id) is not turn:
-                self._awaiting_bytes += turn.size_bytes
-            self._awaiting_claim[turn.turn_id] = turn
-            self._awaiting_claim.move_to_end(turn.turn_id)
+            record.deadline = self._clock() + seconds
+            previous = self._awaiting_claim.pop(turn.turn_id, None)
+            if previous is not None:
+                self._awaiting_bytes -= previous.size_bytes
+            self._awaiting_bytes += record.size_bytes
+            self._awaiting_claim[turn.turn_id] = record
             overflow = []
             while len(self._awaiting_claim) > self.max_entries:
                 _, dropped = self._awaiting_claim.popitem(last=False)
