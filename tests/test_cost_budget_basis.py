@@ -228,7 +228,9 @@ def test_provider_reported_zero_input_books_measured_output():
     """A provider that bills 0 input and some output is a measurement, not a guess:
     `block` must not refuse on it."""
     ct = _tracker(budget_limit_usd=1_000_000.0, estimated_basis_policy="block")
-    ct.record_tokens(MODEL, tokens_saved=0, tokens_sent=0, output_tokens=500, provider_reported=True)
+    ct.record_tokens(
+        MODEL, tokens_saved=0, tokens_sent=0, output_tokens=500, provider_reported=True
+    )
 
     basis = ct.stats()["budget_basis"]
     assert basis["measured_usd"] > 0

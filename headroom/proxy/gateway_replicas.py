@@ -104,7 +104,7 @@ class ReplicaDirectory:
         if (
             self.url is not None
             and urlsplit(self.url).scheme == "http"
-            and "http" not in (self._schemes)
+            and "http" not in self._schemes
         ):
             logger.warning(
                 "%s is plain http: other replicas forward to it only with %s=true, "
