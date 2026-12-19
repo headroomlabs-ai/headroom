@@ -1361,6 +1361,28 @@ def test_a_retry_while_the_claimant_is_still_booking_is_not_booked_twice(replica
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
+def test_a_relay_that_stops_before_booking_hands_its_claim_back(replicas, outcome_spy, monkeypatch):
+    """B claims A's usage-only turn, then its handler stops (cancelled or
+    failed) before the outcome write starts. The claim goes back, so a retry
+    on a surviving replica books the provider usage, once."""
+    from headroom.proxy import gateway_turn
+
+    a, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = compress(a, _chat(big_tool_history(), "conv-stopped")).json()["turn_id"]
+
+    async def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("replica shutting down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", stopped)
+        with pytest.raises(RuntimeError):
+            _relay(b, turn_id)
+    assert [o for spy in spies for o in spy] == []
+    assert _relay(c, turn_id).status_code == 200
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
 def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
     """B booked the relay but Redis dropped the settle. Neither a retry to B nor
     A's expiry after the claim's lease may book the turn a second time."""

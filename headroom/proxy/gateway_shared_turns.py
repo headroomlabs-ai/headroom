@@ -136,6 +136,18 @@ end
 redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[4] .. '|' .. record, 'PX', left)
 return {1, record}
 """
+# Put the record back in place of this replica's unsettled claim, for the
+# record's own remaining life (the claim added ARGV[2] ms): claimable again.
+_UNCLAIM = """
+local v = redis.call('GET', KEYS[1])
+if not v or string.sub(v, 1, string.len(ARGV[1]) + 1) ~= ARGV[1] .. '|' then return 0 end
+local rest = string.sub(v, string.len(ARGV[1]) + 2)
+local record = string.sub(rest, string.find(rest, '|', 1, true) + 1)
+local left = redis.call('PTTL', KEYS[1]) - tonumber(ARGV[2])
+if left < 1000 then left = 1000 end
+redis.call('SET', KEYS[1], record, 'PX', left)
+return 1
+"""
 # Strip the record from this replica's unsettled claim: the turn is booked.
 _SETTLE = """
 local v = redis.call('GET', KEYS[1])
@@ -183,6 +195,7 @@ class SharedTurns:
         self._discard_script = client.register_script(_DISCARD)
         self._dig_up_script = client.register_script(_DIG_UP)
         self._settle_script = client.register_script(_SETTLE)
+        self._unclaim_script = client.register_script(_UNCLAIM)
         # Claims a handler here is booking (turn id -> monotonic start), and
         # bookings whose settle Redis dropped (turn id -> monotonic expiry).
         self._in_flight: dict[str, float] = {}
@@ -237,8 +250,21 @@ class SharedTurns:
 
     def release(self, turn_id: str) -> None:
         """The handler holding this replica's claim stopped without booking:
-        a retry may recover the claim."""
+        a retry here may recover the claim."""
         self._in_flight.pop(turn_id, None)
+
+    def unclaim(self, turn_id: str) -> bool:
+        """Hand an unbooked claim back: the record is claimable by any replica
+        again. ``False`` when Redis failed (a retry here still recovers it)."""
+        self.release(turn_id)
+        key = self._prefix + turn_id
+        extra_ms = int(TOMBSTONE_SECONDS * 1000)
+        done = self._guard.call(
+            "write",
+            lambda: self._unclaim_script(keys=[key], args=[self._marker, extra_ms]),
+            None,
+        )
+        return done is not None
 
     def settle(self, turn_id: str) -> bool:
         """Mark this replica's claim booked, dropping the record it kept for

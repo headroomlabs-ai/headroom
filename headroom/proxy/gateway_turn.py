@@ -2988,3 +2988,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         )
     finally:
         turn.in_flight = False
+        if turn.claimed and turn.outcome_draft is not None:
+            # Stopped (cancelled or failed) before the outcome write began:
+            # hand the claim back so a retry on any replica books the usage.
+            # Once the write began it may finish after a cancel, so it stays.
+            shared = getattr(proxy, "gateway_shared_turns", None)
+            if shared is not None:
+                turn.claimed = False
+                shared.unclaim(turn.turn_id)
