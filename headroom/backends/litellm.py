@@ -699,6 +699,56 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     return usage
 
 
+def _openai_usage_from_completion(usage: Any) -> dict[str, Any]:
+    result = {
+        key: int(value)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if (value := getattr(usage, key, None)) is not None
+    }
+    details = getattr(usage, "prompt_tokens_details", None)
+    read = getattr(usage, "cache_read_input_tokens", None)
+    cached = getattr(details, "cached_tokens", None)
+    write = getattr(usage, "cache_creation_input_tokens", None)
+    nested_write = getattr(details, "cache_write_tokens", None)
+    if nested_write is None:
+        nested_write = getattr(details, "cache_creation_tokens", None)
+    if read is not None or cached is not None:
+        result["cache_read_input_tokens"] = int(read or cached or 0)
+    if write is not None or nested_write is not None:
+        result["cache_creation_input_tokens"] = max(int(write or 0), int(nested_write or 0))
+
+    creation = getattr(usage, "cache_creation", None) or getattr(
+        details, "cache_creation_token_details", None
+    )
+    ttl = {}
+    for ttl_name in ("5m", "1h"):
+        key = f"cache_creation_ephemeral_{ttl_name}_input_tokens"
+        split_key = f"ephemeral_{ttl_name}_input_tokens"
+        split = (
+            creation.get(split_key)
+            if isinstance(creation, dict)
+            else getattr(creation, split_key, None)
+        )
+        value = (
+            getattr(usage, key, None)
+            or getattr(details, f"cache_write_{ttl_name}_tokens", None)
+            or split
+        )
+        if value:
+            ttl[key] = int(value)
+    result.update(ttl)
+    if ttl:
+        result["cache_creation_input_tokens"] = max(
+            result.get("cache_creation_input_tokens", 0), sum(ttl.values())
+        )
+    if result.get("cache_read_input_tokens") or result.get("cache_creation_input_tokens"):
+        return {
+            **result,
+            "prompt_tokens_details": {"cached_tokens": result.get("cache_read_input_tokens", 0)},
+        }
+    return result
+
+
 def _convert_anthropic_tool(tool: dict[str, Any]) -> dict[str, Any]:
     """Convert Anthropic tool format to OpenAI function format.
 
@@ -2458,54 +2508,10 @@ class LiteLLMBackend(Backend):
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
 
-            # Build the usage block. LiteLLM normalizes prompt-cache stats from
-            # multiple providers (Anthropic, Bedrock-Claude, OpenAI prompt-caching,
-            # DeepSeek) onto its Usage object — top-level
-            # cache_read_input_tokens / cache_creation_input_tokens for the
-            # Anthropic-style dialect, and prompt_tokens_details.cached_tokens /
-            # cache_creation_tokens for the OpenAI nested dialect. Surface both
-            # so PrefixCacheTracker.update_from_response on the backend-routed
-            # path observes a stable shape instead of branching on key presence.
-            # None-guard the core counts (same defensive style as the cache
-            # fields just below). A provider can leave any of these None on the
-            # Usage object; emitting None here flows into the OpenAI-shape body,
-            # and the backend-routed OpenAI handler reads them straight into
-            # arithmetic and RequestOutcome (output_tokens=..., and
-            # max(0, prompt_tokens - ...)), which raises TypeError on None.
-            usage_block: dict[str, Any] = {
-                "prompt_tokens": int(getattr(response.usage, "prompt_tokens", 0) or 0),
-                "completion_tokens": int(getattr(response.usage, "completion_tokens", 0) or 0),
-                "total_tokens": int(getattr(response.usage, "total_tokens", 0) or 0),
-            }
-
-            # Defensive getattr: LiteLLM only attaches these top-level attrs
-            # when the underlying provider returned cache stats. Zero is the
-            # cold-start / no-cache value.
-            cache_read = int(getattr(response.usage, "cache_read_input_tokens", 0) or 0)
-            cache_write = int(getattr(response.usage, "cache_creation_input_tokens", 0) or 0)
-
-            # OpenAI nested dialect — fall back here if the top-level dialect is
-            # absent (pure OpenAI prompt caching).
-            ptd_obj = getattr(response.usage, "prompt_tokens_details", None)
-            ptd_cached = 0
-            ptd_cache_creation = 0
-            if ptd_obj is not None:
-                ptd_cached = int(getattr(ptd_obj, "cached_tokens", 0) or 0)
-                ptd_cache_creation = int(getattr(ptd_obj, "cache_creation_tokens", 0) or 0)
-
-            final_cache_read = cache_read or ptd_cached
-            final_cache_write = cache_write or ptd_cache_creation
-
-            if final_cache_read or final_cache_write:
-                usage_block["cache_read_input_tokens"] = final_cache_read
-                usage_block["cache_creation_input_tokens"] = final_cache_write
-                # Mirror into the OpenAI nested shape so callers that only know
-                # the OpenAI dialect can read it without branching.
-                usage_block["prompt_tokens_details"] = {"cached_tokens": final_cache_read}
-                logger.debug(
-                    f"LiteLLM OpenAI cache stats: cache_read={final_cache_read} "
-                    f"cache_write={final_cache_write} model={litellm_model}"
-                )
+            usage_block = _openai_usage_from_completion(getattr(response, "usage", None))
+            if "prompt_tokens_details" in usage_block:
+                usage_block.setdefault("cache_read_input_tokens", 0)
+                usage_block.setdefault("cache_creation_input_tokens", 0)
 
             # Convert ModelResponse to dict (OpenAI format)
             response_dict = {

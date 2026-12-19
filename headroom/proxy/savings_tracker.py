@@ -15,7 +15,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from csv import DictWriter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -452,7 +452,7 @@ def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
 
 
-def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
+def _estimate_output_savings_usd(model: str, tokens_saved: float, input_tokens: int = 0) -> float:
     """Estimate output-shaping savings in USD from saved *output* tokens.
 
     Mirrors ``_estimate_compression_savings_usd`` but prices at the model's
@@ -475,6 +475,13 @@ def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
         if output_cost_per_token is None:
             _log_unpriced_model_once(model, "output_cost_per_token")
             return float(tokens_saved) * float(DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN)
+        from headroom.pricing.counterfactual import long_context_tier
+
+        tier = long_context_tier(info)
+        if tier and _coerce_int(input_tokens) > tier[0]:
+            output_cost_per_token = info.get(
+                f"output_cost_per_token{tier[1]}", output_cost_per_token
+            )
         return float(tokens_saved) * float(output_cost_per_token)
     except Exception as exc:
         logger.debug(
@@ -485,7 +492,7 @@ def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN)
 
 
-def _estimate_output_cost_usd(model: str, output_tokens: int) -> float:
+def _estimate_output_cost_usd(model: str, output_tokens: int, input_tokens: int = 0) -> float:
     """Estimate what EMITTED output tokens cost, at the model's output rate.
 
     Same rate table as ``_estimate_output_savings_usd``, which prices the
@@ -493,10 +500,12 @@ def _estimate_output_cost_usd(model: str, output_tokens: int) -> float:
     did emit. Split out so the call sites read as spend and saving rather than
     one function doing double duty.
     """
-    return _estimate_output_savings_usd(model, output_tokens)
+    return _estimate_output_savings_usd(model, output_tokens, input_tokens)
 
 
-def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
+def _estimate_cache_savings_usd(
+    model: str, cache_read_tokens: int, billed_input_tokens: int = 0
+) -> float:
     """Estimate cache-read savings in USD — the discount delta vs list price.
 
     Cache reads bill at the provider's discounted rate, so the saving per token
@@ -524,6 +533,13 @@ def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
         if not input_cost_per_token:
             return 0.0
         cache_read_cost = info.get("cache_read_input_token_cost", input_cost_per_token)
+        from headroom.pricing.counterfactual import long_context_tier, resolve_rates
+
+        tier = long_context_tier(info)
+        if tier and billed_input_tokens > tier[0]:
+            rates = resolve_rates(model, long_context=True)
+            if rates is not None:
+                return cache_read_tokens * max(0.0, rates.uncached - rates.read)
         discount = float(input_cost_per_token) - float(cache_read_cost)
         if discount <= 0:
             return 0.0
@@ -535,6 +551,41 @@ def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
             describe_exception(exc),
         )
         return 0.0
+
+
+def _output_shaping_savings_usd(
+    model: str,
+    tokens_saved: int,
+    *,
+    billed_calls: Sequence[Any] = (),
+    billed_input_tokens: int = 0,
+) -> float:
+    """Output-shaping savings at the tier of the calls that emitted output."""
+    if len(billed_calls) > 1:
+        total_output = sum(max(_coerce_int(call.output_tokens), 0) for call in billed_calls)
+        if total_output > 0:
+            return sum(
+                _estimate_output_savings_usd(
+                    model,
+                    tokens_saved * max(_coerce_int(call.output_tokens), 0) / total_output,
+                    _coerce_int(getattr(call, "billed_tokens", call.input_tokens)),
+                )
+                for call in billed_calls
+            )
+        last = billed_calls[-1]
+        billed_input_tokens = _coerce_int(getattr(last, "billed_tokens", last.input_tokens))
+    return _estimate_output_savings_usd(model, tokens_saved, billed_input_tokens)
+
+
+def _provider_cache_savings_usd(
+    model: str, cache_read_tokens: int, billed_input_tokens: int, billed_calls: Sequence[Any]
+) -> float:
+    if len(billed_calls) > 1:
+        return sum(
+            _estimate_cache_savings_usd(model, call.cache_read_tokens, call.billed_tokens)
+            for call in billed_calls
+        )
+    return _estimate_cache_savings_usd(model, cache_read_tokens, billed_input_tokens)
 
 
 def estimate_request_savings_usd(
@@ -552,7 +603,9 @@ def estimate_request_savings_usd(
     uncached_input_tokens: int = 0,
     cache_inferred: bool = False,
     local_input_tokens: int = 0,
+    billed_input_tokens: int = 0,
     provider: str | None = None,
+    billed_calls: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Price one request's distinct savings layers for external telemetry.
 
@@ -602,16 +655,53 @@ def estimate_request_savings_usd(
         weakest_basis,
     )
 
-    mix = CacheMix.from_usage(
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        cache_write_5m_tokens=cache_write_5m_tokens,
-        cache_write_1h_tokens=cache_write_1h_tokens,
-        uncached_input_tokens=uncached_input_tokens,
-        cache_inferred=cache_inferred,
-    )
+    # A multi-call turn tiers per call, as the provider billed it: the
+    # aggregate mix keeps the proportions, but no tier decision may read
+    # the sum of its calls. ``billed_calls`` entries are BilledCallUsage.
+    def _call_mix(call: Any) -> CacheMix:
+        inferred = bool(getattr(call, "cache_write_inferred", False))
+        write = 0 if inferred else max(_coerce_int(call.cache_write_tokens), 0)
+        read = max(_coerce_int(call.cache_read_tokens), 0)
+        return CacheMix.from_usage(
+            cache_read_tokens=read,
+            cache_write_tokens=write,
+            cache_write_5m_tokens=0
+            if inferred
+            else max(_coerce_int(call.cache_write_5m_tokens), 0),
+            cache_write_1h_tokens=0
+            if inferred
+            else max(_coerce_int(call.cache_write_1h_tokens), 0),
+            uncached_input_tokens=max(_coerce_int(call.input_tokens) - read - write, 0),
+        )
+
+    call_mixes = [_call_mix(call) for call in billed_calls] if len(billed_calls) > 1 else []
+    if call_mixes:
+        mix = CacheMix.from_usage(
+            cache_read_tokens=sum(m.read for m in call_mixes),
+            cache_write_tokens=sum(m.write_total for m in call_mixes),
+            cache_write_5m_tokens=sum(m.write_5m for m in call_mixes),
+            cache_write_1h_tokens=sum(m.write_1h for m in call_mixes),
+            uncached_input_tokens=sum(m.uncached for m in call_mixes),
+        )
+    else:
+        mix = CacheMix.from_usage(
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_write_5m_tokens=cache_write_5m_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
+            uncached_input_tokens=uncached_input_tokens,
+            cache_inferred=cache_inferred,
+        )
     threshold = long_context_threshold(model)
-    long_context = mix.is_long_context(local_tokens=local_input_tokens, threshold=threshold)
+    if call_mixes:
+        forwarded_by_call = [
+            max(_coerce_int(call.input_tokens), call_mix.billed)
+            for call, call_mix in zip(billed_calls, call_mixes, strict=True)
+        ]
+        long_context = max(max(forwarded_by_call), _coerce_int(local_input_tokens)) > threshold
+    else:
+        forwarded_by_call = []
+        long_context = mix.is_long_context(local_tokens=local_input_tokens, threshold=threshold)
     # Compression that kept the prompt under the threshold avoided the long
     # card on the whole request: the removed tokens are priced at that card,
     # and the forwarded input and generated output premiums are added on top.
@@ -619,7 +709,10 @@ def estimate_request_savings_usd(
     # tier is what the premium is avoided against; the local count stands in
     # only without a breakdown. A local count already over the threshold must
     # not rule out a crossing the billed prompt made.
-    forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
+    if call_mixes:
+        forwarded = forwarded_by_call[0]
+    else:
+        forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
     crossed = (
         forwarded <= threshold
         and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
@@ -647,7 +740,7 @@ def estimate_request_savings_usd(
     tool_schema = price_deferred_tool_savings(
         max(_coerce_int(tool_schema_tokens_saved), 0),
         model=model,
-        mix=mix,
+        mix=call_mixes[0] if call_mixes else mix,
         provider=provider,
         fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
     )
@@ -658,9 +751,9 @@ def estimate_request_savings_usd(
     if crossed:
         compression_usd += long_context_premium_avoided_usd(
             model,
-            mix,
+            call_mixes[0] if call_mixes else mix,
             local_tokens=local_input_tokens,
-            output_tokens=output_tokens,
+            output_tokens=billed_calls[0].output_tokens if call_mixes else output_tokens,
             provider=provider,
         )
 
@@ -669,11 +762,20 @@ def estimate_request_savings_usd(
         "compression_list": compression.usd_list + replayed.usd_list,
         "tool_schema": tool_schema.usd,
         "tool_schema_list": tool_schema.usd_list,
-        "output_shaping": _estimate_output_savings_usd(
-            model, max(_coerce_int(output_tokens_saved), 0)
+        "output_shaping": _output_shaping_savings_usd(
+            model,
+            max(_coerce_int(output_tokens_saved), 0),
+            billed_calls=billed_calls if call_mixes else (),
+            billed_input_tokens=(
+                _coerce_int(billed_input_tokens)
+                or (mix.billed if mix.has_signal() else _coerce_int(local_input_tokens))
+            ),
         ),
-        "provider_cache": _estimate_cache_savings_usd(
-            model, max(_coerce_int(cache_read_tokens), 0)
+        "provider_cache": _provider_cache_savings_usd(
+            model,
+            max(_coerce_int(cache_read_tokens), 0),
+            _coerce_int(billed_input_tokens) or mix.billed,
+            billed_calls,
         ),
         # An aggregate is only as sound as its weakest input, so a request whose
         # tool-schema layer priced from the catalog but whose compression layer
@@ -692,6 +794,7 @@ def _estimate_input_cost_usd(
     *,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     uncached_input_tokens: int = 0,
     cache_inferred: bool = False,
 ) -> float:
@@ -732,18 +835,41 @@ def _estimate_input_cost_usd(
             _log_unpriced_model_once(model, "input_cost_per_token")
             return float(chargeable_tokens) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
 
+        # A call over the model's long-context threshold bills every bucket
+        # at that tier's rates, as the provider charges it.
+        from headroom.pricing.counterfactual import long_context_tier
+
+        tier = long_context_tier(info)
+        if tier and max(total_input_tokens, chargeable_tokens) > tier[0]:
+            suffix = tier[1]
+            input_cost_per_token = info.get(f"input_cost_per_token{suffix}", input_cost_per_token)
+        else:
+            suffix = ""
         if use_breakdown:
             cache_read_cost = info.get(
-                "cache_read_input_token_cost",
-                input_cost_per_token,
+                f"cache_read_input_token_cost{suffix}",
+                info.get("cache_read_input_token_cost", input_cost_per_token),
             )
             cache_write_cost = info.get(
-                "cache_creation_input_token_cost",
-                input_cost_per_token,
+                f"cache_creation_input_token_cost{suffix}",
+                info.get("cache_creation_input_token_cost", input_cost_per_token),
             )
+            write_1h = min(max(_coerce_int(cache_write_1h_tokens), 0), cache_write)
+            cache_write_1h_cost = info.get(f"cache_creation_input_token_cost_above_1hr{suffix}")
+            if cache_write_1h_cost is None:
+                # Rows omit the 1h rate (every long tier does); derive it
+                # from the tier input price as the session tracker does.
+                from headroom.pricing.cache_ttl import CACHE_WRITE_MULTIPLIERS
+
+                cache_write_1h_cost = (
+                    float(input_cost_per_token) * CACHE_WRITE_MULTIPLIERS["1h"]
+                    if float(cache_write_cost) > float(input_cost_per_token)
+                    else cache_write_cost
+                )
             return (
                 float(cache_read) * float(cache_read_cost)
-                + float(cache_write) * float(cache_write_cost)
+                + float(cache_write - write_1h) * float(cache_write_cost)
+                + float(write_1h) * float(cache_write_1h_cost)
                 + float(uncached) * float(input_cost_per_token)
             )
 
@@ -1195,6 +1321,7 @@ class SavingsTracker:
         project: str | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         uncached_input_tokens: int = 0,
         # True when the write count duplicates uncached input rather than a
         # separately billed provider bucket.
@@ -1206,6 +1333,8 @@ class SavingsTracker:
         # ``estimate_request_savings_usd``, which produces it.
         estimated_savings_usd: Mapping[str, Any] | None = None,
         timestamp: datetime | str | None = None,
+        billed_calls: Sequence[Any] = (),
+        billed_input_tokens: int = 0,
     ) -> bool:
         """Persist a canonical display-session update for every request."""
         timestamp_dt = (
@@ -1289,11 +1418,19 @@ class SavingsTracker:
         delta_output_savings_usd = (
             max(_coerce_float(priced.get("output_shaping")), 0.0)
             if priced is not None
-            else _estimate_output_savings_usd(model, delta_output_tokens_saved)
+            else _output_shaping_savings_usd(
+                model,
+                delta_output_tokens_saved,
+                billed_calls=billed_calls,
+                billed_input_tokens=billed_input_tokens or delta_input_tokens,
+            )
         )
         # Same per-token rate table that priced the low end.
-        delta_output_savings_usd_high = _estimate_output_savings_usd(
-            model, delta_output_tokens_saved_high
+        delta_output_savings_usd_high = _output_shaping_savings_usd(
+            model,
+            delta_output_tokens_saved_high,
+            billed_calls=billed_calls,
+            billed_input_tokens=billed_input_tokens or delta_input_tokens,
         )
         # Completion spend. ``total_input_cost_usd`` has never had an output
         # counterpart, so anything answering "what share of my bill did
@@ -1301,9 +1438,21 @@ class SavingsTracker:
         # an input-only denominator, which overstates the rate. Estimated from
         # the same rate table as the output SAVINGS beside it, so the two are
         # consistent even when litellm has no price for the model.
-        delta_output_cost_usd = _estimate_output_cost_usd(
-            model,
-            max(_coerce_int(output_tokens), 0),
+        delta_output_cost_usd = (
+            sum(
+                _estimate_output_cost_usd(
+                    model,
+                    max(_coerce_int(call.output_tokens), 0),
+                    max(_coerce_int(getattr(call, "billed_tokens", call.input_tokens)), 0),
+                )
+                for call in billed_calls
+            )
+            if len(billed_calls) > 1
+            else _estimate_output_cost_usd(
+                model,
+                max(_coerce_int(output_tokens), 0),
+                billed_input_tokens or delta_input_tokens,
+            )
         )
         delta_cache_savings_usd = (
             max(_coerce_float(priced.get("provider_cache")), 0.0)
@@ -1321,14 +1470,38 @@ class SavingsTracker:
         delta_tool_savings_usd = (
             max(_coerce_float(priced.get("tool_schema")), 0.0) if priced is not None else 0.0
         )
-        delta_input_cost_usd = _estimate_input_cost_usd(
-            model,
-            delta_input_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=cache_write_tokens,
-            uncached_input_tokens=uncached_input_tokens,
-            cache_inferred=cache_inferred,
-        )
+        if len(billed_calls) > 1:
+            delta_input_cost_usd = sum(
+                _estimate_input_cost_usd(
+                    model,
+                    max(_coerce_int(call.input_tokens), 0),
+                    cache_read_tokens=max(_coerce_int(call.cache_read_tokens), 0),
+                    cache_write_tokens=max(_coerce_int(call.cache_write_tokens), 0),
+                    cache_write_1h_tokens=max(_coerce_int(call.cache_write_1h_tokens), 0),
+                    uncached_input_tokens=max(
+                        _coerce_int(call.input_tokens)
+                        - max(_coerce_int(call.cache_read_tokens), 0)
+                        - (
+                            0
+                            if getattr(call, "cache_write_inferred", False)
+                            else max(_coerce_int(call.cache_write_tokens), 0)
+                        ),
+                        0,
+                    ),
+                    cache_inferred=bool(getattr(call, "cache_write_inferred", False)),
+                )
+                for call in billed_calls
+            )
+        else:
+            delta_input_cost_usd = _estimate_input_cost_usd(
+                model,
+                delta_input_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
 
         with self._lock:
             lifetime = self._state["lifetime"]
@@ -1534,17 +1707,41 @@ class SavingsTracker:
         # provider never billed), not a metric that aggregate stores, so it
         # must not survive into that call.
         cache_inferred = bool(metrics.pop("cache_inferred", False))
-        metrics.setdefault(
-            "input_usd",
-            _estimate_input_cost_usd(
+        billed_calls = metrics.pop("billed_calls", ())
+        local_input_tokens = _coerce_int(metrics.pop("local_input_tokens", input_tokens))
+        if len(billed_calls) > 1:
+            input_usd = sum(
+                _estimate_input_cost_usd(
+                    model,
+                    max(_coerce_int(call.input_tokens), 0),
+                    cache_read_tokens=max(_coerce_int(call.cache_read_tokens), 0),
+                    cache_write_tokens=max(_coerce_int(call.cache_write_tokens), 0),
+                    cache_write_1h_tokens=max(_coerce_int(call.cache_write_1h_tokens), 0),
+                    uncached_input_tokens=max(
+                        _coerce_int(call.input_tokens)
+                        - max(_coerce_int(call.cache_read_tokens), 0)
+                        - (
+                            0
+                            if getattr(call, "cache_write_inferred", False)
+                            else max(_coerce_int(call.cache_write_tokens), 0)
+                        ),
+                        0,
+                    ),
+                    cache_inferred=bool(getattr(call, "cache_write_inferred", False)),
+                )
+                for call in billed_calls
+            )
+        else:
+            input_usd = _estimate_input_cost_usd(
                 model,
                 input_tokens,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
+                cache_write_1h_tokens=_coerce_int(metrics.get("cache_write_1h_tokens")),
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
-            ),
-        )
+            )
+        metrics.setdefault("input_usd", input_usd)
         # Cache-aware, like every other savings figure as of v6. ``tokens_saved``
         # here is message compression, so it prices against the LIVE ZONE — the
         # region handlers actually compress, and the one region that can never
@@ -1562,15 +1759,21 @@ class SavingsTracker:
                 cache_write_1h_tokens=_coerce_int(metrics.get("cache_write_1h_tokens")),
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
-                local_input_tokens=input_tokens,
+                local_input_tokens=local_input_tokens,
+                billed_input_tokens=input_tokens,
                 provider=metrics.get("provider"),
+                billed_calls=billed_calls,
             )
             metrics["compression_savings_usd"] = priced["compression"]
             metrics["compression_savings_list_usd"] = priced["compression_list"]
             metrics["savings_basis"] = priced["basis"]
-        metrics.setdefault(
-            "cache_savings_usd", _estimate_cache_savings_usd(model, cache_read_tokens)
-        )
+        if "cache_savings_usd" not in metrics:
+            metrics["cache_savings_usd"] = _provider_cache_savings_usd(
+                model,
+                cache_read_tokens,
+                input_tokens,
+                billed_calls,
+            )
         with self._lock:
             self._persistent_metrics.record_request(**metrics)
             if persist:

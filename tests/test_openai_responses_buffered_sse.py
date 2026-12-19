@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 
-from headroom.proxy.handlers.openai import _openai_responses_to_sse
+from headroom.proxy.handlers.openai import _client_chat_body, _openai_responses_to_sse
 
 
 def _parse(events: list[bytes]) -> list[dict]:
@@ -107,3 +107,14 @@ def test_responses_sse_non_message_item_added_and_done() -> None:
     # The function_call item is preserved whole on added and done.
     done = next(p for p in parsed if p["type"] == "response.output_item.done")
     assert done["item"]["name"] == "grep"
+
+
+def test_responses_sse_keeps_incomplete_terminal_event() -> None:
+    resp = {"id": "resp_1", "status": "incomplete", "output": []}
+    assert _parse(_openai_responses_to_sse(resp))[-2]["type"] == "response.incomplete"
+
+
+def test_client_chat_body_nulls_partial_usage() -> None:
+    assert _client_chat_body({"usage": {"completion_tokens": 1}})["usage"] is None
+    complete = {"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}
+    assert _client_chat_body(complete) is complete

@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.outcome import BilledCallUsage, RequestOutcome
 
 # ── Value-type contract ────────────────────────────────────────────────
 
@@ -319,6 +319,7 @@ async def test_funnel_passes_canonical_record_tokens_shape() -> None:
         # Headroom's own count of the forwarded prompt, apart from the billed
         # count above, so the savings tier matches metrics.record_request.
         "local_tokens": 300,
+        "billed_calls": (),
     }
 
 
@@ -769,3 +770,12 @@ async def test_funnel_books_the_modelled_output_range_on_the_lifetime(
     assert lifetime["output_tokens_saved"] == 200
     assert lifetime["output_tokens_saved_high"] == 800
     assert lifetime["output_savings_usd_high"] > lifetime["output_savings_usd"] > 0
+
+
+@pytest.mark.asyncio
+async def test_funnel_forwards_billed_calls() -> None:
+    h = _FunnelHarness()
+    calls = (BilledCallUsage(100, 20, 50, 0, 0, 0), BilledCallUsage(200, 30, 100, 0, 0, 0))
+    await h._record_request_outcome(_outcome(billed_calls=calls))
+    assert h.cost_tracker.record_tokens.call_args.kwargs["billed_calls"] == calls
+    assert h.metrics.record_request.await_args.kwargs["billed_calls"] == calls

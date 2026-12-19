@@ -436,6 +436,8 @@ async def test_prometheus_metrics_forwards_savings_drilldown_fields_to_otel(
         "tool_schema": 0.0,
         "output_shaping": 0.004,
         "provider_cache": 0.0,
+        "compression_list": 0.003,
+        "basis": "measured",
     }
     monkeypatch.setattr(
         "headroom.proxy.prometheus_metrics.estimate_request_savings_usd",

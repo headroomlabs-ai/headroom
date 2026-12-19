@@ -22,7 +22,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 from headroom.pricing.counterfactual import long_context_threshold, resolve_rates  # noqa: E402
 from headroom.proxy.conversation_savings import reset_conversation_savings  # noqa: E402
 from headroom.proxy.cost import CostTracker  # noqa: E402
-from headroom.proxy.outcome import RequestOutcome, emit_request_outcome  # noqa: E402
+from headroom.proxy.outcome import BilledCallUsage, RequestOutcome, emit_request_outcome  # noqa: E402
 from headroom.proxy.savings_tracker import estimate_request_savings_usd  # noqa: E402
 from headroom.savings_ledger import _price_event  # noqa: E402
 
@@ -206,7 +206,7 @@ async def test_a_turn_carrying_deferred_savings_books_the_standing_removal_once(
 # removed tokens are worth 3k x $6/M + 4k x $0.60/M. The catalog is live
 # third-party data, so the model is synthetic.
 TIER_MODEL = "tier-test-model"
-TIER_SAVINGS_USD = 3_000 * 6e-6 + 4_000 * 0.6e-6
+TIER_SAVINGS_USD = 0.0789
 
 
 @pytest.fixture
@@ -216,6 +216,9 @@ def tier_model(monkeypatch: pytest.MonkeyPatch) -> Any:
         "input_cost_per_token_above_200k_tokens": 6e-6,
         "cache_read_input_token_cost": 0.3e-6,
         "cache_read_input_token_cost_above_200k_tokens": 0.6e-6,
+        "output_cost_per_token": 15e-6,
+        "output_cost_per_token_above_200k_tokens": 22.5e-6,
+        "cache_creation_input_token_cost_above_200k_tokens": 7.5e-6,
         "litellm_provider": "anthropic",
     }
     monkeypatch.setattr(
@@ -224,6 +227,10 @@ def tier_model(monkeypatch: pytest.MonkeyPatch) -> Any:
     )
     monkeypatch.setattr(
         "headroom.pricing.litellm_pricing.resolve_litellm_model", lambda model: model
+    )
+    monkeypatch.setattr(
+        "headroom.proxy.savings_tracker._get_litellm_module",
+        lambda: SimpleNamespace(model_cost={TIER_MODEL: row}),
     )
     resolve_rates.cache_clear()
     long_context_threshold.cache_clear()
@@ -264,3 +271,126 @@ def test_a_folded_model_values_removed_tokens_at_the_tier_they_avoided(
     stats = tracker.stats()
     assert stats["cache_aware_savings_usd"] == pytest.approx(TIER_SAVINGS_USD, abs=1e-4)
     assert stats["total_input_cost_usd"] == pytest.approx(195_000 * 0.3e-6, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_lifetime_uses_priced_replays_and_per_call_cache_discounts(tier_model):
+    from headroom.proxy.prometheus_metrics import PrometheusMetrics
+
+    metrics = PrometheusMetrics(stateless=True)
+    await metrics.record_request(
+        "anthropic",
+        tier_model,
+        195_000,
+        0,
+        7_000,
+        1.0,
+        cache_read_tokens=195_000,
+        replayed_tokens_saved=4_000,
+    )
+    lifetime = metrics.savings_tracker.lifetime_response()["cost"]
+    assert lifetime["compression_savings_usd"] == pytest.approx(0.0789)
+
+    calls = (BilledCallUsage(100_000, 5, 0, 0, 0, 0), BilledCallUsage(210_000, 5, 210_000, 0, 0, 0))
+    await metrics.record_request(
+        "anthropic",
+        tier_model,
+        310_000,
+        10,
+        0,
+        1.0,
+        cache_read_tokens=210_000,
+        uncached_input_tokens=100_000,
+        billed_calls=calls,
+    )
+    lifetime = metrics.savings_tracker.lifetime_response()["cost"]
+    assert lifetime["cache_savings_usd"] == pytest.approx(195_000 * 2.7e-6 + 1.134)
+
+
+def test_tool_deferral_uses_first_call_cache_mix(tier_model, tmp_path):
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    calls = (
+        BilledCallUsage(100_000, 10, 100_000, 0, 0, 0),
+        BilledCallUsage(210_000, 10, 0, 210_000, 210_000, 0),
+    )
+    tracker = CostTracker()
+    tracker.record_tokens(
+        tier_model,
+        0,
+        310_000,
+        100_000,
+        tool_schema_saved=1_000,
+        provider="anthropic",
+        billed_calls=calls,
+    )
+    assert tracker._tool_savings_usd_by_model[tier_model] == pytest.approx(0.0003)
+    assert estimate_request_savings_usd(
+        tier_model, tool_schema_tokens_saved=1_000, billed_calls=calls, provider="anthropic"
+    )["tool_schema"] == pytest.approx(0.0003)
+    record_savings_event(
+        tokens_before=101_000,
+        tokens_after=100_000,
+        model=tier_model,
+        source="proxy",
+        provider="anthropic",
+        cache_read_tokens=100_000,
+        cache_write_tokens=210_000,
+        saved_tool_schema=1_000,
+        largest_call_tokens=210_000,
+        first_call_tokens=100_000,
+        first_call_mix={"cr": 100_000},
+        path=path,
+    )
+    assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(0.0003)
+
+
+def test_ledger_prices_the_first_calls_avoided_input_and_output_premium(tier_model, tmp_path):
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    record_savings_event(
+        tokens_before=202_000,
+        tokens_after=195_000,
+        model=tier_model,
+        source="proxy",
+        provider="anthropic",
+        uncached_input_tokens=393_000,
+        largest_call_tokens=198_000,
+        first_call_tokens=195_000,
+        first_call_mix={"un": 195_000},
+        first_call_output_tokens=1_000,
+        path=path,
+    )
+    assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(0.6345)
+
+
+@pytest.mark.parametrize(
+    ("local", "calls", "expected"),
+    [
+        (195_000, (), 0.6345),
+        (195_000, (0, 195_000), 0.021),
+        (210_000, (100_000, 110_000), 0.042),
+    ],
+)
+def test_ledger_tier_matches_tracker_with_missing_usage_or_local_tier(
+    tier_model, tmp_path, local, calls, expected
+):
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    record_savings_event(
+        tokens_before=local + 7000,
+        tokens_after=local,
+        model=tier_model,
+        source="proxy",
+        provider="anthropic",
+        uncached_input_tokens=sum(calls),
+        largest_call_tokens=max(calls, default=0),
+        first_call_tokens=calls[0] if calls else 0,
+        first_call_mix={"un": calls[0]} if calls else None,
+        first_call_output_tokens=0 if calls else 1000,
+        path=path,
+    )
+    assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(expected)

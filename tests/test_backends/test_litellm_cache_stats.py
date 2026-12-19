@@ -23,6 +23,8 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from tests._dotenv import importorskip_no_env_leak
 
 importorskip_no_env_leak("litellm")
@@ -129,6 +131,7 @@ async def test_anthropic_style_cache_fields_surface_in_usage_block() -> None:
             cache_creation_tokens=200,
         ),
     )
+    usage.cache_creation = {"ephemeral_5m_input_tokens": 40, "ephemeral_1h_input_tokens": 160}
     response = _make_response(usage)
 
     backend = _make_backend()
@@ -142,6 +145,8 @@ async def test_anthropic_style_cache_fields_surface_in_usage_block() -> None:
     assert body_usage["total_tokens"] == 2100
     assert body_usage["cache_read_input_tokens"] == 1500
     assert body_usage["cache_creation_input_tokens"] == 200
+    assert body_usage["cache_creation_ephemeral_1h_input_tokens"] == 160
+    assert body_usage["cache_creation_ephemeral_5m_input_tokens"] == 40
     assert body_usage["prompt_tokens_details"] == {"cached_tokens": 1500}
 
 
@@ -217,28 +222,48 @@ async def test_no_cache_fields_means_no_cache_keys_in_usage_block() -> None:
     assert "prompt_tokens_details" not in body_usage
 
 
-async def test_none_core_counts_coerced_to_zero() -> None:
-    """A provider can leave prompt/completion/total token counts None on the
-    Usage object. The OpenAI-shape usage block must emit ints, not None, so the
-    backend-routed OpenAI handler (which reads these straight into arithmetic
-    and RequestOutcome) does not crash with a TypeError."""
-    usage = _FakeUsage(
-        prompt_tokens=None,  # type: ignore[arg-type]
-        completion_tokens=None,  # type: ignore[arg-type]
-        total_tokens=None,  # type: ignore[arg-type]
-    )
-    response = _make_response(usage)
-
+@pytest.mark.parametrize("prompt", [None, 0])
+async def test_openai_usage_preserves_missing_and_explicit_zero_prompt(prompt) -> None:
+    response = _make_response(_FakeUsage(prompt_tokens=prompt, completion_tokens=1, total_tokens=1))
     backend = _make_backend()
     with patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as mock_acomp:
         mock_acomp.return_value = response
         result = await backend.send_openai_message(_request_body(), {})
 
-    body_usage = result.body["usage"]
-    assert body_usage["prompt_tokens"] == 0
-    assert body_usage["completion_tokens"] == 0
-    assert body_usage["total_tokens"] == 0
-    assert all(
-        isinstance(body_usage[k], int)
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+    assert result.status_code == 200
+    assert result.body["usage"].get("prompt_tokens") == prompt
+    assert result.body["usage"]["completion_tokens"] == 1
+
+
+def test_native_cache_creation_lifetimes_survive_buffered_and_streaming_usage():
+    import json
+
+    from litellm.types.utils import Usage
+
+    from headroom.backends.litellm import _openai_usage_from_completion
+    from headroom.proxy.handlers.streaming import StreamingMixin
+
+    usage = Usage(
+        prompt_tokens=100,
+        completion_tokens=5,
+        total_tokens=105,
+        cache_creation_input_tokens=70,
+        prompt_tokens_details={
+            "cache_creation_tokens": 70,
+            "cache_creation_token_details": {
+                "ephemeral_5m_input_tokens": 10,
+                "ephemeral_1h_input_tokens": 60,
+            },
+        },
     )
+    buffered = _openai_usage_from_completion(usage)
+    assert buffered["cache_creation_input_tokens"] == 70
+    assert buffered["cache_creation_ephemeral_5m_input_tokens"] == 10
+    assert buffered["cache_creation_ephemeral_1h_input_tokens"] == 60
+
+    data = json.dumps({"choices": [], "usage": usage.model_dump()})
+    streamed = StreamingMixin._parse_sse_usage_from_buffer(
+        None, {"sse_buffer": bytearray(f"data: {data}\n\n".encode())}, "openai"
+    )
+    assert streamed["cache_creation_input_tokens"] == 70
+    assert streamed["cache_creation_ephemeral_1h_input_tokens"] == 60

@@ -182,8 +182,11 @@ def test_a_streaming_turn_keeps_its_sse_accept() -> None:
 # --------------------------------------------------------------------------- #
 def _drive_responses(*, accept: str) -> dict[str, object]:
     """Run one streaming /v1/responses turn and report what went upstream."""
-    from headroom.ccr import CCR_TOOL_NAME
-
+    marker = get_compression_store().store(
+        original=json.dumps({"earlier": "tool output"}),
+        compressed="{}",
+        original_item_count=400,
+    )
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
@@ -227,9 +230,10 @@ def _drive_responses(*, accept: str) -> dict[str, object]:
             json={
                 "model": "gpt-4o",
                 "stream": True,
-                # Responses tool defs are flat, not nested under "function".
-                "tools": [{"type": "function", "name": CCR_TOOL_NAME}],
-                "input": "go",
+                # An owned marker makes the proxy inject headroom_retrieve
+                # itself; a client-supplied tool would be client-owned and
+                # the turn would not buffer.
+                "input": f"go [400 items compressed to 0. Retrieve more: hash={marker}]",
             },
             headers={
                 "authorization": "Bearer test-key",
