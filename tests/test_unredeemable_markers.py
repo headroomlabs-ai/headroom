@@ -300,12 +300,42 @@ def test_anthropic_restore_reverts_a_new_cut_sharing_a_client_markers_hash():
 
     client_result = {"type": "tool_result", "tool_use_id": "t1", "content": _MARKER}
     fresh = {"type": "tool_result", "tool_use_id": "t2", "content": _LOG}
-    client = [{"role": "user", "content": [client_result, fresh]}]
-    sent = [{"role": "user", "content": [client_result, {**fresh, "content": _MARKER}]}]
+    question = {"type": "text", "text": "what failed?"}
+    client = [{"role": "user", "content": [client_result, fresh, question]}]
+    remembered = {**question, "text": "what failed?\n<memory>prefers pytest</memory>"}
+    sent = [{"role": "user", "content": [client_result, {**fresh, "content": _MARKER}, remembered]}]
 
     out = restore_unredeemable_markers(sent, client, endpoint="/v1/messages", request_id="req-1")
 
-    assert out[0]["content"] == [client_result, fresh]
+    assert out[0]["content"] == [client_result, fresh, remembered]
+
+
+def test_anthropic_restore_skips_a_proxy_inserted_block_when_aligning():
+    # Proactive expansion inserts a block mid-message; the client blocks after
+    # it shift by one, and must still be compared with their own originals.
+    from headroom.ccr.unredeemable import restore_unredeemable_markers
+
+    class Inserted(dict):
+        pass
+
+    intro = {"type": "text", "text": "intro", "cache_control": {"type": "ephemeral"}}
+    excerpt = {"type": "tool_result", "tool_use_id": "t1", "content": _MARKER}
+    fresh = {"type": "tool_result", "tool_use_id": "t2", "content": _LOG}
+    question = {"type": "text", "text": "what failed?"}
+    client = [{"role": "user", "content": [intro, excerpt, fresh, question]}]
+    expansion = Inserted({"type": "text", "text": "earlier context"})
+    cut = {**fresh, "content": _MARKER.replace("abcdef0123456789abcdef01", "0" * 24)}
+    sent = [{"role": "user", "content": [intro, expansion, excerpt, cut, question]}]
+
+    out = restore_unredeemable_markers(
+        sent,
+        client,
+        endpoint="/v1/messages",
+        request_id="req-1",
+        inserted=lambda block: isinstance(block, Inserted),
+    )
+
+    assert out[0]["content"] == [intro, expansion, excerpt, fresh, question]
 
 
 def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():

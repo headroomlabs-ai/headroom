@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from headroom.ccr.tool_calls import client_retrieval_tool_name, extract_tool_name
@@ -81,14 +82,21 @@ def _tool_names(tools: Any) -> list[str]:
 
 
 def restore_unredeemable_markers(
-    sent: list[Any], originals: Any, *, endpoint: str, request_id: str
+    sent: list[Any],
+    originals: Any,
+    *,
+    endpoint: str,
+    request_id: str,
+    inserted: Callable[[Any], bool] | None = None,
 ) -> list[Any]:
     """``sent`` with each item that gained a CCR marker put back as the client sent it.
 
     Call it only for a request that offers no retrieval tool. Returns ``sent``
     itself when nothing changed. Items are matched by position, past a leading
     system message the CCR instructions added; when another transform changed
-    the count, nothing is restored and a warning is logged.
+    the count, nothing is restored and a warning is logged. ``inserted`` names
+    content blocks the proxy added (proactive expansion): they are kept and
+    skipped when blocks are matched to the client's.
     """
     if not isinstance(originals, list):
         return sent
@@ -133,18 +141,25 @@ def restore_unredeemable_markers(
             if isinstance(item, dict) and isinstance(original, dict)
             else (None, None)
         )
+        # Blocks the proxy inserted (``inserted``) have no client original:
+        # they stay where they are and the client blocks around them align.
+        aligned = (
+            [k for k, block in enumerate(content) if inserted is None or not inserted(block)]
+            if isinstance(content, list)
+            else []
+        )
         if (
             isinstance(content, list)
             and isinstance(original_content, list)
-            and len(content) >= len(original_content)
+            and len(aligned) >= len(original_content)
         ):
             # Block by block, each against its own original: a new cut can
             # share a hash with a client marker elsewhere in the message. A
             # block a later pass appended or extended (injected memory) stays.
             reverted = False
             blocks = list(content)
-            for k, (new, old) in enumerate(zip(content, original_content)):
-                if gained_marker(new, old):
+            for k, old in zip(aligned, original_content):
+                if gained_marker(content[k], old):
                     blocks[k] = old
                     reverted = True
             patched = {**item, "content": blocks} if reverted else item

@@ -3661,6 +3661,7 @@ class AnthropicHandlerMixin:
                     original_client_messages,
                     endpoint="/v1/messages",
                     request_id=request_id,
+                    inserted=self._is_proactive_expansion_block,
                 )
                 if restored is not optimized_messages:
                     # The restored items carry the client's markers, not the
