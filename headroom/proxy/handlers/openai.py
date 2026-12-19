@@ -7688,7 +7688,15 @@ class OpenAIHandlerMixin:
         if (
             (
                 (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
-                or (_ccr_no_rounds and not has_ccr_retrieve_tool(client_response_tools))
+                or (
+                    # No proxy round can answer a marker: only the client's own
+                    # retrieval tool can, and only when tool_choice allows it.
+                    (not _ccr_response_handler_enabled or _ccr_no_rounds)
+                    and not (
+                        has_ccr_retrieve_tool(client_response_tools)
+                        and _tool_choice_allows_retrieve(body)
+                    )
+                )
                 or (stream and (body.get("previous_response_id") or body.get("conversation")))
                 or not responses_tool_surface
             )
