@@ -199,27 +199,32 @@
                 applySchema(schema) {
                     this.fields = schema.fields || [];
                     this.groups = schema.groups || [];
+                    // The server tells us whether this is a supervised install
+                    // (docker/service); there manifest-managed knobs are baked
+                    // into the install manifest and cannot be changed via the GUI.
+                    // Set before the loop: isLocked() reads it.
+                    this.manifestManaged = !!schema.supervised;
                     for (const f of this.fields) {
-                        // Show the stored value when there is one: it is what the next
-                        // restart will apply, and the effective value can still be the
-                        // pre-save one. Either way the baseline is what is displayed, so
-                        // an untouched field is never posted back.
+                        // Locked fields cannot be edited, so they show what the process
+                        // actually uses -- an env override or the manifest value -- not
+                        // the file that a locked edit would never reach.
                         const effective = schema.values ? schema.values[f.key] : f.value;
+                        // Otherwise show the stored value when there is one: it is what
+                        // the next restart will apply, and the effective value can still
+                        // be the pre-save one. Either way the baseline is what is
+                        // displayed, so an untouched field is never posted back.
                         // Empty when the clear is only pending: the running process
                         // still holds the old value, but the file -- what the restart
                         // applies -- does not. Showing the old value here would make a
                         // re-entered value look unchanged and never be posted.
                         let shown;
-                        if (!this.isEmptyValue(f.stored)) shown = f.stored;
+                        if (this.isLocked(f)) shown = effective;
+                        else if (!this.isEmptyValue(f.stored)) shown = f.stored;
                         else if (f.pending_clear) shown = '';
                         else shown = effective;
                         this.values[f.key] = shown;
                         this.baselines[f.key] = shown;
                     }
-                    // The server tells us whether this is a supervised install
-                    // (docker/service); there manifest-managed knobs are baked
-                    // into the install manifest and cannot be changed via the GUI.
-                    this.manifestManaged = !!schema.supervised;
                 },
 
                 async fetchSchema() {

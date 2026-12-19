@@ -63,7 +63,8 @@ _SCHEMA = {
 }
 
 
-def _open_settings(page: Page) -> None:  # type: ignore[valid-type]
+def _open_settings(page: Page, schema: dict | None = None) -> None:  # type: ignore[valid-type]
+    body = schema if schema is not None else _SCHEMA
     settings_html = get_settings_html()
 
     def handler(route) -> None:  # type: ignore[no-untyped-def]
@@ -74,7 +75,7 @@ def _open_settings(page: Page) -> None:  # type: ignore[valid-type]
         if _fulfill_static_asset(route, path):
             return
         if path == "/settings/schema":
-            route.fulfill(status=200, content_type="application/json", body=json.dumps(_SCHEMA))
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
             return
         route.fulfill(status=404, body="")
 
@@ -113,4 +114,30 @@ def test_saving_another_field_does_not_revert_the_pending_value() -> None:
         _input_for(page, "Target Ratio").fill("0.4")
         payload = page.evaluate("() => Alpine.$data(document.body).editableValues()")
         assert payload == {"target_ratio": 0.4}
+        browser.close()
+
+
+def test_a_locked_field_shows_the_effective_value_not_the_stored_one() -> None:
+    # An env override wins over the file, so the field is disabled and the value
+    # in it is the one the process uses. Showing the stored 0.5 there would claim
+    # a value that no restart can apply.
+    locked = _field("target_ratio", "float", 1.0, 0.9, 0.5)
+    locked["env_override"] = True
+    schema = {
+        "groups": ["Endpoints"],
+        "fields": [locked],
+        "values": {"target_ratio": 0.9},
+        "needs_restart_keys": ["target_ratio"],
+        "supervised": False,
+    }
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, schema)
+
+        expect(_input_for(page, "Target Ratio")).to_have_value("0.9")
+        expect(_input_for(page, "Target Ratio")).to_be_disabled()
+        assert (
+            page.evaluate("() => Object.keys(Alpine.$data(document.body).editableValues())") == []
+        )
         browser.close()
