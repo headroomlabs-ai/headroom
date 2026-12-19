@@ -513,9 +513,10 @@ fn has_fence_in_container(text: &str) -> bool {
         // In an HTML block a fence marker is raw HTML, but the splitter would
         // read it as a fence. Elsewhere, text that is not a fence can still
         // become a segment that opens one (a non-breaking space before the
-        // backticks, or a mid-line split at a sentence end). A segment that
-        // is no opener either (backticks in its info string, as in the
-        // inline span ```` ```sample``` ````) stays inline once joined.
+        // backticks, or a mid-line split at a sentence end). A whole line
+        // that is no opener (backticks in its info string, as in the inline
+        // span ```` ```sample``` ````) stays inline once joined, unless the
+        // splitter cuts it and selection can drop its closing run.
         if line.contains("```") || line.contains("~~~") {
             if opening_fence(line).is_some() {
                 if in_html {
@@ -524,7 +525,10 @@ fn has_fence_in_container(text: &str) -> bool {
             } else {
                 let mut segs = Vec::new();
                 split_line(line, cjk, &mut segs);
-                if segs.iter().any(|s| opening_fence(s).is_some()) {
+                if segs
+                    .iter()
+                    .any(|s| opening_fence(s).is_some() || (is_fence(s) && s.trim() != line.trim()))
+                {
                     return true;
                 }
             }
@@ -1180,6 +1184,11 @@ Final sentence summarizing throughput and safety guarantees.\n";
         );
         let span_out = TextCrusher::default().compress(&span_doc, "", Some(0.5));
         assert!(span_out.compressed.len() < span_doc.len());
+        // A span the sentence splitter cuts apart could lose its closing run.
+        let split_span = "# Recovery\nOverview.\nLinux.\nmacOS.\nWindows.\n\n\
+                          ```Check `--force` before restarting the service. Wait.```";
+        let split_out = TextCrusher::default().compress(split_span, "", None);
+        assert_eq!(split_out.compressed, split_span);
 
         // Inside a real fence, ```example is code, NOT a closing delimiter.
         let nested_text = "```md\n```example\nbody\n```\nAfter.";
