@@ -5265,6 +5265,11 @@ class AnthropicHandlerMixin:
                                     f"handling: {e}"
                                 )
 
+                        # Extra model requests made below to answer retrievals.
+                        # The outcome is tagged with the count, as the
+                        # streaming path does, so the beacon counts every call.
+                        ccr_continuation_rounds = 0
+
                         # CCR Response Handling: Handle headroom_retrieve tool calls automatically
                         if (
                             self.ccr_response_handler
@@ -5364,6 +5369,8 @@ class AnthropicHandlerMixin:
                                         url=url,
                                         request_id=request_id,
                                     )
+                                    nonlocal ccr_continuation_rounds
+                                    ccr_continuation_rounds += 1
                                     logger.info(
                                         f"[{request_id}] CCR: Got response "
                                         f"status={cont_response.status_code}, "
@@ -5928,7 +5935,11 @@ class AnthropicHandlerMixin:
                                 waste_signals=waste_signals_dict,
                                 transforms_applied=tuple(transforms_applied),
                                 num_messages=len(messages),
-                                tags=tags,
+                                tags=(
+                                    {**(tags or {}), "continuation_rounds": ccr_continuation_rounds}
+                                    if ccr_continuation_rounds
+                                    else tags
+                                ),
                                 client=client,
                                 turn_id=compute_turn_id(
                                     model, body.get("system"), body.get("messages")
