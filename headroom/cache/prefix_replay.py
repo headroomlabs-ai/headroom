@@ -150,10 +150,13 @@ _memo_lock = threading.Lock()
 
 
 def get_replay_memo() -> ReplayMemo | None:
-    """The process memo, sized by ``HEADROOM_REPLAY_MEMO_MB``; None when that is 0."""
+    """The process memo, sized by ``HEADROOM_REPLAY_MEMO_MB``; None when that is 0
+    or in ``HEADROOM_STATE=none`` (a memo entry is compressed conversation text)."""
+    from ..paths import retains_content
+
     global _memo
     budget = _memo_budget_bytes()
-    if budget <= 0:
+    if budget <= 0 or not retains_content():
         return None
     with _memo_lock:
         if _memo is None or _memo.max_bytes != budget:

@@ -1510,9 +1510,12 @@ class PrefixCacheTracker:
     def _remember_messages(
         self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
     ) -> None:
-        """Keep this turn's messages for next turn's replay, unless replay mode
-        recomputes them (``HEADROOM_PREFIX_MODE=replay``): then no copy is kept."""
-        if prefix_replay_enabled():
+        """Keep this turn's messages for next turn's replay; no copy is kept in
+        replay mode (``HEADROOM_PREFIX_MODE=replay``), which recomputes them, or
+        in ``HEADROOM_STATE=none``."""
+        from headroom.paths import retains_content
+
+        if prefix_replay_enabled() or not retains_content():
             self._last_original_messages = []
             self._last_forwarded_messages = []
             return
@@ -1979,9 +1982,17 @@ class SessionTrackerStore:
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
-        if not messages or not self._default_config.enabled or prefix_replay_enabled():
-            # No lineage signal, freeze disabled, or replay mode (which keeps
-            # no message snapshots): use the session tracker.
+        from headroom.paths import retains_content
+
+        if (
+            not messages
+            or not self._default_config.enabled
+            or prefix_replay_enabled()
+            or not retains_content()
+        ):
+            # No lineage signal, freeze disabled, replay mode (which keeps no
+            # message snapshots) or HEADROOM_STATE=none (a lineage snapshot is
+            # the transcript): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing
