@@ -1274,3 +1274,78 @@ def test_hoist_with_embedded_cr_does_not_abort_compression():
     )
     res = TabularCompressor().compress(csv_text)
     assert isinstance(res.compressed, str)
+
+
+def _psql_continuation_table(role: str, footer: str | None) -> str:
+    # psql marks a value that continues on the next line with ``+`` in the
+    # column-separator slot; the next line carries the rest with empty key cells.
+    lines = [
+        " id | name   |  role  ",
+        "----+--------+--------",
+        f"  1 | first +| {role}",
+        "    | second | ",
+        *[f"{i:3} | sample | {role}" for i in range(2, 21)],
+    ]
+    if footer is not None:
+        lines.append(footer)
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("role", "footer"),
+    [("member", "(20 rows)"), ("", None), ("member", None)],
+    ids=["with-footer", "empty-role-no-footer", "no-footer"],
+)
+def test_psql_continuation_lines_pass_through(role, footer):
+    text = _psql_continuation_table(role, footer)
+    assert parse_tabular(text) is None
+    res = TabularCompressor().compress(text)
+    assert not res.was_modified
+    assert res.compressed == text
+
+
+def test_psql_footer_count_mismatch_passes_through():
+    text = "\n".join(
+        [
+            " id | name   |  role  ",
+            "----+--------+--------",
+            *[f"{i:3} | sample | member" for i in range(1, 21)],
+            "(19 rows)",
+        ]
+    )
+    assert parse_tabular(text) is None
+    res = TabularCompressor().compress(text)
+    assert not res.was_modified
+    assert res.compressed == text
+
+
+def test_psql_footer_count_match_still_parses():
+    text = "\n".join(
+        [
+            " id | name   |  role  ",
+            "----+--------+--------",
+            *[f"{i:3} | sample | member" for i in range(1, 21)],
+            "(20 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert len(parsed[1]) == 20
+    assert parsed[1][0] == ["1", "sample", "member"]
+
+
+def test_separator_inside_quoted_pipe_csv_header_is_not_psql():
+    text = "\n".join(
+        [
+            'id|role|"notes',
+            "----+----+----",
+            '1|long_repeated_group|extra"',
+            *[f'{i}|long_repeated_group|"  note {i}  "' for i in range(2, 22)],
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert parsed[:2] == parse_csv(text, "|")
+    assert len(parsed[1]) == 20
+    assert parsed[1][0][0] == "2"
+    assert parsed[1][0][2] == "  note 2  "

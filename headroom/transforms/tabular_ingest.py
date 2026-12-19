@@ -25,7 +25,7 @@ from .content_detector import ContentType, detect_content_type
 # plus psql-style ``----+------+----`` separator lines and ``(N rows)`` footers.
 _MD_SEP_CELL = re.compile(r"^:?-{2,}:?$")
 _PSQL_SEP_LINE = re.compile(r"^\s*-+(?:\+-+)+\s*$")
-_TABLE_FOOTER_LINE = re.compile(r"^\s*\(\d+\s+rows?\)\s*$", re.IGNORECASE)
+_TABLE_FOOTER_LINE = re.compile(r"^\s*\((\d+)\s+rows?\)\s*$", re.IGNORECASE)
 
 
 # ─── Public dataclasses (mirror SearchCompressor / LogCompressor surface) ────
@@ -103,23 +103,52 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     envelope (separator at line 1 with matching column count), leaving ordinary
     pipe-delimited CSV files on the untouched :func:`parse_csv` path so quoted
     newlines and edge whitespace are never altered.
+
+    Also returns ``None`` (so the caller passes the text through) when the
+    separator sits inside a quoted CSV field opened on the header line, when a
+    row carries a psql continuation marker (``+`` or ``.`` in place of the pad
+    space before ``|``, or a trailing ``+``), or when an ``(N rows)`` footer
+    disagrees with the parsed row count.
     """
     lines = [ln for ln in content.split("\n") if ln.strip()]
     if len(lines) < 3 or not _PSQL_SEP_LINE.match(lines[1]):
+        return None
+    # A quote opened on the header line swallows the separator into a CSV
+    # field: the reader then needs both lines for its first record.
+    reader = csv.reader(io.StringIO("\n".join(lines[:2])), delimiter="|")
+    try:
+        next(reader)
+    except csv.Error:
+        return None
+    if reader.line_num != 1:
         return None
     headers = [c.strip() for c in lines[0].split("|")]
     sep_cols = lines[1].count("+") + 1
     if len(headers) < 2 or len(headers) != sep_cols:
         return None
     body = lines[2:]
-    if body and _TABLE_FOOTER_LINE.match(body[-1]):
+    declared: int | None = None
+    footer = _TABLE_FOOTER_LINE.match(body[-1])
+    if footer:
+        declared = int(footer.group(1))
         body = body[:-1]
     if not body:
         return None
-    rows = [[c.strip() for c in ln.split("|")] for ln in body]
-    if any(len(r) != len(headers) for r in rows):
+    raw_rows = [ln.split("|") for ln in body]
+    if any(len(r) != len(headers) for r in raw_rows):
         return None
-    return headers, rows
+    # psql pads every cell with a space before ``|``; a value that wraps onto
+    # the next line puts ``+`` (or ``.`` in wrapped mode) there instead, and
+    # the next line holds the rest under empty cells. Joining those lines back
+    # is not supported, so leave the table verbatim.
+    if any(
+        not all(cell.endswith(" ") for cell in raw[:-1]) or raw[-1].rstrip().endswith("+")
+        for raw in raw_rows
+    ):
+        return None
+    if declared is not None and declared != len(raw_rows):
+        return None
+    return headers, [[c.strip() for c in raw] for raw in raw_rows]
 
 
 def parse_markdown_table(content: str) -> tuple[list[str], list[list[str]]]:
