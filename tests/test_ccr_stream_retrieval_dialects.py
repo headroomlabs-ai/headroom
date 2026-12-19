@@ -847,18 +847,22 @@ def test_responses_big_log_is_compressed_when_retrieval_is_offered(
     [
         lambda body: {k: v for k, v in body.items() if k != "tools"} | {"input": 42},
         lambda body: {**body, "tool_choice": {"type": "allowed_tools", "tools": 5}},
+        lambda body: {**body, "tools": [None, *body.get("tools", [])]},
     ],
-    ids=["numeric_input", "numeric_allowed_tools"],
+    ids=["numeric_input", "numeric_allowed_tools", "null_tool_entry"],
+)
+@pytest.mark.parametrize(
+    "config", [{}, {"ccr_handle_responses": False}], ids=["handler-on", "handler-off"]
 )
 def test_malformed_responses_fields_reach_upstream(
-    marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any
+    marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any, config: dict[str, Any]
 ) -> None:
     # Field validation is the provider's job: the proxy forwards, never 500s.
     path, headers, make_body, make_round, usage = DIALECTS["responses"]
     monkeypatch.setitem(
         DIALECTS, "responses", (path, headers, lambda h: mutate(make_body(h)), make_round, usage)
     )
-    _, sent = _turns("responses", marker, [[make_round("ok", [], usage)]])
+    _, sent = _turns("responses", marker, [[make_round("ok", [], usage)]], **config)
     assert len(sent[0]) == 1
 
 

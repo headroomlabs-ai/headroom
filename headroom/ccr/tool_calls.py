@@ -181,7 +181,9 @@ def has_ccr_retrieve_tool(tools: Any) -> bool:
 def client_retrieval_tool_name(tools: list[dict[str, Any]] | None) -> str | None:
     """Select the canonical retrieval tool, or a default Headroom MCP alias."""
     alias = None
-    for tool in tools or ():
+    for tool in tools if isinstance(tools, list) else ():
+        if not isinstance(tool, dict):
+            continue  # malformed entries are the provider's to reject
         name = extract_tool_name(tool)
         if name == CCR_TOOL_NAME:
             return name
