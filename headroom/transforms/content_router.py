@@ -1805,9 +1805,18 @@ _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
 # CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 # A fence opened inside a string literal in source (``X = """```text``): the
-# run follows a quote mid-line, which a Markdown fence never does. A quote after
-# the run (``FENCE = "```"``) closes the string on the same line: no block opens.
-_STRING_FENCE_RE = re.compile(r"\S.*[\"'](`{3,}|~{3,})[^\s\"'`~]*\s*$")
+# run follows a quote mid-line, which a Markdown fence never does. The string
+# closes on the same line (``FENCE = "```"``) only if that same quote follows
+# the run; a quoted attribute inside a triple-quoted string does not close it.
+_STRING_FENCE_RE = re.compile(r"\S.*?(\"\"\"|'''|[\"'])(`{3,}|~{3,})(.*)$")
+
+
+def _string_fence_opener(line: str) -> str | None:
+    """The fence run that opens an example inside a string literal on ``line``."""
+    m = _STRING_FENCE_RE.match(line)
+    if m is None or m.group(1) in m.group(3):
+        return None
+    return m.group(2)
 
 
 def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
@@ -1832,8 +1841,8 @@ def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str
                 out.append(line)
                 # The string's example is excluded like a Markdown one, and its
                 # bare closer pairs with it instead of opening a new block.
-                if s := _STRING_FENCE_RE.match(line):
-                    opener = s.group(1)
+                if (string_run := _string_fence_opener(line)) is not None:
+                    opener = string_run
                     seen_fence = True
             continue
         run, info = m.groups()
