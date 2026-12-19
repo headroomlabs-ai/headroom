@@ -757,6 +757,8 @@ const PROGRESS_VERBS: &[&str] = &[
     "fetching",
     "indexing",
     "installing",
+    "loading",
+    "processing",
     "progress",
     "pulling",
     "pushing",
@@ -765,6 +767,7 @@ const PROGRESS_VERBS: &[&str] = &[
     "syncing",
     "transferring",
     "unpacking",
+    "updating",
     "uploading",
     "verifying",
     "writing",
@@ -4471,17 +4474,19 @@ mod tests {
 
     #[test]
     fn colored_download_frames_beside_info_rank_below_unlabeled_diagnostic() {
-        let mut special = vec![(40, "permission denied: /cache".to_string())];
         let deps = [
             "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
         ];
-        special.extend(deps.iter().enumerate().map(|(i, dep)| {
-            (
-                60 + i * 12,
-                format!("Downloading {dep}: \x1b[32m100%\x1b[0m\rINFO Cached {dep}"),
-            )
-        }));
-        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
-        assert!(out.contains("permission denied: /cache"), "{out}");
+        for verb in ["Downloading", "Processing", "Updating"] {
+            let mut special = vec![(40, "permission denied: /cache".to_string())];
+            special.extend(deps.iter().enumerate().map(|(i, dep)| {
+                (
+                    60 + i * 12,
+                    format!("{verb} {dep}: \x1b[32m100%\x1b[0m\rINFO Cached {dep}"),
+                )
+            }));
+            let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+            assert!(out.contains("permission denied: /cache"), "{verb}: {out}");
+        }
     }
 }
