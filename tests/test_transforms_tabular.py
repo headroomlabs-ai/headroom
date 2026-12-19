@@ -1473,6 +1473,23 @@ def test_psql_leading_space_in_a_column_wider_than_its_values_is_data():
         assert res.compressed == text or " $1.00" in res.compressed
 
 
+def test_psql_padding_removal_keeps_nonbreaking_spaces():
+    # psql pads with ASCII spaces only; a trailing U+00A0 is data.
+    labels = [" paid" if i % 2 else " paid\u00a0" for i in range(1, 41)]
+    text = "\n".join(
+        [
+            " id | category_label | role",
+            "----+----------------+--------",
+            *[f"{i:3} | {label:14} | member" for i, label in enumerate(labels, start=1)],
+            "(40 rows)",
+        ]
+    )
+    headers, rows, _ = parse_tabular(text)
+    assert [row[1] for row in rows[:2]] == [" paid", " paid\u00a0"]
+    res = TabularCompressor().compress(text)
+    assert '"category_label":" paid"' not in res.compressed
+
+
 def test_psql_right_aligned_column_of_unknown_format_passes_through():
     # Equal-width cells with leading spaces could be alignment or data; psql's
     # display cannot tell, so the table is left as is.

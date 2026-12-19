@@ -184,8 +184,9 @@ def _psql_column_values(cells: list[str], *, width: int, last: bool) -> list[str
     """
     values = [c[1:] if c.startswith(" ") else c for c in cells]
     if not last:
-        values = [v.rstrip() for v in values]
-    stripped = [v.lstrip() for v in values]
+        values = [v.rstrip(" ") for v in values]
+    # psql pads with ASCII spaces only; other whitespace (U+00A0) is data.
+    stripped = [v.lstrip(" ") for v in values]
     if stripped == values:
         return values
     # A value narrower than the display width is left-aligned text: its
