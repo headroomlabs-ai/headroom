@@ -773,13 +773,15 @@ _FORBID_RETRIEVE = {"type": "function", "name": "Bash"}
 @pytest.mark.parametrize(
     ("client_tool", "tool_choice", "config", "markers_stay"),
     [
-        (True, None, {"ccr_handle_responses": False}, True),
-        (False, None, {"ccr_handle_responses": False}, False),
-        (True, _FORBID_RETRIEVE, {"ccr_handle_responses": False}, False),
-        (True, _FORBID_RETRIEVE, {"ccr_max_retrieval_rounds": 0}, False),
+        ("headroom_retrieve", None, {"ccr_handle_responses": False}, True),
+        ("headroom_headroom_retrieve", None, {"ccr_handle_responses": False}, True),
+        (None, None, {"ccr_handle_responses": False}, False),
+        ("headroom_retrieve", _FORBID_RETRIEVE, {"ccr_handle_responses": False}, False),
+        ("headroom_retrieve", _FORBID_RETRIEVE, {"ccr_max_retrieval_rounds": 0}, False),
     ],
     ids=[
         "client-tool-handler-off",
+        "opencode-alias-handler-off",
         "bash-only-handler-off",
         "client-tool-forbidden-handler-off",
         "client-tool-forbidden-zero-rounds",
@@ -788,7 +790,7 @@ _FORBID_RETRIEVE = {"type": "function", "name": "Bash"}
 def test_responses_markers_stay_for_a_client_retrieval_tool_without_the_handler(
     marker: str,
     monkeypatch: pytest.MonkeyPatch,
-    client_tool: bool,
+    client_tool: str | None,
     tool_choice: Any,
     config: dict[str, Any],
     markers_stay: bool,
@@ -800,7 +802,7 @@ def test_responses_markers_stay_for_a_client_retrieval_tool_without_the_handler(
         big = _big_log_body(h)
         out = dict(big)
         if client_tool:
-            retrieve = {"type": "function", "name": "headroom_retrieve", "parameters": {}}
+            retrieve = {"type": "function", "name": client_tool, "parameters": {}}
             out["tools"] = [*big["tools"], retrieve]
         if tool_choice is not None:
             out["tool_choice"] = tool_choice

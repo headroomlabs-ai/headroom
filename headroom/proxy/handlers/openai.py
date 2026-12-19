@@ -96,7 +96,7 @@ import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.ccr.marker_resolution import resolve_markers_in_response
-from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.tool_calls import client_retrieval_tool_name, has_ccr_retrieve_tool
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -7693,7 +7693,7 @@ class OpenAIHandlerMixin:
                     # retrieval tool can, and only when tool_choice allows it.
                     (not _ccr_response_handler_enabled or _ccr_no_rounds)
                     and not (
-                        has_ccr_retrieve_tool(client_response_tools)
+                        client_retrieval_tool_name(client_response_tools) is not None
                         and _tool_choice_allows_retrieve(body)
                     )
                 )
