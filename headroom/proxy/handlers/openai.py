@@ -2443,6 +2443,8 @@ class _WsTurnMeasures:
                     # No conversation of its own: price this one against its own credit.
                     latest = self._latest.get(key)
                     newest = latest.conversation[1] if latest and latest.conversation else 0
+                    if latest is not None and latest.baseline is not None:
+                        newest = latest.baseline  # what its own record left
                     cap = bucket.conversation[1]
                     frame.parts.append((key, cap, max(newest, cap), bucket.floor, bucket.saved))
                 frame.absorb(bucket)
@@ -2460,8 +2462,18 @@ class _WsTurnMeasures:
                 # conversation that has ended, which is not the booking cap
                 # when a newer one ended first. It stays at or above what is
                 # already credited: the deferred frames this record books.
-                newest = self._latest[own_key].conversation
-                frame.baseline = max(newest[1] if newest else 0, credited)
+                latest = self._latest[own_key]
+                newest = latest.conversation
+                # A later, older completion restores what the newest ended
+                # frame's own record left (its deferred credit included),
+                # never the bare total: a retry sent against that credit
+                # must not be re-priced against a lower one.
+                held = (
+                    latest.baseline if latest.baseline is not None else (newest[1] if newest else 0)
+                )
+                frame.baseline = max(held, credited)
+                if latest.seq == frame.seq:
+                    latest.baseline = frame.baseline
             # Frames of these conversations older than the newest one that has
             # ended are still in flight: they end against the credit this
             # record leaves, which a later, shorter record must not lower.

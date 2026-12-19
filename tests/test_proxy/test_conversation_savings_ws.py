@@ -1566,3 +1566,36 @@ async def test_a_frame_sent_before_the_compaction_ends_is_new_against_it(
     assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 1_024)]
     m = handler.metrics
     assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 3_072)
+
+
+@pytest.mark.asyncio
+async def test_a_late_completion_keeps_the_credit_a_retry_was_sent_against(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """The 12-19 review: a 1,024 response stays pending, a 2,048 frame is
+    rejected, a 1,024 frame completes (booking the rejected frame's 2,048 and
+    leaving the conversation at 2,048), and the 2,048 retry goes out. The
+    older response then completes: it restores a baseline the retry was
+    already sent against, so the retry replays all 2,048 and books none new (2,048 replayed, 0 fresh)."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_ONE_BIG, thread_id="tX"),
+            _create(_TWO_BIG, thread_id="tX"),
+            _create([*_ONE_BIG, _message("user", "Which?")], thread_id="tX"),
+            _create(_TWO_BIG, thread_id="tX"),
+        ],
+        [
+            [_created(1)],
+            [_REJECTED],
+            [_created(3), _completed(3, 0, 3_072)],
+            [_completed(1, 0, 1_024), _created(4), _completed(4, 2_048, 1_024)],
+        ],
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 2_048)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 2_048)
