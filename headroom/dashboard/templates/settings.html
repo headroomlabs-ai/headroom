@@ -172,6 +172,7 @@
                 groups: [],
                 values: {},
                 storedValues: {},
+                shownValues: {},  // values the form displayed on load; edits are judged against them
                 manifestManaged: false,  // true on supervised installs (locks manifest fields)
                 fieldErrors: {},
                 banner: '',
@@ -193,6 +194,7 @@
                         for (const f of this.fields) {
                             this.values[f.key] = schema.values ? schema.values[f.key] : f.value;
                             this.storedValues[f.key] = f.stored;
+                            this.shownValues[f.key] = this.values[f.key];
                         }
                         // The server tells us whether this is a supervised install
                         // (docker/service); there manifest-managed knobs are baked
@@ -218,14 +220,16 @@
                     // Send only changed, non-locked values. The server merges partial
                     // updates; posting every effective default would freeze those
                     // defaults into settings.json and change future upgrade behavior.
-                    // Explicit `null` clears a previously stored value.
+                    // Explicit `null` clears a previously stored value. "Changed" is
+                    // judged against the value the form showed, which a preset or
+                    // profile can set away from the built-in default.
                     const out = {};
                     for (const f of this.fields) {
                         if (this.isLocked(f)) continue;
                         if (this.clearedKeys[f.key]) { out[f.key] = null; continue; }
                         let v = this.values[f.key];
                         const stored = this.storedValues[f.key];
-                        const baseline = this.isEmptyValue(stored) ? f.default : stored;
+                        const baseline = this.shownValues[f.key];
                         if (this.isEmptyValue(v)) {
                             if (!this.isEmptyValue(stored)) out[f.key] = null;
                             continue;
@@ -236,16 +240,28 @@
                     return out;
                 },
 
+                markPersisted(sent) {
+                    // The server now stores what was sent: judge later edits
+                    // against it, or reverting a saved change would send nothing
+                    // and the stored override would survive.
+                    for (const [key, value] of Object.entries(sent)) {
+                        this.storedValues[key] = value;
+                        this.shownValues[key] = value;
+                    }
+                },
+
                 async save() {
                     this.busy = true; this.status = 'Saving…'; this.fieldErrors = {};
                     try {
+                        const sent = this.editableValues();
                         const res = await fetch('/settings', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 200) {
+                            this.markPersisted(sent);
                             this.status = 'Saved.';
                             const changed = data.changed_keys || [];
                             this.banner = changed.length ? ('Restart required to apply: ' + changed.join(', ')) : 'Saved — no changes to apply.';
@@ -267,10 +283,11 @@
                 async applyAndRestart() {
                     this.busy = true; this.status = 'Applying…'; this.fieldErrors = {};
                     try {
+                        const sent = this.editableValues();
                         const res = await fetch('/settings/apply', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ values: this.editableValues() }),
+                            body: JSON.stringify({ values: sent }),
                         });
                         const data = await res.json();
                         if (res.status === 422) {
@@ -280,6 +297,11 @@
                         if (res.status === 400) {
                             this.status = data.error || 'Bad request'; return;
                         }
+                        if (!res.ok) {
+                            this.status = data.error || ('Error ' + res.status); return;
+                        }
+                        this.markPersisted(sent);
+                        this.clearedKeys = {};
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {
                             this.banner = 'Restarting…';
