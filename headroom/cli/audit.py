@@ -4,6 +4,8 @@ from pathlib import Path
 
 import click
 
+from headroom.install.paths import claude_settings_path, codex_home_dir
+
 from .main import main
 
 
@@ -13,7 +15,7 @@ from .main import main
     "root",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     default=None,
-    help="Transcript directory to audit (default: ~/.claude/projects)",
+    help="Transcript directory to audit (default: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)",
 )
 @click.option(
     "--format",
@@ -33,7 +35,7 @@ from .main import main
     "codex_mode",
     is_flag=True,
     help="Audit Codex transcripts instead (shell-based reads: cat/sed/head). "
-    "Default path becomes ~/.codex/sessions.",
+    "Default path becomes $CODEX_HOME/sessions or ~/.codex/sessions.",
 )
 def audit_reads_cmd(
     root: Path | None, output_format: str, simulate_maturation: bool, codex_mode: bool
@@ -61,7 +63,7 @@ def audit_reads_cmd(
 
     if codex_mode:
         if root is None:
-            root = Path.home() / ".codex" / "sessions"
+            root = codex_home_dir() / "sessions"
             if not root.exists():
                 raise click.ClickException(
                     f"{root} does not exist — pass --path to the Codex sessions directory"
@@ -89,7 +91,7 @@ def audit_reads_cmd(
         return
 
     if root is None:
-        root = Path.home() / ".claude" / "projects"
+        root = claude_settings_path().parent / "projects"
         if not root.exists():
             raise click.ClickException(
                 f"{root} does not exist — pass --path to the transcript directory"

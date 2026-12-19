@@ -1401,10 +1401,12 @@ def _require_binary(*names: str, install_hint: str) -> str:
 # headroom.context_tool_cleanup.purge_context_tool_artifacts.)
 _HEADROOM_HOOK_MARKERS = ("headroom-init-claude",)
 
-# Env vars Headroom's init/wrap inject into Claude settings.json; unwrap removes
-# them. ENABLE_TOOL_SEARCH keeps Claude Code's tool deferral on behind the proxy
-# (GH #746), paired with init/wrap setting it.
+# Env vars Headroom's init injects into Claude settings.json; unwrap removes
+# them only when the value matches what init writes. ENABLE_TOOL_SEARCH keeps
+# Claude Code's tool deferral on behind the proxy (GH #746).
 _HEADROOM_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ENABLE_TOOL_SEARCH")
+_LOCAL_PROXY_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_PROXY_PORT = 8787
 
 # Stable marker embedded in the SessionStart self-heal hook that ``wrap claude``
 # installs (issue #2221). Lets that hook be found (idempotent install) and
@@ -1412,17 +1414,105 @@ _HEADROOM_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ENABLE_TOOL_SEARCH")
 _WRAP_SELFHEAL_HOOK_MARKER = "headroom-wrap-selfheal"
 
 
-def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
+def _claude_init_hook_command(payload: dict[str, Any]) -> str | None:
+    """Return the first Headroom init hook command in ``payload``, if any."""
+    hooks = payload.get("hooks")
+    if not isinstance(hooks, dict):
+        return None
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            items = entry.get("hooks")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                command = str(item.get("command", ""))
+                if any(marker in command.lower() for marker in _HEADROOM_HOOK_MARKERS):
+                    return command
+    return None
+
+
+def _headroom_init_url_port(value: object) -> int | None:
+    """Return the port when ``value`` is the exact URL ``init claude`` writes."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        parsed_port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "http"
+        or parsed.username
+        or parsed.password
+        or (parsed.hostname or "").lower() != "127.0.0.1"
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed_port is None
+        or not 1 <= parsed_port <= 65535
+    ):
+        return None
+    return parsed_port
+
+
+def _recorded_claude_init_port(settings_path: Path | None = None) -> int | None:
+    """Return the proxy port ``headroom init claude`` recorded in this settings file."""
+    path = settings_path or claude_user_settings_path()
+    try:
+        payload = json.loads(_read_text(path))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or _claude_init_hook_command(payload) is None:
+        return None
+    env = payload.get("env")
+    if not isinstance(env, dict):
+        return None
+    return _headroom_init_url_port(env.get("ANTHROPIC_BASE_URL"))
+
+
+def _is_headroom_managed_env_value(
+    key: str, value: object, *, port: int | None = None, init_hook_present: bool = False
+) -> bool:
+    """Whether ``key=value`` is a proxy-routing value Headroom's init writes."""
+    if key == _TOOL_SEARCH_ENV:
+        if not init_hook_present:
+            return False
+        expected = (
+            _TOOL_SEARCH_FOUNDRY_DEFAULT
+            if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
+            else _TOOL_SEARCH_DEFAULT
+        )
+        return isinstance(value, str) and value.strip() == expected
+    if key != "ANTHROPIC_BASE_URL":
+        return False
+    expected_port = _DEFAULT_PROXY_PORT if port is None else port
+    return _headroom_init_url_port(value) == expected_port
+
+
+def _remove_claude_managed_hooks(
+    settings_path: Path | None = None, *, port: int | None = None
+) -> bool:
     """Remove Headroom-managed entries from Claude settings.json.
 
     Reverses what ``headroom init claude`` adds:
       * PreToolUse / SessionStart hooks whose command contains a Headroom marker
         (``headroom-init-claude``), and
-      * the ``ANTHROPIC_BASE_URL`` proxy-routing env var.
+      * the ``ANTHROPIC_BASE_URL`` and ``ENABLE_TOOL_SEARCH`` proxy-routing env
+        vars, when they match the recorded init route.
     Unrelated settings and user-authored hooks are left untouched.
+
+    The saved init route takes precedence. ``port`` is only the compatibility
+    fallback when no init route is recorded (hookless profiles written by other
+    tools).
     """
 
-    path = settings_path or (Path.home() / ".claude" / "settings.json")
+    path = settings_path or claude_user_settings_path()
     if not path.exists():
         return False
 
@@ -1432,6 +1522,13 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
         return False
     if not isinstance(payload, dict):
         return False
+
+    recorded_port = _recorded_claude_init_port(path)
+    if recorded_port is not None:
+        port = recorded_port
+    elif port is None:
+        port = _DEFAULT_PROXY_PORT
+    init_hook_present = _claude_init_hook_command(payload) is not None
 
     changed = False
 
@@ -1479,12 +1576,20 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
         else:
             payload.pop("hooks", None)
 
-    # Remove the proxy-routing env that init/wrap injected (ANTHROPIC_BASE_URL and
-    # ENABLE_TOOL_SEARCH), even when no hooks remain (the early-return bug skipped
-    # this). List-comp, not any(), so every key is popped (no short-circuit).
+    # Remove the proxy-routing env that init injected. Without an init hook in
+    # this file, a value may be the user's own gateway or tool-search setting.
     env = payload.get("env")
     if isinstance(env, dict):
-        removed_keys = [k for k in _HEADROOM_ENV_KEYS if env.pop(k, None) is not None]
+        removed_keys = [
+            key
+            for key in _HEADROOM_ENV_KEYS
+            if key in env
+            and _is_headroom_managed_env_value(
+                key, env[key], port=port, init_hook_present=init_hook_present
+            )
+        ]
+        for key in removed_keys:
+            env.pop(key, None)
         if removed_keys:
             changed = True
             if env:
@@ -7120,12 +7225,20 @@ def _warn_if_proxy_env_leaked(port: int) -> None:
 )
 @click.option("--no-stop-proxy", is_flag=True, help="Do not stop the local Headroom proxy")
 @click.option("--keep-mcp", is_flag=True, help="Keep Headroom MCP registrations")
+@click.pass_context
 def unwrap_claude(
+    ctx: click.Context,
     port: int,
     no_stop_proxy: bool,
     keep_mcp: bool,
 ) -> None:
     """Undo durable setup from ``headroom wrap claude``."""
+    from click.core import ParameterSource
+
+    # The explicit --port names the proxy to stop; settings cleanup always
+    # derives its route from Claude's saved init URL.
+    if ctx.get_parameter_source("port") is ParameterSource.DEFAULT:
+        port = _recorded_claude_init_port() or port
     click.echo()
     click.echo("  ╔═══════════════════════════════════════════════╗")
     click.echo("  ║          HEADROOM UNWRAP: CLAUDE              ║")
@@ -7162,7 +7275,7 @@ def unwrap_claude(
     else:
         click.echo("  Kept Claude MCP registrations (--keep-mcp).")
 
-    if _remove_claude_managed_hooks():
+    if _remove_claude_managed_hooks(port=port):
         click.echo("  Removed Headroom-managed hooks and proxy env from settings.json.")
     else:
         click.echo("  No Headroom-managed hooks found in settings.json.")

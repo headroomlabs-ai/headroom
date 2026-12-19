@@ -27,9 +27,9 @@ def claude_user_settings_path(
 ) -> Path:
     """Return the Claude Code user settings path, respecting CLAUDE_CONFIG_DIR."""
     env = environ if environ is not None else os.environ
-    config_dir = env.get("CLAUDE_CONFIG_DIR")
+    config_dir = (env.get("CLAUDE_CONFIG_DIR") or "").strip()
     if config_dir:
-        return Path(config_dir).expanduser() / "settings.json"
+        return Path(config_dir).expanduser().absolute() / "settings.json"
     current_platform = platform or sys.platform
     home_var = "USERPROFILE" if current_platform == "win32" else "HOME"
     home = Path(env.get(home_var) or Path.home())

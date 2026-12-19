@@ -26,6 +26,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(paths, "bin_dir", lambda: tmp_path / ".headroom" / "bin")
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("OPENCODE_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
@@ -117,6 +118,265 @@ def test_removes_binaries_hook_scripts_and_backups(home):
     # both removed.
     assert not managed_rtk_script.exists()
     assert not managed_rtk_digest.exists()
+
+
+def test_removes_claude_artifacts_under_claude_config_dir(home, monkeypatch):
+    relocated = home / "relocated-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+    bin_dir = paths.bin_dir()
+    hooks_dir = relocated / "hooks"
+    script = _write(
+        hooks_dir / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        relocated / "settings.json",
+        json.dumps(
+            {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": str(script)}]}]}}
+        ),
+    )
+    config = _write(
+        relocated / ".claude.json",
+        json.dumps(
+            {"mcpServers": {"lean-ctx": {"command": str(bin_dir / "lean-ctx"), "args": ["mcp"]}}}
+        ),
+    )
+    claude_md = _write(
+        relocated / "CLAUDE.md",
+        "# Global\n\n<!-- headroom:rtk-instructions -->\nAlways prefix with rtk.\n"
+        "<!-- /headroom:rtk-instructions -->\n",
+    )
+    legacy_md = _write(
+        home / ".claude" / "CLAUDE.md",
+        "# Legacy\n\n<!-- headroom:rtk-instructions -->\nKeep me.\n"
+        "<!-- /headroom:rtk-instructions -->\n",
+    )
+    legacy_script = _write(
+        home / ".claude" / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    legacy_settings = _write(
+        home / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": str(legacy_script)}]}]
+                }
+            }
+        ),
+    )
+    legacy_config = _write(
+        home / ".claude.json",
+        json.dumps(
+            {"mcpServers": {"lean-ctx": {"command": str(bin_dir / "lean-ctx"), "args": ["mcp"]}}}
+        ),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+    assert json.loads(config.read_text())["mcpServers"] == {}
+    assert "rtk" not in claude_md.read_text()
+    assert "Keep me." in legacy_md.read_text()
+    assert legacy_script.exists()
+    assert "hooks" in json.loads(legacy_settings.read_text())
+    assert "lean-ctx" in json.loads(legacy_config.read_text())["mcpServers"]
+
+
+def test_relative_claude_config_dir_removes_hook_entry_and_script(home, monkeypatch):
+    relocated = home / "project" / "relocated-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "relocated-claude")
+    bin_dir = paths.bin_dir()
+    script = _write(
+        relocated / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        relocated / "settings.json",
+        json.dumps(
+            {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": str(script)}]}]}}
+        ),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+
+
+def test_a_completed_purge_still_cleans_a_repointed_claude_config_dir(home, monkeypatch):
+    paths.bin_dir().parent.mkdir(parents=True)
+    assert context_tool_cleanup.purge_context_tool_artifacts() == []
+    assert (paths.bin_dir().parent / ".context-tools-purged").exists()
+
+    relocated = home / "elsewhere-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+    bin_dir = paths.bin_dir()
+    script = _write(
+        relocated / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        relocated / "settings.json",
+        json.dumps(
+            {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": str(script)}]}]}}
+        ),
+    )
+    config = _write(
+        relocated / ".claude.json",
+        json.dumps(
+            {"mcpServers": {"lean-ctx": {"command": str(bin_dir / "lean-ctx"), "args": ["mcp"]}}}
+        ),
+    )
+
+    report = context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+    assert json.loads(config.read_text())["mcpServers"] == {}
+    assert any(str(settings) in line for line in report)
+
+
+def test_removes_quoted_hook_path_in_a_directory_with_spaces(home, monkeypatch):
+    relocated = home / "Claude Profiles" / "work"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+    bin_dir = paths.bin_dir()
+    script = _write(
+        relocated / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        relocated / "settings.json",
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": f'bash "{script}"'}]}]
+                }
+            }
+        ),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+
+
+def test_removes_hook_path_with_parent_segment_under_claude_config_dir(home, monkeypatch):
+    relocated = home / "profiles" / "work"
+    relocated.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated / ".." / "work"))
+    bin_dir = paths.bin_dir()
+    script = _write(
+        relocated / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        relocated / "settings.json",
+        json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": str(script)}]}]}}),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+
+
+def test_command_tokens_preserve_windows_backslashes(home):
+    script = home / ".claude" / "hooks" / "lean-ctx-rewrite.sh"
+    windows_style = str(script).replace("/", "\\")
+    tokens = context_tool_cleanup._command_tokens(f"bash {windows_style}")
+
+    assert windows_style in tokens
+
+
+def test_removes_semicolon_terminated_hook_path_and_script(home):
+    bin_dir = paths.bin_dir()
+    hooks_dir = home / ".claude" / "hooks"
+    script = _write(
+        hooks_dir / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    settings = _write(
+        home / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": f'bash "{script}";'}]}]
+                }
+            }
+        ),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not script.exists()
+    assert "hooks" not in json.loads(settings.read_text())
+
+
+def test_symlinked_config_dir_dotdot_keeps_same_named_user_hook(home, monkeypatch):
+    work = home / "work"
+    work.mkdir()
+    real = home / "profiles" / "team" / "nested"
+    real.mkdir(parents=True)
+    link = work / "link"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable here")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(link / ".."))
+    bin_dir = paths.bin_dir()
+    managed_script = _write(
+        home / "profiles" / "team" / "hooks" / "lean-ctx-rewrite.sh",
+        f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+    )
+    user_script = _write(
+        work / "hooks" / "lean-ctx-rewrite.sh",
+        '#!/bin/sh\nexec /usr/bin/lean-ctx "$@"\n',
+    )
+    settings = _write(
+        home / "profiles" / "team" / "settings.json",
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"command": str(user_script)}]},
+                        {"hooks": [{"command": str(managed_script)}]},
+                    ]
+                }
+            }
+        ),
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not managed_script.exists()
+    assert user_script.exists()
+    payload = json.loads(settings.read_text())
+    commands = [
+        item["command"] for entry in payload["hooks"]["PreToolUse"] for item in entry["hooks"]
+    ]
+    assert commands == [str(user_script)]
+
+
+def test_stamp_distinguishes_default_mcp_config_from_explicit_claude_config_dir(home, monkeypatch):
+    paths.bin_dir().parent.mkdir(parents=True)
+    assert context_tool_cleanup.purge_context_tool_artifacts() == []
+    assert (paths.bin_dir().parent / ".context-tools-purged").exists()
+
+    bin_dir = paths.bin_dir()
+    relocated_config = _write(
+        home / ".claude" / ".claude.json",
+        json.dumps(
+            {"mcpServers": {"lean-ctx": {"command": str(bin_dir / "lean-ctx"), "args": ["mcp"]}}}
+        ),
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert json.loads(relocated_config.read_text())["mcpServers"] == {}
 
 
 def test_leaves_a_users_own_rtk_digest_alone(home):
