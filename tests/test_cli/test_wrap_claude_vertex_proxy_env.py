@@ -1167,6 +1167,57 @@ def test_wrap_claude_foundry_keeps_a_gateway_that_replaced_a_crashed_wraps_url(
     assert captured["ensure_kwargs"]["anthropic_api_url"] == "http://127.0.0.1:4000/anthropic"
 
 
+def test_wrap_claude_foundry_skips_the_url_of_a_sibling_wrap_that_exited(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Owner A writes the Foundry URL on 8787, owner B rewrites it on 8788, then B
+    # exits while A still runs: the marker moves to A but the settings keep B's
+    # URL. That URL is still wrap's, so a third wrap must select the original
+    # project gateway, not B's stopped proxy.
+    _bedrock_settings(monkeypatch, tmp_path)
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    real_pid = os.getpid()
+    pid = [real_pid]
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+
+    def sibling_exited() -> None:
+        settings = Path.cwd() / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(
+            json.dumps({"env": {key: "https://project.example/anthropic"}}), encoding="utf-8"
+        )
+        for owner, port in ((1111, 8787), (2222, 8788)):
+            pid[0] = owner
+            _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+                wrap_mod._foundry_proxy_url(f"http://127.0.0.1:{port}"),
+                foundry_mode=True,
+                settings_path=settings,
+                port=port,
+            )
+        release = wrap_mod._release_wrap_key(settings, key)
+        wrap_mod._rehome_wrap_marker(
+            settings, key=key, survivor=release.survivor, original=release.original
+        )
+        assert wrap_mod._read_wrap_marker(settings)["port"] == 8787
+        assert json.loads(settings.read_text(encoding="utf-8"))["env"][key].startswith(
+            "http://127.0.0.1:8788"
+        )
+        pid[0] = real_pid
+
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env=_FOUNDRY_SHELL_GATEWAY_ENV,
+        extra_args=("--project-settings",),
+        actual_port=8789,
+        setup=sibling_exited,
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == "https://project.example/anthropic"
+
+
 def test_foundry_upstream_skips_a_loopback_url_in_the_wrap_settings_file() -> None:
     layers = [
         ("shell environment", {"ANTHROPIC_FOUNDRY_RESOURCE": "prod"}),

@@ -1728,6 +1728,7 @@ def _claim_wrap_key(
     current_value: str | None,
     *,
     port: int | None = None,
+    written: str | None = None,
 ) -> None:
     """Register this process as an owner of *key*, recording the true original.
 
@@ -1747,6 +1748,10 @@ def _claim_wrap_key(
     live = [h for h in live if h.get("pid") != me["pid"]]
     live.append(me)
     owners[key] = {"original": original, "holders": live}
+    if written is not None:
+        # The URL now in the settings file. It outlives the holder that wrote
+        # it when that session exits while a sibling still runs.
+        owners[key]["written"] = written
     _write_wrap_owners(settings_path, owners)
 
 
@@ -1805,6 +1810,8 @@ def _release_wrap_key(
     trust_caller = mine is not None and not mine.get("inherited")
     if remaining and not force:
         owners[key] = {"original": original, "holders": remaining}
+        if "written" in entry:
+            owners[key]["written"] = entry["written"]
         _write_wrap_owners(settings_path, owners)
         return _KeyRelease(False, original, trust_caller, remaining[0])
     owners.pop(key, None)
@@ -2225,7 +2232,7 @@ def _write_claude_wrap_base_url(
         # Claim before writing, so the recorded original is the value that was
         # there before *any* wrap session touched it -- not the previous
         # session's proxy URL (#3205).
-        _claim_wrap_key(path, key, previous, port=port)
+        _claim_wrap_key(path, key, previous, port=port, written=proxy_url)
         env_map[key] = proxy_url
         payload["env"] = env_map
         _write_text(path, json.dumps(payload, indent=2) + "\n")
@@ -6500,9 +6507,9 @@ def _recorded_wrap_original(
 ) -> tuple[bool, str | None]:
     """The pre-wrap value of ``key`` that wrap recorded, if it wrote ``current_url``.
 
-    Only a URL equal to the proxy URL of a recorded writer counts, as in
-    stale-marker recovery: anything else was put there by the user or a newer
-    session and is not wrap's to replace. The owner record carries the true
+    Only the URL the owner record says wrap last wrote, or the proxy URL of a
+    recorded writer, counts (stale-marker recovery makes the same check):
+    anything else was put there by the user and is not wrap's to replace. The owner record carries the true
     original across concurrent sessions; the single-writer marker's
     ``previous`` is the fallback (#3205). ``None`` as the value means the key
     was absent before wrap wrote it.
@@ -6525,7 +6532,8 @@ def _recorded_wrap_original(
     )
     if marker is not None:
         ports.append(marker.get("port"))
-    if not any(wrote(port) for port in ports):
+    written = entry.get("written") if isinstance(entry, dict) else None
+    if current_url.strip() != written and not any(wrote(port) for port in ports):
         return False, None
     if isinstance(entry, dict) and "original" in entry:
         return True, entry["original"]
