@@ -1376,8 +1376,10 @@ class CostTracker:
         self._api_uncached_by_tier[tier] = self._api_uncached_by_tier.get(tier, 0) + uncached_tokens
         # Same condition the budget record below uses to stamp an entry
         # ``estimated``: no provider breakdown at all, so ``tokens_sent`` stands
-        # in for the billed input.
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
+        # in for the billed input. Classified on the EFFECTIVE breakdown — an
+        # inferred write is excluded from the billed buckets, so a raw write
+        # count must not suppress the estimate and leave spend at $0.
+        if not (uncached_tokens or cache_read_tokens or write_eff):
             self._api_estimated_input_by_tier[tier] = (
                 self._api_estimated_input_by_tier.get(tier, 0) + tokens_sent
             )
@@ -1427,7 +1429,7 @@ class CostTracker:
         effective_cache_write = write_eff
         basis = COST_BASIS_MEASURED
         input_tokens = uncached_tokens + cache_read_tokens + effective_cache_write
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
+        if not (uncached_tokens or cache_read_tokens or effective_cache_write):
             input_tokens = tokens_sent
             basis = COST_BASIS_ESTIMATED
             _warn_estimated_basis_once(key)

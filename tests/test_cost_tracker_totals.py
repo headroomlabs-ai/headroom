@@ -361,3 +361,24 @@ def test_folded_and_tracked_agree_on_a_long_context_replayed_turn(tiered_catalog
     assert folded._folded_savings_usd == pytest.approx(20_000 * base_input, rel=1e-6)
     tracked_savings = tracked.stats()["savings_usd"]
     assert tracked_savings == pytest.approx(folded._folded_savings_usd, rel=1e-6)
+
+
+def test_inferred_write_without_a_breakdown_keeps_the_estimated_input(
+    tiered_catalog: str,
+) -> None:
+    """An inferred write is not a breakdown — the prompt must still be priced.
+
+    ``cache_write_tokens`` with ``cache_inferred=True`` duplicates the uncached
+    slice (OpenAI exposes no write counter), so it is dropped from the billed
+    buckets. Classifying list-price fallback on the RAW write count then lost
+    the estimate entirely: totals() reported the sent tokens against $0.00 while
+    the savings history — and main — priced 150k tokens at $0.15.
+    """
+    model = tiered_catalog
+    tracker = CostTracker()
+    tracker.record_tokens(model, 0, 150_000, cache_write_tokens=150_000, cache_inferred=True)
+
+    stats = tracker.stats()
+    assert tracker.totals() == (150_000, pytest.approx(150_000 * _BASE_INPUT))
+    assert stats["total_input_cost_usd"] == pytest.approx(150_000 * _BASE_INPUT)
+    assert tracker.totals() == (stats["total_input_tokens"], stats["total_input_cost_usd"])
