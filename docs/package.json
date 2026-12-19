@@ -18,7 +18,7 @@
 		"clsx": "2.1.1",
 		"dotted-map": "^3.1.0",
 		"fumadocs-core": "16.20.4",
-		"fumadocs-mdx": "15.6.4",
+		"fumadocs-mdx": "16.1.2",
 		"fumadocs-twoslash": "^4.0.6",
 		"fumadocs-typescript": "^5.6.5",
 		"fumadocs-ui": "16.20.4",
