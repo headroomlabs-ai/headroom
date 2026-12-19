@@ -36,14 +36,19 @@ from headroom.offline import guard_egress
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 from headroom.transforms.smart_crusher import SmartCrusherConfig
 
-_BFCL_NUMBER = re.compile(r"(?<![\w.])[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?")
+_BFCL_NUMBER = re.compile(
+    r"(?<![\w.])[+-]?(?:0x[\da-f_]+|0o[0-7_]+|0b[01_]+|"
+    r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:e[+-]?\d[\d_]*)?)"
+)
 
 
 def _bfcl_number_key(token: str) -> Decimal | str:
-    """Compare numeric spellings exactly, falling back to text for out-of-range exponents."""
+    """Compare numeric spellings exactly, keeping unrepresentable values as text."""
     try:
+        if token.lstrip("+-").startswith(("0x", "0o", "0b")):
+            return Decimal(int(token, 0))
         return Decimal(token)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return token
 
 
