@@ -2465,21 +2465,26 @@ class _WsTurnMeasures:
             # Frames of these conversations older than the newest one that has
             # ended are still in flight: they end against the credit this
             # record leaves, which a later, shorter record must not lower.
-            credit = [(own_key, frame.conversation[1], frame.floor)] if own_key else []
-            credit += [(k, cap, floor) for k, cap, _base, floor, _saved in frame.parts]
+            # Frames sent after this record's frame, still in flight, went out
+            # against an older credit: they end against the baseline this
+            # record leaves, as if it had ended before they were sent.
+            if own_key:
+                left = frame.conversation[1] if frame.baseline is None else frame.baseline
+                credit = [(own_key, frame.conversation[1], frame.floor, left)]
+            else:
+                credit = []
+            credit += [(k, cap, floor, base) for k, cap, base, floor, _saved in frame.parts]
             ledger = self._ledger or get_conversation_savings()
-            for key, cap, floor in credit:
+            for key, cap, floor, left in credit:
                 floor = max(floor, ledger.credit(key))  # before this record prices
                 latest = self._latest.get(key)
                 for f in self._frames:
-                    if (
-                        latest is not None
-                        and not f.failed
-                        and f.seq < latest.seq
-                        and f.conversation is not None
-                        and f.conversation[0] == key
-                    ):
+                    if f.failed or f.conversation is None or f.conversation[0] != key:
+                        continue
+                    if latest is not None and f.seq < latest.seq:
                         f.floor = max(f.floor, cap, floor)
+                    elif f.seq > frame.seq:
+                        f.floor = max(0, int(left))
         return frame
 
     def close(self) -> _WsFrame:

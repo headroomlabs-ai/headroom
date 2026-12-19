@@ -1497,3 +1497,72 @@ async def test_a_socket_that_closes_with_a_frame_outstanding_holds_nothing_for_t
     assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 1_024)]
     m = handler.metrics
     assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 3_072)
+
+
+@pytest.mark.asyncio
+async def test_a_frame_sent_after_a_compaction_is_new_while_the_replay_is_outstanding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """The same order on one socket: after the compacted frame completes, a
+    2,048 transcript goes out and completes while the overtaken replay is
+    still outstanding. The replay's credit prices only the replay: the new
+    frame is compared with the compacted baseline, so 1,024 of it is new."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    replay = [*_TWO_BIG, _message("user", "Which?")]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(replay, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+            _create([*_TWO_BIG, _message("user", "More.")], thread_id="tX"),
+        ],
+        [
+            _completed(1, 0, 3_072),
+            [_created(2)],
+            [_created(3), _completed(3, 1_024, 1_024)],
+            [_created(4), _completed(4, 1_024, 2_048)],
+        ],
+        pipelined=frozenset({2}),
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 1_024)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 3_072)
+
+
+@pytest.mark.asyncio
+async def test_a_frame_sent_before_the_compaction_ends_is_new_against_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """As above, but the 2,048 transcript goes out with the replay and the
+    compacted frame, before the compaction completes. It still completes
+    after the compaction, with the replay outstanding: it is compared with
+    the compacted baseline, so 1,024 of it is new, as if it had been sent
+    after the compaction ended."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    replay = [*_TWO_BIG, _message("user", "Which?")]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(replay, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+            _create([*_TWO_BIG, _message("user", "More.")], thread_id="tX"),
+        ],
+        [
+            _completed(1, 0, 3_072),
+            [_created(2)],
+            [_created(3), _completed(3, 1_024, 1_024)],
+            [_created(4), _completed(4, 1_024, 2_048)],
+        ],
+        pipelined=frozenset({2, 3}),
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 1_024)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 3_072)
