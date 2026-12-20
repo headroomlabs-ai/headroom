@@ -47,6 +47,7 @@ import shlex
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -87,8 +88,11 @@ from .compressor_registry import (
     CompressOutput,
 )
 from .content_detector import (
+    _CODE_MIN_CONFIDENCE,
+    _CODE_PATTERNS,
     ContentType,
     DetectionResult,
+    _try_detect_code,
     _try_detect_git_status,
     _try_detect_log,
     _try_detect_search,
@@ -107,6 +111,7 @@ from .relevance_split import build_relevance_query, plan_relevance_split, segmen
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
+    from .kompress_remote import RemoteKompressBatch
 
 logger = logging.getLogger(__name__)
 
@@ -1796,7 +1801,243 @@ def _strip_detection_envelope(content: str) -> str:
     return content
 
 
+# Line-number prefix of a numbered file view: Claude Code ``Read`` (``  12→``),
+# ``cat -n``/``nl -ba`` (``  12\t``), and ``grep -n``/``rg -n`` on one file
+# (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
+# ``path-`` that multi-file grep prints.
+_CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
+# CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
+
+
+def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
+    """Lines of a view that lie outside fenced examples.
+
+    Fences pair as in CommonMark: a closer is a bare run of the opener's marker,
+    at least as long. A view may end inside an example, so a block still open
+    at the end runs to the end. A view that starts mid-file may also start
+    inside one: with ``first_bare_fence_closes`` an unpaired bare first fence is
+    read as the closer of a block begun above the view, dropping the lines
+    before it.
+    """
+    out: list[str] = []
+    opener: str | None = None
+    seen_fence = False
+    for line in lines:
+        m = _FENCE_RE.match(line)
+        if m is None:
+            if opener is None:
+                out.append(line)
+            continue
+        run, info = m.groups()
+        if opener is not None:
+            if not info and run[0] == opener[0] and len(run) >= len(opener):
+                opener = None
+        elif not info and not seen_fence and first_bare_fence_closes:
+            out.clear()
+        else:
+            opener = run
+        seen_fence = True
+    return out
+
+
+_CODE_VIEW_MIN_LINES = 3
+_CODE_VIEW_MIN_FRACTION = 0.8
+_CODE_VIEW_MAX_FENCE_PIECES = 4
+
+
+def _try_detect_code_view(content: str) -> DetectionResult | None:
+    """SOURCE_CODE when ``content`` is a line-numbered view of source code.
+
+    ``sed``/``cat -n``/``nl``/``Read``/``grep -n`` output prefixes each line
+    with a line number, which hides the code from the detector, so such views
+    read as PLAIN_TEXT and reach Kompress, whose word-dropping corrupts code.
+    When nearly every line carries the prefix, detect the prefix-stripped body
+    instead; only a SOURCE_CODE body changes the verdict, so numbered prose
+    (Markdown, text) keeps its PLAIN_TEXT route.
+
+    Only the text outside fenced examples is judged: a guide's code examples do
+    not make it code, and a docstring's example (a log, say) does not hide the
+    code around it. A view that starts past line 1 may start inside an example;
+    both readings of its first bare fence are tried, and either one finding code
+    is enough, since compressing code corrupts it while sparing prose only
+    forgoes savings.
+    """
+    raw_lines = _strip_detection_envelope(content).splitlines()
+    lines = [line for line in raw_lines if line.strip()]
+    if len(lines) < _CODE_VIEW_MIN_LINES:
+        return None
+    body_lines = []
+    numbered = 0
+    first_line_no: str | None = None
+    for line in raw_lines:
+        if not line.strip():
+            # Plain ``nl`` leaves blank lines unnumbered; keep them (uncounted)
+            # so Markdown structure such as "heading, blank line" survives.
+            body_lines.append("")
+            continue
+        match = _CODE_VIEW_PREFIX_RE.match(line)
+        if match is not None:
+            body_lines.append(line[match.end() :])
+            numbered += 1
+            if first_line_no is None:
+                # Compared as text: int() of an unbounded digit run can raise.
+                # ``\d`` also matches non-ASCII decimals, so normalize them.
+                digits = (str(unicodedata.decimal(c)) for c in match.group(1))
+                first_line_no = "".join(digits).lstrip("0")
+    if numbered < _CODE_VIEW_MIN_FRACTION * len(lines):
+        return None
+    readings = (False,) if first_line_no == "1" else (False, True)
+    for first_bare_fence_closes in readings:
+        body = _detect_code(_outside_fences(body_lines, first_bare_fence_closes))
+        if body is not None:
+            return _as_code_view(body)
+    inline_fence = _has_inline_fence(body_lines)
+    if inline_fence:
+        # Source with a fence in a string or comment: CommonMark pairing misreads
+        # its closer as an opener, so also read every marker line as a toggle.
+        body = _detect_code(_outside_toggled_fences(body_lines))
+        if body is not None:
+            return _as_code_view(body)
+    # Fence parsing can be fooled (a fence inside a string literal, a view that
+    # skips lines), so code safety must not depend on it: split the view at every
+    # line holding a fence marker and judge each piece alone. Any piece of code
+    # is enough, unless the text outside fences is a Markdown document. A
+    # Markdown fence starts its line, so a fence marker mid-line (in a string
+    # literal or a comment) means source, whatever a licence header looks like.
+    # Only a bounded number of pieces reach the detector: those with the most
+    # lines that look like code, then the largest. A piece left unjudged keeps
+    # the view as code only if the regex code scorer alone would call it code: a
+    # lone keyword-like prose line ("from the archive ...") is not enough.
+    if not inline_fence and _has_markdown_heading(_outside_fences(body_lines, False)):
+        return None
+    ranked = sorted(
+        (
+            (_code_signal_lines(p), sum(1 for line in p if line.strip()), p)
+            for p in _split_at_fence_markers(body_lines)
+        ),
+        key=lambda r: (r[0], r[1]),
+        reverse=True,
+    )
+    ranked = [r for r in ranked if r[1] >= _CODE_VIEW_MIN_LINES]
+    for _, _, piece in ranked[:_CODE_VIEW_MAX_FENCE_PIECES]:
+        body = _detect_code(piece)
+        if body is not None:
+            return _as_code_view(body)
+    if any(_scores_as_code(piece) for _, _, piece in ranked[_CODE_VIEW_MAX_FENCE_PIECES:]):
+        return DetectionResult(content_type=ContentType.SOURCE_CODE, confidence=0.8, metadata={})
+    return None
+
+
+_CODE_SIGNAL_PATTERNS = tuple(p for group in _CODE_PATTERNS.values() for p in group)
+
+
+def _code_signal_lines(lines: list[str]) -> int:
+    """How many of ``lines`` match a source-code pattern (``def``, ``import``, ...)."""
+    return sum(1 for line in lines if any(p.match(line) for p in _CODE_SIGNAL_PATTERNS))
+
+
+def _scores_as_code(lines: list[str]) -> bool:
+    """Whether the regex code scorer calls ``lines`` code, as shown or without blanks.
+
+    It needs several same-language pattern hits at a minimum share of the
+    rows, so it never runs a detector backend and stays cheap per piece.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    return any(
+        (result := _try_detect_code(probe)) is not None
+        and result.confidence >= _CODE_MIN_CONFIDENCE
+        for probe in (as_shown, compact)
+    )
+
+
+_FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")
+# What may precede a Markdown fence on its line: indentation, blockquote and
+# list markers (``> ```text``, ``- ```text``, ``1. ```text``).
+_FENCE_CONTAINER_CHARS = " \t>*+-.)0123456789"
+
+
+def _has_inline_fence(lines: list[str]) -> bool:
+    """Whether a fence marker follows other text on a line, as in a string literal
+    or a comment in source; Markdown never puts its fences there."""
+    for line in lines:
+        m = _FENCE_ANYWHERE_RE.search(line)
+        if m is not None and line[: m.start()].strip(_FENCE_CONTAINER_CHARS):
+            return True
+    return False
+
+
+def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
+    """The runs of lines between lines that contain a fence marker anywhere."""
+    pieces: list[list[str]] = [[]]
+    for line in lines:
+        if _FENCE_ANYWHERE_RE.search(line):
+            pieces.append([])
+        else:
+            pieces[-1].append(line)
+    return pieces
+
+
+def _outside_toggled_fences(lines: list[str]) -> list[str]:
+    """Lines outside examples when every line holding a fence marker toggles."""
+    return [line for piece in _split_at_fence_markers(lines)[::2] for line in piece]
+
+
+def _detect_code(lines: list[str]) -> DetectionResult | None:
+    """A SOURCE_CODE detection of ``lines``, or None.
+
+    The detector samples a fixed number of rows and scores code hits against the
+    non-blank rows among them, so blank rows can either crowd code out of the
+    sample or keep the score above its cutoff. Try the rows as shown, then
+    without blanks; either finding code is enough.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    for probe in dict.fromkeys((as_shown, compact)):
+        if probe.strip():
+            body = _detect_content_chain(probe)
+            if body.content_type is ContentType.SOURCE_CODE:
+                return body
+    return None
+
+
+def _as_code_view(body: DetectionResult) -> DetectionResult:
+    return DetectionResult(
+        content_type=ContentType.SOURCE_CODE,
+        confidence=max(body.confidence, 0.8),
+        metadata=body.metadata,
+    )
+
+
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6} \S")
+
+
+def _has_markdown_heading(lines: list[str]) -> bool:
+    """A ``# Heading`` at column 0 followed by a blank line, as Markdown writes it.
+
+    Code comments rarely look like this: they sit at column 0 only at module
+    level, and are followed by the code they describe, not a blank line.
+    """
+    return any(
+        _MARKDOWN_HEADING_RE.match(line) and i + 1 < len(lines) and not lines[i + 1].strip()
+        for i, line in enumerate(lines)
+    )
+
+
 def _detect_content(content: str) -> DetectionResult:
+    """Detect content type, reading line-numbered code views as source code.
+
+    See ``_detect_content_chain`` for the backend chain; a PLAIN_TEXT verdict
+    is re-checked by ``_try_detect_code_view``.
+    """
+    detection = _detect_content_chain(content)
+    if detection.content_type is ContentType.PLAIN_TEXT:
+        return _try_detect_code_view(content) or detection
+    return detection
+
+
+def _detect_content_chain(content: str) -> DetectionResult:
     """Detect content type via the native chain, with a safe Windows default.
 
     Stage-3d (PR5) wired this through `headroom._core.detect_content_type`,
@@ -3251,6 +3492,7 @@ class _PerRequestRuntimeState:
 
     compression_policy: Any = None
     target_ratio: float | None = None
+    remote_batch: RemoteKompressBatch | None = None
     # Whether an `apply()` call owns this state and the ML budget therefore
     # applies. False on the INSTANCE-SCOPED DEFAULT that direct `compress()`
     # callers read (see `ContentRouter.__init__`): that object is shared by
@@ -3295,6 +3537,7 @@ class _PerRequestRuntimeState:
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
 _runtime_state_var_ids = itertools.count()
+_remote_client_init_lock = threading.Lock()
 
 
 class ContentRouter(Transform):
@@ -3988,10 +4231,15 @@ class ContentRouter(Transform):
     ) -> tuple[RouterCompressionResult, float]:
         """Compress with wall-clock timing.  Used by parallel executor."""
         t0 = time.perf_counter()
-        result = self.compress(
-            content, context=context, bias=bias, precomputed_detection=precomputed_detection
-        )
-        return result, (time.perf_counter() - t0) * 1000
+        try:
+            result = self.compress(
+                content, context=context, bias=bias, precomputed_detection=precomputed_detection
+            )
+            return result, (time.perf_counter() - t0) * 1000
+        finally:
+            batch = self._runtime_state_var.get().remote_batch
+            if batch is not None:
+                batch.task_done()
 
     def _timed_compress_holding_writes(
         self,
@@ -5799,8 +6047,13 @@ class ContentRouter(Transform):
                 return None
         return elided, _estimate_tokens(elided)
 
-    def _charge_ml_time(self, elapsed: float, text: str) -> None:
+    def _charge_ml_time(
+        self, elapsed: float, text: str, *, seconds_per_token: float | None = None
+    ) -> None:
         """Bill *elapsed* seconds of ML work to this request's budget.
+
+        *seconds_per_token* overrides ``elapsed / tokens(text)`` for calls that
+        shared one remote batch, where *elapsed* covers every item in it.
 
         Also records the worst seconds-per-token seen so far, which is what the
         admission check in :meth:`_try_ml_compressor` projects the NEXT block
@@ -5815,6 +6068,9 @@ class ContentRouter(Transform):
             if not state.ml_budget_active:
                 return
             state.ml_elapsed += max(0.0, elapsed)
+            if seconds_per_token is not None:
+                state.ml_seconds_per_token = max(state.ml_seconds_per_token, seconds_per_token)
+                return
             tokens = _estimate_tokens(text)
             if tokens > 0 and elapsed > 0.0:
                 state.ml_seconds_per_token = max(state.ml_seconds_per_token, elapsed / tokens)
@@ -6121,6 +6377,13 @@ class ContentRouter(Transform):
                             or getattr(compressor, "accepts_time_budget_cap", False)
                         ):
                             compress_kwargs["_time_budget_cap_seconds"] = _remaining
+                        if _ml_state.remote_batch is not None and compressor is getattr(
+                            self, "_kompress_remote", None
+                        ):
+                            compress_kwargs["_batch"] = _ml_state.remote_batch
+                        batch = compress_kwargs.get("_batch")
+                        if batch is not None:
+                            batch.start_timer(_estimate_tokens(text_to_compress))
                         _ml_started = time.monotonic()
                         try:
                             result = compressor.compress(text_to_compress, **compress_kwargs)
@@ -6130,7 +6393,16 @@ class ContentRouter(Transform):
                             # same non-preemptible wall clock as a passing one,
                             # and not charging for it let a request retry its
                             # way past the ceiling.
-                            self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
+                            if batch is not None:
+                                batch.stop_timer(
+                                    lambda elapsed, rate: self._charge_ml_time(
+                                        elapsed, text_to_compress, seconds_per_token=rate
+                                    )
+                                )
+                            else:
+                                self._charge_ml_time(
+                                    time.monotonic() - _ml_started, text_to_compress
+                                )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
                         if _yield_governor is not None and _yield_governor.enabled:
@@ -6736,16 +7008,22 @@ class ContentRouter(Transform):
             # (Modal) deployments are unaffected: os.environ.get with a default
             # distinguishes "unset" (use /compress) from an explicit empty value
             # (the operator's endpoint is already a complete URL).
-            self._kompress_remote = RemoteKompressCompressor(
-                endpoint=endpoint,
-                token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
-                config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
-                path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
-                headers=parse_endpoint_headers(
-                    os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
-                ),
-            )
-            logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
+            # Cold parallel misses must share the same client and connection pool.
+            with _remote_client_init_lock:
+                existing = getattr(self, "_kompress_remote", None)
+                if existing is not None:
+                    return existing
+                self._kompress_remote = RemoteKompressCompressor(
+                    endpoint=endpoint,
+                    token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
+                    config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
+                    path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
+                    batch_path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip(),
+                    headers=parse_endpoint_headers(
+                        os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
+                    ),
+                )
+                logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
         return self._kompress_remote
 
     def _get_image_optimizer(self) -> Any:
@@ -8178,6 +8456,24 @@ class ContentRouter(Transform):
                 # concurrently — it raises `RuntimeError` — so the snapshot
                 # must not be shared/reused across submissions) and run
                 # `_timed_compress` inside it on the worker thread.
+                if (
+                    self.config.enable_kompress
+                    and not self._runtime_skip_kompress
+                    and self._runtime_kompress_model != "disabled"
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip()
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT", "").strip()
+                ):
+                    from .kompress_remote import RemoteKompressBatch
+
+                    _batch_state = self._runtime_state_var.get()
+
+                    def _budget_left(state: _PerRequestRuntimeState = _batch_state) -> float | None:
+                        budget = _ml_stage_deadline_seconds() if state.ml_budget_active else 0.0
+                        return budget - state.ml_elapsed if budget > 0 else None
+
+                    _batch_state.remote_batch = RemoteKompressBatch(
+                        max_workers, len(pending_tasks), budget_left=_budget_left
+                    )
                 task_results = []
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
