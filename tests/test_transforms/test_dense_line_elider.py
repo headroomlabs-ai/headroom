@@ -255,6 +255,13 @@ def test_fixed_width_absolute_paths_survive():
     assert elide_dense_lines(line) == (line, 0)
 
 
+def test_repeated_directory_followed_by_parent_survives():
+    parent = "/workspace/packages/core"
+    child = f"{parent}/IntegrationTestResultsForLinuxArm64CI01"
+    line = " ".join([child] * 40 + [parent])
+    assert elide_dense_lines(line) == (line, 0)
+
+
 def test_absolute_paths_with_short_final_entry_survive():
     paths = [f"/cache/{i:064x}/meta" for i in range(40)]
     line = " ".join([*paths, "/cache/fallback/meta"])

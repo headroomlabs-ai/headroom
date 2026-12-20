@@ -19,6 +19,7 @@ top of (not instead of) what the router already removed.
 
 from __future__ import annotations
 
+import base64
 import re
 from collections import Counter
 
@@ -48,15 +49,19 @@ def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
     last = tokens[-1]
     if width not in (64, 76) or len(last) > width or len(last) % 4:
         return False
-    if not last.endswith("=") and all(t.startswith("/") for t in tokens):
-        # A uniform buffer repeats one chunk. A short prefix of that same
-        # chunk at the end is not evidence of a second distinct path.
-        first = tokens[0]
-        if not first.startswith(last) or any(t != first for t in tokens[:-1]):
-            return False
-    return bool(re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", last)) and all(
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", last) or not all(
         len(t) == width and re.fullmatch(r"[A-Za-z0-9+/]+", t) for t in tokens[:-1]
-    )
+    ):
+        return False
+    if last.endswith("=") or not all(t.startswith("/") for t in tokens):
+        return True
+
+    # A repeated directory followed by its parent also ends in a short
+    # prefix. Check one full chunk for the uniform pixel value.
+    first = tokens[0]
+    if not first.startswith(last) or any(t != first for t in tokens[:-1]):
+        return False
+    return len(set(base64.b64decode(first))) == 1
 
 
 def _is_path_list(line: str) -> bool:
