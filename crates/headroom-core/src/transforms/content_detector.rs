@@ -889,6 +889,9 @@ PASSED test_two
             "#!/bin/sh -e",
             "#!/usr/bin/env bash",
             "#!/usr/bin/env -S sh -e",
+            "#!/usr/bin/env -S -- bash",
+            "#!/usr/bin/env -S -- X=1 /bin/bash",
+            "#!/usr/bin/env -S X=foo#bar bash",
             "#!/usr/bin/env -S \"bash\"",
             "#!/usr/bin/env -S \"/bin/bash\" -e",
             "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
@@ -902,6 +905,12 @@ PASSED test_two
             "#!/bin/bashful",
             "#!/usr/bin/env -S -u X node bash",
             "#!/usr/bin/env -S -C bash node",
+            "#!/usr/bin/env -S -- node bash",
+            "#!/usr/bin/env -S -- -i bash",
+            "#!/usr/bin/env -S #/bin/bash",
+            "#!/usr/bin/env -S X=a\x0bnode bash",
+            "#!/usr/bin/env -S X=a\x0cnode bash",
+            "#!/usr/bin/env -S X=a\rnode bash",
             "Documentation\n#!/bin/bash",
         ] {
             assert_eq!(

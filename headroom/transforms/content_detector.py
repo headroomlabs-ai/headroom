@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 from dataclasses import dataclass
 from enum import Enum
 
@@ -88,6 +87,36 @@ _DIFF_CHANGE_PATTERN = re.compile(r"^[+-][^+-]")
 _SHELLS = {"bash", "sh", "dash", "ksh", "zsh"}
 
 
+def _split_env_string(args: str) -> list[str] | None:
+    """Mirror the Rust splitter and decline ambiguous GNU env syntax."""
+    words: list[str] = []
+    word: list[str] | None = None
+    quote = ""
+    for char in args:
+        if char in "\v\f\r" or (quote != "'" and char in "\\$"):
+            return None
+        if not quote and char in " \t\n":
+            if word is not None:
+                words.append("".join(word))
+                word = None
+            continue
+        if word is None:
+            if char == "#":
+                return None
+            word = []
+        if char == quote:
+            quote = ""
+        elif not quote and char in "\"'":
+            quote = char
+        else:
+            word.append(char)
+    if quote:
+        return None
+    if word is not None:
+        words.append("".join(word))
+    return words
+
+
 def _has_shell_shebang(line: str) -> bool:
     if not line.startswith("#!"):
         return False
@@ -102,30 +131,32 @@ def _has_shell_shebang(line: str) -> bool:
 
     # Match the env options handled by read_shebang in the Rust compressor.
     args = parts[1]
-    split = re.match(r"(?:-S|--split-string(?:=|\s|$))", args)
+    split = re.match(r"(?:-S|--split-string(?:=|[ \t]|$))", args)
     if split:
-        args = args[split.end() :]
-        if "\\" in args or "$" in args:
-            return False
-        try:
-            words = shlex.split(args)
-        except ValueError:
+        words = _split_env_string(args[split.end() :])
+        if words is None:
             return False
     else:
         words = args.split()
     tokens = iter(words)
+    options = True
     for word in tokens:
-        if word in {"-i", "-", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
-            continue
-        if word in {"-u", "--unset", "-C", "--chdir"}:
-            next(tokens, None)
-            continue
-        if word.startswith(("--unset=", "--chdir=", "-u", "-C")):
-            continue
         if word.startswith("-"):
-            return False
-        if "=" not in word:
-            return word.rsplit("/", 1)[-1] in _SHELLS
+            if not options:
+                return False
+            if word == "--":
+                options = False
+            elif word in {"-u", "--unset", "-C", "--chdir"}:
+                next(tokens, None)
+            elif word.startswith(("--unset=", "--chdir=", "-u", "-C")):
+                continue
+            elif word not in {"-i", "-", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
+                return False
+            continue
+        if "=" in word:
+            options = False
+            continue
+        return not re.search(r"\s", word) and word.rsplit("/", 1)[-1] in _SHELLS
     return False
 
 

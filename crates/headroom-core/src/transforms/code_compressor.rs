@@ -1100,8 +1100,11 @@ fn read_shebang(sample: &str) -> Shebang {
         remaining = tail.trim_start();
     }
     let mut tokens = tokens.into_iter();
+    let mut options = true;
     while let Some(token) = tokens.next() {
         match token.as_str() {
+            "--" if options => options = false,
+            t if !options && t.starts_with('-') => return Shebang::Ambiguous,
             "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
             "-u" | "--unset" | "-C" | "--chdir" => {
                 if tokens.next().is_none() {
@@ -1111,7 +1114,7 @@ fn read_shebang(sample: &str) -> Shebang {
             t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
             t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
             t if t.starts_with('-') => return Shebang::Ambiguous,
-            t if t.contains('=') => {}
+            t if t.contains('=') => options = false,
             t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
             t => return Shebang::Program(base(t)),
         }

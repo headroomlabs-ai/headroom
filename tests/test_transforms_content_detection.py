@@ -37,6 +37,9 @@ def test_shell_shebang_identifies_short_scripts() -> None:
         "#!/bin/sh -e",
         "#!/usr/bin/env bash",
         "#!/usr/bin/env -S sh -e",
+        "#!/usr/bin/env -S -- bash",
+        "#!/usr/bin/env -S -- X=1 /bin/bash",
+        "#!/usr/bin/env -S X=foo#bar bash",
         '#!/usr/bin/env -S "bash"',
         '#!/usr/bin/env -S "/bin/bash" -e',
         "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
@@ -52,6 +55,12 @@ def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
         "#!/bin/bashful",
         "#!/usr/bin/env -S -u X node bash",
         "#!/usr/bin/env -S -C bash node",
+        "#!/usr/bin/env -S -- node bash",
+        "#!/usr/bin/env -S -- -i bash",
+        "#!/usr/bin/env -S #/bin/bash",
+        "#!/usr/bin/env -S X=a\x0bnode bash",
+        "#!/usr/bin/env -S X=a\x0cnode bash",
+        "#!/usr/bin/env -S X=a\rnode bash",
         "Documentation\n#!/bin/bash",
     ):
         assert detect_content_type(header).content_type == ContentType.PLAIN_TEXT
