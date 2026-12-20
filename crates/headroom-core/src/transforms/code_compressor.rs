@@ -1123,6 +1123,10 @@ fn is_shell(program: &str) -> bool {
     matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
 }
 
+pub(super) fn has_shell_shebang(line: &str) -> bool {
+    matches!(read_shebang(line), Shebang::Program(program) if is_shell(&program))
+}
+
 /// True when the shebang forbids rewriting `code` as `language`: it is
 /// ambiguous, or it names a shell and `language` is not Bash. Shell bytes
 /// rewritten by another grammar lose commands.

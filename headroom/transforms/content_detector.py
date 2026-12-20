@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from enum import Enum
 
@@ -84,9 +85,49 @@ _DIFF_HEADER_PATTERN = re.compile(
 
 _DIFF_CHANGE_PATTERN = re.compile(r"^[+-][^+-]")
 
-_SHELL_SHEBANG = re.compile(
-    r"^#![ \t]*/(?:[^/\s]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:ba|da|z|k)?sh(?:\s|$)"
-)
+_SHELLS = {"bash", "sh", "dash", "ksh", "zsh"}
+
+
+def _has_shell_shebang(line: str) -> bool:
+    if not line.startswith("#!"):
+        return False
+    parts = line[2:].split(maxsplit=1)
+    if not parts:
+        return False
+    program = parts[0].rsplit("/", 1)[-1]
+    if program != "env":
+        return program in _SHELLS
+    if len(parts) < 2:
+        return False
+
+    # Match the env options handled by read_shebang in the Rust compressor.
+    args = parts[1]
+    split = re.match(r"(?:-S|--split-string(?:=|\s|$))", args)
+    if split:
+        args = args[split.end() :]
+        if "\\" in args or "$" in args:
+            return False
+        try:
+            words = shlex.split(args)
+        except ValueError:
+            return False
+    else:
+        words = args.split()
+    tokens = iter(words)
+    for word in tokens:
+        if word in {"-i", "-", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
+            continue
+        if word in {"-u", "--unset", "-C", "--chdir"}:
+            next(tokens, None)
+            continue
+        if word.startswith(("--unset=", "--chdir=", "-u", "-C")):
+            continue
+        if word.startswith("-"):
+            return False
+        if "=" not in word:
+            return word.rsplit("/", 1)[-1] in _SHELLS
+    return False
+
 
 # Code patterns by language
 _CODE_PATTERNS = {
@@ -1031,7 +1072,7 @@ def _try_detect_code(content: str) -> DetectionResult | None:
         return None
 
     # A short script can fall below the three-line threshold for keyword detection.
-    if _SHELL_SHEBANG.match(lines[0]):
+    if _has_shell_shebang(lines[0]):
         return DetectionResult(ContentType.SOURCE_CODE, 0.95, {"language": "bash"})
 
     language_scores: dict[str, int] = {}

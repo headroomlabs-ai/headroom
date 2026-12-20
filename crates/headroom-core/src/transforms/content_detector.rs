@@ -188,11 +188,6 @@ static DIFF_CHANGE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+-
 
 // ─── Code patterns by language ─────────────────────────────────────────
 
-static SHELL_SHEBANG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^#![ \t]*/(?:[^/\s]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:ba|da|z|k)?sh(?:\s|$)")
-        .unwrap()
-});
-
 struct CodePatterns {
     name: &'static str,
     patterns: Vec<Regex>,
@@ -656,7 +651,7 @@ fn try_detect_code(content: &str) -> Option<DetectionResult> {
         return None;
     }
     // Short scripts may have too few keyword matches to identify the language.
-    if SHELL_SHEBANG.is_match(lines[0]) {
+    if super::code_compressor::has_shell_shebang(lines[0]) {
         return Some(DetectionResult::new(
             ContentType::SourceCode,
             0.95,
@@ -894,6 +889,9 @@ PASSED test_two
             "#!/bin/sh -e",
             "#!/usr/bin/env bash",
             "#!/usr/bin/env -S sh -e",
+            "#!/usr/bin/env -S \"bash\"",
+            "#!/usr/bin/env -S \"/bin/bash\" -e",
+            "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
         ] {
             let result = detect_content_type(&format!("{header}\ncd build\nexec make all"));
             assert_eq!(result.content_type, ContentType::SourceCode);
@@ -902,6 +900,8 @@ PASSED test_two
         for header in [
             "#!/usr/bin/other bash",
             "#!/bin/bashful",
+            "#!/usr/bin/env -S -u X node bash",
+            "#!/usr/bin/env -S -C bash node",
             "Documentation\n#!/bin/bash",
         ] {
             assert_eq!(

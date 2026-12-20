@@ -32,14 +32,28 @@ from headroom.transforms.error_detection import (
 
 
 def test_shell_shebang_identifies_short_scripts() -> None:
-    for header in ("#!/bin/bash", "#!/bin/sh -e", "#!/usr/bin/env bash", "#!/usr/bin/env -S sh -e"):
+    for header in (
+        "#!/bin/bash",
+        "#!/bin/sh -e",
+        "#!/usr/bin/env bash",
+        "#!/usr/bin/env -S sh -e",
+        '#!/usr/bin/env -S "bash"',
+        '#!/usr/bin/env -S "/bin/bash" -e',
+        "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
+    ):
         result = detect_content_type(f"{header}\ncd build\nexec make all")
         assert result.content_type == ContentType.SOURCE_CODE
         assert result.metadata["language"] == "bash"
 
 
 def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
-    for header in ("#!/usr/bin/other bash", "#!/bin/bashful", "Documentation\n#!/bin/bash"):
+    for header in (
+        "#!/usr/bin/other bash",
+        "#!/bin/bashful",
+        "#!/usr/bin/env -S -u X node bash",
+        "#!/usr/bin/env -S -C bash node",
+        "Documentation\n#!/bin/bash",
+    ):
         assert detect_content_type(header).content_type == ContentType.PLAIN_TEXT
 
 
