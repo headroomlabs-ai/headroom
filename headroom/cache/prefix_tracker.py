@@ -1123,6 +1123,7 @@ def normalize_message_cache_control(
         *,
         anchor: bool,
         block_idx: int | None = None,
+        anchor_floor: int = -1,
     ) -> bool:
         msg = out[target_idx]
         content = msg.get("content")
@@ -1139,6 +1140,11 @@ def normalize_message_cache_control(
             breakpoint_index = _breakpoint_index(
                 content, msg, target_idx, previous_forwarded_messages
             )
+            if breakpoint_index <= anchor_floor:
+                # Re-anchoring would land on or before an earlier client
+                # checkpoint in this message, overwriting its TTL and leaving
+                # the final block unmarked: keep the client's final block.
+                breakpoint_index = len(content) - 1
         else:
             breakpoint_index = len(content) - 1
         # Anthropic content blocks are dictionaries, but callers can still
@@ -1173,7 +1179,10 @@ def normalize_message_cache_control(
             for mi, bi, marker in positions:
                 is_newest = (mi, bi) == (newest_mi, newest_bi)
                 if is_newest and newest_on_final_block:
-                    placed = _place(mi, marker, anchor=True)
+                    earlier_in_message = [b for m, b, _ in positions[:-1] if m == mi]
+                    placed = _place(
+                        mi, marker, anchor=True, anchor_floor=max(earlier_in_message, default=-1)
+                    )
                 else:
                     placed = _place(mi, marker, anchor=False, block_idx=bi)
                 placed_any = placed or placed_any

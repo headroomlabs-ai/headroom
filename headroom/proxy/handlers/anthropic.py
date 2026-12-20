@@ -4910,9 +4910,37 @@ class AnthropicHandlerMixin:
                 # and the ordering rule spans tools/system/messages, which no
                 # single transform is in a position to check (#2939).
                 from headroom.proxy.helpers import (
+                    enforce_cache_breakpoint_budget,
                     enforce_cache_control_ttl_order,
                     log_cache_breakpoints,
                 )
+
+                # Anthropic rejects a fifth breakpoint with a 400. The message
+                # breakpoint Headroom places when the client marked none can be
+                # that fifth (client already used four on system/tools); the
+                # guard drops the oldest message markers first, so the
+                # client's own system/tools breakpoints win. client_messages
+                # is None: re-normalizing would just place the generated
+                # marker again.
+                (
+                    _bp_system,
+                    _bp_messages,
+                    _bp_tools,
+                    _bp_stats,
+                ) = enforce_cache_breakpoint_budget(
+                    body.get("system"),
+                    body.get("messages"),
+                    body.get("tools"),
+                    request_id=request_id,
+                )
+                if _bp_stats["repaired"]:
+                    if body.get("system") is not None:
+                        body["system"] = _bp_system
+                    body["messages"] = _bp_messages
+                    if body.get("tools") is not None:
+                        body["tools"] = _bp_tools
+                        tools = _bp_tools
+                    body_mutation_tracker.mark_mutated("cache_breakpoint_budget")
 
                 (
                     _ttl_system,

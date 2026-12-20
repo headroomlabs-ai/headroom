@@ -286,3 +286,28 @@ def test_relocation_kill_switch_restores_newest_block(monkeypatch) -> None:  # n
     forwarded = normalize_message_cache_control(current, previous)
 
     assert _breakpoint(forwarded) == (0, len(current[0]["content"]) - 1)
+
+
+def test_rewritten_tail_anchor_never_lands_on_an_earlier_client_checkpoint() -> None:
+    # The client marks a 1h checkpoint mid-message and its 5m tail on the final
+    # block. Re-anchoring the tail to the stable run would land it on (or
+    # before) the 1h checkpoint, overwriting that TTL and leaving the final
+    # block unmarked. Both client checkpoints must go out where they were sent.
+    previous = _rewritten_tail(1, 3)
+    current = _rewritten_tail(2, 5)
+    client = json.loads(json.dumps(current))
+    blocks = client[0]["content"]
+    blocks[29]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+    blocks[-1]["cache_control"] = {"type": "ephemeral"}
+
+    forwarded = normalize_message_cache_control(current, previous, client_messages=client)
+
+    marked = [
+        (index, block["cache_control"])
+        for index, block in enumerate(forwarded[0]["content"])
+        if "cache_control" in block
+    ]
+    assert marked == [
+        (29, {"type": "ephemeral", "ttl": "1h"}),
+        (len(blocks) - 1, {"type": "ephemeral"}),
+    ]
