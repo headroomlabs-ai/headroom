@@ -1,0 +1,22 @@
+# Libraries that log the same warning on every run when offline. Learned
+# from our own test logs; the first line of each wording is kept.
+domain: vendor_logs
+scope:
+  - 'LiteLLM'
+rules:
+  - id: litellm.cost-map-fetch-repeats
+    drop: 'LiteLLM.{0,40}(model cost map fetch attempt \d+/\d+ failed|Failed to fetch remote model cost map)'
+    keep_first: true
+    allow_error: true
+    note: '[{n} more LiteLLM cost-map fetch warnings]'
+    examples:
+      - in: |
+          10:01:02 - LiteLLM:WARNING: get_model_cost_map.py:45 - LiteLLM: model cost map fetch attempt 1/3 failed (ConnectError)
+          10:01:03 - LiteLLM:WARNING: get_model_cost_map.py:45 - LiteLLM: model cost map fetch attempt 2/3 failed (ConnectError)
+          10:01:04 - LiteLLM:WARNING: get_model_cost_map.py:52 - LiteLLM: Failed to fetch remote model cost map from https://raw.githubusercontent.com/x
+          PASSED
+        out: |
+          10:01:02 - LiteLLM:WARNING: get_model_cost_map.py:45 - LiteLLM: model cost map fetch attempt 1/3 failed (ConnectError)
+          [1 more LiteLLM cost-map fetch warnings]
+          10:01:04 - LiteLLM:WARNING: get_model_cost_map.py:52 - LiteLLM: Failed to fetch remote model cost map from https://raw.githubusercontent.com/x
+          PASSED
