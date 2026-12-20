@@ -183,12 +183,16 @@ function injectOptionsEnv(args: unknown[], optionIndex: number, state: Transport
   const nextArgs = [...args];
   const callback = typeof nextArgs.at(-1) === "function" ? nextArgs.pop() : undefined;
   const existing = isOptions(nextArgs[optionIndex]) ? { ...(nextArgs[optionIndex] as Record<string, unknown>) } : {};
-  existing.env = withShimEnv(
-    existing.env as NodeJS.ProcessEnv | undefined,
-    state.proxyUrl,
-    state.excludeHosts,
-    state.wireRoots,
-  );
+  // An explicitly empty env is the caller asking for an isolated child
+  // (#5369): injecting the preload and HEADROOM_* variables into it leaves
+  // no way to opt a child out. Default and non-empty custom environments
+  // keep today's injection, which MCP-child routing depends on.
+  const callerEnv = existing.env;
+  const isolated =
+    Boolean(callerEnv) && typeof callerEnv === "object" && Object.keys(callerEnv as object).length === 0;
+  existing.env = isolated
+    ? {}
+    : withShimEnv(callerEnv as NodeJS.ProcessEnv | undefined, state.proxyUrl, state.excludeHosts, state.wireRoots);
   if (process.platform === "win32" && existing.windowsHide === undefined) {
     existing.windowsHide = true;
   }
