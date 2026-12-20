@@ -55,6 +55,10 @@ class TestMustKeepRegex:
             "job=done",
             "_resolve_revision",
             "[status=active]",
+            "delimiter=]",
+            "expected=)",
+            "[delimiter=]]",
+            "(expected=))",
             "(status=active)",
             "➡️ab3dff582d24",
             "➡️cache_key",
@@ -72,6 +76,7 @@ class TestMustKeepRegex:
                 "²cache_key",
                 "[a==b]",
                 "[status=]",
+                "(status=)",
             ],
             3,
         )

@@ -732,8 +732,10 @@ const MUST_KEEP_WORDS: &[&str] = &[
 /// `regex` crate lacks; each branch is the search-equivalent of its
 /// alternative, with Python's Unicode `\w`, `\d` and `\b`.
 fn is_must_keep(word: &str) -> bool {
-    static FIELD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[\[(]?[a-zA-Z_][a-zA-Z0-9_]*=[^=\s\])][^=\s]*$").unwrap());
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        let field = r"[a-zA-Z_][a-zA-Z0-9_]*=[^=\s]+";
+        Regex::new(&format!(r"^(?:{field}|\[{field}\]|\({field}\))$")).unwrap()
+    });
     static SNAKE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^_?[a-z][a-z0-9]*_[a-z0-9_]+$").unwrap());
     if FIELD.is_match(word) {
@@ -2532,6 +2534,10 @@ mod tests {
             "job=done",
             "_resolve_revision",
             "[status=active]",
+            "delimiter=]",
+            "expected=)",
+            "[delimiter=]]",
+            "(expected=))",
             "(status=active)",
             "➡️ab3dff582d24",
             "➡️cache_key",
@@ -2547,6 +2553,7 @@ mod tests {
             "²cache_key",
             "[a==b]",
             "[status=]",
+            "(status=)",
         ] {
             assert!(!is_must_keep(word), "{word}");
         }
