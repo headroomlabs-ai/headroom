@@ -416,13 +416,15 @@ def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
         raise RuntimeError("FastAPI is required for the same-origin guard")
 
     headers = getattr(request, "headers", None)
-    origin = headers.get("origin") if headers is not None else None
+    if headers is None:
+        return
+    origin = headers.get("origin")
     if not origin:
         return
     if origin == "null":
         raise HTTPException(status_code=403, detail="cross-origin request rejected")
 
-    host_header = headers.get("host") if headers is not None else None
+    host_header = headers.get("host")
     if not host_header:
         raise HTTPException(status_code=403, detail="cross-origin request rejected")
     from headroom.proxy.forwarded_headers import trusted_forwarded_headers
