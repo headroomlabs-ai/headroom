@@ -218,6 +218,7 @@ _ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _PRE_OPEN_RE = re.compile(r"^ {0,3}<pre(?:\s|>|$)", re.IGNORECASE)
 _PRE_CLOSE_RE = re.compile(r"</pre>", re.IGNORECASE)
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>(.*)$")
 _LIST_ITEM_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])(?:([ \t]+)(.*))?$")
 
 
@@ -437,6 +438,13 @@ def _advance_block_state(
             state.list_stack = candidate_stack
         state.in_paragraph = False
         return False, header_match if not state.list_stack else None
+
+    blockquote_match = _BLOCKQUOTE_RE.match(inner_line)
+    if blockquote_match:
+        if not committed_stack:
+            state.list_stack = candidate_stack
+        state.in_paragraph = bool(blockquote_match.group(1).strip())
+        return False, None
 
     if not state.in_paragraph and not committed_stack:
         # Preserve open list levels on lazy paragraph continuation lines.

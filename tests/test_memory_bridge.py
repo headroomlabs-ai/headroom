@@ -524,6 +524,32 @@ class TestGenericParser:
             "Keep this",
         ]
 
+    def test_dedented_blockquote_closes_list_before_indented_top_level_fence(self):
+        content = (
+            "## Notes\n"
+            "- Setup\n"
+            "> Example output:\n"
+            "\n"
+            "  ```text\n"
+            "- example output\n"
+            "```\n"
+            "## Follow-up\n"
+            "- Keep this\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes", "Follow-up"]
+        assert claude_parsed.sections[0].facts == ["Setup"]
+        assert claude_parsed.sections[1].facts == ["Keep this"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes", "Follow-up"]
+        assert generic_parsed.sections[0].facts == [
+            "Setup",
+            "> Example output:",
+            "  ```text\n- example output\n```",
+        ]
+        assert generic_parsed.sections[1].facts == ["Keep this"]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):
