@@ -47,19 +47,22 @@ capped, a plain filter is lossy and cannot be injective on its own, so
 sanitization has two forms:
 
 - **Verbatim** when the raw id already consists only of accepted code
-  points (ASCII alphanumeric, ``-``, ``_``) and is at most 64 chars.
-  Unchanged from earlier releases, so existing conforming tenants keep
-  their stored TOIN data.
-- **Digested** otherwise: the accepted characters become a readable
-  prefix (trimmed to leave room) and a 16-hex-char SHA-256 digest of
-  the raw id is appended, e.g. ``acme.corp`` →
-  ``acmecorp-<digest>``. Same shape as the project / user keys in
-  ``headroom.memory.storage_router``.
+  points (ASCII alphanumeric, ``-``, ``_``), is at most 64 chars, and
+  does not occupy a reserved name: the digested shape
+  ``tnt-<prefix>-<16 hex>`` or the literal ``"global"``. Conforming
+  tenants keep their stored TOIN data.
+- **Digested** otherwise: ``tnt-`` (the reserved marker) + a readable
+  prefix of the accepted characters (trimmed to leave room, or
+  ``tenant`` when none survive) + ``-`` + a 16-hex-char SHA-256 digest
+  of the raw id, e.g. ``acme.corp`` → ``tnt-acmecorp-<digest>``; pure
+  CJK / emoji become ``tnt-tenant-<digest>``.
 
-Inputs with no accepted character at all (pure CJK, emoji) no longer
-fall through to the shared ``"global"`` pool — they get
-``tenant-<digest>``, so an affected tenant is isolated rather than
-silently pooled with every other tenant.
+The two forms are disjoint by construction: every digested key starts
+with the marker and every verbatim key carries neither that marker plus
+digest shape nor ``"global"``. A tenant sending another tenant's
+digested key, or literally named ``global``, is therefore digested
+rather than handed that pool — the same rule that keeps no-accepted-
+character ids out of the shared namespace.
 
 - Allowed output: ASCII alphanumeric, ``-`` (hyphen), ``_`` (underscore).
 - Length cap: 64 chars, enforced on both forms (prevents log-spam /
