@@ -248,6 +248,12 @@ def test_repeated_absolute_paths_survive(entry):
     assert elide_dense_lines(line) == (line, 0)
 
 
+def test_fixed_width_log_names_survive_base64_width_check():
+    names = [f"{i:060d}.log" for i in range(40)]
+    line = " ".join(names)
+    assert elide_dense_lines(line) == (line, 0)
+
+
 def test_fixed_width_absolute_paths_survive():
     paths = [f"/workspace/{i:054d}/Dockerfile" for i in range(40)]
     assert len(paths[0]) == 76
@@ -271,6 +277,11 @@ def test_absolute_paths_with_short_final_entry_survive():
 def test_relative_paths_without_extensions_survive():
     line = " ".join(f"packages/integration-test-module-{i:04}/Dockerfile" for i in range(80))
     assert elide_dense_lines(line) == (line, 0)
+
+
+def test_slash_only_chunks_at_nonstandard_width_still_elided():
+    line = " ".join(["/" * 80] * 40)
+    assert elide_dense_lines(line)[1] == 1
 
 
 def test_long_encoded_chunks_still_elided():
