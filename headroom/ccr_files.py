@@ -27,6 +27,8 @@ _MARKER = re.compile(
 _FILE = re.compile(r"[a-f0-9]{64}\.(?:json|txt)")
 _MAX_BYTES = 512 * 1024 * 1024
 CLEANUP_INTERVAL_SECONDS = 300
+# Starts the hint that replaces a tool result whose original went to a file.
+FILE_HINT_PREFIX = "Read full output: "
 _SESSION = re.compile(r"\.ccr-session-[0-9a-f]{64}")
 # Request tasks propagate this through the proxy's compression executors.
 _session: ContextVar[tuple[Path, str] | None] = ContextVar("ccr_file_session", default=None)
@@ -122,7 +124,7 @@ class FileRetrieval:
         return name, name
 
     def _hint(self, path: Path) -> str:
-        return f"Read full output: {path}"
+        return f"{FILE_HINT_PREFIX}{path}"
 
     def _publish(self, text: str) -> Path:
         data = text.encode()
