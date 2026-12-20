@@ -148,6 +148,19 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
+def _close_field_group(closers: list[tuple[str, bool]], end: str) -> bool:
+    # A lone delimiter value may have closed its group. Prefer a literal
+    # value unless a later delimiter needs to close an outer group.
+    for i in range(len(closers) - 1, -1, -1):
+        expected, may_be_closed = closers[i]
+        if end == expected:
+            del closers[i:]
+            return True
+        if not may_be_closed:
+            break
+    return False
+
+
 def _add_kompress_must_keep_words(
     kept_ids: set[int],
     chunk_words: list[str],
@@ -157,23 +170,13 @@ def _add_kompress_must_keep_words(
     """Add semantically fragile words that should never be model-dropped."""
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
-    closers: list[str] = []
+    closers: list[tuple[str, bool]] = []
     for i, word in enumerate(chunk_words):
         if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
             closers.clear()
         token = word.rstrip(".,;:!?")
-        # In "detail=) ]" the outer ] confirms that ) closed the inner
-        # group. In "detail=) ) ]" the first ) remains the field value.
-        if (
-            len(closers) >= 2
-            and token != closers[-1]
-            and token == closers[-2]
-            and chunk_words[i - 1].partition("=")[2] == closers[-1]
-        ):
-            closers.pop()
-        if closers and token == closers[-1]:
+        if token in ("]", ")") and _close_field_group(closers, token):
             kept_ids.add(i + chunk_start)
-            closers.pop()
             continue
         if _KOMPRESS_MUST_KEEP_RE.search(word):
             kept_ids.add(i + chunk_start)
@@ -186,9 +189,11 @@ def _add_kompress_must_keep_words(
             closers.clear()
             continue
         if word.startswith(("[", "(")):
-            closers.append("]" if word[0] == "[" else ")")
-        # Prefer a literal first delimiter until the next word disambiguates it.
+            closers.append(("]" if word[0] == "[" else ")", False))
         value = word.partition("=")[2]
+        if closers and value == closers[-1][0]:
+            closers[-1] = (value, True)
+            continue
         if value.startswith(("]", ")")):
             value = value[1:]
         windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
@@ -205,9 +210,9 @@ def _add_kompress_must_keep_words(
             elif char in "\"'":
                 quote = char
             elif char in "[(":
-                closers.append("]" if char == "[" else ")")
-            elif closers and char == closers[-1]:
-                closers.pop()
+                closers.append(("]" if char == "[" else ")", False))
+            elif char in "])":
+                _close_field_group(closers, char)
                 if not closers:
                     break
 

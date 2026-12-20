@@ -871,36 +871,37 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
+// A lone delimiter value may have closed its group. Prefer a literal value
+// unless a later delimiter needs to close an outer group.
+fn close_field_group(closers: &mut Vec<(char, bool)>, end: char) -> bool {
+    for (i, &(expected, may_be_closed)) in closers.iter().enumerate().rev() {
+        if end == expected {
+            closers.truncate(i);
+            return true;
+        }
+        if !may_be_closed {
+            break;
+        }
+    }
+    false
+}
+
 /// Apply retention after scoring so a field group can span chunks on one line.
 fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids: &[usize]) {
     if !must_keep_enabled() {
         return;
     }
-    let mut closers: Vec<char> = Vec::new();
+    let mut closers = Vec::new();
     for (i, word) in words.iter().enumerate() {
         if i > 0 && line_ids[i] != line_ids[i - 1] {
             closers.clear();
         }
         let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if matches!(token, "]" | ")") {
-            let end = token.as_bytes()[0] as char;
-            // In "detail=) ]" the outer ] confirms that ) closed the inner
-            // group. In "detail=) ) ]" the first ) remains the field value.
-            if let [.., outer, inner] = closers.as_slice() {
-                if end != *inner
-                    && end == *outer
-                    && words[i - 1]
-                        .split_once('=')
-                        .is_some_and(|(_, value)| value.len() == 1 && value.starts_with(*inner))
-                {
-                    closers.pop();
-                }
-            }
-            if closers.last() == Some(&end) {
-                kept_ids.insert(i);
-                closers.pop();
-                continue;
-            }
+        if matches!(token, "]" | ")")
+            && close_field_group(&mut closers, token.as_bytes()[0] as char)
+        {
+            kept_ids.insert(i);
+            continue;
         }
         if is_must_keep(word) {
             kept_ids.insert(i);
@@ -916,12 +917,17 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             continue;
         }
         match word.as_bytes()[0] {
-            b'[' => closers.push(']'),
-            b'(' => closers.push(')'),
+            b'[' => closers.push((']', false)),
+            b'(' => closers.push((')', false)),
             _ => {}
         }
-        // Prefer a literal first delimiter until the next word disambiguates it.
         let (_, value) = word.split_once('=').expect("field has an equals sign");
+        if let Some((expected, may_be_closed)) = closers.last_mut() {
+            if value.len() == 1 && value.starts_with(*expected) {
+                *may_be_closed = true;
+                continue;
+            }
+        }
         let value = value.strip_prefix([']', ')']).unwrap_or(value);
         let windows_path = WINDOWS_FIELD_PATH.is_match(word);
         let mut quote = None;
@@ -934,10 +940,10 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 _ if quote == Some(ch) => quote = None,
                 _ if quote.is_some() => {}
                 '"' | '\'' => quote = Some(ch),
-                '[' => closers.push(']'),
-                '(' => closers.push(')'),
-                _ if closers.last() == Some(&ch) => {
-                    closers.pop();
+                '[' => closers.push((']', false)),
+                '(' => closers.push((')', false)),
+                ']' | ')' => {
+                    close_field_group(&mut closers, ch);
                     if closers.is_empty() {
                         break;
                     }
@@ -2646,6 +2652,22 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            (
+                "[status=active (region=west detail=) reason=timeout ]",
+                "[status=active (region=west detail=) reason=timeout ]",
+            ),
+            (
+                "[status=active (region=west detail=) reason=timeout ) ]",
+                "[status=active (region=west detail=) reason=timeout ) ]",
+            ),
+            (
+                "[status=active (region=west detail=) ) reason=timeout ]",
+                "[status=active (region=west detail=) ) reason=timeout ]",
+            ),
+            (
+                "(status=active [region=west detail=] reason=timeout )",
+                "(status=active [region=west detail=] reason=timeout )",
+            ),
             (
                 "[status=active (region=west detail=) ]",
                 "[status=active (region=west detail=) ]",
