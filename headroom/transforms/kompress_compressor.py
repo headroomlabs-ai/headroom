@@ -56,13 +56,17 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # CLI flags, and CamelCase names carry semantic meaning that agents cannot
 # reconstruct from context — dropping them degrades reasoning correctness.
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
-_KOMPRESS_FIELD = r"[a-zA-Z_][a-zA-Z0-9_]*=[^=\s]+"
+_FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
+_FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
 _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038
     # Require a digit in bare hex IDs so ordinary words such as "defaced" can drop.
     r"|\b(?=[0-9a-fA-F]{7,64}\b)[a-fA-F]*[0-9][0-9a-fA-F]*\b"
     r"|\b_?[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
-    rf"|^(?:{_KOMPRESS_FIELD}|\[{_KOMPRESS_FIELD}\]|\({_KOMPRESS_FIELD}\))$"  # key=value fields
+    # A group may span words. For a word with an opening bracket, a closing
+    # delimiter alone counts as a value only inside a complete wrapper.
+    rf"|^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
+    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*)$"
     r"|(?<![\w.])\d+(?:\.\d+)?(?![\w.])"  # standalone numbers: 42, 3.14
     r"|[A-Z_]{2,}"  # ALLCAPS: SIGILL, HTTP, EOF, ERROR
     r"|[a-z_][a-z0-9_]*\.[a-z0-9_]+"  # dotted.paths: libsystem_kernel.dylib

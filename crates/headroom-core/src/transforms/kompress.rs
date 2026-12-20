@@ -733,8 +733,12 @@ const MUST_KEEP_WORDS: &[&str] = &[
 /// alternative, with Python's Unicode `\w`, `\d` and `\b`.
 fn is_must_keep(word: &str) -> bool {
     static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        let field = r"[a-zA-Z_][a-zA-Z0-9_]*=[^=\s]+";
-        Regex::new(&format!(r"^(?:{field}|\[{field}\]|\({field}\))$")).unwrap()
+        let prefix = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+        let field = format!(r"{prefix}[^=\s]+");
+        let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
+        // The closing bracket of a multi-field group may be on a later word.
+        let first = format!(r"[\[(]{prefix}[^=\s\])][^=\s]*");
+        Regex::new(&format!(r"^(?:{field}|{wrapped}|{first})$")).unwrap()
     });
     static SNAKE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^_?[a-z][a-z0-9]*_[a-z0-9_]+$").unwrap());
@@ -2534,6 +2538,10 @@ mod tests {
             "job=done",
             "_resolve_revision",
             "[status=active]",
+            "(status=active).",
+            "[status=active",
+            "reason=timeout]",
+            "[delimiter=]].",
             "delimiter=]",
             "expected=)",
             "[delimiter=]]",
@@ -2553,6 +2561,8 @@ mod tests {
             "²cache_key",
             "[a==b]",
             "[status=]",
+            "(status=).",
+            "[a==b",
             "(status=)",
         ] {
             assert!(!is_must_keep(word), "{word}");
