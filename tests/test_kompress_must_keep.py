@@ -47,9 +47,34 @@ def _install_fake_kompress(monkeypatch):
 class TestMustKeepRegex:
     def test_identifiers_survive_low_scores(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
-        words = ["ab3dff582d24", "(a123def)", "test_rejects_mismatch", "cache_key", "job=done"]
+        words = [
+            "ab3dff582d24",
+            "(a123def)",
+            "test_rejects_mismatch",
+            "cache_key",
+            "job=done",
+            "_resolve_revision",
+            "[status=active]",
+            "(status=active)",
+            "➡️ab3dff582d24",
+            "➡️cache_key",
+        ]
         kept: set[int] = set()
-        kc._add_kompress_must_keep_words(kept, words + ["defaced", "a123de", "plain", "a==b"], 3)
+        kc._add_kompress_must_keep_words(
+            kept,
+            words
+            + [
+                "defaced",
+                "a123de",
+                "plain",
+                "a==b",
+                "²ab3dff582d24",
+                "²cache_key",
+                "[a==b]",
+                "[status=]",
+            ],
+            3,
+        )
         assert kept == set(range(3, 3 + len(words)))
 
     def test_numbers(self):

@@ -60,8 +60,8 @@ _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038
     # Require a digit in bare hex IDs so ordinary words such as "defaced" can drop.
     r"|\b(?=[0-9a-fA-F]{7,64}\b)[a-fA-F]*[0-9][0-9a-fA-F]*\b"
-    r"|\b[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
-    r"|^[a-zA-Z_][a-zA-Z0-9_]*=[^=\s]+$"  # key=value fields
+    r"|\b_?[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
+    r"|^[\[(]?[a-zA-Z_][a-zA-Z0-9_]*=[^=\s\])][^=\s]*$"  # key=value fields
     r"|(?<![\w.])\d+(?:\.\d+)?(?![\w.])"  # standalone numbers: 42, 3.14
     r"|[A-Z_]{2,}"  # ALLCAPS: SIGILL, HTTP, EOF, ERROR
     r"|[a-z_][a-z0-9_]*\.[a-z0-9_]+"  # dotted.paths: libsystem_kernel.dylib
