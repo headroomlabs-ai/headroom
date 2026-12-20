@@ -199,7 +199,8 @@ def _add_kompress_must_keep_words(
         windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
         quote = ""
         escaped = False
-        for char in value:
+        suffix_start = len(value.rstrip("]).,;:!?"))
+        for index, char in enumerate(value):
             if escaped:
                 escaped = False
             elif char == "\\" and (quote or not windows_path):
@@ -211,9 +212,12 @@ def _add_kompress_must_keep_words(
                 quote = char
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
-            # Only a standalone delimiter can skip an ambiguous inner group.
-            elif closers and char == closers[-1][0]:
-                closers.pop()
+            elif char in "])":
+                # Only a trailing delimiter can disambiguate an outer group.
+                if index >= suffix_start:
+                    _close_field_group(closers, char)
+                elif closers and char == closers[-1][0]:
+                    closers.pop()
                 if not closers:
                     break
 

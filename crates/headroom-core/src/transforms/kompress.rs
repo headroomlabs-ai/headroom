@@ -931,8 +931,11 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         let value = value.strip_prefix([']', ')']).unwrap_or(value);
         let windows_path = WINDOWS_FIELD_PATH.is_match(word);
         let mut quote = None;
-        let mut chars = value.chars();
-        while let Some(ch) = chars.next() {
+        let suffix_start = value
+            .trim_end_matches([']', ')', '.', ',', ';', ':', '!', '?'])
+            .len();
+        let mut chars = value.char_indices();
+        while let Some((index, ch)) = chars.next() {
             match ch {
                 '\\' if quote.is_some() || !windows_path => {
                     chars.next();
@@ -942,9 +945,13 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 '"' | '\'' => quote = Some(ch),
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
-                // Only a standalone delimiter can skip an ambiguous inner group.
-                _ if closers.last().is_some_and(|&(end, _)| end == ch) => {
-                    closers.pop();
+                ']' | ')' => {
+                    // Only a trailing delimiter can disambiguate an outer group.
+                    if index >= suffix_start {
+                        close_field_group(&mut closers, ch);
+                    } else if closers.last().is_some_and(|&(end, _)| end == ch) {
+                        closers.pop();
+                    }
                     if closers.is_empty() {
                         break;
                     }
@@ -2653,6 +2660,8 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            ("(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )", "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )"),
+            ("[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]", "[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]"),
             (
                 "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
                 "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
