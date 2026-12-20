@@ -724,6 +724,15 @@ const MUST_KEEP_WORDS: &[&str] = &[
     "xor",
 ];
 
+static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    let prefix = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+    let field = format!(r"{prefix}[^=\s]+");
+    let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
+    // The closing bracket of a multi-field group may be on a later word.
+    let first = format!(r"[\[(]{prefix}[^=\s\])][^=\s]*");
+    Regex::new(&format!(r"^(?:{field}|{wrapped}|{first})$")).unwrap()
+});
+
 /// Whether `word` matches Python's `_KOMPRESS_MUST_KEEP_RE` anywhere (a
 /// `re.search`): hex ids, standalone numbers, ALLCAPS, dotted paths, unix
 /// paths, file extensions, CLI flags, CamelCase, and [`MUST_KEEP_WORDS`].
@@ -732,14 +741,6 @@ const MUST_KEEP_WORDS: &[&str] = &[
 /// `regex` crate lacks; each branch is the search-equivalent of its
 /// alternative, with Python's Unicode `\w`, `\d` and `\b`.
 fn is_must_keep(word: &str) -> bool {
-    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        let prefix = r"[a-zA-Z_][a-zA-Z0-9_]*=";
-        let field = format!(r"{prefix}[^=\s]+");
-        let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
-        // The closing bracket of a multi-field group may be on a later word.
-        let first = format!(r"[\[(]{prefix}[^=\s\])][^=\s]*");
-        Regex::new(&format!(r"^(?:{field}|{wrapped}|{first})$")).unwrap()
-    });
     static SNAKE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^_?[a-z][a-z0-9]*_[a-z0-9_]+$").unwrap());
     if FIELD.is_match(word) {
@@ -869,25 +870,43 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
     if !must_keep_enabled() {
         return;
     }
-    let mut closer = None;
+    let mut closers: Vec<char> = Vec::new();
     for (i, word) in words.iter().enumerate() {
         if i > 0 && line_ids[i] != line_ids[i - 1] {
-            closer = None;
+            closers.clear();
         }
         let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        let protected = is_must_keep(word);
-        if protected || closer == Some(token) {
+        if closers
+            .last()
+            .is_some_and(|&end| token.len() == 1 && token.starts_with(end))
+        {
+            kept_ids.insert(i);
+            closers.pop();
+            continue;
+        }
+        if is_must_keep(word) {
             kept_ids.insert(i);
         }
-        if !protected || !word.contains('=') {
-            closer = None;
-        } else if word.starts_with('[') {
-            closer = Some("]");
-        } else if word.starts_with('(') {
-            closer = Some(")");
+        if closers.is_empty() && !word.starts_with(['[', '(']) {
+            continue;
         }
-        if closer.is_some_and(|end| token.ends_with(end)) {
-            closer = None;
+        if !FIELD.is_match(word) {
+            closers.clear();
+            continue;
+        }
+        // Stop at the wrapper's closing delimiter, even before a suffix.
+        for ch in word.chars() {
+            match ch {
+                '[' => closers.push(']'),
+                '(' => closers.push(')'),
+                _ if closers.last() == Some(&ch) => {
+                    closers.pop();
+                    if closers.is_empty() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -2582,6 +2601,26 @@ mod tests {
             "(status=)",
         ] {
             assert!(!is_must_keep(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn field_closers_stop_at_the_matching_delimiter() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        for (field, expected) in [
+            ("[status=active]/worker ];", "[status=active]/worker"),
+            ("(status=active)/worker )", "(status=active)/worker"),
+            ("[status=items[0] ];", "[status=items[0] ];"),
+        ] {
+            let (words, lines) = words_by_line(field);
+            let mut kept = BTreeSet::new();
+            add_must_keep_words(&mut kept, &words, &lines);
+            assert_eq!(
+                join_kept_words_by_line(&words, &lines, &kept),
+                expected,
+                "{field}"
+            );
         }
     }
 

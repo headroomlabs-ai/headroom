@@ -58,15 +58,18 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
 _FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
 _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
+_FIELD_RE = re.compile(
+    # A group may span words. For a word with an opening bracket, a closing
+    # delimiter alone counts as a value only inside a complete wrapper.
+    rf"^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
+    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*)$"
+)
 _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038
     # Require a digit in bare hex IDs so ordinary words such as "defaced" can drop.
     r"|\b(?=[0-9a-fA-F]{7,64}\b)[a-fA-F]*[0-9][0-9a-fA-F]*\b"
     r"|\b_?[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
-    # A group may span words. For a word with an opening bracket, a closing
-    # delimiter alone counts as a value only inside a complete wrapper.
-    rf"|^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
-    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*)$"
+    rf"|{_FIELD_RE.pattern}"
     r"|(?<![\w.])\d+(?:\.\d+)?(?![\w.])"  # standalone numbers: 42, 3.14
     r"|[A-Z_]{2,}"  # ALLCAPS: SIGILL, HTTP, EOF, ERROR
     r"|[a-z_][a-z0-9_]*\.[a-z0-9_]+"  # dotted.paths: libsystem_kernel.dylib
@@ -150,22 +153,29 @@ def _add_kompress_must_keep_words(
     """Add semantically fragile words that should never be model-dropped."""
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
-    closer = ""
+    closers: list[str] = []
     for i, word in enumerate(chunk_words):
         if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
-            closer = ""
-        token = word.rstrip(".,;:!?")
-        protected = _KOMPRESS_MUST_KEEP_RE.search(word)
-        if protected or (closer and token == closer):
+            closers.clear()
+        if closers and word.rstrip(".,;:!?") == closers[-1]:
             kept_ids.add(i + chunk_start)
-        if not protected or "=" not in word:
-            closer = ""
-        elif word.startswith("["):
-            closer = "]"
-        elif word.startswith("("):
-            closer = ")"
-        if closer and token.endswith(closer):
-            closer = ""
+            closers.pop()
+            continue
+        if _KOMPRESS_MUST_KEEP_RE.search(word):
+            kept_ids.add(i + chunk_start)
+        if not closers and not word.startswith(("[", "(")):
+            continue
+        if not _FIELD_RE.fullmatch(word):
+            closers.clear()
+            continue
+        # Stop at the wrapper's closing delimiter, even before a suffix.
+        for char in word:
+            if char in "[(":
+                closers.append("]" if char == "[" else ")")
+            elif closers and char == closers[-1]:
+                closers.pop()
+                if not closers:
+                    break
 
 
 _TABULAR_ROW_SPLIT_RE = re.compile(r"\s{2,}")

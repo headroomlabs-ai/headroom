@@ -196,6 +196,17 @@ class TestMustKeepEnvVar:
 
 
 class TestMustKeepCompression:
+    def test_field_closers_stop_at_the_matching_delimiter(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        for field, closer in [("[status=active]/worker", "];"), ("(status=active)/worker", ")")]:
+            kept = set()
+            kc._add_kompress_must_keep_words(kept, [field, closer], 0)
+            assert kept == {0}
+
+        kept = set()
+        kc._add_kompress_must_keep_words(kept, ["[status=items[0]", "];"], 0)
+        assert kept == {0, 1}
+
     def test_field_closers_stay_on_their_source_line(self, monkeypatch):
         _install_fake_kompress(monkeypatch)
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
