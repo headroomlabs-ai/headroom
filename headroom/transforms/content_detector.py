@@ -84,6 +84,7 @@ _DIFF_HEADER_PATTERN = re.compile(
 
 _DIFF_CHANGE_PATTERN = re.compile(r"^[+-][^+-]")
 
+_AMBIGUOUS_SHEBANG_WORD = re.compile(r"""['"\\$\v\f\r]""")
 _SHELLS = {"bash", "sh", "dash", "ksh", "zsh"}
 
 
@@ -120,8 +121,9 @@ def _split_env_string(args: str) -> list[str] | None:
 def _has_shell_shebang(line: str) -> bool:
     if not line.startswith("#!"):
         return False
-    parts = line[2:].split(maxsplit=1)
-    if not parts:
+    # Only spaces and tabs separate the interpreter from its arguments.
+    parts = re.split(r"[ \t]+", line[2:].lstrip(" \t"), maxsplit=1)
+    if _AMBIGUOUS_SHEBANG_WORD.search(parts[0]):
         return False
     program = parts[0].rsplit("/", 1)[-1]
     if program != "env":
@@ -137,7 +139,9 @@ def _has_shell_shebang(line: str) -> bool:
         if words is None:
             return False
     else:
-        words = args.split()
+        if _AMBIGUOUS_SHEBANG_WORD.search(args):
+            return False
+        words = re.split(r"[ \t]+", args)
     tokens = iter(words)
     options = True
     for word in tokens:

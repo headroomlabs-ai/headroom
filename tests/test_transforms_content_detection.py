@@ -51,6 +51,15 @@ def test_shell_shebang_identifies_short_scripts() -> None:
         assert result.metadata["language"] == "bash"
 
 
+def test_plain_shebang_separators() -> None:
+    for program in ("/bin/bash", "/usr/bin/env bash"):
+        for separator in ("\x0b", "\x0c", "\r"):
+            script = f"#!{program}{separator}-e\ncd build\nexec make all"
+            assert detect_content_type(script).content_type == ContentType.PLAIN_TEXT
+        script = f"#!{program}\t-e\ncd build\nexec make all"
+        assert detect_content_type(script).metadata["language"] == "bash"
+
+
 def test_shell_shebang_with_crlf() -> None:
     result = detect_content_type("#!/usr/bin/env -S bash -e\r\ncd build\r\nexec make all\r\n")
     assert result.content_type == ContentType.SOURCE_CODE
