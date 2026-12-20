@@ -724,8 +724,11 @@ const MUST_KEEP_WORDS: &[&str] = &[
     "xor",
 ];
 
+const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+static FIELD_CONTINUATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    let prefix = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+    let prefix = FIELD_PREFIX;
     let field = format!(r"{prefix}[^=\s]+");
     let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
     // The closing bracket of a multi-field group may be on a later word.
@@ -890,13 +893,24 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         if closers.is_empty() && !word.starts_with(['[', '(']) {
             continue;
         }
-        if !FIELD.is_match(word) {
+        // A retained URL can contain more equals signs in its query.
+        let continuation =
+            !closers.is_empty() && kept_ids.contains(&i) && FIELD_CONTINUATION.is_match(word);
+        if !continuation && !FIELD.is_match(word) {
             closers.clear();
             continue;
         }
         // Stop at the wrapper's closing delimiter, even before a suffix.
-        for ch in word.chars() {
+        let mut quote = None;
+        let mut chars = word.chars();
+        while let Some(ch) = chars.next() {
             match ch {
+                '\\' => {
+                    chars.next();
+                }
+                _ if quote == Some(ch) => quote = None,
+                _ if quote.is_some() => {}
+                '"' | '\'' => quote = Some(ch),
                 '[' => closers.push(']'),
                 '(' => closers.push(')'),
                 _ if closers.last() == Some(&ch) => {
@@ -2612,6 +2626,26 @@ mod tests {
             ("[status=active]/worker ];", "[status=active]/worker"),
             ("(status=active)/worker )", "(status=active)/worker"),
             ("[status=items[0] ];", "[status=items[0] ];"),
+            (
+                "[status=active url=/api?mode=full ]",
+                "[status=active url=/api?mode=full ]",
+            ),
+            (
+                "[pattern=\"]\" status=active ]",
+                "[pattern=\"]\" status=active ]",
+            ),
+            (
+                "(pattern=\"[\" status=active )",
+                "(pattern=\"[\" status=active )",
+            ),
+            (
+                "[pattern=']' status=active ]",
+                "[pattern=']' status=active ]",
+            ),
+            (
+                "[pattern=\"a\\\"]\" status=active ]",
+                "[pattern=\"a\\\"]\" status=active ]",
+            ),
         ] {
             let (words, lines) = words_by_line(field);
             let mut kept = BTreeSet::new();

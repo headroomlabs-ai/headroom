@@ -58,6 +58,7 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
 _FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
 _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
+_FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
     # delimiter alone counts as a value only inside a complete wrapper.
@@ -165,12 +166,26 @@ def _add_kompress_must_keep_words(
             kept_ids.add(i + chunk_start)
         if not closers and not word.startswith(("[", "(")):
             continue
-        if not _FIELD_RE.fullmatch(word):
+        # A retained URL can contain more equals signs in its query.
+        if not _FIELD_RE.fullmatch(word) and not (
+            closers and i + chunk_start in kept_ids and _FIELD_CONTINUATION.fullmatch(word)
+        ):
             closers.clear()
             continue
         # Stop at the wrapper's closing delimiter, even before a suffix.
+        quote = ""
+        escaped = False
         for char in word:
-            if char in "[(":
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif quote:
+                if char == quote:
+                    quote = ""
+            elif char in "\"'":
+                quote = char
+            elif char in "[(":
                 closers.append("]" if char == "[" else ")")
             elif closers and char == closers[-1]:
                 closers.pop()

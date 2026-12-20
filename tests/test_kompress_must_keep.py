@@ -196,6 +196,20 @@ class TestMustKeepEnvVar:
 
 
 class TestMustKeepCompression:
+    def test_field_group_values_preserve_closers(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        for group in [
+            "[status=active url=/api?mode=full ]",
+            '[pattern="]" status=active ]',
+            '(pattern="[" status=active )',
+            "[pattern=']' status=active ]",
+            '[pattern="a\\"]" status=active ]',
+        ]:
+            kept = set()
+            words = group.split()
+            kc._add_kompress_must_keep_words(kept, words, 0)
+            assert kept == set(range(len(words))), group
+
     def test_field_closers_stop_at_the_matching_delimiter(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
         for field, closer in [("[status=active]/worker", "];"), ("(status=active)/worker", ")")]:
