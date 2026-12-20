@@ -196,6 +196,17 @@ class TestMustKeepEnvVar:
 
 
 class TestMustKeepCompression:
+    def test_field_closers_stay_on_their_source_line(self, monkeypatch):
+        _install_fake_kompress(monkeypatch)
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        compressor = KompressCompressor(KompressConfig(enable_ccr=False, min_input_words=10))
+        monkeypatch.setattr(compressor, "_should_batch_single_content", lambda *a, **k: False)
+        monkeypatch.setattr(compressor, "_should_use_sequential_fallback", lambda: False)
+        text = "alpha beta gamma [status=active reason=timeout ] (job=done ) [key=value\n] tail"
+        expected = "alpha [status=active reason=timeout ] (job=done ) [key=value"
+        assert compressor.compress(text).compressed == expected
+        assert compressor.compress_batch([text], batch_size=8)[0].compressed == expected
+
     def test_compress_keeps_must_keep_word_when_model_drops_it(self, monkeypatch):
         _install_fake_kompress(monkeypatch)
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)

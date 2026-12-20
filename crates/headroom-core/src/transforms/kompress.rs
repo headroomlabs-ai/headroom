@@ -864,15 +864,30 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
-/// Add the must-keep words of a chunk (global indices) to `kept_ids`, unless
-/// [`must_keep_enabled`] is off.
-fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, chunk_words: &[&str], chunk_start: usize) {
+/// Apply retention after scoring so a field group can span chunks on one line.
+fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids: &[usize]) {
     if !must_keep_enabled() {
         return;
     }
-    for (i, w) in chunk_words.iter().enumerate() {
-        if is_must_keep(w) {
-            kept_ids.insert(chunk_start + i);
+    let mut closer = None;
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 && line_ids[i] != line_ids[i - 1] {
+            closer = None;
+        }
+        let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let protected = is_must_keep(word);
+        if protected || closer == Some(token) {
+            kept_ids.insert(i);
+        }
+        if !protected || !word.contains('=') {
+            closer = None;
+        } else if word.starts_with('[') {
+            closer = Some("]");
+        } else if word.starts_with('(') {
+            closer = Some(")");
+        }
+        if closer.is_some_and(|end| token.ends_with(end)) {
+            closer = None;
         }
     }
 }
@@ -1406,9 +1421,10 @@ fn compress_words(
             options.target_ratio,
             &mut kept_ids,
         );
-        add_must_keep_words(&mut kept_ids, &chunk_words[..scored], chunk_start);
         chunk_start += scored;
     }
+
+    add_must_keep_words(&mut kept_ids, &words, &line_ids);
 
     // Tabular rows stay whole, so a column is never dropped in one row and
     // kept in the next.
@@ -2567,6 +2583,19 @@ mod tests {
         ] {
             assert!(!is_must_keep(word), "{word}");
         }
+    }
+
+    #[test]
+    fn field_closers_stay_on_their_source_line() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        let text =
+            "alpha beta gamma [status=active reason=timeout ] (job=done ) [key=value\n] tail";
+        let result = compress_with_fake(|_| false, text);
+        assert_eq!(
+            result.compressed,
+            "[status=active reason=timeout ] (job=done ) [key=value"
+        );
     }
 
     #[test]

@@ -145,13 +145,27 @@ def _add_kompress_must_keep_words(
     kept_ids: set[int],
     chunk_words: list[str],
     chunk_start: int,
+    line_ids: list[int] | None = None,
 ) -> None:
     """Add semantically fragile words that should never be model-dropped."""
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
-    for word_idx, word in enumerate(chunk_words):
-        if _KOMPRESS_MUST_KEEP_RE.search(word):
-            kept_ids.add(word_idx + chunk_start)
+    closer = ""
+    for i, word in enumerate(chunk_words):
+        if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
+            closer = ""
+        token = word.rstrip(".,;:!?")
+        protected = _KOMPRESS_MUST_KEEP_RE.search(word)
+        if protected or (closer and token == closer):
+            kept_ids.add(i + chunk_start)
+        if not protected or "=" not in word:
+            closer = ""
+        elif word.startswith("["):
+            closer = "]"
+        elif word.startswith("("):
+            closer = ")"
+        if closer and token.endswith(closer):
+            closer = ""
 
 
 _TABULAR_ROW_SPLIT_RE = re.compile(r"\s{2,}")
@@ -2611,12 +2625,10 @@ class KompressCompressor(Transform):
                         if bool(mask_list[idx]):
                             kept_ids.add(wid + chunk_start)
 
-                # Hard override: always keep must-keep tokens regardless of model score.
-                # Numbers, error names, paths, and flags carry meaning agents cannot
-                # reconstruct from context. Disable via HEADROOM_KOMPRESS_MUST_KEEP=0.
-                _add_kompress_must_keep_words(kept_ids, chunk_words[:scored], chunk_start)
                 chunk_start += scored
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids:
                     kept_ids.add(i)
@@ -3049,10 +3061,6 @@ class KompressCompressor(Transform):
                             if score > self.config.score_threshold:
                                 kept_ids_per_text[text_idx].add(wid + chunk_start)
 
-                    _add_kompress_must_keep_words(
-                        kept_ids_per_text[text_idx], chunk_words, chunk_start
-                    )
-
             except Exception as e:
                 logger.warning(
                     "Kompress batch forward pass failed: %s — passthrough affected texts", e
@@ -3073,6 +3081,8 @@ class KompressCompressor(Transform):
             line_ids = line_id_lists[text_idx]
             n_words = len(words)
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids_list[text_idx]:
                     kept_ids.add(i)
