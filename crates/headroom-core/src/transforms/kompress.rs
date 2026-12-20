@@ -732,6 +732,19 @@ const MUST_KEEP_WORDS: &[&str] = &[
 /// `regex` crate lacks; each branch is the search-equivalent of its
 /// alternative, with Python's Unicode `\w`, `\d` and `\b`.
 fn is_must_keep(word: &str) -> bool {
+    static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|^[a-zA-Z_][a-zA-Z0-9_]*=[^=\s]+$").unwrap()
+    });
+    static HEX_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{7,64}\b").unwrap());
+    // Require a digit to avoid pinning ordinary words such as "defaced".
+    if IDENTIFIER.is_match(word)
+        || HEX_ID
+            .find_iter(word)
+            .any(|m| m.as_str().bytes().any(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)?").expect("valid regex"));
     let c: Vec<char> = word.chars().collect();
@@ -2502,6 +2515,22 @@ mod tests {
         std::env::set_var("HEADROOM_KOMPRESS_MUST_KEEP", "0");
         assert!(tabular_protected_line_ids(table).is_empty());
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+    }
+
+    #[test]
+    fn identifiers_survive_low_scores() {
+        for word in [
+            "ab3dff582d24",
+            "(a123def)",
+            "test_rejects_mismatch",
+            "cache_key",
+            "job=done",
+        ] {
+            assert!(is_must_keep(word), "{word}");
+        }
+        for word in ["defaced", "a123de", "plain", "a==b"] {
+            assert!(!is_must_keep(word), "{word}");
+        }
     }
 
     #[test]
