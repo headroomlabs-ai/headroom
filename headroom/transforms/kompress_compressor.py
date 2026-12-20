@@ -58,7 +58,9 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
 _FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
 _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
-_WINDOWS_FIELD_PATH = re.compile(r"=(?:[A-Za-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\")
+_WINDOWS_FIELD_PATH = re.compile(
+    r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
+)
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing

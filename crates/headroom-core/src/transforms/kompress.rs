@@ -725,8 +725,9 @@ const MUST_KEEP_WORDS: &[&str] = &[
 ];
 
 const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
-static WINDOWS_FIELD_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"=(?:[A-Za-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap());
+static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
+});
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -2638,6 +2639,26 @@ mod tests {
             (
                 r"[path=..\logs\[archive] status=ready ]",
                 r"[path=..\logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=logs\[archive] status=ready ]",
+                r"[path=logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=\[archive] status=ready ]",
+                r"[path=\[archive] status=ready ]",
+            ),
+            (
+                r"[path=C:logs\[archive] status=ready ]",
+                r"[path=C:logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=\\server\[share] status=ready ]",
+                r"[path=\\server\[share] status=ready ]",
+            ),
+            (
+                r"[pattern=logs\] status=ready ]",
+                r"[pattern=logs\] status=ready ]",
             ),
             (
                 r"[path=C:\logs\[archive] status=ready ]",
