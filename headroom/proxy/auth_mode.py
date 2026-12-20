@@ -30,6 +30,7 @@ from headroom.proxy.auth_policy import (
     AuthSignals,
     classify_auth_signals,
     classify_client_signals,
+    credential_kind,
     should_stamp_codex_client_signals,
 )
 
@@ -84,6 +85,11 @@ def _auth_signals(headers: Mapping[str, Any] | Any) -> AuthSignals:
         x_goog_api_key=_header_get(headers, "x-goog-api-key"),
         x_client=_header_get(headers, "x-client"),
     )
+
+
+def classify_credential(headers: Mapping[str, Any] | Any) -> str:
+    """The request's credential kind; see :func:`headroom.proxy.auth_policy.credential_kind`."""
+    return credential_kind(_auth_signals(headers))
 
 
 def classify_auth_mode(headers: Mapping[str, Any] | Any) -> AuthMode:
@@ -190,6 +196,7 @@ __all__ = [
     "CODEX_RESPONSES_PATH",
     "SUBSCRIPTION_UA_PREFIXES",
     "classify_auth_mode",
+    "classify_credential",
     "classify_client",
     "should_stamp_codex_client",
     "supports_mid_turn_coalescing",

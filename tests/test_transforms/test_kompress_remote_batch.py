@@ -228,3 +228,37 @@ def test_a_later_group_cannot_outlast_the_active_budget(monkeypatch):
     batch.submit(Client(), "text", 0.3, 1.0)
 
     assert sent == [pytest.approx(0.6)]
+
+
+def test_a_completion_after_the_budget_snapshot_still_shortens_the_next_post(monkeypatch):
+    # B saw 1.0 s left while A was running. A then finishes at t=0.65 and is
+    # billed 0.65 s before B starts its timer, so B's POST gets the 0.35 s that
+    # is left, not a fresh 1.0 s from its own start.
+    from types import SimpleNamespace
+
+    now = [0.0]
+    monkeypatch.setattr(kompress_remote, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sent = []
+    billed = [0.0]
+
+    class Client:
+        def _target(self, payload):
+            return "https://example.test/compress"
+
+        def _post_within(self, payload, left):
+            sent.append(left)
+            return {"compressed": "x"}
+
+    def charge(elapsed, seconds_per_token):
+        billed[0] += elapsed
+
+    batch = RemoteKompressBatch(1, 2, budget_left=lambda: 1.0 - billed[0])
+    batch.start_timer(100)  # A
+    cap = 1.0 - billed[0]  # B's snapshot at t=0.3
+    now[0] = 0.65
+    batch.stop_timer(charge)  # A completes
+    batch.start_timer(100)  # B
+    batch.submit(Client(), "text", 0.3, cap)
+
+    assert billed == [pytest.approx(0.65)]
+    assert sent == [pytest.approx(0.35)]
