@@ -59,7 +59,7 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 _FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
 _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
 _WINDOWS_FIELD_PATH = re.compile(
-    r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
+    r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
 )
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(

@@ -726,7 +726,7 @@ const MUST_KEEP_WORDS: &[&str] = &[
 
 const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
 static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
+    Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
 });
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
@@ -2647,6 +2647,14 @@ mod tests {
             (
                 r"[path=\[archive] status=ready ]",
                 r"[path=\[archive] status=ready ]",
+            ),
+            (
+                r"[path=/tmp/report\] status=ready ]",
+                r"[path=/tmp/report\] status=ready ]",
+            ),
+            (
+                r"(file=./report\) status=ready )",
+                r"(file=./report\) status=ready )",
             ),
             (
                 r"[path=C:logs\[archive] status=ready ]",

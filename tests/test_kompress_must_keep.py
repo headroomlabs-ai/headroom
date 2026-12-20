@@ -205,6 +205,8 @@ class TestMustKeepCompression:
             r"[path=..\logs\[archive] status=ready ]",
             r"[path=logs\[archive] status=ready ]",
             r"[path=\[archive] status=ready ]",
+            r"[path=/tmp/report\] status=ready ]",
+            r"(file=./report\) status=ready )",
             r"[path=C:logs\[archive] status=ready ]",
             r"[path=\\server\[share] status=ready ]",
             r"[pattern=logs\] status=ready ]",
