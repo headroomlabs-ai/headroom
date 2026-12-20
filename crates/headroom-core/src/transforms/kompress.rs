@@ -942,8 +942,9 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 '"' | '\'' => quote = Some(ch),
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
-                ']' | ')' => {
-                    close_field_group(&mut closers, ch);
+                // Only a standalone delimiter can skip an ambiguous inner group.
+                _ if closers.last().is_some_and(|&(end, _)| end == ch) => {
+                    closers.pop();
                     if closers.is_empty() {
                         break;
                     }
@@ -2652,6 +2653,14 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            (
+                "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
+                "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
+            ),
+            (
+                "(status=active [region=west detail=] file=/tmp/report)draft.log ] )",
+                "(status=active [region=west detail=] file=/tmp/report)draft.log ] )",
+            ),
             (
                 "[status=active (region=west detail=) reason=timeout ]",
                 "[status=active (region=west detail=) reason=timeout ]",

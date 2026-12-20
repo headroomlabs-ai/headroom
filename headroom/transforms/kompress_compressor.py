@@ -211,8 +211,9 @@ def _add_kompress_must_keep_words(
                 quote = char
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
-            elif char in "])":
-                _close_field_group(closers, char)
+            # Only a standalone delimiter can skip an ambiguous inner group.
+            elif closers and char == closers[-1][0]:
+                closers.pop()
                 if not closers:
                     break
 
