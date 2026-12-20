@@ -32,10 +32,13 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
+import pytest
+
 from headroom.proxy.conversation_savings import ConversationSavings
-from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+from headroom.proxy.handlers.openai import _WS_MALFORMED_LANE, _WsFrame, _WsTurnMeasures
 
 _SCHEDULES = 8_000
+_MALFORMED = "not valid!"
 
 
 @dataclass
@@ -44,6 +47,7 @@ class _Spec:
     total: int
     end: str  # complete | incomplete | reject | error
     kind: str = "keyed"  # keyed | unchanged | unkeyed
+    lane: str | None = None  # stream_id; _MALFORMED: one upstream refuses
     resolved_at: int = -1  # step at which the frame was resolved
     booked: bool = False
 
@@ -81,7 +85,9 @@ def _phase(
         for i in range(first, sent):
             if i in done:
                 continue
-            oldest_unbound = all(j in made for j in range(first, i))
+            oldest_unbound = all(
+                j in made for j in range(first, i) if specs[j].lane == specs[i].lane
+            )
             if i not in made and oldest_unbound:
                 options.append(("reject" if specs[i].end == "reject" else "created", i))
             elif i in made and specs[i].end != "reject":
@@ -99,7 +105,9 @@ def _phase(
     return steps
 
 
-def _schedule(rng: random.Random) -> tuple[list[_Spec], dict[str, int], list[tuple[str, int]]]:
+def _schedule(
+    rng: random.Random, lanes: random.Random | None = None
+) -> tuple[list[_Spec], dict[str, int], list[tuple[str, int]]]:
     convs = ["a", "b", "c"][: rng.randint(1, 3)]
     n = rng.randint(2, 5)
     specs = [
@@ -114,6 +122,10 @@ def _schedule(rng: random.Random) -> tuple[list[_Spec], dict[str, int], list[tup
     for spec in specs:
         if spec.kind != "keyed":
             spec.conv = None
+        if lanes is not None:
+            spec.lane = lanes.choice([None, "x", "y", "z", _MALFORMED])
+            if spec.lane == _MALFORMED:
+                spec.end = "reject"  # upstream refuses it: no response is ever created
     start = {c: rng.choice([0, 0, 2_048]) for c in convs}
     cut = rng.randint(1, n - 1) if rng.random() < 0.3 else n  # a reconnect splits here
     steps = _phase(rng, specs[:cut], 0, close=cut < n)
@@ -153,22 +165,26 @@ def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]
             run.closes.append(step)
             continue
         spec, rid = specs[i], f"r{i}"
+        lane = spec.lane
         if op == "send":
-            turns.sent(_frame(spec))
+            turns.sent(_frame(spec), _WS_MALFORMED_LANE if lane == _MALFORMED else lane)
         elif op == "created":
-            turns.created(rid)
+            turns.created(rid, lane)
         elif op == "reject":
-            turns.errored(None)
+            if lane == _MALFORMED:  # upstream names no lane for a stream_id it refuses
+                turns.errored(None, None, "invalid_stream_id")
+            else:
+                turns.errored(None, lane)
             spec.resolved_at = step
         elif spec.end == "error":
-            turns.errored(rid)
-            turns.ended(rid, completed=False)  # its late terminal event
+            turns.errored(rid, lane)
+            turns.ended(rid, completed=False, lane=lane)  # its late terminal event
             spec.resolved_at = step
         elif spec.end == "incomplete":
-            turns.ended(rid, completed=False)
+            turns.ended(rid, completed=False, lane=lane)
             spec.resolved_at = step
         else:
-            turns.ended(rid, completed=True)
+            turns.ended(rid, completed=True, lane=lane)
             spec.resolved_at = step
             booking = turns.take_completed()
             assert booking is not None
@@ -278,15 +294,19 @@ def _sequential(rng: random.Random) -> list[str] | None:
     return None
 
 
-def test_no_ordering_loses_or_repeats_a_removal() -> None:
-    rng = random.Random(4815)
+@pytest.mark.parametrize("seed", [4815, 4817], ids=["one-lane", "stream-id-lanes"])
+def test_no_ordering_loses_or_repeats_a_removal(seed: int) -> None:
+    """One lane, or frames spread over the default lane, three named lanes and
+    a malformed stream_id, whose events interleave across lanes."""
+    rng = random.Random(seed)
+    lanes = random.Random(seed + 1) if seed == 4817 else None
     bad: list[str] = []
     for n in range(_SCHEDULES):
-        specs, start, steps = _schedule(rng)
+        specs, start, steps = _schedule(rng, lanes)
         problem = _check(specs, start, steps)
         if problem:
             bad.append(
-                f"#{n} {problem} {[(s.conv, s.total, s.end, s.kind) for s in specs]} {start} {steps}"
+                f"#{n} {problem} {[(s.conv, s.total, s.end, s.kind, s.lane) for s in specs]} {start} {steps}"
             )
     assert not bad, f"{len(bad)} of {_SCHEDULES} schedules: {bad[:3]}"
 

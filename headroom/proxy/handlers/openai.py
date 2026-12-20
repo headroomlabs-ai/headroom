@@ -2263,6 +2263,8 @@ class _WsFrame:
     seq: int = 0
     response_id: str | None = None
     failed: bool = False
+    # The stream_id lane it was sent on (None: the default lane).
+    lane: str | None = None
 
     def absorb(self, other: _WsFrame) -> None:
         """Take ``other``'s savings (never its running total)."""
@@ -2278,14 +2280,18 @@ class _WsTurnMeasures:
     its own response, so a turn's record books that frame's savings and
     running total, never those of a frame still awaiting its response.
 
-    ``response.created`` binds the oldest frame without a response to the
-    response id; a terminal event ends the frame bound to its id, whatever
-    else is outstanding. Until an upstream has sent ``response.created`` it
-    is taken not to (fallback): terminal events end the oldest frame, in send
-    order. A standalone ``error`` rejects the oldest frame without a response,
-    which no later event will name, so it is retired; with every outstanding
-    frame bound, it fails the oldest response in progress that has not failed
-    yet, which stays outstanding so its terminal event can still follow.
+    Upstream runs each ``stream_id`` lane first-in, first-out while different
+    lanes interleave, so ``response.created`` binds the oldest frame without a
+    response *on its event's lane* to the response id; a terminal event ends
+    the frame bound to its id, whatever else is outstanding. Until an upstream
+    has sent ``response.created`` it is taken not to (fallback): terminal
+    events end the oldest frame on their lane, in send order. A standalone
+    ``error`` rejects the oldest frame without a response on its lane, which
+    no later event will name, so it is retired; with every frame there bound,
+    it fails the oldest response in progress on that lane that has not failed
+    yet, which stays outstanding so its terminal event can still follow. An
+    ``invalid_stream_id`` error names no lane: it rejects the oldest frame
+    sent with a malformed ``stream_id`` (``_WS_MALFORMED_LANE``).
 
     A frame that does not complete with usage is deferred: its savings ride
     with the next completion with usage on the connection.
@@ -2377,31 +2383,32 @@ class _WsTurnMeasures:
     def _bound(self, response_id: str | None) -> _WsFrame | None:
         return next((f for f in self._frames if response_id and f.response_id == response_id), None)
 
-    def _oldest_unbound(self) -> _WsFrame | None:
-        return next((f for f in self._frames if f.response_id is None), None)
+    def _oldest_unbound(self, lane: str | None) -> _WsFrame | None:
+        return next((f for f in self._frames if f.response_id is None and f.lane == lane), None)
 
-    def sent(self, frame: _WsFrame) -> None:
-        """A ``response.create`` went upstream."""
+    def sent(self, frame: _WsFrame, lane: str | None = None) -> None:
+        """A ``response.create`` went upstream on ``lane`` (``_ws_create_lane``)."""
         self._sent += 1
         frame.seq = self._sent
+        frame.lane = lane
         if frame.conversation is not None:
             ledger = self._ledger or get_conversation_savings()
             frame.floor = ledger.credit(frame.conversation[0])
         self._frames.append(frame)
 
-    def created(self, response_id: str | None) -> None:
-        frame = self._oldest_unbound()
+    def created(self, response_id: str | None, lane: str | None = None) -> None:
+        frame = self._oldest_unbound(lane)
         if frame is not None and response_id:
             frame.response_id = response_id
             self._named = True
 
-    def ended(self, response_id: str | None, *, completed: bool) -> None:
+    def ended(self, response_id: str | None, *, completed: bool, lane: str | None = None) -> None:
         """``response.completed`` (``completed``: with usage), ``.failed`` or
         ``.incomplete``. An id no frame is bound to ends nothing, except in
-        the fallback, where it ends the oldest frame."""
+        the fallback, where it ends the oldest frame on ``lane``."""
         frame = self._bound(response_id)
         if frame is None and not self._named:
-            frame = self._oldest_unbound()
+            frame = self._oldest_unbound(lane)
         if frame is None:
             return
         self._frames.remove(frame)
@@ -2415,14 +2422,18 @@ class _WsTurnMeasures:
             self._defer(self._completed)
         self._completed = frame
 
-    def errored(self, response_id: str | None) -> None:
+    def errored(
+        self, response_id: str | None, lane: str | None = None, code: str | None = None
+    ) -> None:
+        if lane is None and code == "invalid_stream_id":
+            lane = _WS_MALFORMED_LANE  # upstream cannot name the lane it refused
         frame = self._bound(response_id)
         if frame is None:
-            frame = self._oldest_unbound()
+            frame = self._oldest_unbound(lane)
             if frame is not None:
                 self._frames.remove(frame)
             else:
-                frame = next((f for f in self._frames if not f.failed), None)
+                frame = next((f for f in self._frames if not f.failed and f.lane == lane), None)
         if frame is not None:
             frame.failed = True
             self._end(frame)
@@ -10332,7 +10343,7 @@ class OpenAIHandlerMixin:
                         self._notify_ws_upstream_observers(upstream_url, upstream_headers, payload)
 
                     if first_frame_is_create:
-                        ws_measures.sent(_ws_frame())
+                        ws_measures.sent(_ws_frame(), _ws_create_lane(body))
                     await _send_upstream(_strip_codex_lite_metadata(first_msg_raw))
 
                     # Unit 3: flag the upstream side flips on seeing
@@ -10845,7 +10856,9 @@ class OpenAIHandlerMixin:
                                     },
                                 )
                                 if ws_last_client_frame_type == "response.create":
-                                    ws_measures.sent(_ws_frame())
+                                    ws_measures.sent(
+                                        _ws_frame(), _ws_create_lane(_inbound_frame_body)
+                                    )
                                 await _send_upstream(_strip_codex_lite_metadata(msg))
                         except asyncio.CancelledError:
                             # Explicit cancel from the outer
@@ -11246,7 +11259,7 @@ class OpenAIHandlerMixin:
                                     else None
                                 )
                                 if event_type == "response.created":
-                                    ws_measures.created(response_id)
+                                    ws_measures.created(response_id, _ws_lane(event))
                                 elif event_type in {
                                     "response.completed",
                                     "response.failed",
@@ -11256,9 +11269,17 @@ class OpenAIHandlerMixin:
                                         response_id,
                                         completed=event_type == "response.completed"
                                         and usage_input_tokens > 0,
+                                        lane=_ws_lane(event),
                                     )
                                 elif event_type == "error":
-                                    ws_measures.errored(response_id)
+                                    _ws_error = event.get("error")
+                                    ws_measures.errored(
+                                        response_id,
+                                        _ws_lane(event),
+                                        _ws_error.get("code")
+                                        if isinstance(_ws_error, dict)
+                                        else None,
+                                    )
 
                                 if event_type in {"response.failed", "response.incomplete"}:
                                     # No outcome is recorded for this turn, so
@@ -11431,7 +11452,8 @@ class OpenAIHandlerMixin:
                                 }
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
-                                ws_measures.sent(_WsFrame())  # Headroom's own frame
+                                # Headroom's own frame
+                                ws_measures.sent(_WsFrame(), _ws_create_lane(cont))
                                 # The continuation runs on the hidden response's
                                 # lane, so its terminal event must settle its own
                                 # turn, not a later client turn. It stages

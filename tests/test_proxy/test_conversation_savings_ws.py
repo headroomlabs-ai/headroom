@@ -505,6 +505,81 @@ async def test_two_standalone_errors_fail_two_responses(
     assert handler.metrics.tokens_saved_total == 5_120
 
 
+def _lane(event: str, stream_id: str) -> str:
+    """``event`` as upstream sends it on a stream_id lane."""
+    return json.dumps({**json.loads(event), "stream_id": stream_id})
+
+
+@pytest.mark.asyncio
+async def test_a_later_sent_lane_that_starts_first_books_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A planner create (1,024 removed) and a research create on another
+    stream_id lane (2,048 removed) go out back to back. Upstream runs the
+    lanes concurrently and research emits response.created and
+    response.completed before planner starts. Each lane's response.created
+    binds that lane's own create: research's row books 2,048 and planner's
+    1,024. Pairing by send order bound research's response to planner's frame
+    and booked 1,024 on research's usage, then 2,048 on planner's."""
+    planner = [_message("user", "Plan the rollout."), _message("user", _BIG)]
+    research = [_message("user", "Research the incident."), _message("user", _BIG)] * 2
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(planner, stream_id="planner"),
+            _create(research, stream_id="research"),
+        ],
+        [
+            [
+                _lane(_created(2), "research"),
+                _lane(_completed(2, 0, 3_000), "research"),
+            ],
+            [
+                _lane(_created(1), "planner"),
+                _lane(_completed(1, 0, 3_000), "planner"),
+            ],
+        ],
+        pipelined=frozenset({1}),
+    )
+
+    assert [e.get("saved", 0) for e in _rows(ledger)] == [2_048, 1_024]
+    assert handler.metrics.tokens_saved_total == 3_072
+
+
+@pytest.mark.parametrize(
+    ("error_lane", "error_code"),
+    [
+        pytest.param("research", None, id="error-names-the-lane"),
+        pytest.param(None, "invalid_stream_id", id="invalid_stream_id-names-no-lane"),
+    ],
+)
+def test_a_standalone_error_rejects_the_create_on_its_lane(
+    error_lane: str | None, error_code: str | None
+) -> None:
+    """Planner's create (100 removed, conversation a) goes out, then another
+    lane's (200 removed, conversation b; its stream_id malformed in the second
+    case). An error on that lane, or an ``invalid_stream_id`` error naming
+    none, rejects the second create and not the older planner one. Planner's
+    response then books its own 100: a keyed record books only its own
+    conversation, so the rejected create's 200 waits. Send-order pairing
+    retired planner's create and bound its response to the other: 200."""
+    from headroom.proxy.handlers.openai import _WS_MALFORMED_LANE, _WsFrame, _WsTurnMeasures
+
+    other = _WS_MALFORMED_LANE if error_code else "research"
+    turns = _WsTurnMeasures()
+    turns.sent(_WsFrame(saved=100, conversation=("a", 100)), "planner")
+    turns.sent(_WsFrame(saved=200, conversation=("b", 200)), other)
+    turns.errored(None, error_lane, error_code)
+    turns.created("r1", "planner")
+    turns.ended("r1", completed=True, lane="planner")
+    booking = turns.take_completed()
+
+    assert booking is not None
+    assert (booking.saved, booking.conversation) == (100, ("a", 100))
+
+
 # ── One conversation across sockets ────────────────────────────────────
 
 
