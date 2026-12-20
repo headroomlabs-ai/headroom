@@ -148,13 +148,20 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
-def _close_field_group(closers: list[tuple[str, bool]], end: str) -> bool:
+def _close_field_group(
+    closers: list[tuple[str, bool]], end: str, *, attached: bool = False
+) -> bool:
     # A lone delimiter value may have closed its group. Prefer a literal
     # value unless a later delimiter needs to close an outer group.
     for i in range(len(closers) - 1, -1, -1):
         expected, may_be_closed = closers[i]
         if end == expected:
-            del closers[i:]
+            # Across an ambiguous inner group, a suffix may belong to a
+            # filename. Let later standalone delimiters settle both groups.
+            if attached and i + 1 < len(closers):
+                closers[i] = (expected, True)
+            else:
+                del closers[i:]
             return True
         if not may_be_closed:
             break
@@ -214,18 +221,7 @@ def _add_kompress_must_keep_words(
                 closers.append(("]" if char == "[" else ")", False))
             elif char in "])":
                 if index >= suffix_start:
-                    # An explicit inner and outer pair leaves the suffix in the value.
-                    if (
-                        len(closers) >= 2
-                        and closers[-1][1]
-                        and char == closers[-2][0]
-                        and i + 2 < len(chunk_words)
-                        and (line_ids is None or line_ids[i] == line_ids[i + 2])
-                        and chunk_words[i + 1].rstrip(".,;:!?") == closers[-1][0]
-                        and chunk_words[i + 2].rstrip(".,;:!?") == char
-                    ):
-                        continue
-                    _close_field_group(closers, char)
+                    _close_field_group(closers, char, attached=True)
                 elif closers and char == closers[-1][0]:
                     closers.pop()
                 if not closers:

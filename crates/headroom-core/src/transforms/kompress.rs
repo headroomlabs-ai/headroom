@@ -873,10 +873,16 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
 
 // A lone delimiter value may have closed its group. Prefer a literal value
 // unless a later delimiter needs to close an outer group.
-fn close_field_group(closers: &mut Vec<(char, bool)>, end: char) -> bool {
+fn close_field_group(closers: &mut Vec<(char, bool)>, end: char, attached: bool) -> bool {
     for (i, &(expected, may_be_closed)) in closers.iter().enumerate().rev() {
         if end == expected {
-            closers.truncate(i);
+            // Across an ambiguous inner group, a suffix may belong to a
+            // filename. Let later standalone delimiters settle both groups.
+            if attached && i + 1 < closers.len() {
+                closers[i].1 = true;
+            } else {
+                closers.truncate(i);
+            }
             return true;
         }
         if !may_be_closed {
@@ -898,7 +904,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         }
         let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if matches!(token, "]" | ")")
-            && close_field_group(&mut closers, token.as_bytes()[0] as char)
+            && close_field_group(&mut closers, token.as_bytes()[0] as char, false)
         {
             kept_ids.insert(i);
             continue;
@@ -947,22 +953,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
                     if index >= suffix_start {
-                        // An explicit inner and outer pair leaves the suffix in the value.
-                        if let [.., (outer, _), (inner, true)] = closers.as_slice() {
-                            let punctuation = ['.', ',', ';', ':', '!', '?'];
-                            if ch == *outer
-                                && i + 2 < words.len()
-                                && line_ids[i] == line_ids[i + 2]
-                                && words[i + 1]
-                                    .trim_end_matches(punctuation)
-                                    .chars()
-                                    .eq([*inner])
-                                && words[i + 2].trim_end_matches(punctuation).chars().eq([ch])
-                            {
-                                continue;
-                            }
-                        }
-                        close_field_group(&mut closers, ch);
+                        close_field_group(&mut closers, ch, true);
                     } else if closers.last().is_some_and(|&(end, _)| end == ch) {
                         closers.pop();
                     }
@@ -2674,6 +2665,9 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            ("[status=active (region=west detail=) file=/tmp/report] state=ready ) ]", "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]"),
+            ("(status=active [region=west detail=] file=/tmp/report) state=ready ] )", "(status=active [region=west detail=] file=/tmp/report) state=ready ] )"),
+            ("[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]", "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]"),
             ("[status=active (region=west detail=) file=/tmp/report] ) ]", "[status=active (region=west detail=) file=/tmp/report] ) ]"),
             ("(status=active [region=west detail=] file=/tmp/report) ] )", "(status=active [region=west detail=] file=/tmp/report) ] )"),
             ("(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )", "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )"),

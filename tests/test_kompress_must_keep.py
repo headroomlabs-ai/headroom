@@ -199,6 +199,9 @@ class TestMustKeepCompression:
     def test_field_group_values_preserve_closers(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
         for group in [
+            "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]",
+            "(status=active [region=west detail=] file=/tmp/report) state=ready ] )",
+            "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]",
             "[status=active (region=west detail=) file=/tmp/report] ) ]",
             "(status=active [region=west detail=] file=/tmp/report) ] )",
             "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )",
