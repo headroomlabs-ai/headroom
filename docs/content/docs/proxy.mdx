@@ -493,6 +493,8 @@ curl http://localhost:8787/health
 
 Live session statistics plus durable `persistent_savings` totals. Stored at `~/.headroom/proxy_savings.json` (override with `HEADROOM_SAVINGS_PATH`).
 
+Dollar amounts use published list-price estimates. For Vertex or Bedrock models without an exact cloud pricing entry, the fallback may use the model maker's list rates, which can omit regional premiums. Account-specific discounts and charges are outside these estimates.
+
 ```bash
 curl http://localhost:8787/stats
 ```

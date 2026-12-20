@@ -33,6 +33,10 @@
 //! while its Bedrock form is present), nor models released after the
 //! snapshot. A miss falls back to the `llm-prices` crate, a dated,
 //! source-cited table; only a miss in both prices at $0 with a WARN.
+//! These are published list-price estimates. Without an exact cloud
+//! catalog entry, Vertex or Bedrock may use the model maker's list
+//! prices, which can omit regional premiums. Negotiated discounts and
+//! account-specific charges are outside the rate table.
 //!
 //! # Long-context tiers
 //!
@@ -354,7 +358,14 @@ pub fn lookup_card(model: &str) -> Option<PriceCard> {
 /// miss, `llm-prices` is asked for that provider's own price for the
 /// id (`qwen/qwen3.8-27b` bills differently on OpenRouter and Groq).
 pub fn lookup_card_on(model: &str, upstream: Option<llm_prices::Provider>) -> Option<PriceCard> {
-    let table = book();
+    lookup_card_with_table(book(), model, upstream)
+}
+
+fn lookup_card_with_table(
+    table: &HashMap<String, PriceCard>,
+    model: &str,
+    upstream: Option<llm_prices::Provider>,
+) -> Option<PriceCard> {
     // A system inference-profile ARN names the same profile as its bare
     // id, so it prices exactly like that id.
     let id = system_inference_profile_id(model).unwrap_or(model);
@@ -698,12 +709,18 @@ mod tests {
     /// instead of recording $0.
     #[test]
     fn vendored_miss_falls_back_to_llm_prices() {
-        assert!(book().get("claude-opus-4-8").is_none(), "fixture guard");
-        let p = lookup("claude-opus-4-8").expect("priced via llm-prices");
-        let row = llm_prices::lookup("claude-opus-4-8").unwrap();
+        let mut table = HashMap::new();
+        let model = "claude-opus-4-8";
+        let card = lookup_card_with_table(&table, model, None).expect("priced via llm-prices");
+        let p = card.base;
+        let row = llm_prices::lookup(model).unwrap();
         assert!((p.input - row.input.unwrap() / 1e6).abs() < 1e-15);
         assert!((p.output - row.output.unwrap() / 1e6).abs() < 1e-15);
         assert!(p.cache_read < p.input && p.cache_write > p.input);
+        let mut vendored = card;
+        vendored.base.input *= 2.0;
+        table.insert(model.to_owned(), vendored);
+        assert_eq!(lookup_card_with_table(&table, model, None), Some(vendored));
     }
 
     /// An unlisted colon variant keeps missing; llm-prices would strip
@@ -720,9 +737,15 @@ mod tests {
     fn regional_profile_keeps_its_rate_without_an_upstream_hint() {
         let id = "ca.anthropic.claude-sonnet-5-5";
         let arn = format!("arn:aws:bedrock:ca-central-1:123456789012:inference-profile/{id}");
-        let bedrock = lookup_card_on(id, Some(llm_prices::Provider::Bedrock)).unwrap();
+        let mut table = HashMap::new();
+        let bedrock =
+            lookup_card_with_table(&table, id, Some(llm_prices::Provider::Bedrock)).unwrap();
+        let mut base = bedrock;
+        base.base.input = 2e-6;
+        base.base.output = 10e-6;
+        table.insert(strip_geo_prefix(id).to_owned(), base);
         for name in [id, arn.as_str()] {
-            let card = lookup_card_on(name, None).expect("regional price");
+            let card = lookup_card_with_table(&table, name, None).expect("regional price");
             assert_eq!(card, bedrock);
             let cost = card.base.input * 1e6 + card.base.output * 1e5;
             assert!((cost - 3.30).abs() < 1e-12, "{name}: {cost}");
@@ -733,16 +756,21 @@ mod tests {
     fn system_inference_profile_arn_prices_like_its_id() {
         use llm_prices::Provider;
         // (region, profile id, USD per 1M input, output). `jp.` Opus 4.7's
-        // base id is vendored at $5/$25; the exact Bedrock alias wins.
+        // base id can be present at $5/$25; the exact Bedrock alias wins.
         for (region, id, input, output) in [
             ("us-east-1", "us.anthropic.claude-opus-4-8", 5.5, 27.5),
             ("ap-northeast-1", "jp.anthropic.claude-opus-4-7", 5.5, 27.5),
             ("ca-central-1", "ca.anthropic.claude-sonnet-5-5", 2.2, 11.0),
         ] {
             let arn = format!("arn:aws:bedrock:{region}:123456789012:inference-profile/{id}");
-            assert!(book().get(id).is_none(), "fixture guard: {id}");
-            let bare = lookup_card_on(id, Some(Provider::Bedrock)).expect("bare id priced");
-            let via_arn = lookup_card_on(&arn, Some(Provider::Bedrock)).expect("ARN priced");
+            let mut base = bedrock_catalog_card(id).unwrap();
+            base.base.input = input / 1.1e6;
+            base.base.output = output / 1.1e6;
+            let table = HashMap::from([(strip_geo_prefix(id).to_owned(), base)]);
+            let bare = lookup_card_with_table(&table, id, Some(Provider::Bedrock))
+                .expect("bare id priced");
+            let via_arn =
+                lookup_card_with_table(&table, &arn, Some(Provider::Bedrock)).expect("ARN priced");
             assert_eq!(bare, via_arn, "{id}");
             assert!(
                 (bare.base.input - input / 1e6).abs() < 1e-15
@@ -767,9 +795,13 @@ mod tests {
     fn llm_prices_fallback_uses_the_upstream_provider() {
         use llm_prices::Provider;
         let id = "qwen/qwen3.8-27b";
-        assert!(book().get(id).is_none(), "fixture guard");
-        let or = lookup_card_on(id, Some(Provider::OpenRouter)).unwrap().base;
-        let groq = lookup_card_on(id, Some(Provider::Groq)).unwrap().base;
+        let table = HashMap::new();
+        let or = lookup_card_with_table(&table, id, Some(Provider::OpenRouter))
+            .unwrap()
+            .base;
+        let groq = lookup_card_with_table(&table, id, Some(Provider::Groq))
+            .unwrap()
+            .base;
         assert!((or.input - 0.06e-6).abs() < 1e-15 && (or.output - 2.2e-6).abs() < 1e-15);
         assert!((groq.input - 0.8e-6).abs() < 1e-15 && (groq.output - 4.0e-6).abs() < 1e-15);
         assert_eq!(
