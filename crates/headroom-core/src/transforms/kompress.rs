@@ -882,13 +882,25 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             closers.clear();
         }
         let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if closers
-            .last()
-            .is_some_and(|&end| token.len() == 1 && token.starts_with(end))
-        {
-            kept_ids.insert(i);
-            closers.pop();
-            continue;
+        if matches!(token, "]" | ")") {
+            let end = token.as_bytes()[0] as char;
+            // In "detail=) ]" the outer ] confirms that ) closed the inner
+            // group. In "detail=) ) ]" the first ) remains the field value.
+            if let [.., outer, inner] = closers.as_slice() {
+                if end != *inner
+                    && end == *outer
+                    && words[i - 1]
+                        .split_once('=')
+                        .is_some_and(|(_, value)| value.len() == 1 && value.starts_with(*inner))
+                {
+                    closers.pop();
+                }
+            }
+            if closers.last() == Some(&end) {
+                kept_ids.insert(i);
+                closers.pop();
+                continue;
+            }
         }
         if is_must_keep(word) {
             kept_ids.insert(i);
@@ -908,8 +920,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             b'(' => closers.push(')'),
             _ => {}
         }
-        // A field must have a value. In delimiter=]] only the second ]
-        // can close the group.
+        // Prefer a literal first delimiter until the next word disambiguates it.
         let (_, value) = word.split_once('=').expect("field has an equals sign");
         let value = value.strip_prefix([']', ')']).unwrap_or(value);
         let windows_path = WINDOWS_FIELD_PATH.is_match(word);
@@ -2635,6 +2646,22 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            (
+                "[status=active (region=west detail=) ]",
+                "[status=active (region=west detail=) ]",
+            ),
+            (
+                "[status=active (region=west detail=) ) ]",
+                "[status=active (region=west detail=) ) ]",
+            ),
+            (
+                "(status=active [region=west detail=] )",
+                "(status=active [region=west detail=] )",
+            ),
+            (
+                "(status=active [region=west detail=] ] )",
+                "(status=active [region=west detail=] ] )",
+            ),
             (
                 "[status=active delimiter=] ]",
                 "[status=active delimiter=] ]",

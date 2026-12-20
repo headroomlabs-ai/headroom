@@ -161,7 +161,17 @@ def _add_kompress_must_keep_words(
     for i, word in enumerate(chunk_words):
         if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
             closers.clear()
-        if closers and word.rstrip(".,;:!?") == closers[-1]:
+        token = word.rstrip(".,;:!?")
+        # In "detail=) ]" the outer ] confirms that ) closed the inner
+        # group. In "detail=) ) ]" the first ) remains the field value.
+        if (
+            len(closers) >= 2
+            and token != closers[-1]
+            and token == closers[-2]
+            and chunk_words[i - 1].partition("=")[2] == closers[-1]
+        ):
+            closers.pop()
+        if closers and token == closers[-1]:
             kept_ids.add(i + chunk_start)
             closers.pop()
             continue
@@ -177,8 +187,7 @@ def _add_kompress_must_keep_words(
             continue
         if word.startswith(("[", "(")):
             closers.append("]" if word[0] == "[" else ")")
-        # A field must have a value. In delimiter=]] the first ] is data
-        # and only the second can close the group.
+        # Prefer a literal first delimiter until the next word disambiguates it.
         value = word.partition("=")[2]
         if value.startswith(("]", ")")):
             value = value[1:]
