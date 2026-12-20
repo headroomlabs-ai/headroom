@@ -513,12 +513,63 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
     assert detect_content_type(empty_sep_cell).metadata.get("format") != "markdown"
     assert parse_tabular(empty_sep_cell) is None
 
-    # Valid pipe-delimited CSV export with empty first field before a dash row must still parse.
+    # Malformed markdown table with an empty separator cell and inline-code/escaped pipes
+    # must reject markdown AND refuse to fall back to pipe-delimited CSV.
+    malformed_empty_sep_code = (
+        "Name \\| Type | Status\n--- | | ---\nid_1 | `Ready | Waiting`\nid_2 | `Ready | Waiting`"
+    )
+    assert detect_content_type(malformed_empty_sep_code).content_type is not ContentType.TABULAR
+    assert parse_tabular(malformed_empty_sep_code) is None
+
+    # Valid pipe-delimited CSV exports with empty fields before a dash row must still parse.
     pipe_export = "name|status\n|unknown\n---|---\nAlice|ready\nBob|pending"
+    assert detect_content_type(pipe_export).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 2,
+    }
     parsed_export = parse_tabular(pipe_export)
     assert parsed_export == (
         ["name", "status"],
         [["", "unknown"], ["---", "---"], ["Alice", "ready"], ["Bob", "pending"]],
+        "csv",
+    )
+
+    pipe_export_leading_double = (
+        "name|team|status\n||unknown\n---|---|---\nAlice|A|ready\nBob|B|pending"
+    )
+    assert detect_content_type(pipe_export_leading_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 3,
+    }
+    assert parse_tabular(pipe_export_leading_double) == (
+        ["name", "team", "status"],
+        [
+            ["", "", "unknown"],
+            ["---", "---", "---"],
+            ["Alice", "A", "ready"],
+            ["Bob", "B", "pending"],
+        ],
+        "csv",
+    )
+
+    pipe_export_trailing_double = (
+        "name|team|status\nunknown||\n---|---|---\nAlice|A|ready\nBob|B|pending"
+    )
+    assert detect_content_type(pipe_export_trailing_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 3,
+    }
+    assert parse_tabular(pipe_export_trailing_double) == (
+        ["name", "team", "status"],
+        [
+            ["unknown", "", ""],
+            ["---", "---", "---"],
+            ["Alice", "A", "ready"],
+            ["Bob", "B", "pending"],
+        ],
         "csv",
     )
 
