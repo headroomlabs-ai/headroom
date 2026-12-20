@@ -703,6 +703,8 @@ Keep carrying both yourself and send them upstream unchanged. Two consequences w
 
 Registered pipeline extensions see each `/v1/compress` call at `INPUT_COMPRESSED` and `PRE_SEND` (operation `proxy.compress`), after compression and before turn hooks, as on the proxy path. `PRE_SEND` here means "about to be returned to the caller", since this endpoint sends nothing upstream: messages an extension returns are what you get back and, in session mode, what the next turn replays. Only `messages` is offered; `tools` and `headers` are not, because the gateway turn owns them. Both stages run on the compression worker thread rather than the event loop, and their `request_id` matches the call's `/stats` record.
 
+With `HEADROOM_PREFIX_MODE=replay` nothing from an earlier turn is stored, so the stages run again on every request over the whole replayed transcript. An extension that rewrites messages must then be a pure function of the messages it is given (like the null-content normalizer): an edit made on one turn only, or one that depends on extension state, cannot be reproduced and changes the cached prefix on the next turn. Keep such extensions on `track` mode. Turn hooks follow the replay freeze point: a hook's rewrite of a message before the last assistant message is put back, so it holds only while the message is in the live tail.
+
 #### Headers
 
 `x-headroom-bypass: true` (case-insensitive), or `x-headroom-mode: passthrough` as on the proxy path, skips compression entirely and echoes your messages back with zeroed metrics. The bypass and empty-messages responses omit `transforms_summary`.
