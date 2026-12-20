@@ -219,6 +219,15 @@ def test_preserve_filename_lists_among_dense_lines(entry):
     assert out.splitlines()[0] == listing
 
 
+@pytest.mark.parametrize("pixel", [252, 253, 254, 255])
+def test_unpadded_base64_buffer_still_elided(pixel):
+    raw = bytes([pixel]) * (120 * 120)
+    line = " ".join(base64.encodebytes(raw).decode().splitlines())
+    out, count = elide_dense_lines(line)
+    assert count == 1
+    assert len(out) < len(line)
+
+
 @pytest.mark.parametrize("pixel", [255, 254, 253, 252])
 @pytest.mark.parametrize("size", [48, 120])
 def test_flattened_base64_image_still_elided(pixel, size):

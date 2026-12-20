@@ -44,14 +44,16 @@ _PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
 
 
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
-    # A short final chunk can look like a second path under the same root.
-    # Keep lists of absolute paths even at common Base64 wrap widths.
     width = len(tokens[0])
     last = tokens[-1]
     if width not in (64, 76) or len(last) > width or len(last) % 4:
         return False
     if not last.endswith("=") and all(t.startswith("/") for t in tokens):
-        return False
+        # A uniform buffer repeats one chunk. A short prefix of that same
+        # chunk at the end is not evidence of a second distinct path.
+        first = tokens[0]
+        if not first.startswith(last) or any(t != first for t in tokens[:-1]):
+            return False
     return bool(re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", last)) and all(
         len(t) == width and re.fullmatch(r"[A-Za-z0-9+/]+", t) for t in tokens[:-1]
     )
