@@ -197,6 +197,12 @@ from headroom.providers.hermes import build_launch_env as _build_hermes_launch_e
 from headroom.providers.hermes import unsupported_provider_error as _hermes_provider_error
 from headroom.providers.kimi import build_launch_env as _build_kimi_launch_env
 from headroom.providers.mistral_vibe import build_launch_env as _build_mistral_vibe_launch_env
+from headroom.providers.mistral_vibe import (
+    vibe_args_are_programmatic as _vibe_args_are_programmatic,
+)
+from headroom.providers.mistral_vibe import (
+    vibe_args_request_help_or_version as _vibe_args_request_help_or_version,
+)
 from headroom.providers.mistral_vibe import vibe_uses_oidc_auth as _vibe_uses_oidc_auth
 from headroom.providers.omp import build_launch_env as _build_omp_launch_env
 from headroom.providers.omp import inject_models_override as _inject_omp_models_override
@@ -8202,7 +8208,10 @@ def vibe(
         "vibe", install_hint="Install Mistral Vibe: https://github.com/mistralai/mistral-vibe"
     )
 
-    if _vibe_uses_oidc_auth(os.environ):
+    if not _vibe_args_request_help_or_version(vibe_args) and _vibe_uses_oidc_auth(
+        os.environ,
+        programmatic=_vibe_args_are_programmatic(vibe_args),
+    ):
         raise click.ClickException(
             "Mistral Vibe is configured for OIDC sign-in, which cannot be used "
             "through the local Headroom proxy: Vibe only sends its OIDC "

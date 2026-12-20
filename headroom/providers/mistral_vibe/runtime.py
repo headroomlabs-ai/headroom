@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from headroom.providers.codex import proxy_base_url as codex_proxy_base_url
@@ -45,7 +45,7 @@ def _read_auth_mechanism_record(
     if not isinstance(data, dict):
         return None
     mechanism = data.get("mechanism")
-    if mechanism not in {"api_key", "oidc"}:
+    if not isinstance(mechanism, str) or mechanism not in {"api_key", "oidc"}:
         return None
     source = data.get("source")
     source_value = source if isinstance(source, str) else "unknown"
@@ -75,10 +75,43 @@ def _oidc_enabled(environ: Mapping[str, str]) -> bool:
     }
 
 
+def _args_before_separator(args: Sequence[str]) -> list[str]:
+    """Return Vibe option tokens, stopping at clap's ``--`` positional marker."""
+    options: list[str] = []
+    for arg in args:
+        if arg == "--":
+            break
+        options.append(arg)
+    return options
+
+
+def vibe_args_request_help_or_version(args: Sequence[str]) -> bool:
+    """Whether Vibe will print help/version and exit before authenticating."""
+    return any(arg in {"-h", "--help", "-v", "--version"} for arg in _args_before_separator(args))
+
+
+def vibe_args_are_programmatic(args: Sequence[str]) -> bool:
+    """Whether the args select Vibe's headless (``programmatic``) entrypoint.
+
+    Vibe's Rust CLI enters programmatic mode for ``-p``/``--prompt`` and
+    ``--prompt-file``; that entrypoint resolves auth without the interactive
+    ``ignore_shell_api_key`` exception.
+    """
+    for arg in _args_before_separator(args):
+        if arg in {"-p", "--prompt", "--prompt-file"}:
+            return True
+        if arg.startswith(("--prompt=", "--prompt-file=")):
+            return True
+        if arg.startswith("-p") and len(arg) > 2:
+            return True
+    return False
+
+
 def vibe_uses_oidc_auth(
     environ: Mapping[str, str] | None = None,
     *,
     vibe_home: str | Path | None = None,
+    programmatic: bool = False,
 ) -> bool:
     """Whether Mistral Vibe's effective CLI auth is OIDC sign-in.
 
@@ -86,9 +119,9 @@ def vibe_uses_oidc_auth(
     ``VIBE_AUTH_MECHANISM=api_key`` override wins; an explicit shell
     ``MISTRAL_API_KEY`` overrides persisted OIDC unless Vibe records an explicit
     OIDC choice with ``ignore_shell_api_key`` (in a non-CI interactive run,
-    with CLI OIDC enabled); otherwise a persisted mechanism decides. With no
-    persisted choice, this returns ``False`` rather than guessing from Vibe's
-    keyring-backed legacy inference.
+    not a headless ``programmatic`` run, with CLI OIDC enabled); otherwise a
+    persisted mechanism decides. With no persisted choice, this returns
+    ``False`` rather than guessing from Vibe's keyring-backed legacy inference.
     """
     env = os.environ if environ is None else environ
     override = env.get(_VIBE_AUTH_MECHANISM_ENV)
@@ -103,6 +136,7 @@ def vibe_uses_oidc_auth(
             and persisted[1] == "explicit"
             and persisted[2]
             and _oidc_enabled(env)
+            and not programmatic
             and not _is_ci_environment(env)
         ):
             return True

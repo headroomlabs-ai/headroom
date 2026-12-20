@@ -368,6 +368,15 @@ def test_vibe_uses_oidc_auth_precedence(tmp_path: Path) -> None:
     # Explicit shell key overrides persisted OIDC unless ignore_shell_api_key
     # keeps the interactive OIDC session.
     assert vibe_uses_oidc_auth({"MISTRAL_API_KEY": "key"}, vibe_home=vibe_home) is True
+    # Vibe's headless (programmatic) entrypoint does not honor that exception.
+    assert (
+        vibe_uses_oidc_auth(
+            {"MISTRAL_API_KEY": "key"},
+            vibe_home=vibe_home,
+            programmatic=True,
+        )
+        is False
+    )
     # In CI the shell key wins even with ignore_shell_api_key set.
     assert (
         vibe_uses_oidc_auth(
@@ -395,3 +404,113 @@ def test_vibe_uses_oidc_auth_precedence(tmp_path: Path) -> None:
     # A malformed or unknown file is ignored.
     record.write_text("{not json", encoding="utf-8")
     assert vibe_uses_oidc_auth({}, vibe_home=vibe_home) is False
+
+
+@pytest.mark.parametrize("payload", ['{"mechanism": []}', '{"mechanism": {}}'])
+def test_vibe_uses_oidc_auth_ignores_non_string_mechanism(
+    tmp_path: Path,
+    payload: str,
+) -> None:
+    """Malformed mechanism values are ignored rather than raising TypeError."""
+    from headroom.providers.mistral_vibe import vibe_uses_oidc_auth
+
+    vibe_home = tmp_path / "vibe-home"
+    vibe_home.mkdir()
+    (vibe_home / "auth_mechanism.json").write_text(payload, encoding="utf-8")
+    assert vibe_uses_oidc_auth({}, vibe_home=vibe_home) is False
+
+
+@pytest.mark.parametrize(
+    "vibe_args",
+    [
+        ("-p", "hi"),
+        ("--prompt", "hi"),
+        ("--prompt=hi",),
+        ("--prompt-file", "prompt.txt"),
+        ("--prompt-file=prompt.txt",),
+    ],
+)
+def test_wrap_vibe_headless_uses_shell_api_key_despite_ignored_oidc(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    vibe_args: tuple[str, ...],
+) -> None:
+    """Headless runs honor an exported key even when OIDC ignores it interactively."""
+    _write_auth_mechanism(
+        tmp_path,
+        {"mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": True},
+    )
+    monkeypatch.setenv("MISTRAL_API_KEY", "sk-test-key")
+    captured: dict[str, Any] = {}
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        captured.update(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
+                result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
+
+    assert result.exit_code == 0, result.output
+    assert captured["args"] == vibe_args
+
+
+@pytest.mark.parametrize(
+    "vibe_args",
+    [("--help",), ("-h",), ("--version",), ("-v",)],
+)
+def test_wrap_vibe_help_and_version_bypass_oidc_guard(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    vibe_args: tuple[str, ...],
+) -> None:
+    """Vibe's help/version flags exit before auth and must reach the child."""
+    _write_auth_mechanism(tmp_path, {"mechanism": "oidc", "source": "explicit"})
+    captured: dict[str, Any] = {}
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        captured.update(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
+                result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
+
+    assert result.exit_code == 0, result.output
+    assert captured["args"] == vibe_args
+
+
+def test_wrap_vibe_headless_oidc_without_key_still_refuses(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A headless OIDC run without an API key is still refused."""
+    _write_auth_mechanism(tmp_path, {"mechanism": "oidc", "source": "explicit"})
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    launched: list[dict[str, Any]] = []
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        launched.append(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            result = runner.invoke(main, ["wrap", "vibe", "--", "--prompt", "hi"])
+
+    assert result.exit_code == 1
+    assert "OIDC sign-in" in result.output
+    assert launched == []
+
+
+def test_vibe_arg_helpers_stop_at_separator() -> None:
+    """Flags after Vibe's own ``--`` are positional, not options."""
+    from headroom.providers.mistral_vibe import (
+        vibe_args_are_programmatic,
+        vibe_args_request_help_or_version,
+    )
+
+    assert vibe_args_are_programmatic(("--", "--prompt", "hi")) is False
+    assert vibe_args_request_help_or_version(("--", "--help")) is False
+    assert vibe_args_request_help_or_version(("--model", "x", "--version")) is True
