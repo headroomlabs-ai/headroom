@@ -19,6 +19,8 @@ top of (not instead of) what the router already removed.
 
 from __future__ import annotations
 
+import re
+
 MIN_LINE_CHARS = 300
 MAX_SPACE_RATIO = 0.06
 # Chinese, Japanese and Thai prose puts no spaces between words, so a long
@@ -32,6 +34,24 @@ MAX_NON_ASCII_RATIO = 0.1
 MIN_DENSE_TOTAL_CHARS = 2000
 HEAD_CHARS = 160
 TAIL_CHARS = 80
+
+
+# Long filenames leave little space between columns in ls and grep output.
+# Require path punctuation so space-separated chunks of an encoding still qualify
+# for elision. A source reference can include a git ref and a line range.
+_PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
+
+
+def _is_path_list(line: str) -> bool:
+    tokens = line.split()
+    if len(tokens) < 4:
+        return False
+    names = 0
+    for token in tokens:
+        name = token.strip("`'\"()[],;:")
+        if ("." in name or name.startswith("/") or "\\" in name) and _PATH_TOKEN.fullmatch(name):
+            names += 1
+    return names >= 0.8 * len(tokens)
 
 
 def is_dense_line(line: str) -> bool:
@@ -56,7 +76,7 @@ def is_dense_line(line: str) -> bool:
     from .recursive_json import scan_json_documents
 
     spans, complete = scan_json_documents(line)
-    return complete and not spans
+    return complete and not spans and not _is_path_list(stripped)
 
 
 def elide_dense_lines(text: str) -> tuple[str, int]:

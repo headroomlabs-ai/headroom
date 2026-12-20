@@ -198,3 +198,24 @@ def test_search_output_keeps_line_structure():
     lines = out.split("\n")
     assert n == 1 and lines[0] == "src/bundle.js" and lines[1].startswith("1:!function")
     assert lines[2:] == ["2:export default x", "src/app.py", "10:def main():", ""]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "integration-test-results-linux-{}.log",
+        "/workspace/packages/module-{}/reports/coverage.json",
+        "`main:src/components/table-{}/index.ts:30-42`,",
+    ],
+)
+def test_preserve_filename_lists_among_dense_lines(entry):
+    listing = " ".join(entry.format(i) for i in range(100))
+    assert elide_dense_lines(listing) == (listing, 0)
+    out, count = elide_dense_lines(f"{listing}\n{MINIFIED_JS}")
+    assert count == 1
+    assert out.splitlines()[0] == listing
+
+
+def test_long_encoded_chunks_still_elided():
+    line = " ".join(["ABc/DEF2" * 64] * 6)
+    assert elide_dense_lines(line)[1] == 1
