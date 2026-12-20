@@ -14,7 +14,11 @@ from functools import lru_cache
 from typing import Any, cast
 
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
-from headroom.model_limits import configured_encoding, load_openai_encodings
+from headroom.model_limits import (
+    configured_encoding,
+    configured_tokenizer_file,
+    load_tokenizer_settings,
+)
 from headroom.model_limits import load_openai_model_config as _load_custom_model_config
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.pricing.litellm_pricing import estimate_cost_from_tokens
@@ -442,7 +446,10 @@ class OpenAIProvider(Provider):
         # Encodings come from the encodings-only loader the tokenizer registry
         # reads, so a malformed pricing or context-limit section cannot drop
         # the mapping here while the registry keeps it (two rulers).
-        self._encodings.update(load_openai_encodings())
+        # Models with an operator-configured tokenizer file are counted by the
+        # tokenizer registry, which owns that mapping. One read for both.
+        encodings, self._tokenizer_files = load_tokenizer_settings()
+        self._encodings.update(encodings)
 
         # Handle pricing (can be tuple or list from JSON). Tracked separately as
         # well: an explicitly configured price is a user decision and must beat
@@ -495,7 +502,10 @@ class OpenAIProvider(Provider):
         timeout; the cached fallback prevents subsequent requests from blocking.
         """
         if model not in self._token_counters:
-            if _lookup_encoding_name(model, self._encodings) is None:
+            if (
+                configured_tokenizer_file(model, self._tokenizer_files) is not None
+                or _lookup_encoding_name(model, self._encodings) is None
+            ):
                 from headroom.tokenizers import get_tokenizer
 
                 self._token_counters[model] = cast(Any, get_tokenizer(model))
