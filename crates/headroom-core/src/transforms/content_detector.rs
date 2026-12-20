@@ -188,6 +188,11 @@ static DIFF_CHANGE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+-
 
 // ─── Code patterns by language ─────────────────────────────────────────
 
+static SHELL_SHEBANG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^#![ \t]*/(?:[^/\s]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:ba|da|z|k)?sh(?:\s|$)")
+        .unwrap()
+});
+
 struct CodePatterns {
     name: &'static str,
     patterns: Vec<Regex>,
@@ -650,6 +655,15 @@ fn try_detect_code(content: &str) -> Option<DetectionResult> {
     if lines.is_empty() {
         return None;
     }
+    // Short scripts may have too few keyword matches to identify the language.
+    if SHELL_SHEBANG.is_match(lines[0]) {
+        return Some(DetectionResult::new(
+            ContentType::SourceCode,
+            0.95,
+            json!({"language": "bash"}).as_object().cloned().unwrap(),
+        ));
+    }
+
     // Track scores in **first-match insertion order** to mirror Python's
     // dict semantics. Python:
     //
@@ -871,6 +885,30 @@ PASSED test_two
         let r = detect_content_type(content);
         assert_eq!(r.content_type, ContentType::BuildOutput);
         assert!(r.confidence >= 0.5);
+    }
+
+    #[test]
+    fn shell_shebang_identifies_short_scripts() {
+        for header in [
+            "#!/bin/bash",
+            "#!/bin/sh -e",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S sh -e",
+        ] {
+            let result = detect_content_type(&format!("{header}\ncd build\nexec make all"));
+            assert_eq!(result.content_type, ContentType::SourceCode);
+            assert_eq!(result.metadata["language"], "bash");
+        }
+        for header in [
+            "#!/usr/bin/other bash",
+            "#!/bin/bashful",
+            "Documentation\n#!/bin/bash",
+        ] {
+            assert_eq!(
+                detect_content_type(header).content_type,
+                ContentType::PlainText
+            );
+        }
     }
 
     #[test]

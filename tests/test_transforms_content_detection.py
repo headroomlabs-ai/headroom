@@ -31,6 +31,18 @@ from headroom.transforms.error_detection import (
 )
 
 
+def test_shell_shebang_identifies_short_scripts() -> None:
+    for header in ("#!/bin/bash", "#!/bin/sh -e", "#!/usr/bin/env bash", "#!/usr/bin/env -S sh -e"):
+        result = detect_content_type(f"{header}\ncd build\nexec make all")
+        assert result.content_type == ContentType.SOURCE_CODE
+        assert result.metadata["language"] == "bash"
+
+
+def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
+    for header in ("#!/usr/bin/other bash", "#!/bin/bashful", "Documentation\n#!/bin/bash"):
+        assert detect_content_type(header).content_type == ContentType.PLAIN_TEXT
+
+
 def test_detect_content_type_handles_empty_and_plain_text() -> None:
     empty = detect_content_type("   ")
     assert empty.content_type is ContentType.PLAIN_TEXT

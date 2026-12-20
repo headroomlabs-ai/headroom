@@ -84,6 +84,10 @@ _DIFF_HEADER_PATTERN = re.compile(
 
 _DIFF_CHANGE_PATTERN = re.compile(r"^[+-][^+-]")
 
+_SHELL_SHEBANG = re.compile(
+    r"^#![ \t]*/(?:[^/\s]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:ba|da|z|k)?sh(?:\s|$)"
+)
+
 # Code patterns by language
 _CODE_PATTERNS = {
     "python": [
@@ -1025,6 +1029,10 @@ def _try_detect_code(content: str) -> DetectionResult | None:
     lines = content.split("\n")[:100]  # Check first 100 lines
     if not lines:
         return None
+
+    # A short script can fall below the three-line threshold for keyword detection.
+    if _SHELL_SHEBANG.match(lines[0]):
+        return DetectionResult(ContentType.SOURCE_CODE, 0.95, {"language": "bash"})
 
     language_scores: dict[str, int] = {}
 
