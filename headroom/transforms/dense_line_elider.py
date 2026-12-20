@@ -19,7 +19,6 @@ top of (not instead of) what the router already removed.
 
 from __future__ import annotations
 
-import base64
 import re
 from collections import Counter
 
@@ -57,11 +56,11 @@ def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
         return True
 
     # A repeated directory followed by its parent also ends in a short
-    # prefix. Check one full chunk for the uniform pixel value.
+    # prefix. A solid RGB or grayscale buffer repeats one Base64 quartet.
     first = tokens[0]
     if not first.startswith(last) or any(t != first for t in tokens[:-1]):
         return False
-    return len(set(base64.b64decode(first))) == 1
+    return first == first[:4] * (width // 4)
 
 
 def _is_path_list(line: str) -> bool:
