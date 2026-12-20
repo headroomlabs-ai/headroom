@@ -776,22 +776,16 @@ def _md_cell_count(row: str) -> int:
 
 
 def _md_header_cell_count(row: str) -> int:
-    """Count columns in a candidate markdown header row.
+    """Count columns in a candidate markdown header row, ignoring outer pipe runs.
 
-    Framed rows (leading and unescaped trailing ``|``) keep empty outer cells
-    via ``_md_cell_count``. Unframed rows strip outer runs of ``|`` so CSV
-    exports like ``||unknown`` or ``unknown||`` do not look multi-column.
+    Stripping all leading and unescaped trailing ``|`` keeps ambiguous CSV rows
+    like ``||unknown``, ``unknown||``, or ``||unknown||`` from looking like
+    multi-column markdown headers inside a pipe-delimited export.
     """
-    s = row.strip()
-    has_leading = s.startswith("|")
-    has_trailing = _has_unescaped_trailing_pipe(s)
-    if has_leading and has_trailing:
-        return _md_cell_count(s)
-    trimmed = s.lstrip("|")
-    if has_trailing:
-        while _has_unescaped_trailing_pipe(trimmed):
-            trimmed = trimmed[:-1]
-    return len(_split_markdown_row(trimmed, unescape=False))
+    s = row.strip().lstrip("|")
+    while _has_unescaped_trailing_pipe(s):
+        s = s[:-1]
+    return len(_split_markdown_row(s, unescape=False))
 
 
 def _is_md_separator(row: str) -> bool:
@@ -906,10 +900,13 @@ def _try_detect_tabular(content: str) -> DetectionResult | None:
     if len(lines) < 3:
         return None
 
-    md_result = _try_detect_markdown_table(lines)
-    if md_result and _is_whole_markdown_table(content):
-        return md_result
-    if md_result or _has_markdown_table_shape(lines):
+    if _is_whole_markdown_table(content):
+        return DetectionResult(
+            ContentType.TABULAR,
+            0.95,
+            {"format": "markdown", "columns": _md_cell_count(lines[0])},
+        )
+    if _try_detect_markdown_table(lines) or _has_markdown_table_shape(lines):
         # The tabular compressor replaces the whole payload with the table's
         # rows, so malformed markdown or a table mixed with prose must never
         # fall back to treating ``|`` as an ordinary CSV delimiter.

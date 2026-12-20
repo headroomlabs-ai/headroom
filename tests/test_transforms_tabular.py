@@ -573,6 +573,57 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
         "csv",
     )
 
+    pipe_export_both_double = "a|b|c|d|e\n||unknown||\n---|---|---|---|---\nA|B|C|D|E\nF|G|H|I|J"
+    assert detect_content_type(pipe_export_both_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 5,
+    }
+    assert parse_tabular(pipe_export_both_double) == (
+        ["a", "b", "c", "d", "e"],
+        [
+            ["", "", "unknown", "", ""],
+            ["---", "---", "---", "---", "---"],
+            ["A", "B", "C", "D", "E"],
+            ["F", "G", "H", "I", "J"],
+        ],
+        "csv",
+    )
+
+    # Whole one-sided markdown tables with an empty outer header cell use the parsed width.
+    one_sided_trailing_2col = "Name||\n---|---\nAlice|ready\nBob|pending"
+    assert detect_content_type(one_sided_trailing_2col).metadata == {
+        "format": "markdown",
+        "columns": 2,
+    }
+    assert parse_tabular(one_sided_trailing_2col) == (
+        ["Name", ""],
+        [["Alice", "ready"], ["Bob", "pending"]],
+        "markdown",
+    )
+
+    one_sided_trailing_3col = "Dept|Name||\n---|---|---\nA|Alice|ready\nB|Bob|pending"
+    assert detect_content_type(one_sided_trailing_3col).metadata == {
+        "format": "markdown",
+        "columns": 3,
+    }
+    assert parse_tabular(one_sided_trailing_3col) == (
+        ["Dept", "Name", ""],
+        [["A", "Alice", "ready"], ["B", "Bob", "pending"]],
+        "markdown",
+    )
+
+    one_sided_leading_2col = "||Name\n|---|---\n|Alice|ready\n|Bob|pending"
+    assert detect_content_type(one_sided_leading_2col).metadata == {
+        "format": "markdown",
+        "columns": 2,
+    }
+    assert parse_tabular(one_sided_leading_2col) == (
+        ["", "Name"],
+        [["Alice", "ready"], ["Bob", "pending"]],
+        "markdown",
+    )
+
     # Valid uniform table with inline-code and escaped pipes compresses as markdown.
     valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
         f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
