@@ -6,7 +6,8 @@ token, provider env keys) to what it forwards, and loopback callers skip
 a loopback caller and can send a ``text/plain`` JSON body without a CORS
 preflight, so the HTTP routes apply the same Origin rule as the WebSocket
 routes. Clients that send no ``Origin`` (CLI tools, SDKs, coding agents) and
-loopback pages (the dashboard) are unaffected.
+same-origin loopback pages (the dashboard) are unaffected; a page on another
+loopback port is a different origin and is refused.
 """
 
 from __future__ import annotations
@@ -67,8 +68,14 @@ class _Capturing(httpx.AsyncBaseTransport):
         return httpx.Response(200, json=body)
 
 
-def _client() -> tuple[TestClient, _Capturing]:
+def _client(
+    *,
+    client_addr: tuple[str, int] = ("127.0.0.1", 51000),
+    base_url: str = "http://testserver",
+    host: str | None = None,
+) -> tuple[TestClient, _Capturing]:
     config = ProxyConfig(
+        host=host or "127.0.0.1",
         optimize=False,
         cache_enabled=False,
         rate_limit_enabled=False,
@@ -85,7 +92,7 @@ def _client() -> tuple[TestClient, _Capturing]:
     transport = _Capturing()
     app.state.proxy.http_client = httpx.AsyncClient(transport=transport)
     # The browser and the proxy share the host, so the peer is loopback.
-    return TestClient(app, client=("127.0.0.1", 51000)), transport
+    return TestClient(app, base_url=base_url, client=client_addr), transport
 
 
 _ROUTES = {
@@ -141,11 +148,41 @@ def test_request_without_origin_still_forwards(path: str) -> None:
     assert any(OPERATOR_SECRET in value for value in transport.requests[0].headers.values())
 
 
-@pytest.mark.parametrize("origin", ["http://127.0.0.1:8787", "http://localhost:3000"])
-def test_loopback_page_still_forwards(origin: str) -> None:
+@pytest.mark.parametrize(
+    ("origin", "host"),
+    [
+        ("http://127.0.0.1:8787", "127.0.0.1:8787"),
+        ("http://localhost:3000", "localhost:3000"),
+    ],
+)
+def test_same_origin_loopback_page_still_forwards(origin: str, host: str) -> None:
     client, transport = _client()
 
-    resp = _simple_post(client, "/v1/messages", {"Origin": origin})
+    resp = _simple_post(client, "/v1/messages", {"Origin": origin, "Host": host})
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:3000"])
+def test_loopback_page_on_another_port_is_refused_for_provider_routes(origin: str) -> None:
+    client, transport = _client()
+
+    resp = _simple_post(client, "/v1/messages", {"Origin": origin, "Host": "127.0.0.1:8787"})
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_explicitly_listed_loopback_origin_on_another_port_still_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "http://localhost:3000")
+    client, transport = _client()
+
+    resp = _simple_post(
+        client, "/v1/messages", {"Origin": "http://localhost:3000", "Host": "127.0.0.1:8787"}
+    )
 
     assert resp.status_code == 200, resp.text
     assert len(transport.requests) == 1
@@ -208,6 +245,216 @@ def test_origin_listed_only_for_cors_still_forwards_when_both_lists_are_set(
     client, transport = _client()
 
     resp = _simple_post(client, "/v1/messages", {"Origin": "https://dash.example"})
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def _container_gateway_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[TestClient, _Capturing]:
+    monkeypatch.setenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", "1")
+    monkeypatch.setenv("HEADROOM_CONTAINER_HOST_GATEWAY", "172.17.0.1")
+    return _client(host="0.0.0.0", client_addr=("172.17.0.1", 51000))
+
+
+def test_container_gateway_peer_dns_rebinding_request_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, transport = _container_gateway_client(monkeypatch)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "http://attacker.example:8787", "Host": "attacker.example:8787"},
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_container_gateway_peer_loopback_host_still_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, transport = _container_gateway_client(monkeypatch)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "http://127.0.0.1:8787", "Host": "127.0.0.1:8787"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_local_peer_get_after_dns_rebinding_with_browser_headers_is_refused() -> None:
+    client, transport = _client()
+
+    resp = client.get(
+        "/v1/models",
+        headers={
+            "Host": "attacker.example:8787",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+        },
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_local_peer_get_with_loopback_host_and_browser_headers_still_forwards() -> None:
+    client, transport = _client()
+
+    resp = client.get(
+        "/v1/models",
+        headers={
+            "Host": "127.0.0.1:8787",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("env_name", ["HEADROOM_WS_ORIGINS", "HEADROOM_CORS_ORIGINS"])
+def test_allowlisted_host_origin_get_without_origin_still_forwards(
+    monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    monkeypatch.setenv(env_name, "https://dash.example")
+    client, transport = _client()
+
+    resp = client.get(
+        "/v1/models",
+        headers={
+            "Host": "dash.example",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_local_peer_same_origin_navigation_get_after_dns_rebinding_is_refused() -> None:
+    client, _ = _client()
+
+    resp = client.get(
+        "/stats",
+        headers={
+            "Host": "attacker.example:8787",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "navigate",
+        },
+    )
+
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("fetch_site", ["cross-site", "none"])
+def test_local_peer_top_level_navigation_still_loads(fetch_site: str) -> None:
+    client, _ = _client()
+
+    resp = client.get(
+        "/health",
+        headers={
+            "Host": "attacker.example:8787",
+            "Sec-Fetch-Site": fetch_site,
+            "Sec-Fetch-Mode": "navigate",
+        },
+    )
+
+    assert resp.status_code == 200
+
+
+NONLOCAL = ("203.0.113.9", 51000)
+
+
+def test_remote_peer_hostname_same_origin_is_refused() -> None:
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "http://attacker.example:8787", "Host": "attacker.example:8787"},
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_remote_peer_ip_literal_same_origin_still_forwards() -> None:
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "http://203.0.113.10:8787", "Host": "203.0.113.10:8787"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_remote_peer_allowlisted_hostname_same_origin_still_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "https://dash.example", "Host": "dash.example"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_remote_peer_hostname_no_origin_browser_get_is_refused() -> None:
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = client.get(
+        "/v1/models",
+        headers={
+            "Host": "attacker.example:8787",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+        },
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_remote_peer_non_browser_request_with_hostname_still_forwards() -> None:
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = client.get("/v1/models", headers={"Host": "attacker.example:8787"})
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_remote_peer_allowlisted_hostname_no_origin_browser_get_still_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = client.get(
+        "/v1/models",
+        headers={
+            "Host": "dash.example",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+        },
+    )
 
     assert resp.status_code == 200, resp.text
     assert len(transport.requests) == 1

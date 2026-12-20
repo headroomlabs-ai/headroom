@@ -16,6 +16,7 @@ from headroom.memory.storage_router import RequestContext
 from headroom.proxy.handlers.openai import (
     OpenAIHandlerMixin,
     _is_allowed_websocket_origin,
+    _normalize_origin,
     _openai_responses_unit_cache_key,
     _resolve_codex_routing_headers,
     _responses_stateless_output_items,
@@ -929,12 +930,32 @@ def test_websocket_origin_policy_allows_native_clients_without_origin(monkeypatc
     assert _is_allowed_websocket_origin({"authorization": "Bearer token"}) is True
 
 
-def test_websocket_origin_policy_allows_loopback_origins_by_default(monkeypatch):
+def test_websocket_origin_policy_allows_same_origin_loopback_by_default(monkeypatch):
     monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
 
-    assert _is_allowed_websocket_origin({"origin": "http://localhost:3000"}) is True
-    assert _is_allowed_websocket_origin({"origin": "https://127.0.0.1:8787"}) is True
+    assert (
+        _is_allowed_websocket_origin({"origin": "http://localhost:3000", "host": "localhost:3000"})
+        is True
+    )
+    assert (
+        _is_allowed_websocket_origin({"origin": "https://127.0.0.1:8787", "host": "127.0.0.1:8787"})
+        is True
+    )
+    assert (
+        _is_allowed_websocket_origin({"origin": "http://[::1]:8787", "host": "[::1]:8787"}) is True
+    )
+    assert _is_allowed_websocket_origin({"origin": "http://localhost"}) is False
+    assert (
+        _is_allowed_websocket_origin({"origin": "http://localhost:3000", "host": "127.0.0.1:8787"})
+        is False
+    )
+
+
+def test_normalize_origin_distinguishes_ipv6_host_from_port():
+    assert _normalize_origin("http://[::1]:8787") == "http://[::1]:8787"
+    assert _normalize_origin("http://[::1:8787]") == "http://[::1:8787]"
+    assert _normalize_origin("http://[::1]:8787") != _normalize_origin("http://[::1:8787]")
 
 
 def test_websocket_origin_policy_requires_config_for_remote_origins(monkeypatch):
@@ -942,6 +963,10 @@ def test_websocket_origin_policy_requires_config_for_remote_origins(monkeypatch)
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
 
     assert _is_allowed_websocket_origin({"origin": "https://remote.example"}) is False
+    assert (
+        _is_allowed_websocket_origin({"origin": "https://remote.example", "host": "remote.example"})
+        is False
+    )
     assert _is_allowed_websocket_origin({"origin": "http://"}) is False
 
 
@@ -968,9 +993,14 @@ def test_websocket_origin_policy_ignores_wildcard(monkeypatch, ws_origins, cors_
             monkeypatch.setenv(name, value)
 
     assert _is_allowed_websocket_origin({"origin": "https://remote.example"}) is False
-    # A bare "*" leaves the loopback default in place.
+    # A bare "*" leaves the same-origin loopback default in place.
     if "dash.example.com" not in (cors_origins or ""):
-        assert _is_allowed_websocket_origin({"origin": "http://127.0.0.1:8787"}) is True
+        assert (
+            _is_allowed_websocket_origin(
+                {"origin": "http://127.0.0.1:8787", "host": "127.0.0.1:8787"}
+            )
+            is True
+        )
     else:
         assert _is_allowed_websocket_origin({"origin": "https://dash.example.com"}) is True
 
@@ -1027,6 +1057,25 @@ def test_handle_openai_responses_ws_closes_unconfigured_origin(monkeypatch):
     assert websocket.close_code == 1008
     assert websocket.close_reason == "origin not allowed"
     assert websocket.accepted_subprotocol is None
+
+
+def test_handle_openai_responses_ws_closes_cross_port_loopback_origin(monkeypatch):
+    handler = _DummyOpenAIHandler()
+    websocket = _DummyWebSocket({"origin": "http://localhost:3000", "host": "127.0.0.1:8787"})
+
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
+
+    with patch.dict(sys.modules, {"websockets": MagicMock()}):
+        with patch(
+            "headroom.proxy.handlers.openai._resolve_codex_routing_headers",
+            side_effect=AssertionError("routing should not run"),
+        ):
+            anyio.run(handler.handle_openai_responses_ws, websocket)
+
+    assert websocket.closed is True
+    assert websocket.close_code == 1008
+    assert websocket.close_reason == "origin not allowed"
 
 
 # --- conversation savings through the handler and the funnel ----------------

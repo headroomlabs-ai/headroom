@@ -755,19 +755,24 @@ def _is_xai_upstream(upstream_base_url: str) -> bool:
 
 
 def _normalize_origin(origin: str) -> str | None:
-    parsed = urlparse(origin.strip())
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urlparse(origin.strip())
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.scheme or not hostname:
         return None
     scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower()
+    hostname = hostname.lower()
     if scheme not in {"http", "https", "ws", "wss"}:
         return None
-    port = parsed.port
     default_port = (scheme in {"http", "ws"} and port == 80) or (
         scheme in {"https", "wss"} and port == 443
     )
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
     port_part = "" if port is None or default_port else f":{port}"
-    return f"{scheme}://{hostname}{port_part}"
+    return f"{scheme}://{host_part}{port_part}"
 
 
 def _allowed_ws_origins_from_env() -> list[str] | None:
@@ -783,20 +788,38 @@ def _allowed_ws_origins_from_env() -> list[str] | None:
     return [origin for origin in origins if origin != "*"] or None
 
 
+def _origin_matches_env_allowlist(origin: str, allowed_origins: list[str]) -> bool:
+    normalized_origin = _normalize_origin(origin)
+    if normalized_origin is None:
+        return False
+    normalized_allowed = {
+        normalized
+        for allowed in allowed_origins
+        for normalized in (_normalize_origin(allowed),)
+        if normalized is not None
+    }
+    return normalized_origin in normalized_allowed
+
+
 def _is_loopback_ws_origin(origin: str) -> bool:
-    parsed = urlparse(origin.strip())
+    try:
+        parsed = urlparse(origin.strip())
+        hostname = parsed.hostname
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in {"http", "https", "ws", "wss"}:
         return False
-    if parsed.hostname is None:
+    if hostname is None:
         return False
-    return is_loopback_host(parsed.hostname)
+    return is_loopback_host(hostname)
 
 
 def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
     """Return True when the WebSocket Origin matches the configured policy.
 
     Native clients commonly omit Origin, so absence is allowed. When Origin is
-    present, default to loopback-only and allow explicit configured origins via
+    present, default to a loopback origin that matches the request's own Host
+    origin (same host and port), or allow explicit configured origins via
     HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS. A ``*`` entry matches nothing.
     """
     origin = _header_get(headers, "origin")
@@ -805,19 +828,18 @@ def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
 
     allowed_origins = _allowed_ws_origins_from_env()
     if allowed_origins is None:
-        return _is_loopback_ws_origin(origin)
+        if not _is_loopback_ws_origin(origin):
+            return False
+        host_header = _header_get(headers, "host")
+        if not host_header:
+            return False
+        normalized_origin = _normalize_origin(origin)
+        if normalized_origin is None:
+            return False
+        scheme = normalized_origin.split("://", 1)[0]
+        return normalized_origin == _normalize_origin(f"{scheme}://{host_header.strip()}")
 
-    normalized_origin = _normalize_origin(origin)
-    if normalized_origin is None:
-        return False
-
-    normalized_allowed = {
-        normalized
-        for allowed in allowed_origins
-        for normalized in (_normalize_origin(allowed),)
-        if normalized is not None
-    }
-    return normalized_origin in normalized_allowed
+    return _origin_matches_env_allowlist(origin, allowed_origins)
 
 
 def _passthrough_usage_from_json(payload: Any, provider: str | None = None) -> dict[str, int]:

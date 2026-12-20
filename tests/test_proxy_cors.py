@@ -3,10 +3,11 @@
 The proxy binds on localhost and serves content endpoints (e.g. ``/v1/retrieve``
 returns raw, uncompressed tool outputs). A wildcard CORS origin combined with
 ``allow_credentials=True`` let any web page the user had open read those
-responses via a cross-origin fetch to ``127.0.0.1`` (CWE-346). The default
-policy must allow only loopback origins — on *any* port, since the bound port
-lives in the CLI/uvicorn layer, not in ``ProxyConfig`` — while still offering an
-explicit override for Docker / remote-dashboard deployments. See #863 / #864.
+responses via a cross-origin fetch to ``127.0.0.1`` (CWE-346). By default the
+proxy now allows no cross-origin reads at all: a same-origin dashboard does not
+need CORS, and a page on another loopback port is a different origin. Set
+``HEADROOM_CORS_ORIGINS`` to permit specific origins (or ``*`` for the old
+wildcard read behaviour). See #863 / #864.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from fastapi.testclient import TestClient
 from headroom.proxy.server import ProxyConfig, create_app
 
 
-def _make_client() -> TestClient:
+def _make_client(base_url: str | None = None) -> TestClient:
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
@@ -30,7 +31,8 @@ def _make_client() -> TestClient:
         ccr_context_tracking=False,
         image_optimize=False,
     )
-    return TestClient(create_app(config))
+    app = create_app(config)
+    return TestClient(app, base_url=base_url) if base_url else TestClient(app)
 
 
 def _preflight(client: TestClient, origin: str) -> httpx.Response:
@@ -46,19 +48,49 @@ def _preflight(client: TestClient, origin: str) -> httpx.Response:
     [
         "http://localhost:8787",
         "http://127.0.0.1:8787",
-        "http://localhost:9000",  # non-default port — must still be allowed
+        "http://localhost:9000",
         "http://127.0.0.1:54321",
         "https://localhost:8787",
-        "http://[::1]:8787",  # IPv6 loopback
-        "http://localhost",  # no explicit port
+        "http://[::1]:8787",
+        "http://localhost",
     ],
 )
-def test_loopback_origins_allowed_on_any_port(monkeypatch: pytest.MonkeyPatch, origin: str) -> None:
+def test_default_cors_does_not_allow_loopback_origins_on_any_port(
+    monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
-    resp = _preflight(_make_client(), origin)
-    assert resp.status_code == 200, resp.text
-    assert resp.headers.get("access-control-allow-origin") == origin
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    resp = _preflight(_make_client(base_url="http://127.0.0.1:8787"), origin)
+    assert resp.headers.get("access-control-allow-origin") is None
     # The original vulnerability was wildcard + credentials; credentials stay off.
+    assert resp.headers.get("access-control-allow-credentials") != "true"
+
+
+def test_same_origin_browser_request_does_not_need_cors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+    client = _make_client(base_url="http://127.0.0.1:8787")
+
+    resp = client.get("/health", headers={"Origin": "http://127.0.0.1:8787"})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("access-control-allow-origin") is None
+
+
+def test_explicit_allowlist_permits_loopback_origin_on_another_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "http://localhost:9000")
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    client = _make_client()
+
+    resp = _preflight(client, "http://localhost:9000")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:9000"
     assert resp.headers.get("access-control-allow-credentials") != "true"
 
 
@@ -98,7 +130,7 @@ def test_explicit_allowlist_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_wildcard_optback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "*")
     monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
-    client = _make_client()
+    client = _make_client(base_url="http://127.0.0.1:8787")
 
     # "*" widens which pages may read a response; it does not let a foreign
     # page drive the proxy, so the security gate refuses it before CORS runs.
