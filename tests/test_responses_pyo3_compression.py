@@ -89,6 +89,7 @@ class TestGilReleased:
         _ensure_binding()
         script = textwrap.dedent(
             """
+            import json
             import sys
             import threading
             import time
@@ -105,12 +106,22 @@ class TestGilReleased:
                     counter += 1
                     time.sleep(0)
 
-            body = b'{"input":[]}'
+            # A body large enough that each call spends real time in Rust.
+            # With a trivial body the detached window is too short for the
+            # waiting thread to reliably take the GIL, so the test flaked.
+            body = json.dumps(
+                {
+                    "input": [
+                        {"type": "message", "role": "user", "content": "hello world " * 8}
+                        for _ in range(5000)
+                    ]
+                }
+            ).encode()
             ticker = threading.Thread(target=tick, daemon=True)
             ticker.start()
             # Exclude progress made while Thread.start() released the GIL.
             counter = 0
-            for _ in range(2000):
+            for _ in range(50):
                 out, modified, *_ = compress_openai_responses_live_zone(
                     body, "payg", "gpt-4o-mini"
                 )
