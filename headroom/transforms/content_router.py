@@ -57,6 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from headroom.cache_economics import cache_read_multiplier
 from headroom.ccr_files import FileRetrieval
 
 from ..cache.compression_store import admit_deferred, defer_writes, without_pins
@@ -80,7 +81,7 @@ from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
 from . import mixed_content as _mixed_content
 from .base import Transform
-from .compression_policy import cache_write_multiplier_for_ttl
+from .compression_policy import CACHE_READ_MULTIPLIER, cache_write_multiplier_for_ttl
 from .compressor_registry import (
     CompressInput,
     CompressorDescriptor,
@@ -7185,6 +7186,7 @@ class ContentRouter(Transform):
         batch_state: dict[str, int | None] | None = None,
         p_alive_override: float | None = None,
         write_multiplier: float | None = None,
+        read_multiplier: float | None = None,
     ) -> bool:
         """Break-even gate for one candidate mutation (#856 P2, flag-gated).
 
@@ -7276,6 +7278,7 @@ class ContentRouter(Transform):
                 reads,
                 p_alive,
                 write_multiplier=write_multiplier,
+                read_multiplier=read_multiplier,
             )
         )
         allowed = gain > 0.0
@@ -7748,6 +7751,7 @@ class ContentRouter(Transform):
         # per-request property, like frozen_message_count.
         netcost_p_alive_override: float | None = None
         netcost_write_multiplier: float | None = None
+        netcost_read_multiplier: float | None = None
         if netcost_enabled:
             # Prefer the authoritative per-request prompt-cache TTL when the
             # caller has one; retain the env setting for other providers and
@@ -7763,6 +7767,9 @@ class ContentRouter(Transform):
                 if not math.isfinite(netcost_ttl) or netcost_ttl <= 0.0:
                     netcost_ttl = _net_cost_cache_ttl_seconds()
             netcost_write_multiplier = cache_write_multiplier_for_ttl(netcost_ttl)
+            netcost_read_multiplier = cache_read_multiplier(
+                getattr(tokenizer, "model", ""), CACHE_READ_MULTIPLIER
+            )
             netcost_suffix_tokens = [0] * (num_messages + 1)
             for j in range(num_messages - 1, -1, -1):
                 netcost_suffix_tokens[j] = netcost_suffix_tokens[j + 1] + _netcost_message_tokens(
@@ -7795,7 +7802,8 @@ class ContentRouter(Transform):
         # #856 P2b (flag-gated, default off): net-cost frozen-floor unlock.
         # Without the flag, every message in the provider's prefix cache
         # (index < frozen_message_count) is unconditionally skipped — mutating
-        # one trades a 90% read discount for a 25% write penalty (Anthropic).
+        # one trades a 90-97.5% read discount for a 25% write penalty
+        # (Anthropic).
         # That binary floor leaves money on the table: a 50K-token stale tool
         # dump with only a 10K cached suffix after it pays for itself many
         # times over. With HEADROOM_NET_COST_POLICY=1 a *string-content*
@@ -8289,6 +8297,7 @@ class ContentRouter(Transform):
                         batch_state=netcost_batch_state,
                         p_alive_override=netcost_p_alive_override,
                         write_multiplier=netcost_write_multiplier,
+                        read_multiplier=netcost_read_multiplier,
                     ):
                         # Net-cost gate: mutation would cost more in cache
                         # invalidation than it saves — leave untouched.
@@ -8602,6 +8611,7 @@ class ContentRouter(Transform):
                         batch_state=netcost_batch_state,
                         p_alive_override=netcost_p_alive_override,
                         write_multiplier=netcost_write_multiplier,
+                        read_multiplier=netcost_read_multiplier,
                     ):
                         result_slots[slot_idx] = message
                         if collect_diagnostics:
@@ -9258,7 +9268,8 @@ class ContentRouter(Transform):
              a sub-block of a tool_result's list content) is the client's
              explicit cache breakpoint. Modifying any byte of such a block changes
              the cache key the upstream provider matches against, turning
-             a 90% read discount into a 25% write penalty (Anthropic).
+             a 90-97.5% read discount into a 25% write penalty
+             (Anthropic).
              We never modify cache_control'd blocks, regardless of role
              or block type -- EXCEPT a tool_result in the request's final
              user/tool message. That message has never been forwarded, so

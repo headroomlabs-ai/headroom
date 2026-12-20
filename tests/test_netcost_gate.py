@@ -90,6 +90,24 @@ class TestNetCostGate:
         assert not _tool_slot_compressed(one_hour, messages)
         assert any(t.startswith("netcost:skip:") for t in one_hour.transforms_applied)
 
+    @pytest.mark.parametrize(("model", "read"), [("gpt-4o", 0.1), ("claude-opus-5-5", 0.05)])
+    def test_read_multiplier_follows_tokenizer_model(self, router, monkeypatch, model, read):
+        from headroom.transforms.compression_policy import CompressionPolicy
+
+        seen: list[float | None] = []
+        original = CompressionPolicy.net_mutation_gain
+
+        def spy(self, *args, **kwargs):
+            seen.append(kwargs.get("read_multiplier"))
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(CompressionPolicy, "net_mutation_gain", spy)
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = _messages(_tool_json(300), suffix_filler_words=1000)
+        tokenizer = Tokenizer(_provider.get_token_counter("gpt-4o"), model)
+        router.apply([dict(m) for m in messages], tokenizer)
+        assert seen and all(r == read for r in seen)
+
     def test_request_one_hour_marker_overrides_env_fallback(self, router, tokenizer, monkeypatch):
         monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
         monkeypatch.delenv("HEADROOM_NET_COST_CACHE_TTL_SECONDS", raising=False)

@@ -3,8 +3,13 @@
 Published per-model catalog rates always take precedence. These ratios are
 estimates for priced models whose catalog row has no cache rates. xAI uses
 a 0.16 read ratio and no write premium; known model rates override it.
+
+Anthropic's read ratio is not one number per family: some Claude releases bill
+cache hits below the standard 0.1x. :func:`cache_read_multiplier` is the one
+place that knows which (https://platform.claude.com/docs/en/about-claude/pricing).
 """
 
+import re
 from typing import Any
 
 CACHE_ECONOMICS: dict[str, dict[str, Any]] = {
@@ -30,3 +35,28 @@ CACHE_ECONOMICS: dict[str, dict[str, Any]] = {
     },
     "xai": {"read_multiplier": 0.16, "write_multiplier": 1.0, "label": "Automatic, no TTL control"},
 }
+
+#: Claude releases whose cache hits are billed below the standard 0.1x of base
+#: input. Matched anywhere in the id so dated, Bedrock (``anthropic.``,
+#: ``us.anthropic.``), Vertex (``@``) and dotted (``claude-opus-5.5``) forms hit.
+_CLAUDE_CACHE_READ_MULTIPLIERS: tuple[tuple[re.Pattern[str], float], ...] = (
+    (re.compile(r"(fable|mythos)-5[-.][12](?!\d)"), 0.025),
+    (re.compile(r"(opus|sonnet)-5[-.]5(?!\d)"), 0.05),
+)
+
+
+def cache_read_multiplier(model: str | None, default: float = 0.1) -> float:
+    """Base-input multiplier for a cache read (hit or refresh) on ``model``.
+
+    Claude Fable/Mythos 5.1 and 5.2 bill 0.025x, Opus 5.5 and Sonnet 5.5 0.05x,
+    and every other Claude model the standard 0.1x. ``default`` is returned
+    for any model not listed, so callers keep their own family ratio for
+    non-Claude models.
+    """
+    name = model.lower() if isinstance(model, str) else ""
+    if "claude" not in name:
+        return default
+    for pattern, multiplier in _CLAUDE_CACHE_READ_MULTIPLIERS:
+        if pattern.search(name):
+            return multiplier
+    return default

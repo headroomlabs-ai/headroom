@@ -3074,7 +3074,7 @@ class AnthropicHandlerMixin:
             # ALSO skip when overlay_cached_prefix just replayed a byte-identical
             # cached prefix (token mode): reverting to the raw originals there
             # would re-forward the uncompressed prefix and BUST the live prompt
-            # cache — trading a 90% read discount for a full re-write — which is
+            # cache — trading a 90-97.5% read discount for a full re-write — which is
             # far more expensive than the small tail inflation this guard exists
             # to avoid. The nominal "inflation" is also an artifact of comparing
             # the cached (compressed) forwarding against the raw original count.

@@ -252,6 +252,19 @@ class TestNetCostFormula:
         assert abs(p.break_even_reads(50_000, 10_000) - 2.3) < 0.05
         assert p.break_even_reads(0, 10_000) == 0.0
 
+    def test_read_multiplier_overrides_default(self):
+        # R = ((w - r) / r) * S/dT: at r = 0.05 the 2K/50K anchor doubles to 600.
+        from headroom.cache_economics import cache_read_multiplier
+
+        p = policy_for_mode(AuthMode.PAYG)
+        r = cache_read_multiplier("claude-opus-5-5")
+        assert abs(p.break_even_reads(2_000, 50_000, read_multiplier=r) - 600.0) < 0.5
+        gain = p.net_mutation_gain(2_000, 50_000, 10.0, 1.0, read_multiplier=r)
+        assert gain == pytest.approx(2_000 * (1.25 + 0.05 * 9) - 1.2 * 52_000)
+        assert p.should_mutate_deep(50_000, 10_000, 3.0, 1.0, read_multiplier=r) == (
+            p.net_mutation_gain(50_000, 10_000, 3.0, 1.0, read_multiplier=r) > 0.0
+        )
+
     def test_constants_match_rust(self):
         from headroom.transforms.compression_policy import (
             CACHE_READ_MULTIPLIER,

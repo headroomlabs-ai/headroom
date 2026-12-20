@@ -1,0 +1,35 @@
+{
+  "description": "Cache-read multipliers (fraction of base input) both languages are checked against, so the hand-mirrored tables cannot drift. tests/test_cache_read_multiplier_parity.py checks headroom.cache_economics.cache_read_multiplier and its _CLAUDE_CACHE_READ_MULTIPLIERS; crates/headroom-core/src/compression_policy.rs checks cache_read_multiplier_for_model and CLAUDE_CACHE_READ_MULTIPLIERS. Source: https://platform.claude.com/docs/en/about-claude/pricing (2026-12-20).",
+  "default": 0.1,
+  "rows": [
+    {"models": "Claude Fable/Mythos 5.1 and 5.2", "multiplier": 0.025},
+    {"models": "Claude Opus 5.5 and Sonnet 5.5", "multiplier": 0.05}
+  ],
+  "cases": [
+    {"model": "claude-fable-5-1", "multiplier": 0.025},
+    {"model": "claude-fable-5-2", "multiplier": 0.025},
+    {"model": "claude-mythos-5-1-20261001", "multiplier": 0.025},
+    {"model": "anthropic.claude-mythos-5-2-v1:0", "multiplier": 0.025},
+    {"model": "claude-fable-5.2", "multiplier": 0.025},
+    {"model": "claude-opus-5-5", "multiplier": 0.05},
+    {"model": "claude-opus-5-5-20261115", "multiplier": 0.05},
+    {"model": "CLAUDE-OPUS-5-5", "multiplier": 0.05},
+    {"model": "anthropic/claude-opus-5.5", "multiplier": 0.05},
+    {"model": "claude-sonnet-5-5", "multiplier": 0.05},
+    {"model": "claude-sonnet-5-5[1m]", "multiplier": 0.05},
+    {"model": "us.anthropic.claude-sonnet-5-5-v1:0", "multiplier": 0.05},
+    {"model": "claude-sonnet-5-5@20261201", "multiplier": 0.05},
+    {"model": "claude-fable-5", "multiplier": 0.1},
+    {"model": "claude-fable-5-20261101", "multiplier": 0.1},
+    {"model": "claude-fable-5-3", "multiplier": 0.1},
+    {"model": "claude-fable-5-12", "multiplier": 0.1},
+    {"model": "claude-opus-5", "multiplier": 0.1},
+    {"model": "claude-opus-5-50", "multiplier": 0.1},
+    {"model": "claude-sonnet-5", "multiplier": 0.1},
+    {"model": "claude-haiku-5-5", "multiplier": 0.1},
+    {"model": "claude-opus-4-5-20251101", "multiplier": 0.1},
+    {"model": "opus-5-5", "multiplier": 0.1},
+    {"model": "gpt-5.5", "multiplier": 0.1},
+    {"model": "", "multiplier": 0.1}
+  ]
+}

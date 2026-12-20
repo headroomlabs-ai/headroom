@@ -98,6 +98,10 @@
 //! gates already produce the correct per-mode behaviour — there's no
 //! user-visible reason to refactor them now.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::auth_mode::AuthMode;
 
 // ── F2.2 per-mode default values (CONSERVATIVE pending bake telemetry) ──
@@ -140,8 +144,38 @@ pub const CACHE_WRITE_MULTIPLIER_1H: f32 = 2.0;
 
 /// Anthropic prompt-cache read multiplier: a `cache_read` token costs
 /// 0.1× a plain input token. Input to the net-cost mutation formula
-/// (#856).
+/// (#856). Some models bill less; see [`cache_read_multiplier_for_model`].
 pub const CACHE_READ_MULTIPLIER: f32 = 0.1;
+
+/// Claude releases whose cache hits bill below [`CACHE_READ_MULTIPLIER`]
+/// (https://platform.claude.com/docs/en/about-claude/pricing). Mirrors
+/// `headroom.cache_economics._CLAUDE_CACHE_READ_MULTIPLIERS`.
+static CLAUDE_CACHE_READ_MULTIPLIERS: LazyLock<[(Regex, f32); 2]> = LazyLock::new(|| {
+    [
+        (
+            Regex::new(r"(fable|mythos)-5[-.][12](\D|$)").expect("valid regex"),
+            0.025,
+        ),
+        (
+            Regex::new(r"(opus|sonnet)-5[-.]5(\D|$)").expect("valid regex"),
+            0.05,
+        ),
+    ]
+});
+
+/// Return the cache-read multiplier for `model`: 0.025× on Claude
+/// Fable/Mythos 5.1 and 5.2, 0.05× on Opus 5.5 and Sonnet 5.5, and
+/// [`CACHE_READ_MULTIPLIER`] for every other model.
+pub fn cache_read_multiplier_for_model(model: &str) -> f32 {
+    let name = model.to_lowercase();
+    if !name.contains("claude") {
+        return CACHE_READ_MULTIPLIER;
+    }
+    CLAUDE_CACHE_READ_MULTIPLIERS
+        .iter()
+        .find(|(pattern, _)| pattern.is_match(&name))
+        .map_or(CACHE_READ_MULTIPLIER, |(_, multiplier)| *multiplier)
+}
 
 /// Return the cache-write multiplier for a prompt-cache TTL tier.
 ///
@@ -301,8 +335,30 @@ impl CompressionPolicy {
         p_alive: f32,
         write_multiplier: Option<f32>,
     ) -> f32 {
+        self.net_mutation_gain_with_multipliers(
+            delta_t,
+            suffix_tokens,
+            expected_reads,
+            p_alive,
+            write_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::net_mutation_gain`] with explicit cache-write and
+    /// cache-read multipliers. `None` uses the 5-minute write default and
+    /// [`CACHE_READ_MULTIPLIER`].
+    pub fn net_mutation_gain_with_multipliers(
+        &self,
+        delta_t: u32,
+        suffix_tokens: u32,
+        expected_reads: f32,
+        p_alive: f32,
+        write_multiplier: Option<f32>,
+        read_multiplier: Option<f32>,
+    ) -> f32 {
         let w = write_multiplier.unwrap_or(CACHE_WRITE_MULTIPLIER);
-        let r = CACHE_READ_MULTIPLIER;
+        let r = read_multiplier.unwrap_or(CACHE_READ_MULTIPLIER);
         // f32::max ignores NaN (returns the other operand), so NaN reads
         // land on 0.0; clamp would propagate NaN, so guard alive explicitly.
         let reads = expected_reads.max(0.0);
@@ -350,12 +406,34 @@ impl CompressionPolicy {
         p_alive: f32,
         write_multiplier: Option<f32>,
     ) -> bool {
-        self.net_mutation_gain_with_write_multiplier(
+        self.should_mutate_deep_with_multipliers(
             delta_t,
             suffix_tokens,
             expected_reads,
             p_alive,
             write_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::should_mutate_deep`] with explicit cache-write and
+    /// cache-read multipliers.
+    pub fn should_mutate_deep_with_multipliers(
+        &self,
+        delta_t: u32,
+        suffix_tokens: u32,
+        expected_reads: f32,
+        p_alive: f32,
+        write_multiplier: Option<f32>,
+        read_multiplier: Option<f32>,
+    ) -> bool {
+        self.net_mutation_gain_with_multipliers(
+            delta_t,
+            suffix_tokens,
+            expected_reads,
+            p_alive,
+            write_multiplier,
+            read_multiplier,
         ) > 0.0
     }
 
@@ -383,11 +461,23 @@ impl CompressionPolicy {
         suffix_tokens: u32,
         write_multiplier: Option<f32>,
     ) -> f32 {
+        self.break_even_reads_with_multipliers(delta_t, suffix_tokens, write_multiplier, None)
+    }
+
+    /// Variant of [`Self::break_even_reads`] with explicit cache-write and
+    /// cache-read multipliers.
+    pub fn break_even_reads_with_multipliers(
+        &self,
+        delta_t: u32,
+        suffix_tokens: u32,
+        write_multiplier: Option<f32>,
+        read_multiplier: Option<f32>,
+    ) -> f32 {
         if delta_t == 0 {
             return 0.0;
         }
         let w = write_multiplier.unwrap_or(CACHE_WRITE_MULTIPLIER);
-        let r = CACHE_READ_MULTIPLIER;
+        let r = read_multiplier.unwrap_or(CACHE_READ_MULTIPLIER);
         ((w - r) / r) * ((suffix_tokens as f32) / (delta_t as f32))
     }
 }
@@ -592,5 +682,69 @@ mod tests {
         let shallow = p.break_even_reads(50_000, 10_000);
         assert!((shallow - 2.3).abs() < 0.05, "break-even = {shallow}");
         assert_eq!(p.break_even_reads(0, 10_000), 0.0);
+    }
+
+    #[test]
+    fn cache_read_multiplier_follows_model() {
+        for (model, want) in [
+            ("claude-fable-5-2", 0.025),
+            ("claude-mythos-5-1-20261001", 0.025),
+            ("claude-opus-5-5", 0.05),
+            ("us.anthropic.claude-sonnet-5-5-v1:0", 0.05),
+            ("anthropic/claude-opus-5.5", 0.05),
+            ("claude-fable-5", CACHE_READ_MULTIPLIER),
+            ("claude-fable-5-20261101", CACHE_READ_MULTIPLIER),
+            ("claude-opus-5", CACHE_READ_MULTIPLIER),
+            ("claude-haiku-5-5", CACHE_READ_MULTIPLIER),
+            ("gpt-5.5", CACHE_READ_MULTIPLIER),
+            ("", CACHE_READ_MULTIPLIER),
+        ] {
+            assert_eq!(cache_read_multiplier_for_model(model), want, "{model}");
+        }
+    }
+
+    /// Shared with `tests/test_cache_read_multiplier_parity.py`, which checks
+    /// the Python table against the same cases.
+    const CACHE_READ_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/parity/fixtures/cache_read_multipliers/cases.json"
+    ));
+
+    #[test]
+    fn cache_read_multiplier_matches_python_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(CACHE_READ_FIXTURE).unwrap();
+        let close = |got: f32, want: &serde_json::Value| {
+            (f64::from(got) - want.as_f64().unwrap()).abs() < 1e-6
+        };
+        assert!(close(CACHE_READ_MULTIPLIER, &fixture["default"]));
+        let cases = fixture["cases"].as_array().unwrap();
+        for case in cases {
+            let model = case["model"].as_str().unwrap();
+            let got = cache_read_multiplier_for_model(model);
+            assert!(close(got, &case["multiplier"]), "{model}: {got}");
+        }
+        // Same rows in the same order, and every row exercised by a case.
+        let rows = fixture["rows"].as_array().unwrap();
+        assert_eq!(CLAUDE_CACHE_READ_MULTIPLIERS.len(), rows.len());
+        for ((pattern, multiplier), row) in CLAUDE_CACHE_READ_MULTIPLIERS.iter().zip(rows) {
+            assert!(close(*multiplier, &row["multiplier"]), "{pattern}");
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| pattern.is_match(&c["model"].as_str().unwrap().to_lowercase())),
+                "no fixture case hits {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn break_even_reads_uses_read_multiplier() {
+        // R = ((w − r) / r)·S/ΔT: at r = 0.05 a 2K/50K edit needs
+        // 24·25 = 600 reads, double the 0.1× anchor.
+        let p = CompressionPolicy::for_mode(AuthMode::Payg);
+        let r = p.break_even_reads_with_multipliers(2_000, 50_000, None, Some(0.05));
+        assert!((r - 600.0).abs() < 0.5, "break-even = {r}");
+        let default = p.break_even_reads_with_multipliers(2_000, 50_000, None, None);
+        assert_eq!(default, p.break_even_reads(2_000, 50_000));
     }
 }

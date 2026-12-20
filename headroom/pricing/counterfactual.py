@@ -62,7 +62,7 @@ from enum import Enum
 from functools import lru_cache
 from typing import Any
 
-from headroom.cache_economics import CACHE_ECONOMICS
+from headroom.cache_economics import CACHE_ECONOMICS, cache_read_multiplier
 from headroom.log_safety import describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.pricing.cache_ttl import CACHE_WRITE_MULTIPLIERS
@@ -599,7 +599,7 @@ def resolve_rates(
         # Prefer explicit routing context, otherwise use the catalog identity.
         family = _cache_family(resolved_model, provider, info.get("litellm_provider"))
         if family is not None:
-            return _ratio_rates(base, family, BASIS_PROVIDER_RATIO)
+            return _ratio_rates(base, family, BASIS_PROVIDER_RATIO, resolved_model)
 
     return CacheRates(
         read=read,
@@ -633,16 +633,17 @@ def _cache_family(model: str, provider: Any, catalog_provider: Any = None) -> st
     return None
 
 
-def _ratio_rates(base: float, family: str, basis: str) -> CacheRates:
+def _ratio_rates(base: float, family: str, basis: str, model: str = "") -> CacheRates:
     """Rates for every bucket derived from ``base`` by ``family``'s cache ratios.
 
-    A family that bills a write premium (Anthropic, Bedrock) has a 1h write at
+    ``model`` refines the read ratio for releases that bill their own (see
+    :func:`~headroom.cache_economics.cache_read_multiplier`). A family that bills a write premium (Anthropic, Bedrock) has a 1h write at
     its structural multiple; one that does not has no 5m/1h trade to price.
     """
     econ = CACHE_ECONOMICS[family]
     write = base * float(econ["write_multiplier"])
     return CacheRates(
-        read=base * float(econ["read_multiplier"]),
+        read=base * cache_read_multiplier(model, float(econ["read_multiplier"])),
         write_5m=write,
         write_1h=base * CACHE_WRITE_MULTIPLIERS["1h"] if write > base else write,
         uncached=base,
@@ -663,8 +664,11 @@ def _fallback_cache_rates(model: str, provider: str | None, base: float) -> Cach
     """
     from headroom.pricing.litellm_pricing import alias_target
 
-    family = _cache_family(alias_target(model), provider)
-    return None if family is None else _ratio_rates(base, family, BASIS_FALLBACK_PROVIDER_RATIO)
+    target = alias_target(model)
+    family = _cache_family(target, provider)
+    if family is None:
+        return None
+    return _ratio_rates(base, family, BASIS_FALLBACK_PROVIDER_RATIO, target)
 
 
 def long_context_premium_avoided_usd(

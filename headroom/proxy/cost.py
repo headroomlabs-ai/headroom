@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from headroom.cache_economics import CACHE_ECONOMICS as _CACHE_ECONOMICS
+from headroom.cache_economics import cache_read_multiplier
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.proxy.budget_basis_policy import (
@@ -314,6 +315,7 @@ def build_prefix_cache_stats(
                             )
                             cache_prices = None
                         best_tokens = tokens_sent
+                        read_mult = cache_read_multiplier(model_name, econ["read_multiplier"])
 
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
@@ -1063,7 +1065,7 @@ class CostTracker:
             model: Model name for pricing lookup
             input_tokens: Non-cached input tokens (excludes cache_read)
             output_tokens: Output tokens
-            cache_read_tokens: Tokens served from cache (~10% of input rate)
+            cache_read_tokens: Tokens served from cache (~2.5-10% of input rate, per model)
             cache_write_tokens: Tokens written to cache (~125% of input rate)
         """
         if model.startswith("passthrough:"):

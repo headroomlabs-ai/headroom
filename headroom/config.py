@@ -927,11 +927,13 @@ class PrefixFreezeConfig:
     When enabled, tracks provider prefix cache state across turns and freezes
     already-cached messages so the transform pipeline skips them. This prevents
     Headroom from invalidating the provider's prefix cache (which would replace
-    a 90% read discount with a 25% write penalty on Anthropic).
+    a 90-97.5% read discount, depending on the model, with a 25% write
+    penalty on Anthropic).
 
     The force_compress_threshold controls when compression savings are large
-    enough to justify busting the cache. For Anthropic (90% read discount),
-    compression must save >90% of tokens in the frozen prefix to be worth it.
+    enough to justify busting the cache. For Anthropic (90% read discount on
+    most models), compression must save >90% of tokens in the frozen prefix
+    to be worth it.
     """
 
     enabled: bool = True

@@ -9,7 +9,7 @@ Anthropic Caching Characteristics:
 - Minimum 1024 tokens for caching to be effective
 - Maximum 4 cache breakpoints per request
 - 5-minute TTL (extended on cache hit)
-- Cost: 25% MORE to write to cache, 90% LESS to read
+- Cost: 25% MORE to write to cache, 90-97.5% LESS to read (by model)
 
 Usage:
     from headroom.cache import AnthropicCacheOptimizer, OptimizationContext
@@ -28,6 +28,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from headroom.cache_economics import cache_read_multiplier
+
 from .base import (
     BaseCacheOptimizer,
     BreakpointLocation,
@@ -44,7 +46,7 @@ ANTHROPIC_MIN_CACHEABLE_TOKENS = 1024
 ANTHROPIC_MAX_BREAKPOINTS = 4
 ANTHROPIC_CACHE_TTL_SECONDS = 300  # 5 minutes
 ANTHROPIC_WRITE_COST_MULTIPLIER = 1.25  # 25% more to write
-ANTHROPIC_READ_COST_MULTIPLIER = 0.10  # 90% less to read
+ANTHROPIC_READ_COST_MULTIPLIER = 0.10  # 90% less to read; some models less still
 
 
 @dataclass
@@ -505,13 +507,14 @@ class AnthropicCacheOptimizer(BaseCacheOptimizer):
 
         total_tokens = sum(s.token_count for s in sections)
         cacheable_ratio = plan.total_cacheable_tokens / total_tokens
-        return 90.0 * cacheable_ratio
+        read_multiplier = self.get_cache_read_cost_multiplier(context.model)
+        return 100.0 * (1.0 - read_multiplier) * cacheable_ratio
 
     def get_cache_write_cost_multiplier(self) -> float:
         return ANTHROPIC_WRITE_COST_MULTIPLIER
 
-    def get_cache_read_cost_multiplier(self) -> float:
-        return ANTHROPIC_READ_COST_MULTIPLIER
+    def get_cache_read_cost_multiplier(self, model: str = "") -> float:
+        return cache_read_multiplier(model, ANTHROPIC_READ_COST_MULTIPLIER)
 
     def get_cache_ttl_seconds(self) -> int:
         return ANTHROPIC_CACHE_TTL_SECONDS
