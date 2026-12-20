@@ -220,8 +220,9 @@ def test_preserve_filename_lists_among_dense_lines(entry):
 
 
 @pytest.mark.parametrize("pixel", [255, 254, 253, 252])
-def test_flattened_base64_image_still_elided(pixel):
-    image = b"P5\n48 48\n255\n" + bytes([pixel]) * (48 * 48)
+@pytest.mark.parametrize("size", [48, 120])
+def test_flattened_base64_image_still_elided(pixel, size):
+    image = f"P5\n{size} {size}\n255\n".encode() + bytes([pixel]) * (size * size)
     line = " ".join(base64.encodebytes(image).decode().splitlines())
     out, count = elide_dense_lines(line)
     assert count == 1
@@ -235,6 +236,13 @@ def test_flattened_base64_image_still_elided(pixel):
 def test_repeated_absolute_paths_survive(entry):
     paths = [entry.format(i) for i in range(40)]
     line = " ".join(paths * 2)
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_fixed_width_absolute_paths_survive():
+    paths = [f"/workspace/{i:054d}/Dockerfile" for i in range(40)]
+    assert len(paths[0]) == 76
+    line = " ".join(paths)
     assert elide_dense_lines(line) == (line, 0)
 
 
