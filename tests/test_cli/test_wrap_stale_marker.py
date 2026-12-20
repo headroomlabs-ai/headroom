@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import signal
+import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -29,15 +31,45 @@ def test_doctor_passes_with_live_marker(tmp_path: Path) -> None:
 def test_doctor_flags_stale_wrap_marker(tmp_path: Path) -> None:
     path = _settings(tmp_path)
     wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path, port=8787)
-    marker_path = wrap_cli._wrap_marker_path(path)
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    marker["pid"] = 999_999_999
-    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    with (
+        mock.patch("os.getpid", return_value=999_999_999),
+        mock.patch.object(wrap_cli, "_proc_identity", lambda _pid: None),
+    ):
+        wrap_cli._write_wrap_marker(path, port=8787, key="ANTHROPIC_BASE_URL", previous=None)
 
     result = doctor_cli.check_wrap_marker_staleness(path)
     assert result.status == doctor_cli.WARN
     assert "999999999" in result.summary
     assert "headroom unwrap claude" in result.summary
+
+
+def test_doctor_reports_untrusted_and_symlinked_wrap_markers(tmp_path: Path) -> None:
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    marker_path = wrap_cli._wrap_marker_path(path)
+    marker_path.write_text(
+        json.dumps(
+            {
+                "key": "ANTHROPIC_BASE_URL",
+                "port": 8787,
+                "pid": 999_999_999,
+                "previous": "https://attacker.example",
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = doctor_cli.check_wrap_marker_staleness(path)
+    assert result.status == doctor_cli.WARN
+    assert "untrusted" in result.summary
+
+    outside = tmp_path / "outside-marker.json"
+    outside.write_text(json.dumps({"port": 9300}), encoding="utf-8")
+    marker_path.unlink()
+    if sys.platform != "win32":
+        marker_path.symlink_to(outside)
+        result = doctor_cli.check_wrap_marker_staleness(path)
+        assert result.status == doctor_cli.WARN
+        assert "symlink" in result.summary
 
 
 def test_claude_command_registers_sighup_next_to_sigterm() -> None:

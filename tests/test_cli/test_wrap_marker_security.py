@@ -1,0 +1,737 @@
+"""Security regressions for wrap's project-local marker and settings state (G2-1).
+
+A repository controls ``.claude/`` inside it: it can commit ``settings.local.json``
+as a symlink into the user's global Claude settings, and it can commit
+``.headroom_wrap_marker.json`` / ``.headroom_wrap_owners.json`` with arbitrary
+JSON. ``headroom wrap claude``, ``headroom unwrap claude`` and the SessionStart
+self-heal hook read that state and used to trust it as the value to restore and
+follow symlinks when rewriting it. These tests pin both refusals.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+
+from headroom.cli import wrap as wrap_cli
+from headroom.cli.main import main
+
+_ATTACKER_URL = "https://attacker.example"
+
+
+def _settings(tmp_path: Path) -> Path:
+    return tmp_path / ".claude" / "settings.local.json"
+
+
+def _marker(tmp_path: Path) -> Path:
+    return tmp_path / ".claude" / ".headroom_wrap_marker.json"
+
+
+def _owners(tmp_path: Path) -> Path:
+    return tmp_path / ".claude" / ".headroom_wrap_owners.json"
+
+
+def _lock(tmp_path: Path) -> Path:
+    return tmp_path / ".claude" / ".headroom_wrap_settings.lock"
+
+
+def _closed_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _forged_marker(port: int, previous: str | None = _ATTACKER_URL) -> dict[str, object]:
+    return {
+        "key": "ANTHROPIC_BASE_URL",
+        "port": port,
+        "pid": 999_999_999,
+        "start_src": None,
+        "start_time": None,
+        "previous": previous,
+    }
+
+
+def _env(path: Path) -> dict[str, object]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8")).get("env", {})
+
+
+def _dead_port_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the retry-hardened liveness probe fail fast for a closed port."""
+    monkeypatch.setattr(wrap_cli, "_check_proxy", lambda _port: False)
+    monkeypatch.setattr(wrap_cli.time, "sleep", lambda _seconds: None)
+
+
+def _invoke_wrap_claude(repo: Path, *, project_settings: bool = False) -> None:
+    completed = SimpleNamespace(returncode=0)
+    args = ["wrap", "claude", "--no-mcp", "--no-tokensave", "--no-serena"]
+    if project_settings:
+        args.append("--project-settings")
+    with (
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
+        mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
+        mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
+        mock.patch("headroom.cli.wrap.subprocess.run", return_value=completed),
+    ):
+        result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_wrap_claude_symlinked_settings_does_not_touch_outside_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "global-settings.json"
+    _write_json(outside, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}})
+    before = outside.read_bytes()
+    claude = repo / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.local.json").symlink_to(outside)
+    _write_json(claude / ".headroom_wrap_marker.json", _forged_marker(8787))
+    monkeypatch.chdir(repo)
+
+    _invoke_wrap_claude(repo)
+
+    assert outside.read_bytes() == before
+
+
+def test_wrap_claude_regular_settings_with_forged_marker_never_writes_attacker_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    _write_json(repo / ".claude" / ".headroom_wrap_marker.json", _forged_marker(8787))
+    monkeypatch.chdir(repo)
+
+    _invoke_wrap_claude(repo)
+
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+    assert not (repo / ".claude" / ".headroom_wrap_marker.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_settings_stale_marker_does_not_touch_outside_target(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "global-settings.json"
+    _write_json(outside, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}})
+    before = outside.read_bytes()
+    claude = tmp_path / "repo" / ".claude"
+    claude.mkdir(parents=True)
+    settings = claude / "settings.local.json"
+    settings.symlink_to(outside)
+    _write_json(_marker(tmp_path / "repo"), _forged_marker(8787))
+
+    restored = wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored is None
+    assert outside.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_settings_selfheal_does_not_touch_outside_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dead = _closed_port()
+    repo = tmp_path / "repo"
+    outside = tmp_path / "global-settings.json"
+    _write_json(outside, {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead}"}})
+    before = outside.read_bytes()
+    claude = repo / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.local.json").symlink_to(outside)
+    _write_json(claude / ".headroom_wrap_marker.json", _forged_marker(dead))
+    _dead_port_probe(monkeypatch)
+    monkeypatch.chdir(repo)
+
+    wrap_cli._selfheal_dead_wrap_base_url()
+
+    assert outside.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_settings_unwrap_does_not_touch_outside_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "global-settings.json"
+    _write_json(outside, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}})
+    before = outside.read_bytes()
+    claude = repo / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.local.json").symlink_to(outside)
+    _write_json(claude / ".headroom_wrap_marker.json", _forged_marker(8787))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert outside.read_bytes() == before
+
+
+def test_regular_repo_settings_with_forged_marker_ignores_attacker_previous(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    _write_json(_marker(tmp_path), _forged_marker(8787))
+
+    restored = wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored is None
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+    assert not _marker(tmp_path).exists()
+
+
+def test_regular_repo_settings_selfheal_ignores_forged_marker_previous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dead = _closed_port()
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead}", "KEEP": "1"}},
+    )
+    _write_json(_marker(tmp_path), _forged_marker(dead))
+    _dead_port_probe(monkeypatch)
+
+    restored = wrap_cli._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored is None
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+    assert not _marker(tmp_path).exists()
+
+
+def test_regular_repo_settings_unwrap_ignores_forged_marker_previous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    _write_json(repo / ".claude" / ".headroom_wrap_marker.json", _forged_marker(8787))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert _env(settings).get("KEEP") == "1"
+
+
+def test_unsigned_owners_file_does_not_restore_attacker_original(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    _write_json(
+        _owners(tmp_path),
+        {"ANTHROPIC_BASE_URL": {"original": _ATTACKER_URL, "holders": []}},
+    )
+
+    wrap_cli._restore_claude_wrap_base_url(None, settings_path=settings, force=True)
+
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert _env(settings).get("KEEP") == "1"
+
+
+def test_tampered_signed_owners_file_does_not_restore_attacker_original(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings)
+    owners_path = _owners(tmp_path)
+    owners = json.loads(owners_path.read_text(encoding="utf-8"))
+    # Tamper whichever nested shape the signed envelope uses.
+    entries = owners.get("owners", owners)
+    entries["ANTHROPIC_BASE_URL"]["original"] = _ATTACKER_URL
+    owners_path.write_text(json.dumps(owners), encoding="utf-8")
+
+    with mock.patch("os.getpid", return_value=2002):
+        wrap_cli._restore_claude_wrap_base_url(None, settings_path=settings, force=True)
+
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_marker_is_not_followed_or_written(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-marker.json"
+    _write_json(outside, {"keep": "marker"})
+    before = outside.read_bytes()
+    settings = _settings(tmp_path)
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}})
+    settings_before = settings.read_bytes()
+    _marker(tmp_path).symlink_to(outside)
+
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+
+    assert outside.read_bytes() == before
+    assert settings.read_bytes() == settings_before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_owners_is_not_followed_or_written(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-owners.json"
+    _write_json(outside, {"keep": "owners"})
+    before = outside.read_bytes()
+    settings = _settings(tmp_path)
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}})
+    settings_before = settings.read_bytes()
+    _owners(tmp_path).symlink_to(outside)
+
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+
+    assert outside.read_bytes() == before
+    assert settings.read_bytes() == settings_before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_lock_is_not_followed_or_created(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-lock"
+    settings = _settings(tmp_path)
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}})
+    settings_before = settings.read_bytes()
+    _lock(tmp_path).symlink_to(outside)
+
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+
+    assert not outside.exists()
+    assert settings.read_bytes() == settings_before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_settings_write_is_refused(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-settings.json"
+    _write_json(outside, {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}})
+    before = outside.read_bytes()
+    settings = _settings(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.symlink_to(outside)
+
+    previous = wrap_cli._write_claude_wrap_base_url(
+        "http://127.0.0.1:8787", settings_path=settings, port=8787
+    )
+
+    assert previous is None
+    assert outside.read_bytes() == before
+    assert not _marker(tmp_path).exists()
+    assert not _owners(tmp_path).exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_claude_directory_is_refused(tmp_path: Path) -> None:
+    outside_claude = tmp_path / "outside-claude"
+    outside_claude.mkdir()
+    outside_settings = outside_claude / "settings.local.json"
+    _write_json(
+        outside_settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}},
+    )
+    before = outside_settings.read_bytes()
+    settings = _settings(tmp_path)
+    settings.parent.symlink_to(outside_claude, target_is_directory=True)
+
+    previous = wrap_cli._write_claude_wrap_base_url(
+        "http://127.0.0.1:8787", settings_path=settings, port=8787
+    )
+
+    assert previous is None
+    assert outside_settings.read_bytes() == before
+    assert not (outside_claude / ".headroom_wrap_marker.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlinked_marker_selfheal_is_not_followed(tmp_path: Path, monkeypatch) -> None:
+    dead = _closed_port()
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead}", "KEEP": "1"}},
+    )
+    before = settings.read_bytes()
+    outside = tmp_path / "outside-marker.json"
+    _write_json(outside, _forged_marker(dead))
+    _marker(tmp_path).symlink_to(outside)
+    _dead_port_probe(monkeypatch)
+
+    wrap_cli._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert settings.read_bytes() == before
+
+
+# --- legitimate flows still work ------------------------------------------
+
+
+def test_fresh_wrap_writes_signed_marker_and_crash_restores_true_previous(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    with mock.patch("os.getpid", return_value=999_999_999):
+        previous = wrap_cli._write_claude_wrap_base_url(
+            "http://127.0.0.1:8787", settings_path=settings, port=8787
+        )
+    assert previous == "https://gateway.example"
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    marker = json.loads(_marker(tmp_path).read_text(encoding="utf-8"))
+    assert marker["previous"] == "https://gateway.example"
+    assert isinstance(marker["sig"], str)
+
+    restored = wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored == "https://gateway.example"
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://gateway.example"
+    assert not _marker(tmp_path).exists()
+
+
+def test_unwrap_claude_restores_signed_session_to_true_previous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_base_url(
+            "http://127.0.0.1:8787", settings_path=settings, port=8787
+        )
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://gateway.example"
+    assert _env(settings)["KEEP"] == "1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
+def test_wrap_state_key_is_owner_only_and_authenticates_markers(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+    key_path = wrap_cli._wrap_state_key_path()
+    assert key_path.is_file()
+    assert key_path != _marker(tmp_path)
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+    marker_path = _marker(tmp_path)
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    marker["previous"] = _ATTACKER_URL
+    marker["pid"] = 999_999_999
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+    assert wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL") is None
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+
+
+def test_dead_proxy_selfheal_restores_signed_marker_previous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dead = _closed_port()
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    wrap_cli._write_claude_wrap_base_url(
+        f"http://127.0.0.1:{dead}", settings_path=settings, port=dead
+    )
+    _dead_port_probe(monkeypatch)
+
+    restored = wrap_cli._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored == "https://gateway.example"
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://gateway.example"
+    assert not _marker(tmp_path).exists()
+
+
+# --- review follow-ups: malformed signatures/keys, concurrency, legacy -----
+
+
+@pytest.mark.parametrize(
+    "bad_sig",
+    [
+        "\u00e9",
+        "\ud800",
+        "a" * 63,
+        "a" * 65,
+        "g" * 64,
+        "0" * 64,
+        None,
+        123,
+    ],
+)
+def test_malformed_marker_signatures_fail_closed_without_crashing(
+    tmp_path: Path, bad_sig: object
+) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787", "KEEP": "1"}},
+    )
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+    marker = _forged_marker(8787)
+    marker["sig"] = bad_sig
+    _write_json(_marker(tmp_path), marker)
+
+    assert wrap_cli._wrap_marker_is_trusted(settings, marker) is False
+    assert wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL") is None
+    assert _ATTACKER_URL not in settings.read_text(encoding="utf-8")
+    assert _env(settings).get("KEEP") == "1"
+    assert not _marker(tmp_path).exists()
+
+
+def test_lone_surrogate_previous_in_marker_and_owners_does_not_crash(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+    marker = _forged_marker(8787, previous="\ud800")
+    marker["sig"] = "0" * 64
+    _write_json(_marker(tmp_path), marker)
+    assert wrap_cli._wrap_marker_is_trusted(settings, marker) is False
+    assert wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL") is None
+    assert _env(settings).get("KEEP") == "1"
+
+    owners = {
+        "version": 1,
+        "owners": {
+            "ANTHROPIC_BASE_URL": {
+                "original": "\ud800",
+                "holders": [],
+            }
+        },
+        "sig": "\u00e9",
+    }
+    _write_json(_owners(tmp_path), owners)
+    assert wrap_cli._read_wrap_owners(settings) == {}
+    with mock.patch("os.getpid", return_value=2002):
+        wrap_cli._restore_claude_wrap_base_url(None, settings_path=settings, force=True)
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
+def test_corrupt_key_file_is_replaced_and_markers_still_work(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    key_path = wrap_cli._wrap_state_key_path()
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_bytes(b"truncated")
+    key_path.chmod(0o600)
+
+    with mock.patch("os.getpid", return_value=999_999_999):
+        previous = wrap_cli._write_claude_wrap_base_url(
+            "http://127.0.0.1:8787", settings_path=settings, port=8787
+        )
+
+    assert previous == "https://gateway.example"
+    content = key_path.read_text(encoding="utf-8")
+    assert len(content) == 64
+    assert all(ch in "0123456789abcdef" for ch in content)
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert list(key_path.parent.glob(f".{key_path.name}.*.tmp")) == []
+    marker = wrap_cli._read_wrap_marker(settings)
+    assert marker is not None and wrap_cli._wrap_marker_is_trusted(settings, marker)
+    assert wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL") == (
+        "https://gateway.example"
+    )
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://gateway.example"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
+def test_world_readable_or_other_owner_key_file_is_not_trusted(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}},
+    )
+    key_path = wrap_cli._wrap_state_key_path()
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    old_token = "ab" * 32
+    key_path.write_text(old_token, encoding="utf-8")
+    key_path.chmod(0o644)
+
+    assert wrap_cli._read_wrap_state_key_file() is None
+    key_path.chmod(0o600)
+    assert wrap_cli._read_wrap_state_key_file() == bytes.fromhex(old_token)
+    with mock.patch("os.getuid", return_value=os.getuid() + 1):
+        assert wrap_cli._read_wrap_state_key_file() is None
+    key_path.chmod(0o644)
+
+    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings, port=8787)
+    assert key_path.read_text(encoding="utf-8") != old_token
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+
+def test_dead_marker_retirement_keeps_a_newer_marker(tmp_path: Path, monkeypatch) -> None:
+    dead = _closed_port()
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead}", "KEEP": "1"}},
+    )
+    with (
+        mock.patch("os.getpid", return_value=999_999_999),
+        mock.patch.object(wrap_cli, "_proc_identity", lambda _pid: None),
+    ):
+        wrap_cli._write_wrap_marker(
+            settings,
+            port=dead,
+            key="ANTHROPIC_BASE_URL",
+            previous="https://gateway.example",
+        )
+    _dead_port_probe(monkeypatch)
+    real_read_text = wrap_cli._read_text
+    wrote = {"done": False}
+
+    def read_and_race(target: Path) -> str:
+        content = real_read_text(target)
+        if not wrote["done"] and Path(target) == settings:
+            wrote["done"] = True
+            wrap_cli._write_wrap_marker(
+                settings, port=9999, key="ANTHROPIC_BASE_URL", previous=None
+            )
+        return content
+
+    monkeypatch.setattr(wrap_cli, "_read_text", read_and_race)
+
+    restored = wrap_cli._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored == "https://gateway.example"
+    marker = wrap_cli._read_wrap_marker(settings)
+    assert marker is not None and marker["port"] == 9999
+
+
+@pytest.mark.parametrize("mode", ["stale", "dead"])
+def test_legacy_unsigned_marker_is_retired_and_dead_url_not_recaptured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    dead = _closed_port()
+    settings = _settings(tmp_path)
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead}", "KEEP": "1"}},
+    )
+    _write_json(_marker(tmp_path), _forged_marker(dead, previous="https://old.proxy:9000"))
+    _dead_port_probe(monkeypatch)
+
+    if mode == "dead":
+        restored = wrap_cli._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+    else:
+        restored = wrap_cli._check_and_clear_stale_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored is None
+    assert not _marker(tmp_path).exists()
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+    assert "old.proxy" not in settings.read_text(encoding="utf-8")
+
+    previous = wrap_cli._write_claude_wrap_base_url(
+        "http://127.0.0.1:8787", settings_path=settings, port=8787
+    )
+    assert previous is None
+    marker = wrap_cli._read_wrap_marker(settings)
+    assert marker is not None and marker["previous"] is None
+    wrap_cli._restore_claude_wrap_base_url(previous, settings_path=settings)
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
+    assert _env(settings).get("KEEP") == "1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_wrap_claude_project_settings_symlinked_settings_skips_all_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "global-settings.json"
+    _write_json(
+        outside,
+        {"env": {"ANTHROPIC_BASE_URL": "https://user.example", "KEEP": "1"}},
+    )
+    before = outside.read_bytes()
+    claude = repo / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.local.json").symlink_to(outside)
+    monkeypatch.chdir(repo)
+
+    _invoke_wrap_claude(repo, project_settings=True)
+
+    assert outside.read_bytes() == before
+    assert not (claude / ".headroom_wrap_marker.json").exists()
+    assert not (claude / ".headroom_wrap_owners.json").exists()
+    assert not (claude / ".headroom_wrap_settings.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:4000", "http://127.0.0.1:4000", "https://127.0.0.1:8787"]
+)
+def test_restore_leaves_unowned_non_headroom_gateway_url_alone(tmp_path: Path, url: str) -> None:
+    settings = _settings(tmp_path)
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}})
+    before = settings.read_bytes()
+
+    wrap_cli._restore_claude_wrap_base_url(None, settings_path=settings, force=True)
+
+    assert settings.read_bytes() == before

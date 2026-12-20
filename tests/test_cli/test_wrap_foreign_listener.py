@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -187,14 +188,15 @@ def test_foreign_listener_with_dead_writer_clears_marker(tmp_path: Path) -> None
     path = _settings(tmp_path)
     with _http_server(_ForeignHandler) as port:
         wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{port}", settings_path=path)
-        wrap_cli._write_wrap_marker(
-            path, port=port, key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
-        )
-        # Simulate the writer having died: stamp a dead pid into the marker.
-        marker_path = wrap_cli._wrap_marker_path(path)
-        marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        marker["pid"] = 2**22 + 12345  # beyond macOS/Linux default pid ranges
-        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        # Simulate the writer having died: write a correctly signed marker for a
+        # dead pid (beyond macOS/Linux default pid ranges).
+        with (
+            mock.patch("os.getpid", return_value=2**22 + 12345),
+            mock.patch.object(wrap_cli, "_proc_identity", lambda _pid: None),
+        ):
+            wrap_cli._write_wrap_marker(
+                path, port=port, key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
+            )
 
         restored = wrap_cli._check_and_clear_dead_wrap_marker(path, key="ANTHROPIC_BASE_URL")
         assert restored == "http://old.proxy:9000"
