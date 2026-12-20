@@ -3140,18 +3140,35 @@ def _completed(response_id: str, usage: dict | None, event_type: str = "response
     return json.dumps({"type": event_type, "response": response})
 
 
-_TERMINAL_MARKERS = ('"response.completed"', '"response.failed"', '"response.incomplete"')
+_TERMINAL_MARKERS = (
+    '"response.completed"',
+    '"response.failed"',
+    '"response.incomplete"',
+    '"type": "error"',
+)
+# A create upstream rejects before any response starts: no response events.
+_REJECTED = [json.dumps({"type": "error", "error": {"code": "previous_response_not_found"}})]
 
 
-class _TurnGatedUpstream(_FakeUpstream):
-    """Streams turn N's events only after the handler sent N frames upstream."""
+def _turn_events(index: int, usage: dict | None, terminal: str) -> list[str]:
+    if terminal == "error":
+        return _REJECTED
+    return [
+        json.dumps({"type": "response.created", "response": {"id": f"r_{index}"}}),
+        _completed(f"r_{index}", usage, terminal),
+    ]
 
-    def __init__(self, turns: list[list[str]]) -> None:
+
+class _ScriptedUpstream(_FakeUpstream):
+    """Streams each ``(frames_sent, events)`` step of ``script`` only after the
+    handler sent that many frames upstream."""
+
+    def __init__(self, script: list[tuple[int, list[str]]]) -> None:
         super().__init__([], hold_after_events=True)
-        self._turns = turns
+        self._script = script
 
     async def _iter(self):
-        for sent_needed, events in enumerate(self._turns, start=1):
+        for sent_needed, events in self._script:
             while len(self.sent) < sent_needed:
                 await asyncio.sleep(0.002)
             for event in events:
@@ -3161,24 +3178,26 @@ class _TurnGatedUpstream(_FakeUpstream):
 
 class _TurnGatedClient(_FakeWebSocket):
     """Sends frame N only after turn N-1's terminal event reached it,
-    then disconnects once every turn has ended.
+    then disconnects once every turn has ended. With ``overlap`` it sends
+    every frame at once, before any response ends.
 
     The handler books a turn's outcome before relaying its
     ``response.completed``, so each frame lands in the next turn.
     """
 
-    def __init__(self, frames: list[str]) -> None:
+    def __init__(self, frames: list[str], *, overlap: bool = False) -> None:
         super().__init__()
         self._turn_frames = list(frames)
         self._turn_count = len(frames)
         self._next = 0
+        self._overlap = overlap
 
     def _completed_seen(self) -> int:
         return sum(1 for text in self.sent_text if any(m in text for m in _TERMINAL_MARKERS))
 
     async def receive_text(self) -> str:
         if self._next < self._turn_count:
-            while self._completed_seen() < self._next:
+            while not self._overlap and self._completed_seen() < self._next:
                 await asyncio.sleep(0.002)
             frame = self._turn_frames[self._next]
             self._next += 1
@@ -3188,31 +3207,45 @@ class _TurnGatedClient(_FakeWebSocket):
         raise _FakeWebSocketDisconnect("client closed")
 
 
-async def _run_gated_ws_session(monkeypatch, turns, *, terminal_types=None):
+async def _run_gated_ws_session(
+    monkeypatch,
+    turns,
+    *,
+    terminal_types=None,
+    frames=None,
+    overlap=False,
+    script=None,
+    memory=False,
+):
     """Drive one WS session; ``turns`` is a list of
     ``(usage | None, transforms, tool_saved_tokens)``, one per frame.
-    ``terminal_types`` overrides each turn's ``response.completed``.
+    ``terminal_types`` overrides each turn's ``response.completed``
+    (``"error"`` rejects the create before any response starts);
+    ``frames`` overrides the client's frames (default: ``_first_frame()``);
+    ``overlap`` sends every frame before the first response ends;
+    ``script`` overrides the upstream events (see ``_ScriptedUpstream``);
+    ``memory`` enables transparent memory tools for the session.
 
     The compression stub reports each turn's hook tool saving on the
     ``turn_hook_tools_saved_tokens`` tag, as a turn hook does.
     """
     monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "0")
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
-    upstream = _TurnGatedUpstream(
-        [
-            [
-                json.dumps({"type": "response.created", "response": {"id": f"r_{i}"}}),
-                _completed(
-                    f"r_{i}",
-                    usage,
-                    (terminal_types or {}).get(i - 1, "response.completed"),
-                ),
-            ]
+    upstream = _ScriptedUpstream(
+        script
+        or [
+            (
+                len(turns) if overlap else i,
+                _turn_events(i, usage, (terminal_types or {}).get(i - 1, "response.completed")),
+            )
             for i, (usage, _t, _s) in enumerate(turns, start=1)
         ]
     )
-    client_ws = _TurnGatedClient([_first_frame() for _ in turns])
+    client_ws = _TurnGatedClient(frames or [_first_frame() for _ in turns], overlap=overlap)
     handler = _DummyOpenAIHandler()
+    if memory:
+        client_ws.headers["x-headroom-user-id"] = "user-1"
+        handler.memory_handler = _MemoryWsHandler()
     handler.config.optimize = True
     calls = 0
 
