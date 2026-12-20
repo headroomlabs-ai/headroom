@@ -246,6 +246,12 @@ def test_fixed_width_absolute_paths_survive():
     assert elide_dense_lines(line) == (line, 0)
 
 
+def test_absolute_paths_with_short_final_entry_survive():
+    paths = [f"/cache/{i:064x}/meta" for i in range(40)]
+    line = " ".join([*paths, "/cache/fallback/meta"])
+    assert elide_dense_lines(line) == (line, 0)
+
+
 def test_relative_paths_without_extensions_survive():
     line = " ".join(f"packages/integration-test-module-{i:04}/Dockerfile" for i in range(80))
     assert elide_dense_lines(line) == (line, 0)
