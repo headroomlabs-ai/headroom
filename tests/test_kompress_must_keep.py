@@ -199,6 +199,10 @@ class TestMustKeepCompression:
     def test_field_group_values_preserve_closers(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
         for group in [
+            r"[pattern=\] status=ready ]",
+            r"(pattern=\) status=ready )",
+            r"[path=\\server\share\[logs] status=ready ]",
+            r"[path=..\logs\[archive] status=ready ]",
             r"[path=C:\logs\[archive] status=ready ]",
             "[status=active url=/api?mode=full ]",
             '[pattern="]" status=active ]',

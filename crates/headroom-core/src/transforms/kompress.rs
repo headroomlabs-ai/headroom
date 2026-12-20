@@ -725,6 +725,8 @@ const MUST_KEEP_WORDS: &[&str] = &[
 ];
 
 const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+static WINDOWS_FIELD_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"=(?:[A-Za-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap());
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -901,11 +903,12 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             continue;
         }
         // Stop at the wrapper's closing delimiter, even before a suffix.
+        let windows_path = WINDOWS_FIELD_PATH.is_match(word);
         let mut quote = None;
         let mut chars = word.chars();
         while let Some(ch) = chars.next() {
             match ch {
-                '\\' if quote.is_some() => {
+                '\\' if quote.is_some() || !windows_path => {
                     chars.next();
                 }
                 _ if quote == Some(ch) => quote = None,
@@ -2626,6 +2629,16 @@ mod tests {
             ("[status=active]/worker ];", "[status=active]/worker"),
             ("(status=active)/worker )", "(status=active)/worker"),
             ("[status=items[0] ];", "[status=items[0] ];"),
+            (r"[pattern=\] status=ready ]", r"[pattern=\] status=ready ]"),
+            (r"(pattern=\) status=ready )", r"(pattern=\) status=ready )"),
+            (
+                r"[path=\\server\share\[logs] status=ready ]",
+                r"[path=\\server\share\[logs] status=ready ]",
+            ),
+            (
+                r"[path=..\logs\[archive] status=ready ]",
+                r"[path=..\logs\[archive] status=ready ]",
+            ),
             (
                 r"[path=C:\logs\[archive] status=ready ]",
                 r"[path=C:\logs\[archive] status=ready ]",

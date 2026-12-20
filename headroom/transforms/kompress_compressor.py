@@ -58,6 +58,7 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
 _FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
 _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
+_WINDOWS_FIELD_PATH = re.compile(r"=(?:[A-Za-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\")
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
@@ -173,12 +174,13 @@ def _add_kompress_must_keep_words(
             closers.clear()
             continue
         # Stop at the wrapper's closing delimiter, even before a suffix.
+        windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
         quote = ""
         escaped = False
         for char in word:
             if escaped:
                 escaped = False
-            elif quote and char == "\\":
+            elif char == "\\" and (quote or not windows_path):
                 escaped = True
             elif quote:
                 if char == quote:
