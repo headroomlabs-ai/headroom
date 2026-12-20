@@ -178,7 +178,7 @@ def _add_kompress_must_keep_words(
         for char in word:
             if escaped:
                 escaped = False
-            elif char == "\\":
+            elif quote and char == "\\":
                 escaped = True
             elif quote:
                 if char == quote:

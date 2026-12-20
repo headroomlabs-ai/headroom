@@ -905,7 +905,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         let mut chars = word.chars();
         while let Some(ch) = chars.next() {
             match ch {
-                '\\' => {
+                '\\' if quote.is_some() => {
                     chars.next();
                 }
                 _ if quote == Some(ch) => quote = None,
@@ -2626,6 +2626,10 @@ mod tests {
             ("[status=active]/worker ];", "[status=active]/worker"),
             ("(status=active)/worker )", "(status=active)/worker"),
             ("[status=items[0] ];", "[status=items[0] ];"),
+            (
+                r"[path=C:\logs\[archive] status=ready ]",
+                r"[path=C:\logs\[archive] status=ready ]",
+            ),
             (
                 "[status=active url=/api?mode=full ]",
                 "[status=active url=/api?mode=full ]",
