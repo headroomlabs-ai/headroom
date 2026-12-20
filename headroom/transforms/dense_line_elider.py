@@ -47,14 +47,20 @@ def _is_path_list(line: str) -> bool:
     if len(tokens) < 4:
         return False
     names = 0
+    absolute: dict[str, set[str]] = {}
     for token in tokens:
         name = token.strip("`'\"()[],;:")
-        # A slash alone is common in Base64. Require a real path component
-        # and extra evidence for relative paths without an extension.
-        path = name.startswith("/") and bool(name.strip("/"))
-        relative = "/" in name and ("-" in name or "_" in name)
-        if ("." in name or path or relative or "\\" in name) and _PATH_TOKEN.fullmatch(name):
+        if not _PATH_TOKEN.fullmatch(name):
+            continue
+        if "." in name or "\\" in name or ("/" in name and ("-" in name or "_" in name)):
             names += 1
+        elif name.startswith("/"):
+            # Base64 chunks can start with slashes. For paths without
+            # other punctuation, look for distinct entries under one root.
+            root, _, rest = name[1:].partition("/")
+            if root and rest:
+                absolute.setdefault(root, set()).add(rest)
+    names += sum(len(entries) for entries in absolute.values() if len(entries) > 1)
     return names >= 0.8 * len(tokens)
 
 

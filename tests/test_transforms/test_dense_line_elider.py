@@ -207,6 +207,7 @@ def test_search_output_keeps_line_structure():
     [
         "integration-test-results-linux-{}.log",
         "/workspace/packages/module-{}/reports/coverage.json",
+        "/workspace/packages/module{}/Dockerfile",
         "`main:src/components/table-{}/index.ts:30-42`,",
     ],
 )
@@ -218,8 +219,9 @@ def test_preserve_filename_lists_among_dense_lines(entry):
     assert out.splitlines()[0] == listing
 
 
-def test_flattened_base64_image_still_elided():
-    image = b"P5\n48 48\n255\n" + b"\xff" * (48 * 48)
+@pytest.mark.parametrize("pixel", [255, 254, 253, 252])
+def test_flattened_base64_image_still_elided(pixel):
+    image = b"P5\n48 48\n255\n" + bytes([pixel]) * (48 * 48)
     line = " ".join(base64.encodebytes(image).decode().splitlines())
     out, count = elide_dense_lines(line)
     assert count == 1
