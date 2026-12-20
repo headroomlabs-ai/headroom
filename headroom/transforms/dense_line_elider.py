@@ -49,7 +49,11 @@ def _is_path_list(line: str) -> bool:
     names = 0
     for token in tokens:
         name = token.strip("`'\"()[],;:")
-        if ("." in name or name.startswith("/") or "\\" in name) and _PATH_TOKEN.fullmatch(name):
+        # A slash alone is common in Base64. Require a real path component
+        # and extra evidence for relative paths without an extension.
+        path = name.startswith("/") and bool(name.strip("/"))
+        relative = "/" in name and ("-" in name or "_" in name)
+        if ("." in name or path or relative or "\\" in name) and _PATH_TOKEN.fullmatch(name):
             names += 1
     return names >= 0.8 * len(tokens)
 

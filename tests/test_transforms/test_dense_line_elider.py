@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
@@ -214,6 +216,19 @@ def test_preserve_filename_lists_among_dense_lines(entry):
     out, count = elide_dense_lines(f"{listing}\n{MINIFIED_JS}")
     assert count == 1
     assert out.splitlines()[0] == listing
+
+
+def test_flattened_base64_image_still_elided():
+    image = b"P5\n48 48\n255\n" + b"\xff" * (48 * 48)
+    line = " ".join(base64.encodebytes(image).decode().splitlines())
+    out, count = elide_dense_lines(line)
+    assert count == 1
+    assert len(out) < len(line)
+
+
+def test_relative_paths_without_extensions_survive():
+    line = " ".join(f"packages/integration-test-module-{i:04}/Dockerfile" for i in range(80))
+    assert elide_dense_lines(line) == (line, 0)
 
 
 def test_long_encoded_chunks_still_elided():
