@@ -960,7 +960,7 @@
                                 <span class="text-xs text-gray-500">Exact tokens saved per model</span>
                             </div>
                             <div class="overflow-x-auto">
-                                <table class="w-full text-sm" style="table-layout:fixed">
+                                <table class="w-full text-sm">
                                     <colgroup>
                                         <col style="width:40%">
                                         <col style="width:12%">
@@ -980,8 +980,8 @@
                                     <tbody class="divide-y divide-border">
                                         <template x-for="[model, info] in Object.entries(stats.cost?.per_model || {})" :key="model">
                                             <tr class="hover:bg-border/30 transition-colors">
-                                                <td class="px-4 py-3 text-left">
-                                                    <span class="px-2 py-0.5 bg-border rounded text-xs" x-text="truncateModel(model)"></span>
+                                                <td class="min-w-52 px-4 py-3 text-left">
+                                                    <span class="px-2 py-0.5 bg-border rounded text-xs inline-block max-w-full [overflow-wrap:anywhere]" :title="model" x-text="modelLabel(model)"></span>
                                                 </td>
                                                 <td class="px-4 py-3 text-right font-mono tabular-nums" x-text="info.requests"></td>
                                                 <td class="px-4 py-3 text-right font-mono tabular-nums text-accent" x-text="formatNumber(info.tokens_saved)" :title="formatNumber(info.compression_tokens_saved || 0) + ' from compression · ' + formatNumber(info.tool_tokens_saved || 0) + ' from deferred tool schemas'"></td>
@@ -1125,7 +1125,7 @@
                                     <div>
                                         <div class="cursor-pointer" role="button" tabindex="0"
                                              :aria-expanded="!!expandedRows[req.request_id]"
-                                             :aria-label="'Request at ' + formatTime(req.timestamp) + ', ' + truncateModel(req.model) + ', ' + req.savings_percent.toFixed(0) + ' percent saved. Toggle details'"
+                                             :aria-label="'Request at ' + formatTime(req.timestamp) + ', ' + modelLabel(req.model) + ', ' + req.savings_percent.toFixed(0) + ' percent saved. Toggle details'"
                                              @click="toggleExpanded(req.request_id)"
                                              @keydown.enter.prevent="toggleExpanded(req.request_id)"
                                              @keydown.space.prevent="toggleExpanded(req.request_id)">
@@ -1136,7 +1136,7 @@
                                                 </div>
                                                 <div class="px-4 py-3 font-mono text-gray-400 truncate" x-text="formatTime(req.timestamp)"></div>
                                                 <div class="px-4 py-3 min-w-0">
-                                                    <span class="px-2 py-0.5 bg-border rounded text-xs truncate" x-text="truncateModel(req.model)"></span>
+                                                    <span class="px-2 py-0.5 bg-border rounded text-xs inline-block max-w-full [overflow-wrap:anywhere]" :title="req.model" x-text="modelLabel(req.model)"></span>
                                                 </div>
                                                 <div class="px-4 py-3 text-right font-mono tabular-nums" x-text="formatNumber(req.input_tokens_optimized)"></div>
                                                 <div class="px-4 py-3 text-right font-mono tabular-nums" x-text="formatNumber(req.output_tokens || 0)"></div>
@@ -1883,8 +1883,8 @@
                                                     : 'Show only this model'">
                                             <span class="inline-block w-2 h-2 rounded-full"
                                                   :style="'background:' + historyModelColor(index)"></span>
-                                            <span :class="historySelectedModel === series.model ? 'underline' : ''"
-                                                  x-text="truncateModel(series.model)"></span>
+                                            <span class="[overflow-wrap:anywhere]" :class="historySelectedModel === series.model ? 'underline' : ''"
+                                                  x-text="modelLabel(series.model)"></span>
                                         </button>
                                     </template>
                                 </div>
@@ -1936,9 +1936,9 @@
                                                         :title="historySelectedModel === row.model
                                                             ? 'Show all models'
                                                             : 'Show only this model in the chart'">
-                                                        <td class="py-2 pr-4 font-mono text-xs"
+                                                        <td class="py-2 pr-4 font-mono text-xs [overflow-wrap:anywhere]"
                                                             :class="historySelectedModel === row.model ? 'underline' : ''"
-                                                            x-text="truncateModel(row.model)"></td>
+                                                            x-text="modelLabel(row.model)"></td>
                                                         <td class="py-2 pr-4 text-right tabular-nums" x-text="formatNumber(row.tokens_saved)"></td>
                                                         <td class="py-2 pr-4 text-right tabular-nums" x-text="'$' + formatCurrency(row.input_cost_usd)"></td>
                                                         <td class="py-2 pr-4 text-right tabular-nums" x-text="'$' + formatCurrency(row.expected_cost_usd)"></td>
@@ -2472,13 +2472,13 @@
                     });
                 },
 
-                truncateModel(model) {
+                // Keep variant suffixes visible when models share a long prefix.
+                modelLabel(model) {
                     if (!model) return '-';
                     return model.replace(/^(bedrock\/)/, '')
                                .replace(/^(au\.|us\.|eu\.|apac\.|global\.)/, '')
                                .replace(/^(anthropic\.|openai\.)/, '')
-                               .replace(/-\d{8}$/, '')
-                               .substring(0, 20);
+                               .replace(/-\d{8}$/, '');
                 },
 
                 // --- Agent Usage ---
