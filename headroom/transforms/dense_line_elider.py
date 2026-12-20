@@ -20,6 +20,7 @@ top of (not instead of) what the router already removed.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 MIN_LINE_CHARS = 300
 MAX_SPACE_RATIO = 0.06
@@ -47,7 +48,7 @@ def _is_path_list(line: str) -> bool:
     if len(tokens) < 4:
         return False
     names = 0
-    absolute: dict[str, set[str]] = {}
+    absolute: Counter[tuple[str, str]] = Counter()
     for token in tokens:
         name = token.strip("`'\"()[],;:")
         if not _PATH_TOKEN.fullmatch(name):
@@ -55,12 +56,17 @@ def _is_path_list(line: str) -> bool:
         if "." in name or "\\" in name or ("/" in name and ("-" in name or "_" in name)):
             names += 1
         elif name.startswith("/"):
-            # Base64 chunks can start with slashes. For paths without
-            # other punctuation, look for distinct entries under one root.
             root, _, rest = name[1:].partition("/")
             if root and rest:
-                absolute.setdefault(root, set()).add(rest)
-    names += sum(len(entries) for entries in absolute.values() if len(entries) > 1)
+                absolute[root, rest] += 1
+
+    # Repeated Base64 chunks can look like one absolute path. Require two
+    # distinct paths sharing a root or suffix, then count every occurrence.
+    roots = Counter(root for root, _ in absolute)
+    suffixes = Counter(rest for _, rest in absolute)
+    names += sum(
+        count for (root, rest), count in absolute.items() if roots[root] > 1 or suffixes[rest] > 1
+    )
     return names >= 0.8 * len(tokens)
 
 

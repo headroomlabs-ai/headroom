@@ -228,6 +228,16 @@ def test_flattened_base64_image_still_elided(pixel):
     assert len(out) < len(line)
 
 
+@pytest.mark.parametrize(
+    "entry",
+    ["/workspace/packages/component{}/Dockerfile", "/workspace{}/packages/build/Dockerfile"],
+)
+def test_repeated_absolute_paths_survive(entry):
+    paths = [entry.format(i) for i in range(40)]
+    line = " ".join(paths * 2)
+    assert elide_dense_lines(line) == (line, 0)
+
+
 def test_relative_paths_without_extensions_survive():
     line = " ".join(f"packages/integration-test-module-{i:04}/Dockerfile" for i in range(80))
     assert elide_dense_lines(line) == (line, 0)
