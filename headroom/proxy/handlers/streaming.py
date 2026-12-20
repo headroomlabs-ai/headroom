@@ -21,6 +21,7 @@ from headroom.proxy.helpers import (
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
     _path_for_log,
+    apply_openai_api_key_fallback,
     jitter_delay_ms,
     overload_retry_is_futile,
     parse_sse_events_from_byte_buffer,
@@ -747,6 +748,7 @@ class StreamingMixin:
             )
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
+            stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
@@ -998,6 +1000,11 @@ class StreamingMixin:
 
         outcome_tags = dict(tags or {})
         outcome_tags["output_tokens_source"] = output_tokens_source
+        # Extra model requests the proxy made inside this turn. Their usage is
+        # already summed into the turn's (see _add_round_usage), so a reader
+        # that wants one request's size or a call count needs to know.
+        if stream_state.get("continuation_rounds"):
+            outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
@@ -1324,6 +1331,13 @@ class StreamingMixin:
         # Before the guard: its learned-limit lookup is keyed on the credential
         # actually sent, the same one the 400 learning below keys on.
         headers = await apply_copilot_api_auth(headers, url=url)
+        if provider == "openai":
+            headers = apply_openai_api_key_fallback(
+                headers,
+                upstream_url=url,
+                config=self.config,
+                request_id=request_id,
+            )
 
         # Context-limit guard (see headroom/proxy/context_guard.py): rewrites
         # only the client-bound message_start bytes when the forwarded request

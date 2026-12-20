@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 import typing
+from dataclasses import replace
 from pathlib import Path
 
 from headroom._subprocess import Popen, run
@@ -45,7 +46,7 @@ from .models import (
     SessionEvent,
     ToolCall,
 )
-from .writer import extract_marker_block
+from .writer import extract_marker_block, join_bodies
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +661,15 @@ Rules:
 - Keep recommendations concise — each should be 1-3 lines of markdown
 - Do NOT produce tautological rules (e.g., "use python3 not python3")
 - Do NOT produce rules about things that only happened once (transient errors)
+- Write rules that hold for the next task, not facts about past ones: no session
+  ids, dates, branch or ticket names, and no lists of tests that failed in some
+  run. Those go stale and mislead the next session.
+- Faster, not lazier: a rule names the quicker way to do the same work (the right
+  command, path or flag). Never tell the agent to skip, silence or stop
+  investigating tests, checks or errors.
+- Pointers, not contents: say where a thing lives, with its path relative to the
+  project root; do not paste code, file contents or what a function returns.
+- One entry per section heading: put everything for a heading in that one entry.
 
 Prior Learned Patterns:
 - The input may contain a "Prior Learned Patterns" section showing what is
@@ -1358,10 +1368,53 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
             )
         )
 
+    recommendations = _merge_same_section(recommendations)
     # Sort by estimated token savings
     recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
 
     return recommendations
+
+
+def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
+    """One recommendation per target and heading, in first-seen order.
+
+    A merged entry stays at its heading's first index; an entry that could not be
+    joined stays at its own index.
+
+    The model sometimes splits a section into two entries with the same
+    heading, which wrote that heading twice into the file. Their bodies are
+    joined under it (see ``join_bodies``); evidence and savings add up. A body
+    that cannot be joined without changing how the other renders stays a
+    separate entry. Headings that differ in any way (``Environment``,
+    ``environment``) stay separate sections, as the writer matches saved
+    headings exactly.
+    """
+    result: list[Recommendation] = []
+    # (target, heading) -> index in `result` of the entry later bodies join.
+    first_at: dict[tuple[RecommendationTarget, str], int] = {}
+    for rec in recommendations:
+        key = (rec.target, rec.section)
+        index = first_at.get(key)
+        if index is None:
+            first_at[key] = len(result)
+            result.append(rec)
+            continue
+        first = result[index]
+        saved = first.estimated_tokens_saved + rec.estimated_tokens_saved
+        # The writer puts a savings line, which is paragraph text, before the body.
+        content = join_bodies(first.content, rec.content, annotated=saved > 0)
+        if content is None:
+            # Kept in place: the savings sort is stable, so on a tie its position
+            # decides which definition of a link label comes first in the file.
+            result.append(rec)
+            continue
+        result[index] = replace(
+            first,
+            content=content,
+            evidence_count=first.evidence_count + rec.evidence_count,
+            estimated_tokens_saved=saved,
+        )
+    return result
 
 
 def _as_str(val: object) -> str:

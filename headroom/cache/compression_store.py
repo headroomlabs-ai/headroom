@@ -454,6 +454,18 @@ class CompressionStore:
             tool_signature_hash=tool_signature_hash,
             compression_strategy=compression_strategy,
         )
+        deferred = _deferred_writes.get()
+        if deferred is not None:
+            deferred.append((self, entry))
+            return hash_key
+        return self._admit(entry)
+
+    def _admit(self, entry: CompressionEntry) -> str:
+        """Make room for ``entry`` and keep it; ``StorageError`` when there is none."""
+        hash_key = entry.hash
+        original = entry.original_content
+        compressed = entry.compressed_content
+        tool_name = entry.tool_name
         expires_at = self._expiration_time(entry)
 
         # Process pending feedback BEFORE acquiring lock for eviction.
@@ -1535,6 +1547,55 @@ def pin_request_entries() -> Iterator[None]:
         yield
     finally:
         _request_pins.reset(token)
+
+
+@contextmanager
+def without_pins() -> Iterator[None]:
+    """Look entries up in this block without pinning them to the current pass."""
+    token = _request_pins.set(None)
+    try:
+        yield
+    finally:
+        _request_pins.reset(token)
+
+
+# Writes held back by :func:`defer_writes` (``None`` when writes go straight in).
+_deferred_writes: ContextVar[list[tuple[CompressionStore, CompressionEntry]] | None] = ContextVar(
+    "headroom_ccr_deferred_writes", default=None
+)
+
+
+@contextmanager
+def defer_writes(enabled: bool = True) -> Iterator[list[tuple[CompressionStore, CompressionEntry]]]:
+    """Hold back every CCR write in this block; :func:`admit_deferred` makes them later.
+
+    ``store`` still returns the hash, so a compression can run on a worker
+    thread while the caller decides the order its entries compete for room in.
+    With ``enabled`` false, writes go straight in and the list stays empty.
+    """
+    held: list[tuple[CompressionStore, CompressionEntry]] = []
+    if not enabled:
+        yield held
+        return
+    token = _deferred_writes.set(held)
+    try:
+        yield held
+    finally:
+        _deferred_writes.reset(token)
+
+
+def admit_deferred(writes: list[tuple[CompressionStore, CompressionEntry]]) -> bool:
+    """Make held-back writes in order; ``False`` at the first one refused.
+
+    The producer never saw that refusal, so its output may point at an entry
+    that was not kept: the caller must compute it again with writes going straight in.
+    """
+    for store, entry in writes:
+        try:
+            store._admit(entry)
+        except StorageError:
+            return False
+    return True
 
 
 # Global store instance (lazy initialization)
