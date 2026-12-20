@@ -1,0 +1,49 @@
+# git's how-to hints. The state lines (branch, file lists, ahead/behind) are kept.
+domain: git
+scope:
+  - '^(On branch |HEAD detached |Changes not staged for commit:|Changes to be committed:|Untracked files:|Initialized empty Git repository|Cloning into )'
+  - '^hint: '
+rules:
+  - id: git.use-hints
+    drop: '^\s*\(use "git [^"]+"( or "git [^"]+")?( and/or "git [^"]+")?[^)]*\)\s*$'
+    examples:
+      - in: |
+          Changes not staged for commit:
+            (use "git add <file>..." to update what will be committed)
+            (use "git restore <file>..." to discard changes in working directory)
+          	modified:   src/app.py
+        out: |
+          Changes not staged for commit:
+          	modified:   src/app.py
+  - id: git.no-changes-added-hint
+    rewrite: '^no changes added to commit \(use "git add" and/or "git commit -a"\)\s*$'
+    to: 'no changes added to commit'
+    examples:
+      - in: |
+          On branch main
+          no changes added to commit (use "git add" and/or "git commit -a")
+        out: |
+          On branch main
+          no changes added to commit
+  - id: git.default-branch-hint
+    drop: '^hint:($| (Using ''master'' as the name for the initial branch|is subject to change\. To configure the initial branch name|of your new repositories, which will suppress this warning|Names commonly chosen instead of ''master''|''development''\. The just-created branch can be renamed|\tgit config --global init\.defaultBranch|\tgit branch -m <name>|Disable this message with "git config|\s*$))'
+    examples:
+      - in: |
+          hint: Using 'master' as the name for the initial branch. This default branch name
+          hint: is subject to change. To configure the initial branch name to use in all
+          hint: of your new repositories, which will suppress this warning, call:
+          hint:
+          hint: 	git config --global init.defaultBranch <name>
+          Initialized empty Git repository in /tmp/x/.git/
+        out: |
+          Initialized empty Git repository in /tmp/x/.git/
+  - id: git.transfer-progress
+    drop: '^(remote: )?(Enumerating objects|Counting objects|Compressing objects|Receiving objects|Resolving deltas|Writing objects|Updating files|Unpacking objects):\s+\d+% \(\d+/\d+\)'
+    examples:
+      - in: |
+          Cloning into 'repo'...
+          remote: Enumerating objects: 100% (12/12), done.
+          Receiving objects:  50% (6/12)
+          Receiving objects: 100% (12/12), 4.10 KiB | 4.10 MiB/s, done.
+        out: |
+          Cloning into 'repo'...
