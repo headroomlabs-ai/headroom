@@ -1,0 +1,30 @@
+# Site chrome left in HTML-to-markdown page fetches (GitHub's nav and footer).
+domain: web
+scope:
+  - '^## Navigation Menu\s*$'
+  - '^You signed in with another tab or window\.'
+rules:
+  - id: web.github-chrome-links
+    drop: '^\s*(-|\d+\.)\s+\[[^\]]*\]\(https://(github\.com/(solutions|features|enterprise|resources|customer-stories|trending|about|team|pricing|security|partners|open-source|trust-center|sponsors|mcp|marketplace|readme|why-github|premium-support|site/)|github\.blog|learn\.github\.com|docs\.github\.com/|www\.githubstatus\.com|support\.github\.com|help\.github\.com|github\.community|skills\.github\.com|partner\.github\.com|resources\.github\.com|services\.github\.com)[^)]*\)\s*$'
+    note: '[{n} site navigation links]'
+    examples:
+      - in: |
+          ## Navigation Menu
+          -   [Pricing](https://github.com/pricing)
+          -   [Blog](https://github.blog/)
+          -   [Code](/sympy/sympy)
+        out: |
+          ## Navigation Menu
+          [2 site navigation links]
+          -   [Code](/sympy/sympy)
+  - id: web.github-chrome-text
+    drop: '^\s*(-\s+)?(Skip to content|You signed in with another tab or window\. .*|You signed out in another tab or window\. .*|You switched accounts on another tab or window\. .*|Dismiss alert|Appearance settings|Manage cookies|Do not share my personal information|You can’t perform that action at this time\.|Search code, repositories, users, issues, pull requests\.\.\.|Provide feedback|We read every piece of feedback, and take your input very seriously\.|Saved searches|Use saved searches to filter your results more quickly)\s*$'
+    examples:
+      - in: |
+          Skip to content
+          ## Navigation Menu
+          Appearance settings
+          # sympy/sympy
+        out: |
+          ## Navigation Menu
+          # sympy/sympy
