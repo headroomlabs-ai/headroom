@@ -37,6 +37,7 @@ def test_shell_shebang_identifies_short_scripts() -> None:
         "#!/bin/sh -e",
         "#!/usr/bin/env bash",
         "#!/usr/bin/env -S sh -e",
+        "#!/usr/bin/env -S --chdir=/tmp --unset=HOME bash",
         "#!/usr/bin/env -S bash # use Bash from PATH",
         '#!/usr/bin/env -S "/opt/my bin/bash" -e',
         "#!/usr/bin/env -S -- bash",
@@ -69,6 +70,9 @@ def test_shell_shebang_with_crlf() -> None:
 def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
     for header in (
         "#!/usr/bin/other bash",
+        "#!/usr/bin/env",
+        "#!/usr/bin/env -S --unknown bash",
+        '#!/usr/bin/env -S "bash',
         "#!/bin/bashful",
         "#!/usr/bin/env -S -u X node bash",
         "#!/usr/bin/env -S -C bash node",
