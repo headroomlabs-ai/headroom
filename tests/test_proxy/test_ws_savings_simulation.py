@@ -153,8 +153,23 @@ def _book(run: _Run, booking: _WsFrame, step: int) -> None:
         run.records.setdefault(key, []).append(step)
 
 
-def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]]) -> _Run:
+def _untagged(specs: list[_Spec], unbound: list[int], i: int) -> bool:
+    """Whether a gateway that does not echo stream_id leaves ``i``'s created
+    (or rejection) unambiguous: it is the oldest outstanding frame on the
+    default lane, or every outstanding frame (malformed lanes aside, which
+    never get a response) is on its one lane."""
+    live = [j for j in unbound if specs[j].lane != _MALFORMED]
+    lanes = {specs[j].lane for j in live}
+    if None in lanes:
+        return next(j for j in live if specs[j].lane is None) == i
+    return len(lanes) == 1 and live[0] == i
+
+
+def _play(
+    specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]], untag: bool = False
+) -> _Run:
     run = _Run()
+    unbound: list[int] = []  # sent, response not yet created or rejected
     for conv, total in start.items():
         if total:
             run.ledger.novel(conv, total)
@@ -163,9 +178,16 @@ def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]
         if op == "close":
             turns = _WsTurnMeasures(run.ledger)  # a reconnect: nothing carries over
             run.closes.append(step)
+            unbound.clear()
             continue
         spec, rid = specs[i], f"r{i}"
         lane = spec.lane
+        if op == "send":
+            unbound.append(i)
+        elif op in ("created", "reject"):
+            if untag and lane != _MALFORMED and _untagged(specs, unbound, i):
+                lane = None  # the gateway drops stream_id; nothing else could be meant
+            unbound.remove(i)
         if op == "send":
             turns.sent(_frame(spec), _WS_MALFORMED_LANE if lane == _MALFORMED else lane)
         elif op == "created":
@@ -243,8 +265,10 @@ def _expected_left(
     return credit
 
 
-def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]]) -> str | None:
-    run = _play(specs, start, steps)
+def _check(
+    specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]], untag: bool = False
+) -> str | None:
+    run = _play(specs, start, steps, untag)
     for conv, begin in start.items():
         booked = [s for s in specs if s.conv == conv and s.booked]
         fresh = run.fresh.get(conv, 0)
@@ -294,16 +318,21 @@ def _sequential(rng: random.Random) -> list[str] | None:
     return None
 
 
-@pytest.mark.parametrize("seed", [4815, 4817], ids=["one-lane", "stream-id-lanes"])
+@pytest.mark.parametrize(
+    "seed", [4815, 4817, 4819], ids=["one-lane", "stream-id-lanes", "untagged-gateway"]
+)
 def test_no_ordering_loses_or_repeats_a_removal(seed: int) -> None:
     """One lane, or frames spread over the default lane, three named lanes and
-    a malformed stream_id, whose events interleave across lanes."""
+    a malformed stream_id, whose events interleave across lanes. With the
+    untagged gateway the events drop stream_id wherever the pairing is
+    unambiguous (``_untagged``), and the same invariants hold."""
     rng = random.Random(seed)
-    lanes = random.Random(seed + 1) if seed == 4817 else None
+    lanes = random.Random(seed + 1) if seed != 4815 else None
+    untag = seed == 4819
     bad: list[str] = []
     for n in range(_SCHEDULES):
         specs, start, steps = _schedule(rng, lanes)
-        problem = _check(specs, start, steps)
+        problem = _check(specs, start, steps, untag)
         if problem:
             bad.append(
                 f"#{n} {problem} {[(s.conv, s.total, s.end, s.kind, s.lane) for s in specs]} {start} {steps}"

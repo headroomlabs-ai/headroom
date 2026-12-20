@@ -2285,7 +2285,10 @@ class _WsTurnMeasures:
     response *on its event's lane* to the response id; a terminal event ends
     the frame bound to its id, whatever else is outstanding. Until an upstream
     has sent ``response.created`` it is taken not to (fallback): terminal
-    events end the oldest frame on their lane, in send order. A standalone
+    events end the oldest frame on their lane, in send order. An event with no
+    ``stream_id`` (a gateway that does not echo it) takes the default lane's
+    oldest frame, else the oldest of the one lane outstanding; among several
+    named lanes it binds nothing. A standalone
     ``error`` rejects the oldest frame without a response on its lane, which
     no later event will name, so it is retired; with every frame there bound,
     it fails the oldest response in progress on that lane that has not failed
@@ -2383,8 +2386,23 @@ class _WsTurnMeasures:
     def _bound(self, response_id: str | None) -> _WsFrame | None:
         return next((f for f in self._frames if response_id and f.response_id == response_id), None)
 
+    @staticmethod
+    def _oldest_on(frames: list[_WsFrame], lane: str | None) -> _WsFrame | None:
+        """The oldest of ``frames`` on ``lane``. A tagged event matches its
+        lane exactly. An untagged one (a gateway that does not echo
+        ``stream_id``) takes the default lane's oldest, else the oldest of the
+        one lane ``frames`` sit on; with several named lanes it binds nothing
+        rather than guess. A malformed lane never gets a response."""
+        if lane is not None:
+            return next((f for f in frames if f.lane == lane), None)
+        live = [f for f in frames if f.lane != _WS_MALFORMED_LANE]
+        lanes = {f.lane for f in live}
+        if None in lanes:
+            return next(f for f in live if f.lane is None)
+        return live[0] if len(lanes) == 1 else None
+
     def _oldest_unbound(self, lane: str | None) -> _WsFrame | None:
-        return next((f for f in self._frames if f.response_id is None and f.lane == lane), None)
+        return self._oldest_on([f for f in self._frames if f.response_id is None], lane)
 
     def sent(self, frame: _WsFrame, lane: str | None = None) -> None:
         """A ``response.create`` went upstream on ``lane`` (``_ws_create_lane``)."""
@@ -2433,7 +2451,7 @@ class _WsTurnMeasures:
             if frame is not None:
                 self._frames.remove(frame)
             else:
-                frame = next((f for f in self._frames if not f.failed and f.lane == lane), None)
+                frame = self._oldest_on([f for f in self._frames if not f.failed], lane)
         if frame is not None:
             frame.failed = True
             self._end(frame)

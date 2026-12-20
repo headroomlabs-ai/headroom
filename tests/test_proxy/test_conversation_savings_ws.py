@@ -548,6 +548,30 @@ async def test_a_later_sent_lane_that_starts_first_books_its_own_frame(
     assert handler.metrics.tokens_saved_total == 3_072
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shape", ["created-and-completed", "completed-alone"], ids=lambda s: f"untagged-{s}"
+)
+async def test_a_gateway_that_drops_stream_id_still_books_the_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any, shape: str
+) -> None:
+    """One compressed create on stream_id ``research`` (2,048 removed). The
+    gateway answers without echoing stream_id, either response.created and
+    response.completed or response.completed alone. The one outstanding frame
+    is unambiguous, so the response books its 2,048; exact lane matching
+    alone left them all in the residual."""
+    research = [_message("user", "Research the incident."), _message("user", _BIG)] * 2
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    events = [_completed(1, 0, 3_000)]
+    if shape == "created-and-completed":
+        events.insert(0, _created(1))
+
+    await _run_ws_session(handler, [_create(research, stream_id="research")], [events])
+
+    assert [e.get("saved", 0) for e in _rows(ledger)] == [2_048]
+    assert handler.metrics.tokens_saved_total == 2_048
+
+
 @pytest.mark.parametrize(
     ("error_lane", "error_code"),
     [
