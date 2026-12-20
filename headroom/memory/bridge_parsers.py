@@ -235,6 +235,7 @@ class _BlockState:
     pre_indent: int = 0
     list_stack: list[_ListLevel] = field(default_factory=list)
     in_paragraph: bool = False
+    lazy_list_kind: str | None = None
     block_id: int = 0
 
 
@@ -281,16 +282,18 @@ def _list_content_indent(
     marker: str,
     sep: str | None,
     rest: str | None,
+    base_col: int = 0,
 ) -> int:
-    """Return CommonMark list item content column offset."""
-    marker_end = len(lead) + len(marker)
+    """Return CommonMark list item content column offset relative to ``base_col``."""
+    rel_marker_end = len(lead) + len(marker)
     if not sep or not rest:
-        return marker_end + 1
-    col = marker_end
+        return rel_marker_end + 1
+    marker_col = base_col + rel_marker_end
+    col = marker_col
     for ch in sep:
         col += 4 - (col % 4) if ch == "\t" else 1
-    sep_cols = col - marker_end
-    return marker_end + (1 if sep_cols > 4 else sep_cols)
+    sep_cols = col - marker_col
+    return rel_marker_end + (1 if sep_cols > 4 else sep_cols)
 
 
 def _reindent_for_matching(line: str, strip_cols: int) -> str:
@@ -332,6 +335,7 @@ def _advance_block_state(
             state.fence = None
             state.fence_indent = 0
             state.in_paragraph = False
+            state.lazy_list_kind = None
         else:
             next_fence, _ = _next_fence_state(
                 _reindent_for_matching(line, state.fence_indent),
@@ -341,6 +345,7 @@ def _advance_block_state(
                 state.fence = None
                 state.fence_indent = 0
             state.in_paragraph = False
+            state.lazy_list_kind = None
             return True, None
 
     if state.in_pre:
@@ -349,27 +354,32 @@ def _advance_block_state(
             state.in_pre = False
             state.pre_indent = 0
             state.in_paragraph = False
+            state.lazy_list_kind = None
         else:
             if _PRE_CLOSE_RE.search(line):
                 state.in_pre = False
                 state.pre_indent = 0
             state.in_paragraph = False
+            state.lazy_list_kind = None
             return True, None
 
     if not stripped:
         state.in_paragraph = False
+        state.lazy_list_kind = None
         return False, None
 
     popped_kind: str | None = None
     while state.list_stack and leading < state.list_stack[-1].content_indent:
         popped_kind = state.list_stack.pop().marker_kind
 
+    prior_lazy_kind = state.lazy_list_kind if state.in_paragraph else None
     container_indent = state.list_stack[-1].content_indent if state.list_stack else 0
     inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
 
     while True:
         if _THEMATIC_BREAK_RE.match(inner_line):
             state.in_paragraph = False
+            state.lazy_list_kind = None
             return False, None
         list_match = _LIST_ITEM_RE.match(inner_line)
         if not list_match:
@@ -381,7 +391,10 @@ def _advance_block_state(
             list_match.group(4),
         )
         kind = marker[-1]
-        is_same_list_continuation = popped_kind is not None and kind == popped_kind
+        effective_popped_kind = popped_kind or prior_lazy_kind
+        is_same_list_continuation = (
+            effective_popped_kind is not None and kind == effective_popped_kind
+        )
         if (
             state.in_paragraph
             and not is_same_list_continuation
@@ -389,22 +402,28 @@ def _advance_block_state(
         ):
             break
         popped_kind = None
+        prior_lazy_kind = None
+        state.lazy_list_kind = None
         state.in_paragraph = False
-        rel_content_indent = _list_content_indent(lead, marker, sep, rest)
+        rel_content_indent = _list_content_indent(
+            lead, marker, sep, rest, base_col=container_indent
+        )
+        marker_col = container_indent + len(lead) + len(marker)
         container_indent += rel_content_indent
         state.list_stack.append(_ListLevel(container_indent, kind))
         if not sep or not rest:
             return False, None
-        sep_end = len(lead) + len(marker)
+        sep_end = marker_col
         for ch in sep:
             sep_end += 4 - (sep_end % 4) if ch == "\t" else 1
-        inner_line = (" " * max(0, sep_end - rel_content_indent)) + rest
+        inner_line = (" " * max(0, sep_end - container_indent)) + rest
 
     if _PRE_OPEN_RE.match(inner_line):
         state.block_id += 1
         state.in_pre = not bool(_PRE_CLOSE_RE.search(inner_line))
         state.pre_indent = container_indent if state.in_pre else 0
         state.in_paragraph = False
+        state.lazy_list_kind = None
         return True, None
 
     next_fence, in_fence = _next_fence_state(inner_line, None)
@@ -413,13 +432,19 @@ def _advance_block_state(
         state.fence = next_fence
         state.fence_indent = container_indent
         state.in_paragraph = False
+        state.lazy_list_kind = None
         return True, None
 
     header_match = _ATX_HEADING_RE.match(inner_line)
     if header_match:
         state.in_paragraph = False
+        state.lazy_list_kind = None
         return False, header_match if not state.list_stack else None
 
+    if state.in_paragraph:
+        state.lazy_list_kind = popped_kind or prior_lazy_kind
+    else:
+        state.lazy_list_kind = None
     state.in_paragraph = True
     return False, None
 
@@ -430,9 +455,9 @@ def detect_format(content: str) -> str:
     Returns:
         "claude_code", "chatgpt", or "generic"
     """
-    lines = content.strip().splitlines()
-    if not lines:
+    if not content.strip():
         return "generic"
+    lines = content.splitlines()
 
     has_headers = False
     has_h2_headers = False

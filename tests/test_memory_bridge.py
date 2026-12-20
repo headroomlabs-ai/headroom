@@ -434,6 +434,47 @@ class TestGenericParser:
             "Keep this",
         ]
 
+    def test_nested_list_marker_with_tab_expands_from_document_column(self):
+        content = "## Notes\n- Outer\n  -\t```\n    - example only\n    ```\n    - Keep this\n"
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Outer", "Keep this"]
+        assert (
+            claude_parsed.sections[0].facts
+            == parse_claude_code_memory(content.expandtabs(4)).sections[0].facts
+        )
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "Outer",
+            "  -\t```\n    - example only\n    ```",
+            "Keep this",
+        ]
+
+    def test_wrapped_ordered_list_lazy_continuation_opens_fence_in_both_modes(self):
+        content = (
+            "## Notes\n"
+            "1. Setup instructions\n"
+            "continued on the next line\n"
+            "2. ```sh\n"
+            "   - code example\n"
+            "   ```\n"
+            "- Keep this\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Keep this"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "1. Setup instructions",
+            "continued on the next line",
+            "2. ```sh\n   - code example\n   ```",
+            "Keep this",
+        ]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):
@@ -458,6 +499,16 @@ class TestFormatDetection:
             "This is a long prose explanation that continues for more than one hundred and twenty characters to avoid looking like ChatGPT facts."
         )
         assert detect_format(content) == "generic"
+
+    def test_preserves_leading_indentation_on_first_line(self):
+        content = "    ```\n## Notes\n- Keep this\n"
+        assert detect_format(content) == "claude_code"
+        parsed = parse_markdown(content)
+        assert parsed.format == "claude_code"
+        assert [(s.heading, s.facts) for s in parsed.sections] == [
+            ("", []),
+            ("Notes", ["Keep this"]),
+        ]
 
 
 class TestAutoParser:
