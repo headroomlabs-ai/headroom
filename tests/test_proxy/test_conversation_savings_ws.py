@@ -572,6 +572,38 @@ async def test_a_gateway_that_drops_stream_id_still_books_the_frame(
     assert handler.metrics.tokens_saved_total == 2_048
 
 
+@pytest.mark.asyncio
+async def test_an_untagged_error_fails_the_running_default_lane_response(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A default-lane response is running when a ``research`` create (2,048
+    removed) goes out. The default response ends in an untagged standalone
+    error, then research is created and completes. The error belongs to the
+    default lane's running response, not to research's queued create, so
+    research's row books its own 2,048. Retiring the only named lane's create
+    booked 0 for research and left its removals in no record."""
+    default = [_message("user", "Plan the rollout."), _message("user", _BIG)]
+    research = [_message("user", "Research the incident."), _message("user", _BIG)] * 2
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [_create(default), _create(research, stream_id="research")],
+        [
+            [_created(1)],
+            [
+                _REJECTED,
+                _lane(_created(2), "research"),
+                _lane(_completed(2, 0, 3_000), "research"),
+            ],
+        ],
+        pipelined=frozenset({1}),
+    )
+
+    assert [e.get("saved", 0) for e in _rows(ledger)] == [2_048]
+    assert handler.metrics.tokens_saved_total == 2_048
+
+
 @pytest.mark.parametrize(
     ("error_lane", "error_code"),
     [

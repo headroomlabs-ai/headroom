@@ -2447,11 +2447,20 @@ class _WsTurnMeasures:
             lane = _WS_MALFORMED_LANE  # upstream cannot name the lane it refused
         frame = self._bound(response_id)
         if frame is None:
-            frame = self._oldest_unbound(lane)
+            live = [f for f in self._frames if not f.failed]
+            if lane is None:
+                # Untagged: a default-lane frame, queued or running, owns it
+                # before any named lane does; else the one lane outstanding.
+                lanes = {f.lane for f in live if f.lane != _WS_MALFORMED_LANE}
+                if None not in lanes:
+                    if len(lanes) != 1:
+                        return
+                    lane = next(iter(lanes))
+            frame = next((f for f in live if f.response_id is None and f.lane == lane), None)
             if frame is not None:
                 self._frames.remove(frame)
             else:
-                frame = self._oldest_on([f for f in self._frames if not f.failed], lane)
+                frame = next((f for f in live if f.lane == lane), None)
         if frame is not None:
             frame.failed = True
             self._end(frame)

@@ -165,11 +165,40 @@ def _untagged(specs: list[_Spec], unbound: list[int], i: int) -> bool:
     return len(lanes) == 1 and live[0] == i
 
 
+def _untagged_error(specs: list[_Spec], outstanding: list[int], i: int) -> bool:
+    """Whether an untagged standalone error reads as ``i``'s rejection: it
+    belongs to the default lane whenever a default-lane frame is outstanding
+    (queued or running), else to the one lane everything outstanding is on."""
+    live = [j for j in outstanding if specs[j].lane != _MALFORMED]
+    lanes = {specs[j].lane for j in live}
+    if None in lanes:
+        return specs[i].lane is None
+    return len(lanes) == 1 and specs[i].lane in lanes
+
+
+def _untagged_running_error(
+    specs: list[_Spec], outstanding: list[int], unbound: list[int], i: int
+) -> bool:
+    """Whether an error with neither response id nor lane reads as failing the
+    running response ``i``: its lane is the default one while any default-lane
+    frame is outstanding (else the one lane outstanding), no frame is still
+    queued there, and ``i`` is that lane's oldest outstanding frame."""
+    live = [j for j in outstanding if specs[j].lane != _MALFORMED]
+    lanes = {specs[j].lane for j in live}
+    lane = None if None in lanes else next(iter(lanes)) if len(lanes) == 1 else _MALFORMED
+    return (
+        specs[i].lane == lane
+        and not any(specs[j].lane == lane for j in unbound)
+        and next(j for j in live if specs[j].lane == lane) == i
+    )
+
+
 def _play(
     specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]], untag: bool = False
 ) -> _Run:
     run = _Run()
     unbound: list[int] = []  # sent, response not yet created or rejected
+    outstanding: list[int] = []  # sent, not yet resolved
     for conv, total in start.items():
         if total:
             run.ledger.novel(conv, total)
@@ -179,13 +208,15 @@ def _play(
             turns = _WsTurnMeasures(run.ledger)  # a reconnect: nothing carries over
             run.closes.append(step)
             unbound.clear()
+            outstanding.clear()
             continue
         spec, rid = specs[i], f"r{i}"
         lane = spec.lane
         if op == "send":
             unbound.append(i)
+            outstanding.append(i)
         elif op in ("created", "reject"):
-            if untag and lane != _MALFORMED and _untagged(specs, unbound, i):
+            if op == "created" and untag and _untagged(specs, unbound, i):
                 lane = None  # the gateway drops stream_id; nothing else could be meant
             unbound.remove(i)
         if op == "send":
@@ -195,11 +226,16 @@ def _play(
         elif op == "reject":
             if lane == _MALFORMED:  # upstream names no lane for a stream_id it refuses
                 turns.errored(None, None, "invalid_stream_id")
+            elif untag and _untagged_error(specs, outstanding, i):
+                turns.errored(None)
             else:
                 turns.errored(None, lane)
             spec.resolved_at = step
         elif spec.end == "error":
-            turns.errored(rid, lane)
+            if untag and _untagged_running_error(specs, outstanding, unbound, i):
+                turns.errored(None)  # no response id and no lane: only the reading names it
+            else:
+                turns.errored(rid, lane)
             turns.ended(rid, completed=False, lane=lane)  # its late terminal event
             spec.resolved_at = step
         elif spec.end == "incomplete":
@@ -211,6 +247,8 @@ def _play(
             booking = turns.take_completed()
             assert booking is not None
             _book(run, booking, step)
+        if spec.resolved_at == step:
+            outstanding.remove(i)
     for spec in specs:
         # Booked: it completed, or a record of its conversation followed it on
         # the same socket (a close drops what no record had taken).
