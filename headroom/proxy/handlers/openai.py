@@ -101,6 +101,7 @@ import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.cache.prefix_replay import (
+    live_tail_start,
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
@@ -13016,6 +13017,7 @@ class OpenAIHandlerMixin:
                         messages=msgs, model=model, frozen_message_count=frozen, **call
                     )
 
+                breaks = view_breaks(body)
                 result = replay_apply(
                     apply,
                     messages,
@@ -13027,11 +13029,19 @@ class OpenAIHandlerMixin:
                     # (view messages only) cannot see.
                     use_memo=native_recent is None,
                     # A native model message with no view content still ends a turn.
-                    breaks=view_breaks(body),
+                    breaks=breaks,
                 )
-                final = result.messages
+                final = _emit_send_stages(result.messages, result)
                 if _turn is not None:
-                    final = _turn.transform(final)
+                    # No stored copy says what an earlier turn sent, so the
+                    # replay contract stands in for it: every message before
+                    # the live tail goes out as the pipeline and send stages
+                    # render it from the request, and a hook's rewrite of one
+                    # is put back, as a tracked turn puts back what it sent.
+                    # A hook rewrite therefore holds only in the live tail.
+                    final = run_turn_transform(
+                        _turn, final, sent=final[: live_tail_start(final, breaks)]
+                    )
                 from headroom.tokenizers import get_tokenizer
 
                 tok = get_tokenizer(model_name)

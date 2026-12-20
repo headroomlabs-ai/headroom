@@ -288,6 +288,13 @@ def tail_spans(
     return spans
 
 
+def live_tail_start(messages: list[dict[str, Any]], breaks: frozenset[int] = frozenset()) -> int:
+    """Index of the first live-tail message (``len(messages)`` when the request
+    ends with an assistant message): everything before it was already sent."""
+    spans = tail_spans(messages, breaks)
+    return spans[-1][0] if spans and spans[-1][1] == len(messages) else len(messages)
+
+
 def _chain(prev: str, messages: list[dict[str, Any]]) -> str:
     h = hashlib.sha256(prev.encode())
     h.update(_dumps(messages).encode())

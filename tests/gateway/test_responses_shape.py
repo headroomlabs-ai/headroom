@@ -716,13 +716,20 @@ class _CondenseInPlaceFromTurnTwo(_CondenseFromTurnTwo):
                 ctx.messages[i] = {**item, "content": "skills: short"}
 
 
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
 @pytest.mark.parametrize("hook", [_CondenseFromTurnTwo, _CondenseInPlaceFromTurnTwo])
-def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(make_headroom_client, hook):
+def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(
+    make_headroom_client, monkeypatch, hook, prefix_mode
+):
     """Codex via LiteLLM: on turn 2 a hook rewrote turn 1's developer message
     (the skill listing), so OpenAI's prompt cache missed from item 1 on in 16
     of 20 bench trials. On a session turn, every item the caller already sent
-    must go out byte-identical, and prompt_cache_key is kept."""
+    must go out byte-identical, and prompt_cache_key is kept. Replay mode has
+    no stored copy of turn 1, so it keeps every item before the last model
+    item as the pipeline rendered it."""
     from headroom.proxy.turn_hooks import register_turn_hook
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
 
     register_turn_hook(hook())
     client = make_headroom_client(optimize=False)

@@ -363,19 +363,48 @@ def test_gw204_pipeline_gets_idle_and_cache_ttl(app_client, monkeypatch) -> None
     assert "idle_seconds" in seen[-1] and "cache_ttl_seconds" in seen[-1], sorted(seen[-1])
 
 
-def test_gw205_compress_emits_input_compressed_and_pre_send() -> None:
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_gw205_compress_emits_input_compressed_and_pre_send(monkeypatch, prefix_mode) -> None:
+    """Both prefix modes run the proxy door's send stages, and what an
+    extension puts in ``event.messages`` is what the gateway gets back."""
     from headroom.pipeline import PipelineStage
 
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
     stages: list[Any] = []
 
-    class _Recorder:
-        def on_pipeline_event(self, event: Any) -> None:
+    class _NullContentNormalizer:
+        # The documented PRE_SEND recipe, replacing the list rather than
+        # editing it in place.
+        def on_pipeline_event(self, event: Any) -> Any:
             stages.append(event.stage)
+            if event.stage is PipelineStage.PRE_SEND and event.messages:
+                event.messages = [
+                    {**m, "content": ""}
+                    if m.get("role") == "assistant" and m.get("content") is None
+                    else m
+                    for m in event.messages
+                ]
+            return event
 
-    config = proxy_config(pipeline_extensions=[_Recorder()], discover_pipeline_extensions=False)
+    call = {"id": "call_1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    body = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "List the files."},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py\nb.py"},
+        ],
+        "config": {"session_id": f"gw205-{prefix_mode}"},
+        "gateway": {},
+    }
+    config = proxy_config(
+        pipeline_extensions=[_NullContentNormalizer()], discover_pipeline_extensions=False
+    )
     with TestClient(create_app(config), base_url="http://127.0.0.1", client=LOOPBACK) as client:
-        assert compress(client, _anthropic_body()).status_code == 200
+        resp = compress(client, body)
+    assert resp.status_code == 200, resp.text
     assert PipelineStage.INPUT_COMPRESSED in stages and PipelineStage.PRE_SEND in stages, stages
+    assert resp.json()["body"]["messages"][1]["content"] == ""
 
 
 def _unmarked_anthropic_body(**gateway: Any) -> dict[str, Any]:
