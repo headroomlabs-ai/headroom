@@ -19,6 +19,28 @@ def runner() -> CliRunner:
     return CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_vibe_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep Vibe's persisted auth state and shell credentials out of wrap tests."""
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path / ".vibe"))
+    monkeypatch.delenv("VIBE_AUTH_MECHANISM", raising=False)
+    for name in (
+        "MISTRAL_API_KEY",
+        "VIBE_CLI_OIDC_ENABLED",
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_wrap_vibe_launch(
     runner: CliRunner,
     tmp_path: Path,
@@ -243,3 +265,133 @@ def test_wrap_vibe_providers_json_structure(
     assert "api_base" in providers[0]
     assert providers[0]["browser_auth_base_url"] == "https://console.mistral.ai"
     assert providers[0]["browser_auth_api_base_url"] == "https://console.mistral.ai/api"
+
+
+def _write_auth_mechanism(tmp_path: Path, payload: dict[str, Any]) -> None:
+    vibe_home = tmp_path / ".vibe"
+    vibe_home.mkdir(parents=True, exist_ok=True)
+    (vibe_home / "auth_mechanism.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_wrap_vibe_refuses_oidc_auth(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OIDC sign-in cannot reach the loopback proxy; fail before launching."""
+    _write_auth_mechanism(
+        tmp_path,
+        {"mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": True},
+    )
+    launched: list[dict[str, Any]] = []
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        launched.append(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            result = runner.invoke(main, ["wrap", "vibe"])
+
+    assert result.exit_code == 1
+    assert "OIDC sign-in" in result.output
+    assert "loopback proxy URL" in result.output
+    assert "Mistral Large 4" in result.output
+    assert "API key" in result.output
+    assert "VIBE_AUTH_MECHANISM=api_key" in result.output
+    assert launched == []
+
+
+def test_wrap_vibe_allows_api_key_auth_mechanism(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A persisted API-key selection still launches through the proxy."""
+    _write_auth_mechanism(tmp_path, {"mechanism": "api_key", "source": "explicit"})
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    captured: dict[str, Any] = {}
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        captured.update(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
+                result = runner.invoke(main, ["wrap", "vibe", "--port", "9000"])
+
+    assert result.exit_code == 0, result.output
+    assert captured["tool_label"] == "VIBE"
+
+
+def test_wrap_vibe_shell_api_key_overrides_ignored_oidc_for_one_run(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VIBE_AUTH_MECHANISM=api_key lets a shell key launch despite OIDC state."""
+    _write_auth_mechanism(
+        tmp_path,
+        {"mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": True},
+    )
+    monkeypatch.setenv("MISTRAL_API_KEY", "sk-test-key")
+    monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
+    captured: dict[str, Any] = {}
+
+    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        captured.update(kwargs)
+
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
+            with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
+                result = runner.invoke(main, ["wrap", "vibe", "--port", "9000"])
+
+    assert result.exit_code == 0, result.output
+    assert captured["tool_label"] == "VIBE"
+
+
+def test_vibe_uses_oidc_auth_precedence(tmp_path: Path) -> None:
+    """The detector mirrors Vibe's shell-key and persisted-mechanism precedence."""
+    from headroom.providers.mistral_vibe import vibe_uses_oidc_auth
+
+    vibe_home = tmp_path / "vibe-home"
+    vibe_home.mkdir()
+    record = vibe_home / "auth_mechanism.json"
+
+    # No persisted choice: do not guess OIDC from the rollout flag alone.
+    assert vibe_uses_oidc_auth({}, vibe_home=vibe_home) is False
+
+    record.write_text(
+        json.dumps({"mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": True}),
+        encoding="utf-8",
+    )
+    assert vibe_uses_oidc_auth({}, vibe_home=vibe_home) is True
+    # Explicit shell key overrides persisted OIDC unless ignore_shell_api_key
+    # keeps the interactive OIDC session.
+    assert vibe_uses_oidc_auth({"MISTRAL_API_KEY": "key"}, vibe_home=vibe_home) is True
+    # In CI the shell key wins even with ignore_shell_api_key set.
+    assert (
+        vibe_uses_oidc_auth(
+            {"MISTRAL_API_KEY": "key", "CI": "1"},
+            vibe_home=vibe_home,
+        )
+        is False
+    )
+    # VIBE_AUTH_MECHANISM=api_key always wins.
+    assert (
+        vibe_uses_oidc_auth(
+            {"MISTRAL_API_KEY": "key", "VIBE_AUTH_MECHANISM": "api_key"},
+            vibe_home=vibe_home,
+        )
+        is False
+    )
+    # Disabling CLI OIDC lets a shell key take effect again.
+    assert (
+        vibe_uses_oidc_auth(
+            {"MISTRAL_API_KEY": "key", "VIBE_CLI_OIDC_ENABLED": "0"},
+            vibe_home=vibe_home,
+        )
+        is False
+    )
+    # A malformed or unknown file is ignored.
+    record.write_text("{not json", encoding="utf-8")
+    assert vibe_uses_oidc_auth({}, vibe_home=vibe_home) is False

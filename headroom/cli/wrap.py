@@ -197,6 +197,7 @@ from headroom.providers.hermes import build_launch_env as _build_hermes_launch_e
 from headroom.providers.hermes import unsupported_provider_error as _hermes_provider_error
 from headroom.providers.kimi import build_launch_env as _build_kimi_launch_env
 from headroom.providers.mistral_vibe import build_launch_env as _build_mistral_vibe_launch_env
+from headroom.providers.mistral_vibe import vibe_uses_oidc_auth as _vibe_uses_oidc_auth
 from headroom.providers.omp import build_launch_env as _build_omp_launch_env
 from headroom.providers.omp import inject_models_override as _inject_omp_models_override
 from headroom.providers.omp import models_yml_path as _omp_models_yml_path
@@ -8185,6 +8186,8 @@ def vibe(
 
     \b
     Sets VIBE_PROVIDERS to route all Mistral API calls through Headroom.
+    Requires a Mistral API key: Vibe's OIDC sign-in only sends its credential
+    to Mistral origins, not to the local proxy.
 
     \b
     Examples:
@@ -8198,6 +8201,18 @@ def vibe(
     vibe_bin = _require_binary(
         "vibe", install_hint="Install Mistral Vibe: https://github.com/mistralai/mistral-vibe"
     )
+
+    if _vibe_uses_oidc_auth(os.environ):
+        raise click.ClickException(
+            "Mistral Vibe is configured for OIDC sign-in, which cannot be used "
+            "through the local Headroom proxy: Vibe only sends its OIDC "
+            "credential to Mistral origins, so it rejects the loopback proxy URL, "
+            "leaves the model catalog empty, and falls back to the built-in "
+            "Mistral Large 4 only. Use a Mistral API key instead (run "
+            "`vibe --setup` and choose API-key sign-in, or set MISTRAL_API_KEY "
+            "and run with VIBE_AUTH_MECHANISM=api_key), or run `vibe` without "
+            "Headroom."
+        )
 
     env, env_vars_display = _build_mistral_vibe_launch_env(
         port, os.environ, project=_project_name_from_cwd()
