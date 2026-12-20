@@ -39,6 +39,18 @@ The fix carries the selected rates and their estimated-price
 provenance into both ledger figures (older events keep their
 pricing), and derives one generic fallback selection in history
 when no price source knows the model.
+
+Third re-review finding, reproduced before the fix:
+
+6. ``build_prefix_cache_stats`` discarded a zero-price selection:
+   100,000 cache reads on gpt-5 configured at $0/$0 per million plus
+   1,000 uncached gpt-4o tokens at $100/$200 reported $5 saved
+   although every read was free and total spend was $0.10. The
+   highest-volume model was skipped by a truthiness check on its
+   zero list price, so the reads priced at gpt-4o's rate.
+
+The fix treats an explicit $0 list price as a selection (``is not
+None``) and labels the fixed-selection pricing source even at $0.
 """
 
 from __future__ import annotations
@@ -749,3 +761,107 @@ def test_free_catalog_model_without_a_selection_books_zero(catalog, tmp_path, mo
     # generic fallback must not invent charges for it.
     assert lifetime["total_input_cost_usd"] == pytest.approx(0.0)
     assert lifetime["total_output_cost_usd"] == pytest.approx(0.0)
+
+
+# --- Finding 6: a zero-price selection is still a selection -------------
+
+
+def _mixed_model_tracker(free_first: bool) -> CostTracker:
+    tracker = CostTracker()
+    free = {
+        "tokens_saved": 0,
+        "tokens_sent": 100_000,
+        "cache_read_tokens": 100_000,
+        "pricing": (0.0, 0.0),
+        "pricing_override": True,
+    }
+    paid = {
+        "tokens_saved": 0,
+        "tokens_sent": 1_000,
+        "uncached_tokens": 1_000,
+        "pricing": (100.0, 200.0),
+        "pricing_override": True,
+    }
+    order = [("gpt-5", free), ("gpt-4o", paid)]
+    if not free_first:
+        order.reverse()
+    for model, kwargs in order:
+        tracker.record_tokens(model, **kwargs)
+    return tracker
+
+
+def _openai_cache_metrics() -> PrometheusMetrics:
+    metrics = PrometheusMetrics()
+    metrics.cache_by_provider["openai"] = {
+        "requests": 2,
+        "hit_requests": 1,
+        "cache_read_tokens": 100_000,
+        "cache_write_tokens": 0,
+        "cache_write_5m_tokens": 0,
+        "cache_write_1h_tokens": 0,
+        "cache_write_5m_requests": 0,
+        "cache_write_1h_requests": 0,
+        "uncached_input_tokens": 1_000,
+        "bust_count": 0,
+        "bust_write_tokens": 0,
+    }
+    return metrics
+
+
+@pytest.mark.parametrize("free_first", [True, False])
+def test_prefix_cache_stats_preserve_a_zero_price_selection(catalog, free_first):
+    from headroom.proxy.cost import build_prefix_cache_stats
+
+    tracker = _mixed_model_tracker(free_first)
+    # Spend beside the savings: only the 1,000 paid tokens bill.
+    assert tracker.stats()["total_input_cost_usd"] == pytest.approx(0.10)
+
+    stats = build_prefix_cache_stats(_openai_cache_metrics(), tracker)
+    provider = stats["by_provider"]["openai"]
+
+    # The highest-volume model (gpt-5) is configured free, so its
+    # 100,000 cache reads saved exactly $0 -- not $5 at gpt-4o's
+    # $100/M rate, in either insertion order.
+    assert provider["savings_usd"] == pytest.approx(0.0)
+    assert provider["net_savings_usd"] == pytest.approx(0.0)
+    assert provider["cache_pricing_source"] == "provider_resolved"
+    assert stats["totals"]["savings_usd"] == pytest.approx(0.0)
+
+
+def test_prefix_cache_stats_preserve_a_free_catalog_model(catalog, monkeypatch):
+    """A catalog row priced $0 is a selection too, not a missing price."""
+    import litellm
+
+    from headroom.proxy.cost import build_prefix_cache_stats
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5",
+        {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    resolve_rates.cache_clear()
+    tracker = CostTracker()
+    tracker.record_tokens(
+        "gpt-5",
+        tokens_saved=0,
+        tokens_sent=100_000,
+        cache_read_tokens=100_000,
+    )
+    tracker.record_tokens(
+        "gpt-4o",
+        tokens_saved=0,
+        tokens_sent=1_000,
+        uncached_tokens=1_000,
+    )
+
+    stats = build_prefix_cache_stats(_openai_cache_metrics(), tracker)
+    provider = stats["by_provider"]["openai"]
+
+    # Pre-fix the $0 catalog row read as unpriced, the free model was
+    # skipped, and its reads priced at gpt-4o's $2.50/M.
+    assert provider["savings_usd"] == pytest.approx(0.0)
+    assert stats["totals"]["savings_usd"] == pytest.approx(0.0)

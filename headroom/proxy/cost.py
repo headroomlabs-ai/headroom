@@ -343,6 +343,7 @@ def build_prefix_cache_stats(
         # it after the loop tested whichever model happened to be iterated
         # last, not the highest-volume one (#3825 re-review).
         selected_is_fixed = False
+        selected_price_found = False
         if cost_tracker:
             best_tokens = -1
             for model_name, tokens_sent in cost_tracker._tokens_sent_by_model.items():
@@ -357,8 +358,14 @@ def build_prefix_cache_stats(
                 )
                 if is_match and tokens_sent > best_tokens:
                     price_per_1m = cost_tracker._get_list_price(model_name)
-                    if price_per_1m:
+                    # An explicit $0 selection is a price, not an absence:
+                    # a truthiness check here discarded the highest-volume
+                    # model whenever its configured list price was zero and
+                    # priced its cache reads at the next model's rate
+                    # (#3825 re-review).
+                    if price_per_1m is not None:
                         input_price_per_token = price_per_1m / 1_000_000
+                        selected_price_found = True
                         selected_is_fixed = model_name in getattr(
                             cost_tracker, "_fixed_pricing_by_model", {}
                         )
@@ -376,7 +383,7 @@ def build_prefix_cache_stats(
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
         pricing_source = "provider_default"
-        if input_price_per_token and selected_is_fixed:
+        if selected_price_found and selected_is_fixed:
             # The selected price is a fixed (operator/provider-resolved) rate,
             # not the catalog's, so the ratios must come from the same source:
             # booking prices a fixed rate's cache reads at 50% and writes at
@@ -423,8 +430,9 @@ def build_prefix_cache_stats(
         savings_usd = 0.0
         write_premium_usd = 0.0
 
-        if input_price_per_token:
-            # Savings from reads: tokens * price * (1.0 - read_multiplier)
+        if selected_price_found:
+            # Savings from reads: tokens * price * (1.0 - read_multiplier).
+            # A selected $0 price lands here too and books exactly $0.
             savings_usd = read_tokens * input_price_per_token * (1.0 - read_mult)
             # Write premium is reported separately and subtracted from net savings.
             if write_mult > 1.0:
@@ -2018,7 +2026,11 @@ class CostTracker:
             resolved = resolve_litellm_model(model)
             info = litellm.model_cost.get(resolved, {})
             cost_per_token = info.get("input_cost_per_token")
-            return cost_per_token * 1_000_000 if cost_per_token else None
+            # An explicit catalog $0 is a price, not a missing price
+            # (#3825 re-review): only an absent field reads as unpriced.
+            if cost_per_token is None:
+                return None
+            return cost_per_token * 1_000_000
         except Exception as e:
             _warn_pricing_once("list_price", "Failed to get list price", model, e)
             return None
