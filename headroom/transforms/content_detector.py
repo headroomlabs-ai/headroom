@@ -102,7 +102,7 @@ def _split_env_string(args: str) -> list[str] | None:
             continue
         if word is None:
             if char == "#":
-                return None
+                break
             word = []
         if char == quote:
             quote = ""
@@ -156,7 +156,7 @@ def _has_shell_shebang(line: str) -> bool:
         if "=" in word:
             options = False
             continue
-        return not re.search(r"\s", word) and word.rsplit("/", 1)[-1] in _SHELLS
+        return word.rsplit("/", 1)[-1] in _SHELLS
     return False
 
 
@@ -1103,7 +1103,8 @@ def _try_detect_code(content: str) -> DetectionResult | None:
         return None
 
     # A short script can fall below the three-line threshold for keyword detection.
-    if _has_shell_shebang(lines[0]):
+    first_line = lines[0].removesuffix("\r") if len(lines) > 1 else lines[0]
+    if _has_shell_shebang(first_line):
         return DetectionResult(ContentType.SOURCE_CODE, 0.95, {"language": "bash"})
 
     language_scores: dict[str, int] = {}

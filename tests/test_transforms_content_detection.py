@@ -37,6 +37,8 @@ def test_shell_shebang_identifies_short_scripts() -> None:
         "#!/bin/sh -e",
         "#!/usr/bin/env bash",
         "#!/usr/bin/env -S sh -e",
+        "#!/usr/bin/env -S bash # use Bash from PATH",
+        '#!/usr/bin/env -S "/opt/my bin/bash" -e',
         "#!/usr/bin/env -S -- bash",
         "#!/usr/bin/env -S -- X=1 /bin/bash",
         "#!/usr/bin/env -S X=foo#bar bash",
@@ -49,12 +51,21 @@ def test_shell_shebang_identifies_short_scripts() -> None:
         assert result.metadata["language"] == "bash"
 
 
+def test_shell_shebang_with_crlf() -> None:
+    result = detect_content_type("#!/usr/bin/env -S bash -e\r\ncd build\r\nexec make all\r\n")
+    assert result.content_type == ContentType.SOURCE_CODE
+    assert result.metadata["language"] == "bash"
+
+
 def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
     for header in (
         "#!/usr/bin/other bash",
         "#!/bin/bashful",
         "#!/usr/bin/env -S -u X node bash",
         "#!/usr/bin/env -S -C bash node",
+        '#!/usr/bin/env -S "node bash"',
+        "#!/usr/bin/env -S node # bash",
+        "#!/usr/bin/env -S X=1 # bash",
         "#!/usr/bin/env -S -- node bash",
         "#!/usr/bin/env -S -- -i bash",
         "#!/usr/bin/env -S #/bin/bash",

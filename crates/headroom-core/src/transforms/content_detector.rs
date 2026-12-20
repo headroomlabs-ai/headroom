@@ -883,12 +883,22 @@ PASSED test_two
     }
 
     #[test]
+    fn shell_shebang_with_crlf() {
+        let result =
+            detect_content_type("#!/usr/bin/env -S bash -e\r\ncd build\r\nexec make all\r\n");
+        assert_eq!(result.content_type, ContentType::SourceCode);
+        assert_eq!(result.metadata["language"], "bash");
+    }
+
+    #[test]
     fn shell_shebang_identifies_short_scripts() {
         for header in [
             "#!/bin/bash",
             "#!/bin/sh -e",
             "#!/usr/bin/env bash",
             "#!/usr/bin/env -S sh -e",
+            "#!/usr/bin/env -S bash # use Bash from PATH",
+            "#!/usr/bin/env -S \"/opt/my bin/bash\" -e",
             "#!/usr/bin/env -S -- bash",
             "#!/usr/bin/env -S -- X=1 /bin/bash",
             "#!/usr/bin/env -S X=foo#bar bash",
@@ -905,6 +915,9 @@ PASSED test_two
             "#!/bin/bashful",
             "#!/usr/bin/env -S -u X node bash",
             "#!/usr/bin/env -S -C bash node",
+            "#!/usr/bin/env -S \"node bash\"",
+            "#!/usr/bin/env -S node # bash",
+            "#!/usr/bin/env -S X=1 # bash",
             "#!/usr/bin/env -S -- node bash",
             "#!/usr/bin/env -S -- -i bash",
             "#!/usr/bin/env -S #/bin/bash",

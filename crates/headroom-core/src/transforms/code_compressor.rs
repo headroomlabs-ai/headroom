@@ -1019,8 +1019,8 @@ const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'
 /// Split an `env -S` string as GNU env does, conservatively: space, tab and
 /// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
 /// carriage return anywhere (the splitting depends on the coreutils
-/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
-/// not modelled, so they yield `None`.
+/// version), escapes, `$` expansion and unbalanced quotes yield `None`.
+/// An unquoted `#` at the start of a word ends the argument list.
 fn split_env_string(s: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
@@ -1036,7 +1036,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
                 word.get_or_insert_with(String::new);
             }
             (None, '\\' | '$') => return None,
-            (None, '#') if word.is_none() => return None,
+            (None, '#') if word.is_none() => break,
             (None, ' ' | '\t' | '\n') => words.extend(word.take()),
             (None, c) => word.get_or_insert_with(String::new).push(c),
         }
@@ -1055,6 +1055,10 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
 /// value, and `VAR=value` assignments precede the program. Anything else
 /// makes the shebang ambiguous.
 fn read_shebang(sample: &str) -> Shebang {
+    fn base(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or_default()
+    }
+
     let Some(rest) = sample
         .trim_start_matches('\u{feff}')
         .lines()
@@ -1070,12 +1074,11 @@ fn read_shebang(sample: &str) -> Shebang {
     // read with confidence.
     let unquoted =
         |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
-    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
     if path.is_empty() || !unquoted(path) {
         return Shebang::Ambiguous;
     }
     if base(path) != "env" {
-        return Shebang::Program(base(path));
+        return Shebang::Program(base(path).to_string());
     }
     // Tokens before `-S` are plain words; `-S` splits everything after it.
     let mut tokens: Vec<String> = Vec::new();
@@ -1115,8 +1118,12 @@ fn read_shebang(sample: &str) -> Shebang {
             t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
             t if t.starts_with('-') => return Shebang::Ambiguous,
             t if t.contains('=') => options = false,
-            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
-            t => return Shebang::Program(base(t)),
+            // A quoted directory may contain spaces. Keep rejecting a
+            // program name such as "deno run" as ambiguous.
+            t if t.is_empty() || base(t).contains(ENV_SPLIT_SEPARATORS) => {
+                return Shebang::Ambiguous
+            }
+            t => return Shebang::Program(base(t).to_string()),
         }
     }
     Shebang::Ambiguous
