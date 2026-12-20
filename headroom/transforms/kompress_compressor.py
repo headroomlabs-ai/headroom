@@ -213,8 +213,18 @@ def _add_kompress_must_keep_words(
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
             elif char in "])":
-                # Only a trailing delimiter can disambiguate an outer group.
                 if index >= suffix_start:
+                    # An explicit inner and outer pair leaves the suffix in the value.
+                    if (
+                        len(closers) >= 2
+                        and closers[-1][1]
+                        and char == closers[-2][0]
+                        and i + 2 < len(chunk_words)
+                        and (line_ids is None or line_ids[i] == line_ids[i + 2])
+                        and chunk_words[i + 1].rstrip(".,;:!?") == closers[-1][0]
+                        and chunk_words[i + 2].rstrip(".,;:!?") == char
+                    ):
+                        continue
                     _close_field_group(closers, char)
                 elif closers and char == closers[-1][0]:
                     closers.pop()

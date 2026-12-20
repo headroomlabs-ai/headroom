@@ -946,8 +946,22 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
-                    // Only a trailing delimiter can disambiguate an outer group.
                     if index >= suffix_start {
+                        // An explicit inner and outer pair leaves the suffix in the value.
+                        if let [.., (outer, _), (inner, true)] = closers.as_slice() {
+                            let punctuation = ['.', ',', ';', ':', '!', '?'];
+                            if ch == *outer
+                                && i + 2 < words.len()
+                                && line_ids[i] == line_ids[i + 2]
+                                && words[i + 1]
+                                    .trim_end_matches(punctuation)
+                                    .chars()
+                                    .eq([*inner])
+                                && words[i + 2].trim_end_matches(punctuation).chars().eq([ch])
+                            {
+                                continue;
+                            }
+                        }
                         close_field_group(&mut closers, ch);
                     } else if closers.last().is_some_and(|&(end, _)| end == ch) {
                         closers.pop();
@@ -2660,6 +2674,8 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            ("[status=active (region=west detail=) file=/tmp/report] ) ]", "[status=active (region=west detail=) file=/tmp/report] ) ]"),
+            ("(status=active [region=west detail=] file=/tmp/report) ] )", "(status=active [region=west detail=] file=/tmp/report) ] )"),
             ("(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )", "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )"),
             ("[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]", "[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]"),
             (
