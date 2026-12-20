@@ -887,3 +887,65 @@ def test_migrated_seed_uses_unrounded_hourly_totals(catalog_pricing, tmp_path) -
         pytest.approx(0.000230),
     ]
     assert series["daily"][0]["cache_read_cost_usd_delta"] == pytest.approx(0.000461)
+
+
+def test_partial_breakdown_straddling_the_threshold_picks_one_tier(
+    catalog_pricing, tmp_path
+) -> None:
+    """The reported total and a partial breakdown must select one tier.
+
+    250,000 input tokens with only 100,000 of them reported as cache reads: the
+    provider tiers the full forwarded prompt, so the reads bill at the long
+    rate ($0.20/M → $0.02). Billing the reads off the breakdown sum alone put
+    the estimate on the base rate ($0.01) while ``CostTracker`` charged $0.02,
+    and the persisted read dollars followed the wrong rule too.
+    """
+    catalog_pricing(
+        {
+            "tiered-reads": {
+                "input_cost_per_token": 1e-6,
+                "input_cost_per_token_above_200k_tokens": 2e-6,
+                "cache_read_input_token_cost": 1e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 2e-7,
+            },
+            "expensive-model": {"input_cost_per_token": 1e-5},
+        }
+    )
+
+    cost_tracker = CostTracker()
+    tracker = SavingsTracker(path=tmp_path / "savings.json", save_flush_every=1)
+
+    def record(model: str, *, input_tokens: int, reads: int = 0, uncached: int = 0) -> None:
+        # Metrics first: the history reconciles against the tracker total that
+        # predates this request, as the proxy does.
+        total_tokens, total_cost = cost_tracker.totals()
+        tracker.record_request(
+            model=model,
+            input_tokens=input_tokens,
+            tokens_saved=0,
+            cache_read_tokens=reads,
+            uncached_input_tokens=uncached,
+            output_tokens=10,
+            total_input_tokens=total_tokens,
+            total_input_cost_usd=total_cost,
+        )
+        cost_tracker.record_tokens(
+            model,
+            tokens_saved=0,
+            tokens_sent=input_tokens,
+            cache_read_tokens=reads,
+            uncached_tokens=uncached,
+            output_tokens=10,
+        )
+
+    record("tiered-reads", input_tokens=250_000, reads=100_000)  # $0.02 at the long rate
+    record("expensive-model", input_tokens=100, uncached=100)  # $0.001
+
+    history = [entry["total_input_cost_usd"] for entry in tracker._state["history"]]
+    assert history == [pytest.approx(0.02), pytest.approx(0.021)]
+    assert cost_tracker.totals()[1] == pytest.approx(0.021)
+    assert tracker._state["lifetime"]["total_input_cost_usd"] == pytest.approx(
+        cost_tracker.totals()[1]
+    )
+    # The persisted read dollars use the same tier decision as the spend.
+    assert tracker._state["lifetime"]["cache_read_cost_usd"] == pytest.approx(0.02)

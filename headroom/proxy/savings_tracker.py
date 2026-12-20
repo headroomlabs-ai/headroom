@@ -749,6 +749,12 @@ def _estimate_input_cost_usd(
     )
     if chargeable_tokens <= 0:
         return 0.0
+    # The provider tiers on the FULL forwarded prompt. A partial breakdown (only
+    # cache reads reported, say) under-reports it, so take the larger of the
+    # reported total and the billed slices — the same `max(tokens_sent,
+    # billed_prompt)` rule `CostTracker.record_tokens` applies, so a request that
+    # straddles the threshold lands on the same tier in budgets and history.
+    tier_tokens = max(total_input_tokens, chargeable_tokens)
 
     fallback = float(chargeable_tokens) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
     # No litellm at all (a stripped install, Python 3.14 before the wheel lands):
@@ -760,10 +766,9 @@ def _estimate_input_cost_usd(
     try:
         from headroom.pricing.counterfactual import long_context_threshold, resolve_rates
 
-        # `chargeable_tokens` — not `input_tokens` — is what the provider tiers on.
         rates = resolve_rates(
             model,
-            long_context=chargeable_tokens > long_context_threshold(model),
+            long_context=tier_tokens > long_context_threshold(model),
             for_billing=True,
         )
     except Exception as exc:
@@ -1417,15 +1422,18 @@ class SavingsTracker:
         # the lifetime cumulative, so the rollup can delta it exactly like the
         # other cumulative fields: retaining only the newest checkpoint must
         # report the same lifetime read spend as retaining all of them.
-        chargeable_for_tier = (
+        # Same tier rule as `_estimate_input_cost_usd` and `CostTracker`:
+        # the full forwarded prompt, which a partial breakdown can under-report.
+        chargeable_for_tier = max(
+            delta_input_tokens,
             delta_cache_read_tokens
             + (0 if cache_inferred else _coerce_int(cache_write_tokens))
-            + _coerce_int(uncached_input_tokens)
+            + _coerce_int(uncached_input_tokens),
         )
         delta_cache_read_cost_usd = _billed_read_cost_usd(
             model,
             delta_cache_read_tokens,
-            chargeable_for_tier or delta_input_tokens,
+            chargeable_for_tier,
         )
 
         with self._lock:
@@ -2717,7 +2725,9 @@ class SavingsTracker:
                 own_reads = min(
                     _coerce_int(point.get("request_cache_read_tokens")), delta_cache_read_tokens
                 )
-                chargeable = request_input_tokens if request_input_tokens > 0 else None
+                chargeable = (
+                    max(request_input_tokens, own_reads) if request_input_tokens > 0 else None
+                )
                 own_cost = _read_cost(model, own_reads, chargeable)
                 older_reads = delta_cache_read_tokens - own_reads
                 # When the lifetime read dollars are known to be incomplete,
