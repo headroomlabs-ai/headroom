@@ -3,6 +3,7 @@
  * Uses mocked proxy (no real server needed).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { HeadroomCompressError, HeadroomConnectionError } from "../src/errors.js";
 import { SharedContext } from "../src/shared-context.js";
 import type { ContextEntry, SharedContextStats } from "../src/shared-context.js";
 
@@ -331,6 +332,31 @@ describe("SharedContext clear", () => {
 describe("SharedContext fallback on proxy failure", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("does not evict an entry when compression fails with fallback disabled", async () => {
+    const ctx = new SharedContext({ maxEntries: 1, fallback: false, retries: 0 });
+    mockFetch.mockResolvedValueOnce(mockCompressResponse("saved"));
+    await ctx.put("first", "saved");
+
+    mockFetch.mockRejectedValueOnce(new Error("connection refused"));
+    await expect(ctx.put("next", "lost")).rejects.toThrow(HeadroomConnectionError);
+    expect(ctx.keys()).toEqual(["first"]);
+    expect(ctx.get("first", { full: true })).toBe("saved");
+  });
+
+  it("preserves the previous value on a client error even with fallback enabled", async () => {
+    const ctx = new SharedContext({ fallback: true });
+    mockFetch.mockResolvedValueOnce(mockCompressResponse("saved"));
+    await ctx.put("key", "saved");
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: { type: "invalid_request", message: "Missing model" } }),
+    });
+    await expect(ctx.put("key", "lost")).rejects.toThrow(HeadroomCompressError);
+    expect(ctx.get("key", { full: true })).toBe("saved");
   });
 
   it("stores uncompressed when proxy unavailable", async () => {
