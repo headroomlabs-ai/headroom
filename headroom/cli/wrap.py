@@ -8208,7 +8208,13 @@ def vibe(
         "vibe", install_hint="Install Mistral Vibe: https://github.com/mistralai/mistral-vibe"
     )
 
-    if not _vibe_args_request_help_or_version(vibe_args) and _vibe_uses_oidc_auth(
+    if _vibe_args_request_help_or_version(vibe_args):
+        # Help/version exit during Vibe's argument parsing without needing an
+        # upstream, so run the binary directly instead of starting the proxy.
+        result = subprocess.run([vibe_bin, *vibe_args], env=dict(os.environ))
+        raise SystemExit(result.returncode)
+
+    if _vibe_uses_oidc_auth(
         os.environ,
         programmatic=_vibe_args_are_programmatic(vibe_args),
     ):

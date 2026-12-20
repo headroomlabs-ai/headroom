@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -466,20 +467,45 @@ def test_wrap_vibe_help_and_version_bypass_oidc_guard(
     monkeypatch: pytest.MonkeyPatch,
     vibe_args: tuple[str, ...],
 ) -> None:
-    """Vibe's help/version flags exit before auth and must reach the child."""
+    """Vibe's help/version run directly without proxy startup or the auth guard."""
     _write_auth_mechanism(tmp_path, {"mechanism": "oidc", "source": "explicit"})
-    captured: dict[str, Any] = {}
+    calls: list[list[str]] = []
 
-    def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
-        captured.update(kwargs)
+    def fake_run(cmd: list[str], env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        del env, kwargs
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
 
+    def fail_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
+        raise AssertionError(f"_launch_tool should not be called: {kwargs}")
+
+    monkeypatch.setattr(wrap_mod.subprocess, "run", fake_run)
     with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
-        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
-            with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
-                result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
+        with patch.object(wrap_mod, "_launch_tool", side_effect=fail_launch_tool):
+            result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
 
     assert result.exit_code == 0, result.output
-    assert captured["args"] == vibe_args
+    assert calls == [["vibe", *vibe_args]]
+
+
+def test_wrap_vibe_help_propagates_child_exit_code(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The direct help/version launch forwards Vibe's exit code."""
+    _write_auth_mechanism(tmp_path, {"mechanism": "oidc", "source": "explicit"})
+
+    def fake_run(cmd: list[str], env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        del env, kwargs
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(wrap_mod.subprocess, "run", fake_run)
+    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+        with patch.object(wrap_mod, "_launch_tool", side_effect=AssertionError("proxy launched")):
+            result = runner.invoke(main, ["wrap", "vibe", "--", "--help"])
+
+    assert result.exit_code == 3
 
 
 def test_wrap_vibe_headless_oidc_without_key_still_refuses(
