@@ -175,11 +175,17 @@ def _add_kompress_must_keep_words(
         ):
             closers.clear()
             continue
-        # Stop at the wrapper's closing delimiter, even before a suffix.
+        if word.startswith(("[", "(")):
+            closers.append("]" if word[0] == "[" else ")")
+        # A field must have a value. In delimiter=]] the first ] is data
+        # and only the second can close the group.
+        value = word.partition("=")[2]
+        if value.startswith(("]", ")")):
+            value = value[1:]
         windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
         quote = ""
         escaped = False
-        for char in word:
+        for char in value:
             if escaped:
                 escaped = False
             elif char == "\\" and (quote or not windows_path):

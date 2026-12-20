@@ -903,10 +903,18 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             closers.clear();
             continue;
         }
-        // Stop at the wrapper's closing delimiter, even before a suffix.
+        match word.as_bytes()[0] {
+            b'[' => closers.push(']'),
+            b'(' => closers.push(')'),
+            _ => {}
+        }
+        // A field must have a value. In delimiter=]] only the second ]
+        // can close the group.
+        let (_, value) = word.split_once('=').expect("field has an equals sign");
+        let value = value.strip_prefix([']', ')']).unwrap_or(value);
         let windows_path = WINDOWS_FIELD_PATH.is_match(word);
         let mut quote = None;
-        let mut chars = word.chars();
+        let mut chars = value.chars();
         while let Some(ch) = chars.next() {
             match ch {
                 '\\' if quote.is_some() || !windows_path => {
@@ -2627,6 +2635,14 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            (
+                "[status=active delimiter=] ]",
+                "[status=active delimiter=] ]",
+            ),
+            (
+                "(status=active delimiter=) )",
+                "(status=active delimiter=) )",
+            ),
             ("[status=active]/worker ];", "[status=active]/worker"),
             ("(status=active)/worker )", "(status=active)/worker"),
             ("[status=items[0] ];", "[status=items[0] ];"),
