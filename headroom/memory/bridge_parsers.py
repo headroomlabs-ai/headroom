@@ -235,7 +235,6 @@ class _BlockState:
     pre_indent: int = 0
     list_stack: list[_ListLevel] = field(default_factory=list)
     in_paragraph: bool = False
-    lazy_list_kind: str | None = None
     block_id: int = 0
 
 
@@ -335,7 +334,6 @@ def _advance_block_state(
             state.fence = None
             state.fence_indent = 0
             state.in_paragraph = False
-            state.lazy_list_kind = None
         else:
             next_fence, _ = _next_fence_state(
                 _reindent_for_matching(line, state.fence_indent),
@@ -345,7 +343,6 @@ def _advance_block_state(
                 state.fence = None
                 state.fence_indent = 0
             state.in_paragraph = False
-            state.lazy_list_kind = None
             return True, None
 
     if state.in_pre:
@@ -354,32 +351,31 @@ def _advance_block_state(
             state.in_pre = False
             state.pre_indent = 0
             state.in_paragraph = False
-            state.lazy_list_kind = None
         else:
             if _PRE_CLOSE_RE.search(line):
                 state.in_pre = False
                 state.pre_indent = 0
             state.in_paragraph = False
-            state.lazy_list_kind = None
             return True, None
 
     if not stripped:
         state.in_paragraph = False
-        state.lazy_list_kind = None
         return False, None
 
+    candidate_stack = list(state.list_stack)
     popped_kind: str | None = None
-    while state.list_stack and leading < state.list_stack[-1].content_indent:
-        popped_kind = state.list_stack.pop().marker_kind
+    while candidate_stack and leading < candidate_stack[-1].content_indent:
+        popped_kind = candidate_stack.pop().marker_kind
 
-    prior_lazy_kind = state.lazy_list_kind if state.in_paragraph else None
-    container_indent = state.list_stack[-1].content_indent if state.list_stack else 0
+    container_indent = candidate_stack[-1].content_indent if candidate_stack else 0
     inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
+    committed_stack = False
 
     while True:
         if _THEMATIC_BREAK_RE.match(inner_line):
+            if not committed_stack:
+                state.list_stack = candidate_stack
             state.in_paragraph = False
-            state.lazy_list_kind = None
             return False, None
         list_match = _LIST_ITEM_RE.match(inner_line)
         if not list_match:
@@ -391,19 +387,17 @@ def _advance_block_state(
             list_match.group(4),
         )
         kind = marker[-1]
-        effective_popped_kind = popped_kind or prior_lazy_kind
-        is_same_list_continuation = (
-            effective_popped_kind is not None and kind == effective_popped_kind
-        )
+        is_same_list_continuation = popped_kind is not None and kind == popped_kind
         if (
             state.in_paragraph
             and not is_same_list_continuation
             and not _can_interrupt_paragraph(marker, sep, rest)
         ):
             break
+        if not committed_stack:
+            state.list_stack = candidate_stack
+            committed_stack = True
         popped_kind = None
-        prior_lazy_kind = None
-        state.lazy_list_kind = None
         state.in_paragraph = False
         rel_content_indent = _list_content_indent(
             lead, marker, sep, rest, base_col=container_indent
@@ -419,32 +413,34 @@ def _advance_block_state(
         inner_line = (" " * max(0, sep_end - container_indent)) + rest
 
     if _PRE_OPEN_RE.match(inner_line):
+        if not committed_stack:
+            state.list_stack = candidate_stack
         state.block_id += 1
         state.in_pre = not bool(_PRE_CLOSE_RE.search(inner_line))
         state.pre_indent = container_indent if state.in_pre else 0
         state.in_paragraph = False
-        state.lazy_list_kind = None
         return True, None
 
     next_fence, in_fence = _next_fence_state(inner_line, None)
     if in_fence:
+        if not committed_stack:
+            state.list_stack = candidate_stack
         state.block_id += 1
         state.fence = next_fence
         state.fence_indent = container_indent
         state.in_paragraph = False
-        state.lazy_list_kind = None
         return True, None
 
     header_match = _ATX_HEADING_RE.match(inner_line)
     if header_match:
+        if not committed_stack:
+            state.list_stack = candidate_stack
         state.in_paragraph = False
-        state.lazy_list_kind = None
         return False, header_match if not state.list_stack else None
 
-    if state.in_paragraph:
-        state.lazy_list_kind = popped_kind or prior_lazy_kind
-    else:
-        state.lazy_list_kind = None
+    if not state.in_paragraph and not committed_stack:
+        # Preserve open list levels on lazy paragraph continuation lines.
+        state.list_stack = candidate_stack
     state.in_paragraph = True
     return False, None
 

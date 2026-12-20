@@ -475,6 +475,55 @@ class TestGenericParser:
             "Keep this",
         ]
 
+    def test_lazy_continuation_preserves_list_level_for_indented_heading(self):
+        content = (
+            "## Notes\n"
+            "- Outer\n"
+            "continued on the next line\n"
+            "  ## Nested\n"
+            "  - Keep this\n"
+            "- Secondary\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Outer", "Keep this", "Secondary"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "Outer",
+            "continued on the next line",
+            "## Nested",
+            "Keep this",
+            "Secondary",
+        ]
+
+    def test_lazy_continuation_preserves_outer_list_for_nested_fenced_sibling(self):
+        content = (
+            "## Notes\n"
+            "- Outer\n"
+            "\n"
+            "  1. Setup instructions\n"
+            "continued on the next line\n"
+            "  2. ```sh\n"
+            "     - code example\n"
+            "     ```\n"
+            "- Keep this\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Outer", "Keep this"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "Outer",
+            "1. Setup instructions",
+            "continued on the next line",
+            "  2. ```sh\n     - code example\n     ```",
+            "Keep this",
+        ]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):
