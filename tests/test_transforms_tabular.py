@@ -624,6 +624,15 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
         "markdown",
     )
 
+    # Captioned framed markdown table with a blank edge header must not fall back to pipe CSV.
+    captioned_framed_empty_header = (
+        "Allowed states: `new|ready|blocked|done`\n\n| Job ||\n|---|---|\n| job-0 | ready |"
+    )
+    assert detect_content_type(captioned_framed_empty_header).content_type is not (
+        ContentType.TABULAR
+    )
+    assert parse_tabular(captioned_framed_empty_header) is None
+
     # Valid uniform table with inline-code and escaped pipes compresses as markdown.
     valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
         f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
