@@ -311,3 +311,33 @@ def test_rewritten_tail_anchor_never_lands_on_an_earlier_client_checkpoint() -> 
         (29, {"type": "ephemeral", "ttl": "1h"}),
         (len(blocks) - 1, {"type": "ephemeral"}),
     ]
+
+
+def _nested_marked_result(marker: dict[str, Any] | None) -> dict[str, Any]:
+    inner: dict[str, Any] = {"type": "text", "text": "build ok"}
+    if marker is not None:
+        inner["cache_control"] = marker
+    return {"type": "tool_result", "tool_use_id": "toolu_1", "content": [inner]}
+
+
+def test_nested_client_checkpoint_suppresses_the_generated_breakpoint() -> None:
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    client = _message([_nested_marked_result(one_hour), _text("what failed?")])
+
+    forwarded = normalize_message_cache_control(
+        json.loads(json.dumps(client)), None, client_messages=client
+    )
+
+    assert forwarded[0]["content"][0]["content"][0]["cache_control"] == one_hour
+    assert "cache_control" not in forwarded[0]["content"][-1]
+
+
+def test_generated_breakpoint_returns_when_the_nested_checkpoint_was_stripped() -> None:
+    # The cache-mode delta path strips nested markers from the new suffix
+    # before normalizing; the conversation must still get a breakpoint.
+    client = _message([_nested_marked_result({"type": "ephemeral", "ttl": "1h"}), _text("why?")])
+    stripped = _message([_nested_marked_result(None), _text("why?")])
+
+    forwarded = normalize_message_cache_control(stripped, None, client_messages=client)
+
+    assert forwarded[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}

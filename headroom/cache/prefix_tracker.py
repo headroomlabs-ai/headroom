@@ -1042,9 +1042,9 @@ def _client_marker_positions(
     return positions
 
 
-def _has_nested_client_marker(client_messages: list[dict[str, Any]]) -> bool:
-    """True when the client marked a sub-block inside a block (a tool_result)."""
-    for msg in client_messages:
+def _has_nested_marker(messages: list[dict[str, Any]]) -> bool:
+    """True when a sub-block inside a block (a tool_result) carries a marker."""
+    for msg in messages:
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             continue
@@ -1209,12 +1209,16 @@ def normalize_message_cache_control(
     if (
         client_messages is not None
         and not positions
-        and (not place_unmarked or _has_nested_client_marker(client_messages))
+        and (
+            not place_unmarked or (_has_nested_marker(client_messages) and _has_nested_marker(out))
+        )
     ):
         # A checkpoint the client put inside a tool_result is still the
         # client's message breakpoint: adding a generated one on top can push
         # the request past the four-breakpoint budget, and the budget guard
-        # would then drop the client's nested checkpoint instead.
+        # would then drop the client's nested checkpoint instead. Only while
+        # it survives in the outbound messages: a path that stripped it (the
+        # cache-mode delta) still needs the generated breakpoint.
         return out if changed else messages
 
     # Legacy: re-place exactly one breakpoint on the last block-style message.
