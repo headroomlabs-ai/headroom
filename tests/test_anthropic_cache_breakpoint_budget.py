@@ -115,3 +115,53 @@ def test_four_client_system_breakpoints_and_no_message_breakpoint_stay_at_four()
     assert [b.get("cache_control") for b in sent["system"]] == [
         {"type": "ephemeral", "ttl": "1h"}
     ] * 4
+
+
+def test_nested_tool_result_checkpoint_is_kept_over_a_generated_one() -> None:
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    system = [
+        {"type": "text", "text": f"System section {i}. " * 80, "cache_control": dict(one_hour)}
+        for i in range(3)
+    ]
+    shell_output = "\n".join(f"line {i}: build step ok" for i in range(400))
+    body = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "system": system,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Build the project."}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Bash",
+                        "input": {"command": "make"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": shell_output, "cache_control": dict(one_hour)}
+                        ],
+                    },
+                    {"type": "text", "text": "What failed?"},
+                ],
+            },
+        ],
+    }
+
+    sent = _forward(copy.deepcopy(body))
+
+    counts = count_cache_breakpoints(sent.get("system"), sent.get("messages"), sent.get("tools"))
+    assert counts["total"] == 4, counts
+    assert [b.get("cache_control") for b in sent["system"]] == [one_hour] * 3
+    last = sent["messages"][-1]["content"]
+    assert [sub.get("cache_control") for sub in last[0]["content"]] == [one_hour]
+    assert "cache_control" not in last[-1]
