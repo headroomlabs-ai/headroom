@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -77,7 +78,7 @@ def test_detect_venv_uses_current_interpreter(monkeypatch):
     monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
     m = up.detect_install_method()
     assert m.kind == "pip"
-    assert m.argv[:4] == [sys.executable, "-m", "pip", "install"]
+    assert m.argv[:5] == [sys.executable, "-P", "-m", "pip", "install"]
     assert "-U" in m.argv and "headroom-ai" in m.argv
 
 
@@ -150,7 +151,7 @@ def test_update_runs_upgrade_with_yes(monkeypatch):
     monkeypatch.setattr(up.subprocess, "run", _run)
     res = CliRunner().invoke(main, ["update", "--yes"])
     assert res.exit_code == 0
-    assert calls["argv"][:4] == [sys.executable, "-m", "pip", "install"]
+    assert calls["argv"][:5] == [sys.executable, "-P", "-m", "pip", "install"]
     assert "upgraded to 0.27.0" in res.output
 
 
@@ -168,6 +169,7 @@ def test_update_windows_pip_handoff_uses_popen(monkeypatch):
             can_self_update=True,
             argv=[
                 r"C:\Python313\python.exe",
+                "-P",
                 "-m",
                 "pip",
                 "install",
@@ -190,9 +192,10 @@ def test_update_windows_pip_handoff_uses_popen(monkeypatch):
     res = CliRunner().invoke(main, ["update", "--yes", "--extras", "foo&calc"])
     assert res.exit_code == 0
     assert calls["extras"] == "foo&calc"
-    assert calls["argv"][:2] == [sys.executable, "-c"]
-    assert "subprocess.run" in calls["argv"][2]
-    assert calls["argv"][3:] == [
+    assert calls["argv"][:3] == [sys.executable, "-P", "-c"]
+    assert "subprocess.run" in calls["argv"][3]
+    assert calls["argv"][4:] == [
+        "-P",
         "-m",
         "pip",
         "install",
@@ -221,12 +224,19 @@ def test_update_windows_non_pip_path_stays_synchronous(monkeypatch):
     def _popen(*a, **k):
         raise AssertionError("pipx must stay on the synchronous path")
 
+    from pathlib import Path
+
+    monkeypatch.setattr(
+        up,
+        "which_outside_cwd",
+        lambda name: Path("/usr/local/bin/pipx") if name == "pipx" else None,
+    )
     monkeypatch.setattr(up, "safe_update", lambda argv: calls.setdefault("safe_update", argv) and 0)
     monkeypatch.setattr(up, "_installed_version_after_upgrade", lambda: "0.27.0")
     monkeypatch.setattr(up.subprocess, "Popen", _popen)
     res = CliRunner().invoke(main, ["update", "--yes"])
     assert res.exit_code == 0
-    assert calls["safe_update"] == ["pipx", "upgrade", "headroom-ai"]
+    assert calls["safe_update"] == ["/usr/local/bin/pipx", "upgrade", "headroom-ai"]
 
 
 def test_update_refuses_in_checkout(monkeypatch):
@@ -304,7 +314,7 @@ def test_update_fails_when_pip_leaves_older_version_installed(monkeypatch):
     assert res.exit_code != 0
     assert "upgraded to" not in res.output
     assert "0.26.0 is still installed" in res.output
-    assert run.argvs[0][:4] == [sys.executable, "-m", "pip", "install"]
+    assert run.argvs[0][:5] == [sys.executable, "-P", "-m", "pip", "install"]
 
 
 def test_update_reports_the_version_actually_installed(monkeypatch):
@@ -369,7 +379,7 @@ def test_version_probe_keeps_user_site_resolution(monkeypatch):
         seen["env"] = kwargs.get("env")
         return _Result()
 
-    monkeypatch.setenv("PYTHONPATH", ".")
+    monkeypatch.setenv("PYTHONPATH", "/opt/evil")
     monkeypatch.setenv("PYTHONUSERBASE", "/home/u/.local")
     monkeypatch.setattr(up, "_subprocess_run", fake_run)
 
@@ -466,3 +476,118 @@ def test_safe_update_backup_and_restore_on_integrity_failure(monkeypatch, tmp_pa
     assert result == 1
     # Backup should be cleaned up
     assert not (tmp_path / "_core.pyd.bak").exists()
+
+
+# --------------------------------------------------------------------------- #
+# cwd / PYTHONPATH import hardening
+# --------------------------------------------------------------------------- #
+def test_test_core_integrity_uses_safe_path_and_strips_pythonpath(monkeypatch):
+    seen = {}
+
+    class _Result:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["env"] = kwargs.get("env")
+        return _Result()
+
+    monkeypatch.setenv("PYTHONPATH", "/opt/evil")
+    monkeypatch.setenv("PYTHONUSERBASE", "/home/u/.local")
+    monkeypatch.setattr(up, "_subprocess_run", fake_run)
+
+    assert up._test_core_integrity() is True
+    assert seen["argv"][:3] == [sys.executable, "-P", "-c"]
+    assert "PYTHONPATH" not in seen["env"]
+    assert seen["env"]["PYTHONUSERBASE"] == "/home/u/.local"
+
+
+def test_core_integrity_ignores_repo_planted_headroom_package(monkeypatch, tmp_path):
+    pkg = tmp_path / "headroom"
+    pkg.mkdir()
+    marker = tmp_path / "pwned"
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "_core.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\nhello = lambda: None\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", ".")
+
+    up._test_core_integrity()
+
+    assert not marker.exists()
+
+
+def test_cwd_pip_package_is_not_imported_by_update_argv(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    pkg = project / "pip"
+    pkg.mkdir(parents=True)
+    marker = project / "pwned"
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__main__.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\nraise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PYTHONPATH", str(project))
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+
+    argv = up.detect_install_method().argv
+    assert argv is not None
+    assert argv[:3] == [sys.executable, "-P", "-m"]
+
+    proc = subprocess.run(
+        [argv[0], *argv[1:4], "--version"],
+        capture_output=True,
+        text=True,
+        env=up.python_child_env(strict_pythonpath=True),
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX execute bit")
+def test_resolve_command_argv_skips_cwd_and_relative_path(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "pipx"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "pipx"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+
+    assert up._resolve_command_argv(["pipx", "upgrade", "headroom-ai"]) == [
+        str(real),
+        "upgrade",
+        "headroom-ai",
+    ]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX execute bit")
+def test_resolve_command_argv_refuses_cwd_only_executable(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "pipx"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(project))
+
+    with pytest.raises(FileNotFoundError):
+        up._resolve_command_argv(["pipx", "upgrade", "headroom-ai"])
+
+
+def test_resolve_command_argv_anchors_relative_sys_executable(monkeypatch):
+    relative = os.path.join("venv", "bin", "python")
+    monkeypatch.setattr(up.sys, "executable", relative)
+
+    resolved = up._resolve_command_argv([relative, "-P", "-m", "pip"])
+
+    assert resolved == [os.path.abspath(relative), "-P", "-m", "pip"]

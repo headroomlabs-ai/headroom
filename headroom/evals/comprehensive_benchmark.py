@@ -202,6 +202,7 @@ def run_lm_eval(
     # Build command
     cmd = [
         sys.executable,
+        "-P",
         "-m",
         "lm_eval",
         "--model",

@@ -74,7 +74,7 @@ def test_build_spec_default_url_omits_env() -> None:
 
 
 def test_build_spec_falls_back_to_python_module_when_no_binary(monkeypatch) -> None:
-    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: None)
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
     monkeypatch.setattr("headroom.install.runtime.sys.executable", "/usr/bin/python")
 
     spec = build_headroom_spec()
@@ -84,7 +84,8 @@ def test_build_spec_falls_back_to_python_module_when_no_binary(monkeypatch) -> N
     assert spec.env == {}
 
 
-def test_build_serena_spec_uses_agent_context() -> None:
+def test_build_serena_spec_uses_agent_context(monkeypatch) -> None:
+    monkeypatch.setattr("headroom.mcp_registry.install.which_outside_cwd", lambda name: None)
     spec = build_serena_spec("codex")
     assert spec.name == "serena"
     assert spec.command == "uvx"
@@ -101,6 +102,17 @@ def test_build_serena_spec_uses_agent_context() -> None:
         "False",
     )
     assert spec.env == {}
+
+
+def test_build_serena_spec_uses_resolved_uvx(monkeypatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd",
+        lambda name: Path("/usr/local/bin/uvx"),
+    )
+    spec = build_serena_spec("codex")
+    assert spec.command == "/usr/local/bin/uvx"
 
 
 def test_build_serena_spec_uses_pypi_not_git_source() -> None:

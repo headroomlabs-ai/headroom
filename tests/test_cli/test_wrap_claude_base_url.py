@@ -27,7 +27,7 @@ def test_project_settings_are_restored_when_selfheal_install_fails(tmp_path: Pat
         }
         settings_path.write_text(json.dumps(original), encoding="utf-8")
         with (
-            patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+            patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
             patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
             patch("headroom.cli.wrap._setup_headroom_mcp"),
             patch("headroom.cli.wrap._setup_coding_compressor"),
@@ -50,7 +50,9 @@ def test_project_settings_are_restored_when_selfheal_install_fails(tmp_path: Pat
             )
         assert result.exit_code != 0
         assert "selfheal install failed" in str(result.exception) + result.output
-        assert all(call.args[0] == ["claude", "--version"] for call in run_mock.call_args_list)
+        assert all(
+            call.args[0] == ["/usr/bin/claude", "--version"] for call in run_mock.call_args_list
+        )
         assert json.loads(settings_path.read_text(encoding="utf-8")) == original
         assert not settings_path.with_name(".headroom_wrap_settings.json").exists()
 
@@ -321,7 +323,7 @@ def test_wrap_claude_skips_project_settings_by_default(
         settings_path.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
 
         with (
-            patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+            patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
             patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
             patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
             patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
@@ -356,7 +358,7 @@ def test_wrap_claude_project_settings_flag_writes_and_restores(tmp_path: Path) -
 
     with runner.isolated_filesystem(temp_dir=str(tmp_path)):
         with (
-            patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+            patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
             patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
             patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
             patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
@@ -522,7 +524,7 @@ def test_default_wrap_recovers_settings_from_old_crashed_wrap(tmp_path, monkeypa
         marker["pid"] = 999_999_999
         marker_path.write_text(json.dumps(marker), encoding="utf-8")
         with (
-            patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+            patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
             patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
             patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
             patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),

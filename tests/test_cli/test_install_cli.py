@@ -19,6 +19,42 @@ from headroom.install.state import load_manifest as load_state_manifest
 from headroom.install.state import save_manifest_strict
 
 
+def test_command_probe_skips_cwd_and_relative_path(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    if sys.platform.startswith("win"):
+        pytest.skip("POSIX execute bit")
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "docker"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "docker"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        inst,
+        "run",
+        lambda argv, **kwargs: (
+            calls.append(list(argv)) or SimpleNamespace(returncode=0, stdout="", stderr="")
+        ),
+    )
+
+    assert inst._command_available("docker") is True
+    inst._probe_command(["docker", "info"])
+    assert calls and calls[0][0] == str(real)
+
+    monkeypatch.setenv("PATH", str(project))
+    assert inst._command_available("docker") is False
+    assert inst._probe_command(["docker", "info"]) is None
+
+
 def test_require_manifest_resolves_single_profile_when_default_missing(monkeypatch):
     """On an init'd machine (one profile, e.g. init-user), a bare lifecycle
     command whose --profile defaults to 'default' resolves to the single
@@ -954,7 +990,7 @@ def test_install_start_noops_for_healthy_docker_without_docker_on_path(monkeypat
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: Manifest())
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "running")
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
-    monkeypatch.setattr("headroom.cli.install.shutil.which", lambda name, *args, **kwargs: None)
+    monkeypatch.setattr("headroom.binaries.shutil.which", lambda name, *args, **kwargs: None)
 
     result = runner.invoke(main, ["install", "start"])
 
@@ -1488,7 +1524,7 @@ def test_install_apply_uses_docker_runtime_for_persistent_docker(monkeypatch) ->
     # otherwise it passes on dev machines with Docker but fails on CI runners
     # (e.g. macos-latest) that have no docker on PATH.
     monkeypatch.setattr(
-        "headroom.cli.install.shutil.which",
+        "headroom.binaries.shutil.which",
         lambda name, *args, **kwargs: "/usr/local/bin/docker" if name == "docker" else None,
     )
 
@@ -1525,7 +1561,7 @@ def test_deploy_prefers_docker_when_available(monkeypatch) -> None:
         "headroom.cli.install._command_available", lambda command: command == "docker"
     )
     monkeypatch.setattr(
-        "headroom.cli.install.shutil.which",
+        "headroom.binaries.shutil.which",
         lambda name, *args, **kwargs: "/usr/local/bin/docker" if name == "docker" else None,
     )
     monkeypatch.setattr("headroom.cli.install.build_manifest", fake_build)
@@ -1589,7 +1625,7 @@ def test_deploy_prefers_gpu_docker_when_available(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install._detect_nvidia_gpu_names", lambda: ["RTX 4090"])
     monkeypatch.setattr("headroom.cli.install._docker_supports_nvidia_gpus", lambda: True)
     monkeypatch.setattr(
-        "headroom.cli.install.shutil.which",
+        "headroom.binaries.shutil.which",
         lambda name, *args, **kwargs: "/usr/local/bin/docker" if name == "docker" else None,
     )
     monkeypatch.setattr("headroom.cli.install.build_manifest", fake_build)

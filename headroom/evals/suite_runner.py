@@ -23,6 +23,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from headroom._subprocess import python_child_env
+
 if TYPE_CHECKING:
     from headroom.evals.reports.report_card import SuiteResult
 
@@ -276,9 +278,10 @@ def _start_proxy(port: int) -> subprocess.Popen | None:
     logger.info(f"Starting Headroom proxy on port {port}...")
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "headroom.proxy.server", "--port", str(port)],
+            [sys.executable, "-P", "-m", "headroom.proxy.server", "--port", str(port)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=python_child_env(),
         )
         # Wait for proxy to be ready
         for _ in range(30):

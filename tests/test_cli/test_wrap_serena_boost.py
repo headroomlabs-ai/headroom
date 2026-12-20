@@ -180,7 +180,7 @@ def test_preindex_runs_serena_in_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyP
     mock_popen.assert_called_once()
     args, kwargs = mock_popen.call_args
     cmd = args[0]
-    assert cmd[0] == "uvx"
+    assert cmd[0] == "/usr/bin/uvx"
     assert cmd[-3:] == ["serena", "project", "index"]
     # PyPI package with prebuilt wheels, not the git source (#2871).
     assert "serena-agent" in cmd

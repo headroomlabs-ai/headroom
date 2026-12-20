@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..._subprocess import python_child_env
 from ...fileperms import ensure_private_file, open_owner_only
 from ..models import Memory, ScopeLevel, normalize_entity_refs
 from ..ports import VectorFilter, VectorSearchResult
@@ -64,12 +65,15 @@ def _check_hnswlib_available() -> bool:
 
     try:
         # Probe by importing and creating a small Index to catch SIGILL
-        # at both import time and during first use of AVX instructions
+        # at both import time and during first use of AVX instructions.
+        # -P and the env filtered of PYTHONPATH keep the caller's working
+        # directory off sys.path, so a repo-planted hnswlib.py cannot run.
         probe_code = "import hnswlib; hnswlib.Index(space='cosine', dim=4)"
         result = subprocess.run(
-            [sys.executable, "-c", probe_code],
+            [sys.executable, "-P", "-c", probe_code],
             capture_output=True,
             timeout=10,
+            env=python_child_env(strict_pythonpath=True),
         )
         if result.returncode == 0:
             # Safe to import in main process now

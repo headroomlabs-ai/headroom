@@ -280,7 +280,10 @@ def test_openclaw_apply_provider_scope_requires_installed_binary(
 
 
 def test_openclaw_helper_wrappers_delegate_to_stdlib(monkeypatch) -> None:
-    monkeypatch.setattr("shutil.which", lambda name: f"/fake/{name}")
+    import sys
+
+    which_dir = Path(sys.executable).parent
+    monkeypatch.setattr("shutil.which", lambda name: str(which_dir / name))
     recorded: list[tuple[list[str], bool]] = []
 
     def fake_run(command: list[str], check: bool) -> None:
@@ -290,7 +293,7 @@ def test_openclaw_helper_wrappers_delegate_to_stdlib(monkeypatch) -> None:
 
     from headroom.providers.openclaw.install import _invoke_openclaw, shutil_which
 
-    assert shutil_which("openclaw") == "/fake/openclaw"
+    assert shutil_which("openclaw") == str(which_dir / "openclaw")
     _invoke_openclaw(["headroom", "wrap", "openclaw"])
 
     assert recorded == [(["headroom", "wrap", "openclaw"], True)]

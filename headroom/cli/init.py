@@ -18,6 +18,7 @@ from typing import Any
 
 from headroom import fsutil
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 
 try:
     import tomllib
@@ -831,9 +832,10 @@ def _run_checked(command: list[str], *, action: str) -> None:
 
 
 def _install_claude_marketplace(scope: str) -> None:
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
+    found = which_outside_cwd("claude")
+    if not found:
         raise click.ClickException("'claude' not found in PATH. Install Claude Code first.")
+    claude_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [claude_bin, "plugin", "marketplace", "add", source], action="claude marketplace add"
@@ -845,9 +847,10 @@ def _install_claude_marketplace(scope: str) -> None:
 
 
 def _install_copilot_marketplace() -> None:
-    copilot_bin = shutil.which("copilot")
-    if not copilot_bin:
+    found = which_outside_cwd("copilot")
+    if not found:
         raise click.ClickException("'copilot' not found in PATH. Install GitHub Copilot CLI first.")
+    copilot_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [copilot_bin, "plugin", "marketplace", "add", source],

@@ -31,6 +31,12 @@ from headroom.learn.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _skip_host_cli_resolution(monkeypatch):
+    """Keep these unit tests independent of CLIs installed on the host."""
+    monkeypatch.setattr("headroom.learn.analyzer._resolve_cli_command", lambda cmd: cmd)
+
+
 def _project() -> ProjectInfo:
     return ProjectInfo(
         name="test-project",
@@ -1486,7 +1492,7 @@ class TestWindowsCliShimFallback:
     def test_streaming_cli_retries_with_resolved_shim(self, monkeypatch):
         monkeypatch.setattr("headroom.learn.analyzer.os.name", "nt")
         monkeypatch.setattr(
-            "headroom.learn.analyzer.shutil.which",
+            "headroom.learn.analyzer.which_outside_cwd",
             lambda name: r"C:\npm\claude.cmd" if name == "claude" else None,
         )
         stdout = [_result_event('{"context_file_rules": [], "memory_file_rules": []}')]
@@ -1511,7 +1517,7 @@ class TestWindowsCliShimFallback:
     def test_non_streaming_cli_retries_with_resolved_shim(self, monkeypatch):
         monkeypatch.setattr("headroom.learn.analyzer.os.name", "nt")
         monkeypatch.setattr(
-            "headroom.learn.analyzer.shutil.which",
+            "headroom.learn.analyzer.which_outside_cwd",
             lambda name: r"C:\npm\codex.cmd" if name == "codex" else None,
         )
         calls: list[list[str]] = []
@@ -1535,7 +1541,7 @@ class TestWindowsCliShimFallback:
 
     def test_shim_unresolvable_still_raises_not_found_in_path(self, monkeypatch):
         monkeypatch.setattr("headroom.learn.analyzer.os.name", "nt")
-        monkeypatch.setattr("headroom.learn.analyzer.shutil.which", lambda name: None)
+        monkeypatch.setattr("headroom.learn.analyzer.which_outside_cwd", lambda name: None)
         mock_run = MagicMock(side_effect=FileNotFoundError("No such file or directory: 'codex'"))
         with patch("headroom.learn.analyzer.subprocess.run", mock_run):
             with pytest.raises(RuntimeError, match="not found in PATH"):

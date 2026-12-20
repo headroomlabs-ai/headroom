@@ -344,12 +344,15 @@ def detect_claude_code_version(claude_bin: str | None = None) -> tuple[int, int,
     raises. Uses the shared ``headroom._subprocess`` wrapper, which forces
     ``encoding="utf-8"`` under ``text=True`` (the repo's Windows-cp1252 guard).
     """
-    import shutil
     import subprocess
 
     from headroom._subprocess import run
+    from headroom.binaries import which_outside_cwd
 
-    binary = claude_bin or shutil.which("claude")
+    binary: str | None = claude_bin
+    if not binary:
+        found = which_outside_cwd("claude")
+        binary = str(found) if found else None
     if not binary:
         return None
     try:

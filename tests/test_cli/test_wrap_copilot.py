@@ -111,7 +111,7 @@ def test_wrap_copilot_auto_anthropic_sets_provider_env(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
     ):
@@ -144,7 +144,7 @@ def test_wrap_copilot_openai_backend_sets_completions_env(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
     ):
@@ -188,7 +188,7 @@ def test_wrap_copilot_byok_rejects_auto_model_before_launch(
         raise AssertionError("_launch_tool must not run with --model auto in BYOK mode")
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap._launch_tool", side_effect=fail_launch_tool),
     ):
@@ -223,7 +223,7 @@ def test_wrap_copilot_auto_detects_running_proxy_backend(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap._check_proxy", return_value=True),
         patch("headroom.cli.wrap._detect_running_proxy_backend", return_value="anyllm"),
@@ -256,7 +256,7 @@ def test_wrap_copilot_prefers_existing_oauth_session(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         with patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-existing"):
             with patch("headroom.cli.wrap.has_oauth_auth", return_value=True):
                 with patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool):
@@ -303,7 +303,7 @@ def test_wrap_copilot_oauth_defaults_wire_api_for_selected_model(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-existing"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
@@ -336,7 +336,7 @@ def test_wrap_copilot_oauth_honors_existing_wire_api(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-existing"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
@@ -370,7 +370,7 @@ def test_wrap_copilot_subscription_uses_github_auth_without_provider_key(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution(),
@@ -410,7 +410,7 @@ def test_wrap_copilot_subscription_defaults_to_responses_for_reasoning_model(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution("gho-existing"),
@@ -450,7 +450,7 @@ def test_wrap_copilot_subscription_keeps_gpt4_on_completions(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution("gho-existing"),
@@ -496,7 +496,7 @@ def _run_subscription_wire(
     monkeypatch.setattr(wrap_cli, "fetch_copilot_models", fake_fetch)
     captured: dict[str, object] = {}
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution("gho-existing"),
@@ -596,7 +596,7 @@ def test_wrap_copilot_subscription_allows_explicit_responses_wire_api(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution("gho-existing"),
@@ -649,7 +649,7 @@ def test_wrap_copilot_subscription_pins_validated_token_for_proxy(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution(
@@ -699,7 +699,7 @@ def test_wrap_copilot_subscription_requires_reusable_auth(
 ) -> None:
     _wrap_cli, main = wrap_modules
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_subscription_bearer_token_details", return_value=None),
     ):
         result = runner.invoke(main, ["wrap", "copilot", "--subscription"])
@@ -714,7 +714,7 @@ def test_wrap_copilot_subscription_rejects_translated_backend(
     wrap_modules: tuple[types.ModuleType, click.Group],
 ) -> None:
     _wrap_cli, main = wrap_modules
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         result = runner.invoke(
             main,
             ["wrap", "copilot", "--subscription", "--backend", "anyllm"],
@@ -729,7 +729,7 @@ def test_wrap_copilot_subscription_rejects_anthropic_provider_type(
     wrap_modules: tuple[types.ModuleType, click.Group],
 ) -> None:
     _wrap_cli, main = wrap_modules
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         result = runner.invoke(
             main,
             ["wrap", "copilot", "--subscription", "--provider-type", "anthropic"],
@@ -759,7 +759,7 @@ def test_wrap_copilot_translated_backend_still_requires_byok(
         "TOGETHER_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         with patch("headroom.cli.wrap.has_oauth_auth", return_value=True):
             result = runner.invoke(
                 main,
@@ -783,7 +783,7 @@ def test_wrap_copilot_rejects_wire_api_for_anthropic_provider(
     wrap_modules: tuple[types.ModuleType, click.Group],
 ) -> None:
     _wrap_cli, main = wrap_modules
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         result = runner.invoke(
             main,
             [
@@ -806,7 +806,7 @@ def test_wrap_copilot_rejects_responses_for_translated_backends(
     wrap_modules: tuple[types.ModuleType, click.Group],
 ) -> None:
     _wrap_cli, main = wrap_modules
-    with patch("headroom.cli.wrap.shutil.which", return_value="copilot"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"):
         result = runner.invoke(
             main,
             [
@@ -839,7 +839,7 @@ def test_wrap_copilot_clears_stale_wire_api_in_anthropic_mode(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
     ):
@@ -973,7 +973,7 @@ def test_wrap_copilot_oauth_keeps_generic_endpoint_when_account_advertised(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-oauth"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch("headroom.copilot_auth._fetch_copilot_user_info", return_value=_ACCOUNT_USER_INFO),
@@ -1012,7 +1012,7 @@ def test_wrap_copilot_implicit_oauth_stays_generic_and_does_no_account_lookup(
     exchange = MagicMock(return_value={"token": "copilot-api", **enterprise})
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-oauth"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch("headroom.copilot_auth._fetch_copilot_user_info", user_info),
@@ -1049,7 +1049,7 @@ def test_wrap_copilot_oauth_honors_api_url_override(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.resolve_client_bearer_token", return_value="gho-oauth"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch("headroom.copilot_auth._fetch_copilot_user_info", return_value=_ACCOUNT_USER_INFO),
@@ -1085,7 +1085,7 @@ def test_wrap_copilot_byok_never_resolves_copilot_endpoint(
         raise AssertionError("BYOK must not resolve the Copilot hosted endpoint")
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
         patch("headroom.cli.wrap.resolve_copilot_api_url", side_effect=tripwire),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
@@ -1117,7 +1117,7 @@ def test_wrap_copilot_subscription_uses_resolved_subscription_endpoint(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution("copilot-api", api_url=business_api),
@@ -1154,7 +1154,7 @@ def test_wrap_copilot_subscription_honours_advertised_enterprise_host(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch("headroom.cli.wrap.has_oauth_auth", return_value=True),
         patch(
             "headroom.copilot_auth.iter_oauth_token_candidates",
@@ -1209,7 +1209,7 @@ def test_wrap_copilot_subscription_honors_api_url_override(
         captured.update(kwargs)
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/copilot"),
         patch(
             "headroom.cli.wrap.resolve_subscription_bearer_token_details",
             return_value=_subscription_resolution(

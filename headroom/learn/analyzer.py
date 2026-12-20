@@ -28,6 +28,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from headroom._subprocess import Popen, run
+from headroom.binaries import which_outside_cwd
 from headroom.offline import pin_litellm_cost_map_local
 
 from .lookups import (
@@ -173,22 +174,39 @@ _CLI_IDLE_TIMEOUT = 60
 _PROGRESS_THROTTLE_SECS = 3.0
 
 
+def _resolve_cli_command(cmd: list[str]) -> list[str]:
+    """Resolve ``cmd[0]`` to an absolute executable outside the cwd.
+
+    A hit that exists only in the current directory (or via a relative PATH
+    entry) is refused rather than executed. If nothing is found at all, the
+    bare command is returned so the caller's existing not-found handling runs.
+    """
+    found = which_outside_cwd(cmd[0])
+    if found is not None:
+        return [str(found), *cmd[1:]]
+    if shutil.which(cmd[0]) is not None:
+        raise RuntimeError(
+            f"`{cmd[0]}` resolves only inside the current directory; refusing to run it."
+        )
+    return cmd
+
+
 def _resolve_windows_cli_shim(cmd: list[str]) -> list[str] | None:
     """Resolve an npm-installed CLI shim to its real executable on Windows.
 
     ``subprocess`` launches via ``CreateProcess`` on Windows, which — unlike a
     shell — does not apply the ``PATHEXT`` extension search. An npm-installed
     CLI's PATH entry is usually a ``.cmd``/``.bat`` shim, so the bare command
-    name raises ``FileNotFoundError`` even though ``shutil.which`` (which does
-    apply ``PATHEXT``) resolves it fine. Re-resolve through ``shutil.which``
-    and retry with the resolved path.
+    name raises ``FileNotFoundError`` even though ``which`` (which does apply
+    ``PATHEXT``) resolves it fine. Re-resolve through the cwd-safe resolver
+    and retry with the absolute path.
     """
     if os.name != "nt":
         return None
-    resolved = shutil.which(cmd[0])
+    resolved = which_outside_cwd(cmd[0])
     if resolved is None:
         return None
-    return [resolved, *cmd[1:]]
+    return [str(resolved), *cmd[1:]]
 
 
 def _resolve_timeout_secs(env_var: str, default: int) -> int:
@@ -259,7 +277,7 @@ def _detect_default_model() -> str:
 
     # 3. Auto-detect installed CLI tools
     for cli_name, model, _cmd in _CLI_BACKENDS:
-        if cli_name != "agy" and shutil.which(cli_name):
+        if cli_name != "agy" and which_outside_cwd(cli_name):
             logger.info("No API key found — auto-detected %s CLI as LLM backend", cli_name)
             return model
 
@@ -893,6 +911,7 @@ def _call_cli_llm(
     if chosen:
         at, flag = _CLI_MODEL_FLAG[backend]
         cmd = [*cmd[:at], flag, chosen, *cmd[at:]]
+    cmd = _resolve_cli_command(cmd)
 
     if backend == "agy-cli":
         _require_agy_opt_in()

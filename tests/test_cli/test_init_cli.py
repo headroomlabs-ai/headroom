@@ -1243,7 +1243,7 @@ def test_install_claude_marketplace_errors_without_binary(monkeypatch) -> None:
 def test_install_claude_marketplace_runs_expected_commands(monkeypatch) -> None:
     init_cli, _ = _load_init_module(monkeypatch)
     calls: list[tuple[list[str], str]] = []
-    monkeypatch.setattr(init_cli.shutil, "which", lambda name: "claude")
+    monkeypatch.setattr(init_cli.shutil, "which", lambda name: "/usr/bin/claude")
     monkeypatch.setattr(init_cli, "_marketplace_source", lambda: "repo/source")
     monkeypatch.setattr(
         init_cli, "_run_checked", lambda command, action: calls.append((command, action))
@@ -1252,12 +1252,51 @@ def test_install_claude_marketplace_runs_expected_commands(monkeypatch) -> None:
     init_cli._install_claude_marketplace("user")
 
     assert calls == [
-        (["claude", "plugin", "marketplace", "add", "repo/source"], "claude marketplace add"),
         (
-            ["claude", "plugin", "install", "headroom@headroom-marketplace", "--scope", "user"],
+            ["/usr/bin/claude", "plugin", "marketplace", "add", "repo/source"],
+            "claude marketplace add",
+        ),
+        (
+            [
+                "/usr/bin/claude",
+                "plugin",
+                "install",
+                "headroom@headroom-marketplace",
+                "--scope",
+                "user",
+            ],
             "claude plugin install",
         ),
     ]
+
+
+def test_install_claude_marketplace_skips_cwd_and_relative_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    if sys.platform.startswith("win"):
+        pytest.skip("POSIX execute bit")
+    init_cli, _ = _load_init_module(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "claude"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "claude"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        init_cli, "_run_checked", lambda command, action: calls.append(list(command))
+    )
+    monkeypatch.setattr(init_cli, "_marketplace_source", lambda: "repo/source")
+
+    init_cli._install_claude_marketplace("user")
+
+    assert calls and calls[0][0] == str(real)
 
 
 def test_install_copilot_marketplace_handles_missing_binary(monkeypatch) -> None:
@@ -1271,7 +1310,7 @@ def test_install_copilot_marketplace_handles_missing_binary(monkeypatch) -> None
 def test_install_copilot_marketplace_runs_expected_commands(monkeypatch) -> None:
     init_cli, _ = _load_init_module(monkeypatch)
     calls: list[tuple[list[str], str]] = []
-    monkeypatch.setattr(init_cli.shutil, "which", lambda name: "copilot")
+    monkeypatch.setattr(init_cli.shutil, "which", lambda name: "/usr/bin/copilot")
     monkeypatch.setattr(init_cli, "_marketplace_source", lambda: "repo/source")
     monkeypatch.setattr(
         init_cli, "_run_checked", lambda command, action: calls.append((command, action))
@@ -1280,9 +1319,12 @@ def test_install_copilot_marketplace_runs_expected_commands(monkeypatch) -> None
     init_cli._install_copilot_marketplace()
 
     assert calls == [
-        (["copilot", "plugin", "marketplace", "add", "repo/source"], "copilot marketplace add"),
         (
-            ["copilot", "plugin", "install", "headroom@headroom-marketplace"],
+            ["/usr/bin/copilot", "plugin", "marketplace", "add", "repo/source"],
+            "copilot marketplace add",
+        ),
+        (
+            ["/usr/bin/copilot", "plugin", "install", "headroom@headroom-marketplace"],
             "copilot plugin install",
         ),
     ]

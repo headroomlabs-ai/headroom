@@ -85,6 +85,7 @@ __all__ = [
     "cache_dir",
     "resolve",
     "which",
+    "which_outside_cwd",
     "status",
     "ensure_tools",
 ]
@@ -552,26 +553,43 @@ _WARNED_CWD_HITS: set[str] = set()
 
 
 def _in_cwd(found: str) -> bool:
-    """True if a ``shutil.which`` hit came from a relative PATH entry or the cwd."""
+    """True if a PATH hit comes from a relative entry, the cwd, or a subdir of it."""
     if not os.path.isabs(found):
         return True
+    parent = os.path.dirname(found)
     try:
-        return os.path.samefile(os.path.dirname(found), os.getcwd())
+        if os.path.samefile(parent, os.getcwd()):
+            return True
     except OSError:
+        pass
+    try:
+        cwd = os.path.realpath(os.getcwd())
+        candidate = os.path.realpath(parent)
+    except OSError:
+        cwd = os.path.abspath(os.getcwd())
+        candidate = os.path.abspath(parent)
+    if not os.path.isabs(candidate):
+        return True
+    try:
+        cwd_n = os.path.normcase(cwd)
+        candidate_n = os.path.normcase(candidate)
+        return os.path.commonpath([cwd_n, candidate_n]) == cwd_n
+    except ValueError:
         return False
 
 
-def _which_outside_cwd(name: str) -> Path | None:
+def which_outside_cwd(name: str) -> Path | None:
     """``shutil.which(name)``, skipping any hit in the current directory.
 
-    On Windows ``shutil.which`` looks in the current directory before PATH
-    unless ``NoDefaultCurrentDirectoryInExePath`` is set, and on any OS a
-    relative PATH entry (``.``, empty, ``bin``) resolves against the cwd. The
-    cwd is usually the project being worked on, so a same-named file there
-    would run instead of the real tool. Such a hit is skipped and the search
-    continues through the absolute PATH entries; with no other hit the caller
-    falls back to the interpreter's Scripts dir or the verified cache. This also
-    applies when the cwd is itself an absolute PATH entry (e.g. ``~/.local/bin``).
+    Returns an absolute path or ``None``. On Windows ``shutil.which`` looks in
+    the current directory before PATH unless ``NoDefaultCurrentDirectoryInExePath``
+    is set, and on any OS a relative PATH entry (``.``, empty, ``bin``)
+    resolves against the cwd. The cwd is usually the project being worked on,
+    so a same-named file there would run instead of the real tool. Such a hit
+    is skipped and the search continues through the PATH entries (relative
+    entries resolved against the cwd); with no other hit the caller falls back
+    to the interpreter's Scripts dir or the verified cache. This also applies
+    when the cwd is itself an absolute PATH entry (e.g. ``~/.local/bin``).
     """
     found = shutil.which(name)
     if not found:
@@ -583,10 +601,14 @@ def _which_outside_cwd(name: str) -> Path | None:
     if ignored not in _WARNED_CWD_HITS:
         _WARNED_CWD_HITS.add(ignored)
         logger.warning("Ignoring %s in the current directory (%s)", name, ignored)
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
-            continue
-        hit = _executable_in(entry, name)
+    path_env = os.environ.get("PATH")
+    if path_env is None:
+        path_env = os.defpath
+    for entry in path_env.split(os.pathsep):
+        if not entry:
+            entry = os.curdir
+        directory = entry if os.path.isabs(entry) else os.path.abspath(entry)
+        hit = _executable_in(directory, name)
         if hit and not _in_cwd(hit):
             return Path(hit)
     return None
@@ -626,7 +648,7 @@ def _path_lookup(tool: str) -> Path | None:
             candidates.append(alias)
 
     for name in candidates:
-        found = _which_outside_cwd(name)
+        found = which_outside_cwd(name)
         if found:
             return found
 

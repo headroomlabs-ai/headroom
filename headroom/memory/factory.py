@@ -260,21 +260,26 @@ def _create_vector_index(config: MemoryConfig) -> VectorIndex:
             config,
         )
 
-    # AUTO: prefer SQLITE_VEC → HNSW → fail with helpful message
+    # AUTO: prefer SQLITE_VEC → HNSW → fail with helpful message.
+    # Check SQLITE_VEC first so a machine that has it never pays for the HNSW
+    # subprocess probe.
     if backend == VectorBackend.AUTO:
-        from headroom.memory.adapters import HNSW_AVAILABLE, SQLITE_VEC_AVAILABLE
+        from headroom.memory.adapters import SQLITE_VEC_AVAILABLE
 
         if SQLITE_VEC_AVAILABLE:
             backend = VectorBackend.SQLITE_VEC
-        elif HNSW_AVAILABLE:
-            backend = VectorBackend.HNSW
         else:
-            raise ValueError(
-                "No vector index backend available for memory. Install one:\n"
-                "  pip install sqlite-vec   (recommended, lightweight)\n"
-                "  pip install hnswlib      (alternative)\n"
-                "Or install the full proxy bundle: pip install headroom-ai[proxy]"
-            )
+            from headroom.memory.adapters import HNSW_AVAILABLE
+
+            if HNSW_AVAILABLE:
+                backend = VectorBackend.HNSW
+            else:
+                raise ValueError(
+                    "No vector index backend available for memory. Install one:\n"
+                    "  pip install sqlite-vec   (recommended, lightweight)\n"
+                    "  pip install hnswlib      (alternative)\n"
+                    "Or install the full proxy bundle: pip install headroom-ai[proxy]"
+                )
 
     if backend == VectorBackend.SQLITE_VEC:
         from headroom.memory.adapters import SQLITE_VEC_AVAILABLE

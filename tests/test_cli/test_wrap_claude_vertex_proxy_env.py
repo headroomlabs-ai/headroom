@@ -628,7 +628,13 @@ def test_start_proxy_sets_pythonsafepath_to_avoid_cwd_shadow(
     assert proc is fake_proc
     assert captured["kwargs"]["env"]["PYTHONSAFEPATH"] == "1"
     # Still launched as a module of the installed package.
-    assert captured["cmd"][:4] == [wrap_mod.sys.executable, "-m", "headroom.cli", "proxy"]
+    assert captured["cmd"][:5] == [
+        wrap_mod.sys.executable,
+        "-P",
+        "-m",
+        "headroom.cli",
+        "proxy",
+    ]
 
 
 def test_ensure_proxy_restarts_idle_proxy_for_vertex_api_url_mismatch(

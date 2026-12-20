@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from headroom.binaries import which_outside_cwd
 from headroom.install.runtime import resolve_headroom_command
 
 from .antigravity import AntigravityRegistrar
@@ -63,9 +64,10 @@ def build_serena_spec(context: str) -> ServerSpec:
     reachable at http://localhost:24282/dashboard/ for anyone who wants it —
     only the automatic browser-open is disabled.
     """
+    found = which_outside_cwd("uvx")
     return ServerSpec(
         name="serena",
-        command="uvx",
+        command=str(found) if found else "uvx",
         args=(
             # The PyPI package (serena-agent) ships prebuilt wheels; the git
             # source forced a from-source build that fails under proot-based

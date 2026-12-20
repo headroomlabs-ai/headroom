@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from headroom.tray import core
@@ -174,3 +177,35 @@ def test_quit_requests_sigint_without_scheduling_a_hard_exit(
     )
     launcher.request_graceful_shutdown()
     assert raised == [signal.SIGINT]
+
+
+def test_tray_launch_uses_safe_path_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from headroom.tray import launcher
+
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([".", "/opt/worktree"]))
+    calls: list[list[str]] = []
+    envs: list[dict[str, str]] = []
+
+    class _Thread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    def fake_popen(argv, **kwargs):
+        calls.append(list(argv))
+        envs.append(dict(kwargs.get("env") or {}))
+        return SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.setattr(launcher, "tray_available", lambda: (True, ""))
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launcher.threading, "Thread", _Thread)
+
+    launcher.start_tray_for_proxy("127.0.0.1", 8787)
+
+    assert calls
+    assert calls[0][:4] == [sys.executable, "-P", "-m", "headroom.tray"]
+    assert envs[0]["PYTHONPATH"] == "/opt/worktree"
