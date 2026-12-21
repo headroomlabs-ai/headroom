@@ -34,9 +34,10 @@ CCR_TOOL_NAME = "headroom_retrieve"
 CCR_TOOL_DESCRIPTION = (
     "Get back the exact original of content Headroom shortened. A marker such as "
     "[N lines compressed to M. Retrieve more: hash=...] or <<ccr:HASH ...>> means content "
-    "was removed and is not shown. If your answer could depend on it, call this with that "
-    "hash before answering; do not guess. It returns output that was already produced "
-    "(it does not re-run a command or read a file) and is cheap."
+    "was removed and is not shown. Text next to a marker may be shortened and is not "
+    "exact; the original this returns is authoritative. If your answer could depend on "
+    "it, call this with that hash before answering; do not guess. It returns output that "
+    "was already produced (it does not re-run a command or read a file) and is cheap."
 )
 
 
