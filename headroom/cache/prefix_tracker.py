@@ -1042,20 +1042,21 @@ def _client_marker_positions(
     return positions
 
 
-def _has_nested_marker(messages: list[dict[str, Any]]) -> bool:
-    """True when a sub-block inside a block (a tool_result) carries a marker."""
-    for msg in messages:
+def _nested_marker_positions(messages: list[dict[str, Any]]) -> set[tuple[int, int, int]]:
+    """(message, block, sub-block) of every marker inside a block (a tool_result)."""
+    positions: set[tuple[int, int, int]] = set()
+    for mi, msg in enumerate(messages):
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             continue
-        for b in content:
+        for bi, b in enumerate(content):
             inner = b.get("content") if isinstance(b, dict) else None
-            if isinstance(inner, list) and any(
-                isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict)
-                for sub in inner
-            ):
-                return True
-    return False
+            if not isinstance(inner, list):
+                continue
+            for si, sub in enumerate(inner):
+                if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
+                    positions.add((mi, bi, si))
+    return positions
 
 
 def normalize_message_cache_control(
@@ -1210,15 +1211,18 @@ def normalize_message_cache_control(
         client_messages is not None
         and not positions
         and (
-            not place_unmarked or (_has_nested_marker(client_messages) and _has_nested_marker(out))
+            not place_unmarked
+            or bool(_nested_marker_positions(client_messages) & _nested_marker_positions(out))
         )
     ):
         # A checkpoint the client put inside a tool_result is still the
         # client's message breakpoint: adding a generated one on top can push
         # the request past the four-breakpoint budget, and the budget guard
         # would then drop the client's nested checkpoint instead. Only while
-        # it survives in the outbound messages: a path that stripped it (the
-        # cache-mode delta) still needs the generated breakpoint.
+        # it survives on the same block in the outbound messages: a path that
+        # stripped it (the cache-mode delta) still needs the generated
+        # breakpoint, and a nested marker replayed from an earlier turn's
+        # prefix is not the client's current checkpoint.
         return out if changed else messages
 
     # Legacy: re-place exactly one breakpoint on the last block-style message.

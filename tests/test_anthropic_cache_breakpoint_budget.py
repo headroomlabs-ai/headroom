@@ -24,9 +24,17 @@ MODEL = "claude-haiku-4-5-20251001"
 
 
 def _forward(body: dict[str, Any]) -> dict[str, Any]:
+    return _forward_turns([body])[0]
+
+
+def _forward_turns(
+    bodies: list[dict[str, Any]],
+    mode: str = "token",
+    reply: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     config = ProxyConfig(
         optimize=True,
-        mode="token",
+        mode=mode,
         cache_enabled=True,
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
@@ -44,24 +52,25 @@ def _forward(body: dict[str, Any]) -> dict[str, Any]:
                     "id": "msg_x",
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "text", "text": "ok"}],
+                    "content": reply or [{"type": "text", "text": "ok"}],
                     "usage": {"input_tokens": 20, "output_tokens": 2},
                 },
             )
 
         proxy._retry_request = _upstream
-        response = client.post(
-            "/v1/messages",
-            headers={
-                "x-api-key": "test-key",
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json=body,
-        )
-    assert response.status_code == 200, response.text
-    assert len(forwarded) == 1
-    return forwarded[0]
+        for body in bodies:
+            response = client.post(
+                "/v1/messages",
+                headers={
+                    "x-api-key": "test-key",
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json=body,
+            )
+            assert response.status_code == 200, response.text
+    assert len(forwarded) == len(bodies)
+    return forwarded
 
 
 def test_four_client_system_breakpoints_and_no_message_breakpoint_stay_at_four() -> None:
@@ -165,3 +174,58 @@ def test_nested_tool_result_checkpoint_is_kept_over_a_generated_one() -> None:
     last = sent["messages"][-1]["content"]
     assert [sub.get("cache_control") for sub in last[0]["content"]] == [one_hour]
     assert "cache_control" not in last[-1]
+
+
+def test_cache_mode_moved_nested_checkpoint_still_gets_a_write_anchor() -> None:
+    # Turn 1 forwards a tool result with the client's nested checkpoint. Turn 2
+    # the client moves its only checkpoint to an appended tool result: the
+    # replayed prefix keeps the old nested marker, the delta's is stripped, and
+    # the new suffix still needs a generated write anchor.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    output = "\n".join(f"line {i}: build step ok" for i in range(400))
+
+    def _result(tool_id: str, marked: bool) -> dict[str, Any]:
+        inner: dict[str, Any] = {"type": "text", "text": f"{tool_id} {output}"}
+        if marked:
+            inner["cache_control"] = dict(one_hour)
+        return {"type": "tool_result", "tool_use_id": tool_id, "content": [inner]}
+
+    def _use(tool_id: str) -> dict[str, Any]:
+        return {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "make"}}
+
+    def _call(tool_id: str) -> dict[str, Any]:
+        return {"role": "assistant", "content": [_use(tool_id)]}
+
+    first = [
+        {"role": "user", "content": [{"type": "text", "text": "Build the project."}]},
+        _call("toolu_1"),
+        {"role": "user", "content": [_result("toolu_1", marked=True)]},
+    ]
+    second = [
+        *first[:2],
+        {"role": "user", "content": [_result("toolu_1", marked=False)]},
+        _call("toolu_2"),
+        {
+            "role": "user",
+            "content": [_result("toolu_2", marked=True), {"type": "text", "text": "?"}],
+        },
+    ]
+
+    sent = _forward_turns(
+        [
+            {"model": MODEL, "max_tokens": 64, "messages": first},
+            {"model": MODEL, "max_tokens": 64, "messages": second},
+        ],
+        mode="cache",
+        # Turn 1's upstream reply is the tool call turn 2 answers, so turn 2
+        # is append-only and takes the cache-mode delta path.
+        reply=[_use("toolu_2")],
+    )[-1]
+
+    last = sent["messages"][-1]["content"]
+    marked = [b for b in last if "cache_control" in b] + [
+        sub for sub in last[0]["content"] if "cache_control" in sub
+    ]
+    assert marked, last
+    counts = count_cache_breakpoints(sent.get("system"), sent.get("messages"), sent.get("tools"))
+    assert counts["total"] <= 4, counts

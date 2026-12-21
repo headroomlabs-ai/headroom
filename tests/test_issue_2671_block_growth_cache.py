@@ -341,3 +341,26 @@ def test_generated_breakpoint_returns_when_the_nested_checkpoint_was_stripped() 
     forwarded = normalize_message_cache_control(stripped, None, client_messages=client)
 
     assert forwarded[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_replayed_nested_checkpoint_does_not_stand_in_for_the_clients_moved_one() -> None:
+    # Turn 1 forwarded a tool result carrying the client's nested checkpoint.
+    # Turn 2 the client moved its only checkpoint to an appended tool result;
+    # the replayed prefix still holds the old one, the stripped delta has none.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    previous = _message([_nested_marked_result(one_hour)])
+    reply = {"role": "assistant", "content": [_text("checking")]}
+    client = [
+        *_message([_nested_marked_result(None)]),
+        reply,
+        *_message([_nested_marked_result(one_hour), _text("and now?")]),
+    ]
+    outbound = [
+        *json.loads(json.dumps(previous)),
+        reply,
+        *_message([_nested_marked_result(None), _text("and now?")]),
+    ]
+
+    forwarded = normalize_message_cache_control(outbound, previous, client_messages=client)
+
+    assert forwarded[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
