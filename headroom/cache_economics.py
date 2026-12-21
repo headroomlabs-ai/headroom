@@ -9,6 +9,7 @@ cache hits below the standard 0.1x. :func:`cache_read_multiplier` is the one
 place that knows which (https://platform.claude.com/docs/en/about-claude/pricing).
 """
 
+import os
 import re
 from typing import Any
 
@@ -45,15 +46,29 @@ _CLAUDE_CACHE_READ_MULTIPLIERS: tuple[tuple[re.Pattern[str], float], ...] = (
 )
 
 
+def _alias_target(model: str) -> str:
+    """The model ``HEADROOM_MODEL_ALIAS_MAP`` maps a gateway alias to.
+
+    The rate follows the model the gateway serves, not the name the client
+    sent. The pricing module is imported only when a map is configured.
+    """
+    if not os.environ.get("HEADROOM_MODEL_ALIAS_MAP", "").strip():
+        return model
+    from headroom.pricing.litellm_pricing import alias_target
+
+    return alias_target(model)
+
+
 def cache_read_multiplier(model: str | None, default: float = 0.1) -> float:
     """Base-input multiplier for a cache read (hit or refresh) on ``model``.
 
     Claude Fable/Mythos 5.1 and 5.2 bill 0.025x, Opus 5.5 and Sonnet 5.5 0.05x,
     and every other Claude model the standard 0.1x. ``default`` is returned
     for any model not listed, so callers keep their own family ratio for
-    non-Claude models.
+    non-Claude models. A gateway alias in ``HEADROOM_MODEL_ALIAS_MAP`` is
+    priced as the model it maps to.
     """
-    name = model.lower() if isinstance(model, str) else ""
+    name = _alias_target(model).lower() if isinstance(model, str) else ""
     if "claude" not in name:
         return default
     for pattern, multiplier in _CLAUDE_CACHE_READ_MULTIPLIERS:

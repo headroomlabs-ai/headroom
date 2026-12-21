@@ -1374,6 +1374,15 @@ class PrefixCacheTracker:
         # non-kept turns to keep dropped on subsequent warm turns.
         self.reasoning_drop_upto: int = 0
 
+    def has_cached_prefix(self) -> bool:
+        """True when the turn this request resumed left a provider-cached prefix.
+
+        False for a fresh lineage (no turn yet) or one whose last response
+        cached nothing: the provider holds no prefix for this conversation.
+        """
+        turn_number, cached_tokens, *_ = self._request_turn_state()
+        return bool(turn_number > 0 and cached_tokens > 0)
+
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.
 

@@ -2304,6 +2304,10 @@ class AnthropicHandlerMixin:
             # policy is off (router ignores idle_seconds unless enabled) and near
             # 0 for back-to-back agent turns (cache still warm → no decay).
             idle_seconds = getattr(prefix_tracker, "_idle_seconds_at_fetch", 0.0)
+            # A lineage with no cached prefix yet is known cold: the net-cost
+            # gate must not read its zero idle gap as a warm cache.
+            _has_cached_prefix = getattr(prefix_tracker, "has_cached_prefix", None)
+            cache_cold = callable(_has_cached_prefix) and not _has_cached_prefix()
             if is_cache_mode(self.config.mode):
                 frozen_message_count = self._strict_previous_turn_frozen_count(
                     original_client_messages,
@@ -2645,6 +2649,7 @@ class AnthropicHandlerMixin:
                                     frozen_message_count=frozen_message_count,
                                     prefix_replay_guaranteed=True,
                                     idle_seconds=idle_seconds,
+                                    cache_cold=cache_cold,
                                     biases=biases,
                                     protect=protect,
                                     request_id=request_id,
@@ -2693,6 +2698,7 @@ class AnthropicHandlerMixin:
                                             frozen_message_count=frozen_message_count,
                                             prefix_replay_guaranteed=True,
                                             idle_seconds=idle_seconds,
+                                            cache_cold=cache_cold,
                                             biases=biases,
                                             protect=protect,
                                             request_id=request_id,
@@ -2747,6 +2753,7 @@ class AnthropicHandlerMixin:
                                         frozen_message_count=frozen_message_count,
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -2925,6 +2932,7 @@ class AnthropicHandlerMixin:
                                         # here as on every other path (#1174).
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
