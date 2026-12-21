@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from headroom.proxy.output_verbosity_policy import (
@@ -54,6 +55,25 @@ def apply_verbosity_steering(body: dict[str, Any], level: int) -> bool:
     return False
 
 
+def openai_chat_steering_target_index(messages: list[Any]) -> int | None:
+    """Index of the message ``apply_openai_chat_verbosity_steering`` writes to.
+
+    That is the last system/developer message, or None when there is none.
+    A system message carrying ``tools`` is a dynamic tool declaration (Kimi
+    ``select_tools``), not a prompt: Kimi rejects it with a 400 once it also
+    has ``content`` (#5236), so it is never a target.
+    """
+    target_index: int | None = None
+    for index, message in enumerate(messages):
+        if (
+            isinstance(message, dict)
+            and message.get("role") in ("system", "developer")
+            and "tools" not in message
+        ):
+            target_index = index
+    return target_index
+
+
 def apply_openai_chat_verbosity_steering(
     body: dict[str, Any],
     level: int,
@@ -75,20 +95,22 @@ def apply_openai_chat_verbosity_steering(
     text = steering_text(level)
     if text is None:
         return False
+    return _apply_openai_chat_steering_block(body, text)
 
+
+def _apply_openai_chat_steering_block(body: dict[str, Any], text: str) -> bool:
+    """Place the steering block ``text`` in an OpenAI chat body; True when it changed."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return False
 
-    target: dict[str, Any] | None = None
-    for message in messages:
-        if isinstance(message, dict) and message.get("role") in ("system", "developer"):
-            target = message
-    if target is None:
+    target_index = openai_chat_steering_target_index(messages)
+    if target_index is None:
         # No system prompt to append to — insert one carrying just the block.
         messages.insert(0, {"role": "system", "content": text})
         return True
 
+    target: dict[str, Any] = messages[target_index]
     content = target.get("content")
     if content is None:
         target["content"] = text
@@ -114,6 +136,28 @@ def apply_openai_chat_verbosity_steering(
         content.append({"type": "text", "text": text})
         return True
     return False
+
+
+def with_openai_chat_steering(messages: Any, block: str | None) -> Any:
+    """``messages`` with the steering block ``block`` placed the way shaping placed it.
+
+    A re-drive rebuilds the chat transcript from the hook's view, which never
+    saw the block output shaping put on the provider body. ``block`` is the
+    exact text shaping applied this turn (None: it applied none, so there is
+    nothing to replay). Placing it again through the same injector on the
+    same client messages yields the same bytes the first round sent, so the
+    provider's cached prefix holds and no other client text is touched.
+    ``messages`` is not mutated: the list and the message the block lands on
+    are copies.
+    """
+    if block is None or not isinstance(messages, list):
+        return messages
+    copied = list(messages)
+    target_index = openai_chat_steering_target_index(copied)
+    if target_index is not None:
+        copied[target_index] = copy.deepcopy(copied[target_index])
+    _apply_openai_chat_steering_block({"messages": copied}, block)
+    return copied
 
 
 def input_already_steered(items: Any) -> bool:

@@ -67,6 +67,7 @@ from headroom._version import normalize_release_version as _normalize_release_ve
 from headroom.agent_savings import (
     apply_agent_savings_env_defaults,
 )
+from headroom.ccr_files import file_retrieval_requested
 from headroom.cli.port_discovery import proxy_port_option, warn_codex_provider_port_change
 from headroom.cli.proxy import ensure_proxy_dependencies
 from headroom.copilot_auth import (
@@ -76,6 +77,7 @@ from headroom.copilot_auth import (
     _GENERIC_GITHUB_TOKEN_ENV_VARS,
     _REFRESH_OAUTH_TOKEN_ENV_VAR,
     CopilotSubscriptionTokenResolution,
+    fetch_copilot_models,
     has_oauth_auth,
     resolve_client_bearer_token,
     resolve_copilot_api_url,
@@ -131,15 +133,16 @@ from headroom.providers.codex.install import (
 )
 from headroom.providers.codex.threads import retag_to_headroom, retag_to_native
 from headroom.providers.copilot import (
-    build_launch_env as _build_copilot_launch_env,
-)
-from headroom.providers.copilot import (
+    LOCAL_HARNESS_SETTINGS,
     configure_vscode_proxy_settings,
     copilot_harness_settings_enabled,
     remove_vscode_proxy_settings,
     unrouted_vscode_profiles,
     vscode_proxy_url,
     vscode_settings_path,
+)
+from headroom.providers.copilot import (
+    build_launch_env as _build_copilot_launch_env,
 )
 from headroom.providers.copilot import (
     copilot_model_from_args as _copilot_model_from_args_impl,
@@ -4428,13 +4431,20 @@ def _proxy_active_session_count(payload: dict[str, Any] | None) -> int:
     return max(counts, default=0)
 
 
-def _normalize_proxy_api_url(url: object, *, strip_provider_v1: bool = True) -> str | None:
-    """Normalize configured upstream URLs for running-proxy comparisons."""
+def _normalize_proxy_api_url(
+    url: object, *, strip_provider_v1: bool = True, keep_versioned_v1: bool = False
+) -> str | None:
+    """Normalize configured upstream URLs for running-proxy comparisons.
+
+    OpenAI bases need ``keep_versioned_v1``, as in ``resolve_api_targets``.
+    """
+    from headroom.providers.registry import _normalize_api_url
+
     if not isinstance(url, str):
         return None
     normalized = url.strip().rstrip("/")
-    if strip_provider_v1 and normalized.endswith("/v1"):
-        normalized = normalized[:-3]
+    if strip_provider_v1:
+        normalized = _normalize_api_url(normalized, default="", keep_versioned_v1=keep_versioned_v1)
     return normalized or None
 
 
@@ -4470,7 +4480,9 @@ def _require_no_proxy_openai_upstream(port: int, openai_api_url: str) -> dict[st
             "so wrap can start it."
         )
     running_url = running_config.get("openai_api_url")
-    if _normalize_proxy_api_url(running_url) != _normalize_proxy_api_url(openai_api_url):
+    if _normalize_proxy_api_url(running_url, keep_versioned_v1=True) != _normalize_proxy_api_url(
+        openai_api_url, keep_versioned_v1=True
+    ):
         raise click.ClickException(
             f"The Headroom proxy on port {port} forwards OpenAI-compatible traffic to "
             f"{running_url or 'https://api.openai.com/v1'}, not {openai_api_url}. "
@@ -4555,12 +4567,15 @@ def _proxy_routing_mismatches(
     requested_api_urls = requested_api_urls or {}
     for key in _PROXY_ROUTING_URL_KEYS:
         strip_provider_v1 = key not in {"augment_api_url", "factory_api_url"}
+        keep_versioned_v1 = key == "openai_api_url"
         if _normalize_proxy_api_url(
             running_config.get(key),
             strip_provider_v1=strip_provider_v1,
+            keep_versioned_v1=keep_versioned_v1,
         ) != _normalize_proxy_api_url(
             requested_api_urls.get(key),
             strip_provider_v1=strip_provider_v1,
+            keep_versioned_v1=keep_versioned_v1,
         ):
             mismatches.append(key)
     return mismatches
@@ -5196,9 +5211,11 @@ def _copilot_model_from_args(copilot_args: tuple[str, ...], env: dict[str, str])
     return _copilot_model_from_args_impl(copilot_args, env)
 
 
-def _copilot_default_wire_api_for_model(model: str | None) -> str:
+def _copilot_default_wire_api_for_model(
+    model: str | None, models: list[dict[str, Any]] | None = None
+) -> str:
     """Return the default OpenAI-compatible wire API for a Copilot model."""
-    return _copilot_default_wire_api_for_model_impl(model)
+    return _copilot_default_wire_api_for_model_impl(model, models)
 
 
 def _build_copilot_native_launch_env(
@@ -5329,21 +5346,27 @@ def _ensure_proxy_unlocked(
             "  Warning: --backend/--region/--anyllm-provider have no effect with --no-proxy "
             "(reusing the existing proxy)."
         )
+    # A wrapper that skipped MCP registration cannot redeem hashes from
+    # an older or differently configured proxy. Keep the shared proxy intact.
+    file_mode = file_retrieval_requested()
+    if file_mode and no_proxy:
+        if (helpers._query_proxy_health(port) or {}).get("ccr_file_retrieval") is not True:
+            raise click.ClickException(
+                "--no-proxy requires a running file retrieval proxy when HEADROOM_CCR_RETRIEVAL=file"
+            )
     if not no_proxy:
         manifest = helpers._find_persistent_manifest(port)
-        isolated_copilot_subscription_proxy = copilot_subscription_seed_requested and (
+        dedicated_proxy = (copilot_subscription_seed_requested or file_mode) and (
             manifest is not None or helpers._check_proxy(port)
         )
-        if isolated_copilot_subscription_proxy:
+        if dedicated_proxy and file_mode:
+            click.echo("  Starting a dedicated file retrieval proxy for this session.")
+        elif dedicated_proxy:
             click.echo(
                 "  Copilot subscription seeds are session-specific; "
                 "starting a dedicated local proxy instance for this wrap session."
             )
-        if (
-            not isolated_copilot_subscription_proxy
-            and manifest is not None
-            and helpers._foreign_listener(port)
-        ):
+        if not dedicated_proxy and manifest is not None and helpers._foreign_listener(port):
             # The manifest's port is held by a non-Headroom service; recovery
             # can never rebind it. Skip the respawn/wait entirely and start a
             # fresh proxy on another port.
@@ -5352,7 +5375,7 @@ def _ensure_proxy_unlocked(
                 "non-Headroom service; starting a fresh proxy on another port."
             )
             manifest = None
-        if not isolated_copilot_subscription_proxy and manifest is not None:
+        if not dedicated_proxy and manifest is not None:
             from headroom.install.runtime import runtime_ready
 
             if runtime_ready(manifest):
@@ -5498,9 +5521,7 @@ def _ensure_proxy_unlocked(
                 )
 
         proxy_listener = (
-            not isolated_copilot_subscription_proxy
-            and not persistent_routing_mismatch
-            and helpers._check_proxy(port)
+            not dedicated_proxy and not persistent_routing_mismatch and helpers._check_proxy(port)
         )
         health_payload = helpers._query_proxy_health(port) if proxy_listener else None
         running_config = helpers._proxy_health_config(health_payload)
@@ -5718,7 +5739,7 @@ def _ensure_proxy_unlocked(
         # Subscription-seeded sessions must not claim the shared port even if
         # it is momentarily free; the persistent install or shared proxy still
         # owns that slot semantically.
-        port_search_start = port + 1 if isolated_copilot_subscription_proxy else port
+        port_search_start = port + 1 if dedicated_proxy else port
         try:
             actual_port = helpers._find_available_port(port_search_start)
         except OSError as e:
@@ -5727,7 +5748,7 @@ def _ensure_proxy_unlocked(
             raise click.ClickException(str(e)) from e
 
         if actual_port != port:
-            if isolated_copilot_subscription_proxy:
+            if dedicated_proxy:
                 click.echo(
                     f"  Port {port} is reserved for the shared proxy; "
                     f"using port {actual_port} for this dedicated session instead."
@@ -5741,9 +5762,7 @@ def _ensure_proxy_unlocked(
         # session's traffic vanishes from the team's dashboard while the local
         # one fills (#3716).
         replaces_running_proxy = (
-            isolated_copilot_subscription_proxy
-            or persistent_routing_mismatch
-            or (proxy_listener and not reuse_running)
+            dedicated_proxy or persistent_routing_mismatch or (proxy_listener and not reuse_running)
         )
         proxy_extensions: list[str] | None = None
         if replaces_running_proxy and "HEADROOM_PROXY_EXTENSIONS" not in os.environ:
@@ -6787,12 +6806,12 @@ def claude(
         port_holder[0] = actual_port
         _push_runtime_env(actual_port, no_proxy)
 
-        if not no_mcp:
+        if not no_mcp and not file_retrieval_requested():
             from headroom.mcp_registry import ClaudeRegistrar
 
             _setup_headroom_mcp(ClaudeRegistrar(), actual_port, verbose=verbose)
         elif verbose:
-            click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+            click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
         # Coding-task compressor: Serena (retires any legacy tokensave entry).
         # Registered per project by default so a Serena that cannot start takes
@@ -7424,12 +7443,16 @@ def copilot(
             )
 
         if not native:
-            env_wire_api = env.get("COPILOT_PROVIDER_WIRE_API")
-            effective_wire_api = wire_api or (
-                env_wire_api
-                if env_wire_api in {"completions", "responses"}
-                else _copilot_default_wire_api_for_model(selected_model)
-            )
+            effective_wire_api = wire_api or env.get("COPILOT_PROVIDER_WIRE_API") or ""
+            if effective_wire_api not in {"completions", "responses"}:
+                # Copilot's /models names the endpoints each model is served on
+                # (GPT-5+ only on /responses); an explicit wire still wins.
+                models = (
+                    fetch_copilot_models(subscription_resolution.api_url, client_bearer)
+                    if subscription_resolution is not None and selected_model
+                    else None
+                )
+                effective_wire_api = _copilot_default_wire_api_for_model(selected_model, models)
             env["COPILOT_PROVIDER_TYPE"] = "openai"
             # Per-project savings: the Copilot CLI cannot send custom headers, so
             # the project rides as a /p/<name> base-URL prefix the proxy strips.
@@ -7589,13 +7612,15 @@ def vscode_copilot(
             click.echo(
                 "  Keep using Copilot's normal model picker; the selected model is preserved."
             )
-            user_enabled = copilot_harness_settings_enabled(target_settings)
-            for key in user_enabled:
+            bypassing = copilot_harness_settings_enabled(target_settings)
+            for key in bypassing:
+                local = LOCAL_HARNESS_SETTINGS[key]
                 click.echo(
-                    f'  Warning: {target_settings} sets "{key}": true, so chats on the '
-                    "Copilot harness bypass Headroom. Set it to false to route them."
+                    f'  Warning: {target_settings} sets "{key}": {json.dumps(not local)}, so '
+                    "chats on the Copilot harness bypass Headroom. Set it to "
+                    f"{json.dumps(local)} to route them."
                 )
-            if not user_enabled:
+            if not bypassing:
                 click.echo(
                     "  New chats stay on VS Code's Local harness; a chat keeps the engine it "
                     "started with, so start a new chat."
@@ -7608,8 +7633,10 @@ def vscode_copilot(
         click.echo(
             f'  "github.copilot.advanced.debug.overrideCapiUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}",'
         )
-        click.echo('  "chat.defaultToCopilotHarness": false,')
-        click.echo('  "chat.editor.preferCopilotHarness": false')
+        harness = list(LOCAL_HARNESS_SETTINGS.items())
+        for index, (key, value) in enumerate(harness):
+            comma = "," if index < len(harness) - 1 else ""
+            click.echo(f"  {json.dumps(key)}: {json.dumps(value)}{comma}")
 
     _run_proxy_only_watcher(
         agent_label="VS CODE COPILOT",
@@ -7800,7 +7827,7 @@ def _prepare_codex_wrap_state(
 
     # Register headroom MCP server in Codex config.toml so Codex can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import CodexRegistrar
 
         # Codex starts a long-lived local MCP subprocess from config.toml.
@@ -7808,7 +7835,7 @@ def _prepare_codex_wrap_state(
         # at the wrong proxy while model traffic uses the right one.
         _setup_headroom_mcp(CodexRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     # Coding-task compressor: Serena (retires any legacy tokensave entry). Codex
     # starts long-lived MCP subprocesses from config.toml, so force re-registration.
@@ -8342,12 +8369,12 @@ def grok(
         headroom wrap grok --code-memory serena    # Also register the Serena code-memory MCP
         headroom wrap grok --port 9999             # Custom proxy port
     """
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import GrokRegistrar
 
         _setup_headroom_mcp(GrokRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     from headroom.mcp_registry import GrokRegistrar
 
@@ -9271,12 +9298,12 @@ def opencode(
 
     # Register headroom MCP server in OpenCode config so OpenCode can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import OpencodeRegistrar
 
         _setup_headroom_mcp(OpencodeRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     from headroom.mcp_registry import OpencodeRegistrar
 
@@ -9291,8 +9318,8 @@ def opencode(
         force=True,
     )
 
-    # Setup memory MCP server for OpenCode (native tool integration)
-    if memory:
+    # Launch-time memory setup must follow the temporary provider check.
+    def setup_opencode_memory() -> None:
         click.echo("  Setting up memory for OpenCode...")
         mem_dir = Path.cwd() / ".headroom"
         mem_dir.mkdir(parents=True, exist_ok=True)
@@ -9302,6 +9329,8 @@ def opencode(
         _inject_memory_agents_md(agents_md)
 
     if prepare_only:
+        if memory:
+            setup_opencode_memory()
         inject_opencode_provider_config(port, extra_models, keep_user_entries=bool(openai_api_url))
         return
 
@@ -9350,7 +9379,7 @@ def opencode(
         if actual_port != port:
             _unregister_proxy_client(port)
             _register_proxy_client(actual_port, session_token=_session_token)
-            if not no_mcp:
+            if not no_mcp and not file_retrieval_requested():
                 from headroom.mcp_registry import OpencodeRegistrar
 
                 _setup_headroom_mcp(OpencodeRegistrar(), actual_port, verbose=verbose, force=True)
@@ -9362,20 +9391,42 @@ def opencode(
             actual_port,
             launch_environ,
             project=_project_name_from_cwd(),
-            include_mcp=not no_mcp,
+            include_mcp=not no_mcp and not file_retrieval_requested(),
             extra_models=extra_models,
             session_token=_session_token,
         )
 
-        # Inject Headroom provider into OpenCode config so traffic routes through proxy.
-        inject_opencode_provider_config(
-            actual_port, extra_models, keep_user_entries=bool(openai_api_url)
-        )
-        if memory:
-            mem_dir = Path.cwd() / ".headroom"
-            _inject_memory_mcp_config(
-                os.environ.get("USER", os.environ.get("USERNAME", "default")),
+        # OPENCODE_CONFIG_CONTENT already points this launch at the temporary
+        # port. Leave the persistent provider pointing at the shared proxy.
+        if actual_port == port or not file_retrieval_requested():
+            inject_opencode_provider_config(
+                actual_port, extra_models, keep_user_entries=bool(openai_api_url)
             )
+        elif not openai_api_url and _opencode_config_file.exists():
+            # OpenCode merges the launch provider into the saved provider.
+            # Overriding baseURL alone keeps any saved third-party credentials.
+            from headroom.providers.opencode.config import load_user_opencode_config
+
+            saved = load_user_opencode_config(
+                fsutil.read_text(_opencode_config_file), _opencode_config_file
+            )
+            providers = saved.get("provider")
+            stored_provider = providers.get("headroom") if isinstance(providers, dict) else None
+            stored_options = (
+                stored_provider.get("options") if isinstance(stored_provider, dict) else None
+            )
+            if isinstance(stored_options, dict) and any(
+                value
+                for key, value in stored_options.items()
+                if key not in {"baseURL", "timeout", "chunkTimeout", "includeUsage"}
+            ):
+                raise click.ClickException(
+                    "OpenCode has saved Headroom provider options. Specify --openai-api-url "
+                    "for their intended upstream or remove those options before using a "
+                    "temporary file retrieval proxy."
+                )
+        if memory:
+            setup_opencode_memory()
 
         # OpenCode 2.x otherwise attaches to an already-running background
         # service that never sees this launch's OPENCODE_CONFIG_CONTENT.

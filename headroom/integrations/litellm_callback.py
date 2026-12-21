@@ -16,6 +16,7 @@ Cloud mode requires httpx: pip install httpx
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -136,7 +137,9 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
             if self._api_key:
                 result = await self._cloud_compress(messages, model)
             else:
-                result = self._local_compress(messages, model)
+                # Local transforms are synchronous. Keep unrelated streams flowing
+                # while awaiting the same result, including request contextvars.
+                result = await asyncio.to_thread(self._local_compress, messages, model)
 
             if result and result.get("tokens_saved", 0) > 0 and "messages" in result:
                 data["messages"] = result["messages"]
