@@ -2506,7 +2506,9 @@ class HeadroomProxy(
         from headroom.cache.prefix_replay import warn_prefix_unstable
         from headroom.proxy.turn_hooks import registered_turn_hooks
 
-        warn_prefix_unstable(registered_turn_hooks(), self.pipeline_extensions.extensions)
+        warn_prefix_unstable(
+            [*registered_turn_hooks(), self.config.hooks], self.pipeline_extensions.extensions
+        )
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",

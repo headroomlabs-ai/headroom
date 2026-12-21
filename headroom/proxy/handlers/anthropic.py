@@ -45,6 +45,7 @@ from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
+    skipped_in_replay,
 )
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
@@ -2155,10 +2156,15 @@ class AnthropicHandlerMixin:
 
             # Hook: pre_compress — let hooks modify messages before compression.
             # Cache mode skips the hooks that rewrite or steer messages (they
-            # would bust the provider's prefix cache), but post_compress only
-            # observes, so the user query it reports is captured in both modes.
+            # would bust the provider's prefix cache), and so does replay mode
+            # for hooks that set ``prefix_stable = False``; post_compress only
+            # observes, so the user query it reports is captured in all modes.
             _hook_user_query = extract_user_query(messages) if self.config.hooks else ""
-            if self.config.hooks and not is_cache_mode(self.config.mode):
+            if (
+                self.config.hooks
+                and not is_cache_mode(self.config.mode)
+                and not skipped_in_replay(self.config.hooks)
+            ):
                 from headroom.hooks import CompressContext
 
                 _hook_ctx = CompressContext(

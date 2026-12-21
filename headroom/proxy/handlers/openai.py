@@ -104,6 +104,7 @@ from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
+    skipped_in_replay,
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
@@ -4646,7 +4647,8 @@ class OpenAIHandlerMixin:
         # a soft multiplier that several strategies clamp or ignore, so it cannot
         # express "leave this one alone".
         _hook_protect = None
-        if self.config.hooks:
+        # Replay mode skips a hook that sets ``prefix_stable = False``.
+        if self.config.hooks and not skipped_in_replay(self.config.hooks):
             from headroom.hooks import CompressContext, collect_protected
 
             _hook_ctx = CompressContext(model=model, provider="openai")
@@ -13268,9 +13270,7 @@ class OpenAIHandlerMixin:
                 _payload["tool_tokens_deferred"] = max(0, _deferred)
             if _finished is not None and _finished.fields:
                 _payload.update(_finished.fields)
-            return _compress_response(
-                _payload, headers=_finished.headers if _finished else None
-            )
+            return _compress_response(_payload, headers=_finished.headers if _finished else None)
         except TimeoutError:
             self.metrics.record_compression_failed("timeout")
             if session_id:

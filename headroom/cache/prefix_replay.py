@@ -288,6 +288,13 @@ def tail_spans(
     return spans
 
 
+def skipped_in_replay(obj: Any) -> bool:
+    """True when replay mode is on and ``obj`` declares ``prefix_stable =
+    False``: its output for message i may depend on more than messages 0..i,
+    so it must not run when the whole history is re-run every turn."""
+    return getattr(obj, "prefix_stable", True) is False and prefix_replay_enabled()
+
+
 def warn_prefix_unstable(hooks: Iterable[Any], extensions: Iterable[Any]) -> list[str]:
     """In replay mode, log once which turn hooks and pipeline extensions are
     skipped because they set ``prefix_stable = False``; return their names.
@@ -300,11 +307,14 @@ def warn_prefix_unstable(hooks: Iterable[Any], extensions: Iterable[Any]) -> lis
     request."""
     if not prefix_replay_enabled():
         return []
-    names = [
-        str(getattr(obj, "name", None) or type(obj).__name__)
-        for obj in (*hooks, *extensions)
-        if getattr(obj, "prefix_stable", True) is False
-    ]
+    # One object can be both a compression hook and a pipeline extension.
+    names = list(
+        dict.fromkeys(
+            str(getattr(obj, "name", None) or type(obj).__name__)
+            for obj in (*hooks, *extensions)
+            if getattr(obj, "prefix_stable", True) is False
+        )
+    )
     if names:
         logger.warning(
             "%s=replay: skipping %s, which declare prefix_stable = False (their message "

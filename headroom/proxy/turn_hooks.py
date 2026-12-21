@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from headroom.cache.prefix_replay import skipped_in_replay
 from headroom.log_safety import describe_exception
 from headroom.proxy.tool_schema_savings_policy import (
     HOOK_TOOL_DETAIL,
@@ -544,9 +545,13 @@ async def run_responses_create_hooks(
 
     Inert (returns False) when no hook defines the method. A failing hook is
     logged and skipped. A sync method is accepted as well as a coroutine.
+    Replay mode skips hooks that set ``prefix_stable = False``, as
+    :func:`run_request_hooks` does.
     """
     current: dict[str, Any] = body
     for hook in registered_turn_hooks():
+        if skipped_in_replay(hook):
+            continue
         fn = getattr(hook, "on_responses_create", None)
         if fn is None:
             continue
