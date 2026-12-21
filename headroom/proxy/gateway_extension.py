@@ -264,6 +264,7 @@ class GatewayTurn:
         steering_tokens = 0
         if not self.native_shape:
             system_before_shaping = self._fields["body"].get("system")
+            instructions_before_shaping = self._fields["body"].get("instructions")
             self._steering_block = shape_gateway_body(
                 self._fields["body"],
                 provider=self.provider,
@@ -272,7 +273,11 @@ class GatewayTurn:
                 input_tokens=tokens_before,
                 transforms=transforms,
             )
-            steering_tokens = self._steering_tokens(system_before_shaping)
+            steering_tokens = (
+                self._responses_steering_tokens(instructions_before_shaping)
+                if self.responses_shape
+                else self._steering_tokens(system_before_shaping)
+            )
         if (
             self.caps.place_breakpoint
             and not (self.responses_shape or self.native_shape)
@@ -346,6 +351,24 @@ class GatewayTurn:
         after = count_system_tokens(count, system_after)
         if before is None or after is None:
             return 0
+        return max(0, after - before)
+
+    def _responses_steering_tokens(self, instructions_before: Any) -> int:
+        """Tokens output steering added to a Responses body's ``instructions``.
+
+        ``instructions`` is the system message of the counted Responses view,
+        so the block is forwarded on top of ``tokens_after`` whether or not a
+        hook changed the turn."""
+        transformer = self._transformer
+        instructions_after = self._fields["body"].get("instructions") if self._fields else None
+        if transformer is None or instructions_after == instructions_before:
+            return 0
+
+        def count(messages: list[dict[str, Any]]) -> int:
+            return transformer.count_messages(messages, 0)
+
+        before = count_system_tokens(count, instructions_before) or 0
+        after = count_system_tokens(count, instructions_after) or 0
         return max(0, after - before)
 
     def commit(

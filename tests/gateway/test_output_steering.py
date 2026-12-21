@@ -522,3 +522,41 @@ def test_responses_redrive_keeps_the_steering_shaping_applied(
     assert round1["instructions"].count(STEERING_SENTINEL) == 1
     sent_user_text = message_text(build_view({"input": round1["input"]}).messages[-1])
     assert sent_user_text == (hook_user_text or "hi")
+
+
+@pytest.mark.parametrize("instructions", ["You are Codex.", None], ids=["appended", "created"])
+def test_responses_steering_is_in_the_forwarded_token_count(
+    make_headroom_client, monkeypatch, instructions
+) -> None:
+    """Steering appended to (or creating) Responses ``instructions`` is
+    forwarded, so ``tokens_after`` counts it and the saving shrinks by it."""
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    body: dict[str, Any] = {
+        "model": "gpt-5-codex",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    if instructions is not None:
+        body["instructions"] = instructions
+
+    def _out(shaper: str) -> dict[str, Any]:
+        monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", shaper)
+        resp = compress(make_headroom_client(optimize=False), dict(body))
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    plain, shaped = _out("0"), _out("1")
+    forwarded = shaped["body"]["instructions"]
+    assert STEERING_SENTINEL in forwarded
+    count = get_tokenizer("gpt-5-codex").count_messages
+    steering = count([{"role": "system", "content": forwarded}]) - (
+        count([{"role": "system", "content": instructions}]) if instructions else 0
+    )
+    assert steering > 0
+    assert shaped["tokens_before"] == plain["tokens_before"]
+    assert shaped["tokens_after"] == plain["tokens_after"] + steering
