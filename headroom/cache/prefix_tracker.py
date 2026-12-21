@@ -1042,28 +1042,43 @@ def _client_marker_positions(
     return positions
 
 
-def _nested_marker_positions(messages: list[dict[str, Any]]) -> set[tuple[int, int, Any, int]]:
-    """(message, block, tool_use_id, sub-block from the end) of every nested marker.
-
-    Counted from the end: Kompress-lite merges a tool result's sub-blocks into
-    one that keeps the last sub-block's marker (it skips results marked
-    anywhere else), so the client's last sub-block maps to the merged one. A
-    marker the prefix replay restored on another sub-block of the same result
-    does not match the client's current one.
-    """
-    positions: set[tuple[int, int, Any, int]] = set()
+def _nested_sub_blocks(
+    messages: list[dict[str, Any]],
+) -> list[tuple[int, int, Any, list[Any]]]:
+    """(message, block, tool_use_id, sub-blocks) of every block with list content."""
+    found = []
     for mi, msg in enumerate(messages):
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             continue
         for bi, b in enumerate(content):
             inner = b.get("content") if isinstance(b, dict) else None
-            if not isinstance(inner, list):
-                continue
-            for si, sub in enumerate(inner):
-                if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
-                    positions.add((mi, bi, b.get("tool_use_id"), si - len(inner)))
-    return positions
+            if isinstance(inner, list):
+                found.append((mi, bi, b.get("tool_use_id"), inner))
+    return found
+
+
+def _client_nested_checkpoint_survives(
+    client_messages: list[dict[str, Any]], out: list[dict[str, Any]]
+) -> bool:
+    """True when a client marker inside a tool result is still on its sub-block outbound.
+
+    A sub-block that compression merged away maps to the last surviving one,
+    where the merge and ``prefix_replay._restore_cache_control`` both put its
+    marker. A marker the prefix replay restored on another sub-block of the
+    same result is an earlier turn's, not the client's current checkpoint.
+    """
+    outbound = {(mi, bi, tid): inner for mi, bi, tid, inner in _nested_sub_blocks(out)}
+    for mi, bi, tid, inner in _nested_sub_blocks(client_messages):
+        o_inner = outbound.get((mi, bi, tid))
+        if not o_inner:
+            continue
+        for si, sub in enumerate(inner):
+            if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
+                target = o_inner[min(si, len(o_inner) - 1)]
+                if isinstance(target, dict) and isinstance(target.get("cache_control"), dict):
+                    return True
+    return False
 
 
 def normalize_message_cache_control(
@@ -1217,10 +1232,7 @@ def normalize_message_cache_control(
     if (
         client_messages is not None
         and not positions
-        and (
-            not place_unmarked
-            or bool(_nested_marker_positions(client_messages) & _nested_marker_positions(out))
-        )
+        and (not place_unmarked or _client_nested_checkpoint_survives(client_messages, out))
     ):
         # A checkpoint the client put inside a tool_result is still the
         # client's message breakpoint: adding a generated one on top can push

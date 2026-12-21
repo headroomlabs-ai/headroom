@@ -176,6 +176,64 @@ def test_nested_tool_result_checkpoint_is_kept_over_a_generated_one() -> None:
     assert "cache_control" not in last[-1]
 
 
+def test_replay_mode_merged_checkpoint_is_kept_over_a_generated_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prefix replay strips markers before compressing, so Kompress-lite merges
+    # a two-part result marked on its first part; the restored 1h marker on the
+    # merged part is the client's fourth breakpoint and must not be dropped.
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    system = [
+        {"type": "text", "text": f"System section {i}. " * 80, "cache_control": dict(one_hour)}
+        for i in range(3)
+    ]
+    build = "\n".join(f"\x1b[32mline {i}: build step ok\x1b[0m" for i in range(400))
+    body = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "system": system,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Build the project."}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Bash",
+                        "input": {"command": "make"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": build, "cache_control": dict(one_hour)},
+                            {"type": "text", "text": "exit 0"},
+                        ],
+                    },
+                    {"type": "text", "text": "What failed?"},
+                ],
+            },
+        ],
+    }
+
+    sent = _forward(copy.deepcopy(body))
+
+    last = sent["messages"][-1]["content"]
+    assert len(last[0]["content"]) == 1, last[0]  # Kompress-lite merged the parts
+    counts = count_cache_breakpoints(sent.get("system"), sent.get("messages"), sent.get("tools"))
+    assert counts["total"] == 4, counts
+    assert [sub.get("cache_control") for sub in last[0]["content"]] == [one_hour]
+    assert "cache_control" not in last[-1]
+
+
 def test_cache_mode_moved_nested_checkpoint_still_gets_a_write_anchor() -> None:
     # Turn 1 forwards a tool result with the client's nested checkpoint. Turn 2
     # the client moves its only checkpoint to an appended tool result: the
