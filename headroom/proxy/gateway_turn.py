@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from headroom.cache.memory_budget import approx_bytes, budget_bytes
+from headroom.cache.prefix_replay import prefix_replay_enabled
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
@@ -1724,7 +1725,14 @@ class RequestTransformer:
 
         ctx: TurnContext | None = None
         redrive_armed = False
-        hooks = registered_turn_hooks()
+        # Replay mode re-runs hooks over the whole history each turn, which
+        # reproduces only prefix-stable rewrites; the others are skipped.
+        replay = prefix_replay_enabled()
+        hooks = [
+            h
+            for h in registered_turn_hooks()
+            if not replay or getattr(h, "prefix_stable", True) is not False
+        ]
         count_messages: Callable[[list[dict[str, Any]]], int] | None = None
         count_tools: Callable[[Any], int] | None = None
         count_text: Callable[[str], int] | None = None
@@ -1797,7 +1805,9 @@ class RequestTransformer:
                 else None
             )
             deferred_before = self.tags.get("tool_search_deferred_tools")
-            run_request_hooks(ctx, stream_safe_only=not self.caps.redrive_allowed)
+            run_request_hooks(
+                ctx, stream_safe_only=not self.caps.redrive_allowed, prefix_stable_only=replay
+            )
             messages = ctx.messages
             tools = ctx.tools
             system_after = count_system_tokens(count_messages, ctx.system)

@@ -101,7 +101,6 @@ import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.cache.prefix_replay import (
-    live_tail_start,
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
@@ -12726,7 +12725,7 @@ class OpenAIHandlerMixin:
                 else f"compress_{int(time.time())}"
             )
 
-            def _emit_send_stages(final, result):
+            def _emit_send_stages(final, result, *, prefix_stable_only=False):
                 # The proxy door's INPUT_COMPRESSED and PRE_SEND stages, so
                 # stage-based extensions (codecs, recorders) see gateway turns
                 # too, after compression and before turn hooks as on the
@@ -12756,6 +12755,7 @@ class OpenAIHandlerMixin:
                         model=model_name,
                         messages=final,
                         metadata=metadata,
+                        prefix_stable_only=prefix_stable_only,
                     )
                     if event.messages is not None:
                         final = event.messages
@@ -13031,17 +13031,14 @@ class OpenAIHandlerMixin:
                     # A native model message with no view content still ends a turn.
                     breaks=breaks,
                 )
-                final = _emit_send_stages(result.messages, result)
+                # No stored copy says what an earlier turn sent, so send stages
+                # and hooks run again over the whole history. That returns the
+                # same prefix as long as each one's output for message i
+                # depends only on messages 0..i; the ones that declare
+                # ``prefix_stable = False`` are skipped.
+                final = _emit_send_stages(result.messages, result, prefix_stable_only=True)
                 if _turn is not None:
-                    # No stored copy says what an earlier turn sent, so the
-                    # replay contract stands in for it: every message before
-                    # the live tail goes out as the pipeline and send stages
-                    # render it from the request, and a hook's rewrite of one
-                    # is put back, as a tracked turn puts back what it sent.
-                    # A hook rewrite therefore holds only in the live tail.
-                    final = run_turn_transform(
-                        _turn, final, sent=final[: live_tail_start(final, breaks)]
-                    )
+                    final = run_turn_transform(_turn, final, sent=None)
                 from headroom.tokenizers import get_tokenizer
 
                 tok = get_tokenizer(model_name)

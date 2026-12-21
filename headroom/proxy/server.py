@@ -2503,6 +2503,10 @@ class HeadroomProxy(
         from headroom.proxy.gateway_turn import start_gateway_tasks
 
         self._gateway_tasks = start_gateway_tasks(self)
+        from headroom.cache.prefix_replay import warn_prefix_unstable
+        from headroom.proxy.turn_hooks import registered_turn_hooks
+
+        warn_prefix_unstable(registered_turn_hooks(), self.pipeline_extensions.extensions)
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",

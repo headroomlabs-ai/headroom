@@ -688,6 +688,7 @@ class _CondenseFromTurnTwo:
 
     name = savings_source = "skill_search"
     stream_safe = True
+    prefix_stable = False
 
     def __init__(self) -> None:
         self.turns = 0
@@ -758,6 +759,162 @@ def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(
 
     assert sent2["prompt_cache_key"] == "thread-1"
     assert sent2["input"][: len(sent1["input"])] == sent1["input"]
+
+
+def _two_codex_turns(client, *items):
+    """Turn 1 (no model item yet, so all of it is the live tail), then turn 1
+    plus a model reply and a new user message. Returns both returned inputs."""
+    turn1 = {
+        "model": "gpt-5-codex",
+        "instructions": "You are Codex.",
+        "input": list(items),
+        "prompt_cache_key": "thread-2",
+        "config": {"session_id": "thread-2"},
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    first = client.post("/v1/compress", json=turn1)
+    assert first.status_code == 200, first.text
+    turn2 = copy.deepcopy(turn1)
+    turn2["input"] += [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    second = client.post("/v1/compress", json=turn2)
+    assert second.status_code == 200, second.text
+    return first.json()["body"]["input"], second.json()["body"]["input"]
+
+
+def _text_item(role: str, text: str) -> dict:
+    kind = "output_text" if role == "assistant" else "input_text"
+    return {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+
+class _ShortenListing:
+    """Shortens the skill listing on every turn: a pure function of the message."""
+
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def on_request(self, ctx) -> None:
+        ctx.messages = [
+            {**m, "content": "skills: short"}
+            if m.get("role") == "developer" and "skills" in json.dumps(m)
+            else m
+            for m in ctx.messages
+        ]
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_a_consistent_hook_rewrite_is_returned_on_both_turns(
+    make_headroom_client, monkeypatch, prefix_mode
+):
+    """A hook that shortens the developer listing on every turn: replay mode
+    returned it shortened on turn 1 and as written on turn 2, once the listing
+    was before the last model message, busting the cache tracked mode kept."""
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    register_turn_hook(_ShortenListing())
+    client = make_headroom_client(optimize=False)
+    sent1, sent2 = _two_codex_turns(
+        client, _text_item("developer", "<skills> " + "skills " * 80), _text_item("user", "go")
+    )
+    assert "skills: short" in json.dumps(sent1[0])
+    assert sent2[: len(sent1)] == sent1
+
+
+class _MarkRepeats:
+    """A user message that repeats an earlier one becomes ``(repeat)``: its
+    output depends on messages 0..i only, so it is prefix-stable."""
+
+    name = savings_source = "repeat_marker"
+    stream_safe = True
+
+    @staticmethod
+    def rewrite(messages: list) -> list:
+        seen: set[str] = set()
+        out = []
+        for m in messages:
+            key = json.dumps(m.get("content"), sort_keys=True)
+            if m.get("role") == "user" and key in seen:
+                m = {**m, "content": "(repeat)"}
+            seen.add(key)
+            out.append(m)
+        return out
+
+    def on_request(self, ctx) -> None:
+        ctx.messages = self.rewrite(ctx.messages)
+
+    def on_pipeline_event(self, event):
+        from headroom.pipeline import PipelineStage
+
+        if event.stage is not PipelineStage.PRE_SEND:
+            return None
+        event.messages = self.rewrite(event.messages)
+        return event
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+@pytest.mark.parametrize("stage", ["turn_hook", "send_stage"])
+def test_a_prefix_stable_rewrite_keeps_the_returned_prefix(
+    make_headroom_client, monkeypatch, prefix_mode, stage
+):
+    """A rewrite whose output for message i depends on messages 0..i: running
+    it again over the whole history on turn 2 must return turn 1's bytes."""
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    marker = _MarkRepeats()
+    if stage == "turn_hook":
+        from headroom.proxy.turn_hooks import register_turn_hook
+
+        register_turn_hook(marker)
+        client = make_headroom_client(optimize=False)
+    else:
+        client = make_headroom_client(
+            optimize=False, pipeline_extensions=[marker], discover_pipeline_extensions=False
+        )
+    sent1, sent2 = _two_codex_turns(
+        client,
+        _text_item("user", "run the tests"),
+        _text_item("assistant", "done"),
+        _text_item("user", "run the tests"),
+    )
+    assert "(repeat)" in json.dumps(sent1[2])
+    assert sent2[: len(sent1)] == sent1
+
+
+class _ShortenListingFromTurnTwo(_ShortenListing):
+    """Declares that its rewrites are not prefix-stable (they change by turn)."""
+
+    prefix_stable = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def on_request(self, ctx) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            super().on_request(ctx)
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_a_declared_prefix_unstable_hook_is_skipped_in_replay_mode(
+    make_headroom_client, monkeypatch, prefix_mode
+):
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    hook = _ShortenListingFromTurnTwo()
+    register_turn_hook(hook)
+    client = make_headroom_client(optimize=False)
+    sent1, sent2 = _two_codex_turns(
+        client, _text_item("developer", "<skills> " + "skills " * 80), _text_item("user", "go")
+    )
+    assert hook.calls == (0 if prefix_mode == "replay" else 2)
+    assert sent2[: len(sent1)] == sent1
 
 
 class _TagListing:

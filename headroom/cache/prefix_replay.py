@@ -35,7 +35,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
@@ -288,11 +288,32 @@ def tail_spans(
     return spans
 
 
-def live_tail_start(messages: list[dict[str, Any]], breaks: frozenset[int] = frozenset()) -> int:
-    """Index of the first live-tail message (``len(messages)`` when the request
-    ends with an assistant message): everything before it was already sent."""
-    spans = tail_spans(messages, breaks)
-    return spans[-1][0] if spans and spans[-1][1] == len(messages) else len(messages)
+def warn_prefix_unstable(hooks: Iterable[Any], extensions: Iterable[Any]) -> list[str]:
+    """In replay mode, log once which turn hooks and pipeline extensions are
+    skipped because they set ``prefix_stable = False``; return their names.
+
+    Replay mode re-runs hooks and send stages over the whole history on every
+    turn. That returns the prefix an earlier turn returned only when each
+    one's output for message i depends on messages 0..i alone, the same bytes
+    in any process. One that cannot promise it declares ``prefix_stable =
+    False`` and is skipped, so the warning is logged at startup, not per
+    request."""
+    if not prefix_replay_enabled():
+        return []
+    names = [
+        str(getattr(obj, "name", None) or type(obj).__name__)
+        for obj in (*hooks, *extensions)
+        if getattr(obj, "prefix_stable", True) is False
+    ]
+    if names:
+        logger.warning(
+            "%s=replay: skipping %s, which declare prefix_stable = False (their message "
+            "rewrites cannot be reproduced each turn); use %s=track to run them",
+            PREFIX_MODE_ENV,
+            ", ".join(names),
+            PREFIX_MODE_ENV,
+        )
+    return names
 
 
 def _chain(prev: str, messages: list[dict[str, Any]]) -> str:

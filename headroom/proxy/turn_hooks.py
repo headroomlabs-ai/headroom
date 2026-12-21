@@ -181,6 +181,14 @@ class TurnHook(Protocol):
     # re-drive. Absent ⇒ False: every buffered turn is assumed to need it.
     declares_redrive: bool
 
+    # Optional: set False if this hook's ``on_request`` message rewrites are
+    # not prefix-stable, i.e. its output for message i depends on anything but
+    # messages 0..i (later messages, the turn number, hook state, the clock).
+    # Absent ⇒ True. ``HEADROOM_PREFIX_MODE=replay`` re-runs hooks over the
+    # whole history every turn, so it skips such a hook (see
+    # :func:`headroom.cache.prefix_replay.warn_prefix_unstable`).
+    prefix_stable: bool
+
     # Optional: run order among registered hooks, lowest first (stable for
     # ties; absent ⇒ DEFAULT_HOOK_PRIORITY). Convention: routers 10-49 (an
     # OpenAI Responses router rewrites the model in ``on_responses_create``,
@@ -345,6 +353,7 @@ def run_request_hooks(
     ctx: TurnContext,
     *,
     stream_safe_only: bool = False,
+    prefix_stable_only: bool = False,
     system_forwarded: Callable[[TurnContext], bool] | None = None,
     measured_messages: Callable[[TurnContext], Any] | None = None,
 ) -> None:
@@ -369,6 +378,9 @@ def run_request_hooks(
     attribute run; fold-only hooks (which never re-drive) set it and thus keep
     working on streamed OpenAI-compatible traffic. Default off ⇒ conservative:
     a hook is treated as buffered-only unless it declares itself stream-safe.
+
+    ``prefix_stable_only=True`` (replay mode) skips hooks that set
+    ``prefix_stable = False``.
     """
     # Deferral booked before or by a hook; reconciled once every hook has run,
     # since a later hook may un-defer booked tools (tool search's hot tools).
@@ -386,6 +398,8 @@ def run_request_hooks(
     after_system: int | None = None
     for hook in registered_turn_hooks():
         if stream_safe_only and not getattr(hook, "stream_safe", False):
+            continue
+        if prefix_stable_only and getattr(hook, "prefix_stable", True) is False:
             continue
         fn = getattr(hook, "on_request", None)
         if fn is None:
