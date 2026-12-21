@@ -76,6 +76,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
 use ort::value::Tensor;
 use thiserror::Error;
@@ -1573,8 +1574,95 @@ fn build_session(path: &Path) -> Result<Session, Box<dyn std::error::Error + Sen
     // Every Kompress constructor (from_files / from_pretrained / from_cache)
     // funnels through here, so guarding here covers all of them.
     ort_session_preconditions().map_err(|(reason, e)| format!("{reason}: {e}"))?;
-    let session = Session::builder()?.commit_from_file(path)?;
-    Ok(session)
+    // `ort` (api-22+) sets the "max efficiency" (prefer-NPU) device policy on
+    // every new builder. With the pip ONNX Runtime on macOS that selects
+    // CoreML, which takes about half the int8-wo graph in ~200 partitions and
+    // runs each chunk ~3x slower than the CPU provider. Python runs this model
+    // on `CPUExecutionProvider` only; prefer the CPU device to match.
+    let opts = cpu_session_options();
+    let err = ort::Error::<()>::from;
+    let mut builder = Session::builder()?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(err)?
+        .with_execution_providers([ort::ep::CPU::default()
+            .with_arena_allocator(opts.arena)
+            .build()])
+        .map_err(err)?
+        .with_memory_pattern(opts.arena)
+        .map_err(err)?
+        .with_intra_op_spinning(opts.spinning)
+        .map_err(err)?
+        .with_inter_op_spinning(opts.spinning)
+        .map_err(err)?;
+    if let Some(n) = opts.intra_threads {
+        builder = builder.with_intra_threads(n).map_err(err)?;
+    }
+    if let Some(n) = opts.inter_threads {
+        builder = builder.with_inter_threads(n).map_err(err)?;
+    }
+    Ok(builder.commit_from_file(path)?)
+}
+
+const ONNX_INTRA_THREADS_ENV: &str = "HEADROOM_KOMPRESS_ONNX_INTRA_THREADS";
+const ONNX_INTER_THREADS_ENV: &str = "HEADROOM_KOMPRESS_ONNX_INTER_THREADS";
+const ONNX_ALLOW_SPINNING_ENV: &str = "HEADROOM_ONNX_ALLOW_SPINNING";
+const ONNX_CPU_ARENA_ENV: &str = "HEADROOM_ONNX_CPU_ARENA";
+
+/// CPU session settings, the same as Python's `create_cpu_session_options`
+/// (`headroom/onnx_runtime.py`) builds for Kompress, from the same env vars.
+#[derive(Debug, PartialEq)]
+struct CpuSessionOptions {
+    intra_threads: Option<usize>,
+    inter_threads: Option<usize>,
+    /// Idle pool threads spin-wait. Off by default: a loaded model would peg
+    /// every core between calls (#2495), and on a busy machine the spinning
+    /// threads also slow the run itself.
+    spinning: bool,
+    /// CPU memory arena and memory-pattern cache. Off by default for lower
+    /// retained RSS, except on Windows, where running without the arena is
+    /// orders of magnitude slower (onnxruntime#11627).
+    arena: bool,
+}
+
+fn cpu_session_options() -> CpuSessionOptions {
+    CpuSessionOptions {
+        intra_threads: env_positive_int(ONNX_INTRA_THREADS_ENV),
+        inter_threads: env_positive_int(ONNX_INTER_THREADS_ENV),
+        spinning: env_flag(ONNX_ALLOW_SPINNING_ENV).unwrap_or(false),
+        arena: env_flag(ONNX_CPU_ARENA_ENV).unwrap_or(cfg!(windows)),
+    }
+}
+
+/// Python's `_env_flag`: `Some` for a boolean word, `None` (with a warning
+/// for anything but blank or `auto`) otherwise.
+fn env_flag(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        "" | "auto" => None,
+        _ => {
+            tracing::warn!(env = name, value = %raw, "must be a boolean or 'auto'; using auto");
+            None
+        }
+    }
+}
+
+/// Python's `_env_int` for a thread count: `None` when unset or blank, or
+/// (with a warning) when not a positive integer.
+fn env_positive_int(name: &str) -> Option<usize> {
+    let raw = std::env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<i64>() {
+        Ok(v) if v > 0 => usize::try_from(v).ok(),
+        _ => {
+            tracing::warn!(env = name, value = %raw, "must be a positive integer; ignoring");
+            None
+        }
+    }
 }
 
 /// Whether this process can build Kompress sessions: the same CPU-then-loader
@@ -1669,6 +1757,46 @@ fn hf_cache_file(repo: &str, rel: &[&str]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::hf_cache::tests::CacheEnv;
+
+    /// The session settings follow the env vars Python's ONNX Kompress reads,
+    /// with Python's defaults (no spinning; no arena off Windows) and its
+    /// handling of bad values (ignored).
+    #[test]
+    fn cpu_session_options_follow_the_python_env_vars() {
+        let _guard = crate::test_support::env_lock();
+        let names = [
+            ONNX_INTRA_THREADS_ENV,
+            ONNX_INTER_THREADS_ENV,
+            ONNX_ALLOW_SPINNING_ENV,
+            ONNX_CPU_ARENA_ENV,
+        ];
+        let _env = CacheEnv::cleared_with(names.map(String::from));
+        let python_defaults = CpuSessionOptions {
+            intra_threads: None,
+            inter_threads: None,
+            spinning: false,
+            arena: cfg!(windows),
+        };
+        assert_eq!(cpu_session_options(), python_defaults);
+
+        std::env::set_var(ONNX_INTRA_THREADS_ENV, " 4 ");
+        std::env::set_var(ONNX_INTER_THREADS_ENV, "2");
+        std::env::set_var(ONNX_ALLOW_SPINNING_ENV, "Yes");
+        std::env::set_var(ONNX_CPU_ARENA_ENV, "1");
+        let overridden = CpuSessionOptions {
+            intra_threads: Some(4),
+            inter_threads: Some(2),
+            spinning: true,
+            arena: true,
+        };
+        assert_eq!(cpu_session_options(), overridden);
+
+        std::env::set_var(ONNX_INTRA_THREADS_ENV, "0");
+        std::env::set_var(ONNX_INTER_THREADS_ENV, "many");
+        std::env::set_var(ONNX_ALLOW_SPINNING_ENV, "auto");
+        std::env::set_var(ONNX_CPU_ARENA_ENV, "maybe");
+        assert_eq!(cpu_session_options(), python_defaults);
+    }
 
     /// Minimal valid `tokenizer.json`: WordLevel model, Whitespace
     /// pre-tokenizer, three-token vocabulary. Enough for `load_tokenizer` to

@@ -12,6 +12,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import replace
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -94,6 +95,94 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     ):
         return closed
     return text
+
+
+def _needs_gap(body: str) -> bool:
+    """True if *body* must be kept apart from the savings line above it by a blank line.
+
+    The savings line is paragraph text. A body that starts with a block a paragraph
+    absorbs (``2.`` list item, ``---``, an HTML block that cannot interrupt a
+    paragraph) would render differently below it than below its heading. A body that
+    starts with paragraph text continues the savings line as it always has, unless
+    a link reference definition starts it.
+    """
+    alone = _block_shape("# x\n" + body)
+    below = _block_shape("x\n" + body)
+    # the first three tokens are the lead line's open, inline and close tokens
+    if len(alone) > 3 and alone[3][0] != "paragraph_open" and alone[3:] != below[3:]:
+        return True
+    # A link reference definition cannot interrupt a paragraph: right below the
+    # savings line it would become its text, and links using it would break.
+    return _references("# x\n" + body) != _references("x\n" + body)
+
+
+def _references(text: str) -> object:
+    """The link reference definitions *text* makes, by label."""
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(text + "\n", env)
+    return env.get("references")
+
+
+def _after_paragraph(body: str, annotated: bool) -> bool:
+    """True if the writer puts *body* right below paragraph text (the savings line)."""
+    return annotated and not _needs_gap(body)
+
+
+# An empty HTML block renders nothing visible and, after a blank line, ends any list or
+# paragraph, so the next body starts afresh. It defines no link reference label, so it
+# cannot redefine one the file already uses, and sanitize_block_text leaves it as is.
+_BODY_SEPARATOR = "<div></div>"
+
+
+def _body_lines(body: str, annotated: bool) -> list[str]:
+    """Lines ``_build_section`` writes below a heading for *body*."""
+    safe = sanitize_block_text(body)
+    closed = _close_open_fence(safe, _after_paragraph(safe, annotated))
+    lines = []
+    if annotated:
+        lines.append("*~1 tokens/session saved*")
+        if _needs_gap(closed):
+            lines.append("")
+    return [*lines, closed]
+
+
+def _render_body(body: str, annotated: bool) -> str:
+    """HTML of *body* written under a heading, as ``_build_section`` writes it."""
+    html: str = _MARKDOWN.render("\n".join(["### x", *_body_lines(body, annotated), ""]))
+    return html
+
+
+def _defines_reference(body: str) -> bool:
+    """True if *body* holds a link reference definition (fenced code aside)."""
+    return bool(_references(sanitize_block_text(body)))
+
+
+def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
+    """Join two bodies written under one heading so each renders as it does alone.
+
+    The joined body must render, below the heading and the savings line when
+    ``annotated``, as *first* below them followed by *second* below a heading of its
+    own: no list, paragraph or HTML block runs from one into the other. *first* has
+    its open code fence closed. When a blank line alone is not enough (two lists would
+    become one, an ordered list would renumber), an empty HTML block goes between
+    them. Returns None when neither keeps both bodies as they are (raw HTML such as
+    ``<pre>`` left open): they then stay apart.
+
+    A body that defines a link reference is never joined: the first definition of a
+    label wins across the whole file, and the merged section's new place in the
+    savings order could change which one that is for links in other sections.
+    """
+    if _defines_reference(first) or _defines_reference(second):
+        return None
+    above = _render_body(first, annotated)
+    below = _render_body(second, False)[len(_MARKDOWN.render("### x\n")) :]
+    safe = sanitize_block_text(first)
+    closing = _close_open_fence(safe, _after_paragraph(safe, annotated))[len(safe) :]
+    for gap, between in (("\n\n", ""), (f"\n\n{_BODY_SEPARATOR}\n\n", f"{_BODY_SEPARATOR}\n")):
+        joined = f"{first}{closing}{gap}{second}"
+        if _render_body(joined, annotated) == above + between + below:
+            return joined
+    return None
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
@@ -220,26 +309,30 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     """Build the marker-delimited section content from recommendations.
 
     A body that leaves raw HTML open (``<pre>``, ``<script>`` ... with no closing tag)
-    swallows the end marker, and the block could never be found again. Only the ``<``
-    that opens the HTML block holding the end marker is written as ``&lt;``, until the
-    section is found whole; code spans, fences and every other line stay as they are.
-    Escaping the opener can expose a code fence the HTML held, so that one body's fence
-    is balanced again, inside the body, so a later heading never becomes code.
+    swallows the end marker, and the block could never be found again; one closed by a
+    later body's tag swallows the headings between them. An HTML block holding the end
+    marker or a heading is closed at the end of the body that opens it (``</pre>`` ...),
+    so every line it held, a literal ``### `` line included, stays that body's text.
+    A block with no closing tag has its opening ``<`` written as ``&lt;`` instead, and
+    the code fence that can expose is balanced inside the body, so a later heading
+    never becomes code.
     A section that still is not found whole is returned unchanged, and
     ``_merge_into_file`` refuses to write it.
     """
     # Section names and bodies come from transcript-derived analysis (tool
     # output, error text, user messages): they must not close our markers.
     # The annotation line before a body is paragraph text; the heading is not.
+    safe = [sanitize_block_text(r.content) for r in recommendations]
     bodies = [
-        _close_open_fence(sanitize_block_text(r.content), r.estimated_tokens_saved > 0)
-        for r in recommendations
+        _close_open_fence(body, _after_paragraph(body, r.estimated_tokens_saved > 0))
+        for r, body in zip(recommendations, safe)
     ]
-    section, rows = _render_section(recommendations, bodies)
+    section, rows, heads = _render_section(recommendations, bodies)
     for _ in range(section.count("\n")):
-        if _find_managed_block(section) == (0, len(section)):
-            break
         last = len(_LINE.findall(section)) - 1  # the end marker line
+        # Raw HTML a body leaves open hides every line up to a closing tag, which a
+        # later body can supply: then the end marker shows but a heading does not.
+        covered = [*heads, last]
         opener = next(
             (
                 token.map[0]
@@ -247,7 +340,8 @@ def _build_section(recommendations: list[Recommendation]) -> str:
                 if token.type == "html_block"
                 and token.level == 0
                 and token.map is not None
-                and 0 < token.map[0] <= last < token.map[1]
+                and 0 < token.map[0]
+                and any(token.map[0] <= line < token.map[1] for line in covered)
             ),
             None,
         )
@@ -261,13 +355,68 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         line = 2 * (opener - rows[index])
         if line >= len(parts):
             break
-        # An HTML block starts with "<" after at most three spaces: that is its opener.
-        parts[line] = parts[line].replace("<", "&lt;", 1)
-        bodies[index] = _close_open_fence(
-            "".join(parts), recommendations[index].estimated_tokens_saved > 0
-        )
-        section, rows = _render_section(recommendations, bodies)
+        closer = _html_block_closer("".join(parts[line:]))
+        if closer is not None and not bodies[index].endswith(f"\n{closer}"):
+            # Close the block at the end of its own body: every line it held, a literal
+            # "### " line included, stays that body's text.
+            bodies[index] = f"{bodies[index]}\n{closer}"
+        else:
+            # An HTML block starts with "<" after at most three spaces: that is its opener.
+            parts[line] = parts[line].replace("<", "&lt;", 1)
+            escaped = "".join(parts)
+            after = _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
+            bodies[index] = _escape_headings(_close_open_fence(escaped, after), after, line // 2)
+        section, rows, heads = _render_section(recommendations, bodies)
     return section
+
+
+# CommonMark HTML blocks that run past blank lines, and the text that ends each one
+# (comments cannot occur: sanitize_block_text escapes them).
+_HTML_TAG_BLOCK = re.compile(r" {0,3}<(pre|script|style|textarea)(?=[ \t>\r\n]|$)", re.IGNORECASE)
+_HTML_BLOCK_CLOSERS = (
+    (re.compile(r" {0,3}<\?"), "?>"),
+    (re.compile(r" {0,3}<!\[CDATA\["), "]]>"),
+    (re.compile(r" {0,3}<![A-Za-z]"), ">"),
+)
+
+
+class _EndTags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.ends: list[str] = []
+
+    def handle_endtag(self, tag: str) -> None:
+        self.ends.append(tag)
+
+
+def _html_block_closer(block: str) -> str | None:
+    """The line that ends the raw HTML block *block* starts, or None if none does.
+
+    A closing tag counts only if an HTML reader also sees it close the block: after
+    an unfinished attribute such as ``<pre class="x`` it would read the closer, and
+    every rule after it, as attribute text."""
+    match = _HTML_TAG_BLOCK.match(block)
+    if match:
+        closer = f"</{match.group(1).lower()}>"
+        reader = _EndTags()
+        reader.feed(f"{block}\n{closer}")
+        reader.close()
+        return closer if reader.ends[-1:] == [match.group(1).lower()] else None
+    return next((closer for pattern, closer in _HTML_BLOCK_CLOSERS if pattern.match(block)), None)
+
+
+def _escape_headings(body: str, after_paragraph: bool, start: int) -> str:
+    """Write each line from line *start* of *body* that would start a saved rule as
+    ``\\### ``: CommonMark shows it as the same literal text, and it stays in this
+    body instead of splitting off as a rule of its own."""
+    lead = "x\n" if after_paragraph else "# x\n"
+    parts = re.split(r"(\r\n|\r|\n)", body)
+    for token in _MARKDOWN.parse(lead + body):
+        if token.type == "heading_open" and token.level == 0 and token.map is not None:
+            line = 2 * (token.map[0] - 1)
+            if line >= 2 * start and parts[line].startswith("### "):
+                parts[line] = "\\" + parts[line]
+    return "".join(parts)
 
 
 def _one_line(section: str) -> str:
@@ -280,8 +429,9 @@ def _one_line(section: str) -> str:
 
 def _render_section(
     recommendations: list[Recommendation], bodies: list[str]
-) -> tuple[str, list[int]]:
-    """Render the section; also return the line number each body starts on."""
+) -> tuple[str, list[int], list[int]]:
+    """Render the section; also return the line number each body and each heading
+    starts on."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
@@ -290,16 +440,20 @@ def _render_section(
         "",
     ]
     rows: list[int] = []
+    heads: list[int] = []
     for rec, body in zip(recommendations, bodies):
+        heads.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(f"### {sanitize_block_text(_one_line(rec.section))}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
+            if _needs_gap(body):
+                lines.append("")
         rows.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(body)
         lines.append("")
 
     lines.append(_MARKER_END)
-    return "\n".join(lines), rows
+    return "\n".join(lines), rows, heads
 
 
 # Matches the "*~N tokens/session saved*" annotation emitted by _build_section.
