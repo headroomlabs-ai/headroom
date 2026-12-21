@@ -143,27 +143,32 @@ def load_openai_encodings() -> dict[str, str]:
     ``models.json`` for the same name in any case; within one source, the later
     of two names differing only in case wins, as for a repeated JSON key.
     """
+    return load_tokenizer_settings()[0]
+
+
+def load_tokenizer_settings() -> tuple[dict[str, str], dict[str, str]]:
+    """The operator's ``(encodings, tokenizer files)``, reading each source once.
+
+    Encodings are ``openai.encodings`` (see :func:`load_openai_encodings`).
+    Tokenizer files are the top-level ``tokenizers`` object: model name or
+    prefix -> a ``tokenizer.json`` file or a model directory holding one (the
+    directory a serving engine such as NVIDIA Dynamo or vLLM loads), e.g.
+    ``{"tokenizers": {"prima/qwen3-coder": "/models/qwen3-coder"}}``. Both use
+    the same precedence, lowercased keys and warn-and-skip handling. Paths come
+    only from here, never from a request: a request's model name only selects
+    among these entries (:func:`configured_tokenizer_file`).
+    """
     encodings: dict[str, str] = {}
-
-    env_config = os.environ.get(_ENV_VAR, "")
-    if env_config:
-        encodings.update(
-            _encodings_from(_ENV_VAR, partial(_read_env_config, env_config), env_source=True)
-        )
-
-    try:
-        config_file = _models_config_file()
-    except Exception as e:
-        # Path.exists() raises PermissionError on Python 3.11/3.12.
-        logger.warning("Ignoring model encodings from models.json: %s", e)
-        config_file = None
-    if config_file is not None:
-        for model, encoding in _encodings_from(
-            str(config_file), partial(_read_json_file, config_file), env_source=False
-        ).items():
-            encodings.setdefault(model, encoding)
-
-    return encodings
+    files: dict[str, str] = {}
+    # Sources in precedence order: HEADROOM_MODEL_LIMITS wins over models.json.
+    for source, loaded, env_source in _config_sources():
+        for merged, raw in (
+            (encodings, _encodings_section(source, loaded, env_source)),
+            (files, _section(source, loaded, "tokenizers")),
+        ):
+            for name, value in _string_entries(source, raw).items():
+                merged.setdefault(name, value)
+    return encodings, files
 
 
 def configured_encoding(model: str, encodings: Mapping[str, str]) -> str | None:
@@ -184,28 +189,69 @@ def configured_encoding(model: str, encodings: Mapping[str, str]) -> str | None:
     return None
 
 
-def _encodings_from(source: str, read: Callable[[], Any], *, env_source: bool) -> dict[str, str]:
-    """The valid ``model -> encoding`` entries of one configuration source.
+def configured_tokenizer_file(model: str, files: Mapping[str, str]) -> str | None:
+    """The operator-configured tokenizer path for ``model``, if any.
 
-    ``env_source`` keeps the convention of :func:`load_openai_model_config`:
-    ``HEADROOM_MODEL_LIMITS`` may hold the OpenAI section at the top level,
-    ``models.json`` must nest it under ``"openai"``.
+    An exact (case-insensitive) name wins, then the longest key that ``model``
+    starts with, so ``llama-4-`` can cover every Llama 4 deployment while a
+    more specific entry still overrides it. ``files`` is the lowercased
+    mapping from :func:`load_tokenizer_settings`.
     """
+    lowered = model.lower()
+    if lowered in files:
+        return files[lowered]
+    for prefix in sorted(files, key=len, reverse=True):
+        if lowered.startswith(prefix):
+            return files[prefix]
+    return None
+
+
+def _config_sources() -> list[tuple[str, dict[str, Any], bool]]:
+    """``(source, parsed object, env_source)`` for each usable source, env first."""
+    sources: list[tuple[str, Callable[[], Any], bool]] = []
+    env_config = os.environ.get(_ENV_VAR, "")
+    if env_config:
+        sources.append((_ENV_VAR, partial(_read_env_config, env_config), True))
+    try:
+        config_file = _models_config_file()
+    except Exception as e:
+        # Path.exists() raises PermissionError on Python 3.11/3.12.
+        logger.warning("Ignoring tokenizer settings from models.json: %s", e)
+        config_file = None
+    if config_file is not None:
+        sources.append((str(config_file), partial(_read_json_file, config_file), False))
+
+    usable = []
+    for source, read, env_source in sources:
+        loaded = _read_config_object(source, read)
+        if loaded is not None:
+            usable.append((source, loaded, env_source))
+    return usable
+
+
+def _read_config_object(source: str, read: Callable[[], Any]) -> dict[str, Any] | None:
+    """One configuration source as a JSON object, or None (warned) if unusable."""
     try:
         loaded = read()
     except Exception as e:
         # Broad on purpose: besides ValueError/OSError, deeply nested JSON
         # raises RecursionError. Every model's counter depends on this read.
-        logger.warning("Ignoring model encodings from %s: %s", source, e)
-        return {}
+        logger.warning("Ignoring tokenizer settings from %s: %s", source, e)
+        return None
     if not isinstance(loaded, dict):
         logger.warning(
-            "Ignoring model encodings from %s: expected a JSON object, got %s",
+            "Ignoring tokenizer settings from %s: expected a JSON object, got %s",
             source,
             type(loaded).__name__,
         )
-        return {}
+        return None
+    return loaded
 
+
+def _encodings_section(source: str, loaded: dict[str, Any], env_source: bool) -> Any:
+    """``openai.encodings``; ``HEADROOM_MODEL_LIMITS`` may hold the OpenAI
+    section at the top level, ``models.json`` must nest it under ``"openai"``
+    (the convention of :func:`load_openai_model_config`)."""
     section = loaded.get("openai", loaded if env_source else {})
     if not isinstance(section, dict):
         logger.warning(
@@ -213,30 +259,42 @@ def _encodings_from(source: str, read: Callable[[], Any], *, env_source: bool) -
             source,
             type(section).__name__,
         )
-        return {}
-    raw = section.get("encodings", {})
+        return None
+    return _section(source, section, "encodings")
+
+
+def _section(source: str, parent: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """``parent[key]`` as an object (empty when absent), or None (warned) if it is not one."""
+    raw = parent.get(key, {})
     if not isinstance(raw, dict):
         logger.warning(
-            "Ignoring model encodings from %s: 'encodings' must be an object, got %s",
+            "Ignoring tokenizer settings from %s: '%s' must be an object, got %s",
             source,
+            key,
             type(raw).__name__,
         )
+        return None
+    return raw
+
+
+def _string_entries(source: str, raw: dict[str, Any] | None) -> dict[str, str]:
+    """The valid ``name -> non-empty string`` entries of one section, keys lowercased.
+
+    ``raw`` is None when the section was malformed (already warned). A blank
+    name is skipped too: as a ``tokenizers`` prefix it would match every model.
+    """
+    if raw is None:
         return {}
 
-    encodings = {
-        model.lower(): encoding
-        for model, encoding in raw.items()
-        if isinstance(encoding, str) and encoding.strip()
-    }
-    skipped = sorted(
-        model
-        for model, encoding in raw.items()
-        if not (isinstance(encoding, str) and encoding.strip())
-    )
+    def valid(name: str, value: Any) -> bool:
+        return bool(name.strip()) and isinstance(value, str) and bool(value.strip())
+
+    entries = {name.lower(): value for name, value in raw.items() if valid(name, value)}
+    skipped = sorted(repr(name) for name, value in raw.items() if not valid(name, value))
     if skipped:
         logger.warning(
-            "Ignoring model encodings from %s for %s: the encoding must be a non-empty string",
+            "Ignoring tokenizer settings from %s for %s: the value must be a non-empty string",
             source,
             ", ".join(skipped),
         )
-    return encodings
+    return entries

@@ -32,6 +32,7 @@ between native and view indices.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 from dataclasses import dataclass
@@ -111,9 +112,13 @@ class _ViewBuilder:
         # starts[i]: index of the first view message for native message i,
         # with one extra entry for the end of the view.
         self.starts: list[int] = []
+        # Native indexes of model messages, with or without view content.
+        self.models: list[int] = []
         self._pending: dict[str, list[str]] = {}
 
-    def begin_message(self) -> None:
+    def begin_message(self, model: bool) -> None:
+        if model:
+            self.models.append(len(self.starts))
         self.starts.append(len(self.messages))
 
     def text(
@@ -176,10 +181,11 @@ def _gemini_view(body: dict[str, Any], view: _ViewBuilder) -> None:
             if isinstance(part, dict) and not any(t in part for t in _THOUGHT_KEYS):
                 view.text("system", part.get("text"), (key, "parts", k, "text"))
     for i, content in enumerate(body["contents"]):
-        view.begin_message()
+        model = isinstance(content, dict) and content.get("role") == "model"
+        view.begin_message(model)
         if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
             continue
-        role = "assistant" if content.get("role") == "model" else "user"
+        role = "assistant" if model else "user"
         for k, part in enumerate(content["parts"]):
             if not isinstance(part, dict):
                 continue
@@ -216,8 +222,8 @@ def _converse_view(body: dict[str, Any], messages: list[Any], view: _ViewBuilder
         if isinstance(block, dict):
             view.text("system", block.get("text"), ("system", k, "text"))
     for i, message in enumerate(messages):
-        view.begin_message()
         role = "assistant" if message.get("role") == "assistant" else "user"
+        view.begin_message(role == "assistant")
         for j, block in enumerate(message["content"]):
             here: tuple[str | int, ...] = ("messages", i, "content", j)
             if isinstance(block.get("toolUse"), dict):
@@ -265,13 +271,34 @@ def attach_view(body: dict[str, Any]) -> bool:
     original = body.get("messages") if shape == CONVERSE else None
     view = _build_view(shape, body, original)
     body["messages"] = view.messages
-    body[VIEW_MARKER] = {"shape": shape, "messages": original, "starts": view.starts}
+    body[VIEW_MARKER] = {
+        "shape": shape,
+        "messages": original,
+        "starts": view.starts,
+        "models": view.models,
+    }
     return True
 
 
-def _starts(body: Any) -> list[int] | None:
+def _marker(body: Any) -> dict[str, Any]:
     marker = body.get(VIEW_MARKER) if isinstance(body, dict) else None
-    return marker.get("starts") if isinstance(marker, dict) else None
+    return marker if isinstance(marker, dict) else {}
+
+
+def _starts(body: Any) -> list[int] | None:
+    return _marker(body).get("starts")
+
+
+def view_breaks(body: Any) -> frozenset[int]:
+    """View offsets where a native model message ends the turn before it.
+
+    For :func:`headroom.cache.prefix_replay.tail_spans`: a model message with
+    no view content (an image-only Gemini reply) still ended a turn.
+    """
+    starts = _starts(body)
+    if starts is None:
+        return frozenset()
+    return frozenset(starts[i] for i in _marker(body).get("models", ()))
 
 
 def view_count(body: Any, native: int) -> int:
@@ -288,6 +315,25 @@ def view_recent(body: Any, native: int) -> int:
     if starts is None or native <= 0:
         return native
     return starts[-1] - starts[max(0, len(starts) - 1 - native)]
+
+
+def view_recent_at(body: Any, native: int, end: int) -> int:
+    """:func:`view_recent` for the request cut after view message *end*.
+
+    Prefix replay re-runs earlier turns on such cuts; each needs the window
+    the turn had when it was the latest. A turn ends before the first native
+    model message at view offset *end*, even at the end of the view: native
+    messages with no view content (image-only Gemini parts) share offsets,
+    so the view offset alone does not say which native message ended the
+    turn. With no model message there, a cut at the end of the view is the
+    current request, which ends after its last native message.
+    """
+    starts = _starts(body)
+    if starts is None or native <= 0:
+        return native
+    fallback = len(starts) - 1 if end >= starts[-1] else bisect.bisect_right(starts, end - 1)
+    boundary = next((i for i in _marker(body).get("models", ()) if starts[i] == end), fallback)
+    return end - starts[max(0, boundary - native)]
 
 
 def native_count(body: Any, view: int) -> int:

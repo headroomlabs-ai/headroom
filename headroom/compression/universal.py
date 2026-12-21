@@ -304,6 +304,8 @@ class UniversalCompressor:
         ccr_key = None
         if self.config.ccr_enabled:
             ccr_key = self._store_in_ccr(content, compressed)
+            if ccr_key is None:  # the store refused it: nothing may be cut
+                compressed, tokens_after = content, tokens_before
 
         return CompressionResult(
             compressed=compressed,
