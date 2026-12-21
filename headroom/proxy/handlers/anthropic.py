@@ -4219,6 +4219,9 @@ class AnthropicHandlerMixin:
                 f"anthropic:{_savings_key}" if isinstance(_savings_key, str) else None
             )
             _conversation_lineage: TurnLineage | None = None
+            # (proactive expansion tokens, matured Read removals) for the
+            # lineage, set only when the recount below completes.
+            _lineage_inputs: tuple[int, tuple[tuple[str, int], ...]] | None = None
             try:
                 _orig_snapshot = original_client_messages  # noqa: F821 (bound at request start)
                 # Off the event loop (#2810): both passes are CPU-bound real BPE
@@ -4281,18 +4284,11 @@ class AnthropicHandlerMixin:
                     # Proactive expansion text is sent this turn only and the
                     # tracker strips it, so it is added back (before clamping):
                     # a lower baseline would make the next turn count the same
-                    # removal as new again.
-                    _conversation_lineage = TurnLineage(
-                        *_savings_turn,
-                        total=max(
-                            0,
-                            original_tokens
-                            - optimized_tokens
-                            + self._proactive_expansion_tokens(
-                                optimized_messages, tokenizer.count_text
-                            ),
-                        ),
-                        matured=_matured,
+                    # removal as new again. The lineage itself is built after
+                    # the steering charge below.
+                    _lineage_inputs = (
+                        self._proactive_expansion_tokens(optimized_messages, tokenizer.count_text),
+                        _matured,
                     )
             except Exception:
                 logger.debug("consistency token re-count skipped", exc_info=True)
@@ -4376,6 +4372,21 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] OutputShaper(L{_level}/{_src}): "
                                 f"{shape_result.labels}"
                             )
+
+            # The lineage total is the signed difference after the steering
+            # charge, the same net the request books, with proactive expansion
+            # added back before clamping. Measured before steering, a turn
+            # whose steering block grew or shrank against its parent's (a live
+            # verbosity change), or one that only recovers an offset at a fixed
+            # level, priced the steering difference as new input (#5069).
+            # Request totals above are unchanged.
+            if _lineage_inputs is not None and _savings_turn is not None:
+                _expansion_tokens, _lineage_matured = _lineage_inputs
+                _conversation_lineage = TurnLineage(
+                    *_savings_turn,
+                    total=max(0, original_tokens - optimized_tokens + _expansion_tokens),
+                    matured=_lineage_matured,
+                )
 
             # Params stage: the last chance to change what the model WRITES.
             # Emitted here, after every message mutation and after the built-in

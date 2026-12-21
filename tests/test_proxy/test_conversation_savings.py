@@ -1499,3 +1499,57 @@ def test_a_parent_measured_figure_never_exceeds_the_request_total() -> None:
     ledger = ConversationSavings()
 
     assert ledger.novel_from_parent("a", TurnLineage(1, None, 900), limit=250, otherwise=0) == 250
+
+
+@pytest.mark.parametrize(
+    ("removed", "steering", "fresh"),
+    [
+        # The steering block grows as much as the removal: no new saving.
+        ((600, 630), (80, 110), [520, 0]),
+        ((545, 635), (25, 115), [520, 0]),
+        # Same removal, smaller block: the 90 tokens the block shrank are new.
+        ((635, 635), (115, 25), [520, 90]),
+    ],
+)
+def test_a_live_verbosity_change_is_priced_from_the_post_steering_totals(
+    removed: tuple[int, int], steering: tuple[int, int], fresh: list[int]
+) -> None:
+    """The handler passes the lineage the net a request books, after the
+    steering charge, so a change of steering level between parent and child
+    moves the fresh share exactly as much as it moves the booked total."""
+    ledger = ConversationSavings()
+    booked = [r - s for r, s in zip(removed, steering, strict=True)]
+
+    got = [
+        ledger.novel_from_parent(
+            "lineage",
+            TurnLineage(turn, parent, booked[turn - 1]),
+            limit=booked[turn - 1],
+            otherwise=0,
+        )
+        for turn, parent in ((1, None), (2, 1))
+    ]
+
+    assert got == fresh
+
+
+def test_a_fixed_level_offset_recovery_is_priced_from_the_post_steering_totals() -> None:
+    """Level 3 throughout (115 steering tokens), a 600-token matured Read on
+    three linked turns, 350 temporary tool tokens on the middle one. Bookings
+    are 485, 135 and 485; only the first is new input."""
+    ledger = ConversationSavings()
+    matured = (("read", 600),)
+    booked = [600 - 115, 600 - 350 - 115, 600 - 115]
+
+    got = [
+        ledger.novel_from_parent(
+            "lineage",
+            TurnLineage(turn, parent, booked[turn - 1], matured),
+            limit=booked[turn - 1],
+            otherwise=0,
+        )
+        for turn, parent in ((1, None), (2, 1), (3, 2))
+    ]
+
+    assert booked == [485, 135, 485]
+    assert got == [485, 0, 0]

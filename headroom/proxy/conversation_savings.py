@@ -173,9 +173,10 @@ class TurnLineage:
     """Where one request sits in its conversation, for ``novel_from_parent``.
 
     ``total`` is the removal the lineage's replayed prefix holds as of this
-    request, including what proactive expansion text (sent once, never kept)
-    offsets on the wire. ``matured`` lists ``(read_id, tokens)`` for the
-    matured Reads in it.
+    request: the request's net saving after every charge it books, the
+    verbosity steering block included, plus what proactive expansion text
+    (sent once, never kept) offsets on the wire. ``matured`` lists
+    ``(read_id, tokens)`` for the matured Reads in it.
     """
 
     turn: int

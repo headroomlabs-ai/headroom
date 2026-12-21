@@ -961,3 +961,164 @@ def test_a_matured_read_recovering_from_an_offset_is_not_new_input(monkeypatch):
     booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
     assert booked[matured] == full, booked
     assert booked[matured + 1 :] == [0, 0, 0], f"counted the Read as new again: {booked}"
+
+
+def _steer_at(monkeypatch, levels: list[int]) -> list[int]:
+    """Turn on the output shaper and steer request ``n`` at ``levels[n]``
+    (the last level repeats). Returns the steering-block token count each
+    request actually sent, so a test can see the block changed."""
+    from headroom.proxy import output_shaper
+    from headroom.proxy.output_verbosity_policy import steering_text
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    tokenizer = get_tokenizer(MODEL)
+    sent: list[int] = []
+    real_shape = output_shaper.shape_request
+
+    def _level(_settings):
+        return levels[min(len(sent), len(levels) - 1)], "test"
+
+    def _shape(body, settings, level_override=None):
+        result = real_shape(body, settings, level_override=level_override)
+        sent.append(
+            tokenizer.count_text(steering_text(level_override) or "") if result.changed else 0
+        )
+        return result
+
+    monkeypatch.setattr(output_shaper, "resolve_verbosity_level", _level)
+    monkeypatch.setattr(output_shaper, "shape_request", _shape)
+    return sent
+
+
+@pytest.mark.parametrize("levels", [[1, 3], [3, 1]])
+def test_a_live_verbosity_change_moves_new_input_with_the_booked_total(monkeypatch, levels):
+    """A child turn whose steering block grew or shrank against its parent's.
+
+    Each request books its removal net of the steering block it sent. The part
+    priced as new input is the growth of that net over the parent, not of the
+    removal before steering: a block that grew as much as the removal leaves
+    nothing new, and one that shrank makes the difference new (#5069).
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+    sent = _steer_at(monkeypatch, levels)
+
+    config = ProxyConfig(
+        optimize=True,
+        disable_kompress=True,
+        read_maturation=False,
+        mode="token",
+        cache_enabled=True,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    _drive_session(
+        config,
+        n_turns=2,
+        session_id=f"steering-change-{levels[0]}-{levels[1]}",
+        saved_out=saved,
+        convo=_busy_convo,
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    assert len(sent) == 2 and sent[0] != sent[1] and min(sent) > 0, ("setup", sent)
+    assert saved[0] > 0, ("setup: nothing compressed", saved)
+    # Request totals are each request's own net saving.
+    assert [totals[0], totals[1] - totals[0]] == saved, (saved, totals)
+    removed = [s + t for s, t in zip(saved, sent, strict=True)]
+    assert removed[1] > removed[0], ("setup: the child must remove more", removed)
+    booked = [novel[0], novel[1] - novel[0]]
+    assert booked == [saved[0], max(0, saved[1] - saved[0])], (
+        f"new input followed the pre-steering removal {removed}, "
+        f"not the booked totals {saved}: {booked}"
+    )
+
+
+def test_a_fixed_level_offset_recovery_is_not_new_input(monkeypatch):
+    """``test_a_matured_read_recovering_from_an_offset_is_not_new_input`` with
+    the steering block sent at level 3 on every turn.
+
+    Every request books its removal net of the block. The turn that only
+    recovers the offset must not price the block's tokens as new input: the
+    lineage total is the same net the request books (#5069).
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy import turn_hooks
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+    sent = _steer_at(monkeypatch, [3])
+    offset_turn = 3
+    added: list[int] = []
+
+    class _TemporaryTool:
+        name = "temporary-tool"
+        turn = 0
+
+        def on_request(self, ctx):
+            if self.turn == offset_turn:
+                tools = [
+                    *ctx.tools,
+                    {
+                        "name": "note",
+                        "description": "temporary note " * 1500,
+                        "input_schema": {"type": "object"},
+                    },
+                ]
+                added.append(ctx.count_tools(tools) - ctx.count_tools(ctx.tools))
+                ctx.tools = tools
+            self.turn += 1
+
+    monkeypatch.setattr(turn_hooks, "_hooks", [_TemporaryTool()])
+    config = ProxyConfig(
+        optimize=True,
+        disable_kompress=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=True,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=6,
+        session_id="steering-offset-recovery-1",
+        saved_out=saved,
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    assert len(set(sent)) == 1 and sent[0] > 0, ("setup: steering not sent", sent)
+    matured = _first_matured_turn(forwarded)
+    assert matured == offset_turn - 1, ("setup", matured, saved)
+    full = saved[matured]
+    assert added and 0 < added[0] < full, ("setup: partial offset", added, full)
+    # Request totals are unchanged: the wire removal net of the block, less the
+    # temporary tool on the offset turn.
+    assert saved[matured:] == [full, full - added[0], full, full], saved
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
+    assert booked[matured] == full, booked
+    assert booked[matured + 1 :] == [0, 0, 0], (
+        f"the offset recovery priced the steering block as new input: {booked}"
+    )
