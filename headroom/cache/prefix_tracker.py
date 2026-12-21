@@ -1376,6 +1376,10 @@ class PrefixCacheTracker:
         # turn's key and not the last sibling's. Hashes only (a few hundred
         # bytes per turn), so it is left out of the memory-budget estimate.
         self._turn_fingerprints: dict[int, RequestKeyFingerprint | None] = {}
+        # When each kept turn's response arrived, so a lineage split off an
+        # older turn measures idle time from that turn (not persisted; a
+        # restored tracker falls back to _last_activity).
+        self._turn_activity: dict[int, float] = {}
         # Identity of this conversation lineage for savings accounting (see
         # ``headroom.proxy.conversation_savings``). Random per tracker, so a
         # restored or re-created tracker counts its transcript once more
@@ -1550,6 +1554,7 @@ class PrefixCacheTracker:
                     state = tuple(mutable_state)
                 self._turn_states[resolved[1]] = state
                 self._turn_fingerprints[resolved[1]] = self._last_key_fingerprint
+                self._turn_activity[resolved[1]] = time.time()
             # The request has its response; later reads see the current state.
             _resolved_turn.set((self, resolved[1], None))
 
@@ -1572,6 +1577,29 @@ class PrefixCacheTracker:
                 self.reasoning_drop_upto,
             ) = state
             self._last_key_fingerprint = self._turn_fingerprints.get(turn)
+
+    def _predecessor_state(
+        self, turn: int | None
+    ) -> tuple[int, list[dict[str, Any]], RequestKeyFingerprint | None, float]:
+        """(cached tokens, forwarded messages, fingerprint, last activity) of ``turn``.
+
+        The live state when ``turn`` has no recorded response (still in
+        flight, or recorded before turn tracking).
+        """
+        state = self._turn_states.get(turn) if turn is not None else None
+        if state is None:
+            return (
+                self._cached_token_count,
+                self._last_forwarded_messages,
+                self._last_key_fingerprint,
+                self._last_activity,
+            )
+        return (
+            state[1],
+            state[4],
+            self._turn_fingerprints.get(turn),  # type: ignore[arg-type]
+            self._turn_activity.get(turn, self._last_activity),  # type: ignore[arg-type]
+        )
 
     def _request_key_fingerprint(self) -> RequestKeyFingerprint | None:
         """The cache-key fingerprint of the turn this request resumed."""
@@ -2421,7 +2449,7 @@ class SessionTrackerStore:
                 ):
                     best_key = tail_candidates[0][1]
 
-        split_from: PrefixCacheTracker | None = None
+        split_from: tuple[PrefixCacheTracker, int | None] | None = None
         if best_key is None:
             # The conversation continues a lineage whose cache key differs:
             # the non-message key (tools, model, thinking), or the system
@@ -2435,9 +2463,20 @@ class SessionTrackerStore:
             # queries that share an opening are not linked, and neither is a
             # shorter, older branch. Only lineages of this session id are
             # searched: without x-headroom-session-id the id hashes model +
-            # system, so a change there starts a new session.
+            # system, so a change there starts a new session. Older retained
+            # turns are searched too: after a fork (a progress summary) became
+            # a lineage's latest snapshot, the main conversation extends the
+            # turn before it.
             history_only = _without_leading_system(snap)
-            for key, chain in by_length:
+            retained: list[tuple[str, list[Any], int | None]] = []
+            for key, latest in by_length:
+                kept = self._lineage_history.get(key)
+                if kept:
+                    retained.extend((key, chain, turn) for chain, turn in kept)
+                else:
+                    retained.append((key, latest, None))
+            retained.sort(key=lambda item: len(item[1]), reverse=True)
+            for key, chain, turn in retained:
                 previous = _without_leading_system(chain)
                 if _classify_history_canonical(history_only, previous).kind not in (
                     RELATION_EXACT,
@@ -2448,7 +2487,7 @@ class SessionTrackerStore:
                 if isinstance(candidate, PrefixCacheTracker) and _appends_reply(
                     history_only, previous
                 ):
-                    split_from = candidate
+                    split_from = (candidate, turn)
                 break
             cap = self._default_config.max_lineages_per_session
             if len(family) >= cap:
@@ -2492,12 +2531,7 @@ class SessionTrackerStore:
             if split_from is not None and tracker._turn_number == 0:
                 # Shared, not copied: the predecessor replaces its lists on
                 # update and never mutates them in place.
-                tracker._split_predecessor = (
-                    split_from._cached_token_count,
-                    split_from._last_forwarded_messages,
-                    split_from._last_key_fingerprint,
-                    split_from._last_activity,
-                )
+                tracker._split_predecessor = split_from[0]._predecessor_state(split_from[1])
             tracker._resume_turn(best_turn if best_turn is not None else latest_turn(best_key))
             turn = next(self._turn_counter)
             history = self._lineage_history.setdefault(best_key, deque(maxlen=_LINEAGE_HISTORY))
@@ -2515,6 +2549,7 @@ class SessionTrackerStore:
             tracker._turn_fingerprints = {
                 t: f for t, f in tracker._turn_fingerprints.items() if t in live
             }
+            tracker._turn_activity = {t: a for t, a in tracker._turn_activity.items() if t in live}
             _resolved_turn.set((tracker, turn, tracker._turn_state()))
             _resolved_key_fingerprint.set((tracker, turn, tracker._last_key_fingerprint))
         return tracker

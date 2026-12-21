@@ -7,6 +7,7 @@ The provider keys its prompt cache per model on tools -> system -> messages;
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 
 import pytest
@@ -266,10 +267,45 @@ class TestCauses:
         cause = _diagnose(prev, _body())
         assert cause.cause == "ttl_downgraded"
         assert cause.segment == "ttl"
-        assert cause.detail == "ttl:1h->5m"
+        assert cause.detail == "ttl:system[1]:1h->5m"
         # The bytes did not change: a downgrade explains the miss without
         # being a prefix change.
         assert cause.prefix_changed is False
+
+    def test_one_checkpoint_downgraded_under_a_longer_one(self):
+        """Each checkpoint's TTL is compared, not only the longest one."""
+
+        def body(first_ttl: str) -> dict:
+            b = _body()
+            b["system"][1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+            b["messages"][0] = {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "hello",
+                        "cache_control": {"type": "ephemeral", "ttl": first_ttl},
+                    }
+                ],
+            }
+            b["messages"][1]["content"][0]["cache_control"] = {"type": "ephemeral", "ttl": "5m"}
+            return b
+
+        prev, cur = body("1h"), body("5m")
+        assert _fp(prev).max_ttl() == _fp(cur).max_ttl() == "1h"
+        cause = _diagnose(prev, cur)
+        assert cause.cause == "ttl_downgraded"
+        assert cause.segment == "ttl"
+        assert cause.detail == "ttl:msg[0].block[0]:1h->5m"
+        assert cause.prefix_changed is False
+        # The same answer from the raw lists the tracker passes.
+        raw = diagnose(
+            RequestKeyFingerprint.from_request(prev),
+            RequestKeyFingerprint.from_request(cur),
+            previous_messages=prev["messages"],
+            current_messages=cur["messages"],
+        )
+        assert (raw.cause, raw.detail) == (cause.cause, cause.detail)
 
     def test_ttl_upgrade_is_not_reported(self):
         cur = _body()
@@ -486,6 +522,51 @@ class TestDiagnoseInputs:
         cause = diagnose(None, None, previous_messages=prev_messages, current_messages=cur_messages)
         assert cause.cause == "message_rewritten"
         assert cause.detail == "msg[0]/user:block[0].text"
+
+    def test_earlier_segment_cause_skips_message_hashing(self, monkeypatch: pytest.MonkeyPatch):
+        """A changed tool explains the miss before any message is hashed."""
+        import headroom.cache.miss_forensics as mf
+
+        image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "A" * 1_000_000},
+        }
+        messages = _body()["messages"] + [{"role": "user", "content": [image]}]
+        prev = RequestKeyFingerprint.from_request(_body())
+        cur = RequestKeyFingerprint.from_request(_body(tools=[_tool("Read"), _tool("Bash")]))
+        hashed: list[object] = []
+        real = mf._short_hash
+        monkeypatch.setattr(mf, "_short_hash", lambda v: hashed.append(v) or real(v))
+        cause = diagnose(
+            prev,
+            cur,
+            previous_messages=messages,
+            current_messages=[*messages, {"role": "user", "content": "next"}],
+        )
+        assert cause.segment == "tools"
+        assert hashed == []
+
+    def test_raw_messages_hash_only_the_first_difference(self, monkeypatch: pytest.MonkeyPatch):
+        import headroom.cache.miss_forensics as mf
+
+        prev_messages = _body()["messages"]
+        cur_messages = _body()["messages"]
+        cur_messages[2]["content"][0]["text"] = "changed"
+        hashed: list[object] = []
+        real = mf._short_hash
+        monkeypatch.setattr(mf, "_short_hash", lambda v: hashed.append(v) or real(v))
+        cause = diagnose(None, None, previous_messages=prev_messages, current_messages=cur_messages)
+        digested = len(hashed)
+        assert cause.cause == "message_rewritten"
+        assert (
+            cause.detail
+            == diagnose(
+                RequestKeyFingerprint(messages=digest_messages(prev_messages)),
+                RequestKeyFingerprint(messages=digest_messages(cur_messages)),
+            ).detail
+        )
+        # Only msg[2] of each list was digested.
+        assert 0 < digested <= 2 * (len(cur_messages[2]["content"]) + 1)
 
     def test_unkeyed_previous_skips_non_message_segments(self):
         # A tracker restored without a fingerprint cannot blame the tools.
@@ -758,6 +839,52 @@ class TestLineageSplit:
             key_fingerprint=RequestKeyFingerprint.from_request(cur),
         )
         assert tracker._split_predecessor is None
+
+    def test_tools_change_after_a_progress_summary_is_attributed(self):
+        """A completed fork (progress summary) does not hide the main turn's cache.
+
+        Claude Code's progress summary resends the history with a prompt added
+        to the last user message and becomes the lineage's latest snapshot.
+        The next main turn extends the turn before it; when its tools changed,
+        the miss is diagnosed against that main turn, not the summary.
+        """
+        store = SessionTrackerStore()
+        main = _body()
+        first = self._turn(store, main, cached=3200)
+
+        summary = copy.deepcopy(main)
+        summary["messages"][-1]["content"].append(
+            {"type": "text", "text": "Summarize your progress so far."}
+        )
+        assert self._turn(store, summary, cached=3350) is first
+
+        cur = copy.deepcopy(main)
+        cur["messages"].append({"role": "assistant", "content": "ok"})
+        cur["messages"].append({"role": "user", "content": "more"})
+        cur["tools"].append(_tool("Bash"))
+        ctx = contextvars.Context()
+        tracker = ctx.run(
+            store.resolve_tracker,
+            "sid",
+            "anthropic",
+            messages=cur["messages"],
+            cache_affinity=self._affinity(cur),
+        )
+        assert tracker is not first
+
+        miss = ctx.run(
+            tracker.classify_cache_miss,
+            0,
+            cur["messages"],
+            key_fingerprint=RequestKeyFingerprint.from_request(cur),
+            cache_write_tokens=3300,
+        )
+        assert miss.is_miss is True
+        assert miss.reason == MISS_PREFIX_CHANGE
+        # The main turn's cached prefix, not the summary's.
+        assert miss.expected_cached_tokens == 3200
+        assert miss.cause == "tools_added"
+        assert miss.cause_detail == "tool:Bash"
 
     def test_system_change_under_one_session_id_is_attributed(self):
         # The Anthropic handler resolves lineages on the system prompt as a

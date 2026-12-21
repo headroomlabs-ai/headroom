@@ -29,6 +29,7 @@ import hashlib
 import re
 import uuid as _uuid
 from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -201,6 +202,9 @@ class MessageDigest:
     role: str
     blocks: tuple[tuple[str, str], ...]
     ttl: str | None = None
+    #: ``(where, ttl)`` for each ``cache_control`` marker: ``""`` for the
+    #: message's own, ``block[i]`` for one on its i-th content block.
+    checkpoints: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -328,34 +332,75 @@ def digest_thinking(thinking: Any) -> ThinkingDigest:
     )
 
 
+def _message_ttl(raw: dict[str, Any]) -> str | None:
+    """The TTL of the message's own marker, else of its first marked block."""
+    ttl = _cache_control_ttl(raw)
+    if isinstance(raw.get("content"), list):
+        for block in raw["content"]:
+            ttl = ttl or _cache_control_ttl(block)
+    return ttl
+
+
+def _message_checkpoints(raw: Any) -> tuple[tuple[str, str], ...]:
+    """Every ``cache_control`` marker on a message and its blocks, in order."""
+    if not isinstance(raw, dict):
+        return ()
+    out: list[tuple[str, str]] = []
+    own = _cache_control_ttl(raw)
+    if own:
+        out.append(("", own))
+    content = raw.get("content")
+    if isinstance(content, list):
+        for index, block in enumerate(content):
+            ttl = _cache_control_ttl(block)
+            if ttl:
+                out.append((f"block[{index}]", ttl))
+    return tuple(out)
+
+
+def _digest_message(raw: Any) -> MessageDigest:
+    if not isinstance(raw, dict):
+        return MessageDigest("?", (("?", _short_hash(raw)),))
+    canonical = _canonicalize_for_prefix_compare(raw)
+    role = str(canonical.get("role", "?"))
+    content = canonical.get("content")
+    blocks: list[tuple[str, str]] = []
+    if isinstance(content, list):
+        for block in content:
+            kind = str(block.get("type", "?")) if isinstance(block, dict) else "?"
+            blocks.append((kind, _short_hash(block)))
+    elif content is not None:
+        blocks.append(("?", _short_hash(content)))
+    extra = {k: v for k, v in canonical.items() if k not in ("role", "content")}
+    if extra:
+        blocks.append(("fields", _short_hash(extra)))
+    return MessageDigest(role, tuple(blocks), _message_ttl(raw), _message_checkpoints(raw))
+
+
 def digest_messages(messages: Any) -> tuple[MessageDigest, ...]:
     """Digest a message list on its canonical form (annotations ignored)."""
     if not isinstance(messages, list):
         return ()
-    out: list[MessageDigest] = []
-    for raw in messages:
-        if not isinstance(raw, dict):
-            out.append(MessageDigest("?", (("?", _short_hash(raw)),)))
-            continue
-        ttl = _cache_control_ttl(raw)
-        if isinstance(raw.get("content"), list):
-            for block in raw["content"]:
-                ttl = ttl or _cache_control_ttl(block)
-        canonical = _canonicalize_for_prefix_compare(raw)
-        role = str(canonical.get("role", "?"))
-        content = canonical.get("content")
-        blocks: list[tuple[str, str]] = []
-        if isinstance(content, list):
-            for block in content:
-                kind = str(block.get("type", "?")) if isinstance(block, dict) else "?"
-                blocks.append((kind, _short_hash(block)))
-        elif content is not None:
-            blocks.append(("?", _short_hash(content)))
-        extra = {k: v for k, v in canonical.items() if k not in ("role", "content")}
-        if extra:
-            blocks.append(("fields", _short_hash(extra)))
-        out.append(MessageDigest(role, tuple(blocks), ttl))
-    return tuple(out)
+    return tuple(_digest_message(raw) for raw in messages)
+
+
+def _longest_ttl(ttls: Iterable[str | None]) -> str | None:
+    present: list[str] = [t for t in ttls if t]
+    if not present:
+        return None
+    longest: str = max(present, key=lambda t: _TTL_RANK.get(t, 0))
+    return longest
+
+
+def _message_checkpoint_ttls(
+    per_message: Any,
+) -> list[tuple[str, str]]:
+    """``(msg[k][.block[i]], ttl)`` from an iterable of per-message checkpoints."""
+    out: list[tuple[str, str]] = []
+    for index, checkpoints in enumerate(per_message):
+        for where, ttl in checkpoints:
+            out.append((f"msg[{index}].{where}" if where else f"msg[{index}]", ttl))
+    return out
 
 
 @dataclass(frozen=True)
@@ -436,9 +481,36 @@ class RequestKeyFingerprint:
         ttls = [d.ttl for d in self.system if d.ttl] + [d.ttl for d in self.tools if d.ttl]
         if self.messages:
             ttls.extend(d.ttl for d in self.messages if d.ttl)
-        if not ttls:
-            return None
-        return max(ttls, key=lambda t: _TTL_RANK.get(t, 0))
+        return _longest_ttl(ttls)
+
+    def _max_ttl_with(self, messages: list[Any] | None) -> str | None:
+        """``max_ttl`` with ``messages`` (when given) as the message segment."""
+        if messages is None:
+            return self.max_ttl()
+        return _longest_ttl(
+            [replace(self, messages=None).max_ttl()]
+            + [_message_ttl(raw) for raw in messages if isinstance(raw, dict)]
+        )
+
+    def _checkpoint_ttls(self, messages: list[Any] | None) -> dict[str, str]:
+        """Each ``cache_control`` checkpoint's TTL, keyed by where it sits.
+
+        ``messages`` (when given) supplies the message segment from the raw
+        list, reading only the markers.
+        """
+        out: dict[str, str] = {}
+        for index, block in enumerate(self.system):
+            if block.ttl:
+                out[f"system[{index}]"] = block.ttl
+        for tool in self.tools:
+            if tool.ttl:
+                out[f"tool:{tool.name}"] = tool.ttl
+        if messages is not None:
+            per_message: Any = (_message_checkpoints(raw) for raw in messages)
+        else:
+            per_message = (d.checkpoints for d in self.messages or ())
+        out.update(_message_checkpoint_ttls(per_message))
+        return out
 
 
 @dataclass
@@ -581,31 +653,74 @@ def _diff_speed(prev: str, cur: str) -> tuple[str, str] | None:
     return "speed_changed", f"speed:{prev}->{cur}"
 
 
+def _diff_message_pair(index: int, p: MessageDigest, c: MessageDigest) -> tuple[str, str] | None:
+    if p.role == c.role and p.blocks == c.blocks:
+        return None
+    if p.role != c.role:
+        return "message_rewritten", f"msg[{index}]:role:{p.role}->{c.role}"
+    where = f"msg[{index}]/{c.role}"
+    if len(p.blocks) != len(c.blocks):
+        return "message_rewritten", f"{where}:blocks:{len(p.blocks)}->{len(c.blocks)}"
+    for b, (pb, cb) in enumerate(zip(p.blocks, c.blocks, strict=True)):
+        if pb != cb:
+            return "message_rewritten", f"{where}:block[{b}].{cb[0]}"
+    return None
+
+
 def _diff_messages(
     prev: tuple[MessageDigest, ...], cur: tuple[MessageDigest, ...]
 ) -> tuple[str, str] | None:
     if len(cur) < len(prev):
         return "history_shortened", f"msgs:{len(prev)}->{len(cur)}"
     for index, (p, c) in enumerate(zip(prev, cur, strict=False)):
-        if p.role == c.role and p.blocks == c.blocks:
-            continue
-        if p.role != c.role:
-            return "message_rewritten", f"msg[{index}]:role:{p.role}->{c.role}"
-        where = f"msg[{index}]/{c.role}"
-        if len(p.blocks) != len(c.blocks):
-            return "message_rewritten", f"{where}:blocks:{len(p.blocks)}->{len(c.blocks)}"
-        for b, (pb, cb) in enumerate(zip(p.blocks, c.blocks, strict=True)):
-            if pb != cb:
-                return "message_rewritten", f"{where}:block[{b}].{cb[0]}"
+        found = _diff_message_pair(index, p, c)
+        if found is not None:
+            return found
     return None
 
 
-def _diff_ttl(prev: RequestKeyFingerprint, cur: RequestKeyFingerprint) -> tuple[str, str] | None:
-    before, after = prev.max_ttl(), cur.max_ttl()
-    if before is None or after is None:
+def _diff_raw_messages(prev: list[Any], cur: list[Any]) -> tuple[str, str] | None:
+    """``_diff_messages`` on raw lists, hashing only the first differing message.
+
+    Equal messages are skipped by comparing them as objects, a memory compare
+    rather than serialising and hashing every block (base64 images included)
+    of both histories.
+    """
+    if len(cur) < len(prev):
+        return "history_shortened", f"msgs:{len(prev)}->{len(cur)}"
+    for index, (p, c) in enumerate(zip(prev, cur, strict=False)):
+        if p is c or p == c:
+            continue
+        if _canonicalize_for_prefix_compare(p) == _canonicalize_for_prefix_compare(c):
+            continue
+        found = _diff_message_pair(index, _digest_message(p), _digest_message(c))
+        if found is not None:
+            return found
+    return None
+
+
+def _diff_ttl(
+    before: dict[str, str],
+    after: dict[str, str],
+    before_max: str | None,
+    after_max: str | None,
+) -> tuple[str, str] | None:
+    """A checkpoint that now asks for a shorter TTL than it did last turn.
+
+    Checkpoints are matched by position (``system[i]``, ``tool:<name>``,
+    ``msg[k]``, ``msg[k].block[i]``), so one marker moved from 1h to 5m is
+    found even when another still asks for 1h. A breakpoint that moved to a
+    new position falls back to comparing the longest TTL either request
+    asked for.
+    """
+    for where, ttl in after.items():
+        was = before.get(where)
+        if was is not None and _TTL_RANK.get(ttl, 0) < _TTL_RANK.get(was, 0):
+            return "ttl_downgraded", f"ttl:{where}:{was}->{ttl}"
+    if before_max is None or after_max is None:
         return None
-    if _TTL_RANK.get(after, 0) < _TTL_RANK.get(before, 0):
-        return "ttl_downgraded", f"ttl:{before}->{after}"
+    if _TTL_RANK.get(after_max, 0) < _TTL_RANK.get(before_max, 0):
+        return "ttl_downgraded", f"ttl:{before_max}->{after_max}"
     return None
 
 
@@ -637,42 +752,68 @@ def diagnose(
     own rate; otherwise all of it is priced at the longest TTL the request
     asked for.
     """
+    # Raw lists are read lazily: messages are compared only when no earlier
+    # segment explains the miss, and only up to the first one that differs.
     if previous_messages is not None:
-        prev = (prev or RequestKeyFingerprint()).with_messages(previous_messages)
+        prev = prev or RequestKeyFingerprint()
     if current_messages is not None:
-        cur = (cur or RequestKeyFingerprint()).with_messages(current_messages)
+        cur = cur or RequestKeyFingerprint()
 
     found: tuple[str, str] | None = None
     segment: str | None = None
     if prev is not None and cur is not None:
-        keyed = prev.keyed and cur.keyed
-        checks: list[tuple[str, tuple[str, str] | None]] = []
+        p, c = prev, cur
+
+        def diff_messages() -> tuple[str, str] | None:
+            if previous_messages is not None and current_messages is not None:
+                return _diff_raw_messages(previous_messages, current_messages)
+            before = (
+                digest_messages(previous_messages) if previous_messages is not None else p.messages
+            )
+            after = (
+                digest_messages(current_messages) if current_messages is not None else c.messages
+            )
+            return _diff_messages(before or (), after or ())
+
+        def diff_ttl() -> tuple[str, str] | None:
+            return _diff_ttl(
+                p._checkpoint_ttls(previous_messages),
+                c._checkpoint_ttls(current_messages),
+                p._max_ttl_with(previous_messages),
+                c._max_ttl_with(current_messages),
+            )
+
+        keyed = p.keyed and c.keyed
+        checks: list[tuple[str, Callable[[], tuple[str, str] | None]]] = []
         if keyed:
-            if prev.model != cur.model and prev.model is not None and cur.model is not None:
-                checks.append(("model", ("model_changed", f"model:{prev.model}->{cur.model}")))
-            deferred_keyed = cur.deferred_tools_keyed
+            if p.model != c.model and p.model is not None and c.model is not None:
+                checks.append(("model", lambda: ("model_changed", f"model:{p.model}->{c.model}")))
+            deferred_keyed = c.deferred_tools_keyed
             checks.append(
-                ("tools", _diff_tools(prev.tools, cur.tools, deferred_keyed=deferred_keyed))
+                ("tools", lambda: _diff_tools(p.tools, c.tools, deferred_keyed=deferred_keyed))
             )
             # Speed keeps the tools cache but invalidates system and messages,
             # so it sits between the two.
-            checks.append(("speed", _diff_speed(prev.speed, cur.speed)))
-            checks.append(("system", _diff_system(prev.system, cur.system)))
-            checks.append(("tool_choice", _diff_tool_choice(prev.tool_choice, cur.tool_choice)))
-            checks.append(("thinking", _diff_thinking(prev.thinking, cur.thinking)))
+            checks.append(("speed", lambda: _diff_speed(p.speed, c.speed)))
+            checks.append(("system", lambda: _diff_system(p.system, c.system)))
+            checks.append(("tool_choice", lambda: _diff_tool_choice(p.tool_choice, c.tool_choice)))
+            checks.append(("thinking", lambda: _diff_thinking(p.thinking, c.thinking)))
             checks.append(
-                ("output_config", _diff_output_config(prev.output_config, cur.output_config))
+                ("output_config", lambda: _diff_output_config(p.output_config, c.output_config))
             )
-        if prev.messages is not None and cur.messages is not None:
-            checks.append(("messages", _diff_messages(prev.messages, cur.messages)))
+        has_prev = previous_messages is not None or p.messages is not None
+        has_cur = current_messages is not None or c.messages is not None
+        if has_prev and has_cur:
+            checks.append(("messages", diff_messages))
         if keyed:
-            checks.append(("ttl", _diff_ttl(prev, cur)))
-        for name, diff in checks:
+            checks.append(("ttl", diff_ttl))
+        for name, check in checks:
+            diff = check()
             if diff is not None:
                 found, segment = diff, name
                 break
 
-    ttl = (cur.max_ttl() if cur is not None else None) or _DEFAULT_TTL
+    ttl = (cur._max_ttl_with(current_messages) if cur is not None else None) or _DEFAULT_TTL
     cause = MissCause(
         cause=found[0] if found else "unknown",
         segment=segment,
