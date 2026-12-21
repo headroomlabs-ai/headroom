@@ -420,3 +420,16 @@ def test_checkpoint_moved_within_one_tool_result_still_gets_a_write_anchor() -> 
         if isinstance(marker, dict)
     ]
     assert ttls == ["1h", "5m"]  # at most four, longer TTL first
+
+
+def test_malformed_tool_use_id_still_normalizes() -> None:
+    # The proxy forwards a malformed id for the provider to reject; checkpoint
+    # normalization must not raise on an unhashable one first.
+    result = {"type": "tool_result", "tool_use_id": ["toolu_1"], "content": [_text("ok")]}
+    client = _message([result, _text("next?")])
+
+    forwarded = normalize_message_cache_control(
+        json.loads(json.dumps(client)), None, client_messages=client
+    )
+
+    assert forwarded[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}

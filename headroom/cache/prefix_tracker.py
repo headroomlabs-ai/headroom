@@ -1068,10 +1068,11 @@ def _client_nested_checkpoint_survives(
     marker. A marker the prefix replay restored on another sub-block of the
     same result is an earlier turn's, not the client's current checkpoint.
     """
-    outbound = {(mi, bi, tid): inner for mi, bi, tid, inner in _nested_sub_blocks(out)}
+    # Keyed by position only: a malformed tool_use_id may be an unhashable list.
+    outbound = {(mi, bi): (tid, inner) for mi, bi, tid, inner in _nested_sub_blocks(out)}
     for mi, bi, tid, inner in _nested_sub_blocks(client_messages):
-        o_inner = outbound.get((mi, bi, tid))
-        if not o_inner:
+        o_tid, o_inner = outbound.get((mi, bi), (None, None))
+        if tid != o_tid or not o_inner:
             continue
         for si, sub in enumerate(inner):
             if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
