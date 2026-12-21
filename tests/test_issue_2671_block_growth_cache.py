@@ -379,3 +379,44 @@ def test_nested_checkpoint_moved_by_a_sub_block_merge_still_counts() -> None:
 
     assert forwarded[0]["content"][0]["content"][0]["cache_control"] == one_hour
     assert "cache_control" not in forwarded[0]["content"][-1]
+
+
+def test_checkpoint_moved_within_one_tool_result_still_gets_a_write_anchor() -> None:
+    # Turn 1 marks the build-log sub-block; turn 2 the client moves its only
+    # checkpoint to the test-log sub-block of the same tool result. The prefix
+    # replay restores the old build-log marker, which is not the client's
+    # current checkpoint, so the new turn still needs a write anchor.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+
+    def _logs(marked: int) -> list[dict[str, Any]]:
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [_text("build logs: ok"), _text("test logs: 3 failed")],
+        }
+        result["content"][marked]["cache_control"] = dict(one_hour)
+        return _message([result])
+
+    previous = _logs(0)
+    current = [
+        *_logs(1),
+        {"role": "assistant", "content": [_text("three tests failed")]},
+        *_message([_text("fix them")]),
+    ]
+
+    replayed = overlay_cached_prefix(
+        json.loads(json.dumps(current)), current, previous, json.loads(json.dumps(previous))
+    )
+    assert replayed[0] == previous[0]  # the old build-log marker came back
+    forwarded = normalize_message_cache_control(replayed, previous, client_messages=current)
+
+    assert forwarded[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    ttls = [
+        marker.get("ttl", "5m")
+        for message in forwarded
+        for block in message["content"]
+        for marker in [block.get("cache_control")]
+        + [sub.get("cache_control") for sub in block.get("content") or [] if isinstance(sub, dict)]
+        if isinstance(marker, dict)
+    ]
+    assert ttls == ["1h", "5m"]  # at most four, longer TTL first
