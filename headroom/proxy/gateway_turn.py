@@ -2003,7 +2003,9 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                 raise
             except Exception:
                 logger.exception("gateway turn %s: CCR retrieval failed", turn.turn_id)
-        return await run_response_hooks(ctx, current, call_model)
+        return await run_response_hooks(
+            ctx, current, call_model, prefix_stable_only=prefix_replay_enabled()
+        )
 
     return run
 

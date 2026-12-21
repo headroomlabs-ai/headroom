@@ -502,15 +502,23 @@ def run_request_hooks(
 
 
 async def run_response_hooks(
-    ctx: TurnContext, response: dict[str, Any], call_model: CallModel
+    ctx: TurnContext,
+    response: dict[str, Any],
+    call_model: CallModel,
+    *,
+    prefix_stable_only: bool = False,
 ) -> dict[str, Any]:
     """Run every hook's ``on_response``, chaining any replacements.
 
     Returns the (possibly replaced) response. Inert when no hooks are registered
     (returns ``response`` unchanged); a failing hook is logged and skipped.
+    ``prefix_stable_only`` skips the hooks :func:`run_request_hooks` skipped,
+    so a hook never answers a turn whose request it did not see.
     """
     current = response
     for hook in registered_turn_hooks():
+        if prefix_stable_only and getattr(hook, "prefix_stable", True) is False:
+            continue
         fn = getattr(hook, "on_response", None)
         if fn is None:
             continue

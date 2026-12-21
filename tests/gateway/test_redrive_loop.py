@@ -691,3 +691,45 @@ def test_a_late_round_adds_to_the_usage_relayed_before_expiry(headroom_client, o
     assert late.json()["status"] == "late", late.text
     assert sum(o.provider_input_tokens for o in outcomes) == 220
     assert sum(o.output_tokens for o in outcomes) == 12
+
+
+class _UnstableResponder:
+    """A hook replay mode must skip whole: not prefix-stable, with an
+    ``on_response`` that would replace the provider's answer."""
+
+    name = "unstable_responder"
+    prefix_stable = False
+
+    def __init__(self) -> None:
+        self.responses = 0
+
+    def on_request(self, ctx: Any) -> None:
+        return None
+
+    async def on_response(self, ctx: Any, response: dict[str, Any], call_model: Any) -> Any:
+        self.responses += 1
+        return {**response, "id": "replaced"}
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_replay_mode_skips_an_unstable_hooks_response_half(
+    headroom_client, fake_provider, make_gateway, monkeypatch, prefix_mode
+) -> None:
+    """Another hook arms the re-drive loop; a hook replay mode skipped on the
+    request must not answer the response either."""
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    redrive_hook_ext.register()
+    unstable = _UnstableResponder()
+    register_turn_hook(unstable)
+    _search_then_answer(fake_provider)
+    gateway = make_gateway(can_redrive=True, can_relay_response=True)
+
+    result = gateway.turn(_chat_body(), "loop-unstable")
+
+    assert result.path == "loop", result.fail_open_reason
+    assert result.done is not None
+    replay = prefix_mode == "replay"
+    assert unstable.responses == (0 if replay else 1)
+    assert (result.done["response"]["id"] == "replaced") is not replay
