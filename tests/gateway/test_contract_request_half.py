@@ -706,12 +706,13 @@ def test_chat_body_to_claude_stays_within_the_cache_breakpoint_budget(headroom_c
     assert "cache_breakpoint_budget" in data["transforms_applied"]
 
 
-@pytest.mark.parametrize("bypass", [True, False])
-def test_compact_gateway_returns_provider_body_once(headroom_client, bypass):
-    headers = {"x-headroom-bypass": "true"} if bypass else {}
-    full = compress(headroom_client, _body(gateway={}), headers=headers).json()
+@pytest.mark.parametrize("answer", ["bypass", "disabled", "compressed"])
+def test_compact_gateway_returns_provider_body_once(headroom_client, answer):
+    headers = {"x-headroom-bypass": "true"} if answer == "bypass" else {}
+    extra = {"config": {"optimize": False}} if answer == "disabled" else {}
+    full = compress(headroom_client, _body(gateway={}, **extra), headers=headers).json()
     compact = compress(
-        headroom_client, _body(gateway={"compact_response": True}), headers=headers
+        headroom_client, _body(gateway={"compact_response": True}, **extra), headers=headers
     ).json()
     assert "messages" in full and "messages" not in compact
     assert compact["gateway"]["compact_response"] is True
