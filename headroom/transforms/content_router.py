@@ -7187,6 +7187,7 @@ class ContentRouter(Transform):
         p_alive_override: float | None = None,
         write_multiplier: float | None = None,
         read_multiplier: float | None = None,
+        suffix_override: int | None = None,
     ) -> bool:
         """Break-even gate for one candidate mutation (#856 P2, flag-gated).
 
@@ -7235,7 +7236,12 @@ class ContentRouter(Transform):
         # candidate (P2 v1 estimator).
         floor = batch_state.get("floor") if batch_state is not None else None
         batch_reclaim = floor is not None and slot_idx > floor
-        suffix = 0 if batch_reclaim else suffix_tokens[slot_idx + 1]
+        if batch_reclaim:
+            suffix = 0
+        elif suffix_override is not None:
+            suffix = suffix_override
+        else:
+            suffix = suffix_tokens[slot_idx + 1]
         policy = self._runtime_compression_policy
         if policy is None:
             from .compression_policy import policy_default_payg
@@ -7750,6 +7756,7 @@ class ContentRouter(Transform):
         # env-constant behaviour. Derived once here (not per slot) — idle is a
         # per-request property, like frozen_message_count.
         netcost_p_alive_override: float | None = None
+        netcost_arrivals: dict[int, int] = {}
         netcost_write_multiplier: float | None = None
         netcost_read_multiplier: float | None = None
         if netcost_enabled:
@@ -7784,11 +7791,23 @@ class ContentRouter(Transform):
                 if idle_f is not None and math.isfinite(idle_f) and idle_f >= 0.0:
                     netcost_p_alive_override = max(0.0, 1.0 - idle_f / netcost_ttl)
             if kwargs.get("cache_cold") is True:
-                # The upstream reported zero cache reads and writes on this
-                # conversation's last turn, so nothing is cached: there is no
-                # warm suffix to lose, and a zero idle gap must not price it
-                # as fully warm. A fresh lineage alone is not proof of cold.
+                # The caller passes cache_cold=True when the conversation's last
+                # turn reported zero cache reads and writes, or when it has no
+                # record of the conversation and the request carries no message
+                # breakpoint (see the Anthropic handler). Either way there is no
+                # warm suffix to lose, and a zero idle gap must not price it as
+                # fully warm.
                 netcost_p_alive_override = 0.0
+            else:
+                # With no record, the caller maps earlier user messages to the
+                # last index of the request each was new in (see netcost_price).
+                # A slot is kept only when that request ended at or after it
+                # and before this one.
+                netcost_arrivals = {
+                    int(slot): int(end)
+                    for slot, end in dict(kwargs.get("live_ends") or {}).items()
+                    if int(slot) <= int(end) < num_messages - 1
+                }
 
         # Tasks: list of (slot_index, content, context, bias, content_key,
         # enforce_reversibility, precomputed_detection). The detection is the one
@@ -7846,6 +7865,7 @@ class ContentRouter(Transform):
             del transforms_applied[applied:]
 
         frozen_unlock_slots: set[int] = set()
+        netcost_arrival_slots: set[int] = set()
         # Slots Kompress-lite edited: a downstream rejection falls back to the
         # edited message, the same bytes a later skip-cache hit returns.
         lited_messages: dict[int, dict[str, Any]] = {}
@@ -7856,7 +7876,48 @@ class ContentRouter(Transform):
                 transforms_applied.remove("router:kompress_lite")
             return messages[index]
 
+        # With no record, an earlier user message is gated as the request it
+        # was new in gated it: against what followed it in that request (none
+        # for that request's newest message), and with no batch floor. P_alive
+        # is this request's, the warm back-to-back value for a lineage with no
+        # record.
+        def netcost_price(index: int) -> dict[str, Any]:
+            end = netcost_arrivals.get(index)
+            if end is None:
+                return {
+                    "batch_state": netcost_batch_state,
+                    "p_alive_override": netcost_p_alive_override,
+                }
+            return {
+                "batch_state": None,
+                "p_alive_override": netcost_p_alive_override,
+                "suffix_override": netcost_suffix_tokens[index + 1]
+                - netcost_suffix_tokens[end + 1],
+            }
+
         for i, message in enumerate(messages):
+            if i in netcost_arrivals:
+                is_text = isinstance(message.get("content"), str)
+                if netcost_arrivals[i] == i and (
+                    (
+                        is_text
+                        and message.get("role") == "user"
+                        and not _answers_fenced_command(messages, i)
+                    )
+                    or kwargs.get("live_verbatim") == ("text" if is_text else "blocks")
+                ):
+                    # It was that request's newest message, which the router
+                    # kept verbatim (see the Anthropic handler).
+                    # Counted, not tagged: one tag per message would grow the
+                    # x-headroom-transforms header with the conversation.
+                    result_slots[i] = message
+                    route_counts["netcost_arrival_verbatim"] = (
+                        route_counts.get("netcost_arrival_verbatim", 0) + 1
+                    )
+                    continue
+                route_counts["netcost_arrival"] = route_counts.get("netcost_arrival", 0) + 1
+                # No lite edits: the gate does not price them.
+                netcost_arrival_slots.add(i)
             if i < frozen_message_count:
                 if netcost_enabled and isinstance(message.get("content", ""), str):
                     # Defer to the break-even gate below instead of skipping.
@@ -8032,7 +8093,7 @@ class ContentRouter(Transform):
                 # byte-exact here: lite edits are not priced by that gate.
                 lited = (
                     None
-                    if i in frozen_unlock_slots
+                    if i in frozen_unlock_slots or i in netcost_arrival_slots
                     else self._lite_tool_output(
                         content, tool_call_id, tool_name, tool_call_id in excluded_tool_ids
                     )
@@ -8300,10 +8361,9 @@ class ContentRouter(Transform):
                         suffix_tokens=netcost_suffix_tokens,
                         route_counts=route_counts,
                         transforms_applied=transforms_applied,
-                        batch_state=netcost_batch_state,
-                        p_alive_override=netcost_p_alive_override,
                         write_multiplier=netcost_write_multiplier,
                         read_multiplier=netcost_read_multiplier,
+                        **netcost_price(i),
                     ):
                         # Net-cost gate: mutation would cost more in cache
                         # invalidation than it saves — leave untouched.
@@ -8341,6 +8401,8 @@ class ContentRouter(Transform):
                             transforms_applied.append("router:netcost_frozen_unlock")
                             route_counts.setdefault("netcost_frozen_unlocked", 0)
                             route_counts["netcost_frozen_unlocked"] += 1
+                        if i in netcost_arrival_slots:
+                            transforms_applied.append("router:netcost_arrival")
                 else:
                     # Threshold tightened — no longer qualifies. Move to skip.
                     # (Unreachable when the verdict is frozen-compress: the
@@ -8614,10 +8676,9 @@ class ContentRouter(Transform):
                         suffix_tokens=netcost_suffix_tokens,
                         route_counts=route_counts,
                         transforms_applied=transforms_applied,
-                        batch_state=netcost_batch_state,
-                        p_alive_override=netcost_p_alive_override,
                         write_multiplier=netcost_write_multiplier,
                         read_multiplier=netcost_read_multiplier,
+                        **netcost_price(slot_idx),
                     ):
                         result_slots[slot_idx] = message
                         if collect_diagnostics:
@@ -8646,6 +8707,8 @@ class ContentRouter(Transform):
                         transforms_applied.append("router:netcost_frozen_unlock")
                         route_counts.setdefault("netcost_frozen_unlocked", 0)
                         route_counts["netcost_frozen_unlocked"] += 1
+                    if slot_idx in netcost_arrival_slots:
+                        transforms_applied.append("router:netcost_arrival")
                 else:
                     # Didn't compress — add to skip set
                     if self._ratio_skip_is_sticky(accept_ratio):

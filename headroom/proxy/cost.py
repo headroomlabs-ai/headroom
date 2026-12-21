@@ -227,6 +227,11 @@ def header_safe_transforms(transforms: list[str]) -> list[str]:
     to their legacy counter shape for the header. Full detail stays in the
     structured ``transforms_applied`` list (dashboards, request logs, the
     desktop activity feed) — only the opaque header is normalized.
+
+    A tag that repeats is sent once as ``tag*count``, in the order it first
+    appeared (the :func:`_summarize_transforms` form), since a per-message tag
+    would otherwise grow the header with the conversation past what HTTP
+    clients accept (aiohttp reads at most 8,190 bytes per header line).
     """
     safe: list[str] = []
     for t in transforms:
@@ -238,7 +243,10 @@ def header_safe_transforms(transforms: list[str]) -> list[str]:
             safe.append(f"read_lifecycle:{parts[1]}" if len(parts) >= 2 else t)
         else:
             safe.append(t)
-    return safe
+    counts: dict[str, int] = {}
+    for t in safe:
+        counts[t] = counts.get(t, 0) + 1
+    return [f"{k}*{v}" if v > 1 else k for k, v in counts.items()]
 
 
 def build_prefix_cache_stats(

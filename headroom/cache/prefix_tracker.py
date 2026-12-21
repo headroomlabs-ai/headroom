@@ -1195,6 +1195,40 @@ def normalize_message_cache_control(
     return out if changed else messages
 
 
+def messages_can_hit_prompt_cache(messages: Any, *, top_level_marker: bool = False) -> bool:
+    """Whether an Anthropic request can read or write a cache entry ending in ``messages``.
+
+    Anthropic writes a cache entry only at a ``cache_control`` breakpoint, for
+    the prefix ``tools``, ``system``, ``messages`` up to and including that
+    block, and a read walks backward from a breakpoint looking for an entry an
+    earlier request wrote. A request with no breakpoint in ``messages`` can
+    therefore neither read nor write any entry that covers a message; a
+    breakpoint on ``tools`` or ``system`` only caches what comes before every
+    message, which no message edit can invalidate.
+
+    A request has a message breakpoint when:
+
+    - the body has a top-level ``cache_control`` (automatic caching marks the
+      last cacheable block);
+    - a message, or anything inside it, carries ``cache_control``;
+    - a message has list content: when the client marks no message,
+      :func:`normalize_message_cache_control` places one marker on the last
+      block-style message itself.
+
+    So the answer is False only for string-content messages without markers.
+    """
+    if top_level_marker:
+        return True
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if "cache_control" in msg or isinstance(msg.get("content"), list):
+            return True
+    return False
+
+
 def mirror_client_message_cache_control(
     messages: list[dict[str, Any]],
     client_messages: list[dict[str, Any]] | None,
@@ -1387,10 +1421,21 @@ class PrefixCacheTracker:
         were zero, so the provider holds no prefix for this conversation. A
         fresh tracker (a new conversation, or one this proxy instance has not
         seen since a restart or behind another instance) and a response
-        without cache fields are not evidence either way: False.
+        without cache fields are not evidence either way: False. (The
+        Anthropic handler prices a lineage with no record on its own; see
+        ``cache_has_record``.)
         """
         turn_number, cached_tokens, *_ = self._request_turn_state()
         return bool(turn_number > 0 and cached_tokens <= 0 and turn_number in self._cold_turns)
+
+    def cache_has_record(self) -> bool:
+        """True when the turn this request resumed has a recorded response.
+
+        False for a lineage this proxy instance has not seen answered: a new
+        conversation, or one whose tracker was lost (a restart without
+        ``HEADROOM_PREFIX_STATE_FILE``, another instance, an evicted tracker).
+        """
+        return bool(self._request_turn_state()[0] > 0)
 
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.
@@ -2519,6 +2564,9 @@ class SessionTrackerStore:
             "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
             "maturation": None if maturation is None else maturation.export_state(),
+            # Turns known cold (see cache_known_cold). Files written before
+            # this field load with none, as before.
+            "cold_turns": sorted(tracker._cold_turns),
         }
         return meta, list(index)
 
@@ -2581,6 +2629,7 @@ class SessionTrackerStore:
             tracker.reasoning_drop_upto,
         ) = _decode_turn_state(table, meta["state"])
         tracker._turn_states = {int(t): _decode_turn_state(table, s) for t, s in meta["turns"]}
+        tracker._cold_turns = {int(t) for t in meta.get("cold_turns", ())}
         tracker.restored_from_disk = True
         if meta["maturation"] is not None:
             from headroom.transforms.read_maturation import ReadMaturationManager

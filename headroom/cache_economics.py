@@ -59,6 +59,16 @@ def _alias_target(model: str) -> str:
     return alias_target(model)
 
 
+def caches_only_at_breakpoints(model: str | None) -> bool:
+    """True for a Claude model, whose prompt cache works only at ``cache_control`` breakpoints.
+
+    Other models served through the Anthropic API may cache a prefix on their
+    own. A gateway alias in ``HEADROOM_MODEL_ALIAS_MAP`` counts as the model it
+    maps to.
+    """
+    return isinstance(model, str) and "claude" in _alias_target(model).lower()
+
+
 def cache_read_multiplier(model: str | None, default: float = 0.1) -> float:
     """Base-input multiplier for a cache read (hit or refresh) on ``model``.
 
