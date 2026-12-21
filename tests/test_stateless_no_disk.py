@@ -186,11 +186,34 @@ def test_proxy_without_reconciler_writes_no_beacon_lock(workspace, stateless):
     assert _beacon_locks_while_running(stateless=stateless) == []
 
 
-def test_reconciler_still_takes_the_beacon_lock(workspace, monkeypatch, tmp_path):
-    """Control: the cc-switch reconciler still elects its owner through the lock."""
+@pytest.mark.parametrize("has_fcntl", [True, False])
+def test_reconciler_still_elects_its_owner(workspace, monkeypatch, tmp_path, has_fcntl):
+    """Control: the cc-switch reconciler still elects its owner and starts.
+
+    With fcntl the election goes through the lock file. Without it (Windows),
+    _try_acquire_beacon_lock() makes the worker the owner without opening one.
+    """
+    from headroom.proxy import server
+    from headroom.proxy.cc_switch_reconciler import CCSwitchReconciler
+
+    if has_fcntl and not server.HAS_FCNTL:
+        pytest.skip("fcntl is not available on this platform")
+    monkeypatch.setattr(server, "HAS_FCNTL", has_fcntl)
+
+    started: list[bool] = []
+    original_start = CCSwitchReconciler.start
+
+    async def _recording_start(self: CCSwitchReconciler) -> None:
+        started.append(True)
+        await original_start(self)
+
+    monkeypatch.setattr(CCSwitchReconciler, "start", _recording_start)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("HEADROOM_CC_SWITCH_RECONCILE", "1")
-    assert _beacon_locks_while_running(stateless=False) == [".beacon_lock_8787"]
+
+    expected = [".beacon_lock_8787"] if has_fcntl else []
+    assert _beacon_locks_while_running(stateless=False) == expected
+    assert started == [True]
 
 
 def _ccr_db_state(workspace: Path) -> tuple[int, dict[str, bytes]]:
