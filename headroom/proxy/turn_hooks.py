@@ -348,7 +348,7 @@ def accounting_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return None
 
 
-@hook_token_counts()
+@hook_token_counts(reuse=True)
 def run_request_hooks(
     ctx: TurnContext,
     *,

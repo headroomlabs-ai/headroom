@@ -2307,7 +2307,7 @@ class SavingsTracker:
                 "by_model": self._state.get("by_model", {}),
                 "lifetime_metrics": lifetime_metrics,
             }
-            json_data = json.dumps(payload, indent=2)
+            json_data = json.dumps(payload, separators=(",", ":"))
 
             fd, tmp_path = tempfile.mkstemp(
                 dir=self._path.parent,
