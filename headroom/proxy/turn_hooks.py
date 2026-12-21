@@ -38,6 +38,7 @@ from headroom.proxy.tool_schema_savings_policy import (
     reconcile_deferred_tokens,
     tools_before_hook,
 )
+from headroom.tokenizers.base import hook_token_counts
 
 log = logging.getLogger(__name__)
 
@@ -321,6 +322,7 @@ def accounting_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return None
 
 
+@hook_token_counts()
 def run_request_hooks(
     ctx: TurnContext,
     *,
@@ -360,6 +362,10 @@ def run_request_hooks(
     sequence_net = system_net = 0
     count_messages = ctx.count_messages
     measured = measured_messages or (lambda c: c.messages)
+    # A successful post-hook measurement is the next hook's baseline.
+    # Tool billing has separate deferral rules and must be recomputed.
+    after_messages: int | None = None
+    after_system: int | None = None
     for hook in registered_turn_hooks():
         if stream_safe_only and not getattr(hook, "stream_safe", False):
             continue
@@ -369,10 +375,14 @@ def run_request_hooks(
         booked_tag = ctx.tags.get("tool_search_deferred_tokens")
         # Measurements go through accounting_call: a counter that fails leaves
         # that delta unbooked, never the hook unrun.
-        before_messages = before_tools = None
-        if count_messages is not None:
+        before_tools = None
+        before_messages, before_system = after_messages, after_system
+        # Exceptions and failed measurements must force a fresh baseline.
+        after_messages = after_system = None
+        if count_messages is not None and before_messages is None:
             before_messages = accounting_call(count_messages, measured(ctx))
-        before_system = count_system_tokens(count_messages, ctx.system)
+        if before_system is None:
+            before_system = count_system_tokens(count_messages, ctx.system)
         if ctx.count_tools is not None:
             before_tools = accounting_call(
                 tools_before_hook,

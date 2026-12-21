@@ -48,8 +48,9 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from headroom.cache.memory_budget import approx_bytes, budget_bytes
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
@@ -70,6 +71,9 @@ from headroom.proxy.turn_hooks import (
     run_request_hooks,
     run_response_hooks,
 )
+
+if TYPE_CHECKING:
+    from headroom.memory.tracker import ComponentStats
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,8 @@ GATEWAY_REQUEST_HEADERS: frozenset[str] = frozenset({ANTHROPIC_BETA_HEADER})
 
 DEFAULT_TURN_TTL_SECONDS = 120.0
 DEFAULT_MAX_PENDING_TURNS = 10_000
+GATEWAY_PENDING_MAX_MB_ENV = "HEADROOM_GATEWAY_PENDING_MAX_MB"
+DEFAULT_GATEWAY_PENDING_MAX_MB = 256
 DEFAULT_MAX_REDRIVES = 8
 
 # Strong references to fire-and-forget bookkeeping tasks (outcome recording
@@ -662,6 +668,14 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # The client's original /v1/compress body, held only for this turn:
+    # headroom_retrieve is answered from it before the CCR store.
+    history: Any = None
+    # Approximate bytes of ``body``, set by the registry for its byte budget.
+    size_bytes: int = 0
+    # The exact steering block output shaping placed on this OpenAI chat body;
+    # a chat re-drive puts back exactly this. None: shaping placed none.
+    steering_block: str | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -693,6 +707,7 @@ class PendingTurnRegistry:
         *,
         ttl_seconds: float | None = None,
         max_entries: int | None = None,
+        max_bytes: int | None = None,
         on_expire: Callable[[PendingTurn], None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -706,6 +721,13 @@ class PendingTurnRegistry:
             if max_entries is not None
             else _env_int("HEADROOM_GATEWAY_MAX_PENDING_TURNS", DEFAULT_MAX_PENDING_TURNS)
         )
+        # Approximate bytes of the pending bodies; 0 = no byte limit.
+        self.max_bytes = (
+            max_bytes
+            if max_bytes is not None
+            else budget_bytes(GATEWAY_PENDING_MAX_MB_ENV, DEFAULT_GATEWAY_PENDING_MAX_MB)
+        )
+        self._bytes = 0
         self._on_expire = on_expire
         self._clock = clock
         self._turns: OrderedDict[str, PendingTurn] = OrderedDict()
@@ -718,22 +740,94 @@ class PendingTurnRegistry:
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
+        turn.size_bytes = _held_bytes(turn)
         with self._lock:
             dropped = self._sweep_locked(now)
-            while len(self._turns) >= self.max_entries and self._turns:
+            if 0 < self.max_bytes < turn.size_bytes:
+                # Keep one idle body larger than the budget: the newest.
+                for old in [
+                    t
+                    for t in self._turns.values()
+                    if t.size_bytes > self.max_bytes
+                    and not t.in_flight
+                    and t.turn_id != turn.turn_id
+                ]:
+                    del self._turns[old.turn_id]
+                    self._bytes -= old.size_bytes
+                    self._evicted += 1
+                    dropped.append(old)
+            # Bytes held by turns being driven right now cannot be reclaimed.
+            # When the new body does not fit beside them, the waiting turns
+            # alone are held to the budget, so evicting never chases room the
+            # in-flight turns keep, and waiting bytes stay bounded.
+            in_flight_bytes = sum(
+                t.size_bytes
+                for t in self._turns.values()
+                if t.in_flight and t.turn_id != turn.turn_id
+            )
+            fits_beside_in_flight = in_flight_bytes + turn.size_bytes <= self.max_bytes
+            # A body larger than the whole budget does not empty the registry.
+            limit_bytes = 0 < turn.size_bytes <= self.max_bytes
+            while self._turns:
+                over_count = len(self._turns) >= self.max_entries
+                counted = self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                over_bytes = limit_bytes and counted + turn.size_bytes > self.max_bytes
+                if not over_count and not over_bytes:
+                    break
                 # Oldest first, but not one being driven right now: evicting
                 # it cancels the hook mid-step and its replacement response is
                 # lost (the sweep skips in-flight turns for the same reason).
-                # Only when every turn is in flight does the bound win.
-                oldest = next((t for t in self._turns.values() if not t.in_flight), None)
+                # Only when every turn is in flight does the count bound win;
+                # the byte budget never cancels an in-flight turn.
+                oldest = None
+                if over_bytes:
+                    # A body larger than the whole budget goes first, so it
+                    # never pushes out turns registered after it.
+                    oldest = next(
+                        (
+                            t
+                            for t in self._turns.values()
+                            if not t.in_flight and t.size_bytes > self.max_bytes
+                        ),
+                        None,
+                    )
                 if oldest is None:
+                    oldest = next((t for t in self._turns.values() if not t.in_flight), None)
+                if oldest is None:
+                    if not over_count:
+                        break
                     _, oldest = self._turns.popitem(last=False)
+                    if oldest.turn_id != turn.turn_id:
+                        in_flight_bytes -= oldest.size_bytes
                 else:
                     del self._turns[oldest.turn_id]
+                self._bytes -= oldest.size_bytes
                 self._evicted += 1
                 dropped.append(oldest)
+            previous = self._turns.pop(turn.turn_id, None)
+            if previous is not None:
+                self._bytes -= previous.size_bytes
             self._turns[turn.turn_id] = turn
+            self._bytes += turn.size_bytes
+            if dropped:
+                logger.debug(
+                    "gateway turns: dropped %d pending turns (%d pending, ~%d bytes)",
+                    len(dropped),
+                    len(self._turns),
+                    self._bytes,
+                )
         self._notify(dropped)
+
+    def recharge(self, turn: PendingTurn, size_bytes: int) -> None:
+        """Charge ``turn`` ``size_bytes`` from now on (a re-drive grew what it holds).
+
+        The next registration evicts against the new total; nothing in flight
+        is cancelled for it.
+        """
+        with self._lock:
+            if self._turns.get(turn.turn_id) is turn:
+                self._bytes += size_bytes - turn.size_bytes
+            turn.size_bytes = size_bytes
 
     def get(self, turn_id: str) -> PendingTurn | None:
         now = self._clock()
@@ -745,7 +839,10 @@ class PendingTurnRegistry:
 
     def pop(self, turn_id: str) -> PendingTurn | None:
         with self._lock:
-            return self._turns.pop(turn_id, None)
+            turn = self._turns.pop(turn_id, None)
+            if turn is not None:
+                self._bytes -= turn.size_bytes
+            return turn
 
     def sweep(self, now: float | None = None) -> list[PendingTurn]:
         with self._lock:
@@ -757,6 +854,7 @@ class PendingTurnRegistry:
         expired = [t for t in self._turns.values() if t.deadline <= now and not t.in_flight]
         for turn in expired:
             self._turns.pop(turn.turn_id, None)
+            self._bytes -= turn.size_bytes
         self._expired += len(expired)
         return expired
 
@@ -781,7 +879,64 @@ class PendingTurnRegistry:
                 "evicted": self._evicted,
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries,
+                "bytes": self._bytes,
+                "max_bytes": self.max_bytes,
             }
+
+    def memory_stats(self) -> ComponentStats:
+        """Entry count and approximate bytes for ``/debug/memory``."""
+        from headroom.memory.tracker import ComponentStats
+
+        with self._lock:
+            return ComponentStats(
+                name="gateway_pending_turns",
+                entry_count=len(self._turns),
+                size_bytes=self._bytes,
+                budget_bytes=self.max_bytes or None,
+                evictions=self._evicted,
+            )
+
+
+def _held_bytes(turn: PendingTurn) -> int:
+    """Approximate bytes a parked turn holds: its body plus what it keeps beside it.
+
+    The retrieval history (the client's original body) and the continuation
+    share objects with the body (an unchanged system prompt, the transcript
+    under ``messages`` or a Responses ``input``), so anything already
+    reachable from the body is not charged again; only new objects (original
+    tool outputs, retrieved originals, tool results) are.
+    """
+    held = approx_bytes(turn.body)
+    pending = turn.runner.pending_request if turn.runner is not None else None
+    extras = [item for item in (turn.history, pending) if item]
+    if not extras:
+        return held
+    charged: set[int] = set()
+    stack: list[Any] = [turn.body]
+    while stack:
+        item = stack.pop()
+        if id(item) in charged:
+            continue
+        charged.add(id(item))
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    stack = extras
+    while stack:
+        item = stack.pop()
+        if id(item) in charged:
+            continue
+        charged.add(id(item))
+        if isinstance(item, (str, bytes, bytearray)):
+            held += len(item)
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return held
 
 
 def _spawn(coro: Any) -> asyncio.Task[Any] | None:
@@ -1235,6 +1390,7 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                         ctx.tools,
                         api_call_fn,
                         provider=turn.tool_call_provider,
+                        history=turn.history,
                     )
             except asyncio.CancelledError:
                 raise
@@ -1380,7 +1536,7 @@ def shape_gateway_body(
     config: Any,
     input_tokens: int,
     transforms: list[str],
-) -> bool:
+) -> str | None:
     """Verbosity steering on the provider body (chat-handler parity, request-only).
 
     Same gates as both chat handlers: ``shaper_enabled_for(config)`` (the
@@ -1400,6 +1556,11 @@ def shape_gateway_body(
     session snapshot taken before this call (``record_returned``) never sees
     the steering block: the client resends its own system prompt every turn
     and the block is re-appended deterministically. Never raises.
+
+    Returns the steering block placed on an OpenAI chat body, which a chat
+    re-drive must put back exactly (see ``PendingTurn.steering_block``);
+    None when none was placed or the body is Anthropic's, whose ``system``
+    a re-drive sends unchanged.
     """
     try:
         from headroom.proxy.output_savings import (
@@ -1419,13 +1580,14 @@ def shape_gateway_body(
             steering_allowed_for,
         )
         from headroom.proxy.output_steering import openai_chat_steering_target_index
+        from headroom.proxy.output_verbosity_policy import steering_text
 
         settings = OutputShaperSettings.from_env(
             enabled=shaper_enabled_for(config),
             steering_enabled=steering_allowed_for(config),
         )
         if not settings.enabled:
-            return False
+            return None
         arm = assign_arm(conversation_key_from_body(provider_body), output_holdout_fraction())
         messages = provider_body.get("messages")
         turn_kind = classify_turn(messages if isinstance(messages, list) else []).value
@@ -1437,9 +1599,10 @@ def shape_gateway_body(
         )
         transforms.append(stratum_label(arm, stratum))
         if arm != "treatment":
-            return False
+            return None
         level, _src = resolve_verbosity_level(settings)
 
+        block = None
         if provider == "anthropic":
             if provider_body.get("system") is not None:
                 provider_body["system"] = copy.deepcopy(provider_body["system"])
@@ -1454,12 +1617,14 @@ def shape_gateway_body(
                     shallow[target_index] = copy.deepcopy(shallow[target_index])
                 provider_body["messages"] = shallow
             result = shape_openai_chat_request(provider_body, settings, level_override=level)
+            if result.changed:
+                block = steering_text(level)
         if result.changed:
             transforms.extend(result.labels or [])
-        return bool(result.changed)
+        return block
     except Exception:  # shaping is best-effort; never fail the turn
         logger.exception("gateway turn: output shaping failed; body left as built")
-        return False
+        return None
 
 
 def register_pending_turn(
@@ -1478,6 +1643,8 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    history: Any = None,
+    steering_block: str | None = None,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise."""
     registry = getattr(proxy, "gateway_turns", None)
@@ -1501,6 +1668,8 @@ def register_pending_turn(
         client=client,
         ccr_armed=ccr_armed,
         wire_shape=wire_shape,
+        history=history if ccr_armed else None,
+        steering_block=steering_block,
     )
     registry.register(turn)
     return turn
@@ -1676,7 +1845,11 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
                     turn.turn_id,
                 )
     else:
-        redrive_body["messages"] = step.messages
+        # The hook's view predates output shaping: put back the steering block
+        # the provider already has cached, or this round busts the prefix.
+        from headroom.proxy.output_steering import with_openai_chat_steering
+
+        redrive_body["messages"] = with_openai_chat_steering(step.messages, turn.steering_block)
     if step.tools is not None:
         redrive_body["tools"] = step.tools
     return {
@@ -1843,6 +2016,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             else:
                 # Refresh the deadline: the gateway is actively working the turn.
                 turn.deadline = time.time() + (registry.ttl_seconds if registry else 0)
+                if registry is not None:
+                    registry.recharge(turn, _held_bytes(turn))
                 return JSONResponse(_redrive_payload(turn, step))
 
         final_response = step.response if step is not None else None
