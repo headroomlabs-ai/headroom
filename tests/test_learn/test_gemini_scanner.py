@@ -1537,6 +1537,47 @@ class TestAntigravityProjectDetection:
 
         assert paths == [old]
 
+    @pytest.mark.parametrize(
+        ("mapping", "request_text"),
+        [
+            ('"{ws}" -> My App', ""),
+            ("[{ws}] -> My App", ""),
+            ("'{ws}' -> My App", ""),
+            ("`{ws}` -> My App", ""),
+            ('- "{ws}" -> My App', '<USER_REQUEST>\n"{other}" -> Other\n</USER_REQUEST>\n'),
+            ("[{ws}] -> My App", "<USER_REQUEST>\n[{other}] -> Other\n</USER_REQUEST>\n"),
+        ],
+        ids=[
+            "double-quoted",
+            "bracketed",
+            "single-quoted",
+            "backticked",
+            "quoted-bullet-after-request",
+            "bracketed-after-request",
+        ],
+    )
+    def test_wrapped_workspace_mapping_wins_over_subdirectory_cwd(
+        self, tmp_path, mapping, request_text
+    ):
+        workspace = tmp_path / "my app"
+        tests_dir = workspace / "tests"
+        other = tmp_path / "other"
+        tests_dir.mkdir(parents=True)
+        other.mkdir()
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        content = request_text + "Active workspaces:\n" + mapping
+        _write_transcript(
+            logs_dir,
+            [
+                self._user_step(content.format(ws=workspace, other=other)),
+                _run_command_step(1, "pytest", tests_dir),
+            ],
+        )
+
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert [p.project_path for p in projects] == [workspace]
+
 
 class TestAntigravityUnmappedTranscripts:
     def test_pathless_transcripts_are_kept_out_of_mapped_projects(self, tmp_path):

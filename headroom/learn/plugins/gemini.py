@@ -40,8 +40,10 @@ _ANTIGRAVITY_ARG_ALIASES = {
 # <USER_REQUEST> (an unclosed one runs to the end) and is never a declaration.
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>[\s\S]*?(?:</USER_REQUEST>|\Z)")
 # A mapping is a whole ``path -> name`` line, so prose that mentions a move is not one.
+# The path may be wrapped in quotes, backticks or brackets.
 _WORKSPACE_MAPPING_RE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?([A-Za-z]:[\\/][^\r\n\t]*?|/[^\r\n\t]*?)[ \t]*->[ \t]*\S[^\r\n]*\r?$",
+    r"^[ \t]*(?:[-*][ \t]+)?[\"'`\[]?([A-Za-z]:[\\/][^\r\n\t]*?|/[^\r\n\t]*?)[\"'`\]]?"
+    r"[ \t]*->[ \t]*\S[^\r\n]*\r?$",
     re.MULTILINE,
 )
 _WORKSPACE_LINE_RE = re.compile(r"^[ \t]*Workspace:[ \t]*([^\r\n]+)", re.MULTILINE)
@@ -318,7 +320,7 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                         mappings = _WORKSPACE_MAPPING_RE.findall(text)
                         declared = _WORKSPACE_LINE_RE.search(text)
                         for raw in [*mappings, *([declared.group(1)] if declared else [])]:
-                            p = Path(raw.strip().strip("[]'\""))
+                            p = Path(raw.strip().strip("[]'\"`"))
                             if is_workspace(p):
                                 return p
 
