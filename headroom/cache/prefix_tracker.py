@@ -40,6 +40,9 @@ from .prefix_replay import prefix_replay_enabled
 
 logger = logging.getLogger(__name__)
 
+# Observed-cold turn numbers a tracker remembers (cache_known_cold).
+_COLD_TURNS_KEPT = 16
+
 # Provider cache economics for cost comparisons
 _PROVIDER_READ_DISCOUNT = {
     "anthropic": 0.9,  # 90% discount on reads
@@ -1338,6 +1341,9 @@ class PrefixCacheTracker:
         # net-cost/TTL P_alive gate could never see idle time. The handler reads
         # this and forwards it to the pipeline as `idle_seconds`.
         self._idle_seconds_at_fetch: float = 0.0
+        # Turn numbers whose response reported cache usage and cached nothing
+        # (see cache_known_cold).
+        self._cold_turns: set[int] = set()
         # Turn state after each recent request's response (None while it is in
         # flight), keyed by the turn SessionTrackerStore issued it. A request
         # resumes the state of the turn it extends, so a fork's response never
@@ -1374,14 +1380,17 @@ class PrefixCacheTracker:
         # non-kept turns to keep dropped on subsequent warm turns.
         self.reasoning_drop_upto: int = 0
 
-    def has_cached_prefix(self) -> bool:
-        """True when the turn this request resumed left a provider-cached prefix.
+    def cache_known_cold(self) -> bool:
+        """True when the turn this request resumed was observed to cache nothing.
 
-        False for a fresh lineage (no turn yet) or one whose last response
-        cached nothing: the provider holds no prefix for this conversation.
+        That turn's response reported its prompt-cache usage and both counters
+        were zero, so the provider holds no prefix for this conversation. A
+        fresh tracker (a new conversation, or one this proxy instance has not
+        seen since a restart or behind another instance) and a response
+        without cache fields are not evidence either way: False.
         """
         turn_number, cached_tokens, *_ = self._request_turn_state()
-        return bool(turn_number > 0 and cached_tokens > 0)
+        return bool(turn_number > 0 and cached_tokens <= 0 and turn_number in self._cold_turns)
 
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.
@@ -1404,6 +1413,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        cache_usage_reported: bool = False,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1416,9 +1426,18 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            cache_usage_reported: The response carried the prompt-cache
+                counters (zeros included), so zero/zero means nothing was
+                cached rather than that the counters are missing.
         """
         self._last_activity = time.time()
         self._turn_number += 1
+        if cache_usage_reported and cache_read_tokens + cache_write_tokens == 0:
+            self._cold_turns.add(self._turn_number)
+            if len(self._cold_turns) > _COLD_TURNS_KEPT:
+                self._cold_turns.discard(min(self._cold_turns))
+        else:
+            self._cold_turns.discard(self._turn_number)
         self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)

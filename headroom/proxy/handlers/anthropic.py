@@ -130,6 +130,17 @@ _LOCAL_OMLX_MODEL_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _cache_usage_reported(usage: Any) -> bool:
+    """True when a response's ``usage`` carries the prompt-cache counters.
+
+    A gateway that drops them reports no cache activity, which must not read
+    as a cold cache.
+    """
+    return isinstance(usage, dict) and (
+        "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+    )
+
+
 def is_omlx_local_model(model: Any) -> bool:
     """Return True only when ``model`` explicitly targets local oMLX inference.
 
@@ -2304,10 +2315,12 @@ class AnthropicHandlerMixin:
             # policy is off (router ignores idle_seconds unless enabled) and near
             # 0 for back-to-back agent turns (cache still warm → no decay).
             idle_seconds = getattr(prefix_tracker, "_idle_seconds_at_fetch", 0.0)
-            # A lineage with no cached prefix yet is known cold: the net-cost
-            # gate must not read its zero idle gap as a warm cache.
-            _has_cached_prefix = getattr(prefix_tracker, "has_cached_prefix", None)
-            cache_cold = callable(_has_cached_prefix) and not _has_cached_prefix()
+            # Known cold only when this lineage's last response reported cache
+            # usage and nothing was cached; with no record (a fresh tracker after
+            # a restart, another proxy instance, a gateway that drops the cache
+            # fields) the gate keeps its warm assumption.
+            _cache_known_cold = getattr(prefix_tracker, "cache_known_cold", None)
+            cache_cold = callable(_cache_known_cold) and bool(_cache_known_cold())
             if is_cache_mode(self.config.mode):
                 frozen_message_count = self._strict_previous_turn_frozen_count(
                     original_client_messages,
@@ -4724,6 +4737,7 @@ class AnthropicHandlerMixin:
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            cache_usage_reported=_cache_usage_reported(usage),
                         )
 
                         await self._record_request_outcome(
@@ -5939,6 +5953,9 @@ class AnthropicHandlerMixin:
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            cache_usage_reported=_cache_usage_reported(
+                                resp_json.get("usage") if isinstance(resp_json, dict) else None
+                            ),
                         )
 
                         # Cache response under the SAME key it was looked up by:

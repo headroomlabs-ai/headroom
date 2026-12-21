@@ -698,6 +698,26 @@ class TestNetCostKnownColdCache:
         assert allowed is False
         assert gains == [pytest.approx(-2_118.3)]
 
+    def test_restart_without_a_cold_record_keeps_the_warm_penalty(self, router, monkeypatch):
+        """Review probe: a restarted proxy (no record) on a warm Opus 5.5 cache.
+
+        18,000 tokens removed before a 30,000-token cached suffix, R=3. With
+        no observed-cold turn the handler passes ``cache_cold=False``, so the
+        gate keeps P_alive 1 and skips (-33,300) instead of rewriting the
+        cached slot (+24,300 at P_alive 0).
+        """
+        monkeypatch.setenv("HEADROOM_NET_COST_EXPECTED_READS", "3")
+        common = {
+            "original_tokens": 20_000,
+            "compressed_tokens": 2_000,
+            "suffix_tokens": [48_000, 30_000],
+            "read_multiplier": 0.05,
+        }
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=None, **common)
+        assert (allowed, gains) == (False, [pytest.approx(-33_300.0)])
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=0.0, **common)
+        assert (allowed, gains) == (True, [pytest.approx(24_300.0)])
+
 
 class TestNetCostGatewayAlias:
     """A gateway alias is priced at the cache-read rate of the model it maps to."""

@@ -351,6 +351,13 @@ class StreamingMixin:
                         usage_found["cache_creation_input_tokens"] = msg_usage.get(
                             "cache_creation_input_tokens", 0
                         )
+                        # The zeros above are defaults; record whether the
+                        # upstream actually reported its cache usage.
+                        if (
+                            "cache_read_input_tokens" in msg_usage
+                            or "cache_creation_input_tokens" in msg_usage
+                        ):
+                            usage_found["cache_usage_reported"] = 1
                         cache_write_5m, cache_write_1h = self._extract_anthropic_cache_ttl_metrics(
                             msg_usage
                         )
@@ -1125,6 +1132,7 @@ class StreamingMixin:
                 cache_write_tokens=tracker_cache_write,
                 messages=next_forwarded,
                 original_messages=next_original,
+                cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
             )
 
         # Active-compression denominator (``attempted_input_tokens``) is
@@ -1958,6 +1966,8 @@ class StreamingMixin:
                                 stream_state["cache_creation_input_tokens"] = usage[
                                     "cache_creation_input_tokens"
                                 ]
+                            if usage.get("cache_usage_reported"):
+                                stream_state["cache_usage_reported"] = True
                             if "cache_creation_ephemeral_5m_input_tokens" in usage:
                                 stream_state["cache_creation_ephemeral_5m_input_tokens"] = usage[
                                     "cache_creation_ephemeral_5m_input_tokens"
@@ -2385,6 +2395,11 @@ class StreamingMixin:
                         stream_state["cache_creation_input_tokens"] = usage.get(
                             "cache_creation_input_tokens", 0
                         )
+                        if (
+                            "cache_read_input_tokens" in usage
+                            or "cache_creation_input_tokens" in usage
+                        ):
+                            stream_state["cache_usage_reported"] = True
                         cw_5m, cw_1h = self._extract_anthropic_cache_ttl_metrics(usage)
                         stream_state["cache_creation_ephemeral_5m_input_tokens"] = cw_5m
                         stream_state["cache_creation_ephemeral_1h_input_tokens"] = cw_1h
@@ -2484,6 +2499,7 @@ class StreamingMixin:
                         cache_write_tokens=cache_write_tokens,
                         messages=next_forwarded,
                         original_messages=next_original,
+                        cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
                     )
 
                 # Active-compression denominator derived inside
@@ -2726,6 +2742,10 @@ class StreamingMixin:
                         cache_write_tokens=cache_write_tokens,
                         messages=tracker_messages,
                         original_messages=original_messages,
+                        cache_usage_reported=(
+                            stream_state.get("cache_read_input_tokens") is not None
+                            or stream_state.get("cache_creation_input_tokens") is not None
+                        ),
                     )
 
                 # CCR Feedback: record headroom_retrieve tool calls so
