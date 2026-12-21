@@ -15,6 +15,8 @@ import pytest
 from headroom.cache.miss_forensics import (
     MISS_CAUSES,
     RequestKeyFingerprint,
+    claude_model_key,
+    default_effort,
     diagnose,
     digest_messages,
     price_cache_write,
@@ -495,6 +497,8 @@ class TestCauses:
             "ttl_downgraded",
             "history_shortened",
             "message_rewritten",
+            "images_added",
+            "images_removed",
             "unknown",
         }
 
@@ -1113,3 +1117,223 @@ class TestLineageSplit:
         assert result.is_miss is False
         assert result.reason == MISS_COLD_START
         assert tracker._split_predecessor is None
+
+
+class TestRepeatedSegmentsAreNotRehashed:
+    """The fingerprint is taken on every response, hits included."""
+
+    def test_equal_system_and_tools_reuse_digests(self, monkeypatch: pytest.MonkeyPatch):
+        import headroom.cache.miss_forensics as mf
+
+        first = RequestKeyFingerprint.from_request(_body())
+        calls = {"stabilize": 0, "tools": 0}
+        real_stabilize, real_tools = mf.stabilize_volatile_text, mf._digest_tools_uncached
+
+        def stabilize(text):
+            calls["stabilize"] += 1
+            return real_stabilize(text)
+
+        def tools(value):
+            calls["tools"] += 1
+            return real_tools(value)
+
+        monkeypatch.setattr(mf, "stabilize_volatile_text", stabilize)
+        monkeypatch.setattr(mf, "_digest_tools_uncached", tools)
+        # A new request carries equal but freshly parsed objects.
+        again = RequestKeyFingerprint.from_request(json.loads(json.dumps(_body())))
+        assert calls == {"stabilize": 0, "tools": 0}
+        assert again == first
+        assert again.tools is first.tools
+
+    def test_a_changed_tool_or_system_block_is_digested_again(self):
+        first = RequestKeyFingerprint.from_request(_body())
+        cur = _body()
+        cur["tools"][0]["description"] = "Read files, now with globs"
+        cur["system"][0]["text"] = "You are a careful assistant at 2026-12-21T10:00:00Z."
+        changed = RequestKeyFingerprint.from_request(cur)
+        assert changed.tools[0].digest != first.tools[0].digest
+        assert changed.system[0].digest != first.system[0].digest
+        assert diagnose(first, changed).cause == "tool_schema_changed"
+
+
+class TestFingerprintMemory:
+    def test_equal_fingerprints_are_kept_once(self):
+        store = SessionTrackerStore()
+        body = _body()
+        history = body["messages"]
+        fingerprints = []
+        for turn in range(3):
+            ctx = contextvars.Context()
+            tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=history)
+            ctx.run(
+                tracker.update_from_response,
+                cache_read_tokens=0,
+                cache_write_tokens=3200,
+                messages=history,
+                key_fingerprint=RequestKeyFingerprint.from_request(json.loads(json.dumps(body))),
+            )
+            fingerprints.append(tracker._last_key_fingerprint)
+            history = history + [
+                {"role": "assistant", "content": f"a{turn}"},
+                {"role": "user", "content": f"u{turn}"},
+            ]
+        assert fingerprints[0] is fingerprints[1] is fingerprints[2]
+        kept = {id(fp) for fp in tracker._turn_fingerprints.values() if fp is not None}
+        assert kept == {id(fingerprints[0])}
+
+    def test_fingerprints_count_toward_the_byte_budget(self):
+        store = SessionTrackerStore()
+        ctx = contextvars.Context()
+        tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=_body()["messages"])
+        ctx.run(
+            tracker.update_from_response,
+            cache_read_tokens=0,
+            cache_write_tokens=3200,
+            messages=_body()["messages"],
+        )
+        without = store._tracked_bytes()
+        tracker._last_key_fingerprint = RequestKeyFingerprint.from_request(_body())
+        assert store._tracked_bytes() > without
+
+
+class TestModelIds:
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-5-20261101",
+            "anthropic/claude-opus-5-5",
+            "bedrock/us.anthropic.claude-opus-5-5-v1:0",
+            "us.anthropic.claude-opus-5-5-v1:0",
+            "claude-opus-5-5@20261101",
+            "claude-opus-5.5",
+            "openrouter/anthropic/claude-opus-5.5",
+            "claude-opus-5-5[1m]",
+        ],
+    )
+    def test_decorated_ids_are_priced_like_the_plain_id(self, model):
+        plain = price_cache_write("claude-opus-5-5", 1_000_000, "1h")
+        assert plain > 0
+        assert price_cache_write(model, 1_000_000, "1h") == plain
+        assert default_effort(model) == "medium"
+
+    def test_gateway_alias_is_priced_and_defaulted_as_its_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("HEADROOM_MODEL_ALIAS_MAP", '{"claude-opus": "claude-opus-5-5"}')
+        assert price_cache_write("claude-opus", 1_000_000, "5m") == price_cache_write(
+            "claude-opus-5-5", 1_000_000, "5m"
+        )
+        assert default_effort("claude-opus") == "medium"
+
+    @pytest.mark.parametrize(
+        ("model", "key"),
+        [
+            ("global.anthropic.claude-fable-5-2-v1:0", "claude-fable-5-2"),
+            ("claude-sonnet-5-5-20261201", "claude-sonnet-5-5"),
+            ("vertex_ai/claude-haiku-5-5@20261101", "claude-haiku-5-5"),
+            ("Claude-Opus-5-55", "claude-opus-5-55"),
+            ("gpt-5", "gpt-5"),
+        ],
+    )
+    def test_claude_model_key(self, model, key):
+        assert claude_model_key(model) == key
+
+    def test_effort_default_does_not_match_a_longer_version(self):
+        assert default_effort("claude-opus-5-55") == "high"
+        assert default_effort("claude-sonnet-5.5") == "high"
+
+
+class TestCheckpointTtlLifetime:
+    """TTL expiry is judged against the TTL the cached prefix was written with."""
+
+    @staticmethod
+    def _warm(tracker: PrefixCacheTracker, body: dict) -> None:
+        tracker.update_from_response(
+            cache_read_tokens=0,
+            cache_write_tokens=5000,
+            messages=body["messages"],
+            key_fingerprint=RequestKeyFingerprint.from_request(body),
+        )
+
+    @staticmethod
+    def _body_with_ttl(ttl: str | None) -> dict:
+        body = _body()
+        marker = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
+        body["system"][1]["cache_control"] = marker
+        del body["messages"][2]["content"][1]["cache_control"]
+        return body
+
+    def test_one_hour_breakpoint_idle_ten_minutes_is_not_expiry(self):
+        tracker = PrefixCacheTracker("anthropic")
+        body = self._body_with_ttl("1h")
+        self._warm(tracker, body)
+        miss = tracker.classify_cache_miss(
+            0,
+            body["messages"],
+            idle_seconds=600,
+            key_fingerprint=RequestKeyFingerprint.from_request(body),
+        )
+        assert miss.is_miss is True
+        assert miss.ttl_exceeded is False
+        assert miss.cache_ttl_seconds == 3600
+        assert miss.reason == MISS_UNKNOWN
+
+    def test_five_minute_write_then_one_hour_request_still_expired(self):
+        tracker = PrefixCacheTracker("anthropic")
+        self._warm(tracker, self._body_with_ttl(None))
+        cur = self._body_with_ttl("1h")
+        miss = tracker.classify_cache_miss(
+            0,
+            cur["messages"],
+            idle_seconds=400,
+            key_fingerprint=RequestKeyFingerprint.from_request(cur),
+        )
+        assert miss.ttl_exceeded is True
+        assert miss.cache_ttl_seconds == 300
+
+
+class TestImages:
+    @staticmethod
+    def _image() -> dict:
+        return {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+        }
+
+    def test_image_added_in_the_tail(self):
+        prev = _body()
+        cur = _body()
+        cur["messages"] += [
+            {"role": "assistant", "content": "d"},
+            {"role": "user", "content": [self._image()]},
+        ]
+        for cause in (
+            _diagnose(prev, cur),
+            diagnose(
+                RequestKeyFingerprint.from_request(prev),
+                RequestKeyFingerprint.from_request(cur),
+                previous_messages=prev["messages"],
+                current_messages=cur["messages"],
+            ),
+        ):
+            assert (cause.cause, cause.segment) == ("images_added", "messages")
+            assert cause.detail == "msg[4]/user:block[0].image"
+            assert cause.prefix_changed is True
+
+    def test_image_in_a_tool_result_removed(self):
+        prev = _body()
+        prev["messages"][2]["content"][0]["content"] = [
+            {"type": "text", "text": "screenshot"},
+            self._image(),
+        ]
+        cur = _body()
+        cause = _diagnose(prev, cur)
+        assert cause.cause == "images_removed"
+        assert cause.detail == "msg[2]/user:block[0].image"
+
+    def test_images_on_both_sides_are_not_a_cause(self):
+        prev = _body()
+        prev["messages"][0] = {"role": "user", "content": [self._image()]}
+        cur = json.loads(json.dumps(prev))
+        cur["messages"].append({"role": "assistant", "content": "ok"})
+        assert _diagnose(prev, cur).cause == "unknown"

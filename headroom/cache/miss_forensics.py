@@ -25,10 +25,13 @@ the Prometheus cause counter and the ``/stats`` ``miss_attribution`` block.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import os
 import re
+import threading
 import uuid as _uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -55,6 +58,8 @@ MISS_CAUSES: frozenset[str] = frozenset(
         "ttl_downgraded",
         "history_shortened",
         "message_rewritten",
+        "images_added",
+        "images_removed",
         "unknown",
     }
 )
@@ -88,7 +93,23 @@ _LABEL_LIMIT = 128
 # Models whose effort defaults to ``medium``; every other model that takes
 # effort defaults to ``high`` (https://platform.claude.com/docs/en/build-with-claude/effort,
 # "Default effort level"). Matches first-party and Bedrock/Vertex ids.
-_MEDIUM_EFFORT_DEFAULT = re.compile(r"claude-(?:opus|haiku)-5-5(?![0-9])")
+_MEDIUM_EFFORT_DEFAULT = re.compile(r"^claude-(?:opus|haiku)-5-5(?![0-9])")
+# Gateway and catalog decorations around a Claude model id (see claude_model_key).
+_DATE_SUFFIX = re.compile(r"-(?:20\d{6}|latest)$")
+_BEDROCK_VERSION_SUFFIX = re.compile(r"-v\d+(?::\d+)?$")
+_VERSION_DOTS = re.compile(r"(?<=\d)\.(?=\d)")
+# Digests of recently seen system blocks and tool lists. A Claude Code session
+# resends the same tools and system prompt on every turn, so the fingerprint
+# taken on each response reuses the last one's digests instead of re-hashing
+# (and re-stabilising) a few hundred KB per turn.
+_MEMO_LOCK = threading.Lock()
+_SYSTEM_MEMO: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_SYSTEM_MEMO_SIZE = 64
+# The memo keeps the block texts it is keyed on; cap what they add up to.
+_SYSTEM_MEMO_CHARS = 4_000_000
+_system_memo_chars = 0
+_TOOLS_MEMO: OrderedDict[tuple[Any, ...], tuple[list[Any], tuple[Any, ...]]] = OrderedDict()
+_TOOLS_MEMO_SIZE = 8
 _STANDARD_SPEED = "standard"
 
 
@@ -205,6 +226,8 @@ class MessageDigest:
     #: ``(where, ttl)`` for each ``cache_control`` marker: ``""`` for the
     #: message's own, ``block[i]`` for one on its i-th content block.
     checkpoints: tuple[tuple[str, str], ...] = ()
+    #: Index of the first content block that is or holds an image, else None.
+    image_block: int | None = None
 
 
 @dataclass(frozen=True)
@@ -234,11 +257,39 @@ def digest_tool_choice(tool_choice: Any) -> ChoiceDigest:
     return ChoiceDigest(label, _short_hash(tool_choice))
 
 
+def claude_model_key(model: str) -> str:
+    """``model`` reduced to the plain Claude id the price tables use.
+
+    Resolves a ``HEADROOM_MODEL_ALIAS_MAP`` gateway alias, then drops a
+    provider path (``anthropic/``, ``bedrock/``, ``openrouter/anthropic/``),
+    a Bedrock region and ``anthropic.`` prefix, a Vertex ``@date``, a Bedrock
+    ``-v1:0``, a ``[1m]`` context tag and a release date, and spells dotted
+    versions with hyphens: ``bedrock/us.anthropic.claude-opus-5-5-v1:0``,
+    ``claude-opus-5.5`` and ``claude-opus-5-5-20261101`` all give
+    ``claude-opus-5-5``. Ids that are not Claude come back lower-cased.
+    """
+    name = model.strip()
+    if os.environ.get("HEADROOM_MODEL_ALIAS_MAP", "").strip():
+        from headroom.pricing.litellm_pricing import alias_target
+
+        name = alias_target(name)
+    name = name.lower().rsplit("/", 1)[-1]
+    start = name.find("claude-")
+    if start < 0:
+        return name
+    name = name[start:].split("@", 1)[0]
+    if name.endswith("]") and "[" in name:
+        name = name[: name.rindex("[")]
+    name = _BEDROCK_VERSION_SUFFIX.sub("", name)
+    name = _DATE_SUFFIX.sub("", name)
+    return _VERSION_DOTS.sub("-", name)
+
+
 def default_effort(model: str | None) -> str | None:
     """The effort ``model`` runs at when the request omits it (None: unknown)."""
     if not isinstance(model, str) or not model:
         return None
-    return "medium" if _MEDIUM_EFFORT_DEFAULT.search(model.lower()) else "high"
+    return "medium" if _MEDIUM_EFFORT_DEFAULT.search(claude_model_key(model)) else "high"
 
 
 def digest_output_config(output_config: Any, model: str | None = None) -> ChoiceDigest:
@@ -279,12 +330,33 @@ def _cache_control_ttl(holder: Any) -> str | None:
     return ttl if isinstance(ttl, str) and ttl else _DEFAULT_TTL
 
 
+def _system_text_digests(text: str) -> tuple[str, str]:
+    """``(hash, hash of the stabilized text)`` of a system block, memoised."""
+    with _MEMO_LOCK:
+        hit = _SYSTEM_MEMO.get(text)
+        if hit is not None:
+            _SYSTEM_MEMO.move_to_end(text)
+            return hit
+    digests = (_text_hash(text), _text_hash(stabilize_volatile_text(text)))
+    if len(text) > _SYSTEM_MEMO_CHARS:
+        return digests
+    global _system_memo_chars
+    with _MEMO_LOCK:
+        if text not in _SYSTEM_MEMO:
+            _system_memo_chars += len(text)
+        _SYSTEM_MEMO[text] = digests
+        while len(_SYSTEM_MEMO) > _SYSTEM_MEMO_SIZE or _system_memo_chars > _SYSTEM_MEMO_CHARS:
+            evicted, _ = _SYSTEM_MEMO.popitem(last=False)
+            _system_memo_chars -= len(evicted)
+    return digests
+
+
 def digest_system(system: Any) -> tuple[SystemBlockDigest, ...]:
     """Digest an Anthropic ``system`` field (string or list of blocks)."""
     if system is None:
         return ()
     if isinstance(system, str):
-        return (SystemBlockDigest(_text_hash(system), _text_hash(stabilize_volatile_text(system))),)
+        return (SystemBlockDigest(*_system_text_digests(system)),)
     if not isinstance(system, list):
         digest = _short_hash(system)
         return (SystemBlockDigest(digest, digest),)
@@ -292,8 +364,8 @@ def digest_system(system: Any) -> tuple[SystemBlockDigest, ...]:
     for block in system:
         text = block.get("text") if isinstance(block, dict) else None
         if isinstance(text, str):
-            stable = _text_hash(stabilize_volatile_text(text))
-            out.append(SystemBlockDigest(_text_hash(text), stable, _cache_control_ttl(block)))
+            digest, stable = _system_text_digests(text)
+            out.append(SystemBlockDigest(digest, stable, _cache_control_ttl(block)))
         else:
             digest = _short_hash(block)
             out.append(SystemBlockDigest(digest, digest, _cache_control_ttl(block)))
@@ -301,9 +373,33 @@ def digest_system(system: Any) -> tuple[SystemBlockDigest, ...]:
 
 
 def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
-    """Digest an Anthropic ``tools`` list, keeping names and deferred flags."""
+    """Digest an Anthropic ``tools`` list, keeping names and deferred flags.
+
+    A list equal to a recently digested one reuses its digests: comparing it
+    with the kept copy is a memory compare, hashing it is a JSON encode.
+    """
     if not isinstance(tools, list):
         return ()
+    key = tuple(
+        t.get("name") if isinstance(t, dict) and isinstance(t.get("name"), str) else None
+        for t in tools
+    )
+    with _MEMO_LOCK:
+        hit = _TOOLS_MEMO.get(key)
+        if hit is not None and hit[0] == tools:
+            _TOOLS_MEMO.move_to_end(key)
+            return hit[1]  # type: ignore[return-value]
+    digests = _digest_tools_uncached(tools)
+    kept = copy.deepcopy(tools)
+    with _MEMO_LOCK:
+        _TOOLS_MEMO[key] = (kept, digests)
+        _TOOLS_MEMO.move_to_end(key)
+        while len(_TOOLS_MEMO) > _TOOLS_MEMO_SIZE:
+            _TOOLS_MEMO.popitem(last=False)
+    return digests
+
+
+def _digest_tools_uncached(tools: list[Any]) -> tuple[ToolDigest, ...]:
     out: list[ToolDigest] = []
     for index, tool in enumerate(tools):
         if not isinstance(tool, dict):
@@ -358,6 +454,51 @@ def _message_checkpoints(raw: Any) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+def _is_image_block(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    if block.get("type") == "image":
+        return True
+    inner = block.get("content") if block.get("type") == "tool_result" else None
+    return isinstance(inner, list) and any(
+        isinstance(b, dict) and b.get("type") == "image" for b in inner
+    )
+
+
+def _message_image_block(raw: Any) -> int | None:
+    """Index of the first block of ``raw`` that is or holds an image."""
+    content = raw.get("content") if isinstance(raw, dict) else None
+    if not isinstance(content, list):
+        return None
+    return next((i for i, block in enumerate(content) if _is_image_block(block)), None)
+
+
+def _first_image(per_message: Iterable[tuple[str, int | None]]) -> tuple[int, str, int] | None:
+    """``(message index, role, block index)`` of the first image, else None."""
+    for index, (role, block) in enumerate(per_message):
+        if block is not None:
+            return index, role, block
+    return None
+
+
+def _diff_images(
+    before: tuple[int, str, int] | None, after: tuple[int, str, int] | None
+) -> tuple[str, str] | None:
+    """Images appearing in or leaving the prompt, which re-keys the message cache.
+
+    Anthropic's caching docs list adding or removing images anywhere in the
+    prompt among the changes that invalidate the message blocks.
+    """
+    if (before is None) == (after is None):
+        return None
+    if after is not None:
+        index, role, block = after
+        return "images_added", f"msg[{index}]/{role}:block[{block}].image"
+    assert before is not None
+    index, role, block = before
+    return "images_removed", f"msg[{index}]/{role}:block[{block}].image"
+
+
 def _digest_message(raw: Any) -> MessageDigest:
     if not isinstance(raw, dict):
         return MessageDigest("?", (("?", _short_hash(raw)),))
@@ -374,7 +515,13 @@ def _digest_message(raw: Any) -> MessageDigest:
     extra = {k: v for k, v in canonical.items() if k not in ("role", "content")}
     if extra:
         blocks.append(("fields", _short_hash(extra)))
-    return MessageDigest(role, tuple(blocks), _message_ttl(raw), _message_checkpoints(raw))
+    return MessageDigest(
+        role,
+        tuple(blocks),
+        _message_ttl(raw),
+        _message_checkpoints(raw),
+        _message_image_block(raw),
+    )
 
 
 def digest_messages(messages: Any) -> tuple[MessageDigest, ...]:
@@ -775,6 +922,20 @@ def diagnose(
             )
             return _diff_messages(before or (), after or ())
 
+        def images(fp: RequestKeyFingerprint, raw: list[Any] | None) -> tuple[int, str, int] | None:
+            if raw is not None:
+                return _first_image(
+                    (
+                        str(m.get("role", "?")) if isinstance(m, dict) else "?",
+                        _message_image_block(m),
+                    )
+                    for m in raw
+                )
+            return _first_image((d.role, d.image_block) for d in fp.messages or ())
+
+        def diff_images() -> tuple[str, str] | None:
+            return _diff_images(images(p, previous_messages), images(c, current_messages))
+
         def diff_ttl() -> tuple[str, str] | None:
             return _diff_ttl(
                 p._checkpoint_ttls(previous_messages),
@@ -804,6 +965,7 @@ def diagnose(
         has_prev = previous_messages is not None or p.messages is not None
         has_cur = current_messages is not None or c.messages is not None
         if has_prev and has_cur:
+            checks.append(("messages", diff_images))
             checks.append(("messages", diff_messages))
         if keyed:
             checks.append(("ttl", diff_ttl))
@@ -838,28 +1000,36 @@ def price_cache_write(model: str, tokens: int, ttl: str = _DEFAULT_TTL) -> float
     """USD to write ``tokens`` into the prompt cache at ``ttl`` for ``model``.
 
     Prefers the catalog's published cache-write rate, then derives one from the
-    model's base input rate with Anthropic's structural multipliers. ``0.0``
-    when the model is unpriced; callers show the token count alongside so an
-    unpriced miss never reads as free.
+    model's base input rate with Anthropic's structural multipliers. The id is
+    looked up as sent, as the cost tracker resolves it (gateway alias and
+    provider prefix), and as its plain Claude id (:func:`claude_model_key`), so
+    dated, Bedrock, Vertex and dotted ids are priced like the model they name.
+    ``0.0`` when the model is unpriced; callers show the token count alongside
+    so an unpriced miss never reads as free.
     """
     if tokens <= 0 or not model:
         return 0.0
     try:
         from headroom.pricing.cache_ttl import cache_write_multiplier
-        from headroom.pricing.litellm_pricing import get_model_pricing
+        from headroom.pricing.litellm_pricing import get_model_pricing, resolve_litellm_model
 
         ttl = ttl if ttl in _TTL_RANK else _DEFAULT_TTL
         multiplier = cache_write_multiplier(ttl)
+        plain = claude_model_key(model)
         rate: float | None = None
-        pricing = get_model_pricing(model)
-        if pricing is not None:
+        for candidate in dict.fromkeys((model, resolve_litellm_model(model), plain)):
+            pricing = get_model_pricing(candidate)
+            if pricing is None:
+                continue
             rate = pricing.cache_write_1h_per_1m if ttl == "1h" else pricing.cache_write_5m_per_1m
             if rate is None and pricing.input_cost_per_1m:
                 rate = pricing.input_cost_per_1m * multiplier
+            if rate is not None:
+                break
         if rate is None:
             from headroom.pricing.anthropic_prices import ANTHROPIC_PRICES
 
-            row = ANTHROPIC_PRICES.get(model)
+            row = ANTHROPIC_PRICES.get(model) or ANTHROPIC_PRICES.get(plain)
             if row is not None:
                 rate = row.input_per_1m * multiplier
         if rate is None:
@@ -877,6 +1047,7 @@ __all__ = [
     "MessageDigest",
     "MissCause",
     "RequestKeyFingerprint",
+    "claude_model_key",
     "SystemBlockDigest",
     "ThinkingDigest",
     "ToolDigest",

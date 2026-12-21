@@ -81,6 +81,8 @@ _CACHE_TTL_CLEANUP_MARGIN_SECONDS = 60
 # request that resumes an older snapshot keeps it next-newest, so any number
 # of forks off one turn leaves that turn resumable.
 _LINEAGE_HISTORY = 3
+# Lifetime of the prompt-cache TTLs a ``cache_control`` marker can ask for.
+_TTL_LABEL_SECONDS = {"5m": 300, "1h": 3600}
 
 # Opt-in file for SessionTrackerStore state across a graceful restart. It holds
 # conversation content, so nothing is written unless an operator sets it.
@@ -1373,8 +1375,9 @@ class PrefixCacheTracker:
         ) = None
         # The fingerprint each kept turn's request had, beside _turn_states,
         # so a request that resumes an older turn is diagnosed against that
-        # turn's key and not the last sibling's. Hashes only (a few hundred
-        # bytes per turn), so it is left out of the memory-budget estimate.
+        # turn's key and not the last sibling's. Digests only, but one per
+        # system block and tool (about 14 KB for 80 tools), so equal ones are
+        # shared (_shared_fingerprint) and counted in the store's byte budget.
         self._turn_fingerprints: dict[int, RequestKeyFingerprint | None] = {}
         # When each kept turn's response arrived, so a lineage split off an
         # older turn measures idle time from that turn (not persisted; a
@@ -1469,7 +1472,7 @@ class PrefixCacheTracker:
         self._last_activity = time.time()
         self._turn_number += 1
         self._remember_messages(original_messages or messages, messages)
-        self._last_key_fingerprint = key_fingerprint
+        self._last_key_fingerprint = self._shared_fingerprint(key_fingerprint)
         self._split_predecessor = None
 
         # Compute total cached tokens (read + write = what's in cache now)
@@ -1577,6 +1580,21 @@ class PrefixCacheTracker:
                 self.reasoning_drop_upto,
             ) = state
             self._last_key_fingerprint = self._turn_fingerprints.get(turn)
+
+    def _shared_fingerprint(
+        self, fingerprint: RequestKeyFingerprint | None
+    ) -> RequestKeyFingerprint | None:
+        """An equal fingerprint this tracker already keeps, else ``fingerprint``.
+
+        Consecutive turns of a conversation usually share every segment, so
+        the kept turns point at one object instead of a copy each.
+        """
+        if fingerprint is None:
+            return None
+        for kept in (self._last_key_fingerprint, *self._turn_fingerprints.values()):
+            if kept is not None and kept is not fingerprint and kept == fingerprint:
+                return kept
+        return fingerprint
 
     def _predecessor_state(
         self, turn: int | None
@@ -1754,6 +1772,12 @@ class PrefixCacheTracker:
                 idle_seconds = max(0.0, time.time() - last_activity)
         if idle_seconds is None:
             idle_seconds = self.seconds_since_activity()
+        # The prefix lives as long as the longest TTL its checkpoints asked
+        # for: a 1h breakpoint keeps it past the 5m default (#1309 review).
+        from headroom.cache.miss_forensics import RequestKeyFingerprint as _Fingerprint
+
+        asked = (previous_fingerprint or _Fingerprint())._max_ttl_with(previous_messages)
+        ttl = max(ttl, _TTL_LABEL_SECONDS.get(asked or "", 0))
 
         # Nothing was cached last turn → cold start, not a miss.
         if expected <= 0:
@@ -2012,6 +2036,21 @@ def _without_leading_system(chain: list[Any]) -> list[Any]:
     return chain[start:] if start else chain
 
 
+def _fingerprints_bytes(fingerprints: Any) -> int:
+    """Approximate bytes of request-key fingerprints, shared digests once."""
+    parts: dict[int, Any] = {}
+    count = 0
+    for fp in fingerprints:
+        count += 1
+        for part in (fp.system, fp.tools, fp.messages or ()):
+            parts[id(part)] = part
+    # Each digest is a small frozen dataclass holding a few short strings.
+    return 256 * count + sum(
+        160 * len(part) + sum(len(str(getattr(d, "name", ""))) for d in part)
+        for part in parts.values()
+    )
+
+
 def _appends_reply(history: list[Any], previous: list[Any]) -> bool:
     """True when ``history``, which extends ``previous``, adds an assistant turn.
 
@@ -2193,10 +2232,19 @@ class SessionTrackerStore:
             }
             for snapshot, _ in self._lineage_history.get(key, ()):
                 lists[id(snapshot)] = snapshot
-            ids = tuple(lists)
+            fingerprints = {
+                id(fp): fp
+                for fp in (tracker._last_key_fingerprint, *tracker._turn_fingerprints.values())
+                if fp is not None
+            }
+            ids = (*lists, *fingerprints)
             cached = self._sizes.get(key)
             if cached is None or cached[0] != ids:
-                cached = (ids, sum(approx_bytes(messages) for messages in lists.values()))
+                cached = (
+                    ids,
+                    sum(approx_bytes(messages) for messages in lists.values())
+                    + _fingerprints_bytes(fingerprints.values()),
+                )
             sizes[key] = cached
         self._sizes = sizes
         return sum(size for _, size in sizes.values())
