@@ -1718,8 +1718,10 @@ class RequestTransformer:
         self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
         """``sent``: see :meth:`headroom.proxy.compress_turn.CompressTurn.transform`."""
-        # A copy of the entries: a hook may replace a slot of the list in place.
-        before_hooks = list(messages) if sent is not None else messages
+        # Copies by value: a hook may replace a list slot or edit a message (or
+        # a nested block) in place, and ``sent`` can share those dicts.
+        before_hooks = copy.deepcopy(messages) if sent is not None else messages
+        sent = copy.deepcopy(sent)
         transforms: list[str] = []
         headers: dict[str, str] = {}
         messages_rewritten = False

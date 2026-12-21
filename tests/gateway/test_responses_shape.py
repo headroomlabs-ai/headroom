@@ -917,6 +917,37 @@ def test_a_declared_prefix_unstable_hook_is_skipped_in_replay_mode(
     assert sent2[: len(sent1)] == sent1
 
 
+class _EditListingInPlaceFromTurnTwo:
+    """From turn 2, edits the developer listing's dict in place instead of
+    replacing its list slot."""
+
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def on_request(self, ctx) -> None:
+        self.calls += 1
+        if self.calls < 2:
+            return
+        for m in ctx.messages:
+            if m.get("role") == "developer" and "skills" in json.dumps(m):
+                m["content"] = "skills: short"
+
+
+def test_an_in_place_hook_edit_of_a_sent_message_is_put_back(make_headroom_client):
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    register_turn_hook(_EditListingInPlaceFromTurnTwo())
+    client = make_headroom_client(optimize=False)
+    sent1, sent2 = _two_codex_turns(
+        client, _text_item("developer", "<skills> " + "skills " * 80), _text_item("user", "go")
+    )
+    assert "skills: short" not in json.dumps(sent1)
+    assert sent2[: len(sent1)] == sent1
+
+
 class _TagListing:
     name = savings_source = "skill_search"
     stream_safe = True
