@@ -1042,21 +1042,25 @@ def _client_marker_positions(
     return positions
 
 
-def _nested_marker_positions(messages: list[dict[str, Any]]) -> set[tuple[int, int, int]]:
-    """(message, block, sub-block) of every marker inside a block (a tool_result)."""
-    positions: set[tuple[int, int, int]] = set()
+def _nested_marker_blocks(messages: list[dict[str, Any]]) -> set[tuple[int, int, Any]]:
+    """(message, block, tool_use_id) of every block holding a marker inside it.
+
+    Block-level, not sub-block: compression may merge a tool result's
+    sub-blocks and carry the marker to a new index within the same result.
+    """
+    blocks: set[tuple[int, int, Any]] = set()
     for mi, msg in enumerate(messages):
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             continue
         for bi, b in enumerate(content):
             inner = b.get("content") if isinstance(b, dict) else None
-            if not isinstance(inner, list):
-                continue
-            for si, sub in enumerate(inner):
-                if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
-                    positions.add((mi, bi, si))
-    return positions
+            if isinstance(inner, list) and any(
+                isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict)
+                for sub in inner
+            ):
+                blocks.add((mi, bi, b.get("tool_use_id")))
+    return blocks
 
 
 def normalize_message_cache_control(
@@ -1212,14 +1216,14 @@ def normalize_message_cache_control(
         and not positions
         and (
             not place_unmarked
-            or bool(_nested_marker_positions(client_messages) & _nested_marker_positions(out))
+            or bool(_nested_marker_blocks(client_messages) & _nested_marker_blocks(out))
         )
     ):
         # A checkpoint the client put inside a tool_result is still the
         # client's message breakpoint: adding a generated one on top can push
         # the request past the four-breakpoint budget, and the budget guard
         # would then drop the client's nested checkpoint instead. Only while
-        # it survives on the same block in the outbound messages: a path that
+        # it survives in the same tool result outbound: a path that
         # stripped it (the cache-mode delta) still needs the generated
         # breakpoint, and a nested marker replayed from an earlier turn's
         # prefix is not the client's current checkpoint.

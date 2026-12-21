@@ -364,3 +364,18 @@ def test_replayed_nested_checkpoint_does_not_stand_in_for_the_clients_moved_one(
     forwarded = normalize_message_cache_control(outbound, previous, client_messages=client)
 
     assert forwarded[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_nested_checkpoint_moved_by_a_sub_block_merge_still_counts() -> None:
+    # Compression can merge a tool result's text sub-blocks, carrying the
+    # client's checkpoint from sub-block 1 to sub-block 0 of the same result.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    result = _nested_marked_result(None)
+    result["content"].append({"type": "text", "text": "done", "cache_control": one_hour})
+    client = _message([result, _text("next?")])
+    merged = _message([_nested_marked_result(one_hour), _text("next?")])
+
+    forwarded = normalize_message_cache_control(merged, None, client_messages=client)
+
+    assert forwarded[0]["content"][0]["content"][0]["cache_control"] == one_hour
+    assert "cache_control" not in forwarded[0]["content"][-1]
