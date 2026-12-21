@@ -7784,9 +7784,10 @@ class ContentRouter(Transform):
                 if idle_f is not None and math.isfinite(idle_f) and idle_f >= 0.0:
                     netcost_p_alive_override = max(0.0, 1.0 - idle_f / netcost_ttl)
             if kwargs.get("cache_cold") is True:
-                # The caller knows nothing is cached for this conversation
-                # yet (a fresh lineage), so there is no warm suffix to lose;
-                # a zero idle gap must not price it as fully warm.
+                # The upstream reported zero cache reads and writes on this
+                # conversation's last turn, so nothing is cached: there is no
+                # warm suffix to lose, and a zero idle gap must not price it
+                # as fully warm. A fresh lineage alone is not proof of cold.
                 netcost_p_alive_override = 0.0
 
         # Tasks: list of (slot_index, content, context, bias, content_key,

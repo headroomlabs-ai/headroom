@@ -150,3 +150,59 @@ def test_cold_only_after_an_observed_zero_cache_turn(first_usage, expected):
             ]
 
     assert seen == expected
+
+
+def _sse(*events: dict[str, Any]) -> bytearray:
+    import json
+
+    return bytearray(
+        b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+    )
+
+
+def _stream_usage(*events: dict[str, Any]) -> dict[str, Any] | None:
+    from headroom.proxy.handlers.streaming import StreamingMixin
+
+    class _Parser(StreamingMixin):
+        def __init__(self) -> None:
+            pass
+
+    return _Parser()._parse_sse_usage_from_buffer({"sse_buffer": _sse(*events)}, "anthropic")
+
+
+def _start(**usage: int) -> dict[str, Any]:
+    return {"type": "message_start", "message": {"usage": {"input_tokens": 0, **usage}}}
+
+
+def _delta(**usage: int) -> dict[str, Any]:
+    return {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 5, **usage}}
+
+
+class TestStreamedCacheUsage:
+    """Upstreams such as Fireworks send the cache counts only in message_delta."""
+
+    def test_cache_counts_only_in_message_delta_are_reported(self):
+        usage = _stream_usage(
+            _start(),
+            _delta(input_tokens=1200, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+        )
+        assert usage is not None and usage.get("cache_usage_reported")
+        tracker = PrefixCacheTracker("anthropic")
+        tracker.update_from_response(
+            cache_read_tokens=usage["cache_read_input_tokens"],
+            cache_write_tokens=usage["cache_creation_input_tokens"],
+            messages=[{"role": "user", "content": "hi"}],
+            cache_usage_reported=bool(usage.get("cache_usage_reported")),
+        )
+        assert tracker.cache_known_cold() is True
+
+    def test_zeros_in_message_delta_keep_a_message_start_hit(self):
+        usage = _stream_usage(
+            _start(cache_read_input_tokens=9000, cache_creation_input_tokens=0),
+            _delta(cache_read_input_tokens=0, cache_creation_input_tokens=0),
+        )
+        assert usage is not None and usage["cache_read_input_tokens"] == 9000
+
+    def test_no_cache_counts_anywhere_are_not_reported(self):
+        usage = _stream_usage(_start(), _delta(input_tokens=1200))
+        assert usage is not None and not usage.get("cache_usage_reported")

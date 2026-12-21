@@ -385,6 +385,14 @@ class StreamingMixin:
                             value = usage_int(delta_usage.get(key))
                             if value > usage_int(usage_found.get(key)):
                                 usage_found[key] = value
+                        # Counts reported only here still say whether the
+                        # cache was cold; the max above keeps a hit from
+                        # message_start, so explicit zeros here cannot hide it.
+                        if (
+                            "cache_read_input_tokens" in delta_usage
+                            or "cache_creation_input_tokens" in delta_usage
+                        ):
+                            usage_found["cache_usage_reported"] = 1
                         # Their TTL split too, or one-hour writes price as five-minute.
                         delta_5m, delta_1h = self._extract_anthropic_cache_ttl_metrics(delta_usage)
                         for key, value in (
@@ -2412,14 +2420,15 @@ class StreamingMixin:
                         if "input_tokens" in usage:
                             stream_state["input_tokens"] = usage["input_tokens"]
                             stream_state["backend_input_tokens"] = usage["input_tokens"]
-                        if "cache_read_input_tokens" in usage:
-                            stream_state["cache_read_input_tokens"] = usage[
-                                "cache_read_input_tokens"
-                            ]
-                        if "cache_creation_input_tokens" in usage:
-                            stream_state["cache_creation_input_tokens"] = usage[
-                                "cache_creation_input_tokens"
-                            ]
+                        # Usage is cumulative: keep the larger cache count, so
+                        # zeros here never turn a message_start hit into a
+                        # cold-looking turn.
+                        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                            if key in usage:
+                                stream_state["cache_usage_reported"] = True
+                                stream_state[key] = max(
+                                    usage_int(usage[key]), usage_int(stream_state.get(key))
+                                )
 
                     # Handle errors
                     failed, terminal = _sse_event_outcome(
