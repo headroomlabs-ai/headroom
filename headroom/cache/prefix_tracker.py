@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
 
 if TYPE_CHECKING:
+    from headroom.cache.miss_forensics import RequestKeyFingerprint
     from headroom.memory.tracker import ComponentStats
 
 from .prefix_replay import prefix_replay_enabled
@@ -116,6 +117,12 @@ def prefix_state_file() -> str | None:
 _resolved_turn: ContextVar[tuple[Any, int, tuple[Any, ...] | None] | None] = ContextVar(
     "headroom_resolved_lineage_turn", default=None
 )
+# (tracker, turn, cache-key fingerprint of the turn it resumed): the previous
+# request's key for this request's miss diagnosis, read like ``_resolved_turn``
+# so a sibling's response cannot swap it in between.
+_resolved_key_fingerprint: ContextVar[tuple[Any, int, Any] | None] = ContextVar(
+    "headroom_resolved_key_fingerprint", default=None
+)
 
 
 @dataclass
@@ -177,6 +184,32 @@ class CacheMissAttribution:
     cache_read_tokens: int = 0
     prefix_changed: bool = False
     ttl_exceeded: bool = False
+    # Whole-cache-key forensics (headroom.cache.miss_forensics), set on a miss:
+    # which segment of model -> system -> tools -> thinking -> messages changed
+    # first, named without content, and what this turn's cache write cost.
+    cause: str | None = None
+    cause_detail: str | None = None
+    rewrite_tokens: int = 0
+    rewrite_usd: float = 0.0
+
+    def describe(self) -> str:
+        """One-line ``key=value`` form for the CACHE-MISS-ATTRIBUTION log."""
+        parts = [
+            f"reason={self.reason}",
+            f"idle={self.idle_seconds:.0f}s",
+            f"ttl={self.cache_ttl_seconds}s",
+            f"expected_cached={self.expected_cached_tokens:,}",
+            f"prefix_changed={self.prefix_changed}",
+            f"ttl_exceeded={self.ttl_exceeded}",
+        ]
+        if self.cause is not None:
+            parts.append(f"cause={self.cause}")
+            if self.cause_detail:
+                parts.append(f"detail={self.cause_detail}")
+        if self.rewrite_tokens:
+            parts.append(f"rewrite_tokens={self.rewrite_tokens:,}")
+            parts.append(f"rewrite_usd={self.rewrite_usd:.4f}")
+        return " ".join(parts)
 
 
 def _strip_cache_control(obj: Any) -> Any:
@@ -1326,6 +1359,23 @@ class PrefixCacheTracker:
         self._last_activity: float = time.time()
         self._last_original_messages: list[dict[str, Any]] = []
         self._last_forwarded_messages: list[dict[str, Any]] = []
+        # Non-message cache-key segments (model, system, tools, thinking, TTL)
+        # of the last forwarded request, so a miss can be attributed to a
+        # change the forwarded messages alone cannot show.
+        self._last_key_fingerprint: RequestKeyFingerprint | None = None
+        # Set by SessionTrackerStore.resolve_tracker when this lineage was
+        # started because the non-message cache key changed under a
+        # continuing conversation: the predecessor's (cached tokens, forwarded
+        # messages, fingerprint, last activity). Consumed by the first
+        # classify_cache_miss, which would otherwise see a silent cold start.
+        self._split_predecessor: (
+            tuple[int, list[dict[str, Any]], RequestKeyFingerprint | None, float] | None
+        ) = None
+        # The fingerprint each kept turn's request had, beside _turn_states,
+        # so a request that resumes an older turn is diagnosed against that
+        # turn's key and not the last sibling's. Hashes only (a few hundred
+        # bytes per turn), so it is left out of the memory-budget estimate.
+        self._turn_fingerprints: dict[int, RequestKeyFingerprint | None] = {}
         # Identity of this conversation lineage for savings accounting (see
         # ``headroom.proxy.conversation_savings``). Random per tracker, so a
         # restored or re-created tracker counts its transcript once more
@@ -1395,6 +1445,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        key_fingerprint: RequestKeyFingerprint | None = None,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1407,10 +1458,15 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            key_fingerprint: Cache-key segments of the forwarded request
+                (``RequestKeyFingerprint.from_request``), kept for the next
+                turn's :meth:`classify_cache_miss`.
         """
         self._last_activity = time.time()
         self._turn_number += 1
         self._remember_messages(original_messages or messages, messages)
+        self._last_key_fingerprint = key_fingerprint
+        self._split_predecessor = None
 
         # Compute total cached tokens (read + write = what's in cache now)
         total_cached = cache_read_tokens + cache_write_tokens
@@ -1493,6 +1549,7 @@ class PrefixCacheTracker:
                     mutable_state[5] = resolved[2][5]
                     state = tuple(mutable_state)
                 self._turn_states[resolved[1]] = state
+                self._turn_fingerprints[resolved[1]] = self._last_key_fingerprint
             # The request has its response; later reads see the current state.
             _resolved_turn.set((self, resolved[1], None))
 
@@ -1502,7 +1559,9 @@ class PrefixCacheTracker:
         A turn still in flight (or one recorded before turn tracking) has no
         state yet; the current state stands, as it did before.
         """
-        state = self._turn_states.get(turn) if turn is not None else None
+        if turn is None:
+            return
+        state = self._turn_states.get(turn)
         if state is not None:
             (
                 self._turn_number,
@@ -1512,6 +1571,22 @@ class PrefixCacheTracker:
                 self._last_forwarded_messages,
                 self.reasoning_drop_upto,
             ) = state
+            self._last_key_fingerprint = self._turn_fingerprints.get(turn)
+
+    def _request_key_fingerprint(self) -> RequestKeyFingerprint | None:
+        """The cache-key fingerprint of the turn this request resumed."""
+        resolved = _resolved_turn.get()
+        snapshot = _resolved_key_fingerprint.get()
+        if (
+            resolved is not None
+            and resolved[0] is self
+            and snapshot is not None
+            and snapshot[0] is self
+            and snapshot[1] == resolved[1]
+        ):
+            fingerprint: RequestKeyFingerprint | None = snapshot[2]
+            return fingerprint
+        return self._last_key_fingerprint
 
     def request_reasoning_drop_floor(self) -> int:
         """Return the sticky reasoning-drop floor for this request's resolved turn."""
@@ -1579,6 +1654,12 @@ class PrefixCacheTracker:
         cache_read_tokens: int,
         current_forwarded_messages: list[dict[str, Any]],
         idle_seconds: float | None = None,
+        *,
+        key_fingerprint: RequestKeyFingerprint | None = None,
+        cache_write_tokens: int = 0,
+        model: str | None = None,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
     ) -> CacheMissAttribution:
         """Attribute *this turn's* cache outcome: hit, TTL lapse, or prefix change.
 
@@ -1587,9 +1668,26 @@ class PrefixCacheTracker:
         ``_last_forwarded_messages``, ``_last_activity``), all of which
         ``update_from_response`` overwrites.
 
+        ``key_fingerprint`` is this request's
+        :class:`~headroom.cache.miss_forensics.RequestKeyFingerprint`. With it,
+        a miss is also diagnosed across the whole cache key (model, tools,
+        speed, system, tool_choice, thinking, output_config, TTL), not only the
+        forwarded messages, and a changed system prompt or tool list counts as
+        ``prefix_change`` with the segment named in ``cause`` /
+        ``cause_detail`` (#1309). ``cache_write_tokens`` is priced at
+        ``model``'s cache-write rates (per TTL when the response split it into
+        ``cache_write_5m_tokens`` / ``cache_write_1h_tokens``) as what the miss
+        cost to rewrite.
+
         Attribution only fires when the previous turn left a cacheable prefix
-        (``_cached_token_count > 0``); the very first warm turn has nothing to
-        miss against, so it is reported as ``cold_start`` with ``is_miss=False``.
+        (``_cached_token_count > 0``); with nothing to miss against the turn
+        is reported as ``cold_start`` with ``is_miss=False``. One exception: a
+        lineage :class:`SessionTrackerStore` split off because the cache key
+        changed under a continuing conversation (tools, model, tool_choice,
+        thinking, output_config, or the system prompt within one session id)
+        has no turn of its own yet, and its first turn is measured against the
+        predecessor's cached prefix. A zero read there is a miss, where it used
+        to be a ``cold_start``; it is counted in the miss totals.
 
         When a hit was expected but ``cache_read_tokens == 0``:
 
@@ -1610,11 +1708,24 @@ class PrefixCacheTracker:
         Returns a :class:`CacheMissAttribution`; ``is_miss`` is False for hits
         and cold starts.
         """
-        if idle_seconds is None:
-            idle_seconds = self.seconds_since_activity()
         ttl = self.resolved_cache_ttl_seconds()
         # The turn this request resumed, not whichever sibling answered last.
-        expected = self._request_turn_state()[1]
+        resumed = self._request_turn_state()
+        expected = resumed[1]
+        previous_messages: list[dict[str, Any]] = resumed[4]
+        previous_fingerprint = self._request_key_fingerprint()
+
+        # A lineage the store split off because the cache key changed (tools,
+        # model, thinking, system prompt) has no turn of its own yet, but its
+        # predecessor's prefix is what the provider had cached: a miss here is
+        # that key change, not a cold start (#1309).
+        split = self._split_predecessor
+        if expected <= 0 and split is not None and split[0] > 0 and cache_read_tokens <= 0:
+            expected, previous_messages, previous_fingerprint, last_activity = split
+            if idle_seconds is None:
+                idle_seconds = max(0.0, time.time() - last_activity)
+        if idle_seconds is None:
+            idle_seconds = self.seconds_since_activity()
 
         # Nothing was cached last turn → cold start, not a miss.
         if expected <= 0:
@@ -1640,7 +1751,32 @@ class PrefixCacheTracker:
 
         # Full miss on a prefix we expected cached. Attribute it.
         ttl_exceeded = idle_seconds > ttl
-        prefix_changed = not self._forwarded_prefix_stable(current_forwarded_messages)
+        messages_changed = not self._forwarded_prefix_stable(
+            current_forwarded_messages, previous_messages
+        )
+
+        from headroom.cache.miss_forensics import MissCause, diagnose
+
+        try:
+            cause = diagnose(
+                previous_fingerprint,
+                key_fingerprint,
+                previous_messages=previous_messages,
+                current_messages=current_forwarded_messages,
+                rewrite_tokens=cache_write_tokens,
+                model=model,
+                rewrite_5m_tokens=cache_write_5m_tokens,
+                rewrite_1h_tokens=cache_write_1h_tokens,
+            )
+        except Exception:
+            # A diagnostic must never break the turn's accounting.
+            logger.debug("PrefixCacheTracker: miss diagnosis failed", exc_info=True)
+            cause = MissCause(rewrite_tokens=max(0, int(cache_write_tokens or 0)))
+        prefix_changed = messages_changed or cause.prefix_changed
+        if messages_changed and cause.cause == MISS_UNKNOWN:
+            # The raw messages differ but their canonical forms do not: only
+            # cache_control markers or transport annotations moved.
+            cause.detail = "messages:annotations_only"
 
         if ttl_exceeded:
             reason = MISS_TTL_EXPIRY  # TTL wins ties (see docstring)
@@ -1658,9 +1794,17 @@ class PrefixCacheTracker:
             cache_read_tokens=cache_read_tokens,
             prefix_changed=prefix_changed,
             ttl_exceeded=ttl_exceeded,
+            cause=cause.cause,
+            cause_detail=cause.detail or None,
+            rewrite_tokens=cause.rewrite_tokens,
+            rewrite_usd=cause.rewrite_usd,
         )
 
-    def _forwarded_prefix_stable(self, current_forwarded_messages: list[dict[str, Any]]) -> bool:
+    def _forwarded_prefix_stable(
+        self,
+        current_forwarded_messages: list[dict[str, Any]],
+        previous_forwarded_messages: list[dict[str, Any]] | None = None,
+    ) -> bool:
         """True if last turn's forwarded prefix is still an exact prefix of this turn's.
 
         The cached prefix is whatever we forwarded last turn. If those exact
@@ -1669,7 +1813,11 @@ class PrefixCacheTracker:
         content. Anything else (a frozen message rewritten, the prefix
         reordered, the list now shorter) counts as a prefix change.
         """
-        prev: list[dict[str, Any]] = self._request_turn_state()[4]
+        prev: list[dict[str, Any]] = (
+            previous_forwarded_messages
+            if previous_forwarded_messages is not None
+            else self._request_turn_state()[4]
+        )
         if not prev:
             # No recorded prefix to compare — can't claim it changed.
             return True
@@ -1822,6 +1970,33 @@ class PrefixCacheTracker:
             chars += 20
             counts.append(max(1, int(chars / 3.5)))
         return counts
+
+
+def _without_leading_system(chain: list[Any]) -> list[Any]:
+    """``chain`` past its leading run of ``role:"system"`` entries."""
+    start = 0
+    while (
+        start < len(chain)
+        and isinstance(chain[start], dict)
+        and chain[start].get("role") == "system"
+    ):
+        start += 1
+    return chain[start:] if start else chain
+
+
+def _appends_reply(history: list[Any], previous: list[Any]) -> bool:
+    """True when ``history``, which extends ``previous``, adds an assistant turn.
+
+    A conversation that continues a recorded request resends it and appends
+    the assistant's answer before the next user turn. A request that only
+    repeats the recorded history (a fan-out worker with its own system
+    prompt and the same opening, a side query over the same messages) or
+    appends user turns alone is not that conversation's next turn.
+    """
+    return any(
+        isinstance(entry, dict) and entry.get("role") == "assistant"
+        for entry in history[len(previous) :]
+    )
 
 
 def _lineage_snapshot(obj: Any) -> Any:
@@ -2246,7 +2421,35 @@ class SessionTrackerStore:
                 ):
                     best_key = tail_candidates[0][1]
 
+        split_from: PrefixCacheTracker | None = None
         if best_key is None:
+            # The conversation continues a lineage whose cache key differs:
+            # the non-message key (tools, model, thinking), or the system
+            # prompt, which leads ``messages`` here as a role:"system" entry.
+            # The provider will miss on the prefix that lineage had cached,
+            # and the fresh tracker below would report it as a cold start.
+            # Remember the predecessor so the first classify_cache_miss can
+            # name the change instead (#1309). The predecessor is the longest
+            # recorded history this request extends, and only if the request
+            # appends a reply to it (_appends_reply): fan-out workers and side
+            # queries that share an opening are not linked, and neither is a
+            # shorter, older branch. Only lineages of this session id are
+            # searched: without x-headroom-session-id the id hashes model +
+            # system, so a change there starts a new session.
+            history_only = _without_leading_system(snap)
+            for key, chain in by_length:
+                previous = _without_leading_system(chain)
+                if _classify_history_canonical(history_only, previous).kind not in (
+                    RELATION_EXACT,
+                    RELATION_MESSAGE_APPEND,
+                ):
+                    continue
+                candidate = self._trackers.get(key)
+                if isinstance(candidate, PrefixCacheTracker) and _appends_reply(
+                    history_only, previous
+                ):
+                    split_from = candidate
+                break
             cap = self._default_config.max_lineages_per_session
             if len(family) >= cap:
                 # Family is full: over-cap conversations share one overflow
@@ -2286,6 +2489,15 @@ class SessionTrackerStore:
         family[best_key] = snap
         self._lineage_affinities[best_key] = cache_affinity
         if isinstance(tracker, PrefixCacheTracker):  # test stubs keep no turns
+            if split_from is not None and tracker._turn_number == 0:
+                # Shared, not copied: the predecessor replaces its lists on
+                # update and never mutates them in place.
+                tracker._split_predecessor = (
+                    split_from._cached_token_count,
+                    split_from._last_forwarded_messages,
+                    split_from._last_key_fingerprint,
+                    split_from._last_activity,
+                )
             tracker._resume_turn(best_turn if best_turn is not None else latest_turn(best_key))
             turn = next(self._turn_counter)
             history = self._lineage_history.setdefault(best_key, deque(maxlen=_LINEAGE_HISTORY))
@@ -2300,7 +2512,11 @@ class SessionTrackerStore:
             live = {t for _, t in history}
             tracker._turn_states = {t: s for t, s in tracker._turn_states.items() if t in live}
             tracker._turn_states[turn] = None
+            tracker._turn_fingerprints = {
+                t: f for t, f in tracker._turn_fingerprints.items() if t in live
+            }
             _resolved_turn.set((tracker, turn, tracker._turn_state()))
+            _resolved_key_fingerprint.set((tracker, turn, tracker._last_key_fingerprint))
         return tracker
 
     def compute_session_id(

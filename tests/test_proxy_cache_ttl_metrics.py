@@ -500,6 +500,173 @@ def test_reset_runtime_clears_miss_attribution() -> None:
     assert dict(metrics.cache_miss_attribution_by_provider) == {}
 
 
+# --- Whole-cache-key miss forensics (#1309) ---
+
+
+def _attributed_miss(cause: str = "tools_added", detail: str | None = "tool:WebSearch"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        cause=cause,
+        cause_detail=detail,
+        idle_seconds=4.26,
+        rewrite_tokens=120_000,
+        rewrite_usd=0.45,
+    )
+
+
+def test_record_cache_miss_attribution_counts_cause_and_keeps_recent_row() -> None:
+    metrics = PrometheusMetrics()
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic", "prefix_change", _attributed_miss(), model="claude-sonnet-4-5"
+        )
+    )
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic", "unknown", _attributed_miss("unknown", None), model="claude-sonnet-4-5"
+        )
+    )
+    # The legacy two-argument call still counts the reason and adds no row.
+    asyncio.run(metrics.record_cache_miss_attribution("anthropic", "ttl_expiry"))
+
+    assert dict(metrics.cache_miss_cause_by_provider["anthropic"]) == {
+        "tools_added": 1,
+        "unknown": 1,
+    }
+    assert metrics.cache_miss_attribution_by_provider["anthropic"]["ttl_expiry"] == 1
+    rows = list(metrics.cache_miss_recent)
+    assert len(rows) == 2
+    assert rows[0] == {
+        "ts": rows[0]["ts"],
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "reason": "prefix_change",
+        "cause": "tools_added",
+        "detail": "tool:WebSearch",
+        "idle_s": 4.3,
+        "rewrite_tokens": 120_000,
+        "rewrite_usd": 0.45,
+    }
+    assert set(rows[0]) == {
+        "ts",
+        "provider",
+        "model",
+        "reason",
+        "cause",
+        "detail",
+        "idle_s",
+        "rewrite_tokens",
+        "rewrite_usd",
+    }
+
+
+def test_cache_miss_cause_label_is_clamped_and_strings_cleaned() -> None:
+    metrics = PrometheusMetrics()
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic",
+            "prefix_change",
+            _attributed_miss('evil"} 1\nheadroom_fake_total', "tool:a\x00b"),
+            model="m\r\n" + "x" * 300,
+        )
+    )
+    assert dict(metrics.cache_miss_cause_by_provider["anthropic"]) == {"unknown": 1}
+    row = metrics.cache_miss_recent[0]
+    assert row["cause"] == "unknown"
+    assert row["detail"] == "tool:a?b"
+    assert len(row["model"]) <= 128
+    assert row["model"].startswith("m??x")
+    export = asyncio.run(metrics.export())
+    assert 'headroom_cache_miss_cause_total{provider="anthropic",cause="unknown"} 1' in export
+    assert "headroom_fake_total" not in export
+
+
+def test_recent_cache_misses_are_bounded() -> None:
+    from headroom.proxy.prometheus_metrics import CACHE_MISS_RECENT_LIMIT
+
+    metrics = PrometheusMetrics()
+    for i in range(CACHE_MISS_RECENT_LIMIT + 7):
+        asyncio.run(
+            metrics.record_cache_miss_attribution(
+                "anthropic", "prefix_change", _attributed_miss(detail=f"tool:T{i}")
+            )
+        )
+    rows = list(metrics.cache_miss_recent)
+    assert len(rows) == CACHE_MISS_RECENT_LIMIT == 50
+    assert rows[0]["detail"] == "tool:T7"
+    assert rows[-1]["detail"] == f"tool:T{CACHE_MISS_RECENT_LIMIT + 6}"
+
+
+def test_prefix_cache_stats_include_miss_causes_and_recent() -> None:
+    metrics = PrometheusMetrics()
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic", "prefix_change", _attributed_miss(), model="claude-sonnet-4-5"
+        )
+    )
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic", "prefix_change", _attributed_miss("system_changed", "system[1]")
+        )
+    )
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "bedrock", "prefix_change", _attributed_miss("system_changed", "system[0]")
+        )
+    )
+
+    ma = build_prefix_cache_stats(metrics, None)["miss_attribution"]
+    assert ma["totals"]["prefix_change"] == 3
+    assert ma["causes"] == {"tools_added": 1, "system_changed": 2}
+    assert ma["causes_by_provider"] == {
+        "anthropic": {"tools_added": 1, "system_changed": 1},
+        "bedrock": {"system_changed": 1},
+    }
+    assert [row["detail"] for row in ma["recent"]] == [
+        "tool:WebSearch",
+        "system[1]",
+        "system[0]",
+    ]
+
+
+def test_prefix_cache_stats_miss_causes_empty_when_no_misses() -> None:
+    ma = build_prefix_cache_stats(PrometheusMetrics(), None)["miss_attribution"]
+    assert ma["causes"] == {}
+    assert ma["causes_by_provider"] == {}
+    assert ma["recent"] == []
+
+
+def test_prometheus_export_includes_miss_cause() -> None:
+    metrics = PrometheusMetrics()
+    asyncio.run(
+        metrics.record_cache_miss_attribution("anthropic", "prefix_change", _attributed_miss())
+    )
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic", "prefix_change", _attributed_miss("model_changed", "model:a->b")
+        )
+    )
+
+    exported = asyncio.run(metrics.export())
+
+    assert "# TYPE headroom_cache_miss_cause_total counter" in exported
+    assert 'headroom_cache_miss_cause_total{provider="anthropic",cause="tools_added"} 1' in exported
+    assert (
+        'headroom_cache_miss_cause_total{provider="anthropic",cause="model_changed"} 1' in exported
+    )
+
+
+def test_reset_runtime_clears_miss_causes() -> None:
+    metrics = PrometheusMetrics()
+    asyncio.run(
+        metrics.record_cache_miss_attribution("anthropic", "prefix_change", _attributed_miss())
+    )
+    asyncio.run(metrics.reset_runtime())
+    assert dict(metrics.cache_miss_cause_by_provider) == {}
+    assert list(metrics.cache_miss_recent) == []
+
+
 def test_prefix_cache_stats_prices_xai_cache_reads_with_grok_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

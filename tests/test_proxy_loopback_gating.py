@@ -10,6 +10,8 @@ arbitrary network client — they are gated to the loopback interface via
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -630,6 +632,45 @@ def test_stats_per_request_metadata_is_loopback_only() -> None:
     local = _client(loopback=True).get("/stats").json()
     assert "recent_requests" in local
     assert "config" in local
+
+
+@pytest.mark.parametrize("path", ["/stats", "/stats?cached=1"])
+def test_stats_recent_cache_misses_are_loopback_only(path: str) -> None:
+    """The per-miss rows under prefix_cache.miss_attribution.recent name the
+    model and the changed tool, so they follow the recent_requests gate while
+    the cause counters stay public. With ``?cached=1`` the network call primes
+    the shared snapshot first: stripping must copy it, not mutate it, or the
+    loopback call after it would lose the rows."""
+    from types import SimpleNamespace
+
+    app = _make_app()
+    metrics = app.state.proxy.metrics
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic",
+            "prefix_change",
+            SimpleNamespace(
+                cause="tools_added",
+                cause_detail="tool:WebSearch",
+                idle_seconds=4.2,
+                rewrite_tokens=1200,
+                rewrite_usd=0.0045,
+            ),
+            model="claude-sonnet-4-5",
+        )
+    )
+
+    network = TestClient(app).get(path).json()
+    network_block = network["prefix_cache"]["miss_attribution"]
+    assert network_block["causes"] == {"tools_added": 1}
+    assert "recent" not in network_block
+
+    local = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+    local_block = local.get(path).json()["prefix_cache"]["miss_attribution"]
+    assert local_block["causes"] == {"tools_added": 1}
+    assert len(local_block["recent"]) == 1
+    assert local_block["recent"][0]["detail"] == "tool:WebSearch"
+    assert local_block["recent"][0]["model"] == "claude-sonnet-4-5"
 
 
 def test_stats_metadata_served_to_trusted_gateway_peer(

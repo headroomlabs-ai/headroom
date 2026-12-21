@@ -1,0 +1,227 @@
+"""Miss forensics through every Anthropic handler call site (#1309).
+
+Two real requests per path go through ``create_app``: turn 1 leaves a cached
+prefix (a cache write, no read), turn 2 continues the conversation with one
+more tool and reads nothing. Each of the four sites that classifies a miss
+(direct non-streaming, direct streaming, translating backend non-streaming
+and streaming) must build the request's cache-key fingerprint and hand it to
+the tracker, so ``/stats`` and the Prometheus counter name ``tools_added``
+instead of the cold start this used to be.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+fastapi = pytest.importorskip("fastapi")
+httpx = pytest.importorskip("httpx")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from headroom.backends.base import BackendResponse, StreamEvent  # noqa: E402
+from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+
+MODEL = "claude-haiku-4-5-20251001"
+BACKEND_MODEL = "claude-3-5-sonnet-20241022"
+SYSTEM = [{"type": "text", "text": "You are a data assistant. Be terse. " * 50}]
+USAGE = {
+    "input_tokens": 20,
+    "output_tokens": 2,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 3200,
+}
+
+
+def _tool(name: str, *, deferred: bool = False) -> dict[str, Any]:
+    tool: dict[str, Any] = {
+        "name": name,
+        "description": f"{name} tool",
+        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+    }
+    if deferred:
+        tool["defer_loading"] = True
+    return tool
+
+
+TURN1 = [{"role": "user", "content": [{"type": "text", "text": "list the items"}]}]
+TURN2 = TURN1 + [
+    {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+    {"role": "user", "content": [{"type": "text", "text": "now summarize"}]},
+]
+TOOLS1 = [_tool("Read"), _tool("Edit")]
+
+
+def _message(model: str) -> dict[str, Any]:
+    return {
+        "id": "msg_fake",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": dict(USAGE),
+    }
+
+
+def _sse_events(model: str) -> list[dict[str, Any]]:
+    start = _message(model)
+    start["content"] = []
+    start["stop_reason"] = None
+    return [
+        {"type": "message_start", "message": start},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    ]
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+
+
+def _config(**overrides: Any) -> ProxyConfig:
+    settings: dict[str, Any] = {
+        "optimize": False,
+        "cache_enabled": False,
+        "rate_limit_enabled": False,
+        "cost_tracking_enabled": False,
+        "mode": "cache",
+    }
+    settings.update(overrides)
+    return ProxyConfig(**settings)
+
+
+def _post(client: TestClient, session: str, model: str, messages, tools, stream: bool) -> None:
+    payload = {
+        "model": model,
+        "max_tokens": 20,
+        "system": SYSTEM,
+        "tools": tools,
+        "messages": messages,
+    }
+    if stream:
+        payload["stream"] = True
+    response = client.post(
+        "/v1/messages",
+        json=payload,
+        headers={
+            "x-api-key": "sk-ant-test",
+            "anthropic-version": "2023-06-01",
+            "x-headroom-session-id": session,
+        },
+    )
+    assert response.status_code == 200, response.text[:300]
+    if stream:
+        assert "message_stop" in response.text
+
+
+def _two_turns(
+    app: Any, model: str, tools2: list[dict[str, Any]], *, stream: bool, install=None
+) -> list:
+    session = f"forensics-{'sse' if stream else 'json'}"
+    with TestClient(app) as client:
+        if install is not None:
+            install(app)  # after startup, which builds the real clients
+        _post(client, session, model, TURN1, TOOLS1, stream)
+        _post(client, session, model, TURN2, tools2, stream)
+    return list(app.state.proxy.metrics.cache_miss_recent)
+
+
+def _install_upstream(app: Any) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                content="".join(_sse(e) for e in _sse_events(MODEL)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json=_message(MODEL))
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    app.state.proxy.http_client = mock
+    app.state.proxy.http_client_h1 = mock
+
+
+def _backend() -> MagicMock:
+    async def fake_send(body: dict, headers: dict) -> BackendResponse:
+        return BackendResponse(body=_message(BACKEND_MODEL), status_code=200)
+
+    async def fake_stream(body: dict, headers: dict) -> AsyncIterator[StreamEvent]:
+        for event in _sse_events(BACKEND_MODEL):
+            yield StreamEvent(event_type=event["type"], data=event, raw_sse=_sse(event))
+
+    mock = MagicMock()
+    mock.name = "bedrock"
+    mock.send_message = fake_send
+    mock.stream_message = fake_stream
+    mock.map_model_id = MagicMock(return_value=BACKEND_MODEL)
+    mock.supports_model = MagicMock(return_value=True)
+    return mock
+
+
+def _assert_tools_added(rows: list, detail: str) -> None:
+    assert len(rows) == 1, rows
+    assert rows[0]["reason"] == "prefix_change"
+    assert rows[0]["cause"] == "tools_added"
+    assert rows[0]["detail"] == detail
+    assert rows[0]["rewrite_tokens"] == 3200
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_direct_anthropic_paths_attribute_a_tools_change(stream: bool) -> None:
+    rows = _two_turns(
+        create_app(_config()),
+        MODEL,
+        TOOLS1 + [_tool("WebSearch")],
+        stream=stream,
+        install=_install_upstream,
+    )
+    _assert_tools_added(rows, "tool:WebSearch")
+    assert rows[0]["model"] == MODEL
+    assert rows[0]["rewrite_usd"] > 0
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_direct_first_party_deferred_tool_load_is_not_a_key_change(stream: bool) -> None:
+    # On the first-party API a deferred tool stays out of the prompt: the
+    # lineage continues, and nothing in the key changed.
+    rows = _two_turns(
+        create_app(_config()),
+        MODEL,
+        TOOLS1 + [_tool("WebSearch", deferred=True)],
+        stream=stream,
+        install=_install_upstream,
+    )
+    assert all(row["cause"] != "tools_added" for row in rows), rows
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_backend_paths_attribute_a_tools_change(stream: bool) -> None:
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+        app = create_app(_config(backend="anyllm", anyllm_provider="anthropic"))
+        rows = _two_turns(app, BACKEND_MODEL, TOOLS1 + [_tool("WebSearch")], stream=stream)
+    _assert_tools_added(rows, "tool:WebSearch")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_backend_paths_count_a_deferred_tool_load(stream: bool) -> None:
+    # A translating backend sends deferred tools eagerly, so loading one does
+    # change the key the provider caches on.
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+        app = create_app(_config(backend="anyllm", anyllm_provider="anthropic"))
+        rows = _two_turns(
+            app, BACKEND_MODEL, TOOLS1 + [_tool("Glob", deferred=True)], stream=stream
+        )
+    _assert_tools_added(rows, "tool:Glob")
