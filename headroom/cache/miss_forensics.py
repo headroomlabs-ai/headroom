@@ -97,6 +97,8 @@ _MEDIUM_EFFORT_DEFAULT = re.compile(r"^claude-(?:opus|haiku)-5-5(?![0-9])")
 # Gateway and catalog decorations around a Claude model id (see claude_model_key).
 _DATE_SUFFIX = re.compile(r"-(?:20\d{6}|latest)$")
 _BEDROCK_VERSION_SUFFIX = re.compile(r"-v\d+(?::\d+)?$")
+# OpenRouter variant tags: ``:beta``, ``:thinking``, ``:extended``.
+_ROUTE_TAG = re.compile(r":[a-z][a-z0-9_-]*$")
 _VERSION_DOTS = re.compile(r"(?<=\d)\.(?=\d)")
 # Digests of recently seen system blocks and tool lists. A Claude Code session
 # resends the same tools and system prompt on every turn, so the fingerprint
@@ -108,8 +110,11 @@ _SYSTEM_MEMO_SIZE = 64
 # The memo keeps the block texts it is keyed on; cap what they add up to.
 _SYSTEM_MEMO_CHARS = 4_000_000
 _system_memo_chars = 0
-_TOOLS_MEMO: OrderedDict[tuple[Any, ...], tuple[list[Any], tuple[Any, ...]]] = OrderedDict()
+# Keyed by the tool names; each entry keeps a few lists under the same names
+# (Claude Code in two repos sends the same tools with different descriptions).
+_TOOLS_MEMO: OrderedDict[tuple[Any, ...], list[tuple[list[Any], tuple[Any, ...]]]] = OrderedDict()
 _TOOLS_MEMO_SIZE = 8
+_TOOLS_MEMO_VARIANTS = 4
 _STANDARD_SPEED = "standard"
 
 
@@ -197,7 +202,7 @@ def stabilize_volatile_text(text: str) -> str:
 # --- per-segment digests -------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SystemBlockDigest:
     """One system block: its hash and the hash of its stabilized text."""
 
@@ -206,7 +211,7 @@ class SystemBlockDigest:
     ttl: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolDigest:
     """One tool definition: name, deferred flag and a hash of the rest."""
 
@@ -216,7 +221,7 @@ class ToolDigest:
     ttl: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MessageDigest:
     """One message: role and ``(block type, hash)`` per canonical block."""
 
@@ -226,18 +231,19 @@ class MessageDigest:
     #: ``(where, ttl)`` for each ``cache_control`` marker: ``""`` for the
     #: message's own, ``block[i]`` for one on its i-th content block.
     checkpoints: tuple[tuple[str, str], ...] = ()
-    #: Index of the first content block that is or holds an image, else None.
-    image_block: int | None = None
+    #: Index of the content block of each image, in order; a tool result
+    #: holding two images is listed twice.
+    image_blocks: tuple[int, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ThinkingDigest:
     kind: str | None
     budget: int | None
     digest: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChoiceDigest:
     """``tool_choice`` or ``output_config``: a short label and a hash."""
 
@@ -263,10 +269,11 @@ def claude_model_key(model: str) -> str:
     Resolves a ``HEADROOM_MODEL_ALIAS_MAP`` gateway alias, then drops a
     provider path (``anthropic/``, ``bedrock/``, ``openrouter/anthropic/``),
     a Bedrock region and ``anthropic.`` prefix, a Vertex ``@date``, a Bedrock
-    ``-v1:0``, a ``[1m]`` context tag and a release date, and spells dotted
-    versions with hyphens: ``bedrock/us.anthropic.claude-opus-5-5-v1:0``,
-    ``claude-opus-5.5`` and ``claude-opus-5-5-20261101`` all give
-    ``claude-opus-5-5``. Ids that are not Claude come back lower-cased.
+    ``-v1:0``, an OpenRouter ``:beta`` tag, a ``[1m]`` context tag and a
+    release date, and spells dotted versions with hyphens:
+    ``bedrock/us.anthropic.claude-opus-5-5-v1:0``, ``claude-opus-5.5`` and
+    ``claude-opus-5-5-20261101`` all give ``claude-opus-5-5``. Ids that are
+    not Claude come back lower-cased.
     """
     name = model.strip()
     if os.environ.get("HEADROOM_MODEL_ALIAS_MAP", "").strip():
@@ -277,7 +284,7 @@ def claude_model_key(model: str) -> str:
     start = name.find("claude-")
     if start < 0:
         return name
-    name = name[start:].split("@", 1)[0]
+    name = _ROUTE_TAG.sub("", name[start:].split("@", 1)[0])
     if name.endswith("]") and "[" in name:
         name = name[: name.rindex("[")]
     name = _BEDROCK_VERSION_SUFFIX.sub("", name)
@@ -385,18 +392,40 @@ def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
         for t in tools
     )
     with _MEMO_LOCK:
-        hit = _TOOLS_MEMO.get(key)
-        if hit is not None and hit[0] == tools:
-            _TOOLS_MEMO.move_to_end(key)
-            return hit[1]  # type: ignore[return-value]
-    digests = _digest_tools_uncached(tools)
-    kept = copy.deepcopy(tools)
+        variants = list(_TOOLS_MEMO.get(key, ()))
+    for kept, digests in variants:
+        if kept == tools and _same_types(kept, tools):
+            with _MEMO_LOCK:
+                entry = _TOOLS_MEMO.get(key)
+                if entry is not None:
+                    _TOOLS_MEMO.move_to_end(key)
+                    for i, variant in enumerate(entry):
+                        if variant[0] is kept:
+                            entry.insert(0, entry.pop(i))
+                            break
+            return digests  # type: ignore[return-value]
+    fresh = _digest_tools_uncached(tools)
+    copied = copy.deepcopy(tools)
     with _MEMO_LOCK:
-        _TOOLS_MEMO[key] = (kept, digests)
+        entry = _TOOLS_MEMO.setdefault(key, [])
+        entry.insert(0, (copied, fresh))
+        del entry[_TOOLS_MEMO_VARIANTS:]
         _TOOLS_MEMO.move_to_end(key)
         while len(_TOOLS_MEMO) > _TOOLS_MEMO_SIZE:
             _TOOLS_MEMO.popitem(last=False)
-    return digests
+    return fresh
+
+
+def _same_types(a: Any, b: Any) -> bool:
+    """True when two ``==`` values also match type for type (``1``, ``1.0``
+    and ``True`` are equal but encode, and so hash, differently)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return all(_same_types(v, b[k]) for k, v in a.items())
+    if isinstance(a, (list, tuple)):
+        return all(_same_types(x, y) for x, y in zip(a, b, strict=True))
+    return True
 
 
 def _digest_tools_uncached(tools: list[Any]) -> tuple[ToolDigest, ...]:
@@ -454,49 +483,65 @@ def _message_checkpoints(raw: Any) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
-def _is_image_block(block: Any) -> bool:
+def _block_images(block: Any) -> int:
+    """How many images ``block`` is or holds (in a tool result's content)."""
     if not isinstance(block, dict):
-        return False
+        return 0
     if block.get("type") == "image":
-        return True
+        return 1
     inner = block.get("content") if block.get("type") == "tool_result" else None
-    return isinstance(inner, list) and any(
-        isinstance(b, dict) and b.get("type") == "image" for b in inner
+    if not isinstance(inner, list):
+        return 0
+    return sum(1 for b in inner if isinstance(b, dict) and b.get("type") == "image")
+
+
+def _message_image_blocks(raw: Any) -> tuple[int, ...]:
+    """The block index of each image in ``raw``, in order."""
+    content = raw.get("content") if isinstance(raw, dict) else None
+    if not isinstance(content, list):
+        return ()
+    return tuple(i for i, block in enumerate(content) for _ in range(_block_images(block)))
+
+
+Image = tuple[int, str, int]
+
+
+def _prompt_images(per_message: Iterable[tuple[str, tuple[int, ...]]]) -> tuple[Image, ...]:
+    """``(message index, role, block index)`` of every image, in order."""
+    return tuple(
+        (index, role, block) for index, (role, blocks) in enumerate(per_message) for block in blocks
     )
 
 
-def _message_image_block(raw: Any) -> int | None:
-    """Index of the first block of ``raw`` that is or holds an image."""
-    content = raw.get("content") if isinstance(raw, dict) else None
-    if not isinstance(content, list):
-        return None
-    return next((i for i, block in enumerate(content) if _is_image_block(block)), None)
-
-
-def _first_image(per_message: Iterable[tuple[str, int | None]]) -> tuple[int, str, int] | None:
-    """``(message index, role, block index)`` of the first image, else None."""
-    for index, (role, block) in enumerate(per_message):
-        if block is not None:
-            return index, role, block
-    return None
-
-
 def _diff_images(
-    before: tuple[int, str, int] | None, after: tuple[int, str, int] | None
-) -> tuple[str, str] | None:
-    """Images appearing in or leaving the prompt, which re-keys the message cache.
+    before: tuple[Image, ...], after: tuple[Image, ...]
+) -> tuple[str, str, int] | None:
+    """Images added to or dropped from the prompt, which re-keys the message cache.
 
     Anthropic's caching docs list adding or removing images anywhere in the
-    prompt among the changes that invalidate the message blocks.
+    prompt among the changes that invalidate the message blocks. Returns the
+    cause, its detail and the index of the message it points at. Images that
+    only moved (same count) are left to the message diff.
     """
-    if (before is None) == (after is None):
+    if len(before) == len(after):
         return None
-    if after is not None:
-        index, role, block = after
-        return "images_added", f"msg[{index}]/{role}:block[{block}].image"
-    assert before is not None
-    index, role, block = before
-    return "images_removed", f"msg[{index}]/{role}:block[{block}].image"
+    k = next(
+        (i for i, (b, a) in enumerate(zip(before, after, strict=False)) if b != a),
+        min(len(before), len(after)),
+    )
+    cause, (index, role, block) = (
+        ("images_added", after[k]) if len(after) > len(before) else ("images_removed", before[k])
+    )
+    return cause, f"msg[{index}]/{role}:block[{block}].image", index
+
+
+_MESSAGE_INDEX = re.compile(r"^msg\[(\d+)\]|^msgs:\d+->(\d+)")
+
+
+def _message_index(found: tuple[str, str]) -> int:
+    """The message a message-segment cause points at (its detail's ``msg[i]``)."""
+    match = _MESSAGE_INDEX.match(found[1])
+    return int(match.group(1) or match.group(2)) if match else 0
 
 
 def _digest_message(raw: Any) -> MessageDigest:
@@ -520,7 +565,7 @@ def _digest_message(raw: Any) -> MessageDigest:
         tuple(blocks),
         _message_ttl(raw),
         _message_checkpoints(raw),
-        _message_image_block(raw),
+        _message_image_blocks(raw),
     )
 
 
@@ -550,7 +595,7 @@ def _message_checkpoint_ttls(
     return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RequestKeyFingerprint:
     """Content-free summary of every prompt-cache-key segment of one request.
 
@@ -922,19 +967,25 @@ def diagnose(
             )
             return _diff_messages(before or (), after or ())
 
-        def images(fp: RequestKeyFingerprint, raw: list[Any] | None) -> tuple[int, str, int] | None:
+        def images(fp: RequestKeyFingerprint, raw: list[Any] | None) -> tuple[Image, ...]:
             if raw is not None:
-                return _first_image(
+                return _prompt_images(
                     (
                         str(m.get("role", "?")) if isinstance(m, dict) else "?",
-                        _message_image_block(m),
+                        _message_image_blocks(m),
                     )
                     for m in raw
                 )
-            return _first_image((d.role, d.image_block) for d in fp.messages or ())
+            return _prompt_images((d.role, d.image_blocks) for d in fp.messages or ())
 
-        def diff_images() -> tuple[str, str] | None:
-            return _diff_images(images(p, previous_messages), images(c, current_messages))
+        def diff_message_segment() -> tuple[str, str] | None:
+            # An image change names the cause unless the history was already
+            # rewritten in an earlier message, which keys the cache first.
+            found = diff_messages()
+            image = _diff_images(images(p, previous_messages), images(c, current_messages))
+            if image is not None and (found is None or image[2] <= _message_index(found)):
+                return image[0], image[1]
+            return found
 
         def diff_ttl() -> tuple[str, str] | None:
             return _diff_ttl(
@@ -965,8 +1016,7 @@ def diagnose(
         has_prev = previous_messages is not None or p.messages is not None
         has_cur = current_messages is not None or c.messages is not None
         if has_prev and has_cur:
-            checks.append(("messages", diff_images))
-            checks.append(("messages", diff_messages))
+            checks.append(("messages", diff_message_segment))
         if keyed:
             checks.append(("ttl", diff_ttl))
         for name, check in checks:

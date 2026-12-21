@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from collections import OrderedDict, deque
 from contextvars import ContextVar
@@ -2037,18 +2038,27 @@ def _without_leading_system(chain: list[Any]) -> list[Any]:
 
 
 def _fingerprints_bytes(fingerprints: Any) -> int:
-    """Approximate bytes of request-key fingerprints, shared digests once."""
-    parts: dict[int, Any] = {}
-    count = 0
-    for fp in fingerprints:
-        count += 1
-        for part in (fp.system, fp.tools, fp.messages or ()):
-            parts[id(part)] = part
-    # Each digest is a small frozen dataclass holding a few short strings.
-    return 256 * count + sum(
-        160 * len(part) + sum(len(str(getattr(d, "name", ""))) for d in part)
-        for part in parts.values()
-    )
+    """Bytes held by request-key fingerprints, each shared object once.
+
+    Fingerprints and their digests are slotted dataclasses of strings and
+    tuples, so ``sys.getsizeof`` over that graph is the real footprint.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = list(fingerprints)
+    total = 0
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        total += sys.getsizeof(obj)
+        if isinstance(obj, tuple):
+            stack.extend(obj)
+        else:
+            slots = getattr(type(obj), "__slots__", None)
+            if slots and not isinstance(obj, str):
+                stack.extend(getattr(obj, name, None) for name in slots)
+    return total
 
 
 def _appends_reply(history: list[Any], previous: list[Any]) -> bool:

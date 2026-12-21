@@ -1155,6 +1155,37 @@ class TestRepeatedSegmentsAreNotRehashed:
         assert changed.system[0].digest != first.system[0].digest
         assert diagnose(first, changed).cause == "tool_schema_changed"
 
+    def test_two_lists_under_the_same_names_both_stay_memoised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import headroom.cache.miss_forensics as mf
+
+        # Claude Code in two repos: same tool names, different descriptions.
+        repo_a, repo_b = _body()["tools"], _body()["tools"]
+        repo_b[0]["description"] = "Read files in repo B"
+        mf.digest_tools(repo_a), mf.digest_tools(repo_b)
+        calls = []
+        real = mf._digest_tools_uncached
+        monkeypatch.setattr(mf, "_digest_tools_uncached", lambda t: calls.append(1) or real(t))
+        for _ in range(3):
+            assert mf.digest_tools(json.loads(json.dumps(repo_a))) == real(repo_a)
+            assert mf.digest_tools(json.loads(json.dumps(repo_b))) == real(repo_b)
+        assert calls == []
+
+    @pytest.mark.parametrize("minimum", [True, 1.0])
+    def test_a_type_only_schema_change_is_digested_again(self, minimum):
+        import headroom.cache.miss_forensics as mf
+
+        def body(value):
+            b = _body()
+            b["tools"][0]["input_schema"]["properties"] = {"n": {"minimum": value}}
+            return b
+
+        first = RequestKeyFingerprint.from_request(body(1))
+        changed = RequestKeyFingerprint.from_request(body(minimum))
+        assert changed.tools == mf._digest_tools_uncached(body(minimum)["tools"])
+        assert diagnose(first, changed).cause == "tool_schema_changed"
+
 
 class TestFingerprintMemory:
     def test_equal_fingerprints_are_kept_once(self):
@@ -1195,6 +1226,39 @@ class TestFingerprintMemory:
         tracker._last_key_fingerprint = RequestKeyFingerprint.from_request(_body())
         assert store._tracked_bytes() > without
 
+    @pytest.mark.parametrize("shape", ["tools", "system", "messages"])
+    def test_byte_estimate_matches_the_object_graph(self, shape):
+        import sys
+
+        from headroom.cache.prefix_tracker import _fingerprints_bytes
+
+        def deep(obj, seen):
+            if id(obj) in seen:
+                return 0
+            seen.add(id(obj))
+            size = sys.getsizeof(obj)
+            if isinstance(obj, (tuple, list)):
+                size += sum(deep(x, seen) for x in obj)
+            elif hasattr(obj, "__dict__"):
+                size += sum(deep(v, seen) for v in vars(obj).values())
+            elif hasattr(type(obj), "__slots__") and not isinstance(obj, str):
+                size += sum(deep(getattr(obj, a), seen) for a in type(obj).__slots__)
+            return size
+
+        body = {"model": "claude-opus-5-5"}
+        if shape == "tools":
+            body["tools"] = [_tool(f"mcp__s__tool_{i}") for i in range(80)]
+        elif shape == "system":
+            body["system"] = [{"type": "text", "text": f"block {i}"} for i in range(4)]
+        else:
+            body["messages"] = [
+                {"role": "user", "content": [{"type": "text", "text": f"m{i}"}] * (1 + i % 4)}
+                for i in range(60)
+            ]
+        fp = RequestKeyFingerprint.from_request(body, include_messages=True)
+        measured = deep(fp, set())
+        assert abs(_fingerprints_bytes([fp]) - measured) <= measured // 10
+
 
 class TestModelIds:
     @pytest.mark.parametrize(
@@ -1208,6 +1272,8 @@ class TestModelIds:
             "claude-opus-5.5",
             "openrouter/anthropic/claude-opus-5.5",
             "claude-opus-5-5[1m]",
+            "anthropic/claude-opus-5.5:beta",
+            "openrouter/anthropic/claude-opus-5.5:thinking",
         ],
     )
     def test_decorated_ids_are_priced_like_the_plain_id(self, model):
@@ -1233,6 +1299,8 @@ class TestModelIds:
             ("vertex_ai/claude-haiku-5-5@20261101", "claude-haiku-5-5"),
             ("Claude-Opus-5-55", "claude-opus-5-55"),
             ("gpt-5", "gpt-5"),
+            ("anthropic/claude-opus-5.5:beta", "claude-opus-5-5"),
+            ("bedrock/us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
         ],
     )
     def test_claude_model_key(self, model, key):
@@ -1330,6 +1398,37 @@ class TestImages:
         cause = _diagnose(prev, cur)
         assert cause.cause == "images_removed"
         assert cause.detail == "msg[2]/user:block[0].image"
+
+    def test_a_second_image_is_attributed(self):
+        prev = _body()
+        prev["messages"][2]["content"][0]["content"] = [self._image()]
+        cur = json.loads(json.dumps(prev))
+        cur["messages"] += [
+            {"role": "assistant", "content": "d"},
+            {"role": "user", "content": [self._image()]},
+        ]
+        cause = _diagnose(prev, cur)
+        assert (cause.cause, cause.detail) == ("images_added", "msg[4]/user:block[0].image")
+
+    def test_an_earlier_rewrite_is_named_before_an_appended_image(self):
+        prev = _body()
+        cur = _body()
+        cur["messages"][0]["content"] = "rewritten"
+        cur["messages"] += [
+            {"role": "assistant", "content": "d"},
+            {"role": "user", "content": [self._image()]},
+        ]
+        for cause in (
+            _diagnose(prev, cur),
+            diagnose(
+                RequestKeyFingerprint.from_request(prev),
+                RequestKeyFingerprint.from_request(cur),
+                previous_messages=prev["messages"],
+                current_messages=cur["messages"],
+            ),
+        ):
+            assert cause.cause == "message_rewritten"
+            assert cause.detail.startswith("msg[0]/")
 
     def test_images_on_both_sides_are_not_a_cause(self):
         prev = _body()
