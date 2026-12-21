@@ -245,8 +245,14 @@ class CCRToolInjector:
             # bounded and cannot cross `]` or a newline, so the scan stays
             # linear: an unbounded `[^)]+` rescanned to the end of the text
             # for every unmatched "(" after a compression prefix (quadratic).
+            # The optional integrity clause is matched as literal text: the
+            # current Kompress wording (#5387) and the earlier one (#3098),
+            # which markers already in client histories still carry.
             re.compile(
-                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)\]\n]{0,200}\))?\.(?: Original content preserved\.)? Retrieve more: hash=([a-f0-9]{24})\]"
+                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)\]\n]{0,200}\))?\."
+                r"(?: Original content preserved\."
+                r"| Lossy: words dropped, text above is not exact\. Original intact\.)?"
+                r" Retrieve more: hash=([a-f0-9]{24})\]"
             ),
             # Legacy format without "to M" or "Retrieve more:" (old TextCompressor)
             re.compile(r"\[(\d+) \w+ compressed\. hash=([a-f0-9]{24})\]"),
