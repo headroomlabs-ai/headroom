@@ -521,6 +521,89 @@ def _apply_1m_to_claude_args(args: tuple[str, ...]) -> tuple[tuple[str, ...], st
     return tuple(out), None
 
 
+def _merge_route_into_claude_settings_value(value: str, *, route_key: str, route_url: str) -> str:
+    """Merge *route_key* into a pass-through ``--settings`` value, as JSON text."""
+    raw = value.strip()
+    text: str | None = raw if raw.startswith("{") else None
+    if text is None:
+        try:
+            path = Path(raw).expanduser()
+            if path.is_file():
+                text = _read_text(path)
+        except OSError as exc:
+            raise click.ClickException(
+                f"could not read pass-through --settings {value!r} ({exc}); fix or remove it "
+                "so wrap can route this session."
+            ) from exc
+    if text is None:
+        raise click.ClickException(
+            f"could not merge Headroom's session route into pass-through --settings {value!r}; "
+            "pass a JSON object or a readable settings file, or fix project-local settings "
+            "persistence."
+        )
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(
+            f"pass-through --settings {value!r} is not valid JSON ({exc}); fix it so wrap can "
+            "merge the session route."
+        ) from exc
+    if not isinstance(payload, dict):
+        raise click.ClickException(
+            f"pass-through --settings {value!r} must be a JSON object so wrap can merge the "
+            "session route."
+        )
+    env = payload.get("env")
+    env_map = dict(env) if isinstance(env, dict) else {}
+    env_map[route_key] = route_url
+    payload["env"] = env_map
+    return json.dumps(payload)
+
+
+def _claude_session_route_args(
+    claude_args: tuple[str, ...],
+    *,
+    route_key: str,
+    route_url: str,
+    managed_env: Mapping[str, object],
+    managed_source: str,
+) -> tuple[str, ...]:
+    """Session-scoped ``--settings`` override routing Claude Code through Headroom.
+
+    Used when project-local settings could not be persisted: shell env alone is
+    outranked by Claude's settings files. Managed settings outrank ``--settings``,
+    so a conflicting managed route is an actionable error; a pass-through
+    ``--settings`` value is merged with instead of duplicated.
+    """
+    if route_key in managed_env and str(managed_env.get(route_key) or "").strip() != route_url:
+        raise click.ClickException(
+            f"{route_key} is set in {managed_source}, which outranks the session "
+            f"--settings override wrap needs because project-local settings could not be "
+            f"persisted; ask your admin to remove it or set it to {route_url}."
+        )
+    args = list(claude_args)
+    replaced = False
+    for index, arg in enumerate(args):
+        if arg == "--settings":
+            if index + 1 >= len(args):
+                raise click.ClickException(
+                    "your pass-through --settings is missing its value; fix or remove it so "
+                    "wrap can route this session."
+                )
+            args[index + 1] = _merge_route_into_claude_settings_value(
+                args[index + 1], route_key=route_key, route_url=route_url
+            )
+            replaced = True
+        elif arg.startswith("--settings="):
+            args[index] = "--settings=" + _merge_route_into_claude_settings_value(
+                arg.split("=", 1)[1], route_key=route_key, route_url=route_url
+            )
+            replaced = True
+    if replaced:
+        return tuple(args)
+    return ("--settings", json.dumps({"env": {route_key: route_url}}), *claude_args)
+
+
 def _normalize_tool_search_mode(value: str) -> str:
     """Validate an ``ENABLE_TOOL_SEARCH`` value and return it normalized.
 
@@ -1415,8 +1498,10 @@ _HEADROOM_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ENABLE_TOOL_SEARCH")
 _WRAP_SELFHEAL_HOOK_MARKER = "headroom-wrap-selfheal"
 
 
-def _strip_claude_managed_payload(payload: dict[str, Any]) -> bool:
-    """Remove Headroom-managed hooks and env keys from a Claude settings payload."""
+def _strip_claude_managed_payload(
+    payload: dict[str, Any], *, env_keys: tuple[str, ...] = _HEADROOM_ENV_KEYS
+) -> bool:
+    """Remove Headroom-managed hooks and *env_keys* from a Claude settings payload."""
     changed = False
 
     hooks = payload.get("hooks")
@@ -1463,12 +1548,12 @@ def _strip_claude_managed_payload(payload: dict[str, Any]) -> bool:
         else:
             payload.pop("hooks", None)
 
-    # Remove the proxy-routing env that init/wrap injected (ANTHROPIC_BASE_URL and
-    # ENABLE_TOOL_SEARCH), even when no hooks remain (the early-return bug skipped
-    # this). List-comp, not any(), so every key is popped (no short-circuit).
+    # Remove the proxy-routing env that init/wrap injected, even when no hooks
+    # remain (the early-return bug skipped this). List-comp, not any(), so every
+    # key is popped (no short-circuit).
     env = payload.get("env")
     if isinstance(env, dict):
-        removed_keys = [k for k in _HEADROOM_ENV_KEYS if env.pop(k, None) is not None]
+        removed_keys = [k for k in env_keys if env.pop(k, None) is not None]
         if removed_keys:
             changed = True
             if env:
@@ -1528,13 +1613,49 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
     return True
 
 
+def _manifest_owns_claude_settings(manifest: Any, settings_path: Path) -> bool:
+    """Whether *manifest* is evidenced as owning *settings_path*'s Claude route.
+
+    Port and Claude target alone are not ownership: another project's same-port
+    deployment must not justify deleting this project's route. Accept a
+    deployment whose local-init profile hashes this project root, or one whose
+    recorded mutations include this exact settings file.
+    """
+    if not _manifest_targets_claude(manifest):
+        return False
+    try:
+        resolved_settings = settings_path.resolve()
+    except OSError:
+        resolved_settings = settings_path
+    mutations = getattr(manifest, "mutations", None)
+    if isinstance(mutations, list):
+        for mutation in mutations:
+            raw_path = getattr(mutation, "path", None)
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            try:
+                if Path(raw_path).expanduser().resolve() == resolved_settings:
+                    return True
+            except (OSError, RuntimeError):
+                continue
+    root = settings_path.parent.parent if settings_path.parent.name == ".claude" else Path.cwd()
+    try:
+        from headroom.cli.init import _local_profile
+
+        local_profile = _local_profile(root)
+    except Exception:  # noqa: BLE001 - odd cwd names must not crash unwrap
+        return False
+    return getattr(manifest, "profile", None) == local_profile
+
+
 def _claude_project_managed_route(settings_path: Path, port: int) -> str | None:
     """Expected base URL when project settings are managed for ``port``.
 
     Recognizes ``headroom init --port N claude`` (local scope) and a matching
-    Claude-targeted deployment manifest. The current URL must still equal the
-    expected route for that port; an arbitrary user-configured loopback gateway
-    is never treated as managed merely because its port matches the CLI arg.
+    Claude-targeted deployment manifest linked to this project or settings
+    file. The current URL must still equal the expected route for that port;
+    an arbitrary user-configured loopback gateway is never treated as managed
+    merely because its port matches the CLI arg.
     """
     if _wrap_state_unsafe_path(settings_path) is not None or not settings_path.exists():
         return None
@@ -1553,9 +1674,34 @@ def _claude_project_managed_route(settings_path: Path, port: int) -> str | None:
     if _payload_has_claude_init_hook(payload):
         return expected
     manifest = _find_persistent_manifest(port)
-    if manifest is not None and _manifest_targets_claude(manifest):
+    if manifest is not None and _manifest_owns_claude_settings(manifest, settings_path):
         return expected
     return None
+
+
+def _claude_managed_env_keys(settings_path: Path, env: Mapping[str, Any]) -> tuple[str, ...]:
+    """Env keys Headroom may remove from *settings_path*'s project settings.
+
+    ANTHROPIC_BASE_URL is init's route. ENABLE_TOOL_SEARCH is removed only when
+    init recorded inserting it and the current value still matches that record;
+    a pre-existing or later user preference is preserved.
+    """
+    from headroom.cli.init import _read_claude_init_owned_env
+
+    keys = ["ANTHROPIC_BASE_URL"]
+    current = env.get(_TOOL_SEARCH_ENV)
+    if (
+        isinstance(current, str)
+        and _read_claude_init_owned_env(settings_path).get(_TOOL_SEARCH_ENV) == current
+    ):
+        keys.append(_TOOL_SEARCH_ENV)
+    return tuple(keys)
+
+
+def _clear_claude_init_state(settings_path: Path) -> None:
+    from headroom.cli.init import _write_claude_init_owned_env
+
+    _write_claude_init_owned_env(settings_path, {})
 
 
 def _remove_claude_project_init_config(settings_path: Path, expected_base_url: str) -> bool:
@@ -1574,11 +1720,19 @@ def _remove_claude_project_init_config(settings_path: Path, expected_base_url: s
         if not isinstance(payload, dict):
             return False
         env = payload.get("env")
-        if not isinstance(env, dict) or env.get("ANTHROPIC_BASE_URL") != expected_base_url:
+        env_map = env if isinstance(env, dict) else {}
+        current_url = env_map.get("ANTHROPIC_BASE_URL")
+        if current_url is None:
+            if not _payload_has_claude_init_hook(payload):
+                return False
+        elif current_url != expected_base_url:
             return False
-        if not _strip_claude_managed_payload(payload):
+        if not _strip_claude_managed_payload(
+            payload, env_keys=_claude_managed_env_keys(settings_path, env_map)
+        ):
             return False
         _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _clear_claude_init_state(settings_path)
         return True
 
 
@@ -1692,12 +1846,15 @@ def _wrap_state_unsafe_path(settings_path: Path) -> Path | None:
     settings rewrite outside the project (G2-1). Refuse every one of them, plus
     a symlinked ``.claude`` directory itself, before reading or writing.
     """
+    from headroom.cli.init import _claude_init_state_path
+
     candidates = (
         settings_path.parent,
         settings_path,
         _wrap_marker_path(settings_path),
         _wrap_owners_path(settings_path),
         _wrap_settings_lock_path(settings_path),
+        _claude_init_state_path(settings_path),
     )
     for candidate in candidates:
         if _is_symlink_no_follow(candidate):
@@ -7650,6 +7807,23 @@ def claude(
                 "  Skipping project-local Claude settings "
                 f"({skip_reason}); daemon-spawned workers may not inherit Headroom."
             )
+        if (
+            not use_bedrock
+            and _claude_project_settings_enabled(project_settings)
+            and not _wrote_project_settings[0]
+        ):
+            # Recovery state could not be stored, so the project file stayed
+            # untouched. Settings files outrank the child env; a session-scoped
+            # --settings override routes Claude Code without editing the project.
+            claude_args = _claude_session_route_args(
+                claude_args,
+                route_key=_claude_wrap_base_url_env_key(
+                    foundry_mode=_settings_foundry[0], vertex_mode=_settings_vertex[0]
+                ),
+                route_url=(_foundry_proxy_url(proxy_url) if _settings_foundry[0] else proxy_url),
+                managed_env=_claude_managed_settings_env(_claude_managed_settings_path()),
+                managed_source=str(_claude_managed_settings_path()),
+            )
 
         # Per-project savings attribution: tag every request with the launch
         # directory's name via X-Headroom-Project (user override wins).
@@ -7826,14 +8000,6 @@ def unwrap_claude(
 
     _unwrap_settings_path = Path.cwd() / ".claude" / "settings.local.json"
     _managed_local_route = _claude_project_managed_route(_unwrap_settings_path, port)
-    if _managed_local_route is not None and _remove_claude_project_init_config(
-        _unwrap_settings_path, _managed_local_route
-    ):
-        click.echo(
-            "  Removed Headroom-managed init hooks and proxy env from project settings.local.json."
-        )
-    if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
-        click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
     for _foundry, _vertex in ((False, False), (True, False), (False, True)):
         _key = _claude_wrap_base_url_env_key(foundry_mode=_foundry, vertex_mode=_vertex)
         _marker = _read_wrap_marker(_unwrap_settings_path)
@@ -7864,6 +8030,16 @@ def unwrap_claude(
                     _retire_untrusted_wrap_marker_locked(
                         _unwrap_settings_path, key=_key, marker=_marker
                     )
+    # Restore transient wrap state before stripping local init config, so the
+    # owners record's original init URL is removed instead of left behind.
+    if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
+        click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
+    if _managed_local_route is not None and _remove_claude_project_init_config(
+        _unwrap_settings_path, _managed_local_route
+    ):
+        click.echo(
+            "  Removed Headroom-managed init hooks and proxy env from project settings.local.json."
+        )
 
     # Issue #2238: unwrap restores settings.local.json, but a proxy URL that was
     # exported into the live shell (or a persistent profile) survives unwrap and

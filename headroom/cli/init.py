@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -215,6 +216,64 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
+_CLAUDE_INIT_STATE_FILENAME = ".headroom_init_state.json"
+
+
+def _claude_init_state_path(settings_path: Path) -> Path:
+    return settings_path.parent / _CLAUDE_INIT_STATE_FILENAME
+
+
+def _claude_init_state_is_safe(settings_path: Path) -> bool:
+    for candidate in (settings_path.parent, settings_path, _claude_init_state_path(settings_path)):
+        try:
+            if stat.S_ISLNK(os.lstat(candidate).st_mode):
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def _read_claude_init_owned_env(settings_path: Path) -> dict[str, str]:
+    """Env keys local init inserted into *settings_path*, with the values it wrote."""
+    if not _claude_init_state_is_safe(settings_path):
+        return {}
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not stat.S_ISREG(os.lstat(state_path).st_mode):
+            return {}
+        payload = json.loads(fsutil.read_text(state_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    owned = payload.get("owned_env")
+    if not isinstance(owned, dict):
+        return {}
+    return {
+        key: value
+        for key, value in owned.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _write_claude_init_owned_env(settings_path: Path, owned: dict[str, str]) -> None:
+    if not _claude_init_state_is_safe(settings_path):
+        return
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not owned:
+            state_path.unlink(missing_ok=True)
+            return
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        fsutil.write_text(
+            state_path,
+            json.dumps({"version": 1, "owned_env": owned}, indent=2) + "\n",
+        )
+    except OSError:
+        # Best effort: without the record, unwrap preserves an existing pref.
+        logger.debug("could not record Claude init env ownership at %s", state_path)
+
+
 def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
     logger.debug("ensure claude hooks: %s (profile=%s, port=%s)", path, profile, port)
     payload = _json_file(path)
@@ -230,7 +289,12 @@ def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
         if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
         else TOOL_SEARCH_DEFAULT
     )
-    env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
+    owned_env = _read_claude_init_owned_env(path)
+    if TOOL_SEARCH_ENV not in env_map:
+        env_map[TOOL_SEARCH_ENV] = tool_search_default
+        owned_env = {**owned_env, TOOL_SEARCH_ENV: tool_search_default}
+    elif env_map.get(TOOL_SEARCH_ENV) != owned_env.get(TOOL_SEARCH_ENV):
+        owned_env = {k: v for k, v in owned_env.items() if k != TOOL_SEARCH_ENV}
     payload["env"] = env_map
 
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
@@ -272,6 +336,7 @@ def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
         hooks[event] = retained
     payload["hooks"] = hooks
     _write_json(path, payload)
+    _write_claude_init_owned_env(path, owned_env)
 
 
 def _ensure_copilot_hooks(path: Path, profile: str) -> None:

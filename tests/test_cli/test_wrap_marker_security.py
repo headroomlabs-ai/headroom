@@ -22,6 +22,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
+from headroom.cli import init as init_cli
 from headroom.cli import wrap as wrap_cli
 from headroom.cli.main import main
 
@@ -94,6 +95,35 @@ def _invoke_wrap_claude(repo: Path, *, project_settings: bool = False) -> None:
     ):
         result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
+
+
+def _invoke_wrap_claude_launch(
+    *,
+    project_settings: bool = True,
+    extra_args: tuple[str, ...] = (),
+) -> tuple[object, list[list[str]]]:
+    completed = SimpleNamespace(returncode=0)
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(list(cmd))
+        return completed
+
+    args = ["wrap", "claude", "--no-mcp", "--no-tokensave", "--no-serena"]
+    if project_settings:
+        args.append("--project-settings")
+    args.extend(extra_args)
+    with (
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
+        mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
+        mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
+        mock.patch("headroom.cli.wrap.detect_claude_code_version", return_value=None),
+        mock.patch("headroom.cli.wrap._print_telemetry_notice", lambda: None),
+        mock.patch("headroom.cli.wrap.subprocess.run", side_effect=fake_run),
+    ):
+        result = CliRunner().invoke(main, args)
+    return result, calls
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
@@ -743,8 +773,6 @@ def test_restore_leaves_unowned_non_headroom_gateway_url_alone(tmp_path: Path, u
 def test_unwrap_claude_removes_local_init_custom_port_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from headroom.cli import init as init_cli
-
     repo = tmp_path / "repo"
     settings = repo / ".claude" / "settings.local.json"
     settings.parent.mkdir(parents=True)
@@ -783,9 +811,11 @@ def test_unwrap_claude_removes_route_for_matching_claude_manifest(
         settings,
         {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200", "KEEP": "1"}},
     )
+    manifest = Manifest()
+    manifest.profile = init_cli._local_profile(repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: Manifest())
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: manifest)
     monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
     stopped: list[str] = []
     monkeypatch.setattr(
@@ -801,7 +831,7 @@ def test_unwrap_claude_removes_route_for_matching_claude_manifest(
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert "ANTHROPIC_BASE_URL" not in payload.get("env", {})
     assert payload.get("env", {}).get("KEEP") == "1"
-    assert stopped == ["init-local"]
+    assert stopped == [manifest.profile]
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:9200", "http://localhost:9200"])
@@ -977,3 +1007,202 @@ def test_unwrap_handles_non_string_settings_values_without_raising(
 
     assert result.exit_code == 0, result.output
     assert settings.read_bytes() == before
+
+
+# --- project-settings wrap fallback ---------------------------------------
+
+
+def test_wrap_claude_fallback_routes_with_session_settings_when_state_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    original = {"env": {"ANTHROPIC_BASE_URL": "https://custom.gateway.example", "KEEP": "1"}}
+    _write_json(settings, original)
+    not_a_dir = tmp_path / "workspace-file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(not_a_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(repo)
+
+    result, calls = _invoke_wrap_claude_launch()
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8")) == original
+    launch = next(call for call in calls if "--settings" in call)
+    override = json.loads(launch[launch.index("--settings") + 1])
+    assert override == {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}
+
+
+def test_wrap_claude_fallback_merges_pass_through_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    original = {"env": {"ANTHROPIC_BASE_URL": "https://custom.gateway.example", "KEEP": "1"}}
+    _write_json(settings, original)
+    not_a_dir = tmp_path / "workspace-file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(not_a_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(repo)
+    pass_through = json.dumps(
+        {"model": "opus", "env": {"KEEP": "1", "ANTHROPIC_BASE_URL": "https://stale.example"}}
+    )
+
+    result, calls = _invoke_wrap_claude_launch(extra_args=("--", "--settings", pass_through))
+
+    assert result.exit_code == 0, result.output
+    launch = next(call for call in calls if "--settings" in call)
+    assert sum(arg == "--settings" or arg.startswith("--settings=") for arg in launch) == 1
+    value = launch[launch.index("--settings") + 1]
+    assert json.loads(value) == {
+        "model": "opus",
+        "env": {"KEEP": "1", "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"},
+    }
+
+
+def test_wrap_claude_fallback_errors_when_managed_settings_override_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://custom.gateway.example"}})
+    managed = tmp_path / "managed-settings.json"
+    _write_json(managed, {"env": {"ANTHROPIC_BASE_URL": "https://managed.example"}})
+    not_a_dir = tmp_path / "workspace-file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(not_a_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_claude_managed_settings_path", lambda: managed)
+    monkeypatch.chdir(repo)
+
+    result, calls = _invoke_wrap_claude_launch()
+
+    assert result.exit_code != 0
+    assert str(managed) in result.output
+    assert "ANTHROPIC_BASE_URL" in result.output
+    assert "outranks" in result.output
+    assert calls == []
+
+
+# --- unwrap restores wrap state before stripping local init ---------------
+
+
+def test_unwrap_claude_does_not_restore_stopped_init_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["KEEP"] = "1"
+    payload["permissions"] = {"allow": ["Read"]}
+    settings.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_base_url(
+            "http://127.0.0.1:9200", settings_path=settings, port=9200
+        )
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    final = json.loads(settings.read_text(encoding="utf-8"))
+    assert final.get("env") == {"KEEP": "1"}
+    assert final.get("permissions") == {"allow": ["Read"]}
+    assert not wrap_cli._payload_has_claude_init_hook(final)
+
+
+# --- unwrap preserves a user's tool-search preference ---------------------
+
+
+def test_unwrap_claude_preserves_preexisting_tool_search_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    _write_json(settings, {"env": {"ENABLE_TOOL_SEARCH": "false"}})
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "false"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload.get("env") == {"ENABLE_TOOL_SEARCH": "false"}
+    assert not wrap_cli._payload_has_claude_init_hook(payload)
+
+
+def test_unwrap_claude_preserves_tool_search_without_init_ownership_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    init_cli._claude_init_state_path(settings).unlink()
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["ENABLE_TOOL_SEARCH"] = "false"
+    settings.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload.get("env") == {"ENABLE_TOOL_SEARCH": "false"}
+    assert not wrap_cli._payload_has_claude_init_hook(payload)
+
+
+# --- unwrap does not trust another project's same-port manifest -----------
+
+
+def test_unwrap_claude_ignores_same_port_manifest_from_another_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "project-a"
+    other.mkdir()
+
+    class Manifest:
+        profile = init_cli._local_profile(other)
+        port = 9200
+        targets = ["claude"]
+        tool_envs: dict[str, object] = {}
+        mutations: list[object] = []
+        supervisor_kind = "none"
+
+    repo = tmp_path / "project-b"
+    settings = repo / ".claude" / "settings.local.json"
+    original = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200", "KEEP": "1"}}
+    _write_json(settings, original)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: Manifest())
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8")) == original
