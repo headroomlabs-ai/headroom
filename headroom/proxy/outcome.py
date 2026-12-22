@@ -48,6 +48,10 @@ def _default_project() -> str | None:
     The contextvar is bound by the proxy middleware. Reading it here, at
     construction, preserves attribution on paths whose outcome is emitted
     from a later task where the contextvar is no longer visible.
+
+    Attribution follows the context: a task spawned by a request inherits its
+    project. Long-lived background work started from a request must call
+    ``set_current_project(None)`` first, or its outcomes count for that project.
     """
     from headroom.proxy.project_context import get_current_project
 

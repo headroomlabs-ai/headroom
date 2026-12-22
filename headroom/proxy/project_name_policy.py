@@ -26,7 +26,7 @@ def sanitize_project_name(value: Any) -> str | None:
 
 
 def decode_project_name(value: Any) -> str | None:
-    """Normalize a raw, percent-encoded wire value (header or URL segment).
+    """Normalize a raw, percent-encoded ``X-Headroom-Project`` header value.
 
     Decodes exactly once so the stored name matches the original directory
     name; ``literal%2520name`` becomes ``literal%20name``, never
