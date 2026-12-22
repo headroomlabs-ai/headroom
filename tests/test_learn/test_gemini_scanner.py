@@ -1578,6 +1578,46 @@ class TestAntigravityProjectDetection:
 
         assert [p.project_path for p in projects] == [workspace]
 
+    @pytest.mark.parametrize(
+        ("dir_name", "declaration"),
+        [
+            ("app [dev]", 'Active workspaces:\n"{ws}" -> App'),
+            ("app [dev]", "Active workspaces:\n{ws} -> App"),
+            ("app [dev]", "Active workspaces:\n[{ws}] -> App"),
+            ("app`", "Active workspaces:\n{ws} -> App"),
+            ("app`", "Active workspaces:\n`{ws}` -> App"),
+            ("app [dev]", "Workspace: {ws}"),
+            ("app [dev]", 'Workspace: "{ws}"'),
+            ("app`", "Workspace: {ws}"),
+        ],
+        ids=[
+            "quoted-mapping-bracket-suffix",
+            "bare-mapping-bracket-suffix",
+            "bracketed-mapping-bracket-suffix",
+            "bare-mapping-backtick-suffix",
+            "backticked-mapping-backtick-suffix",
+            "workspace-line-bracket-suffix",
+            "quoted-workspace-line-bracket-suffix",
+            "workspace-line-backtick-suffix",
+        ],
+    )
+    def test_declared_workspace_keeps_literal_wrapper_suffix(self, tmp_path, dir_name, declaration):
+        workspace = tmp_path / dir_name
+        tests_dir = workspace / "tests"
+        tests_dir.mkdir(parents=True)
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        _write_transcript(
+            logs_dir,
+            [
+                self._user_step(declaration.format(ws=workspace)),
+                _run_command_step(1, "pytest", tests_dir),
+            ],
+        )
+
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert [p.project_path for p in projects] == [workspace]
+
 
 class TestAntigravityUnmappedTranscripts:
     def test_pathless_transcripts_are_kept_out_of_mapped_projects(self, tmp_path):
