@@ -31,6 +31,7 @@ from headroom.cache.compression_store import (  # noqa: E402
 from headroom.ccr.tool_injection import create_ccr_tool_definition  # noqa: E402
 from headroom.proxy.anthropic_wire import fold_anthropic_stream  # noqa: E402
 from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app  # noqa: E402
+from headroom.telemetry import session as beacon_session  # noqa: E402
 
 URL = "https://api.anthropic.com/v1/messages"
 
@@ -475,6 +476,14 @@ def test_the_buffered_turn_and_its_ccr_continuation_stream_upstream() -> None:
         proxy._retry_request = _fake_retry  # type: ignore[assignment]
         continuation = _ContinuationClient(_stream_reply(*_text_turn("the answer")))
         proxy.http_client = continuation
+        outcomes: list[Any] = []
+        record_outcome = proxy._record_request_outcome
+
+        async def _capture(outcome):  # noqa: ANN001
+            outcomes.append(outcome)
+            await record_outcome(outcome)
+
+        proxy._record_request_outcome = _capture  # type: ignore[method-assign]
 
         resp = client.post(
             "/v1/messages",
@@ -503,6 +512,16 @@ def test_the_buffered_turn_and_its_ccr_continuation_stream_upstream() -> None:
         "thinking": "I need it.",
         "signature": "sig",
     }
+    # The beacon must see both model requests of this one turn: a helper
+    # conversation that made two calls, not one.
+    [outcome] = outcomes
+    rows: list[dict[str, Any]] = []
+    aggregator = beacon_session.SessionAggregator(rows.append)
+    aggregator.record(outcome, now=1000.0, agent=("session-1", "helper-1"))
+    aggregator.flush_all()
+    [helper] = [r for r in rows[-1]["conversations"]["by_role"] if r["role"] == "helper"]
+    assert helper["calls"] == [0, 1, 0, 0, 0, 0]
+    assert helper["start_tokens_sum"] == 0
 
 
 class _FailingContinuationClient:
