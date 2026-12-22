@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import os
 import re
 import threading
@@ -423,13 +424,25 @@ def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
 
 def _same_types(a: Any, b: Any) -> bool:
     """True when two ``==`` values also match type for type (``1``, ``1.0``
-    and ``True`` are equal but encode, and so hash, differently)."""
-    if type(a) is not type(b):
+    and ``True`` are equal but encode, and so hash, differently; so do ``0.0``
+    and ``-0.0``)."""
+    if a is b:
+        return True
+    kind = type(a)
+    if kind is not type(b):
         return False
+    if isinstance(a, float):
+        return math.copysign(1.0, a) == math.copysign(1.0, b)
     if isinstance(a, dict):
-        return all(_same_types(v, b[k]) for k, v in a.items())
-    if isinstance(a, (list, tuple)):
-        return all(_same_types(x, y) for x, y in zip(a, b, strict=True))
+        pairs: Any = ((v, b[k]) for k, v in a.items())
+    elif isinstance(a, (list, tuple)):
+        pairs = zip(a, b, strict=True)
+    else:
+        return True
+    # Most leaves are strings; checking them here skips a call per leaf.
+    for x, y in pairs:
+        if not (type(x) is str and type(y) is str) and not _same_types(x, y):
+            return False
     return True
 
 

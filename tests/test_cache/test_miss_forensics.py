@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import json
+import time
 
 import pytest
 
@@ -44,6 +45,12 @@ def _tool(name: str, *, deferred: bool = False, schema: dict | None = None) -> d
     if deferred:
         tool["defer_loading"] = True
     return tool
+
+
+def _fingerprints_size(obj) -> int:
+    from headroom.cache.prefix_tracker import _fingerprints_bytes
+
+    return _fingerprints_bytes((obj,))
 
 
 def _body(**overrides) -> dict:
@@ -572,7 +579,7 @@ class TestDiagnoseInputs:
         # Only msg[2] of each list was digested.
         assert 0 < digested <= 2 * (len(cur_messages[2]["content"]) + 1)
 
-    @pytest.mark.parametrize(("before", "after"), [(1, True), (1, 1.0), (0, False)])
+    @pytest.mark.parametrize(("before", "after"), [(1, True), (1, 1.0), (0, False), (0.0, -0.0)])
     def test_raw_messages_see_a_type_only_change(self, before, after):
         """``1 == True`` in Python, but the provider's cache key sees ``1`` and ``true``."""
 
@@ -1194,8 +1201,8 @@ class TestRepeatedSegmentsAreNotRehashed:
             assert mf.digest_tools(json.loads(json.dumps(repo_b))) == real(repo_b)
         assert calls == []
 
-    @pytest.mark.parametrize("minimum", [True, 1.0])
-    def test_a_type_only_schema_change_is_digested_again(self, minimum):
+    @pytest.mark.parametrize(("base", "minimum"), [(1, True), (1, 1.0), (0.0, -0.0)])
+    def test_a_type_only_schema_change_is_digested_again(self, base, minimum):
         import headroom.cache.miss_forensics as mf
 
         def body(value):
@@ -1203,7 +1210,7 @@ class TestRepeatedSegmentsAreNotRehashed:
             b["tools"][0]["input_schema"]["properties"] = {"n": {"minimum": value}}
             return b
 
-        first = RequestKeyFingerprint.from_request(body(1))
+        first = RequestKeyFingerprint.from_request(body(base))
         changed = RequestKeyFingerprint.from_request(body(minimum))
         assert changed.tools == mf._digest_tools_uncached(body(minimum)["tools"])
         assert diagnose(first, changed).cause == "tool_schema_changed"
@@ -1295,6 +1302,64 @@ class TestFingerprintMemory:
         fp = RequestKeyFingerprint.from_request(body, include_messages=True)
         measured = deep(fp, set())
         assert abs(_fingerprints_bytes([fp]) - measured) <= measured // 10
+
+    @staticmethod
+    def _catalogue_store(groups):
+        """A store with one tracker per (key, catalogue name) in ``groups``,
+        each given the fingerprint of a fresh copy of that catalogue."""
+        from headroom.cache.prefix_tracker import _fingerprints_bytes
+
+        catalogues = {
+            name: [
+                {**_tool(f"{name}_{i}"), "description": f"{name} " + "d" * 200} for i in range(80)
+            ]
+            for name in {name for _, name in groups}
+        }
+        store = SessionTrackerStore()
+        for n, (key, _) in enumerate(groups):
+            store.get_or_create(key, "anthropic")._last_activity = time.time() - 100 + n
+        empty = store._tracked_bytes()
+        fps = []
+        for key, name in groups:
+            body = {"model": "m", "system": "sys", "tools": copy.deepcopy(catalogues[name])}
+            fp = RequestKeyFingerprint.from_request(json.loads(json.dumps(body)))
+            store._trackers[key]._last_key_fingerprint = fp
+            fps.append(fp)
+        return store, empty, _fingerprints_bytes(fps)
+
+    def test_shared_tool_catalogue_is_counted_once(self):
+        store, empty, held = self._catalogue_store([(f"s{i}", "a") for i in range(64)])
+        charged = store._tracked_bytes() - empty
+        assert held <= charged <= held + 64 * 256
+        store._max_bytes = empty + held + 64 * 256
+        store.get_or_create("s0", "anthropic")
+        assert len(store._trackers) == 64
+
+    def test_two_catalogues_are_each_counted_once(self):
+        groups = [(f"a{i}", "a") for i in range(8)] + [(f"b{i}", "b") for i in range(8)]
+        store, empty, held = self._catalogue_store(groups)
+        charged = store._tracked_bytes() - empty
+        assert held <= charged <= held + 16 * 256
+        tools = {id(t._last_key_fingerprint.tools) for t in store._trackers.values()}
+        assert len(tools) == 2
+
+    def test_eviction_releases_a_catalogue_with_its_last_holder(self):
+        groups = [(f"a{i}", "a") for i in range(3)] + [("b", "b")]
+        store, _, _ = self._catalogue_store(groups)
+        before = store._tracked_bytes()
+        a_tools = store._trackers["a0"]._last_key_fingerprint.tools
+        # Freeing one holder of a shared catalogue frees only its own bytes.
+        store._max_bytes = before - 1
+        store.get_or_create("b", "anthropic")
+        assert "a0" not in store._trackers and "a1" in store._trackers
+        assert before - store._tracked_bytes() < 1024
+        # The catalogue's bytes go with its last holder, and the budget holds.
+        store._max_bytes = store._tracked_bytes() - _fingerprints_size(a_tools) // 2
+        store.get_or_create("b", "anthropic")
+        assert set(store._trackers) == {"b"}
+        after = store._tracked_bytes()
+        assert after <= store._max_bytes
+        assert before - after > _fingerprints_size(a_tools)
 
 
 class TestModelIds:

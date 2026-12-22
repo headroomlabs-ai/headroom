@@ -2037,13 +2037,14 @@ def _without_leading_system(chain: list[Any]) -> list[Any]:
     return chain[start:] if start else chain
 
 
-def _fingerprints_bytes(fingerprints: Any) -> int:
+def _fingerprints_bytes(fingerprints: Any, skip: Any = ()) -> int:
     """Bytes held by request-key fingerprints, each shared object once.
 
     Fingerprints and their digests are slotted dataclasses of strings and
     tuples, so ``sys.getsizeof`` over that graph is the real footprint.
+    Objects whose ids are in ``skip`` (and what only they reach) are left out.
     """
-    seen: set[int] = set()
+    seen: set[int] = set(skip)
     stack: list[Any] = list(fingerprints)
     total = 0
     while stack:
@@ -2059,6 +2060,19 @@ def _fingerprints_bytes(fingerprints: Any) -> int:
             if slots and not isinstance(obj, str):
                 stack.extend(getattr(obj, name, None) for name in slots)
     return total
+
+
+def _shared_fingerprint_parts(fingerprint: RequestKeyFingerprint) -> tuple[Any, ...]:
+    """Parts of a fingerprint that other trackers' fingerprints may share.
+
+    ``digest_tools`` and the system digests are memoised across requests, so
+    every session sending the same catalogue holds one tools tuple and the
+    same digest strings.
+    """
+    return (
+        fingerprint.tools,
+        *(text for block in fingerprint.system for text in (block.digest, block.stable_digest)),
+    )
 
 
 def _appends_reply(history: list[Any], previous: list[Any]) -> bool:
@@ -2173,9 +2187,13 @@ class SessionTrackerStore:
         self._max_sessions = count_limit(
             SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
         )
-        # tracker key -> (ids of the message lists it holds, approx bytes): a
-        # tracker is re-measured only after those lists change.
-        self._sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        # tracker key -> (ids of the message lists it holds, approx bytes,
+        # fingerprint parts it may share with other trackers): a tracker is
+        # re-measured only after those lists change. Its bytes leave the
+        # shared parts out; ``_shared`` counts each of those once.
+        self._sizes: dict[str, tuple[tuple[int, ...], int, tuple[Any, ...]]] = {}
+        # id of a shared fingerprint part -> [bytes, trackers holding it].
+        self._shared: dict[int, list[int]] = {}
         self._budget_evictions = 0
 
     def peek(self, session_id: str) -> PrefixCacheTracker | None:
@@ -2232,7 +2250,7 @@ class SessionTrackerStore:
         turns it keeps for forks (``_turn_states``) and its lineage snapshots,
         each list once.
         """
-        sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        sizes: dict[str, tuple[tuple[int, ...], int, tuple[Any, ...]]] = {}
         for key, tracker in self._trackers.items():
             lists = {
                 id(messages): messages
@@ -2250,14 +2268,52 @@ class SessionTrackerStore:
             ids = (*lists, *fingerprints)
             cached = self._sizes.get(key)
             if cached is None or cached[0] != ids:
+                parts = {
+                    id(part): part
+                    for fp in fingerprints.values()
+                    for part in _shared_fingerprint_parts(fp)
+                }
                 cached = (
                     ids,
                     sum(approx_bytes(messages) for messages in lists.values())
-                    + _fingerprints_bytes(fingerprints.values()),
+                    + _fingerprints_bytes(fingerprints.values(), skip=parts),
+                    tuple(parts.values()),
                 )
             sizes[key] = cached
+        shared: dict[int, list[int]] = {}
+        for _, _, held in sizes.values():
+            for part in held:
+                entry = shared.get(id(part))
+                if entry is None:
+                    known = self._shared.get(id(part))
+                    size = known[0] if known is not None else _fingerprints_bytes((part,))
+                    shared[id(part)] = [size, 1]
+                else:
+                    entry[1] += 1
         self._sizes = sizes
-        return sum(size for _, size in sizes.values())
+        self._shared = shared
+        return sum(size for _, size, _ in sizes.values()) + sum(size for size, _ in shared.values())
+
+    def _held_bytes(self, key: str) -> int:
+        """Bytes dropping tracker ``key`` would free, per the last ``_tracked_bytes``."""
+        _, size, parts = self._sizes.get(key, ((), 0, ()))
+        return size + sum(
+            entry[0]
+            for entry in map(self._shared.get, map(id, parts))
+            if entry is not None and entry[1] == 1
+        )
+
+    def _release(self, key: str) -> int:
+        """Forget tracker ``key``'s measured size; return the bytes freed."""
+        freed = self._held_bytes(key)
+        _, _, parts = self._sizes.pop(key, ((), 0, ()))
+        for part in parts:
+            entry = self._shared.get(id(part))
+            if entry is not None:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    del self._shared[id(part)]
+        return freed
 
     def _enforce_budget(self, keep: str | None) -> None:
         """Drop least recently used trackers until within the byte and session budget.
@@ -2272,7 +2328,7 @@ class SessionTrackerStore:
         total = self._tracked_bytes()
         byte_limit = self._max_bytes
         if keep is not None and byte_limit > 0:
-            keep_size = self._sizes.get(keep, ((), 0))[1]
+            keep_size = self._held_bytes(keep)
             if keep_size > byte_limit:
                 total -= keep_size
         admitting = keep is not None and keep not in self._trackers
@@ -2286,7 +2342,7 @@ class SessionTrackerStore:
         for _, key in victims:
             if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
                 break
-            total -= self._sizes.pop(key, ((), 0))[1]
+            total -= self._release(key)
             self._discard_tracker(key)
             over_sessions -= 1
             evicted += 1
