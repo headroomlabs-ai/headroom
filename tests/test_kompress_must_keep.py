@@ -199,6 +199,9 @@ class TestMustKeepCompression:
     def test_field_group_values_preserve_closers(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
         for group in [
+            "[status=active (region=west reason=timeout )]",
+            "(status=active [region=west reason=timeout ])",
+            "[status=active (region=west reason=timeout )];",
             "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]",
             "(status=active [region=west detail=] file=/tmp/report) state=ready ] )",
             "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]",
@@ -247,6 +250,11 @@ class TestMustKeepCompression:
             kept = set()
             kc._add_kompress_must_keep_words(kept, [field, closer], 0)
             assert kept == {0}
+
+        for token in ("))", "])", ");text", ";"):
+            kept = set()
+            kc._add_kompress_must_keep_words(kept, ["[status=active", "(region=west", token], 0)
+            assert kept == {0, 1}, token
 
         kept = set()
         kc._add_kompress_must_keep_words(kept, ["[status=items[0]", "];"], 0)

@@ -903,8 +903,11 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             closers.clear();
         }
         let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if matches!(token, "]" | ")")
-            && close_field_group(&mut closers, token.as_bytes()[0] as char, false)
+        if !closers.is_empty()
+            && !token.is_empty()
+            && token
+                .chars()
+                .all(|ch| matches!(ch, ']' | ')') && close_field_group(&mut closers, ch, false))
         {
             kept_ids.insert(i);
             continue;
@@ -2665,6 +2668,22 @@ mod tests {
         let _guard = crate::test_support::env_lock();
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
         for (field, expected) in [
+            (
+                "[status=active (region=west reason=timeout )]",
+                "[status=active (region=west reason=timeout )]",
+            ),
+            (
+                "(status=active [region=west reason=timeout ])",
+                "(status=active [region=west reason=timeout ])",
+            ),
+            (
+                "[status=active (region=west reason=timeout )];",
+                "[status=active (region=west reason=timeout )];",
+            ),
+            ("[status=active (region=west ))", "[status=active (region=west"),
+            ("[status=active (region=west ])", "[status=active (region=west"),
+            ("[status=active (region=west );text", "[status=active (region=west"),
+            ("[status=active (region=west ;", "[status=active (region=west"),
             ("[status=active (region=west detail=) file=/tmp/report] state=ready ) ]", "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]"),
             ("(status=active [region=west detail=] file=/tmp/report) state=ready ] )", "(status=active [region=west detail=] file=/tmp/report) state=ready ] )"),
             ("[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]", "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]"),

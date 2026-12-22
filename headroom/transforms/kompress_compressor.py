@@ -182,7 +182,11 @@ def _add_kompress_must_keep_words(
         if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
             closers.clear()
         token = word.rstrip(".,;:!?")
-        if token in ("]", ")") and _close_field_group(closers, token):
+        if (
+            closers
+            and token
+            and all(char in "])" and _close_field_group(closers, char) for char in token)
+        ):
             kept_ids.add(i + chunk_start)
             continue
         if _KOMPRESS_MUST_KEEP_RE.search(word):
