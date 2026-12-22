@@ -1377,6 +1377,38 @@ async def book_late_relay(
     )
 
 
+async def book_claimed_late_relay(
+    proxy: Any,
+    turn_id: str,
+    tombstone: dict[str, Any],
+    usage: NormalizedUsage | None,
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> Any:
+    """:func:`book_late_relay`, then settle this replica's claim on the shared
+    tombstone. A cancel settles it too: the outcome write is shielded and may
+    still finish, so the correction must never be handed out again (a write
+    cancelled before it began is a missing row, never a double booking). Any
+    other failure hands the claim back to a retry here."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    try:
+        answer = await book_late_relay(
+            proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+        )
+    except asyncio.CancelledError:
+        if shared is not None:
+            shared.settle_dug_up(turn_id)
+        raise
+    except Exception:
+        if shared is not None:
+            shared.release_dug_up(turn_id)
+        raise
+    if shared is not None:
+        shared.settle_dug_up(turn_id)
+    return answer
+
+
 def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     """Registry ``on_expire`` hook: record the deferred outcome, drop the coroutine.
 
@@ -2868,19 +2900,9 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 f"got {round_no}.",
             )
         if tombstone is not None:
-            shared = getattr(proxy, "gateway_shared_turns", None)
-            booked = False
-            try:
-                answer = await book_late_relay(
-                    proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
-                )
-                booked = True
-            finally:
-                if shared is not None and booked:
-                    shared.settle_dug_up(turn_id)
-                elif shared is not None:
-                    shared.release_dug_up(turn_id)  # a retry here recovers the claim
-            return answer
+            return await book_claimed_late_relay(
+                proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+            )
         if reason is not None:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(

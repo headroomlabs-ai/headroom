@@ -341,6 +341,11 @@ class SharedTurns:
             if isinstance(tombstone, dict) and not answers_tombstone(tombstone, round_no):
                 return tombstone, False
         found = self._claim(name, int(CLAIM_LEASE_SECONDS * 1000), attempts=DIG_UP_ATTEMPTS)
+        if isinstance(found, dict) and not answers_tombstone(found, round_no):
+            # This replica's own claim, recovered for another round's relay:
+            # it stays claimed, unbooked, for the relay of the right round.
+            self.release(name)
+            return found, False
         return found, isinstance(found, dict)
 
     def settle_dug_up(self, turn_id: str) -> None:

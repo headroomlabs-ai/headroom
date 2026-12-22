@@ -1773,12 +1773,50 @@ def test_a_late_relay_whose_cleanup_failed_is_not_booked_again(replicas, outcome
     assert _late_bookings(spies) == [7]
 
 
-def test_a_stale_round_does_not_claim_the_tombstone(shared_redis):
-    from headroom.proxy.gateway_shared_turns import CLAIMED, SharedTurns
+def test_a_stale_round_does_not_claim_the_tombstone(shared_redis, monkeypatch):
+    """Neither a fresh tombstone nor this replica's own claim, left unsettled
+    when round 1's claim replies were all lost, goes to a stale round 0."""
+    from headroom.proxy.gateway_shared_turns import (
+        CLAIMED,
+        DIG_UP_ATTEMPTS,
+        UNAVAILABLE,
+        SharedTurns,
+    )
 
     turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     tombstone = {"request_id": "req-1", "round": 1}
     assert turns.bury("t1", tombstone)
     assert turns.dig_up("t1", 0) == (tombstone, False)  # stale: left as it was
-    assert turns.dig_up("t1", 1) == (tombstone, True)
+    with monkeypatch.context() as patch:
+        _lose_tombstone_claim_replies(patch, turns, lost=DIG_UP_ATTEMPTS)
+        assert turns.dig_up("t1", 1) == (UNAVAILABLE, False)
+    turns._guard._skip_until = 0.0  # Redis answers again
+    assert turns.dig_up("t1", 0) == (tombstone, False)  # still not for round 0
     assert other.dig_up("t1", 1) == (CLAIMED, False)
+    assert turns.dig_up("t1", 1) == (tombstone, True)
+
+
+def test_a_cancelled_late_booking_is_never_handed_out_again(replicas, monkeypatch):
+    """The relay's handler is cancelled while its shielded outcome write may
+    still finish: the claim is settled, not handed back for a second booking."""
+    import asyncio
+
+    from headroom.proxy import gateway_turn
+
+    _, b, _ = replicas
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-cancelled")
+    proxy = b.app.state.proxy
+    tombstone, consumed = proxy.gateway_shared_turns.dig_up(turn_id, None)
+    assert consumed
+
+    async def cancelled(*args: Any, **kwargs: Any) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(gateway_turn, "book_late_relay", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            gateway_turn.book_claimed_late_relay(
+                proxy, turn_id, tombstone, None, status=200, latency_ms=None
+            )
+        )
+    assert not isinstance(proxy.gateway_shared_turns.dig_up(turn_id, None)[0], dict)
