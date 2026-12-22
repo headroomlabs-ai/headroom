@@ -114,6 +114,33 @@ def _import_validated_hnswlib(validated_path: str | None) -> Any:
     return module
 
 
+def _parse_probe_path(stdout: str | bytes) -> str | None:
+    """Parse the ASCII-safe JSON path record emitted by the HNSW probe."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    last = lines[-1]
+    if isinstance(last, bytes):
+        try:
+            text = last.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    else:
+        if not last.isascii():
+            return None
+        text = last
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(record, dict) or set(record) != {"path"}:
+        return None
+    path = record["path"]
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return None
+    return path
+
+
 def _check_hnswlib_available() -> bool:
     """Check if hnswlib is available, using subprocess to avoid SIGILL crash.
 
@@ -145,9 +172,15 @@ def _check_hnswlib_available() -> bool:
         # at both import time and during first use of AVX instructions.
         # -P and the env filtered of PYTHONPATH keep the caller's working
         # directory off sys.path, so a repo-planted hnswlib.py cannot run.
+        # Emit an ASCII-only JSON record on the raw stdout buffer so legacy
+        # stdout encodings (e.g. a Windows ANSI code page) cannot corrupt a
+        # non-ASCII install path.
         probe_code = (
-            "import hnswlib; hnswlib.Index(space='cosine', dim=4); "
-            "print(getattr(hnswlib, '__file__', None) or list(hnswlib.__path__)[0])"
+            "import json, sys, hnswlib; hnswlib.Index(space='cosine', dim=4); "
+            "path = getattr(hnswlib, '__file__', None) or list(hnswlib.__path__)[0]; "
+            "sys.stdout.buffer.write("
+            "json.dumps({'path': str(path)}, ensure_ascii=True).encode('ascii') + b'\\n'); "
+            "sys.stdout.buffer.flush()"
         )
         result = subprocess.run(
             [sys.executable, "-P", "-c", probe_code],
@@ -156,11 +189,9 @@ def _check_hnswlib_available() -> bool:
             env=python_child_env(strict_pythonpath=True),
         )
         if result.returncode == 0:
-            stdout = getattr(result, "stdout", "") or ""
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode(errors="replace")
-            lines = [line.strip() for line in str(stdout).splitlines() if line.strip()]
-            validated_path = lines[-1] if lines else None
+            validated_path = _parse_probe_path(getattr(result, "stdout", b"") or b"")
+            if validated_path is None:
+                raise ImportError("hnswlib probe returned no valid module path")
             # Safe to import in main process only from the validated location:
             # cwd/relative/shadowing sys.path entries are filtered out.
             _hnswlib = _import_validated_hnswlib(validated_path)

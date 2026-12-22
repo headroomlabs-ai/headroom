@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -88,7 +89,9 @@ def test_parent_import_skips_planted_module_with_passing_probe(monkeypatch, tmp_
         subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
-            returncode=0, stdout=(str(trusted) + "\n").encode(), stderr=b""
+            returncode=0,
+            stdout=(json.dumps({"path": str(trusted)}) + "\n").encode("ascii"),
+            stderr=b"",
         ),
     )
 
@@ -121,3 +124,62 @@ def test_validated_import_keeps_non_shadowing_absolute_pythonpath(monkeypatch, t
 
     assert module.SOURCE == "from-worktree"
     assert str(worktree) in sys.path
+
+
+def test_probe_preserves_non_ascii_install_path_under_legacy_stdout_encoding(
+    monkeypatch, tmp_path
+) -> None:
+    import sys
+
+    project = tmp_path / "project"
+    project.mkdir()
+    site = tmp_path / "Andr\u00e9-site"
+    site.mkdir()
+    trusted = site / "hnswlib.py"
+    trusted.write_text(
+        "SOURCE = 'trusted'\n"
+        "class Index:\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    _reset_probe(monkeypatch)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "path", [str(site), str(project), *sys.path])
+    monkeypatch.delitem(sys.modules, "hnswlib", raising=False)
+
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        env = dict(kwargs.get("env") or {})
+        env["PYTHONPATH"] = str(site)
+        # Simulate a Windows legacy ANSI code page for the child's stdout.
+        env["PYTHONIOENCODING"] = "cp1252"
+        return real_run(
+            argv,
+            capture_output=True,
+            timeout=kwargs.get("timeout", 10),
+            env=env,
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    try:
+        assert hnsw_mod._check_hnswlib_available() is True
+        assert hnsw_mod.hnswlib is not None
+        assert hnsw_mod.hnswlib.SOURCE == "trusted"
+    finally:
+        sys.modules.pop("hnswlib", None)
+
+
+def test_probe_rejects_malformed_path_record(monkeypatch) -> None:
+    _reset_probe(monkeypatch)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=b'{"path": "relative/hnswlib.py"}\n', stderr=b""
+        ),
+    )
+
+    assert hnsw_mod._check_hnswlib_available() is False
