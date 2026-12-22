@@ -670,6 +670,11 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     cache is invisible to non-streaming clients: they see the full prompt count
     and no cache fields, which looks exactly like the cache being broken
     (see #1345). The streaming/OpenAI paths already surface these fields.
+
+    Cache counters LiteLLM reports as 0 are kept when it reports both: a
+    response that read and wrote nothing is a cold cache, which the follow-up
+    gate prices. With either counter left off its Usage both stay off, so the
+    cache remains unknown.
     """
     cache_read = int(getattr(litellm_usage, "cache_read_input_tokens", 0) or 0)
     cache_write = int(getattr(litellm_usage, "cache_creation_input_tokens", 0) or 0)
@@ -696,6 +701,14 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     if cache_read or cache_write:
         usage["cache_read_input_tokens"] = cache_read
         usage["cache_creation_input_tokens"] = cache_write
+    elif all(
+        getattr(litellm_usage, field, None) is not None
+        for field in ("cache_read_input_tokens", "cache_creation_input_tokens")
+    ):
+        # Zeros claim a cold cache only with both counters reported; a lone 0
+        # (an OpenAI-mapped read with no write field) stays unknown.
+        usage["cache_read_input_tokens"] = 0
+        usage["cache_creation_input_tokens"] = 0
     return usage
 
 
@@ -2111,6 +2124,8 @@ class LiteLLMBackend(Backend):
             final_input_tokens = 0
             final_cache_read_tokens = 0
             final_cache_write_tokens = 0
+            # The cache counters the provider reported, zeros included.
+            final_cache_fields: dict[str, int] = {}
             # Real output-token count from the trailing usage chunk. The
             # ``output_tokens`` counter incremented per content_block_delta below
             # is only a delta *count* (one per SSE chunk), which undercounts the
@@ -2222,6 +2237,13 @@ class LiteLLMBackend(Backend):
                     mapped_usage = _anthropic_usage_from_litellm(cu)
                     final_cache_read_tokens = mapped_usage.get("cache_read_input_tokens", 0)
                     final_cache_write_tokens = mapped_usage.get("cache_creation_input_tokens", 0)
+                    # A positive count, or a 0 LiteLLM reported on the Usage.
+                    final_cache_fields = {
+                        k: mapped_usage[k]
+                        for k in ("cache_read_input_tokens", "cache_creation_input_tokens")
+                        if k in mapped_usage
+                        and (mapped_usage[k] or getattr(cu, k, None) is not None)
+                    }
                     final_output_tokens = int(getattr(cu, "completion_tokens", 0) or 0)
 
                 if not hasattr(chunk, "choices") or not chunk.choices:
@@ -2333,7 +2355,7 @@ class LiteLLMBackend(Backend):
                 )
 
             delta_usage: dict[str, Any] = {"output_tokens": final_output_tokens or output_tokens}
-            if final_input_tokens or final_cache_read_tokens or final_cache_write_tokens:
+            if final_input_tokens or final_cache_fields:
                 # LiteLLM's prompt_tokens is the *total* prompt size, inclusive
                 # of the cache-read and cache-write tokens (Bedrock reports raw
                 # inputTokens and LiteLLM's AmazonConverseConfig._transform_usage
@@ -2347,10 +2369,9 @@ class LiteLLMBackend(Backend):
                 delta_usage["input_tokens"] = max(
                     final_input_tokens - final_cache_read_tokens - final_cache_write_tokens, 0
                 )
-                if final_cache_read_tokens:
-                    delta_usage["cache_read_input_tokens"] = final_cache_read_tokens
-                if final_cache_write_tokens:
-                    delta_usage["cache_creation_input_tokens"] = final_cache_write_tokens
+                # Every counter reported, a 0 too (a cold cache); an absent
+                # one stays absent.
+                delta_usage.update(final_cache_fields)
 
             # Emit message_delta with correct stop reason
             yield StreamEvent(

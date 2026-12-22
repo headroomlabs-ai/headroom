@@ -1922,16 +1922,24 @@ def _deref(table: list[Any], refs: list[int]) -> list[Any]:
     return [table[i] for i in refs]
 
 
-def _cold_turn_numbers(tracker: PrefixCacheTracker) -> list[int]:
-    """Turn numbers every kept state with that number observed cold.
+def _cold_keys(tracker: PrefixCacheTracker) -> list[int]:
+    """The ``_turn_states`` keys whose state observed a cold cache.
 
-    Sibling forks share a turn number; a number is saved only when none of
-    them was warm, so a restart never prices a warm cache as cold.
+    Keyed per state, not per turn number: sibling forks share a turn number,
+    and each keeps its own mark. The keys are the turn ids the store issued,
+    which a restart keeps.
     """
-    states = [tracker._turn_state(), *(s for s in tracker._turn_states.values() if s is not None)]
-    cold = {s[0] for s in states if len(s) > 6 and s[6]}
-    warm = {s[0] for s in states if not (len(s) > 6 and s[6])}
-    return sorted(cold - warm)
+    return [t for t, s in tracker._turn_states.items() if s is not None and len(s) > 6 and s[6]]
+
+
+def _load_cold_marks(meta: dict[str, Any]) -> tuple[bool, set[int]]:
+    """The live state's cold mark and the cold ``_turn_states`` keys; a file
+    written before they were saved has none cold."""
+    keys = meta.get("cold_keys", [])
+    state = meta.get("cold_state", False)
+    if not isinstance(keys, list) or not isinstance(state, bool):
+        raise ValueError("cold marks are malformed")
+    return state, {int(t) for t in keys}
 
 
 def _decode_turn_state(table: list[Any], state: list[Any]) -> tuple[Any, ...]:
@@ -2573,9 +2581,10 @@ class SessionTrackerStore:
             "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
             "maturation": None if maturation is None else maturation.export_state(),
-            # Turns known cold (see cache_known_cold). Files written before
-            # this field load with none, as before.
-            "cold_turns": _cold_turn_numbers(tracker),
+            # Per-state cold marks; the six-field states stay as older
+            # readers parse them, and files written before load none cold.
+            "cold_keys": _cold_keys(tracker),
+            "cold_state": tracker._cache_cold,
         }
         return meta, list(index)
 
@@ -2637,12 +2646,10 @@ class SessionTrackerStore:
             tracker._last_forwarded_messages,
             tracker.reasoning_drop_upto,
         ) = _decode_turn_state(table, meta["state"])
-        cold = {int(t) for t in meta.get("cold_turns", ())}
-        tracker._cache_cold = tracker._turn_number in cold
-        tracker._turn_states = {}
-        for t, s in meta["turns"]:
-            decoded = _decode_turn_state(table, s)
-            tracker._turn_states[int(t)] = (*decoded, decoded[0] in cold)
+        tracker._cache_cold, cold_turns = _load_cold_marks(meta)
+        tracker._turn_states = {
+            int(t): (*_decode_turn_state(table, s), int(t) in cold_turns) for t, s in meta["turns"]
+        }
         tracker.restored_from_disk = True
         if meta["maturation"] is not None:
             from headroom.transforms.read_maturation import ReadMaturationManager

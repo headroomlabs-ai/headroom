@@ -57,6 +57,23 @@ from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
 STREAM_FAILURE_STATUS = 502
+_CACHE_COUNTERS = ("cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _note_cache_counters(stream_state: dict[str, Any], usage: dict[str, Any]) -> bool:
+    """Record which cache counters an Anthropic usage block reported as ints.
+
+    True once both have been seen across the stream's events: only then can a
+    0/0 claim a cold cache. A lone ``cache_read_input_tokens: 0`` or a null
+    has no write signal, and stays unknown.
+    """
+    seen = stream_state.setdefault("cache_counters_seen", set())
+    seen.update(
+        key
+        for key in _CACHE_COUNTERS
+        if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+    )
+    return seen.issuperset(_CACHE_COUNTERS)
 
 
 def _stream_outcome_status(status_code: int, completed_normally: bool) -> int:
@@ -352,11 +369,8 @@ class StreamingMixin:
                             "cache_creation_input_tokens", 0
                         )
                         # The zeros above are defaults; record whether the
-                        # upstream actually reported its cache usage.
-                        if (
-                            "cache_read_input_tokens" in msg_usage
-                            or "cache_creation_input_tokens" in msg_usage
-                        ):
+                        # upstream actually reported both cache counters.
+                        if _note_cache_counters(stream_state, msg_usage):
                             usage_found["cache_usage_reported"] = 1
                         cache_write_5m, cache_write_1h = self._extract_anthropic_cache_ttl_metrics(
                             msg_usage
@@ -388,10 +402,7 @@ class StreamingMixin:
                         # Counts reported only here still say whether the
                         # cache was cold; the max above keeps a hit from
                         # message_start, so explicit zeros here cannot hide it.
-                        if (
-                            "cache_read_input_tokens" in delta_usage
-                            or "cache_creation_input_tokens" in delta_usage
-                        ):
+                        if _note_cache_counters(stream_state, delta_usage):
                             usage_found["cache_usage_reported"] = 1
                         # Their TTL split too, or one-hour writes price as five-minute.
                         delta_5m, delta_1h = self._extract_anthropic_cache_ttl_metrics(delta_usage)
@@ -2403,10 +2414,7 @@ class StreamingMixin:
                         stream_state["cache_creation_input_tokens"] = usage.get(
                             "cache_creation_input_tokens", 0
                         )
-                        if (
-                            "cache_read_input_tokens" in usage
-                            or "cache_creation_input_tokens" in usage
-                        ):
+                        if _note_cache_counters(stream_state, usage):
                             stream_state["cache_usage_reported"] = True
                         cw_5m, cw_1h = self._extract_anthropic_cache_ttl_metrics(usage)
                         stream_state["cache_creation_ephemeral_5m_input_tokens"] = cw_5m
@@ -2423,9 +2431,10 @@ class StreamingMixin:
                         # Usage is cumulative: keep the larger cache count, so
                         # zeros here never turn a message_start hit into a
                         # cold-looking turn.
-                        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                        if _note_cache_counters(stream_state, usage):
+                            stream_state["cache_usage_reported"] = True
+                        for key in _CACHE_COUNTERS:
                             if key in usage:
-                                stream_state["cache_usage_reported"] = True
                                 stream_state[key] = max(
                                     usage_int(usage[key]), usage_int(stream_state.get(key))
                                 )
@@ -2751,9 +2760,11 @@ class StreamingMixin:
                         cache_write_tokens=cache_write_tokens,
                         messages=tracker_messages,
                         original_messages=original_messages,
+                        # Both counters, or a lone read (OpenAI has no write
+                        # counter) would claim a cold cache.
                         cache_usage_reported=(
                             stream_state.get("cache_read_input_tokens") is not None
-                            or stream_state.get("cache_creation_input_tokens") is not None
+                            and stream_state.get("cache_creation_input_tokens") is not None
                         ),
                     )
 

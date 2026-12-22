@@ -315,6 +315,19 @@ def test_bedrock_streaming_advances_prefix_tracker_turn() -> None:
             {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
             False,
         ),
+        # Both counters split across the two events are both seen.
+        (
+            {"input_tokens": 0, "cache_read_input_tokens": 0},
+            {"cache_creation_input_tokens": 0},
+            True,
+        ),
+        # A lone read counter, or nulls, claim nothing: unknown, not cold.
+        ({"input_tokens": 0, "cache_read_input_tokens": 0}, {}, False),
+        (
+            {"input_tokens": 0},
+            {"cache_read_input_tokens": None, "cache_creation_input_tokens": None},
+            False,
+        ),
     ],
 )
 def test_bedrock_streaming_cache_counts_in_message_delta(start_usage, delta_usage, cold) -> None:

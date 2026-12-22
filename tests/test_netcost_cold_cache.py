@@ -120,6 +120,129 @@ def test_a_warm_side_query_off_an_earlier_turn_keeps_the_cold_mark():
     assert _known_cold(store, side_next) is False
 
 
+def _send(store: SessionTrackerStore, history: list, read: int, write: int) -> None:
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=history)
+    ctx.run(
+        tracker.update_from_response,
+        cache_read_tokens=read,
+        cache_write_tokens=write,
+        messages=history,
+        cache_usage_reported=True,
+    )
+
+
+def _reloaded(store: SessionTrackerStore, tmp_path) -> SessionTrackerStore:
+    path = str(tmp_path / "prefix-state.json")
+    assert store.save_state(path) == 1
+    restored = SessionTrackerStore()
+    assert restored.load_state(path) == 1
+    return restored
+
+
+_REPLY = {"role": "assistant", "content": "ok"}
+_AFTER = [{"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}]
+
+
+@pytest.mark.parametrize("main_cold", [True, False], ids=["cold-main", "warm-main"])
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_turn_one_resumed_twice_keeps_each_resume_s_own_mark(tmp_path, main_cold, restart):
+    """Turn 1 is resumed twice, one after the other, one cold (0/0) and one warm.
+
+    Both responses are turn 2 of the lineage. Each state keeps its own mark,
+    in memory and after save_state/load_state (``cold_keys`` names the cold
+    states by the turn id the store issued), so the follow-up to each is
+    priced by its own response.
+    """
+    store = SessionTrackerStore()
+    main = HISTORY + [_REPLY, {"role": "user", "content": "more"}]
+    side = HISTORY + [_REPLY, {"role": "user", "content": "Name this session."}]
+    _send(store, HISTORY, 3000, 0)
+    _send(store, main, *((0, 0) if main_cold else (2000, 500)))
+    _send(store, side, *((2000, 500) if main_cold else (0, 0)))
+    if restart:
+        store = _reloaded(store, tmp_path)
+    # A probe is itself a request on the lineage, so each store gets one;
+    # test_the_side_query_keeps_its_own_mark asks about the other resume.
+    assert _known_cold(store, main + _AFTER) is main_cold
+
+
+@pytest.mark.parametrize("main_cold", [True, False], ids=["cold-main", "warm-main"])
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_the_side_query_keeps_its_own_mark(tmp_path, main_cold, restart):
+    """The same two resumes; the follow-up to the side query is priced by its response."""
+    store = SessionTrackerStore()
+    main = HISTORY + [_REPLY, {"role": "user", "content": "more"}]
+    side = HISTORY + [_REPLY, {"role": "user", "content": "Name this session."}]
+    _send(store, HISTORY, 3000, 0)
+    _send(store, main, *((0, 0) if main_cold else (2000, 500)))
+    _send(store, side, *((2000, 500) if main_cold else (0, 0)))
+    if restart:
+        store = _reloaded(store, tmp_path)
+    assert _known_cold(store, side + _AFTER) is not main_cold
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_a_warm_side_query_after_a_cold_main_turn_keeps_its_mark(tmp_path, restart):
+    """A side query off turn 1 after a cold main turn: the main turn keeps its mark.
+
+    Two or more forks off one turn push the main turn out of the three-entry
+    lineage history, as before this mark was kept per state.
+    """
+    store = SessionTrackerStore()
+    main = HISTORY + [_REPLY, {"role": "user", "content": "more"}]
+    _send(store, HISTORY, 3000, 0)
+    _send(store, main, 0, 0)
+    _send(store, HISTORY + [_REPLY, {"role": "user", "content": "side"}], 2000, 500)
+    if restart:
+        store = _reloaded(store, tmp_path)
+    assert _known_cold(store, main + _AFTER) is True
+
+
+def test_a_progress_summary_while_the_main_turn_is_in_flight_keeps_its_mark():
+    """A summary off turn 1 answers warm before the main turn's 0/0 response arrives."""
+    store = SessionTrackerStore()
+    main = HISTORY + [_REPLY, {"role": "user", "content": "more"}]
+    _send(store, HISTORY, 3000, 0)
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=main)
+    _send(store, HISTORY + [_REPLY, {"role": "user", "content": "summary"}], 2000, 500)
+    ctx.run(
+        tracker.update_from_response,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        messages=main,
+        cache_usage_reported=True,
+    )
+    assert _known_cold(store, main + _AFTER) is True
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_a_fork_while_the_next_main_turn_is_in_flight_keeps_its_mark(tmp_path, restart):
+    """A side query answered off turn 2 before turn 3 is sent, then a fork off
+    turn 2 while turn 3 is in flight: turn 3's 0/0 response keeps its mark."""
+    store = SessionTrackerStore()
+    turn2 = HISTORY + [_REPLY, {"role": "user", "content": "more"}]
+    _send(store, HISTORY, 3000, 0)
+    _send(store, turn2, 2000, 500)
+    _send(store, turn2 + [_REPLY, {"role": "user", "content": "Name this session."}], 2000, 500)
+    turn3 = turn2 + [_REPLY, {"role": "user", "content": "next"}]
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=turn3)
+    _send(store, turn2 + [_REPLY, {"role": "user", "content": "side 2"}], 2000, 500)
+    ctx.run(
+        tracker.update_from_response,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        messages=turn3,
+        cache_usage_reported=True,
+    )
+    assert max(len(t._turn_states) for t in store._trackers.values()) <= 3
+    if restart:
+        store = _reloaded(store, tmp_path)
+    assert _known_cold(store, turn3 + _AFTER) is True
+
+
 class TestCacheHasRecord:
     def test_fresh_tracker_has_no_record(self):
         assert PrefixCacheTracker("anthropic").cache_has_record() is False
@@ -143,8 +266,8 @@ class TestCacheHasRecord:
         assert restored.load_state(path) == 1
         assert _known_cold(restored, GROWN) is True
 
-    def test_state_written_without_cold_turns_still_loads(self, tmp_path):
-        """A file from before ``cold_turns`` was saved loads, with no turn known cold."""
+    def test_state_written_without_cold_marks_still_loads(self, tmp_path):
+        """A file from before the cold marks were saved loads, with no turn known cold."""
         import json
 
         store = SessionTrackerStore()
@@ -153,7 +276,8 @@ class TestCacheHasRecord:
         assert store.save_state(str(path)) == 1
         data = json.loads(path.read_text())
         for entry in data["trackers"]:
-            del entry["meta"]["cold_turns"]
+            del entry["meta"]["cold_keys"]
+            del entry["meta"]["cold_state"]
         path.write_text(json.dumps(data))
         restored = SessionTrackerStore()
         assert restored.load_state(str(path)) == 1
@@ -549,6 +673,73 @@ class TestStreamedCacheUsage:
         usage = _stream_usage(_start(), _delta(input_tokens=1200))
         assert usage is not None and not usage.get("cache_usage_reported")
 
+    @pytest.mark.parametrize(
+        ("start", "delta", "reported"),
+        [
+            # A lone read counter has no write signal: unknown, not cold.
+            ({"cache_read_input_tokens": 0}, {}, False),
+            ({}, {"cache_read_input_tokens": 0}, False),
+            ({"cache_creation_input_tokens": 0}, {}, False),
+            # Nulls are not counts.
+            ({"cache_read_input_tokens": None, "cache_creation_input_tokens": None}, {}, False),
+            ({"cache_read_input_tokens": 0, "cache_creation_input_tokens": None}, {}, False),
+            # Both counters, in one event or split across the two.
+            ({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, {}, True),
+            ({"cache_read_input_tokens": 0}, {"cache_creation_input_tokens": 0}, True),
+        ],
+    )
+    def test_cold_needs_both_counters_reported_as_ints(self, start, delta, reported):
+        usage = _stream_usage(_start(**start), _delta(**delta))
+        assert usage is not None and bool(usage.get("cache_usage_reported")) is reported
+
+    def test_counters_split_across_reads_of_the_stream_are_both_seen(self):
+        from headroom.proxy.handlers.streaming import StreamingMixin
+
+        class _Parser(StreamingMixin):
+            def __init__(self) -> None:
+                pass
+
+        parser = _Parser()
+        state: dict[str, Any] = {"sse_buffer": _sse(_start(cache_read_input_tokens=0))}
+        first = parser._parse_sse_usage_from_buffer(state, "anthropic")
+        assert first is not None and not first.get("cache_usage_reported")
+        state["sse_buffer"].extend(_sse(_delta(cache_creation_input_tokens=0)))
+        second = parser._parse_sse_usage_from_buffer(state, "anthropic")
+        assert second is not None and second.get("cache_usage_reported")
+
+
+@pytest.mark.parametrize(
+    ("usage", "reported"),
+    [
+        ({"cache_read_input_tokens": 0}, False),
+        ({"cache_creation_input_tokens": 0}, False),
+        ({"cache_read_input_tokens": None, "cache_creation_input_tokens": None}, False),
+        ({"cache_read_input_tokens": 0, "cache_creation_input_tokens": None}, False),
+        ({"cache_read_input_tokens": False, "cache_creation_input_tokens": False}, False),
+        (COLD, True),
+        (None, False),
+    ],
+)
+def test_json_usage_claims_cold_only_with_both_counters(usage, reported):
+    from headroom.proxy.handlers.anthropic import _cache_usage_reported
+
+    assert _cache_usage_reported(usage) is reported
+
+
+@pytest.mark.parametrize(
+    ("first_usage", "expected"),
+    [
+        ({"cache_read_input_tokens": 0}, [True, False, False]),
+        (
+            {"cache_read_input_tokens": None, "cache_creation_input_tokens": None},
+            [True, False, False],
+        ),
+        (COLD, [True, True, False]),
+    ],
+)
+def test_a_lone_or_null_counter_in_a_json_response_is_not_cold(first_usage, expected):
+    assert _cache_cold_seen(THREE_TURNS, [first_usage, WRITE, READ]) == expected
+
 
 def _records(rows: int, tag: str) -> str:
     import json
@@ -902,11 +1093,11 @@ BASE_META_KEYS = {
 }
 
 
-def test_a_state_file_this_writes_loads_in_a_reader_that_predates_cold_turns(tmp_path):
-    """Only ``cold_turns`` is added and the file version is unchanged, so that reader loads it.
+def test_a_state_file_this_writes_loads_in_a_reader_that_predates_cold_marks(tmp_path):
+    """Only the cold marks are added and the file version is unchanged, so that reader loads it.
 
-    (The reverse, a file without ``cold_turns``, is
-    TestCacheHasRecord.test_state_written_without_cold_turns_still_loads.)
+    (The reverse, a file without them, is
+    TestCacheHasRecord.test_state_written_without_cold_marks_still_loads.)
     """
     import json
 
@@ -917,7 +1108,10 @@ def test_a_state_file_this_writes_loads_in_a_reader_that_predates_cold_turns(tmp
     data = json.loads(path.read_text())
     assert data["version"] == 1
     (entry,) = data["trackers"]
-    assert set(entry["meta"]) - BASE_META_KEYS == {"cold_turns"}
+    assert set(entry["meta"]) - BASE_META_KEYS == {"cold_keys", "cold_state"}
+    # The states keep the six fields that reader unpacks.
+    assert len(entry["meta"]["state"]) == 6
+    assert all(len(s) == 6 for _, s in entry["meta"]["turns"])
     assert BASE_META_KEYS <= set(entry["meta"])
 
 

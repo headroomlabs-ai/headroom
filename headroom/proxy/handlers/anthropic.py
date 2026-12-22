@@ -168,13 +168,16 @@ def _marks_newest_message(messages: list[dict[str, Any]]) -> bool:
 
 
 def _cache_usage_reported(usage: Any) -> bool:
-    """True when a response's ``usage`` carries the prompt-cache counters.
+    """True when a response's ``usage`` carries both prompt-cache counters.
 
-    A gateway that drops them reports no cache activity, which must not read
+    Both must be ints: a gateway that drops either, or sends it as null,
+    reports no cache activity it can vouch for (a lone
+    ``cache_read_input_tokens: 0`` has no write signal), which must not read
     as a cold cache.
     """
-    return isinstance(usage, dict) and (
-        "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+    return isinstance(usage, dict) and all(
+        isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
     )
 
 
