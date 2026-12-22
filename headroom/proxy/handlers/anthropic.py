@@ -41,6 +41,11 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.cache.prefix_replay import (
+    memo_tenant,
+    prefix_replay_enabled,
+    replay_apply,
+)
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.history_index import HistoryIndex
@@ -1645,9 +1650,16 @@ class AnthropicHandlerMixin:
                 )
             # Before the soft-limit passthrough: the biggest bodies are the
             # image-heavy ones, and every provider handler counts them.
-            from headroom.telemetry.session import record_images
+            from headroom.telemetry.session import record_images, record_request_launch
 
             record_images(body.get("messages") if isinstance(body, dict) else None, request_id)
+            # How Claude Code says it was started (interactive, headless,
+            # scheduled), for the same beacon. Two labels; the line is not logged.
+            from headroom.cache.prefix_tracker import claude_code_launch
+
+            record_request_launch(
+                *claude_code_launch(body.get("system") if isinstance(body, dict) else None)
+            )
             if len(original_body_bytes) > COMPRESSION_BODY_MAX_BYTES:
                 logger.info(
                     "[%s] event=compression_passthrough reason=request_body_soft_limit "
@@ -2527,7 +2539,48 @@ class AnthropicHandlerMixin:
                     from headroom.transforms.compression_policy import resolve_policy
 
                     compression_policy = resolve_policy(getattr(request.state, "auth_mode", None))
-                    if is_token_mode(self.config.mode):
+                    if prefix_replay_enabled():
+                        # Recompute the frozen prefix from the request instead
+                        # of replaying a stored copy (headroom.cache.prefix_replay).
+                        # Runs inline: a background pass would send a tail one
+                        # way now and another way once it lands.
+                        _replay_kwargs = {
+                            "token_counter": tokenizer,
+                            "model_limit": context_limit,
+                            "prefix_replay_guaranteed": True,
+                            "compression_policy": compression_policy,
+                            "cache_ttl_seconds": _cc_ttl,
+                            **proxy_pipeline_kwargs(self.config),
+                        }
+                        async with stage_timer.measure("compression_first_stage"):
+                            result = await self._run_compression_in_executor(
+                                lambda: replay_apply(
+                                    lambda msgs, frozen: self.anthropic_pipeline.apply(
+                                        messages=msgs,
+                                        model=model,
+                                        context=extract_user_query(msgs),
+                                        frozen_message_count=frozen,
+                                        biases=biases,
+                                        protect=protect,
+                                        request_id=request_id,
+                                        **_replay_kwargs,
+                                    ),
+                                    messages,
+                                    tenant=memo_tenant(tenant_key, headers),
+                                    pipeline="anthropic",
+                                    model=model,
+                                    kwargs=_replay_kwargs,
+                                    # Hook input is per message; the memo key
+                                    # cannot see it.
+                                    use_memo=not (biases or protect),
+                                ),
+                                timeout=COMPRESSION_TIMEOUT_SECONDS,
+                            )
+                        optimized_messages = result.messages
+                        transforms_applied = result.transforms_applied
+                        pipeline_timing = result.timing
+                        optimized_tokens = tokenizer.count_messages(optimized_messages)
+                    elif is_token_mode(self.config.mode):
                         comp_cache = self._get_compression_cache(session_id)
                         from headroom.cache.prefix_tracker import (
                             seed_restored_compression_cache,
@@ -2965,7 +3018,7 @@ class AnthropicHandlerMixin:
             # replays, which is far cheaper than the whole-prefix cache re-write
             # it prevents, so it stays on even under backpressure.
             if _decision.should_compress:
-                if _cold_recompact_active:
+                if _cold_recompact_active or prefix_replay_enabled():
                     _overlay_replayed = False
                 else:
                     _final = finalize_turn(
@@ -3025,10 +3078,13 @@ class AnthropicHandlerMixin:
             # far more expensive than the small tail inflation this guard exists
             # to avoid. The nominal "inflation" is also an artifact of comparing
             # the cached (compressed) forwarding against the raw original count.
+            # Replay mode is exempt for the same reason: every turn recomputes the
+            # earlier tails compressed, and raw originals would bust them.
             if (
                 optimized_tokens > original_tokens
                 and not is_cache_mode(self.config.mode)
                 and not _overlay_replayed
+                and not prefix_replay_enabled()
             ):
                 logger.warning(
                     f"[{request_id}] Optimization inflated tokens "
@@ -3092,7 +3148,8 @@ class AnthropicHandlerMixin:
             # state (matured markers) rides on the prefix tracker — same
             # affinity and TTL cleanup as the freeze state. Advisory:
             # must never fail the request.
-            if self.config.read_maturation and not _bypass:
+            # Not in replay mode: maturation decides from session state.
+            if self.config.read_maturation and not _bypass and not prefix_replay_enabled():
                 try:
                     from headroom.config import ReadMaturationConfig
                     from headroom.transforms.read_maturation import ReadMaturationManager
@@ -3224,7 +3281,13 @@ class AnthropicHandlerMixin:
                 self.config.ccr_inject_tool or self.config.ccr_inject_system_instructions
             ) and not _bypass:
                 inject_system_instructions = self.config.ccr_inject_system_instructions
-                if inject_system_instructions and frozen_message_count > 0:
+                # The instructions list this request's retrieval hashes, so a
+                # new hash rewrites the system prompt. Replay keeps no frozen
+                # count (it starts at zero on every fresh tracker), so it never
+                # injects them either.
+                if inject_system_instructions and (
+                    frozen_message_count > 0 or prefix_replay_enabled()
+                ):
                     logger.info(
                         f"[{request_id}] CCR: skipping system instruction injection "
                         f"(frozen prefix={frozen_message_count}) to preserve cache"
@@ -5304,6 +5367,12 @@ class AnthropicHandlerMixin:
                                     f"handling: {e}"
                                 )
 
+                        # Extra model requests made below inside this turn: CCR
+                        # retrievals, the memory continuation and response-hook
+                        # re-drives. The outcome is tagged with the count, as
+                        # the streaming path does, so the beacon counts every call.
+                        continuation_rounds = 0
+
                         # CCR Response Handling: Handle headroom_retrieve tool calls automatically
                         if (
                             self.ccr_response_handler
@@ -5403,6 +5472,8 @@ class AnthropicHandlerMixin:
                                         url=url,
                                         request_id=request_id,
                                     )
+                                    nonlocal continuation_rounds
+                                    continuation_rounds += 1
                                     logger.info(
                                         f"[{request_id}] CCR: Got response "
                                         f"status={cont_response.status_code}, "
@@ -5633,6 +5704,7 @@ class AnthropicHandlerMixin:
                                         url=url,
                                         request_id=request_id,
                                     )
+                                    continuation_rounds += 1
 
                                     # Update response with continuation
                                     resp_json = cont_response.json()
@@ -5720,6 +5792,8 @@ class AnthropicHandlerMixin:
                                     url=url,
                                     request_id=request_id,
                                 )
+                                nonlocal continuation_rounds
+                                continuation_rounds += 1
                                 if not 200 <= continuation_response.status_code < 300:
                                     raise RuntimeError(
                                         "turn hook re-drive returned non-success status "
@@ -5968,7 +6042,11 @@ class AnthropicHandlerMixin:
                                 waste_signals=waste_signals_dict,
                                 transforms_applied=tuple(transforms_applied),
                                 num_messages=len(messages),
-                                tags=tags,
+                                tags=(
+                                    {**(tags or {}), "continuation_rounds": continuation_rounds}
+                                    if continuation_rounds
+                                    else tags
+                                ),
                                 client=client,
                                 turn_id=compute_turn_id(
                                     model, body.get("system"), body.get("messages")

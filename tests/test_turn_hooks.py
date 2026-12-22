@@ -267,3 +267,48 @@ async def test_failed_response_hook_rolls_back_in_place_changes():
     assert response == {"output": ["original"]}
     assert ctx.messages is messages and messages == [{"content": "original"}]
     assert ctx.tools is tools and tools == [{"name": "original"}]
+
+
+def test_reuse_measurement_only_across_successful_hooks():
+    from types import SimpleNamespace
+
+    measured = []
+
+    def count(messages):
+        measured.append(len(messages))
+        return len(messages)
+
+    def append(ctx):
+        ctx.messages.append({"role": "user", "content": "same"})
+
+    def mutate_then_fail(ctx):
+        append(ctx)
+        raise ValueError("failed")
+
+    for i, fn in enumerate((append, append, mutate_then_fail, append)):
+        register_turn_hook(SimpleNamespace(name=str(i), on_request=fn))
+    run_request_hooks(_ctx(count_messages=count))
+    assert measured == [0, 1, 2, 3, 4]
+
+
+def test_concurrent_hook_chains_do_not_share_short_strings():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    from headroom.tokenizers.base import TokenCountCache
+
+    cache = TokenCountCache()
+    barrier = Barrier(2, timeout=5)
+
+    def record(ctx):
+        cache.put("same key", ctx.tags["value"])
+        barrier.wait()
+        ctx.tags["observed"] = cache.get("same key")
+
+    register_turn_hook(SimpleNamespace(name="record", on_request=record))
+    contexts = [_ctx(tags={"value": i}) for i in (1, 2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run_request_hooks, contexts))
+    assert [ctx.tags["observed"] for ctx in contexts] == [1, 2]
+    assert cache.get("same key") is None

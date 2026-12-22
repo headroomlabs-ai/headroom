@@ -130,7 +130,12 @@ from headroom.providers.registry import (
 )
 from headroom.proxy import runtime_env
 from headroom.proxy.audit import is_auditable_path, record_admin_action
-from headroom.proxy.auth_mode import CLIENT_UA_MAP, should_stamp_codex_client
+from headroom.proxy.auth_mode import (
+    CLIENT_UA_MAP,
+    classify_client,
+    classify_credential,
+    should_stamp_codex_client,
+)
 from headroom.proxy.auth_policy import client_version_from_user_agent
 from headroom.proxy.background_compression import BackgroundCompressor
 from headroom.proxy.budget_basis_policy import resolve_estimated_basis_policy
@@ -162,6 +167,7 @@ from headroom.proxy.helpers import (
     resolve_display_provider,
     retry_after_ms,
 )
+from headroom.proxy.internal_header_policy import FRONT_RELAY_PROOF_HEADER
 from headroom.proxy.kompress_health_detail_policy import (
     KOMPRESS_DETAIL_LOADED,
     KOMPRESS_DETAIL_NOT_CACHED,
@@ -242,7 +248,11 @@ from headroom.subscription.tracker import (
 )
 from headroom.telemetry import get_telemetry_collector
 from headroom.telemetry.beacon import beacon_off_reason, is_beacon_enabled, is_telemetry_enabled
-from headroom.telemetry.session import record_client_version
+from headroom.telemetry.session import (
+    record_client_version,
+    record_credential,
+    record_request_agent,
+)
 from headroom.telemetry.toin import get_toin
 from headroom.transforms import (
     CacheAligner,
@@ -3591,6 +3601,7 @@ def _auth_rejection_path(path: object) -> str:
 
 
 _PROXY_TOKEN_HEADER = b"x-headroom-proxy-token"
+_FRONT_RELAY_PROOF_HEADER = FRONT_RELAY_PROOF_HEADER.encode("ascii")
 
 
 def _is_proxy_token_bearer(value: bytes, token_bytes: bytes) -> bool:
@@ -3620,8 +3631,8 @@ def scrub_proxy_token_headers(scope: Any, token_bytes: bytes) -> None:
     this once, on the scope, covers every handler and transport at once instead
     of relying on each upstream call site to remember.
 
-    ``x-headroom-proxy-token`` is dropped unconditionally, so it cannot reach an
-    upstream even with ``HEADROOM_STRIP_INTERNAL_HEADERS=disabled``. An
+    ``x-headroom-proxy-token`` and the Rust front's ``x-headroom-front-proof``
+    are dropped unconditionally, so neither can reach an upstream even with ``HEADROOM_STRIP_INTERNAL_HEADERS=disabled``. An
     ``Authorization`` header is dropped only when it carries the configured
     token; any other value is a provider credential and is left alone.
     """
@@ -3632,7 +3643,7 @@ def scrub_proxy_token_headers(scope: Any, token_bytes: bytes) -> None:
         (name, value)
         for name, value in headers
         if not (
-            name.lower() == _PROXY_TOKEN_HEADER
+            name.lower() in (_PROXY_TOKEN_HEADER, _FRONT_RELAY_PROOF_HEADER)
             or (
                 token_bytes
                 and name.lower() == b"authorization"
@@ -4868,6 +4879,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     record_client_version(*harness)
             except Exception:
                 logger.debug("record_client_version failed", exc_info=True)
+            # Which conversation the harness says this request belongs to, so
+            # the beacon can count a sub-agent's turns apart from the main
+            # conversation's. Kept in this process; neither id is sent.
+            record_request_agent(
+                headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id")
+            )
+            # Login or API key, per harness, for the same beacon. Only the
+            # kind leaves this call, never any part of the credential. `headers`
+            # was copied before the Codex stamp above, so apply the stamp here:
+            # the harness row must be the one the handlers will see.
+            try:
+                client_headers = (
+                    {**headers, "x-client": "codex"}
+                    if request.scope.get("headroom_codex_client_stamped")
+                    else headers
+                )
+                record_credential(classify_client(client_headers), classify_credential(headers))
+            except Exception:
+                logger.debug("record_credential failed", exc_info=True)
         try:
             response = await call_next(request)
         except asyncio.CancelledError:
