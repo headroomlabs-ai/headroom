@@ -36,6 +36,7 @@ class InMemoryBackend:
         """Initialize the in-memory backend."""
         self._store: dict[str, CompressionEntry] = {}
         self._lock = threading.Lock()
+        self._content_bytes = 0
 
     def get(self, hash_key: str) -> CompressionEntry | None:
         """Retrieve an entry by hash key.
@@ -57,7 +58,11 @@ class InMemoryBackend:
             entry: The CompressionEntry to store.
         """
         with self._lock:
+            old = self._store.get(hash_key)
+            if old is not None:
+                self._content_bytes -= entry_bytes(old)
             self._store[hash_key] = entry
+            self._content_bytes += entry_bytes(entry)
 
     def delete(self, hash_key: str) -> bool:
         """Delete an entry by hash key.
@@ -69,10 +74,11 @@ class InMemoryBackend:
             True if entry was deleted, False if it didn't exist.
         """
         with self._lock:
-            if hash_key in self._store:
-                del self._store[hash_key]
-                return True
-            return False
+            entry = self._store.pop(hash_key, None)
+            if entry is None:
+                return False
+            self._content_bytes -= entry_bytes(entry)
+            return True
 
     def exists(self, hash_key: str) -> bool:
         """Check if an entry exists.
@@ -90,6 +96,7 @@ class InMemoryBackend:
         """Remove all entries from storage."""
         with self._lock:
             self._store.clear()
+            self._content_bytes = 0
 
     def count(self) -> int:
         """Get the number of entries in storage.
@@ -99,6 +106,11 @@ class InMemoryBackend:
         """
         with self._lock:
             return len(self._store)
+
+    def content_bytes(self) -> int:
+        """Length of the original and compressed text held: the CCR byte budget's measure."""
+        with self._lock:
+            return self._content_bytes
 
     def keys(self) -> list[str]:
         """Get all hash keys in storage.
@@ -138,3 +150,7 @@ class InMemoryBackend:
                 "entry_count": entry_count,
                 "bytes_used": bytes_used,
             }
+
+
+def entry_bytes(entry: CompressionEntry) -> int:
+    return len(entry.original_content) + len(entry.compressed_content)

@@ -51,6 +51,7 @@ async fn post(config: Config, path: &str) -> StatusCode {
         .with_bedrock_credentials(common::test_credentials());
     let app = build_app(common::install_static_token_source(state, HOST_BEARER));
     let mut req = Request::post(path)
+        .header("host", "127.0.0.1:8787")
         .header("content-type", "application/json")
         .body(Body::from(BODY))
         .unwrap();
