@@ -40,9 +40,6 @@ from .prefix_replay import prefix_replay_enabled
 
 logger = logging.getLogger(__name__)
 
-# Observed-cold turn numbers a tracker remembers (cache_known_cold).
-_COLD_TURNS_KEPT = 16
-
 # Provider cache economics for cost comparisons
 _PROVIDER_READ_DISCOUNT = {
     "anthropic": 0.9,  # 90% discount on reads
@@ -1375,9 +1372,10 @@ class PrefixCacheTracker:
         # net-cost/TTL P_alive gate could never see idle time. The handler reads
         # this and forwards it to the pipeline as `idle_seconds`.
         self._idle_seconds_at_fetch: float = 0.0
-        # Turn numbers whose response reported cache usage and cached nothing
-        # (see cache_known_cold).
-        self._cold_turns: set[int] = set()
+        # The latest response reported cache usage and cached nothing (see
+        # cache_known_cold). Carried in each turn's state, so a sibling fork
+        # that reuses the same turn number cannot overwrite it.
+        self._cache_cold: bool = False
         # Turn state after each recent request's response (None while it is in
         # flight), keyed by the turn SessionTrackerStore issued it. A request
         # resumes the state of the turn it extends, so a fork's response never
@@ -1425,8 +1423,8 @@ class PrefixCacheTracker:
         Anthropic handler prices a lineage with no record on its own; see
         ``cache_has_record``.)
         """
-        turn_number, cached_tokens, *_ = self._request_turn_state()
-        return bool(turn_number > 0 and cached_tokens <= 0 and turn_number in self._cold_turns)
+        state = self._request_turn_state()
+        return bool(state[0] > 0 and state[1] <= 0 and len(state) > 6 and state[6])
 
     def cache_has_record(self) -> bool:
         """True when the turn this request resumed has a recorded response.
@@ -1477,12 +1475,9 @@ class PrefixCacheTracker:
         """
         self._last_activity = time.time()
         self._turn_number += 1
-        if cache_usage_reported and cache_read_tokens + cache_write_tokens == 0:
-            self._cold_turns.add(self._turn_number)
-            if len(self._cold_turns) > _COLD_TURNS_KEPT:
-                self._cold_turns.discard(min(self._cold_turns))
-        else:
-            self._cold_turns.discard(self._turn_number)
+        self._cache_cold = bool(
+            cache_usage_reported and cache_read_tokens + cache_write_tokens == 0
+        )
         self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)
@@ -1539,6 +1534,7 @@ class PrefixCacheTracker:
             self._last_original_messages,
             self._last_forwarded_messages,
             self.reasoning_drop_upto,
+            self._cache_cold,
         )
 
     def _request_turn_state(self) -> tuple[Any, ...]:
@@ -1584,7 +1580,8 @@ class PrefixCacheTracker:
                 self._last_original_messages,
                 self._last_forwarded_messages,
                 self.reasoning_drop_upto,
-            ) = state
+            ) = state[:6]
+            self._cache_cold = bool(state[6]) if len(state) > 6 else False
 
     def request_reasoning_drop_floor(self) -> int:
         """Return the sticky reasoning-drop floor for this request's resolved turn."""
@@ -1923,6 +1920,18 @@ def _deref(table: list[Any], refs: list[int]) -> list[Any]:
     if not all(type(i) is int and 0 <= i < len(table) for i in refs):
         raise ValueError("message reference out of range")
     return [table[i] for i in refs]
+
+
+def _cold_turn_numbers(tracker: PrefixCacheTracker) -> list[int]:
+    """Turn numbers every kept state with that number observed cold.
+
+    Sibling forks share a turn number; a number is saved only when none of
+    them was warm, so a restart never prices a warm cache as cold.
+    """
+    states = [tracker._turn_state(), *(s for s in tracker._turn_states.values() if s is not None)]
+    cold = {s[0] for s in states if len(s) > 6 and s[6]}
+    warm = {s[0] for s in states if not (len(s) > 6 and s[6])}
+    return sorted(cold - warm)
 
 
 def _decode_turn_state(table: list[Any], state: list[Any]) -> tuple[Any, ...]:
@@ -2566,7 +2575,7 @@ class SessionTrackerStore:
             "maturation": None if maturation is None else maturation.export_state(),
             # Turns known cold (see cache_known_cold). Files written before
             # this field load with none, as before.
-            "cold_turns": sorted(tracker._cold_turns),
+            "cold_turns": _cold_turn_numbers(tracker),
         }
         return meta, list(index)
 
@@ -2628,8 +2637,12 @@ class SessionTrackerStore:
             tracker._last_forwarded_messages,
             tracker.reasoning_drop_upto,
         ) = _decode_turn_state(table, meta["state"])
-        tracker._turn_states = {int(t): _decode_turn_state(table, s) for t, s in meta["turns"]}
-        tracker._cold_turns = {int(t) for t in meta.get("cold_turns", ())}
+        cold = {int(t) for t in meta.get("cold_turns", ())}
+        tracker._cache_cold = tracker._turn_number in cold
+        tracker._turn_states = {}
+        for t, s in meta["turns"]:
+            decoded = _decode_turn_state(table, s)
+            tracker._turn_states[int(t)] = (*decoded, decoded[0] in cold)
         tracker.restored_from_disk = True
         if meta["maturation"] is not None:
             from headroom.transforms.read_maturation import ReadMaturationManager

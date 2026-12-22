@@ -85,6 +85,41 @@ class TestCacheKnownCold:
         assert _known_cold(store, GROWN) is False
 
 
+def test_a_warm_side_query_off_an_earlier_turn_keeps_the_cold_mark():
+    """A side query resumes turn 1 and so shares the main turn's number; its warm
+    response must not clear the cold mark the main turn's 0/0 response left."""
+    store = SessionTrackerStore()
+
+    def send(history: list, read: int, write: int):
+        ctx = contextvars.Context()
+        tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=history)
+        ctx.run(
+            tracker.update_from_response,
+            cache_read_tokens=read,
+            cache_write_tokens=write,
+            messages=history,
+            cache_usage_reported=True,
+        )
+        return tracker
+
+    first = HISTORY
+    main = first + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]
+    side = first + [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Name this session."},
+    ]
+    send(first, 3000, 0)
+    tracker = send(main, 0, 0)
+    assert send(side, 2000, 500) is tracker
+    grown = main + [{"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}]
+    assert _known_cold(store, grown) is True
+    side_next = side + [
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "ok"},
+    ]
+    assert _known_cold(store, side_next) is False
+
+
 class TestCacheHasRecord:
     def test_fresh_tracker_has_no_record(self):
         assert PrefixCacheTracker("anthropic").cache_has_record() is False
