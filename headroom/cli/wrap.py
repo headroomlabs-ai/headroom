@@ -3106,15 +3106,22 @@ def _restore_claude_wrap_tool_search(
 def _recover_claude_wrap_tool_search(settings_path: Path) -> bool:
     """Undo a crashed wrap session's tool-search override before unwrap.
 
-    Only restores when the signed owners record names the value this wrap wrote
-    and settings still hold exactly that value; a later user edit is left alone.
-    The stale ownership entry is dropped either way.
+    Only restores when the signed owners record names the value this wrap wrote,
+    no wrap holder is still alive, and settings still hold exactly that value; a
+    later user edit is left alone. The stale ownership entry is dropped once the
+    file is read successfully proves the override is gone or replaced, but kept
+    when the file cannot be read so a later unwrap can retry.
     """
     if _wrap_state_unsafe_path(settings_path) is not None:
         return False
     with _wrap_settings_lock(settings_path):
         entry = _read_wrap_owners(settings_path).get(_TOOL_SEARCH_ENV)
         if not isinstance(entry, dict):
+            return False
+        if _live_holders(entry):
+            # A running wrap session still owns this key and its own exit
+            # restores the original; discarding the claim here would let a
+            # later exit fall back to its inherited snapshot.
             return False
         applied = entry.get("applied")
         original = entry.get("original")
@@ -3123,11 +3130,17 @@ def _recover_claude_wrap_tool_search(settings_path: Path) -> bool:
             return False
         try:
             payload = json.loads(_read_text(settings_path))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        env_map = payload.get("env")
+        if env_map is None:
             _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
             return False
-        env_map = payload.get("env") if isinstance(payload, dict) else None
-        if not isinstance(env_map, dict) or env_map.get(_TOOL_SEARCH_ENV) != applied:
+        if not isinstance(env_map, dict):
+            return False
+        if env_map.get(_TOOL_SEARCH_ENV) != applied:
             _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
             return False
         if isinstance(original, str):

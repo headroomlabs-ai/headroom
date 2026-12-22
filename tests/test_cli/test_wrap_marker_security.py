@@ -1325,7 +1325,8 @@ def test_unwrap_claude_recovers_crashed_wrap_tool_search_override(
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
     monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
 
-    wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
     assert _env(settings)["ENABLE_TOOL_SEARCH"] == override  # session crashed: no restore
 
     result = CliRunner().invoke(
@@ -1353,7 +1354,8 @@ def test_unwrap_claude_recovers_crashed_tool_search_to_existing_preference(
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
     monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
 
-    wrap_cli._write_claude_wrap_tool_search("true", settings_path=settings)
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_tool_search("true", settings_path=settings)
     assert _env(settings)["ENABLE_TOOL_SEARCH"] == "true"
 
     result = CliRunner().invoke(
@@ -1381,7 +1383,8 @@ def test_unwrap_claude_leaves_later_tool_search_edit_untouched(
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
     monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
 
-    wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
     payload = json.loads(settings.read_text(encoding="utf-8"))
     payload["env"]["ENABLE_TOOL_SEARCH"] = user_value
     settings.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -1393,4 +1396,84 @@ def test_unwrap_claude_leaves_later_tool_search_edit_untouched(
     assert result.exit_code == 0, result.output
     final = json.loads(settings.read_text(encoding="utf-8"))
     assert final.get("env", {}).get("ENABLE_TOOL_SEARCH") == user_value
+    assert wrap_cli._TOOL_SEARCH_ENV not in wrap_cli._read_wrap_owners(settings)
+
+
+def test_unwrap_claude_skips_tool_search_recovery_while_wrap_holders_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    _write_json(settings, {"env": {"ENABLE_TOOL_SEARCH": "false"}})
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(wrap_cli, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(wrap_cli, "_identity_mismatch", lambda *_args: False)
+
+    with mock.patch("os.getpid", return_value=111_111_111):
+        wrap_cli._write_claude_wrap_tool_search("auto", settings_path=settings)
+    with mock.patch("os.getpid", return_value=222_222_222):
+        wrap_cli._write_claude_wrap_tool_search("true", settings_path=settings)
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "true"
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "true"
+    entry = wrap_cli._read_wrap_owners(settings).get(wrap_cli._TOOL_SEARCH_ENV)
+    assert isinstance(entry, dict)
+    assert entry["original"] == "false"
+    assert entry["applied"] == "true"
+    assert len(entry["holders"]) == 2
+
+    # Once both holders are gone, a later unwrap recovers the original value.
+    monkeypatch.setattr(wrap_cli, "_pid_alive", lambda _pid: False)
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+    assert result.exit_code == 0, result.output
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "false"
+    assert wrap_cli._TOOL_SEARCH_ENV not in wrap_cli._read_wrap_owners(settings)
+
+
+def test_unwrap_claude_retries_tool_search_recovery_after_json_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    default = _env(settings)["ENABLE_TOOL_SEARCH"]
+    override = "auto" if default != "auto" else "false"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
+    valid = settings.read_text(encoding="utf-8")
+    settings.write_text(valid.rstrip()[:-1] + ",}", encoding="utf-8")
+    assert json.loads(valid)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+    assert result.exit_code == 0, result.output
+    assert wrap_cli._TOOL_SEARCH_ENV in wrap_cli._read_wrap_owners(settings)
+
+    settings.write_text(valid, encoding="utf-8")
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+    assert result.exit_code == 0, result.output
+    final = json.loads(settings.read_text(encoding="utf-8"))
+    assert wrap_cli._TOOL_SEARCH_ENV not in final.get("env", {})
     assert wrap_cli._TOOL_SEARCH_ENV not in wrap_cli._read_wrap_owners(settings)
