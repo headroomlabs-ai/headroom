@@ -381,15 +381,51 @@ def _drop_empty_codex_features_table(content: str) -> str:
     return "".join(lines)
 
 
+_CODEX_INIT_FEATURE_FLAG_RE = re.compile(
+    r"^[ \t]*(?:features\.)?(?:codex_)?hooks[ \t]*=[ \t]*true[ \t]*(?:#.*)?$"
+)
+
+
 def _strip_codex_init_feature_block(content: str) -> str:
     """Remove init's ``[features].hooks`` block, and the header if it was all init added.
 
     Touches nothing else, so a config that only carries this block keeps the
-    user's own routing keys.
+    user's own routing keys. Codex's TOML writer keeps a trailing comment at the
+    end of the file, so settings it adds later can sit between the markers: only
+    the marker lines and init's own flag are removed.
     """
-    return _drop_empty_codex_features_table(
-        _remove_marker_block(content, _CODEX_FEATURE_MARKER_START, _CODEX_FEATURE_MARKER_END)
+    lines = split_toml_lines(content, keepends=True)
+    top_level = dict(top_level_lines(content))
+    start = next(
+        (i for i, line in top_level.items() if line.strip() == _CODEX_FEATURE_MARKER_START), None
     )
+    if start is None:
+        return content
+    end = next(
+        (
+            i
+            for i, line in top_level.items()
+            if i > start and line.strip() == _CODEX_FEATURE_MARKER_END
+        ),
+        None,
+    )
+    if end is None:
+        return content
+    kept: list[str] = []
+    in_later_table = False
+    for index in range(start + 1, end):
+        line = lines[index]
+        if index in top_level and not in_later_table:
+            in_later_table = line.lstrip(" \t").startswith("[")
+            if _CODEX_INIT_FEATURE_FLAG_RE.match(line.rstrip()):
+                continue
+        kept.append(line)
+    parts = (
+        "".join(lines[:start]).rstrip(),
+        "".join(kept).strip(),
+        "".join(lines[end + 1 :]).strip(),
+    )
+    return _drop_empty_codex_features_table("\n\n".join(part for part in parts if part) + "\n")
 
 
 def _strip_codex_init_block(

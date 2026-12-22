@@ -2212,6 +2212,19 @@ def _hooks_file_has_hooks(hooks_path: Path) -> bool:
     return isinstance(hooks, dict) and any(hooks.values())
 
 
+def _codex_config_defines_hooks(content: str) -> bool:
+    """True when a Codex config.toml defines hooks of its own (``[[hooks.Stop]]``)."""
+    try:
+        hooks = loads_codex_config(content).get("hooks")
+    except ValueError:
+        # Unreadable: assume the user still relies on it.
+        return True
+    # Event names map to arrays; other keys, such as `hooks.state`, are not hooks.
+    return isinstance(hooks, dict) and any(
+        isinstance(entries, list) and entries for entries in hooks.values()
+    )
+
+
 def _remove_marked_hooks(
     settings_path: Path,
     is_managed: Callable[[str], bool],
@@ -2220,8 +2233,8 @@ def _remove_marked_hooks(
 ) -> bool:
     """Drop hook commands ``is_managed`` accepts from a hooks JSON file.
 
-    Only ``events`` are searched when given. Empty entries, events and the file
-    itself are removed once nothing else is left. Returns True if anything was
+    Only ``events`` are searched when given. Entries, events and the file itself
+    are removed once removing a command leaves them empty. Returns True if anything was
     removed.
     """
     if not settings_path.exists():
@@ -2255,9 +2268,8 @@ def _remove_marked_hooks(
             retained.append(entry)
         if retained:
             hooks[event] = retained
-        else:
+        elif entries:
             del hooks[event]
-            changed = True
     if not changed:
         return False
     if hooks:
@@ -4134,7 +4146,8 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
     routing and its ``[features].hooks`` flag) for the active Codex config file.
 
     ``keep_feature_flag`` keeps init's hooks flag, for when hooks other than
-    Headroom's are still configured.
+    Headroom's are still configured. It is also kept when the config itself
+    defines hooks.
 
     Returns a tuple of ``(status, config_file)`` where status is one of:
 
@@ -4156,7 +4169,12 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
     )
 
     def _has_feature_block(text: str) -> bool:
-        return not keep_feature_flag and _CODEX_FEATURE_MARKER_START in text
+        """True when ``text`` carries init's hooks flag and nothing still needs it."""
+        return (
+            not keep_feature_flag
+            and _CODEX_FEATURE_MARKER_START in text
+            and not _codex_config_defines_hooks(text)
+        )
 
     def _strip_init(text: str, *, restore_provider: bool = True) -> str:
         # The routing strippers treat any root loopback `/v1` URL as Headroom's,
@@ -4165,7 +4183,9 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         # a user's own local `openai_base_url` survives.
         if _CODEX_PROVIDER_MARKER_START in text:
             return _strip_codex_init_block(
-                text, restore_provider=restore_provider, keep_feature_flag=keep_feature_flag
+                text,
+                restore_provider=restore_provider,
+                keep_feature_flag=not _has_feature_block(text),
             )
         return _strip_codex_init_feature_block(text) if _has_feature_block(text) else text
 
@@ -9865,7 +9885,12 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     # session. Remove them first: whether other hooks remain decides if init's
     # `[features].hooks` flag can go with the routing.
     hooks_file = _codex_hooks_path(True)
-    hooks_removed = _remove_codex_managed_hooks(hooks_file)
+    try:
+        hooks_removed = _remove_codex_managed_hooks(hooks_file)
+    except OSError as e:
+        # Still undo the routing; the flag stays while these hooks remain.
+        hooks_removed = False
+        click.echo(f"  Warning: could not remove Headroom init hooks from {hooks_file}: {e}")
     try:
         status, config_file = _restore_codex_provider_config(
             keep_feature_flag=_hooks_file_has_hooks(hooks_file)

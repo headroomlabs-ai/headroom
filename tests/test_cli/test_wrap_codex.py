@@ -2858,6 +2858,114 @@ def test_unwrap_codex_keeps_features_text_inside_multiline_string(
     assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
 
 
+@pytest.mark.parametrize("flag", ["hooks = true", "codex_hooks = true"])
+def test_unwrap_codex_keeps_settings_written_inside_the_features_markers(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """Codex's TOML writer keeps a trailing comment last, so keys and tables it
+    adds later land before init's end marker. Only init's flag is Headroom's."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        'model = "gpt-5"\n\n[features]\n\n'
+        f"{init_cli._CODEX_FEATURE_MARKER_START}\n{flag}\nweb_search_request = true\n\n"
+        '[projects."C:/x"]\ntrust_level = "trusted"\nhooks = true\n'
+        f"{init_cli._CODEX_FEATURE_MARKER_END}\n",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in cleaned
+    assert tomllib.loads(cleaned) == {
+        "model": "gpt-5",
+        "features": {"web_search_request": True},
+        "projects": {"C:/x": {"trust_level": "trusted", "hooks": True}},
+    }
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_keeps_feature_flag_for_hooks_in_config_toml(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, snapshot: bool
+) -> None:
+    """Codex also reads hooks from config.toml, and those need the flag too."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = '[[hooks.Stop]]\n\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "mine"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    if snapshot:
+        runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+        assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == {
+        **tomllib.loads(original),
+        "features": {"hooks": True},
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("", False),
+        ("[hooks]\nStop = []\n", False),
+        ('[hooks.state."a"]\ntrusted_hash = "x"\n', False),
+        ("[[hooks.Stop]]\n", True),
+        ("not toml [", True),
+    ],
+)
+def test_codex_config_defines_hooks(content: str, expected: bool) -> None:
+    assert wrap_mod._codex_config_defines_hooks(content) is expected
+
+
+def test_remove_codex_managed_hooks_leaves_empty_events_alone(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    content = '{"hooks": {"PreToolUse": [], "Stop": []}}'
+    hooks_file.write_text(content, encoding="utf-8")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+    assert hooks_file.read_text(encoding="utf-8") == content
+
+
+def test_unwrap_codex_removes_routing_when_hooks_file_cannot_be_written(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text('model = "gpt-5"\n', encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    def deny(path: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(wrap_mod, "_remove_codex_managed_hooks", deny)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "could not remove Headroom init hooks" in result.output
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert "openai_base_url" not in cleaned
+    assert "model_provider" not in cleaned
+
+
 def test_unwrap_codex_feature_only_snapshot_keeps_user_loopback_url(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
