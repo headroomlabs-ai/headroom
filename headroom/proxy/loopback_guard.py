@@ -42,6 +42,7 @@ import ipaddress
 import os
 import socket
 import struct
+from typing import Any
 from urllib.parse import urlsplit
 
 try:
@@ -53,12 +54,15 @@ except ImportError:  # pragma: no cover - fastapi is a hard dep in practice
 
 __all__ = [
     "LOOPBACK_HOSTS",
+    "effective_request_scheme",
     "get_container_host_gateway",
     "is_container_environment",
     "is_container_host_gateway",
     "is_ip_literal_host_header",
     "is_loopback_host",
     "is_loopback_host_header",
+    "normalize_http_scheme",
+    "origin_http_scheme",
     "require_loopback",
     "require_loopback_or_container_gateway",
     "require_same_origin",
@@ -392,6 +396,65 @@ def _normalized_http_origin(value: str) -> tuple[str, str, int] | None:
     return scheme, parsed.hostname.lower(), port
 
 
+def normalize_http_scheme(value: str) -> str:
+    """Map a URL scheme onto the browser-facing ``http``/``https`` pair."""
+    scheme = value.strip().lower()
+    if scheme in {"http", "ws"}:
+        return "http"
+    if scheme in {"https", "wss"}:
+        return "https"
+    return ""
+
+
+def origin_http_scheme(origin: str) -> str:
+    """Return the effective http/https scheme of an Origin header value."""
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return ""
+    return normalize_http_scheme(parsed.scheme)
+
+
+def effective_request_scheme(request: Any) -> str:
+    """Return the effective http/https scheme a browser used to reach *request*.
+
+    Trusted forwarded proto (from a configured gateway CIDR) wins. Otherwise a
+    valid ``X-Forwarded-Proto`` from a loopback peer is honored — a same-host
+    TLS reverse proxy (Caddy, nginx) connects over loopback — and finally the
+    request/websocket URL scheme is used with ``ws``/``wss`` mapped to
+    ``http``/``https``.
+    """
+    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
+
+    forwarded_proto = trusted_forwarded_headers(request)["proto"]
+    scheme = normalize_http_scheme(forwarded_proto.split(",", 1)[0])
+    if scheme:
+        return scheme
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    if is_loopback_host(peer):
+        headers = getattr(request, "headers", None)
+        try:
+            raw = headers.get("x-forwarded-proto") if headers is not None else None
+        except AttributeError:
+            raw = None
+        if isinstance(raw, bytes):
+            raw = raw.decode("latin-1", "replace")
+        scheme = normalize_http_scheme(str(raw or "").split(",", 1)[0])
+        if scheme:
+            return scheme
+    url = getattr(request, "url", None)
+    scheme = normalize_http_scheme(str(getattr(url, "scheme", "") or ""))
+    if scheme:
+        return scheme
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict):
+        scheme = normalize_http_scheme(str(scope.get("scheme") or ""))
+        if scheme:
+            return scheme
+    return "http"
+
+
 def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
     """FastAPI dependency: reject cross-origin browser requests on mutating routes.
 
@@ -406,9 +469,9 @@ def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
 
     Reject when ``Origin`` is present and is the opaque literal ``"null"``
     (sandboxed iframe / ``file://`` page), or does not match this request's own
-    scheme and ``Host:`` (host and port). The read/WebSocket origin allowlists
-    are not consulted here. Requests with no ``Origin`` header (CLI tools,
-    curl, ``TestClient``, same-origin simple navigations) pass through
+    effective scheme and ``Host:`` (host and port). The read/WebSocket origin
+    allowlists are not consulted here. Requests with no ``Origin`` header (CLI
+    tools, curl, ``TestClient``, same-origin simple navigations) pass through
     unchanged -- a real browser always sets ``Origin`` on cross-origin
     fetch/XHR.
     """
@@ -427,21 +490,7 @@ def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
     host_header = headers.get("host")
     if not host_header:
         raise HTTPException(status_code=403, detail="cross-origin request rejected")
-    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
-
-    forwarded_proto = trusted_forwarded_headers(request)["proto"]
-    if not forwarded_proto:
-        client = getattr(request, "client", None)
-        peer = getattr(client, "host", None) if client is not None else None
-        if is_loopback_host(peer):
-            # A same-host TLS reverse proxy (Caddy, nginx) forwards to loopback
-            # with the original loopback Host. Loopback processes are trusted,
-            # and a cross-origin page cannot add this header without preflight.
-            raw_proto = (headers.get("x-forwarded-proto") or "").split(",", 1)[0]
-            candidate = raw_proto.strip().lower()
-            if candidate in {"http", "https"}:
-                forwarded_proto = candidate
-    request_scheme = forwarded_proto or request.url.scheme
+    request_scheme = effective_request_scheme(request)
     expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
     if expected_origin is None or _normalized_http_origin(origin) != expected_origin:
         raise HTTPException(status_code=403, detail="cross-origin request rejected")

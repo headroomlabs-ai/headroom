@@ -23,6 +23,7 @@ from headroom.proxy.helpers import (
     merge_extra_headers,
     sanitize_forwarded_response_headers,
 )
+from headroom.proxy.loopback_guard import effective_request_scheme
 from headroom.proxy.ssl_context import build_websocket_ssl
 from headroom.proxy.ws_headers import WS_HOP_BY_HOP_HEADERS
 
@@ -167,7 +168,9 @@ async def handle_codex_live_websocket(
 ) -> None:
     """Relay Live text and binary frames without parsing or transforming them."""
     client_headers = dict(websocket.headers)
-    if not _is_allowed_websocket_origin(client_headers):
+    if not _is_allowed_websocket_origin(
+        client_headers, request_scheme=effective_request_scheme(websocket)
+    ):
         await websocket.close(code=1008, reason="origin not allowed")
         return
 

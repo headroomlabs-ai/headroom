@@ -190,7 +190,7 @@ def test_explicitly_listed_loopback_origin_on_another_port_still_forwards(
 
 def test_configured_origin_still_forwards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
-    client, transport = _client()
+    client, transport = _client(base_url="https://testserver")
 
     allowed = _simple_post(client, "/v1/messages", {"Origin": "https://dash.example"})
     refused = _simple_post(client, "/v1/messages", {"Origin": FOREIGN_ORIGIN})
@@ -198,6 +198,50 @@ def test_configured_origin_still_forwards(monkeypatch: pytest.MonkeyPatch) -> No
     assert allowed.status_code == 200, allowed.text
     assert refused.status_code == 403
     assert len(transport.requests) == 1
+
+
+def test_http_origin_scheme_must_match_request_scheme() -> None:
+    client, transport = _client()
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "https://127.0.0.1:8787", "Host": "127.0.0.1:8787"},
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_allowlisted_origin_requires_matching_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
+    client, transport = _client()
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "https://dash.example", "Host": "dash.example"},
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_effective_request_scheme_honors_loopback_proto_only() -> None:
+    from types import SimpleNamespace
+
+    from headroom.proxy.loopback_guard import effective_request_scheme
+
+    def _request(peer: str):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer),
+            headers={"x-forwarded-proto": "https"},
+            url=SimpleNamespace(scheme="ws"),
+            state=None,
+        )
+
+    assert effective_request_scheme(_request("127.0.0.1")) == "https"
+    assert effective_request_scheme(_request("203.0.113.9")) == "http"
 
 
 def test_cross_site_subresource_without_origin_is_refused() -> None:
@@ -242,7 +286,7 @@ def test_origin_listed_only_for_cors_still_forwards_when_both_lists_are_set(
 ) -> None:
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://ws.example")
     monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "https://dash.example")
-    client, transport = _client()
+    client, transport = _client(base_url="https://testserver")
 
     resp = _simple_post(client, "/v1/messages", {"Origin": "https://dash.example"})
 
@@ -331,6 +375,7 @@ def test_allowlisted_host_origin_get_without_origin_still_forwards(
         "/v1/models",
         headers={
             "Host": "dash.example",
+            "X-Forwarded-Proto": "https",
             "Sec-Fetch-Site": "same-origin",
             "Sec-Fetch-Mode": "cors",
         },
@@ -404,7 +449,7 @@ def test_remote_peer_allowlisted_hostname_same_origin_still_forwards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
-    client, transport = _client(client_addr=NONLOCAL)
+    client, transport = _client(base_url="https://testserver", client_addr=NONLOCAL)
 
     resp = _simple_post(
         client,
@@ -445,7 +490,7 @@ def test_remote_peer_allowlisted_hostname_no_origin_browser_get_still_forwards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
-    client, transport = _client(client_addr=NONLOCAL)
+    client, transport = _client(base_url="https://testserver", client_addr=NONLOCAL)
 
     resp = client.get(
         "/v1/models",

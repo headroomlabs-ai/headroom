@@ -261,7 +261,9 @@ attack: a plain CSRF, where a remote page's script posts a "simple" request stra
 `http://127.0.0.1:<port>`. Both loopback gates pass in that case — the browser really is
 connecting to loopback and really does send a loopback `Host:` — but the `Origin:` header
 still names the attacker's page, and that is what this gate rejects: `Origin` must match
-the request's own scheme and `Host:` (host and port). A page on another loopback port is a
+the request's own effective scheme and `Host:` (host and port; `X-Forwarded-Proto` is
+honored from a loopback peer or a configured trusted gateway, with `ws`/`wss` mapped to
+`http`/`https`). A page on another loopback port is a
 different origin and is rejected; the `HEADROOM_WS_ORIGINS` / `HEADROOM_CORS_ORIGINS`
 allowlists are read/WebSocket grants and do not authorize these mutating routes. Requests
 with no `Origin` at all (CLI tools, curl) pass, which is the intended behaviour for a

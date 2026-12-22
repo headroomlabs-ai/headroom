@@ -119,6 +119,24 @@ pub fn strip_internal_headers(headers: &mut HeaderMap) -> usize {
     removed
 }
 
+/// Effective browser-facing scheme for a local request: a same-host TLS
+/// terminator (Caddy, nginx) connects over loopback and sets
+/// `X-Forwarded-Proto`; anything else falls back to `http`.
+pub fn local_forwarded_proto(headers: &HeaderMap) -> &'static str {
+    let Some(raw) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return "http";
+    };
+    let first = raw.split(',').next().unwrap_or("").trim();
+    if first.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    }
+}
+
 /// Build a fresh HeaderMap suitable for forwarding to the upstream:
 ///   - hop-by-hop and connection-listed headers stripped
 ///   - Host/Content-Length removed (rebuilt by client)
@@ -188,6 +206,18 @@ pub fn filter_response_headers(incoming: &HeaderMap) -> HeaderMap {
 mod tests {
     use super::*;
     use http::header::HeaderValue;
+
+    #[test]
+    fn local_forwarded_proto_uses_valid_first_scheme() {
+        let mut h = HeaderMap::new();
+        assert_eq!(local_forwarded_proto(&h), "http");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(local_forwarded_proto(&h), "https");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert_eq!(local_forwarded_proto(&h), "https");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
+        assert_eq!(local_forwarded_proto(&h), "http");
+    }
 
     #[test]
     fn hop_by_hop_detection() {

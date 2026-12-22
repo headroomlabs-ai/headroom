@@ -116,7 +116,7 @@ def test_cross_origin_pages_rejected(monkeypatch: pytest.MonkeyPatch, origin: st
 
 def test_explicit_allowlist_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "https://dash.example.com, http://10.0.0.5:3000")
-    client = _make_client()
+    client = _make_client(base_url="https://testserver")
 
     allowed = _preflight(client, "https://dash.example.com")
     assert allowed.status_code == 200

@@ -939,7 +939,10 @@ def test_websocket_origin_policy_allows_same_origin_loopback_by_default(monkeypa
         is True
     )
     assert (
-        _is_allowed_websocket_origin({"origin": "https://127.0.0.1:8787", "host": "127.0.0.1:8787"})
+        _is_allowed_websocket_origin(
+            {"origin": "https://127.0.0.1:8787", "host": "127.0.0.1:8787"},
+            request_scheme="https",
+        )
         is True
     )
     assert (
@@ -949,6 +952,36 @@ def test_websocket_origin_policy_allows_same_origin_loopback_by_default(monkeypa
     assert (
         _is_allowed_websocket_origin({"origin": "http://localhost:3000", "host": "127.0.0.1:8787"})
         is False
+    )
+
+
+def test_websocket_origin_policy_enforces_effective_scheme(monkeypatch):
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
+
+    same_origin = {"origin": "https://127.0.0.1:8787", "host": "127.0.0.1:8787"}
+    assert _is_allowed_websocket_origin(same_origin, request_scheme="http") is False
+    assert _is_allowed_websocket_origin(same_origin, request_scheme="https") is True
+    assert (
+        _is_allowed_websocket_origin(
+            {"origin": "http://127.0.0.1:8787", "host": "127.0.0.1:8787"},
+            request_scheme="https",
+        )
+        is False
+    )
+    assert (
+        _is_allowed_websocket_origin(
+            {"origin": "ws://127.0.0.1:8787", "host": "127.0.0.1:8787"},
+            request_scheme="http",
+        )
+        is True
+    )
+    assert (
+        _is_allowed_websocket_origin(
+            {"origin": "wss://127.0.0.1:8787", "host": "127.0.0.1:8787"},
+            request_scheme="https",
+        )
+        is True
     )
 
 
@@ -962,9 +995,15 @@ def test_websocket_origin_policy_requires_config_for_remote_origins(monkeypatch)
     monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
 
-    assert _is_allowed_websocket_origin({"origin": "https://remote.example"}) is False
     assert (
-        _is_allowed_websocket_origin({"origin": "https://remote.example", "host": "remote.example"})
+        _is_allowed_websocket_origin({"origin": "https://remote.example"}, request_scheme="https")
+        is False
+    )
+    assert (
+        _is_allowed_websocket_origin(
+            {"origin": "https://remote.example", "host": "remote.example"},
+            request_scheme="https",
+        )
         is False
     )
     assert _is_allowed_websocket_origin({"origin": "http://"}) is False
@@ -974,7 +1013,10 @@ def test_websocket_origin_policy_can_be_pinned_with_env(monkeypatch):
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example.com")
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
 
-    assert _is_allowed_websocket_origin({"origin": "https://dash.example.com"}) is True
+    assert (
+        _is_allowed_websocket_origin({"origin": "https://dash.example.com"}, request_scheme="https")
+        is True
+    )
     assert _is_allowed_websocket_origin({"origin": "http://localhost:3000"}) is False
 
 
@@ -992,7 +1034,10 @@ def test_websocket_origin_policy_ignores_wildcard(monkeypatch, ws_origins, cors_
         else:
             monkeypatch.setenv(name, value)
 
-    assert _is_allowed_websocket_origin({"origin": "https://remote.example"}) is False
+    assert (
+        _is_allowed_websocket_origin({"origin": "https://remote.example"}, request_scheme="https")
+        is False
+    )
     # A bare "*" leaves the same-origin loopback default in place.
     if "dash.example.com" not in (cors_origins or ""):
         assert (
@@ -1002,7 +1047,12 @@ def test_websocket_origin_policy_ignores_wildcard(monkeypatch, ws_origins, cors_
             is True
         )
     else:
-        assert _is_allowed_websocket_origin({"origin": "https://dash.example.com"}) is True
+        assert (
+            _is_allowed_websocket_origin(
+                {"origin": "https://dash.example.com"}, request_scheme="https"
+            )
+            is True
+        )
 
 
 def test_handle_openai_responses_ws_closes_foreign_origin_under_wildcard_cors(monkeypatch):
@@ -1062,6 +1112,26 @@ def test_handle_openai_responses_ws_closes_unconfigured_origin(monkeypatch):
 def test_handle_openai_responses_ws_closes_cross_port_loopback_origin(monkeypatch):
     handler = _DummyOpenAIHandler()
     websocket = _DummyWebSocket({"origin": "http://localhost:3000", "host": "127.0.0.1:8787"})
+
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
+
+    with patch.dict(sys.modules, {"websockets": MagicMock()}):
+        with patch(
+            "headroom.proxy.handlers.openai._resolve_codex_routing_headers",
+            side_effect=AssertionError("routing should not run"),
+        ):
+            anyio.run(handler.handle_openai_responses_ws, websocket)
+
+    assert websocket.closed is True
+    assert websocket.close_code == 1008
+    assert websocket.close_reason == "origin not allowed"
+
+
+def test_handle_openai_responses_ws_closes_scheme_mismatched_origin(monkeypatch):
+    handler = _DummyOpenAIHandler()
+    websocket = _DummyWebSocket({"origin": "https://127.0.0.1:8787", "host": "127.0.0.1:8787"})
+    websocket.url = SimpleNamespace(scheme="ws", path="/v1/responses", query="")
 
     monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)

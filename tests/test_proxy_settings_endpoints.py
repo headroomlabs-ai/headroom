@@ -230,6 +230,15 @@ class TestSameOriginGuard:
         resp = client.post("/settings", json={"values": {"target_ratio": 0.4}})
         assert resp.status_code == 200, resp.text
 
+    def test_local_tls_save_with_unrelated_origin_allowlist(self, client, workspace, monkeypatch):
+        monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "https://other.example")
+        resp = client.post(
+            "/settings",
+            json={"values": {"target_ratio": 0.4}},
+            headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
+        )
+        assert resp.status_code == 200, resp.text
+
 
 class TestSecretMasking:
     def test_secret_never_returned_unmasked(self, client, workspace, monkeypatch):

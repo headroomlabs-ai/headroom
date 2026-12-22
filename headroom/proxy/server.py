@@ -178,9 +178,11 @@ from headroom.proxy.kompress_health_detail_policy import (
 from headroom.proxy.loop_callback_failure_policy import is_known_websocket_callback_failure
 from headroom.proxy.loopback_guard import (
     _normalized_http_origin,
+    effective_request_scheme,
     is_ip_literal_host_header,
     is_loopback_host,
     is_loopback_host_header,
+    origin_http_scheme,
 )
 from headroom.proxy.malloc_trim import trim_periodically
 from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
@@ -948,8 +950,10 @@ from headroom.proxy.handlers.openai import (  # noqa: E402
 )
 
 
-def _is_cors_listed_origin(origin: str) -> bool:
+def _is_cors_listed_origin(origin: str, *, request_scheme: str) -> bool:
     """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing)."""
+    if origin_http_scheme(origin) != request_scheme:
+        return False
     normalized = _normalize_origin(origin)
     if normalized is None:
         return False
@@ -985,13 +989,8 @@ def _host_origin_is_allowlisted(request: Request, host_header: str) -> bool:
     ]
     if not entries:
         return False
-    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
-
-    forwarded_proto = trusted_forwarded_headers(request)["proto"].lower()
-    schemes = (forwarded_proto,) if forwarded_proto in {"http", "https"} else ("http", "https")
-    return any(
-        _origin_matches_env_allowlist(f"{scheme}://{host_header}", entries) for scheme in schemes
-    )
+    scheme = effective_request_scheme(request)
+    return _origin_matches_env_allowlist(f"{scheme}://{host_header}", entries)
 
 
 def _has_browser_provenance(headers: Any) -> bool:
@@ -1032,7 +1031,10 @@ def _is_refused_browser_request(request: Request) -> bool:
     local_peer = _is_local_peer(request)
 
     if origin:
-        if _is_allowed_websocket_origin(dict(headers)) or _is_cors_listed_origin(origin):
+        request_scheme = effective_request_scheme(request)
+        if _is_allowed_websocket_origin(
+            dict(headers), request_scheme=request_scheme
+        ) or _is_cors_listed_origin(origin, request_scheme=request_scheme):
             return False
         if not host_header or (local_peer and not is_loopback_host_header(host_header)):
             return True
@@ -3502,10 +3504,7 @@ def _request_can_view_stats_metadata(
 def _request_has_same_origin_or_no_provenance(request: Request, host_header: str) -> bool:
     """Accept no browser provenance, otherwise require same-origin headers."""
 
-    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
-
-    forwarded_proto = trusted_forwarded_headers(request)["proto"]
-    request_scheme = forwarded_proto or request.url.scheme
+    request_scheme = effective_request_scheme(request)
     expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
     if expected_origin is None:
         return False

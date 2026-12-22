@@ -47,7 +47,12 @@ from headroom.proxy.helpers import (
     upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
-from headroom.proxy.loopback_guard import is_loopback_host
+from headroom.proxy.loopback_guard import (
+    effective_request_scheme,
+    is_loopback_host,
+    normalize_http_scheme,
+    origin_http_scheme,
+)
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
@@ -814,17 +819,23 @@ def _is_loopback_ws_origin(origin: str) -> bool:
     return is_loopback_host(hostname)
 
 
-def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
+def _is_allowed_websocket_origin(headers: dict[str, str], *, request_scheme: str = "http") -> bool:
     """Return True when the WebSocket Origin matches the configured policy.
 
     Native clients commonly omit Origin, so absence is allowed. When Origin is
-    present, default to a loopback origin that matches the request's own Host
-    origin (same host and port), or allow explicit configured origins via
-    HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS. A ``*`` entry matches nothing.
+    present, its effective scheme (``ws``/``wss`` mapped to ``http``/``https``)
+    must match the request's effective scheme, and the origin must be an
+    explicit configured origin via HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS,
+    or (default) a loopback origin matching the request's own Host origin.
+    A ``*`` entry matches nothing.
     """
     origin = _header_get(headers, "origin")
     if not origin:
         return True
+
+    effective_scheme = normalize_http_scheme(request_scheme)
+    if not effective_scheme or origin_http_scheme(origin) != effective_scheme:
+        return False
 
     allowed_origins = _allowed_ws_origins_from_env()
     if allowed_origins is None:
@@ -834,10 +845,11 @@ def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
         if not host_header:
             return False
         normalized_origin = _normalize_origin(origin)
-        if normalized_origin is None:
+        host_origin = _normalize_origin(f"{effective_scheme}://{host_header.strip()}")
+        if normalized_origin is None or host_origin is None:
             return False
-        scheme = normalized_origin.split("://", 1)[0]
-        return normalized_origin == _normalize_origin(f"{scheme}://{host_header.strip()}")
+        _, _, origin_rest = normalized_origin.partition("://")
+        return f"{effective_scheme}://{origin_rest}" == host_origin
 
     return _origin_matches_env_allowlist(origin, allowed_origins)
 
@@ -8442,7 +8454,9 @@ class OpenAIHandlerMixin:
         _ws_path = getattr(_ws_url_obj, "path", "") if _ws_url_obj is not None else ""
         if not _ws_path:
             _ws_path = "/v1/responses"
-        if not _is_allowed_websocket_origin(ws_headers):
+        if not _is_allowed_websocket_origin(
+            ws_headers, request_scheme=effective_request_scheme(websocket)
+        ):
             logger.warning(
                 "event=websocket_origin_not_allowed request_id=%s session_id=%s path=%s origin=%r",
                 request_id,
