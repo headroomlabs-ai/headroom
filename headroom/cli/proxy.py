@@ -457,9 +457,8 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
 )
 @click.option(
     "--timeout-keep-alive",
-    default=5,
+    default=None,
     type=click.IntRange(min=0),
-    envvar="HEADROOM_KEEP_ALIVE_TIMEOUT",
     help=(
         "Close Keep-Alive connections if no new data is received within this "
         "timeout in seconds (default: 5, env: HEADROOM_KEEP_ALIVE_TIMEOUT)"
@@ -1341,7 +1340,7 @@ def proxy(
     port: int,
     workers: int,
     limit_concurrency: int,
-    timeout_keep_alive: int,
+    timeout_keep_alive: int | None,
     max_connections: int,
     max_keepalive_connections: int,
     keepalive_expiry: float,
@@ -2173,7 +2172,7 @@ Press Ctrl+C to stop.
             run_kwargs["workers"] = workers
         if limit_concurrency != 1000:
             run_kwargs["limit_concurrency"] = limit_concurrency
-        if timeout_keep_alive != 5:
+        if timeout_keep_alive is not None:
             run_kwargs["timeout_keep_alive"] = timeout_keep_alive
         # Suppress run_server's legacy banner — the click CLI already printed
         # a richer one above. Direct `python -m headroom.proxy.server` keeps
