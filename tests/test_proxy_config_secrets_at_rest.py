@@ -54,7 +54,7 @@ def test_multi_worker_config_keeps_secrets_out_of_the_environment(
         monkeypatch.delenv(name)
     seen: dict[str, object] = {}
 
-    def fake_run_uvicorn(*_args: object) -> None:
+    def fake_run_uvicorn(*_args: object, **_kwargs: object) -> None:
         env_json = os.environ["HEADROOM_PROXY_CONFIG_JSON"]
         secrets_file = Path(os.environ["HEADROOM_PROXY_CONFIG_SECRETS_FILE"])
         seen["env_json"] = env_json
@@ -86,7 +86,7 @@ def test_credential_free_restart_after_a_credentialed_run_still_starts(
         monkeypatch.delenv(name)
     configs: list[ProxyConfig] = []
 
-    def fake_run_uvicorn(*_args: object) -> None:
+    def fake_run_uvicorn(*_args: object, **_kwargs: object) -> None:
         configs.append(server._proxy_config_from_env())
 
     with patch.object(server, "_run_uvicorn", side_effect=fake_run_uvicorn):

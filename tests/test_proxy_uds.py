@@ -335,6 +335,7 @@ def _bind_kwargs_for(**config_kwargs: object) -> dict[str, object]:
         limit_concurrency,  # noqa: ANN001
         log_level,  # noqa: ANN001
         uvicorn_kwargs,  # noqa: ANN001
+        **_kwargs,  # noqa: ANN003
     ):
         captured.update(bind_kwargs)
 
@@ -381,6 +382,7 @@ def test_run_server_removes_the_socket_on_exit(tmp_path: Path) -> None:
         limit_concurrency,  # noqa: ANN001
         log_level,  # noqa: ANN001
         uvicorn_kwargs,  # noqa: ANN001
+        **_kwargs,  # noqa: ANN003
     ):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.bind(bind_kwargs["uds"])
