@@ -62,6 +62,7 @@ from headroom.providers.codex.config_toml import (
     loads_codex_config,
     root_assignment_lines,
     split_toml_lines,
+    top_level_lines,
 )
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
@@ -367,11 +368,17 @@ def _drop_empty_codex_features_table(content: str) -> str:
     """Drop a ``[features]`` header with nothing under it.
 
     init adds a bare header when the user had none, so it must go once init's
-    block was its only content. A header followed by comments is kept.
+    block was its only content. A header followed by comments is kept, and so is
+    the same text inside a multi-line string.
     """
-    import re
-
-    return re.sub(r"(?m)^\[features\][ \t]*\n(?:[ \t]*\n)*(?=\[|\Z)", "", content)
+    lines = split_toml_lines(content, keepends=True)
+    top_level = [(index, line) for index, line in top_level_lines(content) if line.strip()]
+    # Only blank lines can sit between a header and the next top-level line.
+    following = [*top_level[1:], (len(lines), "[")]
+    for (start, line), (end, next_line) in reversed(list(zip(top_level, following))):
+        if line.rstrip() == "[features]" and next_line.startswith("["):
+            del lines[start:end]
+    return "".join(lines)
 
 
 def _strip_codex_init_feature_block(content: str) -> str:

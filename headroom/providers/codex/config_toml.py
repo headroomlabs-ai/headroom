@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
 from typing import Any, cast
 
 import tomlkit
@@ -58,15 +59,27 @@ def root_assignment_lines(content: str) -> set[int]:
     never mistaken for a root key.
     """
     roots: set[int] = set()
+    for index, line in top_level_lines(content):
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("["):
+            break  # first table header ends the root
+        if stripped and stripped[0] not in "#\r\n":
+            roots.add(index)
+    return roots
+
+
+def top_level_lines(content: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(index, line)`` for each line that does not continue a multi-line value.
+
+    Indexes refer to ``split_toml_lines(content)``; lines keep their newline. A
+    yielded line starting with ``[`` is a real table header, never text inside a
+    multi-line string or an element of a multi-line array.
+    """
     depth = 0
     open_string: str | None = None  # delimiter of an open multi-line string
     for index, line in enumerate(split_toml_lines(content, keepends=True)):
         if depth == 0 and open_string is None:
-            stripped = line.lstrip(" \t")
-            if stripped.startswith("["):
-                break  # first table header ends the root
-            if stripped and stripped[0] not in "#\r\n":
-                roots.add(index)
+            yield index, line
         pos = 0
         while pos < len(line):
             if open_string is not None:
@@ -99,4 +112,3 @@ def root_assignment_lines(content: str) -> set[int]:
                 elif char in "]}" and depth:
                     depth -= 1
                 pos += 1
-    return roots

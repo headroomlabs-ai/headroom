@@ -2823,6 +2823,41 @@ def test_unwrap_codex_feature_only_remnant_keeps_user_loopback_url(
     assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
 
 
+@pytest.mark.parametrize("quotes", ['"""', "'''"])
+@pytest.mark.parametrize("routed", [False, True])
+def test_unwrap_codex_keeps_features_text_inside_multiline_string(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    quotes: str,
+    routed: bool,
+) -> None:
+    """A `[features]` line inside a multiline string is the user's text, not an
+    empty table header, so unwrap must not remove it."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = (
+        f"developer_instructions = {quotes}\n"
+        "Use these sections:\n[features]\n[examples]\n\n[features]\n\n[notes]\n"
+        f"{quotes}\n"
+    )
+    config_file.write_text(original, encoding="utf-8")
+    if routed:
+        init_cli._ensure_codex_provider(config_file, 8787)
+    # Written out rather than via init, to pin the real table after the string.
+    with config_file.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"\n[features]\n\n{init_cli._codex_feature_block()}\n")
+    assert tomllib.loads(config_file.read_text(encoding="utf-8"))["features"]["hooks"] is True
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
 def test_unwrap_codex_feature_only_snapshot_keeps_user_loopback_url(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
