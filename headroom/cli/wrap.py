@@ -2177,7 +2177,8 @@ def _is_codex_init_hook_command(command: str) -> bool:
             continue
         program = re.split(r"[\\/]", words[0])[-1].lower()
         args = words[1:]
-        if re.fullmatch(r"(?:python|pypy)[\d.]*w?(?:\.exe)?", program):
+        # Any suffix: python3.12, pythonw.exe, free-threaded python3.13t, ...
+        if re.fullmatch(r"(?:python|pypy)[\w.]*", program):
             if args[:1] == ["-P"]:
                 args = args[1:]
             if args[:2] != ["-m", "headroom.cli"]:

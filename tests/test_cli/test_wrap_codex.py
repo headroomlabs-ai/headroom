@@ -2963,7 +2963,15 @@ def test_is_codex_init_hook_command(command: str, expected: bool) -> None:
 
 @pytest.mark.parametrize(
     "launcher",
-    [["/opt/my apps/bin/headroom"], ["/opt/my apps/bin/python3", "-P", "-m", "headroom.cli"]],
+    [
+        ["/opt/my apps/bin/headroom"],
+        ["/opt/my apps/bin/python3", "-P", "-m", "headroom.cli"],
+        # Free-threaded and debug builds carry an ABI suffix.
+        ["/usr/bin/python3.13t", "-P", "-m", "headroom.cli"],
+        ["/usr/bin/python3.13td", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/python3.13t.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/pythonw.exe", "-P", "-m", "headroom.cli"],
+    ],
 )
 def test_is_codex_init_hook_command_matches_what_init_writes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher: list[str]
