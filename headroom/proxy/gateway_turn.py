@@ -74,6 +74,7 @@ from headroom.proxy.gateway_shared_turns import (
     TAKEN,
     TOMBSTONE_SECONDS,
     UNAVAILABLE,
+    answers_tombstone,
     claim_window_open,
     decode_outcome,
     encode_outcome,
@@ -1238,26 +1239,26 @@ def store_tombstone(proxy: Any, turn_id: str, tombstone: dict[str, Any]) -> None
         registry.bury(turn_id, tombstone, TOMBSTONE_SECONDS)
 
 
-def answers_tombstone(tombstone: dict[str, Any], round_no: int | None) -> bool:
-    """Whether a relay naming ``round_no`` answers the round the turn expired
-    waiting for (a relay naming no round, or a tombstone naming none, does)."""
-    expected = tombstone.get("round")
-    return round_no is None or not isinstance(expected, int) or expected == round_no
-
-
 def dig_up_turn(
     proxy: Any, turn_id: str, round_no: int | None
-) -> tuple[dict[str, Any] | None, bool]:
-    """``(tombstone, consumed)`` for a late relay naming ``round_no``. The
-    tombstone is taken only when the relay answers its round, in one step, so
-    a stale round leaves it and its deadline as they were for the right one."""
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """``(tombstone, consumed, retry)`` for a late relay naming ``round_no``.
+    The tombstone is taken only when the relay answers its round, so a stale
+    round leaves it and its deadline as they were for the right one. A shared
+    one is claimed (see :meth:`SharedTurns.dig_up`) until the relay settles
+    or releases it. ``retry`` is True when Redis could not answer or another
+    delivery's claim is unsettled: the gateway should send the relay again."""
     shared = getattr(proxy, "gateway_shared_turns", None)
+    found: Any = None
     if shared is not None:
-        tombstone, consumed = shared.dig_up(turn_id, round_no)
-        if isinstance(tombstone, dict):
-            return tombstone, consumed
+        found, consumed = shared.dig_up(turn_id, round_no)
+        if isinstance(found, dict):
+            return found, consumed, False
     registry = getattr(proxy, "gateway_turns", None)
-    return registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
+    tombstone, consumed = (
+        registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
+    )
+    return tombstone, consumed, tombstone is None and (found is UNAVAILABLE or found is CLAIMED)
 
 
 def _usage_correction(
@@ -2855,8 +2856,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
-        tombstone, consumed = (
-            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False)
+        tombstone, consumed, late_unsettled = (
+            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False, False)
         )
         if tombstone is not None and not consumed:
             # Not this turn's pending round: the correction stays for it.
@@ -2867,9 +2868,19 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 f"got {round_no}.",
             )
         if tombstone is not None:
-            return await book_late_relay(
-                proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
-            )
+            shared = getattr(proxy, "gateway_shared_turns", None)
+            booked = False
+            try:
+                answer = await book_late_relay(
+                    proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+                )
+                booked = True
+            finally:
+                if shared is not None and booked:
+                    shared.settle_dug_up(turn_id)
+                elif shared is not None:
+                    shared.release_dug_up(turn_id)  # a retry here recovers the claim
+            return answer
         if reason is not None:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(
@@ -2881,7 +2892,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             )
         if forwarded is not None:
             return forwarded
-        if claim_unsettled:
+        if claim_unsettled or late_unsettled:
             # The shared record may be claimed with nobody booking it yet (a
             # claim whose reply was lost): a retry recovers or takes it over.
             return _error(

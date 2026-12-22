@@ -1655,49 +1655,130 @@ def test_a_turn_whose_registration_reply_was_lost_books_its_estimate_when_redis_
     assert turn_id not in a.app.state.proxy.gateway_turns._awaiting_claim
 
 
-def test_a_late_relay_whose_dig_up_reply_was_lost_is_booked_once(
-    replicas, outcome_spy, monkeypatch
-):
-    """B's first dig-up of A's expiry record committed but its reply was lost.
-    B asks again under the same dig-up id and gets the record back: the
-    correction is booked once, and the same relay sent again books nothing."""
-    import redis
-
-    a, b, c = replicas
+def _expire_unrelayed(replicas: list[Any], monkeypatch: Any, session_id: str) -> str:
+    """A turn on A that expires with no relay: its correction tombstone is shared."""
+    a = replicas[0]
     clock = FakeClock(monkeypatch, replicas)
-    spies = [outcome_spy(r) for r in replicas]
-    turn_id = compress(a, _chat(big_tool_history(), "conv-lost-dig")).json()["turn_id"]
+    turn_id = compress(a, _chat(big_tool_history(), session_id)).json()["turn_id"]
     clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 120)
     a.portal.call(a.app.state.proxy.gateway_turns.sweep)
     a.portal.call(_yield_loop)
-    shared_b = b.app.state.proxy.gateway_shared_turns
-    dig_up = shared_b._dig_up_script
+    return turn_id
+
+
+def _lose_tombstone_claim_replies(monkeypatch: Any, shared: Any, lost: int) -> list[Any]:
+    """The first ``lost`` claims of a tombstone run in Redis, then lose their reply."""
+    import redis
+
+    take = shared._take_script
     replies: list[Any] = []
 
-    def dig_up_then_lose_the_first_reply(*args: Any, **kwargs: Any) -> Any:
-        replies.append(dig_up(*args, **kwargs))
-        if len(replies) == 1:
+    def take_then_lose_the_reply(*args: Any, **kwargs: Any) -> Any:
+        result = take(*args, **kwargs)
+        if ":done:" not in str(kwargs.get("keys")):
+            return result
+        replies.append(result)
+        if len(replies) <= lost:
             raise redis.ConnectionError("connection reset by peer")
-        return replies[-1]
+        return result
 
+    monkeypatch.setattr(shared, "_take_script", take_then_lose_the_reply)
+    return replies
+
+
+def _late_bookings(spies: list[Any]) -> list[int]:
+    return [o.output_tokens for spy in spies for o in spy if o.usage_correction]
+
+
+def test_a_late_relay_whose_claim_reply_was_lost_is_booked_once(replicas, outcome_spy, monkeypatch):
+    """B's first claim of A's expiry tombstone committed but its reply was
+    lost. B's own retry recovers its claim: the correction is booked once, and
+    the same relay delivered again, here or elsewhere, books nothing."""
+    _, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-lost-dig")
     with monkeypatch.context() as patch:
-        patch.setattr(shared_b, "_dig_up_script", dig_up_then_lose_the_first_reply)
+        _lose_tombstone_claim_replies(patch, b.app.state.proxy.gateway_shared_turns, lost=1)
         late = _relay(b, turn_id)
     assert late.status_code == 200 and late.json()["status"] == "late", late.text
     assert _relay(b, turn_id).status_code == 404  # the same relay again
     assert _relay(c, turn_id).status_code == 404  # ... on another replica
-    expired, correction = [o for spy in spies for o in spy]
-    assert expired.output_tokens == 0 and correction.output_tokens == 7
+    assert _late_bookings(spies) == [7]
 
 
-def test_a_dug_up_record_is_returned_only_to_the_dig_up_that_took_it(shared_redis):
-    """Two copies of one relay (a resend, or two at once): the first dig-up
-    takes the record, and the second finds it consumed, on any replica."""
-    from headroom.proxy.gateway_shared_turns import SharedTurns
+def test_a_late_relay_whose_claim_replies_were_all_lost_is_booked_on_redelivery(
+    replicas, outcome_spy, monkeypatch
+):
+    """Every retry of B's claim lost its reply: the gateway is told to retry,
+    and once Redis answers, the next delivery to B recovers B's claim and
+    books the correction, once."""
+    from headroom.proxy.gateway_shared_turns import DIG_UP_ATTEMPTS
+
+    _, b, _ = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-lost-all")
+    shared_b = b.app.state.proxy.gateway_shared_turns
+    with monkeypatch.context() as patch:
+        _lose_tombstone_claim_replies(patch, shared_b, lost=DIG_UP_ATTEMPTS)
+        lost = _relay(b, turn_id)
+    assert lost.status_code == 503, lost.text
+    assert _late_bookings(spies) == []
+    shared_b._guard._skip_until = 0.0  # Redis answers again
+    assert _relay(b, turn_id).json()["status"] == "late"
+    assert _relay(b, turn_id).status_code == 404
+    assert _late_bookings(spies) == [7]
+
+
+def test_an_overlapping_late_delivery_is_told_to_retry_and_books_once(
+    replicas, outcome_spy, monkeypatch
+):
+    """B holds the tombstone's claim, unsettled, when C gets the same relay:
+    C answers retry, not a second booking; once B has booked, C's retry finds
+    it booked."""
+    _, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-overlap")
+    shared_b = b.app.state.proxy.gateway_shared_turns
+    tombstone, consumed = shared_b.dig_up(turn_id, None)  # B's delivery, still booking
+    assert consumed and isinstance(tombstone, dict)
+    assert _relay(c, turn_id).status_code == 503
+    assert _relay(b, turn_id).status_code == 503  # B's own handler is still on it
+    shared_b.release_dug_up(turn_id)  # it stopped before booking
+    assert _relay(b, turn_id).json()["status"] == "late"
+    assert _relay(c, turn_id).status_code == 404
+    assert _late_bookings(spies) == [7]
+
+
+def test_a_late_relay_whose_cleanup_failed_is_not_booked_again(replicas, outcome_spy, monkeypatch):
+    """B booked the correction but Redis dropped the settle. A redelivery to
+    B finds the booking it remembers; one to C finds B's claim unsettled and
+    is told to retry. Usage and cost are counted once."""
+    import redis
+
+    _, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-lost-settle")
+    shared_b = b.app.state.proxy.gateway_shared_turns
+
+    def lose_the_settle(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ConnectionError("connection reset by peer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared_b, "_settle_script", lose_the_settle)
+        assert _relay(b, turn_id).json()["status"] == "late"
+    shared_b._guard._skip_until = 0.0
+    assert _relay(c, turn_id).status_code == 503
+    assert _relay(b, turn_id).status_code == 404  # B settles it now
+    assert _relay(c, turn_id).status_code == 404
+    assert _late_bookings(spies) == [7]
+
+
+def test_a_stale_round_does_not_claim_the_tombstone(shared_redis):
+    from headroom.proxy.gateway_shared_turns import CLAIMED, SharedTurns
 
     turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
-    tombstone = {"request_id": "req-1", "round": 0}
+    tombstone = {"request_id": "req-1", "round": 1}
     assert turns.bury("t1", tombstone)
-    assert turns.dig_up("t1", 0) == (tombstone, True)
-    assert turns.dig_up("t1", 0) == (None, False)
-    assert other.dig_up("t1", 0) == (None, False)
+    assert turns.dig_up("t1", 0) == (tombstone, False)  # stale: left as it was
+    assert turns.dig_up("t1", 1) == (tombstone, True)
+    assert other.dig_up("t1", 1) == (CLAIMED, False)

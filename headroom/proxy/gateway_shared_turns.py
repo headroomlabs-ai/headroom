@@ -33,11 +33,11 @@ concurrent retry nor a later one books the turn twice.
 
 A turn booked on expiry (without usage) leaves a tombstone,
 ``<prefix>:turn:done:{turn_id}``, for :data:`TOMBSTONE_SECONDS`, so a relay that
-arrives later still books its usage as a correction on any replica. Digging it
-up leaves a marker with an id of that one dig-up in its place, with the
-tombstone: a dig-up whose reply was lost is retried with the same id and gets
-the tombstone back, while every other relay (a resent copy of the same relay
-too) finds it consumed, so the correction is booked once.
+arrives later still books its usage as a correction on any replica. A late
+relay claims the tombstone as a relay claims a turn's record (take, lease,
+settle), so its correction is booked once: a claim whose reply was lost is
+retried at once, and recovered by a later delivery to the same replica; a
+delivery that overlaps an unsettled claim gets a retryable answer.
 
 A write whose reply was lost (a connection or timeout error) may have run in
 Redis: :meth:`SharedTurns.put` then answers :data:`AMBIGUOUS`, and the owner
@@ -70,7 +70,8 @@ UNAVAILABLE = object()
 #: Returned by :meth:`SharedTurns.put` when the write's reply was lost: the
 #: record may or may not be in Redis.
 AMBIGUOUS = object()
-#: Attempts of a dig-up whose reply is lost, and the pause before each retry.
+#: Attempts of a late relay's claim whose reply is lost, and the pause
+#: before each retry.
 DIG_UP_ATTEMPTS = 3
 DIG_UP_RETRY_SECONDS = 0.05
 #: Returned by :meth:`SharedTurns.take` when another replica took the record.
@@ -89,8 +90,6 @@ CLAIM_LEASE_SECONDS = 60.0
 # take committed but whose reply was lost recognises its own claim. Until the
 # claimant settles it, the marker is ``<marker>|<claimed at, ms>|<record>``.
 _TAKEN_PREFIX = "__taken__"
-# A consumed tombstone is this prefix plus the id of the dig-up that took it.
-_DUG_UP_PREFIX = "__dug_up__"
 # GET, and when there was a record, replace it with the taken marker for the
 # record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
 # both read the record, and the marker outlives the record's own window.
@@ -106,34 +105,6 @@ if v and string.sub(v, 1, string.len(ARGV[2])) == ARGV[2] then
 end
 redis.call('DEL', KEYS[1])
 return 1
-"""
-# The tombstone, consumed only when the relay answers the round it waits for
-# (ARGV[1], empty for a relay naming none): {1, v} when consumed, {0, v} when
-# left with its TTL as it was, nil when absent or consumed by another relay.
-# One step, so a stale round never takes the correction away from the right
-# one, even for a moment. Consuming leaves ``<dig-up marker>|<tombstone>``
-# (ARGV[2], under prefix ARGV[3]) for at least ARGV[4] ms, so the same dig-up
-# asking again (its reply was lost) gets the tombstone back.
-_DIG_UP = """
-local v = redis.call('GET', KEYS[1])
-if not v then return nil end
-if string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
-  if string.sub(v, 1, string.len(ARGV[2]) + 1) == ARGV[2] .. '|' then
-    return {1, string.sub(v, string.len(ARGV[2]) + 2)}
-  end
-  return nil
-end
-if ARGV[1] ~= '' then
-  local ok, t = pcall(cjson.decode, v)
-  if ok and type(t) == 'table' and type(t['round']) == 'number'
-      and t['round'] ~= tonumber(ARGV[1]) then
-    return {0, v}
-  end
-end
-local left = redis.call('PTTL', KEYS[1])
-if left < tonumber(ARGV[4]) then left = tonumber(ARGV[4]) end
-redis.call('SET', KEYS[1], ARGV[2] .. '|' .. v, 'PX', left)
-return {1, v}
 """
 # ARGV: marker, extra marker life (ms), taken prefix, now (ms), lease (ms).
 # Returns {1, record} when this call claims it (a fresh record, or this
@@ -224,7 +195,6 @@ class SharedTurns:
         self._prefix = f"{key_prefix()}:turn:"
         self._take_script = client.register_script(_TAKE)
         self._discard_script = client.register_script(_DISCARD)
-        self._dig_up_script = client.register_script(_DIG_UP)
         self._settle_script = client.register_script(_SETTLE)
         self._unclaim_script = client.register_script(_UNCLAIM)
         # Claims a handler here is booking (turn id -> monotonic start), and
@@ -238,14 +208,20 @@ class SharedTurns:
         return self._put(self._prefix + turn_id, record, ttl_seconds + GRACE_SECONDS)
 
     def take(self, turn_id: str) -> Any:
-        """The record, now claimed by this replica until :meth:`settle` or
+        """The turn's record: see :meth:`_claim`."""
+        return self._claim(turn_id, int(TOMBSTONE_SECONDS * 1000), attempts=1)
+
+    def _claim(self, turn_id: str, extra_ms: int, *, attempts: int) -> Any:
+        """The record under ``turn_id`` (a turn id, or ``done:<turn id>`` for a
+        tombstone), its taken marker living ``extra_ms`` past it, now claimed by this replica until :meth:`settle` or
         :meth:`release`; also when this replica's own earlier take lost its
         reply. :data:`CLAIMED` while a handler here is still booking it, or
         another replica's claim is within its lease; :data:`TAKEN` when another
         replica booked it (or its claim is past the lease); :data:`MINE` when
         this one did; ``None`` when absent (never stored, or expired);
         :data:`UNAVAILABLE` on a Redis error. An unreadable record is reported
-        absent."""
+        absent. A lost reply is retried here, up to ``attempts`` in all: a
+        claim that committed is this replica's, so a retry recovers it."""
         now = time.monotonic()
         for held in [k for k, at in self._in_flight.items() if now - at >= CLAIM_LEASE_SECONDS]:
             del self._in_flight[held]
@@ -260,14 +236,23 @@ class SharedTurns:
         key = self._prefix + turn_id
         args = [
             self._marker,
-            int(TOMBSTONE_SECONDS * 1000),
+            extra_ms,
             _TAKEN_PREFIX,
             int(time.time() * 1000),
             int(CLAIM_LEASE_SECONDS * 1000),
         ]
-        found: Any = self._guard.call(
-            "read", lambda: self._take_script(keys=[key], args=args), UNAVAILABLE
-        )
+
+        def take() -> Any:
+            for attempt in range(1, attempts + 1):
+                try:
+                    return self._take_script(keys=[key], args=args)
+                except self._lost_reply:
+                    if attempt == attempts:
+                        raise
+                    time.sleep(DIG_UP_RETRY_SECONDS * attempt)
+            return None  # unreachable: the last attempt returns or raises
+
+        found: Any = self._guard.call("read", take, UNAVAILABLE)
         if found is None or found is UNAVAILABLE:
             return found
         kind, raw = int(found[0]), found[1]
@@ -340,34 +325,33 @@ class SharedTurns:
         return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS) is True
 
     def dig_up(self, turn_id: str, round_no: int | None) -> tuple[Any, bool]:
-        """``(tombstone, consumed)`` for a relay naming ``round_no``: consumed
-        only when it answers the tombstone's round; the record is ``None`` when
-        absent, unreadable or consumed by an earlier relay, :data:`UNAVAILABLE`
-        on a Redis error. A lost reply is retried here under the same id
-        (:data:`DIG_UP_ATTEMPTS`), so the correction is not lost with it."""
-        key = f"{self._prefix}done:{turn_id}"
-        args = [
-            "" if round_no is None else str(round_no),
-            f"{_DUG_UP_PREFIX}:{uuid.uuid4().hex}",
-            _DUG_UP_PREFIX,
-            int(CLAIM_LEASE_SECONDS * 1000),
-        ]
+        """``(tombstone, consumed)`` for a relay naming ``round_no``. Consumed
+        (claimed by this replica until :meth:`settle_dug_up` or
+        :meth:`release_dug_up`) only when the relay answers the tombstone's
+        round; a stale round leaves it as it was. Otherwise the first item is
+        what :meth:`_claim` answers: ``None``, :data:`CLAIMED`,
+        :data:`TAKEN`, :data:`MINE` or :data:`UNAVAILABLE`."""
+        name = f"done:{turn_id}"
+        key = self._prefix + name
+        raw = self._guard.call("read", lambda: self._client.get(key), UNAVAILABLE)
+        if raw is None or raw is UNAVAILABLE:
+            return raw, False
+        if not _text(raw).startswith(_TAKEN_PREFIX):
+            tombstone = self._decode(key, raw)
+            if isinstance(tombstone, dict) and not answers_tombstone(tombstone, round_no):
+                return tombstone, False
+        found = self._claim(name, int(CLAIM_LEASE_SECONDS * 1000), attempts=DIG_UP_ATTEMPTS)
+        return found, isinstance(found, dict)
 
-        def dig_up() -> Any:
-            for attempt in range(1, DIG_UP_ATTEMPTS + 1):
-                try:
-                    return self._dig_up_script(keys=[key], args=args)
-                except self._lost_reply:
-                    if attempt == DIG_UP_ATTEMPTS:
-                        raise
-                    time.sleep(DIG_UP_RETRY_SECONDS * attempt)
-            return None  # unreachable: the last attempt returns or raises
+    def settle_dug_up(self, turn_id: str) -> None:
+        """The late relay's correction is booked: settle this replica's claim
+        on the tombstone, if it holds one (see :meth:`settle`)."""
+        if f"done:{turn_id}" in self._in_flight:
+            self.settle(f"done:{turn_id}")
 
-        found: Any = self._guard.call("read", dig_up, UNAVAILABLE)
-        if found is None or found is UNAVAILABLE:
-            return found, False
-        consumed, raw = found
-        return self._decode(key, raw), bool(int(consumed))
+    def release_dug_up(self, turn_id: str) -> None:
+        """The late relay stopped before booking: see :meth:`release`."""
+        self.release(f"done:{turn_id}")
 
     def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> Any:
         try:
@@ -402,6 +386,13 @@ class SharedTurns:
         except (TypeError, ValueError) as exc:
             logger.warning("gateway turns: unreadable record %s (%s)", key, exc)
             return None
+
+
+def answers_tombstone(tombstone: dict[str, Any], round_no: int | None) -> bool:
+    """Whether a relay naming ``round_no`` answers the round the turn expired
+    waiting for (a relay naming no round, or a tombstone naming none, does)."""
+    expected = tombstone.get("round")
+    return round_no is None or not isinstance(expected, int) or expected == round_no
 
 
 def claim_window_open(created_at: float, ttl_seconds: float, now: float) -> bool:
