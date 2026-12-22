@@ -1659,7 +1659,7 @@ def test_a_late_relay_whose_dig_up_reply_was_lost_is_booked_once(
     replicas, outcome_spy, monkeypatch
 ):
     """B's first dig-up of A's expiry record committed but its reply was lost.
-    B asks again with the same relay id and gets the record back: the
+    B asks again under the same dig-up id and gets the record back: the
     correction is booked once, and the same relay sent again books nothing."""
     import redis
 
@@ -1690,15 +1690,14 @@ def test_a_late_relay_whose_dig_up_reply_was_lost_is_booked_once(
     assert expired.output_tokens == 0 and correction.output_tokens == 7
 
 
-def test_a_dug_up_record_is_returned_only_to_the_relay_that_took_it(shared_redis):
+def test_a_dug_up_record_is_returned_only_to_the_dig_up_that_took_it(shared_redis):
+    """Two copies of one relay (a resend, or two at once): the first dig-up
+    takes the record, and the second finds it consumed, on any replica."""
     from headroom.proxy.gateway_shared_turns import SharedTurns
 
     turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     tombstone = {"request_id": "req-1", "round": 0}
     assert turns.bury("t1", tombstone)
-    assert turns.dig_up("t1", 0, "relay-1") == (tombstone, True)
-    # Its reply was lost: the same relay asking again gets it back, anywhere.
-    assert other.dig_up("t1", 0, "relay-1") == (tombstone, True)
-    assert other.dig_up("t1", 0, "relay-2") == (None, False)  # already consumed
-    assert turns.forget_dug_up("t1", "relay-1")  # booked
-    assert other.dig_up("t1", 0, "relay-1") == (None, False)
+    assert turns.dig_up("t1", 0) == (tombstone, True)
+    assert turns.dig_up("t1", 0) == (None, False)
+    assert other.dig_up("t1", 0) == (None, False)

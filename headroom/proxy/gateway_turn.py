@@ -1246,34 +1246,18 @@ def answers_tombstone(tombstone: dict[str, Any], round_no: int | None) -> bool:
 
 
 def dig_up_turn(
-    proxy: Any, turn_id: str, round_no: int | None, relay_id: str
+    proxy: Any, turn_id: str, round_no: int | None
 ) -> tuple[dict[str, Any] | None, bool]:
-    """``(tombstone, consumed)`` for late relay ``relay_id`` naming
-    ``round_no``. The tombstone is taken only when the relay answers its
-    round, in one step, so a stale round leaves it and its deadline as they
-    were for the right one. A shared one stays the relay's until
-    :func:`forget_dug_up_turn`, so the same relay asking again gets it back."""
+    """``(tombstone, consumed)`` for a late relay naming ``round_no``. The
+    tombstone is taken only when the relay answers its round, in one step, so
+    a stale round leaves it and its deadline as they were for the right one."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None:
-        tombstone, consumed = shared.dig_up(turn_id, round_no, relay_id)
+        tombstone, consumed = shared.dig_up(turn_id, round_no)
         if isinstance(tombstone, dict):
             return tombstone, consumed
     registry = getattr(proxy, "gateway_turns", None)
     return registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
-
-
-def forget_dug_up_turn(proxy: Any, turn_id: str, relay_id: str) -> None:
-    """Relay ``relay_id`` booked its late correction: nobody gets it again."""
-    shared = getattr(proxy, "gateway_shared_turns", None)
-    if shared is not None:
-        shared.forget_dug_up(turn_id, relay_id)
-
-
-def relay_id_of(body: dict[str, Any]) -> str:
-    """A relay's id, the same each time the gateway sends the same relay: it
-    carries none, so it is derived from what the relay books."""
-    fields = {k: body.get(k) for k in ("turn_id", "round", "status", "usage")}
-    return json.dumps(fields, sort_keys=True, default=str)
 
 
 def _usage_correction(
@@ -2871,9 +2855,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
-        relay_id = relay_id_of(body)
         tombstone, consumed = (
-            dig_up_turn(proxy, turn_id, round_no, relay_id) if forwarded is None else (None, False)
+            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False)
         )
         if tombstone is not None and not consumed:
             # Not this turn's pending round: the correction stays for it.
@@ -2884,11 +2867,9 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 f"got {round_no}.",
             )
         if tombstone is not None:
-            answer = await book_late_relay(
+            return await book_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
-            forget_dug_up_turn(proxy, turn_id, relay_id)
-            return answer
         if reason is not None:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(
