@@ -14,9 +14,13 @@ Or via headroom extras:
 from __future__ import annotations
 
 import heapq
+import importlib
 import json
+import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -35,6 +39,79 @@ from ..ports import VectorFilter, VectorSearchResult
 # Instead, we import lazily when HNSWVectorIndex is actually instantiated.
 hnswlib: Any = None  # Will be imported lazily
 HNSW_AVAILABLE: bool | None = None  # None = not yet checked, True/False = checked
+
+
+def _hnswlib_candidate_in(directory: str) -> str | None:
+    """Return the hnswlib module file this sys.path entry would provide, if any."""
+    py_file = os.path.join(directory, "hnswlib.py")
+    if os.path.isfile(py_file):
+        return py_file
+    pkg_file = os.path.join(directory, "hnswlib", "__init__.py")
+    if os.path.isfile(pkg_file):
+        return pkg_file
+    for suffix in EXTENSION_SUFFIXES:
+        ext = os.path.join(directory, f"hnswlib{suffix}")
+        if os.path.isfile(ext):
+            return ext
+    return None
+
+
+def _path_inside(path: str, directory: str) -> bool:
+    try:
+        cwd = os.path.normcase(os.path.realpath(directory))
+        candidate = os.path.normcase(os.path.realpath(path))
+        return os.path.commonpath([cwd, candidate]) == cwd
+    except (OSError, ValueError):
+        return False
+
+
+def _import_validated_hnswlib(validated_path: str | None) -> Any:
+    """Import the hnswlib module the isolated probe validated.
+
+    Temporarily filters sys.path entries that could shadow it: relative/empty
+    entries, the cwd itself, and entries that would resolve a different
+    hnswlib module than the isolated probe verified. Absolute entries that do
+    not shadow hnswlib (e.g. a worktree on PYTHONPATH) are preserved.
+    """
+    validated_real = os.path.realpath(validated_path) if validated_path else None
+    cwd_real = os.path.realpath(os.getcwd())
+    filtered: list[str] = []
+    for entry in sys.path:
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            entry_real = os.path.realpath(entry)
+        except OSError:
+            entry_real = os.path.abspath(entry)
+        if os.path.normcase(entry_real) == os.path.normcase(cwd_real):
+            continue
+        candidate = _hnswlib_candidate_in(entry)
+        if candidate is not None:
+            candidate_real = os.path.realpath(candidate)
+            if validated_real is not None:
+                if os.path.normcase(candidate_real) != os.path.normcase(validated_real):
+                    continue
+            elif _path_inside(candidate_real, cwd_real):
+                # Without a validated path, keep only candidate entries that
+                # look like an installed site-packages location.
+                if not any(part.lower() == "site-packages" for part in Path(candidate_real).parts):
+                    continue
+        filtered.append(entry)
+    saved_path = sys.path[:]
+    try:
+        sys.path[:] = filtered
+        module = importlib.import_module("hnswlib")
+    finally:
+        sys.path[:] = saved_path
+    if validated_real is not None:
+        loaded = getattr(module, "__file__", None)
+        if not loaded or os.path.normcase(os.path.realpath(loaded)) != os.path.normcase(
+            validated_real
+        ):
+            raise ImportError(
+                "hnswlib resolved to a different module than the isolated probe verified"
+            )
+    return module
 
 
 def _check_hnswlib_available() -> bool:
@@ -68,7 +145,10 @@ def _check_hnswlib_available() -> bool:
         # at both import time and during first use of AVX instructions.
         # -P and the env filtered of PYTHONPATH keep the caller's working
         # directory off sys.path, so a repo-planted hnswlib.py cannot run.
-        probe_code = "import hnswlib; hnswlib.Index(space='cosine', dim=4)"
+        probe_code = (
+            "import hnswlib; hnswlib.Index(space='cosine', dim=4); "
+            "print(getattr(hnswlib, '__file__', None) or list(hnswlib.__path__)[0])"
+        )
         result = subprocess.run(
             [sys.executable, "-P", "-c", probe_code],
             capture_output=True,
@@ -76,8 +156,14 @@ def _check_hnswlib_available() -> bool:
             env=python_child_env(strict_pythonpath=True),
         )
         if result.returncode == 0:
-            # Safe to import in main process now
-            import hnswlib as _hnswlib
+            stdout = getattr(result, "stdout", "") or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode(errors="replace")
+            lines = [line.strip() for line in str(stdout).splitlines() if line.strip()]
+            validated_path = lines[-1] if lines else None
+            # Safe to import in main process only from the validated location:
+            # cwd/relative/shadowing sys.path entries are filtered out.
+            _hnswlib = _import_validated_hnswlib(validated_path)
 
             hnswlib = _hnswlib
             HNSW_AVAILABLE = True
@@ -89,7 +175,7 @@ def _check_hnswlib_available() -> bool:
     except subprocess.TimeoutExpired:
         HNSW_AVAILABLE = False
         logger.debug("hnswlib probe timed out")
-    except (FileNotFoundError, OSError) as e:
+    except (FileNotFoundError, OSError, ImportError) as e:
         HNSW_AVAILABLE = False
         logger.debug("hnswlib probe failed: %s", e)
 

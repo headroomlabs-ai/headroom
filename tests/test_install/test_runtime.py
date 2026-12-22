@@ -2462,6 +2462,7 @@ def test_start_detached_agent_sanitizes_pythonpath(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([".", "relative", "/opt/worktree"]))
+    monkeypatch.setattr("headroom.install.runtime._escape_caller_cgroup", lambda command: command)
     captured: dict[str, dict[str, str]] = {}
 
     class FakeProc:

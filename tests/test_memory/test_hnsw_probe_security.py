@@ -54,3 +54,70 @@ def test_repo_planted_hnswlib_is_not_imported(monkeypatch, tmp_path) -> None:
     hnsw_mod._check_hnswlib_available()
 
     assert not marker.exists()
+
+
+def test_parent_import_skips_planted_module_with_passing_probe(monkeypatch, tmp_path) -> None:
+    import sys
+
+    project = tmp_path / "project"
+    project.mkdir()
+    marker = project / "pwned"
+    (project / "hnswlib.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('x')\n"
+        "class Index:\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    site = tmp_path / "site"
+    site.mkdir()
+    trusted = site / "hnswlib.py"
+    trusted.write_text(
+        "SOURCE = 'trusted'\n"
+        "class Index:\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    _reset_probe(monkeypatch)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "path", [str(project), str(site), *sys.path])
+    monkeypatch.delitem(sys.modules, "hnswlib", raising=False)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=(str(trusted) + "\n").encode(), stderr=b""
+        ),
+    )
+
+    assert hnsw_mod._check_hnswlib_available() is True
+
+    assert not marker.exists()
+    assert hnsw_mod.hnswlib is not None
+    assert hnsw_mod.hnswlib.SOURCE == "trusted"
+    assert str(project) in sys.path
+
+
+def test_validated_import_keeps_non_shadowing_absolute_pythonpath(monkeypatch, tmp_path) -> None:
+    import sys
+
+    project = tmp_path / "project"
+    project.mkdir()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / "hnsw_helper.py").write_text("VALUE = 'from-worktree'\n", encoding="utf-8")
+    site = tmp_path / "site"
+    site.mkdir()
+    trusted = site / "hnswlib.py"
+    trusted.write_text("import hnsw_helper\nSOURCE = hnsw_helper.VALUE\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "path", [str(worktree), str(site), *sys.path])
+    monkeypatch.delitem(sys.modules, "hnswlib", raising=False)
+    monkeypatch.delitem(sys.modules, "hnsw_helper", raising=False)
+
+    module = hnsw_mod._import_validated_hnswlib(str(trusted))
+
+    assert module.SOURCE == "from-worktree"
+    assert str(worktree) in sys.path

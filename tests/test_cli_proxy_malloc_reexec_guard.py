@@ -72,8 +72,9 @@ def test_reexec_does_not_exec_when_embedded(monkeypatch: pytest.MonkeyPatch) -> 
     for key in proxy_cli._MALLOC_TUNING:
         monkeypatch.delenv(key, raising=False)
 
-    calls: list[object] = []
-    monkeypatch.setattr(proxy_cli.os, "execv", lambda *a, **k: calls.append(a))
+    calls: list[tuple[str, tuple]] = []
+    monkeypatch.setattr(proxy_cli.os, "execv", lambda *a, **k: calls.append(("execv", a)))
+    monkeypatch.setattr(proxy_cli.os, "execve", lambda *a, **k: calls.append(("execve", a)))
 
     proxy_cli._reexec_with_malloc_tuning()
 
@@ -86,18 +87,34 @@ def test_reexec_does_not_exec_when_embedded(monkeypatch: pytest.MonkeyPatch) -> 
 def test_reexec_still_execs_for_a_real_cli_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     """The fix must not disable the feature it is guarding."""
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "executable", "/usr/bin/python3")
     monkeypatch.setattr(sys, "argv", ["/usr/local/bin/headroom", "proxy", "--port", "8787"])
+    monkeypatch.setenv("PYTHONPATH", ".")
     monkeypatch.delenv("_HEADROOM_MALLOC_TUNED", raising=False)
     for key in proxy_cli._MALLOC_TUNING:
         monkeypatch.delenv(key, raising=False)
 
     calls: list[tuple] = []
-    monkeypatch.setattr(proxy_cli.os, "execv", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(proxy_cli.os, "execv", lambda *a, **k: calls.append(("execv", a)))
+    monkeypatch.setattr(proxy_cli.os, "execve", lambda *a, **k: calls.append(("execve", a)))
 
     proxy_cli._reexec_with_malloc_tuning()
 
     assert len(calls) == 1
-    _executable, argv = calls[0]
-    assert argv[1:] == ["-P", "-m", "headroom.cli", "proxy", "--port", "8787"]
+    kind, args = calls[0]
+    assert kind == "execve"
+    executable, argv, env = args
+    assert executable == "/usr/bin/python3"
+    assert argv == [
+        "/usr/bin/python3",
+        "-P",
+        "-m",
+        "headroom.cli",
+        "proxy",
+        "--port",
+        "8787",
+    ]
     for key, value in proxy_cli._MALLOC_TUNING.items():
         assert proxy_cli.os.environ[key] == value
+        assert env[key] == value
+    assert "PYTHONPATH" not in env

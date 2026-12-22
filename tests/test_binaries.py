@@ -12,6 +12,7 @@ import ssl
 import sys
 import tarfile
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -228,6 +229,47 @@ def test_status_does_not_report_a_cwd_tool_as_on_path(monkeypatch, tmp_path):
     row = next(r for r in binaries.status() if r["tool"] == "difft")
     assert row["state"] == "missing"
     assert row["path"] is None
+
+
+def test_which_accepts_explicit_absolute_path_inside_project_venv(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    venv_bin = project / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    tool = venv_bin / "aider"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(venv_bin))
+
+    found = binaries.which_outside_cwd("aider")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_which_accepts_explicit_absolute_path_from_root_cwd(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "system-bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "headroom-tool"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(Path("/"))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    found = binaries.which_outside_cwd("headroom-tool")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_which_rejects_absolute_path_entry_equal_to_cwd(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = project / "difft"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(project))
+
+    assert binaries.which_outside_cwd("difft") is None
 
 
 def test_which_skips_relative_path_entry_inside_cwd(monkeypatch, tmp_path):
