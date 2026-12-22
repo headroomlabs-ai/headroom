@@ -1330,7 +1330,7 @@ class PrefixCacheTracker:
         # as of the request being served (snapshotted at fetch). The cached
         # prefix lives on the previous turn's clock: a read restarts the
         # entry's own lifetime. The request's own TTL waits in the pending slot
-        # until its response shows it read or wrote the cache.
+        # until its response shows it wrote the cache.
         self._last_turn_cache_ttl_seconds: int | None = None
         self._pending_turn_cache_ttl_seconds: int | None = None
         self._prev_cache_ttl_at_fetch: int | None = None
@@ -1437,8 +1437,16 @@ class PrefixCacheTracker:
             if requested is not None and requested[0] is self
             else self._pending_turn_cache_ttl_seconds
         )
-        if total_cached > 0 or ttl is None:
-            self._last_turn_cache_ttl_seconds = ttl
+        # A read restarts the entry's own lifetime, so a read-only turn keeps
+        # the confirmed TTL; a write adds an entry on this request's TTL.
+        prev = self._last_turn_cache_ttl_seconds
+        if ttl is None:
+            self._last_turn_cache_ttl_seconds = None
+        elif prev is None or cache_read_tokens == 0:
+            if cache_write_tokens > 0 or (prev is None and total_cached > 0):
+                self._last_turn_cache_ttl_seconds = ttl
+        elif cache_write_tokens > 0:
+            self._last_turn_cache_ttl_seconds = max(prev, ttl)
 
         if total_cached == 0:
             self._cached_token_count = 0

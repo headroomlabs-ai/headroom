@@ -1,8 +1,9 @@
 """The cached prefix lives on the TTL it was cached with, not this request's.
 
 A read restarts the entry's own lifetime, so on a 1h -> 5m switch the cached
-prefix is judged by 1h. The tracker keeps the TTL of the latest turn whose
-response read or wrote the cache (also in the saved state file, and None for a
+prefix is judged by 1h. The tracker records a TTL only from a response: a
+write takes its request's TTL, a read-only turn keeps the confirmed one, a read
+plus a write keeps the longer (also in the saved state file, and None for a
 turn with caching off), so a rejected turn leaves it alone; liveness
 (cold-prefix detection and the net-cost P_alive decay) uses the previous turn's
 TTL, while retention and the price of new writes keep the current request's.
@@ -67,6 +68,84 @@ def test_a_response_records_its_own_requests_ttl() -> None:
         tracker.update_from_response, cache_read_tokens=2000, cache_write_tokens=0, messages=msgs
     )
     assert tracker._last_turn_cache_ttl_seconds == 3600
+
+
+def _respond(tracker, read: int, write: int) -> None:  # noqa: ANN001
+    msgs = [{"role": "user", "content": "hi"}]
+    tracker.update_from_response(cache_read_tokens=read, cache_write_tokens=write, messages=msgs)
+
+
+@pytest.mark.parametrize(
+    ("read", "write", "recorded"),
+    [
+        (2000, 0, 3600),  # a read restarts the one-hour entry's own lifetime
+        (2000, 500, 3600),  # the read entry outlives the new five-minute one
+        (0, 2000, 300),  # a fresh write lives on this request's TTL
+        (0, 0, 3600),  # touched nothing
+    ],
+)
+def test_a_five_minute_turn_after_a_one_hour_write(read: int, write: int, recorded: int) -> None:
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+    _respond(store.get_or_create("s", "anthropic", 300), read, write)
+    assert store._trackers["s"]._last_turn_cache_ttl_seconds == recorded
+
+
+def test_a_one_hour_write_after_a_five_minute_read_takes_the_longer_ttl() -> None:
+    store = SessionTrackerStore()
+    _turn(store, 300)
+    _respond(store.get_or_create("s", "anthropic", 3600), 2000, 500)
+    assert store._trackers["s"]._last_turn_cache_ttl_seconds == 3600
+
+
+def test_a_gateway_usage_relay_records_its_own_turns_ttl() -> None:
+    import asyncio
+    import contextvars
+    from types import SimpleNamespace
+
+    from headroom.proxy.gateway_turn import (
+        apply_session_usage,
+        normalize_usage,
+        register_pending_turn,
+    )
+
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+
+    async def _run_in_executor(fn, *, timeout):  # noqa: ANN001, ANN202
+        return contextvars.copy_context().run(fn)
+
+    proxy = SimpleNamespace(
+        gateway_turns=SimpleNamespace(ttl_seconds=60.0, register=lambda turn: None),
+        session_tracker_store=store,
+        _peek_compression_cache=lambda key: None,
+        _run_compression_in_executor=_run_in_executor,
+    )
+
+    def _request_half():  # noqa: ANN202
+        store.get_or_create("s", "anthropic", 3600)
+        return register_pending_turn(
+            proxy,
+            turn_id="t1",
+            session_key="s",
+            session_id="s",
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            body={},
+            ctx=None,
+            obligations=["relay_usage"],
+            outcome_draft=None,
+            tags={},
+            client=None,
+        )
+
+    turn = contextvars.copy_context().run(_request_half)
+    store.get_or_create("s", "anthropic", 300)  # a concurrent five-minute turn
+    usage = normalize_usage({"input_tokens": 10, "cache_creation_input_tokens": 2000})
+    # The response half arrives on its own request, in a fresh context.
+    _, applied = contextvars.Context().run(asyncio.run, apply_session_usage(proxy, turn, usage))
+    assert applied
+    assert store._trackers["s"]._last_turn_cache_ttl_seconds == 3600
 
 
 def test_state_file_keeps_the_last_turns_ttl(tmp_path: Path) -> None:
@@ -289,31 +368,50 @@ def _sse(events: list[dict]) -> bytes:
 
 
 _USAGE = {"input_tokens": 10, "output_tokens": 3, "cache_creation_input_tokens": 2000}
-_STREAM = _sse(
-    [
-        {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-4-6",
-                "content": [],
-                "stop_reason": None,
-                "usage": {**_USAGE, "output_tokens": 0},
+_READ_USAGE = {
+    "input_tokens": 10,
+    "output_tokens": 3,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 2000,
+}
+
+
+def _stream(usage: dict) -> bytes:
+    return _sse(
+        [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {**usage, "output_tokens": 0},
+                },
             },
-        },
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
-        {"type": "content_block_stop", "index": 0},
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-            "usage": {"output_tokens": 3},
-        },
-        {"type": "message_stop"},
-    ]
-)
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 3},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+
 _REJECTED = {
     "type": "error",
     "error": {"type": "invalid_request_error", "message": "max_tokens: too large"},
@@ -321,7 +419,7 @@ _REJECTED = {
 
 
 class _Upstream:
-    """Anthropic stand-in: 400 for a request whose max_tokens is 999999."""
+    """Anthropic stand-in: 400 for max_tokens 999999, a cache read for 17."""
 
     async def handle_async_request(self, request):  # noqa: ANN001, ANN201
         import httpx
@@ -329,9 +427,10 @@ class _Upstream:
         body = json.loads(b"".join([chunk async for chunk in request.stream]))
         if body.get("max_tokens") == 999999:
             return httpx.Response(400, json=_REJECTED)
+        usage = _READ_USAGE if body.get("max_tokens") == 17 else _USAGE
         if body.get("stream"):
             return httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, content=_STREAM
+                200, headers={"content-type": "text/event-stream"}, content=_stream(usage)
             )
         return httpx.Response(
             200,
@@ -342,15 +441,15 @@ class _Upstream:
                 "model": "claude-sonnet-4-6",
                 "content": [{"type": "text", "text": "ok"}],
                 "stop_reason": "end_turn",
-                "usage": _USAGE,
+                "usage": usage,
             },
         )
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_rejected_turn_does_not_shorten_a_live_one_hour_prefix(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
+def _one_hour_then_five_minutes(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, middle_max_tokens: int
+) -> tuple[list[int], list[tuple[float | None, bool]]]:
+    """1h write, a 5m turn, ten idle minutes, a 1h turn: statuses and liveness checks."""
     import httpx
 
     from headroom.transforms import cold_prefix
@@ -375,10 +474,10 @@ def test_a_rejected_turn_does_not_shorten_a_live_one_hour_prefix(
         proxy.http_client_h1 = None
 
         history = [{"role": "user", "content": "hello"}]
-        statuses = []
-        for marker, max_tokens in (("1h", 16), ("5m", 999999), ("1h", 16)):
+        statuses: list[int] = []
+        for marker, max_tokens in (("1h", 16), ("5m", middle_max_tokens), ("1h", 16)):
             if len(statuses) == 2:
-                # Ten minutes pass after the rejected turn.
+                # Ten minutes pass after the five-minute turn.
                 for tracker in proxy.session_tracker_store._trackers.values():
                     tracker._last_activity -= 600
             response = client.post(
@@ -400,7 +499,24 @@ def test_a_rejected_turn_does_not_shorten_a_live_one_hour_prefix(
                     {"role": "assistant", "content": "ok"},
                     {"role": "user", "content": "again"},
                 ]
+    return statuses, checked
 
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_rejected_turn_does_not_shorten_a_live_one_hour_prefix(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    statuses, checked = _one_hour_then_five_minutes(monkeypatch, stream, 999999)
     assert statuses == [200, 400, 200]
     # Liveness after the rejected turn runs on the one-hour write it never replaced.
+    assert checked[-1] == (3600, False)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_five_minute_read_does_not_shorten_a_live_one_hour_prefix(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    statuses, checked = _one_hour_then_five_minutes(monkeypatch, stream, 17)
+    assert statuses == [200, 200, 200]
+    # The read restarted the one-hour entry; it wrote nothing on five minutes.
     assert checked[-1] == (3600, False)

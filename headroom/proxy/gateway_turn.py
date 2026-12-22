@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from headroom.cache.memory_budget import approx_bytes, budget_bytes
+from headroom.cache.prefix_tracker import _requested_cache_ttl
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
@@ -679,6 +680,9 @@ class PendingTurn:
     # The exact steering block output shaping placed on this OpenAI chat body;
     # a chat re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
+    # The tracker and cache TTL the request half fetched, so the response half
+    # (another request, another context) records this turn's TTL.
+    requested_cache_ttl: tuple[Any, int | None] | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -1673,6 +1677,7 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        requested_cache_ttl=_requested_cache_ttl.get(),
     )
     registry.register(turn)
     return turn
@@ -1723,6 +1728,8 @@ async def apply_session_usage(
         if lock is not None and not lock.acquire(timeout=_SESSION_TURN_LOCK_TIMEOUT_SECONDS):
             raise TimeoutError(f"session turn lock busy for {turn.session_id!r}")
         try:
+            # Runs in a copied context, so the set stays with this call.
+            _requested_cache_ttl.set(turn.requested_cache_ttl)
             last_returned = tracker.get_last_forwarded_messages()
             if not last_returned:
                 return None
