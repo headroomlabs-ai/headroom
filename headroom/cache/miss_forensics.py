@@ -38,6 +38,7 @@ from datetime import datetime
 from typing import Any
 
 from headroom.cache.prefix_tracker import _canonicalize_for_prefix_compare, segment_fingerprint
+from headroom.paths import retains_content
 
 #: Every value ``MissCause.cause`` can take; metric labels outside it are
 #: clamped to ``unknown`` (see :func:`metric_cause`).
@@ -339,6 +340,8 @@ def _cache_control_ttl(holder: Any) -> str | None:
 
 def _system_text_digests(text: str) -> tuple[str, str]:
     """``(hash, hash of the stabilized text)`` of a system block, memoised."""
+    if not retains_content():
+        return _text_hash(text), _text_hash(stabilize_volatile_text(text))
     with _MEMO_LOCK:
         hit = _SYSTEM_MEMO.get(text)
         if hit is not None:
@@ -387,6 +390,8 @@ def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
     """
     if not isinstance(tools, list):
         return ()
+    if not retains_content():
+        return _digest_tools_uncached(tools)
     key = tuple(
         t.get("name") if isinstance(t, dict) and isinstance(t.get("name"), str) else None
         for t in tools
@@ -881,9 +886,10 @@ def _diff_raw_messages(prev: list[Any], cur: list[Any]) -> tuple[str, str] | Non
     if len(cur) < len(prev):
         return "history_shortened", f"msgs:{len(prev)}->{len(cur)}"
     for index, (p, c) in enumerate(zip(prev, cur, strict=False)):
-        if p is c or p == c:
+        if p is c or (p == c and _same_types(p, c)):
             continue
-        if _canonicalize_for_prefix_compare(p) == _canonicalize_for_prefix_compare(c):
+        cp, cc = _canonicalize_for_prefix_compare(p), _canonicalize_for_prefix_compare(c)
+        if cp == cc and _same_types(cp, cc):
             continue
         found = _diff_message_pair(index, _digest_message(p), _digest_message(c))
         if found is not None:

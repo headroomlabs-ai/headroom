@@ -572,6 +572,28 @@ class TestDiagnoseInputs:
         # Only msg[2] of each list was digested.
         assert 0 < digested <= 2 * (len(cur_messages[2]["content"]) + 1)
 
+    @pytest.mark.parametrize(("before", "after"), [(1, True), (1, 1.0), (0, False)])
+    def test_raw_messages_see_a_type_only_change(self, before, after):
+        """``1 == True`` in Python, but the provider's cache key sees ``1`` and ``true``."""
+
+        def history(value):
+            messages = _body()["messages"]
+            messages[1]["content"].append(
+                {"type": "tool_use", "id": "t1", "name": "Set", "input": {"enabled": value}}
+            )
+            return messages
+
+        prev, cur = history(before), history(after)
+        cause = diagnose(None, None, previous_messages=prev, current_messages=cur)
+        assert cause.cause == "message_rewritten"
+        assert (
+            cause.detail
+            == diagnose(
+                RequestKeyFingerprint(messages=digest_messages(prev)),
+                RequestKeyFingerprint(messages=digest_messages(cur)),
+            ).detail
+        )
+
     def test_unkeyed_previous_skips_non_message_segments(self):
         # A tracker restored without a fingerprint cannot blame the tools.
         prev = RequestKeyFingerprint(messages=digest_messages(_body()["messages"]))
@@ -1185,6 +1207,21 @@ class TestRepeatedSegmentsAreNotRehashed:
         changed = RequestKeyFingerprint.from_request(body(minimum))
         assert changed.tools == mf._digest_tools_uncached(body(minimum)["tools"])
         assert diagnose(first, changed).cause == "tool_schema_changed"
+
+    def test_nothing_is_memoised_when_state_is_none(self, monkeypatch: pytest.MonkeyPatch):
+        """HEADROOM_STATE=none keeps no system or tool text past the request."""
+        import headroom.cache.miss_forensics as mf
+
+        canary = "memo canary 7f3a91"
+        body = _body()
+        body["system"][0]["text"] = f"Workspace rules {canary}"
+        body["tools"][0]["description"] = f"Read files {canary}"
+        monkeypatch.setenv("HEADROOM_STATE", "none")
+        first = RequestKeyFingerprint.from_request(copy.deepcopy(body))
+        again = RequestKeyFingerprint.from_request(copy.deepcopy(body))
+        assert canary not in repr(list(mf._SYSTEM_MEMO)) + repr(list(mf._TOOLS_MEMO.values()))
+        monkeypatch.delenv("HEADROOM_STATE")
+        assert first == again == RequestKeyFingerprint.from_request(copy.deepcopy(body))
 
 
 class TestFingerprintMemory:
