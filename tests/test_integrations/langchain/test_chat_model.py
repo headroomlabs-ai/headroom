@@ -674,6 +674,32 @@ class TestIntegrationWithRealHeadroom:
         assert "FATAL disk full" in result[-1].content
         assert result[-1] == messages[-1].model_copy(update={"content": result[-1].content})
 
+    @pytest.mark.parametrize("entry_point", ["chat_model", "runnable", "optimize_messages"])
+    @pytest.mark.parametrize("role", ["developer", "system"])
+    def test_chat_message_instructions_are_not_compressed(self, mock_chat_model, entry_point, role):
+        """Explicit instruction roles stay verbatim while a tool result still shrinks."""
+        from headroom.integrations import HeadroomChatModel, HeadroomRunnable, optimize_messages
+
+        log = "\n".join(f"INFO step {i} ok" for i in range(1500)) + "\nFATAL disk full"
+        messages = [
+            ChatMessage(role=role, content=f"Compare with this failed run:\n{log}"),
+            HumanMessage(content="What failed?"),
+            AIMessage(content="", tool_calls=[{"id": "call_1", "name": "logs", "args": {}}]),
+            ToolMessage(content=log, tool_call_id="call_1"),
+        ]
+
+        if entry_point == "chat_model":
+            HeadroomChatModel(mock_chat_model)._generate(messages)
+            result = mock_chat_model._generate.call_args.args[0]
+        elif entry_point == "runnable":
+            result = HeadroomRunnable().as_runnable().invoke(messages)
+        else:
+            result, _ = optimize_messages(messages)
+
+        assert result[:-1] == messages[:-1]
+        assert len(result[-1].content) < len(log)
+        assert "FATAL disk full" in result[-1].content
+
     def test_real_optimization_pipeline(self, sample_messages):
         """Test with real Headroom client (no API calls)."""
         from headroom.integrations import optimize_messages

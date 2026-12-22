@@ -43,6 +43,7 @@ try:
     from langchain_core.messages import (
         AIMessage,
         BaseMessage,
+        ChatMessage,
         HumanMessage,
         SystemMessage,
         ToolMessage,
@@ -264,6 +265,10 @@ class HeadroomChatModel(BaseChatModel):
                         "content": msg.content,
                     }
                 )
+            elif isinstance(msg, ChatMessage):
+                # Its type is always "chat"; the router needs the real role to
+                # protect developer and system instructions.
+                result.append({"role": msg.role, "content": msg.content})
             else:
                 # Generic fallback
                 result.append(
