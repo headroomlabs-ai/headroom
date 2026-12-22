@@ -7364,8 +7364,14 @@ def _proxy_config_from_env() -> ProxyConfig:
                 from headroom.rollout import RolloutSnapshot
 
                 values["rollout"] = RolloutSnapshot.from_internal_dict(rollout_value)
-            if "profile_seeded_env_keys" in values:
-                values["profile_seeded_env_keys"] = frozenset(values["profile_seeded_env_keys"])
+            # _json_ready serializes sets as arrays. Restore the field types
+            # before the worker merges tool names with the router's defaults.
+            for key in ("profile_seeded_env_keys", "protect_tool_results"):
+                if key in values:
+                    values[key] = frozenset(values[key])
+            for key in ("exclude_tools", "compressors"):
+                if values.get(key) is not None:
+                    values[key] = set(values[key])
             return ProxyConfig(**values)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             logger.warning(
