@@ -2953,6 +2953,14 @@ def test_unwrap_codex_keeps_user_hooks_that_mention_the_marker(
         ("echo init hook ensure --marker headroom-init-codex", False),
         ("headroom init hook ensure --marker headroom-init-codex && my-tool", False),
         ("my-tool; headroom init hook ensure --marker headroom-init-codex", False),
+        # A user's own wrapper around the same arguments.
+        (
+            "python_audit -P -m headroom.cli init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            False,
+        ),
+        ("python3.audit -m headroom.cli init hook ensure --marker headroom-init-codex", False),
+        ("headroom-audit init hook ensure --marker headroom-init-codex", False),
         ("echo 'unbalanced init hook ensure --marker headroom-init-codex", False),
         ("", False),
     ],
@@ -2971,6 +2979,8 @@ def test_is_codex_init_hook_command(command: str, expected: bool) -> None:
         ["/usr/bin/python3.13td", "-P", "-m", "headroom.cli"],
         ["C:/Python313/python3.13t.exe", "-P", "-m", "headroom.cli"],
         ["C:/Python313/pythonw.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/pythonw3.13t.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/python_d.exe", "-P", "-m", "headroom.cli"],
     ],
 )
 def test_is_codex_init_hook_command_matches_what_init_writes(

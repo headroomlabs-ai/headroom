@@ -2177,8 +2177,9 @@ def _is_codex_init_hook_command(command: str) -> bool:
             continue
         program = re.split(r"[\\/]", words[0])[-1].lower()
         args = words[1:]
-        # Any suffix: python3.12, pythonw.exe, free-threaded python3.13t, ...
-        if re.fullmatch(r"(?:python|pypy)[\w.]*", program):
+        # Real interpreter names only (version, GUI `w`, free-threaded `t`, debug
+        # `d`/`_d`), so a user's own `python_audit` wrapper does not match.
+        if re.fullmatch(r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program):
             if args[:1] == ["-P"]:
                 args = args[1:]
             if args[:2] != ["-m", "headroom.cli"]:
