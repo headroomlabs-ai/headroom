@@ -252,3 +252,49 @@ def test_the_founding_session_still_honours_an_explicit_previous(settings: Path)
         s.exit(1001, "https://existing-gateway.example.com/v1", settings)
 
     assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://existing-gateway.example.com/v1"
+
+
+def test_two_port_handoff_keeps_url_and_marker_in_sync_for_dead_proxy_recovery(
+    settings: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}}),
+        encoding="utf-8",
+    )
+    with _Sessions(1001, 1002) as s:
+        s.launch(1001, "http://127.0.0.1:9200", settings, port=9200)
+        b = s.launch(1002, "http://127.0.0.1:9300", settings, port=9300)
+        assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9300"
+
+        s.exit(1002, b, settings)
+
+        assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9200"
+        marker = W._read_wrap_marker(settings)
+        assert marker is not None and marker["pid"] == 1001 and marker["port"] == 9200
+        s.crash(1001)
+
+    monkeypatch.setattr(W, "_check_proxy", lambda _port: False)
+    monkeypatch.setattr(W.time, "sleep", lambda _seconds: None)
+    restored = W._check_and_clear_dead_wrap_marker(settings, key="ANTHROPIC_BASE_URL")
+
+    assert restored == "https://gateway.example"
+    assert _env(settings) == {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}
+    assert not W._wrap_marker_path(settings).exists()
+
+
+def test_two_port_handoff_preserves_manual_settings_edit(settings: Path) -> None:
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "KEEP": "1"}}),
+        encoding="utf-8",
+    )
+    with _Sessions(1001, 1002) as s:
+        s.launch(1001, "http://127.0.0.1:9200", settings, port=9200)
+        b = s.launch(1002, "http://127.0.0.1:9300", settings, port=9300)
+        settings.write_text(
+            json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://manual.example", "KEEP": "1"}}),
+            encoding="utf-8",
+        )
+
+        s.exit(1002, b, settings)
+
+        assert _env(settings)["ANTHROPIC_BASE_URL"] == "https://manual.example"
