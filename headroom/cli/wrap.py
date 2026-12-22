@@ -30,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -2156,11 +2157,42 @@ def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
 
 
 def _is_codex_init_hook_command(command: str) -> bool:
-    """True for the hook command ``headroom init codex`` writes."""
+    """True for the hook command ``headroom init codex`` writes.
+
+    The whole command must be that invocation: a Headroom launcher followed by
+    exactly init's arguments. A user command that quotes, prints or chains it
+    does not match.
+    """
     from headroom.cli.init import _CODEX_HOOK_MARKER
 
-    marker_arg = r"""(?:^|\s)--marker\s+(["']?)""" + re.escape(_CODEX_HOOK_MARKER) + r"\1(?:\s|$)"
-    return "init hook ensure" in command and re.search(marker_arg, command) is not None
+    # init quotes with shlex.join on POSIX and list2cmdline on Windows, where
+    # backslashes and apostrophes are ordinary characters.
+    splits = [[quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]]
+    try:
+        splits.append(shlex.split(command))
+    except ValueError:
+        pass  # unbalanced quotes: not a POSIX command line
+    for words in splits:
+        if not words:
+            continue
+        program = re.split(r"[\\/]", words[0])[-1].lower()
+        args = words[1:]
+        if re.fullmatch(r"(?:python|pypy)[\d.]*w?(?:\.exe)?", program):
+            if args[:1] == ["-P"]:
+                args = args[1:]
+            if args[:2] != ["-m", "headroom.cli"]:
+                continue
+            args = args[2:]
+        elif not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
+            continue
+        if args[:3] != ["init", "hook", "ensure"]:
+            continue
+        args = args[3:]
+        if args[:1] == ["--profile"]:
+            args = args[2:]
+        if args == ["--marker", _CODEX_HOOK_MARKER]:
+            return True
+    return False
 
 
 def _hooks_file_has_hooks(hooks_path: Path) -> bool:

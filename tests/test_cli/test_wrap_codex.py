@@ -2920,10 +2920,95 @@ def test_unwrap_codex_keeps_user_hooks_that_mention_the_marker(
         ("headroom init hook ensure --marker headroom-init-claude", False),
         ("my-tool --marker headroom-init-codex", False),
         ("/usr/local/bin/headroom-init-codex-cleanup", False),
+        # Every launcher and quoting style init has written.
+        (
+            "/opt/my\\ apps/headroom init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        (
+            "'/opt/my apps/headroom' init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        (
+            r"C:\Users\O'Brien\Scripts\headroom.EXE init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        (
+            r'"C:\Program Files\py\python.exe" -m headroom.cli init hook ensure'
+            " --profile init-user --marker headroom-init-codex",
+            True,
+        ),
+        (
+            "/usr/bin/python3.12 -P -m headroom.cli init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        # The invocation quoted, passed as arguments, or part of a longer command.
+        ('echo "init hook ensure --marker headroom-init-codex was invoked"', False),
+        ('echo "headroom init hook ensure --marker headroom-init-codex"', False),
+        ("echo headroom init hook ensure --marker headroom-init-codex", False),
+        ("echo init hook ensure --marker headroom-init-codex", False),
+        ("headroom init hook ensure --marker headroom-init-codex && my-tool", False),
+        ("my-tool; headroom init hook ensure --marker headroom-init-codex", False),
+        ("echo 'unbalanced init hook ensure --marker headroom-init-codex", False),
+        ("", False),
     ],
 )
 def test_is_codex_init_hook_command(command: str, expected: bool) -> None:
     assert wrap_mod._is_codex_init_hook_command(command) is expected
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [["/opt/my apps/bin/headroom"], ["/opt/my apps/bin/python3", "-P", "-m", "headroom.cli"]],
+)
+def test_is_codex_init_hook_command_matches_what_init_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher: list[str]
+) -> None:
+    from headroom.cli import init as init_cli
+
+    monkeypatch.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
+    hooks_file = tmp_path / "hooks.json"
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert not hooks_file.exists()
+
+
+def test_unwrap_codex_keeps_user_hook_that_echoes_the_managed_command(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A user hook that prints init's command next to the real init hook stays."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    user_hook = {
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": 'echo "init hook ensure --marker headroom-init-codex was invoked"',
+            }
+        ],
+    }
+    _codex_init(config_file, hooks_file)
+    # Added after init: init's own dedupe would otherwise drop it first.
+    payload = json.loads(hooks_file.read_text(encoding="utf-8"))
+    payload["hooks"]["PreToolUse"].append(user_hook)
+    hooks_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"PreToolUse": [user_hook]}
+    }
+    # The user's hook still needs Codex hooks switched on.
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert cleaned["features"]["hooks"] is True
 
 
 def test_unwrap_codex_after_init_then_wrap_removes_init_routing(
