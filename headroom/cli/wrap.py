@@ -38,6 +38,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, MutableMapping
@@ -521,15 +522,55 @@ def _apply_1m_to_claude_args(args: tuple[str, ...]) -> tuple[tuple[str, ...], st
     return tuple(out), None
 
 
-def _merge_route_into_claude_settings_value(value: str, *, route_key: str, route_url: str) -> str:
-    """Merge *route_key* into a pass-through ``--settings`` value, as JSON text."""
+def _write_claude_session_settings_file(payload: dict[str, Any]) -> Path:
+    """Write merged pass-through settings to an owner-only temporary file.
+
+    A file-backed ``--settings`` must stay a path on the command line: inlining
+    its JSON would publish any API keys or tokens it holds in process arguments.
+    """
+    fd, name = tempfile.mkstemp(prefix="headroom-claude-settings-", suffix=".json")
+    path = Path(name)
+    handle: Any = None
+    try:
+        os.chmod(path, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with handle:
+            json.dump(payload, handle)
+    except BaseException:
+        if handle is not None:
+            handle.close()
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _merge_route_into_claude_settings_value(
+    value: str, *, route_key: str, route_url: str, temp_files: list[Path]
+) -> str:
+    """Merge *route_key* into a pass-through ``--settings`` value.
+
+    Inline JSON stays inline. A settings file is copied to an owner-only temp
+    file with the route merged in, so file-held credentials never become
+    process arguments.
+    """
     raw = value.strip()
     text: str | None = raw if raw.startswith("{") else None
+    file_backed = False
     if text is None:
         try:
             path = Path(raw).expanduser()
             if path.is_file():
                 text = _read_text(path)
+                file_backed = True
         except OSError as exc:
             raise click.ClickException(
                 f"could not read pass-through --settings {value!r} ({exc}); fix or remove it "
@@ -557,6 +598,10 @@ def _merge_route_into_claude_settings_value(value: str, *, route_key: str, route
     env_map = dict(env) if isinstance(env, dict) else {}
     env_map[route_key] = route_url
     payload["env"] = env_map
+    if file_backed:
+        temp_path = _write_claude_session_settings_file(payload)
+        temp_files.append(temp_path)
+        return str(temp_path)
     return json.dumps(payload)
 
 
@@ -567,13 +612,15 @@ def _claude_session_route_args(
     route_url: str,
     managed_env: Mapping[str, object],
     managed_source: str,
+    temp_files: list[Path],
 ) -> tuple[str, ...]:
     """Session-scoped ``--settings`` override routing Claude Code through Headroom.
 
     Used when project-local settings could not be persisted: shell env alone is
     outranked by Claude's settings files. Managed settings outrank ``--settings``,
     so a conflicting managed route is an actionable error; a pass-through
-    ``--settings`` value is merged with instead of duplicated.
+    ``--settings`` value is merged with instead of duplicated. Arguments after
+    Claude's own ``--`` separator are literal prompts, not options.
     """
     if route_key in managed_env and str(managed_env.get(route_key) or "").strip() != route_url:
         raise click.ClickException(
@@ -584,6 +631,8 @@ def _claude_session_route_args(
     args = list(claude_args)
     replaced = False
     for index, arg in enumerate(args):
+        if arg == "--":
+            break
         if arg == "--settings":
             if index + 1 >= len(args):
                 raise click.ClickException(
@@ -591,12 +640,15 @@ def _claude_session_route_args(
                     "wrap can route this session."
                 )
             args[index + 1] = _merge_route_into_claude_settings_value(
-                args[index + 1], route_key=route_key, route_url=route_url
+                args[index + 1], route_key=route_key, route_url=route_url, temp_files=temp_files
             )
             replaced = True
         elif arg.startswith("--settings="):
             args[index] = "--settings=" + _merge_route_into_claude_settings_value(
-                arg.split("=", 1)[1], route_key=route_key, route_url=route_url
+                arg.split("=", 1)[1],
+                route_key=route_key,
+                route_url=route_url,
+                temp_files=temp_files,
             )
             replaced = True
     if replaced:
@@ -2296,6 +2348,7 @@ def _claim_wrap_key(
     current_value: str | None,
     *,
     port: int | None = None,
+    applied: str | None = None,
 ) -> bool:
     """Register this process as an owner of *key*, recording the true original.
 
@@ -2314,7 +2367,12 @@ def _claim_wrap_key(
     me["inherited"] = inherited
     live = [h for h in live if h.get("pid") != me["pid"]]
     live.append(me)
-    owners[key] = {"original": original, "holders": live}
+    new_entry: dict[str, Any] = {"original": original, "holders": live}
+    if applied is not None:
+        # The value this wrap wrote, so a later unwrap can tell its own crashed
+        # override apart from a value the user changed by hand.
+        new_entry["applied"] = applied
+    owners[key] = new_entry
     return _write_wrap_owners(settings_path, owners)
 
 
@@ -2373,7 +2431,10 @@ def _release_wrap_key(
     )
     trust_caller = mine is not None and not mine.get("inherited")
     if remaining and not force:
-        owners[key] = {"original": original, "holders": remaining}
+        new_entry: dict[str, Any] = {"original": original, "holders": remaining}
+        if "applied" in entry:
+            new_entry["applied"] = entry["applied"]
+        owners[key] = new_entry
         _write_wrap_owners(settings_path, owners)
         return _KeyRelease(False, original, trust_caller, remaining[0], True)
     owners.pop(key, None)
@@ -3024,7 +3085,7 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
         env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
         raw_previous = env_map.get(_TOOL_SEARCH_ENV)
         previous = raw_previous if isinstance(raw_previous, str) else None
-        _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous)
+        _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous, applied=value)
         env_map[_TOOL_SEARCH_ENV] = value
         payload["env"] = env_map
         _write_text(path, json.dumps(payload, indent=2) + "\n")
@@ -3040,6 +3101,46 @@ def _restore_claude_wrap_tool_search(
         settings_path=settings_path,
         _key_override=_TOOL_SEARCH_ENV,
     )
+
+
+def _recover_claude_wrap_tool_search(settings_path: Path) -> bool:
+    """Undo a crashed wrap session's tool-search override before unwrap.
+
+    Only restores when the signed owners record names the value this wrap wrote
+    and settings still hold exactly that value; a later user edit is left alone.
+    The stale ownership entry is dropped either way.
+    """
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
+    with _wrap_settings_lock(settings_path):
+        entry = _read_wrap_owners(settings_path).get(_TOOL_SEARCH_ENV)
+        if not isinstance(entry, dict):
+            return False
+        applied = entry.get("applied")
+        original = entry.get("original")
+        if not isinstance(applied, str):
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        try:
+            payload = json.loads(_read_text(settings_path))
+        except (OSError, json.JSONDecodeError):
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        env_map = payload.get("env") if isinstance(payload, dict) else None
+        if not isinstance(env_map, dict) or env_map.get(_TOOL_SEARCH_ENV) != applied:
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        if isinstance(original, str):
+            env_map[_TOOL_SEARCH_ENV] = original
+        else:
+            env_map.pop(_TOOL_SEARCH_ENV, None)
+        if env_map:
+            payload["env"] = env_map
+        else:
+            payload.pop("env", None)
+        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+        return True
 
 
 def _restore_claude_wrap_base_url(
@@ -7440,6 +7541,7 @@ def claude(
     _saved_base_url: list[str | None] = [None]  # previous settings.json value for restore
     _tool_search_not_written = object()
     _saved_tool_search: list[object | str | None] = [_tool_search_not_written]
+    _session_settings_files: list[Path] = []
     _settings_foundry: list[bool] = [False]
     _wrote_project_settings: list[bool] = [False]
     port_holder: list[int] = [port]
@@ -7823,6 +7925,7 @@ def claude(
                 route_url=(_foundry_proxy_url(proxy_url) if _settings_foundry[0] else proxy_url),
                 managed_env=_claude_managed_settings_env(_claude_managed_settings_path()),
                 managed_source=str(_claude_managed_settings_path()),
+                temp_files=_session_settings_files,
             )
 
         # Per-project savings attribution: tag every request with the launch
@@ -7906,6 +8009,11 @@ def claude(
                 vertex_mode=_settings_vertex[0],
                 settings_path=_wrap_settings_path,
             )
+        for _temp_settings in _session_settings_files:
+            try:
+                _temp_settings.unlink(missing_ok=True)
+            except OSError:
+                pass
         cleanup()
 
 
@@ -8032,6 +8140,7 @@ def unwrap_claude(
                     )
     # Restore transient wrap state before stripping local init config, so the
     # owners record's original init URL is removed instead of left behind.
+    _recover_claude_wrap_tool_search(_unwrap_settings_path)
     if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
         click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
     if _managed_local_route is not None and _remove_claude_project_init_config(

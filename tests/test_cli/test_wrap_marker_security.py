@@ -1206,3 +1206,191 @@ def test_unwrap_claude_ignores_same_port_manifest_from_another_project(
 
     assert result.exit_code == 0, result.output
     assert json.loads(settings.read_text(encoding="utf-8")) == original
+
+
+# --- session fallback: literal prompts and file-held credentials ----------
+
+
+def test_claude_session_route_args_ignores_settings_after_double_dash(
+    tmp_path: Path,
+) -> None:
+    temp_files: list[Path] = []
+    args = wrap_cli._claude_session_route_args(
+        ("--", "--settings", "literal prompt"),
+        route_key="ANTHROPIC_BASE_URL",
+        route_url="http://127.0.0.1:8787",
+        managed_env={},
+        managed_source=str(tmp_path / "managed.json"),
+        temp_files=temp_files,
+    )
+
+    assert args[:2] == (
+        "--settings",
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}),
+    )
+    assert args[2:] == ("--", "--settings", "literal prompt")
+    assert temp_files == []
+
+
+def test_wrap_claude_fallback_keeps_file_settings_out_of_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    _write_json(
+        settings,
+        {"env": {"ANTHROPIC_BASE_URL": "https://custom.gateway.example", "KEEP": "1"}},
+    )
+    pass_through = tmp_path / "pass-settings.json"
+    _write_json(
+        pass_through,
+        {"model": "opus", "env": {"ANTHROPIC_API_KEY": "sk-secret-value", "KEEP": "1"}},
+    )
+    not_a_dir = tmp_path / "workspace-file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(not_a_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(repo)
+    seen: list[tuple[list[str], dict[str, object], int | None]] = []
+
+    def fake_run(cmd: list[str], *args: object, **kwargs: object) -> SimpleNamespace:
+        path = Path(cmd[cmd.index("--settings") + 1])
+        seen.append(
+            (
+                list(cmd),
+                json.loads(path.read_text(encoding="utf-8")),
+                stat.S_IMODE(path.stat().st_mode) if sys.platform != "win32" else None,
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    with (
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
+        mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
+        mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
+        mock.patch("headroom.cli.wrap.detect_claude_code_version", return_value=None),
+        mock.patch("headroom.cli.wrap._print_telemetry_notice", lambda: None),
+        mock.patch("headroom.cli.wrap.subprocess.run", side_effect=fake_run),
+    ):
+        result = CliRunner().invoke(
+            main,
+            [
+                "wrap",
+                "claude",
+                "--no-mcp",
+                "--no-tokensave",
+                "--no-serena",
+                "--project-settings",
+                "--",
+                "--settings",
+                str(pass_through),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1
+    cmd, payload, mode = seen[0]
+    assert "sk-secret-value" not in " ".join(cmd)
+    assert payload == {
+        "model": "opus",
+        "env": {
+            "ANTHROPIC_API_KEY": "sk-secret-value",
+            "KEEP": "1",
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+        },
+    }
+    assert mode in (None, 0o600)
+    assert not Path(cmd[cmd.index("--settings") + 1]).exists()
+
+
+# --- unwrap recovers a crashed wrap session's tool-search override --------
+
+
+def test_unwrap_claude_recovers_crashed_wrap_tool_search_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    default = _env(settings)["ENABLE_TOOL_SEARCH"]
+    override = "auto" if default != "auto" else "false"
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["KEEP"] = "1"
+    settings.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == override  # session crashed: no restore
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    final = json.loads(settings.read_text(encoding="utf-8"))
+    assert final.get("env") == {"KEEP": "1"}
+    assert not wrap_cli._payload_has_claude_init_hook(final)
+
+
+def test_unwrap_claude_recovers_crashed_tool_search_to_existing_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    _write_json(settings, {"env": {"ENABLE_TOOL_SEARCH": "false"}})
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "false"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    wrap_cli._write_claude_wrap_tool_search("true", settings_path=settings)
+    assert _env(settings)["ENABLE_TOOL_SEARCH"] == "true"
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    final = json.loads(settings.read_text(encoding="utf-8"))
+    assert final.get("env") == {"ENABLE_TOOL_SEARCH": "false"}
+
+
+def test_unwrap_claude_leaves_later_tool_search_edit_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    init_cli._ensure_claude_hooks(settings, "init-local-demo", 9200)
+    default = _env(settings)["ENABLE_TOOL_SEARCH"]
+    override = "auto" if default != "auto" else "false"
+    user_value = "false" if override != "false" and default != "false" else "auto"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    wrap_cli._write_claude_wrap_tool_search(override, settings_path=settings)
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["ENABLE_TOOL_SEARCH"] = user_value
+    settings.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    final = json.loads(settings.read_text(encoding="utf-8"))
+    assert final.get("env", {}).get("ENABLE_TOOL_SEARCH") == user_value
+    assert wrap_cli._TOOL_SEARCH_ENV not in wrap_cli._read_wrap_owners(settings)
