@@ -2177,16 +2177,19 @@ def _is_codex_init_hook_command(command: str) -> bool:
             continue
         program = re.split(r"[\\/]", words[0])[-1].lower()
         args = words[1:]
-        # Real interpreter names only (version, GUI `w`, free-threaded `t`, debug
-        # `d`/`_d`), so a user's own `python_audit` wrapper does not match.
-        if re.fullmatch(r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program):
+        if not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
+            # Real interpreter names only (version, GUI `w`, free-threaded `t`,
+            # debug `d`/`_d`), so a user's own `python_audit` wrapper does not
+            # match. An interpreter with any other name must be the one running.
+            if not re.fullmatch(
+                r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program
+            ) and words[0].replace("\\", "/") != sys.executable.replace("\\", "/"):
+                continue
             if args[:1] == ["-P"]:
                 args = args[1:]
             if args[:2] != ["-m", "headroom.cli"]:
                 continue
             args = args[2:]
-        elif not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
-            continue
         if args[:3] != ["init", "hook", "ensure"]:
             continue
         args = args[3:]

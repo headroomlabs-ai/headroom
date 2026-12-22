@@ -3104,6 +3104,28 @@ def test_is_codex_init_hook_command_matches_what_init_writes(
     assert not hooks_file.exists()
 
 
+@pytest.mark.parametrize(
+    "executable", ["/opt/local/bin/python3.12_local", "C:\\my apps\\python3.12_local.exe"]
+)
+def test_is_codex_init_hook_command_matches_a_renamed_running_interpreter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, executable: str
+) -> None:
+    """init falls back to `sys.executable`, whatever it is called. Only that exact
+    path matches; another program with an unusual name is the user's."""
+    from headroom.cli import init as init_cli
+
+    launcher = [executable, "-P", "-m", "headroom.cli"]
+    monkeypatch.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
+    hooks_file = tmp_path / "hooks.json"
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+
+    monkeypatch.setattr(sys, "executable", executable)
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert not hooks_file.exists()
+
+
 def test_unwrap_codex_keeps_user_hook_that_echoes_the_managed_command(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
