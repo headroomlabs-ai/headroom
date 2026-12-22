@@ -7774,8 +7774,17 @@ class ContentRouter(Transform):
                     idle_f = float(idle_seconds)
                 except (TypeError, ValueError):
                     idle_f = None
+                # The cached prefix decays on the TTL it was cached with (the
+                # previous turn's); new writes are priced at this request's.
+                # With caching off no older TTL applies.
+                alive_ttl = netcost_ttl
+                prev_ttl = (
+                    kwargs.get("previous_cache_ttl_seconds") if request_ttl is not None else None
+                )
+                if isinstance(prev_ttl, (int, float)) and math.isfinite(prev_ttl) and prev_ttl > 0:
+                    alive_ttl = float(prev_ttl)
                 if idle_f is not None and math.isfinite(idle_f) and idle_f >= 0.0:
-                    netcost_p_alive_override = max(0.0, 1.0 - idle_f / netcost_ttl)
+                    netcost_p_alive_override = max(0.0, 1.0 - idle_f / alive_ttl)
 
         # Tasks: list of (slot_index, content, context, bias, content_key,
         # enforce_reversibility, precomputed_detection). The detection is the one

@@ -1320,6 +1320,11 @@ class PrefixCacheTracker:
         self.provider = provider
         self.config = config or PrefixFreezeConfig()
         self._cache_ttl_seconds: int | None = None
+        # The provider TTL of the latest turn, and of the turn before the one
+        # being served (snapshotted at fetch). The cached prefix lives on the
+        # previous turn's clock: a read restarts the entry's own lifetime.
+        self._last_turn_cache_ttl_seconds: int | None = None
+        self._prev_cache_ttl_at_fetch: int | None = None
         self._cached_token_count: int = 0
         self._cached_message_count: int = 0
         self._turn_number: int = 0
@@ -1963,6 +1968,9 @@ class SessionTrackerStore:
             # Snapshot idle-since-last-response BEFORE bumping the access clock.
             tracker._idle_seconds_at_fetch = max(0.0, time.time() - tracker._last_activity)
             tracker._last_activity = time.time()
+            tracker._prev_cache_ttl_at_fetch = tracker._last_turn_cache_ttl_seconds
+            # None (caching off) is recorded too: that turn cached nothing.
+            tracker._last_turn_cache_ttl_seconds = cache_ttl_seconds
             self._enforce_budget(keep=session_id)
             return tracker
 
@@ -1970,6 +1978,7 @@ class SessionTrackerStore:
         tracker = PrefixCacheTracker(provider, self._default_config)
         tracker.observe_cache_ttl(cache_ttl_seconds)
         tracker._idle_seconds_at_fetch = 0.0
+        tracker._last_turn_cache_ttl_seconds = cache_ttl_seconds
         self._trackers[session_id] = tracker
         return tracker
 
@@ -2487,6 +2496,7 @@ class SessionTrackerStore:
             "provider": tracker.provider,
             "last_activity": tracker._last_activity,
             "cache_ttl": tracker._cache_ttl_seconds,
+            "last_turn_ttl": tracker._last_turn_cache_ttl_seconds,
             "state": state(tracker._turn_state()),
             "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
@@ -2541,6 +2551,9 @@ class SessionTrackerStore:
         tracker = PrefixCacheTracker(str(meta["provider"]), self._default_config)
         tracker._last_activity = float(meta["last_activity"])
         tracker.observe_cache_ttl(meta["cache_ttl"])
+        last_turn_ttl = meta.get("last_turn_ttl")  # absent in older state files
+        if isinstance(last_turn_ttl, int) and not isinstance(last_turn_ttl, bool):
+            tracker._last_turn_cache_ttl_seconds = last_turn_ttl
         # NaN or a future stamp would never expire.
         if tracker.is_expired or not tracker._last_activity <= now:
             return None

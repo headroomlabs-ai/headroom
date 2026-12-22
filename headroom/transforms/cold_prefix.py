@@ -85,37 +85,45 @@ def _anthropic_family(model: str) -> str | None:
     return None
 
 
-def _cache_control_ttls(messages: list[dict[str, Any]], system: Any) -> set[str]:
+def _cache_control_ttls(
+    messages: list[dict[str, Any]], system: Any, top_level_cache_control: Any = None
+) -> set[str]:
     """Collect explicit ``cache_control.ttl`` strings from a client request.
 
     Anthropic prompt caching: ``{"type":"ephemeral"}`` is the 5m default;
     ``{"type":"ephemeral","ttl":"1h"}`` (with the extended-cache-ttl beta) is 1h.
     We read whatever Claude Code actually sent — the authoritative TTL signal.
+    ``top_level_cache_control`` is the request body's own ``cache_control``
+    (automatic caching): Anthropic places that breakpoint on the last cacheable
+    block, so its TTL counts like any block-level marker.
     """
     ttls: set[str] = set()
 
-    def _scan_blocks(blocks: Any) -> None:
-        if not isinstance(blocks, list):
-            return
-        for b in blocks:
-            if isinstance(b, dict):
-                cc = b.get("cache_control")
-                if isinstance(cc, dict) and isinstance(cc.get("ttl"), str):
-                    ttls.add(cc["ttl"])
+    def _add(cache_control: Any) -> None:
+        if isinstance(cache_control, dict) and isinstance(cache_control.get("ttl"), str):
+            ttls.add(cache_control["ttl"])
 
+    def _scan_blocks(blocks: Any) -> None:
+        if isinstance(blocks, list):
+            for b in blocks:
+                if isinstance(b, dict):
+                    _add(b.get("cache_control"))
+
+    # First, so a malformed ``messages`` cannot lose it.
+    _add(top_level_cache_control)
     _scan_blocks(system)
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        cc = m.get("cache_control")
-        if isinstance(cc, dict) and isinstance(cc.get("ttl"), str):
-            ttls.add(cc["ttl"])
-        _scan_blocks(m.get("content"))
+    for m in messages if isinstance(messages, list) else ():
+        if isinstance(m, dict):
+            _add(m.get("cache_control"))
+            _scan_blocks(m.get("content"))
     return ttls
 
 
 def anthropic_cache_ttl_seconds(
-    model: str, messages: list[dict[str, Any]], system: Any = None
+    model: str,
+    messages: list[dict[str, Any]],
+    system: Any = None,
+    top_level_cache_control: Any = None,
 ) -> int | None:
     """The prompt-cache TTL Claude Code is actually using — not a guess.
 
@@ -132,7 +140,9 @@ def anthropic_cache_ttl_seconds(
     (it already reflects CC's env config + overage checks and needs no env
     sharing); the env vars are the OFF signal + a fallback. Reading a wrong TTL
     is exactly what would bust a warm cache, so this replaces the hardcoded 300s
-    guess for CC. Never raises.
+    guess for CC. Pass the body's top-level ``cache_control`` as
+    ``top_level_cache_control`` so automatic caching's TTL is read too; the
+    longest TTL among all markers wins. Never raises.
     """
     try:
         if _env_truthy("DISABLE_PROMPT_CACHING"):
@@ -140,7 +150,7 @@ def anthropic_cache_ttl_seconds(
         fam = _anthropic_family(model)
         if fam and _env_truthy(f"DISABLE_PROMPT_CACHING_{fam.upper()}"):
             return None
-        ttls = _cache_control_ttls(messages, system)
+        ttls = _cache_control_ttls(messages, system, top_level_cache_control)
         if "1h" in ttls:
             return 3600
         if "5m" in ttls:
@@ -155,6 +165,26 @@ def anthropic_cache_ttl_seconds(
         return 300
     except Exception:
         return 300  # safe default on any parse error
+
+
+def _positive_ttl(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 < value < float("inf") else None
+
+
+def previous_turn_cache_ttl(previous: object, current: int | None) -> int | None:
+    """TTL the cached prefix was written with, for judging whether it is alive.
+
+    A read restarts an entry's own lifetime, so liveness runs on the previous
+    turn's TTL; the current one stands in when that is unknown. With caching
+    off (``current`` is None) nothing is read, so no older TTL applies.
+    """
+    if current is None:
+        return None
+    if isinstance(previous, int) and _positive_ttl(previous) is not None:
+        return previous
+    return current
 
 
 def has_plaintext_reasoning(messages: list[dict[str, Any]]) -> bool:
