@@ -32,6 +32,7 @@ def _default_origin_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
     monkeypatch.delenv("HEADROOM_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("HEADROOM_PROXY_TOKEN", raising=False)
+    monkeypatch.delenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", raising=False)
 
 
 class _Capturing(httpx.AsyncBaseTransport):
@@ -213,7 +214,9 @@ def test_http_origin_scheme_must_match_request_scheme() -> None:
     assert transport.requests == []
 
 
-def test_allowlisted_origin_requires_matching_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_allowlisted_origin_is_granted_across_schemes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
     client, transport = _client()
 
@@ -223,14 +226,113 @@ def test_allowlisted_origin_requires_matching_scheme(monkeypatch: pytest.MonkeyP
         {"Origin": "https://dash.example", "Host": "dash.example"},
     )
 
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_implicit_same_origin_path_still_rejects_scheme_mismatch_for_remote_peer() -> None:
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {"Origin": "https://203.0.113.10:8787", "Host": "203.0.113.10:8787"},
+    )
+
     assert resp.status_code == 403
     assert transport.requests == []
 
 
-def test_effective_request_scheme_honors_loopback_proto_only() -> None:
+def test_settings_post_from_cross_scheme_allowlisted_origin_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
+    client, transport = _client(base_url="http://127.0.0.1:8787")
+
+    resp = client.post(
+        "/settings",
+        json={"values": {"target_ratio": 0.4}},
+        headers={"Origin": "https://dash.example", "Host": "127.0.0.1:8787"},
+    )
+
+    assert resp.status_code == 403, resp.text
+    assert transport.requests == []
+
+
+def test_trusted_gateway_peer_same_origin_https_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", "203.0.113.0/24")
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {
+            "Origin": "https://203.0.113.10:8787",
+            "Host": "203.0.113.10:8787",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("cidrs", [None, "198.51.100.0/24"])
+def test_untrusted_peer_forwarded_proto_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, cidrs: str | None
+) -> None:
+    if cidrs is None:
+        monkeypatch.delenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", cidrs)
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {
+            "Origin": "https://203.0.113.10:8787",
+            "Host": "203.0.113.10:8787",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+
+    assert resp.status_code == 403
+    assert transport.requests == []
+
+
+def test_trusted_gateway_peer_allowlisted_https_origin_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", "203.0.113.0/24")
+    monkeypatch.setenv("HEADROOM_WS_ORIGINS", "https://dash.example")
+    client, transport = _client(client_addr=NONLOCAL)
+
+    resp = _simple_post(
+        client,
+        "/v1/messages",
+        {
+            "Origin": "https://dash.example",
+            "Host": "dash.example",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(transport.requests) == 1
+
+
+def test_effective_request_scheme_honors_trusted_gateway_cidrs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
 
     from headroom.proxy.loopback_guard import effective_request_scheme
+
+    monkeypatch.setenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", "203.0.113.0/24")
 
     def _request(peer: str):
         return SimpleNamespace(
@@ -241,7 +343,8 @@ def test_effective_request_scheme_honors_loopback_proto_only() -> None:
         )
 
     assert effective_request_scheme(_request("127.0.0.1")) == "https"
-    assert effective_request_scheme(_request("203.0.113.9")) == "http"
+    assert effective_request_scheme(_request("203.0.113.9")) == "https"
+    assert effective_request_scheme(_request("198.51.100.9")) == "http"
 
 
 def test_cross_site_subresource_without_origin_is_refused() -> None:

@@ -94,6 +94,33 @@ def test_explicit_allowlist_permits_loopback_origin_on_another_port(
     assert resp.headers.get("access-control-allow-credentials") != "true"
 
 
+def test_explicit_allowlist_permits_cross_scheme_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "http://localhost:3000")
+    monkeypatch.delenv("HEADROOM_WS_ORIGINS", raising=False)
+    client = _make_client(base_url="https://testserver")
+
+    resp = _preflight(client, "http://localhost:3000")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_cors_listed_origin_matches_full_origin_regardless_of_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.proxy.server import _is_cors_listed_origin
+
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "http://localhost:3000, https://dash.example")
+    assert _is_cors_listed_origin("http://localhost:3000") is True
+    assert _is_cors_listed_origin("https://dash.example") is True
+    assert _is_cors_listed_origin("https://localhost:3000") is False
+    assert _is_cors_listed_origin("http://evil.example") is False
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "*")
+    assert _is_cors_listed_origin("http://localhost:3000") is False
+
+
 @pytest.mark.parametrize(
     "origin",
     [

@@ -642,14 +642,15 @@ pub(crate) async fn forward_http(
         .extensions()
         .get::<crate::inbound_auth::NonLocalCaller>()
         .is_some();
-    // A same-host TLS terminator connects over loopback; honor its
-    // X-Forwarded-Proto for a local browser-facing request. Remote peers get
-    // the plaintext scheme, not a client-supplied header.
-    let forwarded_proto = if client_addr.ip().to_canonical().is_loopback() {
-        crate::headers::local_forwarded_proto(req.headers())
-    } else {
-        "http"
-    };
+    // A same-host TLS terminator connects over loopback and an off-host one
+    // from a configured trusted gateway CIDR; honor their X-Forwarded-Proto
+    // for the browser-facing scheme. Any other remote peer gets plaintext
+    // `http`, not a client-supplied header.
+    let forwarded_proto = crate::headers::forwarded_proto_for_peer(
+        req.headers(),
+        client_addr.ip(),
+        &state.config.trusted_gateway_cidrs,
+    );
 
     // Build the outgoing headers off the incoming ones, then optionally drop
     // Host (rewrite_host=true => let reqwest set its own Host for the upstream).

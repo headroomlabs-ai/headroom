@@ -56,11 +56,11 @@ pub async fn ws_handler(
         .extensions()
         .get::<crate::inbound_auth::NonLocalCaller>()
         .is_some();
-    let forwarded_proto = if client_addr.ip().to_canonical().is_loopback() {
-        crate::headers::local_forwarded_proto(req.headers())
-    } else {
-        "http"
-    };
+    let forwarded_proto = crate::headers::forwarded_proto_for_peer(
+        req.headers(),
+        client_addr.ip(),
+        &state.config.trusted_gateway_cidrs,
+    );
     // Local browser requests relayed to the Python proxy keep the authority
     // the browser addressed so its same-origin WS check sees Origin == Host.
     let browser_host = if !non_local && state.config.python_upstream {

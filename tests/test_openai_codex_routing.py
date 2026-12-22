@@ -1017,6 +1017,12 @@ def test_websocket_origin_policy_can_be_pinned_with_env(monkeypatch):
         _is_allowed_websocket_origin({"origin": "https://dash.example.com"}, request_scheme="https")
         is True
     )
+    # An explicit allowlist entry is a full-origin grant, independent of the
+    # destination scheme.
+    assert (
+        _is_allowed_websocket_origin({"origin": "https://dash.example.com"}, request_scheme="http")
+        is True
+    )
     assert _is_allowed_websocket_origin({"origin": "http://localhost:3000"}) is False
 
 

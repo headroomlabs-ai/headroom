@@ -6,8 +6,13 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
 use common::{start_proxy_with, ProxyHandle};
+use headroom_proxy::{build_app, AppState, Config};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tower::util::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -98,6 +103,67 @@ async fn local_tls_terminator_scheme_and_loopback_host_are_relayed() {
         "https"
     );
     proxy.shutdown().await;
+}
+
+/// Send an HTTPS browser request from `peer` through the HTTP forwarder and
+/// return the `X-Forwarded-Proto` value the upstream received.
+async fn forwarded_proto_from_peer(peer: &str, trusted_gateway_cidrs: Option<&str>) -> String {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+        .mount(&upstream)
+        .await;
+    let mut config = Config::for_test(upstream.uri().parse().unwrap());
+    config.python_upstream = true;
+    if let Some(cidrs) = trusted_gateway_cidrs {
+        config.trusted_gateway_cidrs = cidrs.parse().unwrap();
+    }
+    let app = build_app(AppState::new(config).unwrap());
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("host", "dash.example")
+        .header("origin", "https://dash.example")
+        .header("x-forwarded-proto", "https")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-sonnet-4-6","max_tokens":8,"messages":[]}"#,
+        ))
+        .unwrap();
+    let addr: SocketAddr = peer.parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = upstream.received_requests().await.unwrap();
+    assert_eq!(seen.len(), 1);
+    seen[0]
+        .headers
+        .get("x-forwarded-proto")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn trusted_gateway_peer_https_scheme_is_relayed() {
+    assert_eq!(
+        forwarded_proto_from_peer("203.0.113.9:40000", Some("203.0.113.0/24")).await,
+        "https"
+    );
+}
+
+#[tokio::test]
+async fn untrusted_remote_peer_scheme_header_is_forced_to_http() {
+    assert_eq!(
+        forwarded_proto_from_peer("203.0.113.9:40000", Some("198.51.100.0/24")).await,
+        "http"
+    );
+    assert_eq!(
+        forwarded_proto_from_peer("203.0.113.9:40000", None).await,
+        "http"
+    );
 }
 
 /// Upstream that accepts one WebSocket handshake and reports its headers.

@@ -102,6 +102,7 @@ curl -si -H "X-Headroom-Proxy-Token: $HEADROOM_PROXY_TOKEN" \
 | --- | --- | --- | --- |
 | `--listen` | `HEADROOM_PROXY_LISTEN` | `127.0.0.1:8787` | bind address; a non-loopback address refuses to start without `HEADROOM_PROXY_TOKEN` unless `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` |
 | `--proxy-token` | `HEADROOM_PROXY_TOKEN` | (unset) | inbound token required from non-loopback peers (below); prefer the env var |
+| `--trusted-gateway-cidrs` | `HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS` | (empty) | comma-separated IPv4/IPv6 peer CIDRs whose `X-Forwarded-Proto` sets the browser-facing scheme on HTTP and WebSocket; loopback peers are always trusted |
 | `--metrics-require-loopback` | `HEADROOM_PROXY_METRICS_REQUIRE_LOOPBACK` | `false` | when set, `/metrics` is served only to loopback peers (403 otherwise); recommended on non-loopback binds |
 | `--upstream` | `HEADROOM_PROXY_UPSTREAM` | (required) | base URL the proxy forwards to |
 | `--upstream-timeout` |  | `600s` | end-to-end request timeout (long for streams) |

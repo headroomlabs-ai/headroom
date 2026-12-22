@@ -182,7 +182,6 @@ from headroom.proxy.loopback_guard import (
     is_ip_literal_host_header,
     is_loopback_host,
     is_loopback_host_header,
-    origin_http_scheme,
 )
 from headroom.proxy.malloc_trim import trim_periodically
 from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
@@ -950,10 +949,12 @@ from headroom.proxy.handlers.openai import (  # noqa: E402
 )
 
 
-def _is_cors_listed_origin(origin: str, *, request_scheme: str) -> bool:
-    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing)."""
-    if origin_http_scheme(origin) != request_scheme:
-        return False
+def _is_cors_listed_origin(origin: str) -> bool:
+    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing).
+
+    Explicit CORS entries are a full-origin grant independent of the
+    destination scheme.
+    """
     normalized = _normalize_origin(origin)
     if normalized is None:
         return False
@@ -1034,7 +1035,7 @@ def _is_refused_browser_request(request: Request) -> bool:
         request_scheme = effective_request_scheme(request)
         if _is_allowed_websocket_origin(
             dict(headers), request_scheme=request_scheme
-        ) or _is_cors_listed_origin(origin, request_scheme=request_scheme):
+        ) or _is_cors_listed_origin(origin):
             return False
         if not host_header or (local_peer and not is_loopback_host_header(host_header)):
             return True
