@@ -32,6 +32,22 @@ export interface OpenClawCompactResult {
 
 const OPENCLAW_PLUGIN_SDK_CORE = "openclaw/plugin-sdk/core";
 
+export interface OpenClawMemoryPromptParams {
+  availableTools: Set<string>;
+  citationsMode?: "auto" | "on" | "off";
+  agentSessionKey?: string;
+}
+
+/** Resolve the active memory plugin through the host, without bundling OpenClaw. */
+export async function buildMemorySystemPromptAddition(
+  params: OpenClawMemoryPromptParams,
+): Promise<string | undefined> {
+  const pluginSdk = (await import(OPENCLAW_PLUGIN_SDK_CORE).catch(() => undefined)) as {
+    buildMemorySystemPromptAddition?: (params: OpenClawMemoryPromptParams) => string | undefined;
+  } | undefined;
+  return pluginSdk?.buildMemorySystemPromptAddition?.(params);
+}
+
 /** Delegate compaction without bundling the optional OpenClaw peer dependency. */
 export async function delegateCompactionToRuntime(
   params: OpenClawCompactParams,
