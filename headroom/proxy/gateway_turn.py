@@ -68,6 +68,7 @@ from headroom.proxy.gateway_responses import (
     view_maps_back,
 )
 from headroom.proxy.gateway_shared_turns import (
+    AMBIGUOUS,
     CLAIMED,
     GRACE_SECONDS,
     TAKEN,
@@ -764,6 +765,9 @@ class PendingTurn:
     # A copy is in the shared store (usage-only turn, see gateway_shared_turns):
     # booking it means taking that copy first.
     shared: bool = False
+    # The shared write's reply was lost, so a copy may be in the shared store:
+    # booking it asks Redis first, but books when Redis cannot answer.
+    maybe_shared: bool = False
     # This replica claimed the shared record and must settle the claim once
     # the turn is booked (see ``SharedTurns.settle``).
     claimed: bool = False
@@ -1242,18 +1246,34 @@ def answers_tombstone(tombstone: dict[str, Any], round_no: int | None) -> bool:
 
 
 def dig_up_turn(
-    proxy: Any, turn_id: str, round_no: int | None
+    proxy: Any, turn_id: str, round_no: int | None, relay_id: str
 ) -> tuple[dict[str, Any] | None, bool]:
-    """``(tombstone, consumed)`` for a late relay naming ``round_no``. The
-    tombstone is taken only when the relay answers its round, in one step, so
-    a stale round leaves it and its deadline as they were for the right one."""
+    """``(tombstone, consumed)`` for late relay ``relay_id`` naming
+    ``round_no``. The tombstone is taken only when the relay answers its
+    round, in one step, so a stale round leaves it and its deadline as they
+    were for the right one. A shared one stays the relay's until
+    :func:`forget_dug_up_turn`, so the same relay asking again gets it back."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None:
-        tombstone, consumed = shared.dig_up(turn_id, round_no)
+        tombstone, consumed = shared.dig_up(turn_id, round_no, relay_id)
         if isinstance(tombstone, dict):
             return tombstone, consumed
     registry = getattr(proxy, "gateway_turns", None)
     return registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
+
+
+def forget_dug_up_turn(proxy: Any, turn_id: str, relay_id: str) -> None:
+    """Relay ``relay_id`` booked its late correction: nobody gets it again."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None:
+        shared.forget_dug_up(turn_id, relay_id)
+
+
+def relay_id_of(body: dict[str, Any]) -> str:
+    """A relay's id, the same each time the gateway sends the same relay: it
+    carries none, so it is derived from what the relay books."""
+    fields = {k: body.get(k) for k in ("turn_id", "round", "status", "usage")}
+    return json.dumps(fields, sort_keys=True, default=str)
 
 
 def _usage_correction(
@@ -2388,7 +2408,9 @@ def register_pending_turn(
             "client": client,
             "wire_shape": wire_shape,
         }
-        turn.shared = shared.put(turn_id, record, ttl)
+        stored = shared.put(turn_id, record, ttl)
+        turn.shared = stored is True
+        turn.maybe_shared = stored is AMBIGUOUS
     if not turn.shared:
         pin_owner(proxy, turn)  # written before /v1/compress answers
     return turn
@@ -2412,14 +2434,18 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
     atomically keeping another replica's claim; ``None`` when Redis answers
     neither, so the caller books nothing until it can tell (the turn stays
     shared). Past the window a taken marker lives, it gives up with a WARNING,
-    as for a record that is gone."""
+    as for a record that is gone. A turn that only may be shared (its write's
+    reply was lost) is booked whenever Redis does not show another replica's
+    claim: counted when unsure, never left unbooked."""
     shared = getattr(proxy, "gateway_shared_turns", None)
-    if not turn.shared or shared is None:
+    if not (turn.shared or turn.maybe_shared) or shared is None:
         return True
-    turn.shared = False
+    maybe = turn.maybe_shared
+    turn.shared = turn.maybe_shared = False
     record = shared.take(turn.turn_id)
     if record is CLAIMED:
-        turn.shared = True  # another replica is booking it, or will lose its lease
+        # another replica is booking it, or will lose its lease
+        turn.shared, turn.maybe_shared = not maybe, maybe
         return None
     if isinstance(record, dict):
         turn.claimed = True
@@ -2428,6 +2454,13 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
         if discarded is TAKEN:
             return False  # the take failed, but another replica's claim is there
         if not discarded:
+            if maybe:
+                logger.warning(
+                    "gateway turn %s: Redis could not say whether another replica took "
+                    "this turn, whose shared write was never confirmed; booking it here",
+                    turn.turn_id,
+                )
+                return True
             if claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
                 turn.shared = True  # still to be claimed
                 return None
@@ -2438,7 +2471,11 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
             )
             return False
         return True
-    if record is None and not claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
+    if (
+        record is None
+        and not maybe
+        and not claim_window_open(turn.created_at, turn.ttl_seconds, time.time())
+    ):
         logger.warning(
             "gateway turn %s: its shared record and any taken marker have expired; "
             "not booking it, as another replica may already have",
@@ -2834,8 +2871,9 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
+        relay_id = relay_id_of(body)
         tombstone, consumed = (
-            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False)
+            dig_up_turn(proxy, turn_id, round_no, relay_id) if forwarded is None else (None, False)
         )
         if tombstone is not None and not consumed:
             # Not this turn's pending round: the correction stays for it.
@@ -2846,9 +2884,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 f"got {round_no}.",
             )
         if tombstone is not None:
-            return await book_late_relay(
+            answer = await book_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
+            forget_dug_up_turn(proxy, turn_id, relay_id)
+            return answer
         if reason is not None:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(

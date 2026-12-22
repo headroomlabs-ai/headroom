@@ -33,12 +33,21 @@ concurrent retry nor a later one books the turn twice.
 
 A turn booked on expiry (without usage) leaves a tombstone,
 ``<prefix>:turn:done:{turn_id}``, for :data:`TOMBSTONE_SECONDS`, so a relay that
-arrives later still books its usage as a correction on any replica.
+arrives later still books its usage as a correction on any replica. The relay
+that digs it up leaves its relay id in its place, with the tombstone, until it
+has booked (:meth:`SharedTurns.forget_dug_up`): a dig-up whose reply was lost
+gets the same tombstone back when that relay asks again, and any other relay
+finds it consumed.
+
+A write whose reply was lost (a connection or timeout error) may have run in
+Redis: :meth:`SharedTurns.put` then answers :data:`AMBIGUOUS`, and the owner
+asks Redis before booking the turn, counting it when Redis cannot answer.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import time
@@ -59,6 +68,12 @@ GRACE_SECONDS = 600.0
 TOMBSTONE_SECONDS = 3600.0
 #: Returned by :meth:`SharedTurns.take` when Redis could not be asked.
 UNAVAILABLE = object()
+#: Returned by :meth:`SharedTurns.put` when the write's reply was lost: the
+#: record may or may not be in Redis.
+AMBIGUOUS = object()
+#: Attempts of a dig-up whose reply is lost, and the pause before each retry.
+DIG_UP_ATTEMPTS = 3
+DIG_UP_RETRY_SECONDS = 0.05
 #: Returned by :meth:`SharedTurns.take` when another replica took the record.
 TAKEN = object()
 #: Returned by :meth:`SharedTurns.take` when this replica already took and
@@ -75,6 +90,8 @@ CLAIM_LEASE_SECONDS = 60.0
 # take committed but whose reply was lost recognises its own claim. Until the
 # claimant settles it, the marker is ``<marker>|<claimed at, ms>|<record>``.
 _TAKEN_PREFIX = "__taken__"
+# A consumed tombstone is this prefix plus a hash of the relay id.
+_DUG_UP_PREFIX = "__dug_up__"
 # GET, and when there was a record, replace it with the taken marker for the
 # record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
 # both read the record, and the marker outlives the record's own window.
@@ -91,13 +108,22 @@ end
 redis.call('DEL', KEYS[1])
 return 1
 """
-# The tombstone, deleted only when the relay answers the round it waits for
-# (ARGV[1], empty for a relay naming none): {1, v} when deleted, {0, v} when
-# left with its TTL as it was, nil when absent. One step, so a stale round
-# never takes the correction away from the right one, even for a moment.
+# The tombstone, consumed only when the relay answers the round it waits for
+# (ARGV[1], empty for a relay naming none): {1, v} when consumed, {0, v} when
+# left with its TTL as it was, nil when absent or consumed by another relay.
+# One step, so a stale round never takes the correction away from the right
+# one, even for a moment. Consuming leaves ``<relay marker>|<tombstone>``
+# (ARGV[2], under prefix ARGV[3]) for at least ARGV[4] ms, so the same relay
+# asking again (its reply was lost) gets the tombstone back.
 _DIG_UP = """
 local v = redis.call('GET', KEYS[1])
 if not v then return nil end
+if string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
+  if string.sub(v, 1, string.len(ARGV[2]) + 1) == ARGV[2] .. '|' then
+    return {1, string.sub(v, string.len(ARGV[2]) + 2)}
+  end
+  return nil
+end
 if ARGV[1] ~= '' then
   local ok, t = pcall(cjson.decode, v)
   if ok and type(t) == 'table' and type(t['round']) == 'number'
@@ -105,7 +131,9 @@ if ARGV[1] ~= '' then
     return {0, v}
   end
 end
-redis.call('DEL', KEYS[1])
+local left = redis.call('PTTL', KEYS[1])
+if left < tonumber(ARGV[4]) then left = tonumber(ARGV[4]) end
+redis.call('SET', KEYS[1], ARGV[2] .. '|' .. v, 'PX', left)
 return {1, v}
 """
 # ARGV: marker, extra marker life (ms), taken prefix, now (ms), lease (ms).
@@ -190,6 +218,10 @@ class SharedTurns:
         # This replica's taken marker (see _TAKEN_PREFIX).
         self._marker = f"{_TAKEN_PREFIX}:{uuid.uuid4().hex}"
         self._guard = Guard("gateway turns", "gateway_turn")
+        import redis
+
+        # Errors after which Redis may have run the command: its reply was lost.
+        self._lost_reply = (redis.ConnectionError, redis.TimeoutError)
         self._prefix = f"{key_prefix()}:turn:"
         self._take_script = client.register_script(_TAKE)
         self._discard_script = client.register_script(_DISCARD)
@@ -201,8 +233,9 @@ class SharedTurns:
         self._in_flight: dict[str, float] = {}
         self._booked: dict[str, float] = {}
 
-    def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
-        """Store ``record``; ``False`` when it is not JSON or Redis failed."""
+    def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> Any:
+        """Store ``record``: ``True`` when stored, ``False`` when it is not
+        JSON or Redis refused it, :data:`AMBIGUOUS` when the reply was lost."""
         return self._put(self._prefix + turn_id, record, ttl_seconds + GRACE_SECONDS)
 
     def take(self, turn_id: str) -> Any:
@@ -305,32 +338,69 @@ class SharedTurns:
         return TAKEN if int(done) == 0 else True
 
     def bury(self, turn_id: str, tombstone: dict[str, Any]) -> bool:
-        return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS)
+        return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS) is True
 
-    def dig_up(self, turn_id: str, round_no: int | None) -> tuple[Any, bool]:
-        """``(tombstone, consumed)`` for a relay naming ``round_no``: removed
-        only when it answers the tombstone's round; the record is ``None``
-        when absent or unreadable, :data:`UNAVAILABLE` on a Redis error."""
+    def dig_up(self, turn_id: str, round_no: int | None, relay_id: str) -> tuple[Any, bool]:
+        """``(tombstone, consumed)`` for relay ``relay_id`` naming ``round_no``:
+        consumed only when it answers the tombstone's round, and handed again
+        to the same relay until :meth:`forget_dug_up`. The record is ``None``
+        when absent, unreadable or consumed by another relay,
+        :data:`UNAVAILABLE` on a Redis error. A lost reply is retried here
+        (:data:`DIG_UP_ATTEMPTS`), so it is not lost with the correction."""
         key = f"{self._prefix}done:{turn_id}"
-        arg = "" if round_no is None else str(round_no)
-        found: Any = self._guard.call(
-            "read", lambda: self._dig_up_script(keys=[key], args=[arg]), UNAVAILABLE
-        )
+        args = [
+            "" if round_no is None else str(round_no),
+            _dug_up_marker(relay_id),
+            _DUG_UP_PREFIX,
+            int(CLAIM_LEASE_SECONDS * 1000),
+        ]
+
+        def dig_up() -> Any:
+            for attempt in range(1, DIG_UP_ATTEMPTS + 1):
+                try:
+                    return self._dig_up_script(keys=[key], args=args)
+                except self._lost_reply:
+                    if attempt == DIG_UP_ATTEMPTS:
+                        raise
+                    time.sleep(DIG_UP_RETRY_SECONDS * attempt)
+            return None  # unreachable: the last attempt returns or raises
+
+        found: Any = self._guard.call("read", dig_up, UNAVAILABLE)
         if found is None or found is UNAVAILABLE:
             return found, False
         consumed, raw = found
         return self._decode(key, raw), bool(int(consumed))
 
-    def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> bool:
+    def forget_dug_up(self, turn_id: str, relay_id: str) -> bool:
+        """Relay ``relay_id`` booked the tombstone it dug up: drop the copy it
+        kept, so nobody gets it again. ``False`` when Redis failed."""
+        key = f"{self._prefix}done:{turn_id}"
+        marker = _dug_up_marker(relay_id)
+        done = self._guard.call(
+            "write", lambda: self._settle_script(keys=[key], args=[marker]), None
+        )
+        return done is not None
+
+    def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> Any:
         try:
             value = json.dumps(record, default=str)
         except (TypeError, ValueError) as exc:
             logger.debug("gateway turns: %s not shareable (%s)", key, exc)
             return False
         ttl_ms = max(1000, int(ttl_seconds * 1000))
-        return bool(
-            self._guard.call("write", lambda: self._client.set(key, value, px=ttl_ms), False)
-        )
+        lost = False
+
+        def write() -> Any:
+            nonlocal lost
+            try:
+                return self._client.set(key, value, px=ttl_ms)
+            except self._lost_reply:
+                lost = True
+                raise
+
+        if self._guard.call("write", write, False):
+            return True
+        return AMBIGUOUS if lost else False
 
     @staticmethod
     def _decode(key: str, raw: Any) -> Any:
@@ -351,6 +421,10 @@ def claim_window_open(created_at: float, ttl_seconds: float, now: float) -> bool
     ``ttl_seconds`` still means "never taken": a taken marker for it lives
     until the record's own expiry plus :data:`TOMBSTONE_SECONDS`."""
     return now < created_at + ttl_seconds + GRACE_SECONDS + TOMBSTONE_SECONDS
+
+
+def _dug_up_marker(relay_id: str) -> str:
+    return f"{_DUG_UP_PREFIX}:{hashlib.sha256(relay_id.encode()).hexdigest()[:32]}"
 
 
 def _text(raw: Any) -> str:

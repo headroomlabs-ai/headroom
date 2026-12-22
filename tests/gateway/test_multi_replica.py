@@ -1585,3 +1585,120 @@ def test_a_call_with_zero_input_adds_no_prompt_estimate(
         for i, o in (first, final)
     )
     assert tracker.get_period_cost() == pytest.approx(expected)
+
+
+# --------------------------------------------------------------------------- #
+# Writes Redis ran but whose reply was lost                                    #
+# --------------------------------------------------------------------------- #
+
+
+def _lose_turn_write_replies(monkeypatch: Any, shared: Any) -> None:
+    """Redis runs the turn record's SET, then the reply is lost."""
+    import redis
+
+    write = shared._client.set
+
+    def set_then_lose_the_reply(key: Any, *args: Any, **kwargs: Any) -> Any:
+        result = write(key, *args, **kwargs)
+        if str(key).startswith(shared._prefix):
+            raise redis.ConnectionError("connection reset by peer")
+        return result
+
+    monkeypatch.setattr(shared._client, "set", set_then_lose_the_reply)
+
+
+def _register_with_a_lost_reply(client: Any, monkeypatch: Any, session_id: str) -> str:
+    shared = client.app.state.proxy.gateway_shared_turns
+    with monkeypatch.context() as patch:
+        _lose_turn_write_replies(patch, shared)
+        turn_id = compress(client, _chat(big_tool_history(), session_id)).json()["turn_id"]
+    shared._guard._skip_until = 0.0  # Redis answers again
+    return turn_id
+
+
+def test_a_turn_whose_registration_reply_was_lost_is_booked_once(
+    replicas, outcome_spy, shared_redis, monkeypatch
+):
+    """A's SET of the shared record committed but its reply was lost, so A
+    cannot tell the record is there. B takes it and books the relay; A's
+    expiry asks Redis first and books nothing more."""
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _register_with_a_lost_reply(a, monkeypatch, "conv-lost-put")
+    assert shared_redis.exists(f"headroom:turn:{turn_id}")  # the SET ran
+    assert _relay(b, turn_id).status_code == 200
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+def test_a_turn_whose_registration_reply_was_lost_books_its_estimate_when_redis_is_down(
+    replicas, outcome_spy, monkeypatch
+):
+    """Neither the take nor the delete reaches Redis at expiry: the owner of a
+    turn that may be shared counts its estimate rather than leave it unbooked."""
+    from headroom.proxy.gateway_shared_turns import UNAVAILABLE
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _register_with_a_lost_reply(a, monkeypatch, "conv-lost-put-down")
+    shared = a.app.state.proxy.gateway_shared_turns
+    monkeypatch.setattr(shared, "take", lambda _id: UNAVAILABLE)
+    monkeypatch.setattr(shared, "discard", lambda _id: False)
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [0]
+    assert turn_id not in a.app.state.proxy.gateway_turns._awaiting_claim
+
+
+def test_a_late_relay_whose_dig_up_reply_was_lost_is_booked_once(
+    replicas, outcome_spy, monkeypatch
+):
+    """B's first dig-up of A's expiry record committed but its reply was lost.
+    B asks again with the same relay id and gets the record back: the
+    correction is booked once, and the same relay sent again books nothing."""
+    import redis
+
+    a, b, c = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = compress(a, _chat(big_tool_history(), "conv-lost-dig")).json()["turn_id"]
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 120)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    shared_b = b.app.state.proxy.gateway_shared_turns
+    dig_up = shared_b._dig_up_script
+    replies: list[Any] = []
+
+    def dig_up_then_lose_the_first_reply(*args: Any, **kwargs: Any) -> Any:
+        replies.append(dig_up(*args, **kwargs))
+        if len(replies) == 1:
+            raise redis.ConnectionError("connection reset by peer")
+        return replies[-1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared_b, "_dig_up_script", dig_up_then_lose_the_first_reply)
+        late = _relay(b, turn_id)
+    assert late.status_code == 200 and late.json()["status"] == "late", late.text
+    assert _relay(b, turn_id).status_code == 404  # the same relay again
+    assert _relay(c, turn_id).status_code == 404  # ... on another replica
+    expired, correction = [o for spy in spies for o in spy]
+    assert expired.output_tokens == 0 and correction.output_tokens == 7
+
+
+def test_a_dug_up_record_is_returned_only_to_the_relay_that_took_it(shared_redis):
+    from headroom.proxy.gateway_shared_turns import SharedTurns
+
+    turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
+    tombstone = {"request_id": "req-1", "round": 0}
+    assert turns.bury("t1", tombstone)
+    assert turns.dig_up("t1", 0, "relay-1") == (tombstone, True)
+    # Its reply was lost: the same relay asking again gets it back, anywhere.
+    assert other.dig_up("t1", 0, "relay-1") == (tombstone, True)
+    assert other.dig_up("t1", 0, "relay-2") == (None, False)  # already consumed
+    assert turns.forget_dug_up("t1", "relay-1")  # booked
+    assert other.dig_up("t1", 0, "relay-1") == (None, False)
