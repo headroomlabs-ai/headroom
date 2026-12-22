@@ -1349,12 +1349,6 @@ async def book_late_relay(
         # prompt's cost; an explicit 0, or a failed call, replaces it.
         input_reported = booking.input_tokens is not None or failed
         here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
-        registry = getattr(proxy, "gateway_turns", None)
-        pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
-        if pending is not None:
-            # The relay can arrive in the same sweep that expired the turn,
-            # before the expiry's booking has run: settle after it.
-            await asyncio.wait({pending})
         await proxy._record_request_outcome(
             dataclasses.replace(
                 completed,
@@ -1387,11 +1381,22 @@ async def book_claimed_late_relay(
     latency_ms: float | None,
 ) -> Any:
     """:func:`book_late_relay`, then settle this replica's claim on the shared
-    tombstone. A cancel settles it too: the outcome write is shielded and may
-    still finish, so the correction must never be handed out again (a write
-    cancelled before it began is a missing row, never a double booking). Any
-    other failure hands the claim back to a retry here."""
+    tombstone. A cancel once the outcome write has begun settles it too: the
+    write is shielded and may still finish, so the correction must never be
+    handed out again. A cancel before it, or any other failure, hands the
+    claim back to a retry here."""
     shared = getattr(proxy, "gateway_shared_turns", None)
+    registry = getattr(proxy, "gateway_turns", None)
+    pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
+    if pending is not None:
+        # The relay can arrive in the same sweep that expired the turn,
+        # before the expiry's booking has run: settle after it.
+        try:
+            await asyncio.wait({pending})
+        except asyncio.CancelledError:
+            if shared is not None:
+                shared.release_dug_up(turn_id)  # nothing written yet
+            raise
     try:
         answer = await book_late_relay(
             proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms

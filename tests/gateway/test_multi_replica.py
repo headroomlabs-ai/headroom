@@ -1820,3 +1820,40 @@ def test_a_cancelled_late_booking_is_never_handed_out_again(replicas, monkeypatc
             )
         )
     assert not isinstance(proxy.gateway_shared_turns.dig_up(turn_id, None)[0], dict)
+
+
+def test_a_late_booking_cancelled_before_its_write_can_be_retried(replicas, monkeypatch):
+    """Cancelled while waiting for the expiry's own booking, before any
+    correction was written: the claim is handed back, so a retry books it."""
+    import asyncio
+
+    from headroom.proxy import gateway_turn
+
+    _, b, _ = replicas
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-cancelled-early")
+    proxy = b.app.state.proxy
+    tombstone, consumed = proxy.gateway_shared_turns.dig_up(turn_id, None)
+    assert consumed
+    written: list[Any] = []
+
+    async def book(*args: Any, **kwargs: Any) -> Any:
+        written.append(args)
+
+    async def cancelled_while_waiting() -> None:
+        expiry = asyncio.get_running_loop().create_future()  # never finishes
+        proxy.gateway_turns.expiry_bookings[turn_id] = expiry
+        task = asyncio.ensure_future(
+            gateway_turn.book_claimed_late_relay(
+                proxy, turn_id, tombstone, None, status=200, latency_ms=None
+            )
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        del proxy.gateway_turns.expiry_bookings[turn_id]
+
+    monkeypatch.setattr(gateway_turn, "book_late_relay", book)
+    asyncio.run(cancelled_while_waiting())
+    assert written == []
+    assert proxy.gateway_shared_turns.dig_up(turn_id, None) == (tombstone, True)
