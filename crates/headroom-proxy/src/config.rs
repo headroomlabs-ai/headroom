@@ -1126,6 +1126,27 @@ mod rollout_input_tests {
             .trusted_gateway_cidrs
             .contains("203.0.113.9".parse().unwrap()));
 
+        // Shared env accepts Python's dotted IPv4 netmasks and hostmasks.
+        let dotted = Config::from_cli(
+            CliArgs::try_parse_from([
+                "headroom-proxy",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--trusted-gateway-cidrs",
+                "192.0.2.5/255.255.255.0, 198.51.100.7/0.0.0.255",
+            ])
+            .unwrap(),
+        );
+        assert!(dotted
+            .trusted_gateway_cidrs
+            .contains("192.0.2.40".parse().unwrap()));
+        assert!(dotted
+            .trusted_gateway_cidrs
+            .contains("198.51.100.40".parse().unwrap()));
+        assert!(!dotted
+            .trusted_gateway_cidrs
+            .contains("192.0.3.40".parse().unwrap()));
+
         let error = CliArgs::try_parse_from([
             "headroom-proxy",
             "--upstream",

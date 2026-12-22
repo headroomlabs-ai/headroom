@@ -3,7 +3,7 @@
 //! Hop-by-hop headers per RFC 7230 §6.1 must not be forwarded.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Hop-by-hop header names that must be stripped (RFC 7230 §6.1).
 /// Note: `Upgrade` is hop-by-hop in general, but for WebSocket the upgrade is
@@ -181,7 +181,7 @@ fn parse_cidr_entry(entry: &str) -> Result<TrustedCidr, String> {
         .map_err(|_| format!("invalid trusted gateway CIDR entry `{entry}`"))?;
     match addr {
         IpAddr::V4(addr) => {
-            let prefix = parse_cidr_prefix(entry, prefix_str, 32)?;
+            let prefix = parse_cidr_prefix_v4(entry, prefix_str)?;
             Ok(TrustedCidr::V4 {
                 network: u32::from(addr) & subnet_mask_v4(prefix),
                 prefix,
@@ -205,6 +205,31 @@ fn parse_cidr_prefix(entry: &str, raw: Option<&str>, max: u8) -> Result<u8, Stri
         Ok(prefix) if prefix <= max => Ok(prefix),
         _ => Err(format!("invalid trusted gateway CIDR entry `{entry}`")),
     }
+}
+
+/// IPv4 prefix accepts a decimal length or a contiguous dotted netmask
+/// (`255.255.255.0`) or hostmask (`0.0.0.255`), matching Python's
+/// `ipaddress.ip_network`. Noncontiguous masks are rejected.
+fn parse_cidr_prefix_v4(entry: &str, raw: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(32);
+    };
+    if raw.contains('.') {
+        let invalid = || format!("invalid trusted gateway CIDR entry `{entry}`");
+        let mask = raw.parse::<Ipv4Addr>().map_err(|_| invalid())?;
+        let bits = u32::from(mask);
+        let prefix = bits.leading_ones() as u8;
+        if bits == subnet_mask_v4(prefix) {
+            return Ok(prefix);
+        }
+        let host_bits = !bits;
+        let prefix = host_bits.leading_ones() as u8;
+        if host_bits == subnet_mask_v4(prefix) {
+            return Ok(prefix);
+        }
+        return Err(invalid());
+    }
+    parse_cidr_prefix(entry, Some(raw), 32)
 }
 
 fn subnet_mask_v4(prefix: u8) -> u32 {
@@ -376,6 +401,17 @@ mod tests {
         let v6_only = TrustedGatewayCidrs::parse("fd00::/8").unwrap();
         assert!(v6_only.contains("fd00::1".parse().unwrap()));
         assert!(!v6_only.contains("10.0.0.1".parse().unwrap()));
+
+        // Dotted netmasks and hostmasks match Python's ip_network parsing.
+        let masked = TrustedGatewayCidrs::parse(
+            "192.0.2.5/255.255.255.0, 198.51.100.7/0.0.0.255, 203.0.113.5/255.255.255.255",
+        )
+        .unwrap();
+        assert!(masked.contains("192.0.2.99".parse().unwrap()));
+        assert!(!masked.contains("192.0.3.1".parse().unwrap()));
+        assert!(masked.contains("198.51.100.200".parse().unwrap()));
+        assert!(masked.contains("203.0.113.5".parse().unwrap()));
+        assert!(!masked.contains("203.0.113.6".parse().unwrap()));
     }
 
     #[test]
@@ -387,6 +423,9 @@ mod tests {
             "10.0.0.0/8/9",
             "fd00::/129",
             "10.0.0.0/8,not-a-cidr",
+            "192.0.2.5/255.0.255.0",
+            "192.0.2.5/0.255.255.0",
+            "192.0.2.5/255.255.255.256",
         ] {
             assert!(
                 TrustedGatewayCidrs::parse(bad).is_err(),
