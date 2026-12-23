@@ -49,6 +49,8 @@ from headroom.proxy.helpers import (
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory,
@@ -5138,7 +5140,7 @@ class OpenAIHandlerMixin:
         # prepend. The cache hot zone (system messages) is sacrosanct —
         # invariant I2. See REALIGNMENT/03-phase-A-lockdown.md PR-A3.
         memory_context_injected = False
-        memory_injected_text: str | None = None
+        memory_injected_text: InjectedMemory | str | None = None
         memory_tools_injected = False
         # Memory tools this proxy injected and runs itself; every other call,
         # memory-named or not, goes back to the client.
@@ -5209,13 +5211,16 @@ class OpenAIHandlerMixin:
                                 query=None,
                             )
                         else:
+                            previous_messages = optimized_messages
                             new_messages, bytes_appended = append_text_to_latest_user_chat_message(
-                                optimized_messages, memory_context
+                                previous_messages, memory_context
                             )
                             if bytes_appended > 0:
                                 optimized_messages = new_messages
                                 memory_context_injected = True
-                                memory_injected_text = memory_context
+                                memory_injected_text = capture_injected_memory(
+                                    previous_messages, new_messages, memory_context
+                                )
                                 log_memory_injection(
                                     request_id=request_id,
                                     session_id=None,

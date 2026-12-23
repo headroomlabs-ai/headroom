@@ -914,3 +914,151 @@ def test_strip_injected_memory_targets_injected_block_not_earlier_cached_quote()
             ],
         }
     ]
+
+
+def test_strip_injected_memory_uses_captured_anchor_for_cached_first_block() -> None:
+    from headroom.proxy.helpers import append_text_to_latest_user_chat_message
+    from headroom.proxy.memory_scope import capture_injected_memory, strip_injected_memory
+
+    injected = "PRIVATE_MEMORY_TEST"
+    before = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "question", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "tail"},
+            ],
+        }
+    ]
+    after, bytes_appended = append_text_to_latest_user_chat_message(before, injected)
+    assert bytes_appended
+    captured = capture_injected_memory(before, after, injected)
+    assert captured.anchor_text == "question"
+    assert strip_injected_memory(after, captured) == before
+
+
+@pytest.mark.asyncio
+async def test_openai_chat_cached_first_block_strips_memory_from_injected_block(
+    tmp_path: Any,
+) -> None:
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _openai_reply("same answer")
+
+    proxy._retry_request = _fake_retry
+    body = {
+        "model": "gpt-4o-mini",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "question", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "tail"},
+                ],
+            }
+        ],
+    }
+    marker = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=_headers("/v1/chat/completions", "alice", "project-a"),
+            json=body,
+        )
+    assert response.status_code == 200, response.text
+    forwarded_blocks = forwarded[0]["messages"][0]["content"]
+    assert marker in forwarded_blocks[0]["text"]
+    assert forwarded_blocks[1]["text"] == "tail"
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    blocks = snapshot[0]["content"]
+    assert blocks[0]["text"] == "question"
+    assert blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert blocks[1] == {"type": "text", "text": "tail"}
+    assert marker not in json.dumps(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_repair_keeps_original_question_and_strips_memory(
+    tmp_path: Any,
+) -> None:
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _anthropic_reply("same answer")
+
+    proxy._retry_request = _fake_retry
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "earlier question",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "headroom_retrieve",
+                        "input": {"hash": "deadbeef"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "retrieved data",
+                    },
+                    {"type": "text", "text": "question"},
+                ],
+            },
+        ],
+    }
+    marker = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/messages",
+            headers=_headers("/v1/messages", "alice", "project-a"),
+            json=body,
+        )
+    assert response.status_code == 200, response.text
+    assert marker in json.dumps(forwarded[0])
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    assert marker not in json.dumps(snapshot)
+    last_user = [m for m in snapshot if isinstance(m, dict) and m.get("role") == "user"][-1]
+    texts = [
+        block["text"]
+        for block in last_user["content"]
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    ]
+    assert "question" in texts
+    assert any("retrieved data" in text for text in texts)

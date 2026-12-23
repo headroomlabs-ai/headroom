@@ -39,6 +39,8 @@ from headroom.proxy.helpers import (
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory,
@@ -964,7 +966,7 @@ class GeminiHandlerMixin:
         # the memory handler is in ``MemoryMode.TOOL`` its
         # ``search_and_format_context`` returns ``None`` so nothing flows
         # in here.
-        memory_injected_text: str | None = None
+        memory_injected_text: InjectedMemory | str | None = None
         if memory_decision.inject:
             # Memory-handler is guaranteed present when inject=True.
             # Add a timeout wrapping (matches Anthropic + Responses) so
@@ -1005,9 +1007,10 @@ class GeminiHandlerMixin:
                         timeout=(self.config.anthropic_pre_upstream_memory_context_timeout_seconds),
                     )
                     if memory_context:
+                        previous_messages = optimized_messages
                         new_messages, bytes_appended = (
                             self.memory_handler._append_to_latest_user_tail(
-                                optimized_messages,
+                                previous_messages,
                                 memory_context,
                                 provider="openai",
                             )
@@ -1019,13 +1022,15 @@ class GeminiHandlerMixin:
                             contents,
                             preserved_indices,
                             preserved_contents,
-                            optimized_messages,
+                            previous_messages,
                             new_messages,
                         ):
                             bytes_appended = 0
                         if bytes_appended > 0:
                             optimized_messages = new_messages
-                            memory_injected_text = memory_context
+                            memory_injected_text = capture_injected_memory(
+                                previous_messages, new_messages, memory_context
+                            )
                             logger.info(
                                 f"[{request_id}] Memory: Injected {bytes_appended} chars "
                                 f"into latest user message tail for user {memory_user_id} (gemini)"

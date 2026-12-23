@@ -96,6 +96,8 @@ from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
 from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory,
@@ -3544,7 +3546,7 @@ class AnthropicHandlerMixin:
             # Gate both context and tools on request policy and storage scope.
             # Missing scope also blocks replay of previously injected definitions.
             memory_context_injected = False
-            memory_injected_text: str | None = None
+            memory_injected_text: InjectedMemory | str | None = None
             memory_tools_injected = False
             # Memory tools this proxy injected and must execute itself; the
             # streaming path withholds their calls from the client.
@@ -3624,7 +3626,9 @@ class AnthropicHandlerMixin:
                                 )
                                 if optimized_messages is not before:
                                     memory_context_injected = True
-                                    memory_injected_text = memory_context
+                                    memory_injected_text = capture_injected_memory(
+                                        before, optimized_messages, memory_context
+                                    )
                                     log_memory_injection(
                                         request_id=request_id,
                                         session_id=session_id,

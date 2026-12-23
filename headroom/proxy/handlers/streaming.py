@@ -47,6 +47,7 @@ from headroom.copilot_auth import apply_copilot_api_auth
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
 from headroom.proxy.memory_scope import (
+    InjectedMemory,
     message_token_counts_for_stripped_snapshot,
     strip_injected_memory,
 )
@@ -940,7 +941,7 @@ class StreamingMixin:
         pipeline_timing: dict[str, float] | None = None,
         prefix_tracker: Any | None = None,
         original_messages: list[dict] | None = None,
-        injected_memory_text: str | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         full_sse_data: str = "",
         parsed_response: dict[str, Any] | None = None,
         client: str | None = None,
@@ -1222,7 +1223,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None = None,
         body_mutated: bool = True,
         mutation_reasons: list[str] | None = None,
-        injected_memory_text: str | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         memory_request_ctx: Any | None = None,
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
@@ -1313,7 +1314,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None,
         body_mutated: bool,
         mutation_reasons: list[str] | None,
-        injected_memory_text: str | None,
+        injected_memory_text: InjectedMemory | str | None,
         memory_request_ctx: Any | None,
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
@@ -2285,7 +2286,7 @@ class StreamingMixin:
         original_messages: list[dict] | None = None,
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
-        injected_memory_text: str | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
@@ -2594,7 +2595,7 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
-        injected_memory_text: str | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
