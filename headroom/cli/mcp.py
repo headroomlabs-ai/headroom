@@ -347,7 +347,10 @@ def mcp_status() -> None:
     "--token",
     default=None,
     envvar=MCP_TOKEN_ENV,
-    help="Bearer token required from non-loopback HTTP clients",
+    help=(
+        "Bearer token required from non-loopback HTTP clients "
+        "(prefer HEADROOM_MCP_TOKEN; --token is visible in process listings)"
+    ),
 )
 @click.option(
     "--direct",
