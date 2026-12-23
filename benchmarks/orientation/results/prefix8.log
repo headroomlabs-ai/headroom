@@ -1,0 +1,8 @@
+["claude-sonnet-5-5", [["prime", 0, 10048, 4], ["control", 10048, 0, 4], ["excerpt", 10048, 0, 4], ["repeat", 10048, 0, 4], ["changed_prefix", 0, 10049, 4]]]
+["gpt-5.6-sol", [["prime", 0, 0, 5], ["control", 6874, 0, 5], ["excerpt", 6874, 0, 5], ["repeat", 7020, 0, 5], ["changed_prefix", 0, 0, 5]]]
+["claude-opus-5-5", [["prime", 0, 10044, 4], ["control", 10044, 0, 4], ["excerpt", 10044, 0, 4], ["repeat", 10044, 0, 4], ["changed_prefix", 0, 10046, 4]]]
+["gpt-5.6-terra", [["prime", 0, 0, 5], ["control", 6875, 0, 5], ["excerpt", 6875, 0, 5], ["repeat", 7021, 0, 5], ["changed_prefix", 0, 0, 5]]]
+["gpt-5.6-luna", [["prime", 0, 0, 5], ["control", 6875, 0, 5], ["excerpt", 6875, 0, 5], ["repeat", 7021, 0, 5], ["changed_prefix", 0, 0, 5]]]
+["gpt-6-sol", [["prime", 0, 0, 5], ["control", 6873, 0, 5], ["excerpt", 6873, 0, 24], ["repeat", 7019, 0, 25], ["changed_prefix", 0, 0, 5]]]
+["gpt-6-luna", [["prime", 0, 0, 5], ["control", 6873, 0, 5], ["excerpt", 6873, 0, 5], ["repeat", 7019, 0, 5], ["changed_prefix", 0, 0, 5]]]
+["gpt-6.1-terra", [["prime", 0, 0, 18], ["control", 6875, 0, 19], ["excerpt", 6875, 0, 5], ["repeat", 7021, 0, 21], ["changed_prefix", 0, 0, 5]]]

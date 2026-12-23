@@ -1,0 +1,32 @@
+suite,model,case,arm,hint_chars,output_delta,calls_delta,rounds_delta,invalid_delta,reasoning_delta_if_reported,baseline_trace,trial_trace,repeat_output_delta,repeat_reasoning_delta_if_reported,repeat_args_char_delta,repeat_prose_char_delta,repeat_baseline_output_by_round,repeat_trial_output_by_round,repeat_before_edit_delta,repeat_edit_round_delta,classification
+choice,claude-sonnet-5-5,3,map,0,33,-1,0,0,,"['Bash:cat,ls,head', 'Bash:ls,ls,head', 'Grep', 'Edit']","['Bash:cat,ls,head', 'Bash:cat', 'Edit']",,,,,,,,,"identical input, no hint"
+choice,gpt-5.6-luna,3,map,0,39,0,1,0,21,"['Grep', 'Read', 'Bash:ls', 'Edit']","['Grep', 'Bash:ls', 'Read', 'Edit']",,,,,,,,,"identical input, no hint"
+choice,gpt-5.6-luna,3,snippet,0,119,3,1,0,13,"['Grep', 'Read', 'Bash:ls', 'Edit']","['Grep', 'Bash:ls', 'Read', 'Read', 'Read', 'Read', 'Edit']",,,,,,,,,"identical input, no hint"
+choice,gpt-5.6-sol,1,map,241,28,1,-1,0,15,"['Bash:ls,sed', 'Grep', 'Bash:cat', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",-15,-30,44,0,"[41, 89, 85]","[126, 74]",-4,-11,reversed on repeat
+choice,gpt-5.6-sol,3,map,0,85,3,1,0,32,"['Bash:ls,head', 'Grep', 'Edit']","['Bash:ls,head', 'Grep', 'Bash:ls', 'Bash:cat', 'Grep', 'Edit']",,,,,,,,,"identical input, no hint"
+choice,gpt-5.6-sol,3,snippet,0,100,4,2,0,31,"['Bash:ls,head', 'Grep', 'Edit']","['Bash:ls,head', 'Grep', 'Bash:ls', 'Read', 'Read', 'Grep', 'Edit']",,,,,,,,,"identical input, no hint"
+choice,gpt-5.6-sol,5,map,241,10,0,-2,0,-1,"['Bash:ls,sed,rg', 'Read', 'Grep', 'Read', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",-144,-26,-207,0,"[89, 30, 116, 112]","[126, 77]",-109,-35,reversed on repeat
+choice,gpt-5.6-terra,0,map,245,48,3,0,0,-17,"['Bash:ls,sed,rg', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",37,-31,109,0,"[56, 81]","[126, 48]",70,-33,more exploration output
+choice,gpt-5.6-terra,4,map,265,41,2,-1,0,16,"['Bash:ls,rg,head', 'Read', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",-159,-50,-337,0,"[42, 159, 59, 89]","[125, 65]",-135,-24,reversed on repeat
+choice,gpt-6-sol,0,map,245,39,0,-1,0,-7,"['Bash:ls,rg', 'Read', 'Edit']","['Bash:ls,sed', 'Bash:sed,sed,sed', 'Edit']",1,0,-29,0,"[40, 20, 68]","[61, 68]",1,0,more exploration output
+choice,gpt-6-sol,1,map,241,37,2,-1,0,-25,"['Bash:ls,rg', 'Bash:rg', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",-8,-28,84,0,"[44, 50, 49, 74]","[50, 72, 87]",-21,13,reversed on repeat
+choice,gpt-6-sol,2,map,250,78,2,-1,0,18,"['Bash:ls,rg', 'Read', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",130,-1,243,0,"[40, 27, 60]","[82, 115, 60]",130,0,more exploration output
+choice,gpt-6-sol,4,map,265,30,2,-1,0,0,"['Bash:ls,rg', 'Read', 'Edit']","['Read', 'Read', 'Read', 'Read', 'Edit']",46,10,32,0,"[39, 19, 57]","[92, 69]",34,12,more exploration output
+choice,gpt-6-sol,5,map,241,18,0,-1,0,7,"['Bash:ls,rg', 'Read', 'Edit']","['Read', 'Read', 'Edit']",-43,-7,-22,0,"[27, 84, 63]","[68, 63]",-43,0,reversed on repeat
+choice,gpt-6.1-terra,3,map,0,17,-1,0,0,5,"['Bash:ls,cat', 'Grep', 'Read', 'Read', 'Bash:ls', 'Edit']","['Bash:ls', 'Grep', 'Read', 'Read', 'Edit']",,,,,,,,,"identical input, no hint"
+bash,claude-opus-5-5,0,caller,168,66,1,1,1,,"['Bash:cat,rg,head', 'Bash:sed', 'Edit']","['Bash:ls,cat,ls', 'Bash:ls,rg', 'Bash:sed', 'Edit']",66,,61,0,"[73, 63, 126]","[75, 64, 63, 126]",66,0,more exploration output
+bash,claude-opus-5-5,0,decoy,122,16,0,0,0,,"['Bash:cat,rg,head', 'Bash:sed', 'Edit']","['Bash:cat,rg', 'Bash:sed', 'Edit']",16,,-17,0,"[73, 63, 126]","[89, 63, 126]",16,0,more exploration output
+bash,claude-opus-5-5,0,full,457,5,-2,-2,0,,"['Bash:cat,rg,head', 'Bash:sed', 'Edit']",['Edit'],-28,,-113,0,"[73, 63, 126]",[234],-136,108,reversed on repeat
+bash,claude-opus-5-5,1,caller,174,5,0,0,1,,"['Bash:cat,ls,head', 'Bash:ls,rg,head', 'Bash:sed', 'Edit']","['Bash:ls,cat,ls', 'Bash:ls,rg', 'Bash:sed', 'Edit']",-118,,-84,0,"[61, 71, 62, 133]","[76, 133]",-118,0,reversed on repeat
+bash,claude-opus-5-5,1,decoy,130,56,0,0,0,,"['Bash:cat,ls,head', 'Bash:ls,rg,head', 'Bash:sed', 'Edit']","['Bash:cat,rg', 'Bash:ls,rg,sed', 'Bash:cat', 'Edit']",9,,1,0,"[61, 71, 62, 133]","[83, 120, 133]",9,0,more exploration output
+bash,claude-opus-5-5,3,caller,0,7,0,0,0,,"['Bash:cat,rg', 'Edit']","['Bash:cat,rg', 'Edit']",,,,,,,,,"identical input, no hint"
+bash,claude-opus-5-5,3,decoy,0,7,0,0,0,,"['Bash:cat,rg', 'Edit']","['Bash:cat,rg', 'Edit']",,,,,,,,,"identical input, no hint"
+bash,claude-opus-5-5,3,full,0,26,0,0,0,,"['Bash:cat,rg', 'Edit']","['Bash:cat,rg', 'Edit']",,,,,,,,,"identical input, no hint"
+bash,claude-opus-5-5,4,decoy,123,54,0,0,0,,"['Bash:cat,rg,rg', 'Bash:sed', 'Edit']","['Bash:cat,rg', 'Bash:ls,rg,head,sed', 'Edit']",28,,-80,45,"[85, 144]","[78, 63, 116]",56,-28,more exploration output
+bash,claude-opus-5-5,5,decoy,105,137,1,1,1,,"['Bash:cat,rg', 'Bash:sed', 'Edit']","['Bash:cat,rg', 'Bash:ls,rg,grep', 'Bash:rg', 'Edit']",-93,,-119,17,"[69, 114, 59, 154]","[93, 55, 155]",-94,1,reversed on repeat
+bash,claude-sonnet-5-5,0,decoy,122,85,1,0,0,,"['Bash:cat,ls,head,rg', 'Bash:sed,sed', 'Edit']","['Bash:cat,ls,head,rg', 'Bash:cat,sed', 'Bash:sed', 'Edit']",81,,40,0,"[75, 83, 126]","[100, 139, 126]",81,0,more exploration output
+bash,claude-sonnet-5-5,2,decoy,103,67,1,0,0,,"['Bash:cat,ls,rg', 'Bash:sed,sed', 'Edit']","['Bash:cat,ls,head,grep,head', 'Bash:sed,sed', 'Bash:cat,head', 'Edit']",79,,93,0,"[67, 77, 133]","[79, 144, 133]",79,0,more exploration output
+bash,claude-sonnet-5-5,3,full,0,112,1,0,0,,"['Bash:cat,ls,head', 'Bash:cat,grep,head', 'Bash:cat', 'Edit']","['Bash:cat,ls,head', 'Bash:cat,cat', 'Bash:cat', 'Bash:cat', 'Edit']",,,,,,,,,"identical input, no hint"
+bash,claude-sonnet-5-5,4,caller,187,19,0,0,1,,"['Bash:cat,rg', 'Bash:sed,sed', 'Edit']","['Bash:ls,cat,grep,head', 'Bash:ls,cat,grep,head', 'Edit']",19,,71,0,"[63, 80, 116]","[85, 77, 116]",19,0,more exploration output
+bash,claude-sonnet-5-5,4,decoy,123,105,1,0,0,,"['Bash:cat,rg', 'Bash:sed,sed', 'Edit']","['Bash:cat,ls,head,grep', 'Bash:cat,sed', 'Bash:sed', 'Edit']",93,,33,0,"[63, 80, 116]","[114, 122, 116]",93,0,more exploration output
+bash,claude-sonnet-5-5,5,caller,158,100,2,1,1,,"['Bash:cat,ls,rg', 'Bash:sed,sed', 'Edit']","['Bash:ls,cat,grep,head', 'Bash:ls', 'Bash:grep', 'Bash:sed', 'Edit']",58,,50,0,"[67, 122, 141]","[79, 105, 63, 141]",58,0,more exploration output

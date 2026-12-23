@@ -462,6 +462,12 @@ def linked_excerpts(packet: str) -> bool:
     return bool(definitions & calls)
 
 
+def independent(args: dict[str, Any]) -> bool:
+    """Review and audit dispatches must form their own view, so they get no source."""
+    text = args.get("prompt", "") + " " + args.get("subagent_type", "")
+    return bool(re.search(r"\b(review\w*|independent\w*|audit\w*|blind)\b", text, re.I))
+
+
 def hook(
     root: Path,
     db: Path,
@@ -487,18 +493,14 @@ def hook(
         and not (args.get("isolation") or args.get("resume"))
     ):
         prompt = args["prompt"]
-        independent = re.search(
-            r"\b(review\w*|independent\w*|audit\w*|blind)\b",
-            prompt + " " + args.get("subagent_type", ""),
-            re.I,
-        )
+        unbiased = independent(args)
         extra = brief(
             root,
             db,
             sid,
             prompt,
-            not evidence or bool(independent),
-            excerpts=excerpts and not independent,
+            not evidence or unbiased,
+            excerpts=excerpts and not unbiased,
             index=db.with_suffix(".index") if use_index else None,
         )
         if excerpts and not linked_excerpts(extra):
