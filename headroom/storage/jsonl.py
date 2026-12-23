@@ -209,7 +209,7 @@ class JSONLStorage(Storage):
         if not Path(self.file_path).exists():
             return
 
-        with open(self.file_path) as f:
+        with open(self.file_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:

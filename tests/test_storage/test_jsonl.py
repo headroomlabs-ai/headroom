@@ -1,5 +1,6 @@
 """Tests for JSONL storage query paging (shared newest-first contract)."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -63,6 +64,35 @@ def _expected_page(
 
 def _ids(metrics: list[RequestMetrics]) -> list[str]:
     return [m.request_id for m in metrics]
+
+
+@pytest.mark.parametrize("ensure_ascii", [False, True])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_jsonl_utf8_fields_ignore_locale_encoding(tmp_path, monkeypatch, ensure_ascii, newline):
+    path = tmp_path / "metrics.jsonl"
+    data = {
+        "id": "request-caf\u00e9",
+        "timestamp": "2026-12-23T12:30:00Z",
+        "model": "local-\u00e7ay",
+        "stream": False,
+        "mode": "audit",
+        "tokens_input_before": 1000,
+        "tokens_input_after": 800,
+    }
+    path.write_bytes((json.dumps(data, ensure_ascii=ensure_ascii) + newline).encode("utf-8"))
+
+    def legacy_locale_open(file, mode="r", *, encoding=None, **kwargs):
+        return open(file, mode, encoding=encoding or "cp1252", **kwargs)
+
+    # Exercise a non-UTF-8 locale on every platform while reading real bytes.
+    monkeypatch.setattr("headroom.storage.jsonl.open", legacy_locale_open, raising=False)
+    with JSONLStorage(str(path)) as storage:
+        restored = storage.get(data["id"])
+        assert restored is not None
+        assert restored.model == data["model"]
+        assert _ids(storage.query()) == [data["id"]]
+        assert _ids(storage.query(model=data["model"])) == [data["id"]]
+        assert storage.count(model=data["model"]) == 1
 
 
 @pytest.mark.parametrize("method", ["query", "count", "get_summary_stats"])
