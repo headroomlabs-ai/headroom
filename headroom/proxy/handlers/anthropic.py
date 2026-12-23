@@ -95,7 +95,11 @@ from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
-from headroom.proxy.memory_scope import resolve_memory_scope, strip_injected_memory
+from headroom.proxy.memory_scope import (
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory,
+)
 from headroom.proxy.model_router import estimate_input_tokens, request_max_tokens
 from headroom.proxy.nonstream_sse_policy import should_recover_sse_reply
 from headroom.proxy.outcome import RequestOutcome
@@ -4696,9 +4700,11 @@ class AnthropicHandlerMixin:
                         # mode falls back to full unmodified passthrough every
                         # turn instead of compressing the append-only delta.
                         next_original_messages = copy.deepcopy(original_client_messages)
+                        forwarded_messages = self._without_proactive_expansion_messages(
+                            optimized_messages
+                        )
                         tracker_forwarded = strip_injected_memory(
-                            self._without_proactive_expansion_messages(optimized_messages),
-                            memory_injected_text,
+                            forwarded_messages, memory_injected_text
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -4707,6 +4713,14 @@ class AnthropicHandlerMixin:
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_messages,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
                         if hasattr(prefix_tracker, "classify_cache_miss"):
                             miss = prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cr_tokens,
@@ -4734,6 +4748,7 @@ class AnthropicHandlerMixin:
                             cache_read_tokens=cr_tokens,
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
+                            message_token_counts=message_token_counts,
                             original_messages=next_original_messages,
                         )
 
@@ -5902,15 +5917,25 @@ class AnthropicHandlerMixin:
                         # CCR expansion turn: the client never resends it, so
                         # overlay must replay the pre-injection bytes (#4287).
                         next_original_messages = copy.deepcopy(original_client_messages)
+                        forwarded_messages = self._without_proactive_expansion_messages(
+                            optimized_messages
+                        )
                         tracker_forwarded = strip_injected_memory(
-                            self._without_proactive_expansion_messages(optimized_messages),
-                            memory_injected_text,
+                            forwarded_messages, memory_injected_text
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_messages,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
 
                         # Cache-miss attribution (#1313): when this turn expected a
                         # prompt-cache hit but got cr_tokens == 0, decide whether the
@@ -5951,6 +5976,7 @@ class AnthropicHandlerMixin:
                             cache_read_tokens=cr_tokens,
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
+                            message_token_counts=message_token_counts,
                             original_messages=next_original_messages,
                         )
 

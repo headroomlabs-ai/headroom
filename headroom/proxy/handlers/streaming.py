@@ -46,7 +46,10 @@ import httpx
 from headroom.copilot_auth import apply_copilot_api_auth
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
-from headroom.proxy.memory_scope import strip_injected_memory
+from headroom.proxy.memory_scope import (
+    message_token_counts_for_stripped_snapshot,
+    strip_injected_memory,
+)
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
@@ -1076,9 +1079,11 @@ class StreamingMixin:
                     _gemini_payload.get("contents", []),
                     _gemini_payload.get("systemInstruction"),
                 )
+            forwarded_for_counts = forwarded_messages
             forwarded_messages = strip_injected_memory(forwarded_messages, injected_memory_text)
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
+            assistant_messages: list[dict[str, Any]] = []
 
             if full_sse_data and provider == "anthropic":
                 _parsed = (
@@ -1089,6 +1094,7 @@ class StreamingMixin:
                 if _parsed:
                     asst_msg = self._assistant_message_from_response_json(_parsed)
                     if asst_msg is not None:
+                        assistant_messages.append(asst_msg)
                         next_forwarded.append(_copy.deepcopy(asst_msg))
                         next_original.append(_copy.deepcopy(asst_msg))
 
@@ -1123,10 +1129,17 @@ class StreamingMixin:
                 # cache-write concept (#3394).
                 tracker_cache_write = max(effective_optimized_tokens - cache_read_tokens, 0)
 
+            message_token_counts = message_token_counts_for_stripped_snapshot(
+                prefix_tracker,
+                forwarded_for_counts,
+                injected_memory_text,
+                extra_messages=tuple(assistant_messages),
+            )
             prefix_tracker.update_from_response(
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=tracker_cache_write,
                 messages=next_forwarded,
+                message_token_counts=message_token_counts,
                 original_messages=next_original,
             )
 
@@ -2462,15 +2475,18 @@ class StreamingMixin:
                     strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
                     if callable(strip_expansion) and provider == "anthropic":
                         tracker_messages = strip_expansion(tracker_messages)
+                    forwarded_for_counts = tracker_messages
                     tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
+                    assistant_messages: list[dict[str, Any]] = []
                     if full_sse_bytes:
                         parsed = self._parse_sse_to_response(
                             full_sse_bytes.decode("utf-8", errors="replace"), provider
                         )
                         asst_msg = self._assistant_message_from_response_json(parsed)
                         if asst_msg is not None:
+                            assistant_messages.append(asst_msg)
                             next_forwarded.append(_copy.deepcopy(asst_msg))
                             next_original.append(_copy.deepcopy(asst_msg))
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
@@ -2489,10 +2505,17 @@ class StreamingMixin:
                                 f"ttl_exceeded={miss.ttl_exceeded}"
                             )
                             await self.metrics.record_cache_miss_attribution(provider, miss.reason)
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        prefix_tracker,
+                        forwarded_for_counts,
+                        injected_memory_text,
+                        extra_messages=tuple(assistant_messages),
+                    )
                     prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=cache_write_tokens,
                         messages=next_forwarded,
+                        message_token_counts=message_token_counts,
                         original_messages=next_original,
                     )
 
@@ -2732,11 +2755,16 @@ class StreamingMixin:
                         if optimized_messages is not None
                         else body.get("messages", [])
                     )
+                    forwarded_for_counts = tracker_messages
                     tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        prefix_tracker, forwarded_for_counts, injected_memory_text
+                    )
                     prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=cache_write_tokens,
                         messages=tracker_messages,
+                        message_token_counts=message_token_counts,
                         original_messages=original_messages,
                     )
 

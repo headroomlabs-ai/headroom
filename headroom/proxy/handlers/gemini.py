@@ -38,7 +38,11 @@ from headroom.proxy.helpers import (
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
-from headroom.proxy.memory_scope import resolve_memory_scope, strip_injected_memory
+from headroom.proxy.memory_scope import (
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory,
+)
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
@@ -1318,10 +1322,14 @@ class GeminiHandlerMixin:
                 # clean 200 with a parsed body feeds the tracker: nothing was
                 # cached for an error or an unparseable response.
                 if response.status_code == 200 and isinstance(resp_json, dict):
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        gemini_prefix_tracker, optimized_messages, memory_injected_text
+                    )
                     gemini_prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=max(total_input_tokens - cache_read_tokens, 0),
                         messages=strip_injected_memory(optimized_messages, memory_injected_text),
+                        message_token_counts=message_token_counts,
                         original_messages=messages,
                     )
 

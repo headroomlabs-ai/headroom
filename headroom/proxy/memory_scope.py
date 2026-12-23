@@ -216,3 +216,29 @@ def strip_injected_memory(
                     new_message = {**message, "content": new_content}
                     return [*messages[:idx], new_message, *messages[idx + 1 :]]
     return messages
+
+
+def message_token_counts_for_stripped_snapshot(
+    tracker: Any,
+    forwarded_messages: list[dict[str, Any]],
+    injected_text: str | None,
+    *,
+    extra_messages: tuple[dict[str, Any], ...] = (),
+) -> list[int] | None:
+    """Token counts for ``update_from_response`` when its snapshot stripped memory.
+
+    The provider's cache token counts were earned by the messages actually
+    forwarded, which include the injected memory block. Letting the tracker
+    estimate from the shortened replay snapshot undercounts that message and
+    can mark it frozen; the next turn's memory append then skips the frozen
+    user message and drops recalled context. Returns ``None`` when no memory
+    was injected so non-memory behavior is unchanged.
+    """
+    if not injected_text:
+        return None
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    estimator = getattr(tracker, "_estimate_message_tokens", None)
+    if not callable(estimator):
+        estimator = PrefixCacheTracker._estimate_message_tokens
+    return estimator([*forwarded_messages, *extra_messages])

@@ -768,6 +768,82 @@ async def test_gemini_prefix_replay_never_carries_memory_across_scopes(
     assert trackers[-1] is not tracker_a
 
 
+@pytest.mark.asyncio
+async def test_same_scope_repeat_keeps_memory_with_system_only_cache_usage(
+    tmp_path: Any,
+) -> None:
+    """A system-only cache read must not freeze the memory-bearing user turn.
+
+    The stripped replay snapshot is shorter than the forwarded message; token
+    counts for ``update_from_response`` must come from the forwarded (with
+    memory) bytes, else the user turn is marked frozen and the repeat drops
+    its recalled memory context.
+    """
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "same answer"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 20,
+                    "output_tokens": 2,
+                    # The system-only breakpoint caches ~1100 prompt tokens;
+                    # the raw user message is ~1068 estimated tokens and the
+                    # memory-injected forwarded form is ~1280.
+                    "cache_read_input_tokens": 1100,
+                    "cache_creation_input_tokens": 0,
+                },
+            },
+        )
+
+    proxy._retry_request = _fake_retry
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "system": [
+            {"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}
+        ],
+        "messages": [{"role": "user", "content": "x" * 3720}],
+        "stream": False,
+    }
+    headers = _headers("/v1/messages", "alice", "project-a")
+    marker_a = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        first = await client.post("/v1/messages", headers=headers, json=body)
+        assert first.status_code == 200, first.text
+        assert marker_a in json.dumps(forwarded[0])
+        assert trackers[-1].get_frozen_message_count() == 0
+        second = await client.post("/v1/messages", headers=headers, json=body)
+    assert second.status_code == 200, second.text
+    assert marker_a in json.dumps(forwarded[1])
+
+
+def test_message_token_counts_use_forwarded_memory_bytes() -> None:
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+    from headroom.proxy.memory_scope import message_token_counts_for_stripped_snapshot
+
+    injected = "MEMORY" * 100
+    forwarded_user = {"role": "user", "content": f"question\n\n{injected}"}
+    assistant = {"role": "assistant", "content": "ok"}
+    counts = message_token_counts_for_stripped_snapshot(
+        None, [forwarded_user], injected, extra_messages=(assistant,)
+    )
+    assert counts == PrefixCacheTracker._estimate_message_tokens([forwarded_user, assistant])
+    assert message_token_counts_for_stripped_snapshot(None, [forwarded_user], None) is None
+
+
 def test_strip_injected_memory_only_removes_the_appended_suffix() -> None:
     from headroom.proxy.memory_scope import strip_injected_memory
 

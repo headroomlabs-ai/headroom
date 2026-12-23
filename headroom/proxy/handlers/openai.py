@@ -48,7 +48,11 @@ from headroom.proxy.helpers import (
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
-from headroom.proxy.memory_scope import resolve_memory_scope, strip_injected_memory
+from headroom.proxy.memory_scope import (
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory,
+)
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
@@ -5913,6 +5917,9 @@ class OpenAIHandlerMixin:
                     tracker_messages = strip_injected_memory(
                         optimized_messages, memory_injected_text
                     )
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        openai_prefix_tracker, optimized_messages, memory_injected_text
+                    )
                     try:
                         from headroom.cache.ttl_observations import (
                             observations_enabled,
@@ -5943,6 +5950,7 @@ class OpenAIHandlerMixin:
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=cache_write_tokens,
                         messages=tracker_messages,
+                        message_token_counts=message_token_counts,
                         original_messages=original_client_messages,
                     )
 
@@ -6463,6 +6471,9 @@ class OpenAIHandlerMixin:
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
                 tracker_messages = strip_injected_memory(optimized_messages, memory_injected_text)
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    openai_prefix_tracker, optimized_messages, memory_injected_text
+                )
                 try:
                     from headroom.cache.ttl_observations import (
                         observations_enabled,
@@ -6491,6 +6502,7 @@ class OpenAIHandlerMixin:
                     cache_read_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
                     messages=tracker_messages,
+                    message_token_counts=message_token_counts,
                     original_messages=original_client_messages,
                 )
 
