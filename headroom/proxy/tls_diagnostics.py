@@ -22,13 +22,14 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import socket
 import ssl
 import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -543,3 +544,40 @@ def loopback_no_proxy_gap(environ: Mapping[str, str]) -> str | None:
     if "*" in entries or {"127.0.0.1", "localhost"} <= entries:
         return None
     return proxy_var
+
+
+_BRACKETED_IPV6_ENTRY = re.compile(r"^\[(?P<addr>[^\]]*:[^\]]*)\](?::\d+)?$")
+
+
+def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
+    """Strip brackets from IPv6 entries in ``NO_PROXY``/``no_proxy`` in place.
+
+    Container/VM environments commonly export ``NO_PROXY=...,::1,[::1]``.
+    httpx (``trust_env``) cannot parse the bracketed form and raises
+    ``InvalidURL: Invalid port: ':1]'`` while building its client, which
+    killed proxy startup with an error that never mentions NO_PROXY
+    (#5404). The unbracketed form parses fine. A ``[addr]:port`` entry
+    loses its port — httpx has no unbracketed spelling for IPv6-plus-port,
+    and bypassing the proxy for that host on every port is the intent the
+    entry expresses. Returns the variables rewritten; an environment with
+    no bracketed entries is left byte-for-byte alone.
+    """
+    written: list[str] = []
+    for var in ("NO_PROXY", "no_proxy"):
+        raw = environ.get(var)
+        if not raw or "[" not in raw:
+            continue
+        entries: list[str] = []
+        changed = False
+        for entry in raw.split(","):
+            stripped = entry.strip()
+            match = _BRACKETED_IPV6_ENTRY.match(stripped)
+            if match:
+                stripped = match.group("addr")
+                changed = True
+            if stripped and stripped not in entries:
+                entries.append(stripped)
+        if changed:
+            environ[var] = ",".join(entries)
+            written.append(var)
+    return written

@@ -225,6 +225,7 @@ from headroom.proxy.ssl_context import (
     ensure_process_trust_if_owned,
 )
 from headroom.proxy.tcp_keepalive import install_tcp_keepalive
+from headroom.proxy.tls_diagnostics import sanitize_no_proxy_env
 from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
 from headroom.proxy.upstream_guard import bind_upstream_client, upstream_client_key
 from headroom.proxy.upstream_pinning import install_upstream_pinning
@@ -2516,6 +2517,17 @@ class HeadroomProxy(
         # Injection covers the third-party clients that build their own
         # contexts; it also runs here because uvicorn workers can import the
         # app without going through the CLI (they inherit the CLI's marker).
+        # Bracketed IPv6 in NO_PROXY ("[::1]", common in container/VM
+        # environments) makes httpx raise InvalidURL while building the
+        # upstream client below, killing startup (#5404). Strip the
+        # brackets first; the unbracketed form parses fine.
+        _sanitized = sanitize_no_proxy_env(os.environ)
+        if _sanitized:
+            logger.warning(
+                "Stripped brackets from IPv6 entries in %s: httpx cannot parse "
+                "the bracketed form and would fail startup",
+                "/".join(_sanitized),
+            )
         ensure_process_trust_if_owned()
         _verify = build_httpx_verify()
         _http2, _client_kwargs = _provider_httpx_client_options(self.config, _verify)
