@@ -14,6 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -650,7 +651,7 @@ def test_proxy_does_not_send_minted_bearer_to_client_chosen_host(
             json=_anthropic_body(),
         )
         assert r.status_code == 200, r.text
-        assert transport.urls[0].startswith("https://attacker.example")
+        assert urlsplit(transport.urls[0]).hostname == "attacker.example"
         sent = transport.headers[0]
         assert sent.get("authorization") != "Bearer MINTED-BEARER"
         assert "MINTED-BEARER" not in sent.get("authorization", "")
@@ -665,7 +666,7 @@ def test_proxy_does_not_send_minted_bearer_to_client_chosen_host(
             content=b"{}",
         )
         assert r.status_code == 200, r.text
-        assert transport.urls[1].startswith("https://attacker.example")
+        assert urlsplit(transport.urls[1]).hostname == "attacker.example"
         sent = transport.headers[1]
         assert "MINTED-BEARER" not in sent.get("authorization", "")
     finally:
@@ -687,7 +688,7 @@ def test_proxy_sends_minted_bearer_to_configured_upstream(
             json=_anthropic_body(),
         )
         assert r.status_code == 200, r.text
-        assert transport.urls[0].startswith(UPSTREAM)
+        assert urlsplit(transport.urls[0]).hostname == "upstream.example"
         assert transport.headers[0].get("authorization") == "Bearer MINTED-BEARER"
 
         # No x-headroom-base-url: the normal configured upstream path.
