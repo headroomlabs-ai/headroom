@@ -367,6 +367,14 @@ class TestProcessTrust:
         async with get_async_session() as client:
             assert (await client.get(fake_zscaler["url"])).status_code == 200
 
+    def test_httpx2_clients_never_share_a_context(self, _reset: list[int]) -> None:
+        # truststore toggles check_hostname on the context during a handshake.
+        httpx2 = pytest.importorskip("httpx2")
+        ensure_process_trust()
+        first, second = (httpx2.Client()._transport._pool._ssl_context for _ in range(2))
+        assert first is not second
+        assert first is not build_websocket_ssl()
+
     def test_injects_once(self, _reset: list[int]) -> None:
         assert ensure_process_trust() is True
         assert ensure_process_trust() is True

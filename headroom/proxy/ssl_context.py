@@ -280,8 +280,13 @@ def _build_system_context(alpn: list[str]) -> ssl.SSLContext:
         *(os.environ.get(var) for var in _ADDITIVE_CA_VARS),
     )
     cached = _system_ctx_cache.get(key)
-    if cached is not None:
-        return cached
+    if cached is None:
+        cached = _system_ctx_cache[key] = _new_system_context(alpn)
+    return cached
+
+
+def _new_system_context(alpn: list[str]) -> ssl.SSLContext:
+    """An unshared :func:`_build_system_context`."""
     import truststore
 
     ctx: ssl.SSLContext = _require_tls12(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
@@ -301,7 +306,6 @@ def _build_system_context(alpn: list[str]) -> ssl.SSLContext:
     for path in _additive_ca_paths():
         ctx.load_verify_locations(cafile=path)
     ctx.set_alpn_protocols(alpn)
-    _system_ctx_cache[key] = ctx
     return ctx
 
 
@@ -515,12 +519,16 @@ def build_websocket_ssl() -> ssl.SSLContext:
 def _httpx2_context() -> ssl.SSLContext:
     """Headroom's trust for ``httpx2`` clients (``huggingface_hub`` 2.x downloads).
 
+    Always a new context: truststore switches ``check_hostname`` off while it
+    configures a handshake, so one shared with another consumer (the WebSocket
+    context) could leave that consumer's peer unchecked.
+
     Unlike :func:`_build_context`, extra roots and the strict toggle apply on
     top of certifi, never the stdlib default store, which holds OS-only roots.
     """
     if _system_store_enabled():
         try:
-            return _build_system_context(["http/1.1"])
+            return _new_system_context(["http/1.1"])
         except Exception as exc:
             logger.warning("event=ssl_system_store_failed error=%r (falling back to bundled)", exc)
     replacement = _replacement_ca_path()
