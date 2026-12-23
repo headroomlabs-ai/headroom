@@ -388,10 +388,12 @@ def _strip_injected_memory_outcome(
             unique = _strip_at_location(messages, injected, message_index, block_index)
             if unique is not None:
                 return unique, False
-            return messages, False
+            return messages, True
         if len(candidates) > 1:
             return messages, True
-        return messages, False
+        # No block carries anchor + memory (a hook rewrote or removed it):
+        # fail closed rather than recording a snapshot that may retain memory.
+        return messages, True
 
     injected_text = injected.text
     for idx in range(len(messages) - 1, -1, -1):
@@ -446,15 +448,16 @@ def strip_injected_memory_for_snapshot(
     messages: list[dict[str, Any]],
     injected_memory_text: InjectedMemory | str | None,
 ) -> list[dict[str, Any]] | None:
-    """Stripped snapshot for replay tracking, or ``None`` if the target is ambiguous.
+    """Stripped snapshot for replay tracking, or ``None`` when unaccounted for.
 
     Callers must not record a replay snapshot when this returns ``None``:
     guessing could corrupt client content or retain injected memory.
     """
-    stripped, ambiguous = _strip_injected_memory_outcome(messages, injected_memory_text)
-    if ambiguous:
+    stripped, unaccounted = _strip_injected_memory_outcome(messages, injected_memory_text)
+    if unaccounted:
         logger.warning(
-            "Injected memory target is ambiguous after transformation; skipping replay snapshot"
+            "Injected memory target is ambiguous or missing after transformation; "
+            "skipping replay snapshot"
         )
         return None
     return stripped

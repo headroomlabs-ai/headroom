@@ -704,6 +704,61 @@ async def test_hook_mutated_user_text_still_strips_injected_memory(
     assert "STEERING_AFTER_INJECTION" in snapshot
 
 
+class _RewritePromptKeepingMemorySuffixOnPreSend:
+    """PRE_SEND hook that rewrites the prompt anchor but keeps the memory suffix."""
+
+    def on_pipeline_event(self, event: Any) -> Any:
+        from headroom.pipeline import PipelineStage
+
+        if event.stage is PipelineStage.PRE_SEND and event.messages:
+            for message in reversed(event.messages):
+                if not isinstance(message, dict):
+                    continue
+                content = message.get("content")
+                if isinstance(content, str) and content.startswith("What is my secret?\n\n"):
+                    message["content"] = "rewritten prompt" + content[len("What is my secret?") :]
+                    break
+        return event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body", "reply"),
+    [
+        ("/v1/messages", ANTHROPIC_BODY, _anthropic_reply),
+        ("/v1/chat/completions", OPENAI_BODY, _openai_reply),
+    ],
+    ids=["anthropic", "openai"],
+)
+async def test_hook_rewritten_prompt_skips_unaccounted_replay_snapshot(
+    tmp_path: Any,
+    path: str,
+    body: dict[str, Any],
+    reply: Any,
+) -> None:
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    proxy.pipeline_extensions.add(_RewritePromptKeepingMemorySuffixOnPreSend())
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return reply("same answer")
+
+    proxy._retry_request = _fake_retry
+    marker_a = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(path, headers=_headers(path, "alice", "project-a"), json=body)
+    assert response.status_code == 200, response.text
+    sent = json.dumps(forwarded[0])
+    assert marker_a in sent
+    assert "rewritten prompt" in sent
+    assert trackers[-1].get_last_forwarded_messages() == []
+
+
 def _gemini_reply() -> httpx.Response:
     return httpx.Response(
         200,
@@ -1140,6 +1195,11 @@ def test_strip_injected_memory_uses_verified_location_for_cached_quote() -> None
     ambiguous = InjectedMemory(text=injected, anchor_text="question")
     assert strip_injected_memory(messages, ambiguous) == messages
     assert strip_injected_memory_for_snapshot(messages, ambiguous) is None
+    # An anchor rewritten past recognition leaves the injection unaccounted for.
+    missing_anchor = InjectedMemory(
+        text=injected, anchor_text="rewritten prompt", message_index=0, block_index=1
+    )
+    assert strip_injected_memory_for_snapshot(messages, missing_anchor) is None
 
 
 @pytest.mark.asyncio
