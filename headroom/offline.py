@@ -68,6 +68,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from typing import Any
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -154,9 +155,9 @@ def pin_hf_hub_telemetry_off() -> None:
     the constant, read at call time, covers one that already is.
     """
     _hf_telemetry_pin()
-    constants = sys.modules.get("huggingface_hub.constants")
+    constants: Any = sys.modules.get("huggingface_hub.constants")
     if constants is not None and is_offline():
-        setattr(constants, "HF_HUB_DISABLE_TELEMETRY", True)
+        constants.HF_HUB_DISABLE_TELEMETRY = True
 
 
 LITELLM_LOCAL_COST_MAP_ENV = "LITELLM_LOCAL_MODEL_COST_MAP"
