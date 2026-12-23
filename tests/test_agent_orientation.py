@@ -218,3 +218,13 @@ def test_numbered_single_file(repo, command, output):
     body = CODE.splitlines()[3]
     send(repo, "Bash", {"command": command}, {"stdout": output.format(body=body)})
     assert "main.py:3-4 handle_request" in agent(repo)["updatedInput"]["prompt"]
+
+
+def test_numbered_handoff_keeps_the_import_above(repo):
+    impl = "def parse_request(x):\n    return x.strip()\n"
+    (repo / "lib.py").write_text(impl, newline="\n")
+    for name, src in [("main.py", CODE), ("lib.py", impl)]:
+        out = "".join(f"{n:6}\t{line}\n" for n, line in enumerate(src.splitlines(), 1))
+        send(repo, "Bash", {"command": f"nl -ba {name}"}, {"stdout": out})
+    prompt = agent(repo, "parse_request", excerpts=True)["updatedInput"]["prompt"]
+    assert "1\tfrom .lib import parse_request" in prompt
