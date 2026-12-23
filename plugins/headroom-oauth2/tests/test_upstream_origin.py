@@ -77,10 +77,10 @@ async def _ignore(_msg: Any) -> None:
     pass
 
 
-def _scope(path: str = "/v1/messages", headers: Any = ()) -> dict[str, Any]:
+def _scope(path: str = "/v1/messages", headers: Any = (), method: str = "POST") -> dict[str, Any]:
     return {
         "type": "http",
-        "method": "POST",
+        "method": method,
         "path": path,
         "headers": list(headers),
         "client": ("203.0.113.5", 44444),
@@ -414,6 +414,47 @@ def test_grok_chat_with_litellm_backend_uses_gateway_not_xai(
             ),
         )
         assert _headers(app)[b"authorization"] == b"Bearer MINTED", path
+
+
+@pytest.mark.parametrize("backend", ["openai", "litellm-openai"])
+@pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
+def test_grok_non_post_chat_path_falls_through_and_withholds(
+    monkeypatch: pytest.MonkeyPatch, backend: str, method: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _NeverMint(), config=SimpleNamespace(backend=backend)),
+        _scope(
+            path="/v1/chat/completions",
+            method=method,
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_grok_non_post_chat_path_allows_explicit_selector_target() -> None:
+    app = _Recording()
+    _run(
+        OAuth2Middleware(
+            app,
+            _Cached(),
+            config=SimpleNamespace(backend="openai", openai_api_url="https://api.x.ai/v1"),
+        ),
+        _scope(
+            path="/v1/chat/completions",
+            method="GET",
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
 
 
 def test_grok_chat_direct_http_rejects_unconfigured_xai() -> None:

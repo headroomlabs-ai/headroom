@@ -243,9 +243,13 @@ def _resolved_target(
     return str(getattr(targets, provider))
 
 
-def _backend_handles_chat(config: object | None, path: str) -> bool:
+def _backend_handles_chat(config: object | None, method: str, path: str) -> bool:
     """True when a configured LiteLLM/any-LLM backend serves this chat route."""
     if not _backend_provider(config):
+        return False
+    # Only the POST routes are registered for the handlers; other methods fall
+    # through to the catch-all, which still honors provider-selecting headers.
+    if (method or "").upper() != "POST":
         return False
     normalized = split_project_path(path or "/")[1].rstrip("/") or "/"
     return normalized in ("/v1/chat/completions", "/v1/messages")
@@ -287,7 +291,7 @@ def _destination_is_configured(
 
     # A configured LiteLLM/any-LLM backend owns the chat egress and ignores
     # direct-HTTP provider routing (e.g. Grok -> api.x.ai) on these routes.
-    if _backend_handles_chat(config, path):
+    if _backend_handles_chat(config, str(scope.get("method") or ""), path):
         return True
 
     # Client-spoofable provider selectors: check the origin the route will dial.
