@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from headroom.memory import qdrant_env
+from headroom.memory import mem0_env, qdrant_env
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemoryFilter, VectorFilter, VectorSearchResult
 
@@ -61,8 +61,12 @@ class Mem0Config:
         qdrant_https: Force HTTPS on/off. ``None`` lets the Qdrant client decide.
         qdrant_prefer_grpc: Use gRPC transport instead of HTTP.
         qdrant_grpc_port: gRPC port (only used when ``qdrant_prefer_grpc`` is True).
-        llm_model: LLM model for entity extraction.
-        embedder_model: Embedding model for vector search.
+        llm_model: LLM model for entity extraction (default reads
+            ``HEADROOM_MEM0_LLM_MODEL``).
+        embedder_model: Embedding model for vector search (default reads
+            ``HEADROOM_MEM0_EMBEDDER_MODEL``).
+        embedding_dims: Expected embedding dimension for the vector store
+            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``).
         collection_name: Name of the collection/namespace in Mem0.
     """
 
@@ -85,12 +89,59 @@ class Mem0Config:
     qdrant_grpc_port: int = field(default_factory=qdrant_env.qdrant_env_grpc_port)
 
     # Common settings
-    llm_model: str = "gpt-4o-mini"  # For entity extraction
-    embedder_model: str = "text-embedding-3-small"
+    llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)  # For entity extraction
+    embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
+    embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
     enable_graph: bool = True  # Set to False to disable graph storage (vector-only)
 
     # Collection settings
     collection_name: str = "headroom_memories"
+
+
+def _build_local_mem0_config(config: Mem0Config) -> dict[str, Any]:
+    """Build the Mem0 ``from_config`` mapping for local Qdrant + Neo4j mode."""
+    qdrant_provider_cfg: dict[str, Any] = {
+        "collection_name": config.collection_name,
+        "embedding_model_dims": config.embedding_dims,
+    }
+    if config.qdrant_url:
+        qdrant_provider_cfg["url"] = config.qdrant_url
+    else:
+        qdrant_provider_cfg["host"] = config.qdrant_host
+        qdrant_provider_cfg["port"] = config.qdrant_port
+    if config.qdrant_api_key:
+        qdrant_provider_cfg["api_key"] = config.qdrant_api_key
+
+    mem0_config: dict[str, Any] = {
+        "vector_store": {
+            "provider": "qdrant",
+            "config": qdrant_provider_cfg,
+        },
+        "llm": {
+            "provider": "openai",
+            "config": {
+                "model": config.llm_model,
+            },
+        },
+        "embedder": {
+            "provider": "openai",
+            "config": {
+                "model": config.embedder_model,
+            },
+        },
+    }
+
+    # Optionally enable graph storage (Neo4j)
+    if config.enable_graph:
+        mem0_config["graph_store"] = {
+            "provider": "neo4j",
+            "config": {
+                "url": config.neo4j_uri,
+                "username": config.neo4j_user,
+                "password": config.neo4j_password,
+            },
+        }
+    return mem0_config
 
 
 class Mem0Backend:
@@ -152,47 +203,7 @@ class Mem0Backend:
                 self._client = await asyncio.to_thread(Mem0Memory, api_key=self._config.api_key)
             else:
                 # Local mode with configuration
-                qdrant_provider_cfg: dict[str, Any] = {
-                    "collection_name": self._config.collection_name,
-                }
-                if self._config.qdrant_url:
-                    qdrant_provider_cfg["url"] = self._config.qdrant_url
-                else:
-                    qdrant_provider_cfg["host"] = self._config.qdrant_host
-                    qdrant_provider_cfg["port"] = self._config.qdrant_port
-                if self._config.qdrant_api_key:
-                    qdrant_provider_cfg["api_key"] = self._config.qdrant_api_key
-
-                config: dict[str, Any] = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": qdrant_provider_cfg,
-                    },
-                    "llm": {
-                        "provider": "openai",
-                        "config": {
-                            "model": self._config.llm_model,
-                        },
-                    },
-                    "embedder": {
-                        "provider": "openai",
-                        "config": {
-                            "model": self._config.embedder_model,
-                        },
-                    },
-                }
-
-                # Optionally enable graph storage (Neo4j)
-                if self._config.enable_graph:
-                    config["graph_store"] = {
-                        "provider": "neo4j",
-                        "config": {
-                            "url": self._config.neo4j_uri,
-                            "username": self._config.neo4j_user,
-                            "password": self._config.neo4j_password,
-                        },
-                    }
-
+                config = _build_local_mem0_config(self._config)
                 self._client = await asyncio.to_thread(Mem0Memory.from_config, config)
 
             self._initialized = True

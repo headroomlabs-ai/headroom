@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from headroom.memory import qdrant_env
+from headroom.memory import mem0_env, qdrant_env
 from headroom.memory.storage_router import (
     BackendRouter,
     BackendRouterConfig,
@@ -200,6 +200,10 @@ class MemoryConfig:
     qdrant_host: str = field(default_factory=qdrant_env.qdrant_env_host)
     qdrant_port: int = field(default_factory=qdrant_env.qdrant_env_port)
     qdrant_api_key: str | None = field(default_factory=qdrant_env.qdrant_env_api_key)
+    # Mem0 model settings (defaults resolve from HEADROOM_MEM0_* env vars)
+    mem0_llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    mem0_embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
+    mem0_embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
     neo4j_uri: str = "neo4j://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = field(default_factory=lambda: os.environ.get("NEO4J_PASSWORD", ""))
@@ -489,6 +493,9 @@ class MemoryHandler:
                     qdrant_host=self.config.qdrant_host,
                     qdrant_port=self.config.qdrant_port,
                     qdrant_api_key=self.config.qdrant_api_key,
+                    llm_model=self.config.mem0_llm_model,
+                    embedder_model=self.config.mem0_embedder_model,
+                    embedding_dims=self.config.mem0_embedding_dims,
                     neo4j_uri=self.config.neo4j_uri,
                     neo4j_user=self.config.neo4j_user,
                     neo4j_password=self.config.neo4j_password,

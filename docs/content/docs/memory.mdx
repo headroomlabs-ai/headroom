@@ -307,6 +307,18 @@ while True:
 
 Run this once per collection after upgrading. New saves already write `data` and do not need a second pass.
 
+### Mem0 model configuration
+
+The `qdrant-neo4j` backend uses an OpenAI-compatible client for embeddings and, when pre-extracted facts are absent, Mem0's fallback LLM extraction. To use a gateway or local endpoint that serves different model names or a different embedding dimension than the stock OpenAI defaults, set:
+
+```bash
+HEADROOM_MEM0_LLM_MODEL=my-gateway/extraction-model
+HEADROOM_MEM0_EMBEDDER_MODEL=my-gateway/embedding-model
+HEADROOM_MEM0_EMBEDDING_DIMS=768
+```
+
+The same values are available as `ProxyConfig.mem0_llm_model`, `ProxyConfig.mem0_embedder_model`, and `ProxyConfig.mem0_embedding_dims`, and as explicit constructor arguments on both Mem0 config dataclasses (`llm_model`, `embedder_model`, `embedding_dims`). Explicit arguments win over environment values. The dimension must match the embedding model and any existing Qdrant collection; a mismatch fails when Mem0 creates or writes to the collection.
+
 ## Provider Compatibility
 
 Memory works with any OpenAI-compatible client:

@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from headroom.config import resolve_omlx_target_api_url
-from headroom.memory import qdrant_env
+from headroom.memory import mem0_env, qdrant_env
 from headroom.providers.registry import ProviderApiOverrides
 from headroom.proxy.buffered_ccr_response import DEFAULT_BUFFERED_CCR_GRACE_SECONDS
 from headroom.proxy.model_router import ModelRouterConfig
@@ -41,6 +41,25 @@ def _qdrant_env_port_or_default() -> int:
             qdrant_env.DEFAULT_QDRANT_PORT,
         )
         return qdrant_env.DEFAULT_QDRANT_PORT
+
+
+def _mem0_env_dims_or_default() -> int:
+    """Resolve ``HEADROOM_MEM0_EMBEDDING_DIMS``, falling back on a bad value.
+
+    Mirrors ``_qdrant_env_port_or_default``: this runs on every ``ProxyConfig``
+    construction, even when the memory backend is off, so a typo in the env var
+    must not crash unrelated proxy startup. The memory backend's own config
+    (``MemoryConfig`` / ``Mem0Config``) still rejects it once used.
+    """
+    try:
+        return mem0_env.mem0_env_embedding_dims()
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s; using default %d.",
+            mem0_env.MEM0_EMBEDDING_DIMS_ENV,
+            mem0_env.DEFAULT_MEM0_EMBEDDING_DIMS,
+        )
+        return mem0_env.DEFAULT_MEM0_EMBEDDING_DIMS
 
 
 def default_periodic_malloc_trim() -> bool:
@@ -502,6 +521,12 @@ class ProxyConfig:
     memory_qdrant_host: str = field(default_factory=qdrant_env.qdrant_env_host)
     memory_qdrant_port: int = field(default_factory=_qdrant_env_port_or_default)
     memory_qdrant_api_key: str | None = field(default_factory=qdrant_env.qdrant_env_api_key)
+    # Mem0 model settings for the qdrant-neo4j backend (defaults resolve from
+    # HEADROOM_MEM0_* env vars so OpenAI-compatible gateways can serve
+    # different model names or embedding dimensions).
+    mem0_llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    mem0_embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
+    mem0_embedding_dims: int = field(default_factory=_mem0_env_dims_or_default)
     memory_neo4j_uri: str = "neo4j://localhost:7687"
     memory_neo4j_user: str = "neo4j"
     memory_neo4j_password: str = ""

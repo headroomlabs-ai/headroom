@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, safe_id
-from headroom.memory import qdrant_env
+from headroom.memory import mem0_env, qdrant_env
 from headroom.memory.backends.mem0 import disable_mem0_telemetry_by_default
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult
@@ -159,7 +159,12 @@ class Mem0Config:
         qdrant_https: Force HTTPS on/off. ``None`` lets the Qdrant client decide.
         qdrant_prefer_grpc: Use gRPC transport instead of HTTP.
         qdrant_grpc_port: gRPC port (only used when ``qdrant_prefer_grpc`` is True).
-        embedder_model: Embedding model for vector search.
+        llm_model: Extraction LLM for the unreachable-fallback Mem0 client
+            (default reads ``HEADROOM_MEM0_LLM_MODEL``).
+        embedder_model: Embedding model for vector search (default reads
+            ``HEADROOM_MEM0_EMBEDDER_MODEL``).
+        embedding_dims: Expected embedding dimension for the Qdrant collection
+            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``).
         collection_name: Name of the collection in Qdrant.
         enable_graph: Whether to enable graph storage (Neo4j).
         async_writes: If True, save_memory returns immediately and processes in background.
@@ -181,8 +186,10 @@ class Mem0Config:
     qdrant_prefer_grpc: bool = field(default_factory=qdrant_env.qdrant_env_prefer_grpc)
     qdrant_grpc_port: int = field(default_factory=qdrant_env.qdrant_env_grpc_port)
 
-    # Embedding settings
-    embedder_model: str = "text-embedding-3-small"
+    # Model / embedding settings (defaults resolve from HEADROOM_MEM0_* env vars)
+    llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
+    embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
 
     # Collection settings
     collection_name: str = "headroom_memories"
@@ -190,6 +197,46 @@ class Mem0Config:
     # Feature flags
     enable_graph: bool = True
     async_writes: bool = False  # If True, saves return immediately
+
+
+def _build_direct_mem0_config(config: Mem0Config) -> dict[str, Any]:
+    """Build the Mem0 ``from_config`` mapping for DirectMem0Adapter's fallback client."""
+    qdrant_provider_cfg: dict[str, Any] = {
+        "collection_name": config.collection_name,
+        "embedding_model_dims": config.embedding_dims,
+    }
+    if config.qdrant_url:
+        qdrant_provider_cfg["url"] = config.qdrant_url
+    else:
+        qdrant_provider_cfg["host"] = config.qdrant_host
+        qdrant_provider_cfg["port"] = config.qdrant_port
+    if config.qdrant_api_key:
+        qdrant_provider_cfg["api_key"] = config.qdrant_api_key
+
+    mem0_config: dict[str, Any] = {
+        "vector_store": {
+            "provider": "qdrant",
+            "config": qdrant_provider_cfg,
+        },
+        "llm": {
+            "provider": "openai",
+            "config": {"model": config.llm_model},
+        },
+        "embedder": {
+            "provider": "openai",
+            "config": {"model": config.embedder_model},
+        },
+    }
+    if config.enable_graph:
+        mem0_config["graph_store"] = {
+            "provider": "neo4j",
+            "config": {
+                "url": config.neo4j_uri,
+                "username": config.neo4j_user,
+                "password": config.neo4j_password,
+            },
+        }
+    return mem0_config
 
 
 class DirectMem0Adapter:
@@ -290,42 +337,7 @@ class DirectMem0Adapter:
         try:
             from mem0 import Memory as Mem0Memory
 
-            qdrant_provider_cfg: dict[str, Any] = {
-                "collection_name": self._config.collection_name,
-            }
-            if self._config.qdrant_url:
-                qdrant_provider_cfg["url"] = self._config.qdrant_url
-            else:
-                qdrant_provider_cfg["host"] = self._config.qdrant_host
-                qdrant_provider_cfg["port"] = self._config.qdrant_port
-            if self._config.qdrant_api_key:
-                qdrant_provider_cfg["api_key"] = self._config.qdrant_api_key
-
-            mem0_config: dict[str, Any] = {
-                "vector_store": {
-                    "provider": "qdrant",
-                    "config": qdrant_provider_cfg,
-                },
-                "llm": {
-                    "provider": "openai",
-                    "config": {"model": "gpt-4o-mini"},
-                },
-                "embedder": {
-                    "provider": "openai",
-                    "config": {"model": self._config.embedder_model},
-                },
-            }
-
-            if self._config.enable_graph:
-                mem0_config["graph_store"] = {
-                    "provider": "neo4j",
-                    "config": {
-                        "url": self._config.neo4j_uri,
-                        "username": self._config.neo4j_user,
-                        "password": self._config.neo4j_password,
-                    },
-                }
-
+            mem0_config = _build_direct_mem0_config(self._config)
             self._mem0_client = await asyncio.to_thread(Mem0Memory.from_config, mem0_config)
         except ImportError:
             raise ImportError(
