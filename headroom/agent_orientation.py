@@ -76,12 +76,14 @@ def symbols(source: str, lo: int, hi: int) -> Iterator[Fact]:
                 if isinstance(call, ast.Call):
                     name = getattr(call.func, "id", getattr(call.func, "attr", ""))
                     if len(name) >= 4 and name.isascii():
-                        calls.add((imports[name] + "." + name if name in imports else name)[:64])
+                        qualified = imports[name] + "." + name if name in imports else name
+                        calls.add(qualified if len(qualified) <= 64 else name[:64])
         yield (
             node.name[:80],
             node.lineno,
             min(hi, node.end_lineno or node.lineno),
-            sorted(calls)[:6],
+            # Ordered by bare name, so seeing an import cannot push a callee past the cap.
+            sorted(calls, key=lambda c: c.rsplit(".", 1)[-1])[:6],
         )
 
 
