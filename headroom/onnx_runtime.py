@@ -254,6 +254,9 @@ def hf_from_pretrained_local_first(
     ``from_pretrained`` downloads. ``HEADROOM_OFFLINE`` is the master switch;
     this guard is what makes it one for model loaders.
 
+    Also turns off Transformers' automatic Hub kernel loading for the process
+    (``USE_HUB_KERNELS=NO``) unless the operator set the variable themselves.
+
     Args:
         loader: The ``from_pretrained``-style callable.
         name_or_path: Hub repo id or local directory.
@@ -275,6 +278,9 @@ def hf_from_pretrained_local_first(
         ``False``, when ``name_or_path`` is a local directory (nothing remote
         to fall back to), or when the remote attempt itself fails.
     """
+    # transformers>=5.25 otherwise fetches native "Hub kernels" at load time,
+    # outside this pin and offline guard. An explicit USE_HUB_KERNELS wins.
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
     kwargs.pop("local_files_only", None)
     # Local directories have no revision to pin — passing `revision=` to a
     # loader pointed at a path is, at best, ignored and at worst an error.

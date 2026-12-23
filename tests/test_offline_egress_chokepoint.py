@@ -832,6 +832,21 @@ class TestHuggingFaceDownloadOffline:
         monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
         return seen
 
+    @pytest.mark.parametrize("operator_value, at_load", [(None, "NO"), ("YES", "YES")])
+    def test_model_load_disables_hub_kernels_unless_the_operator_chose(
+        self, monkeypatch: pytest.MonkeyPatch, operator_value: str | None, at_load: str
+    ) -> None:
+        from headroom.onnx_runtime import hf_from_pretrained_local_first
+
+        monkeypatch.setenv("USE_HUB_KERNELS", operator_value or "")
+        if operator_value is None:
+            monkeypatch.delenv("USE_HUB_KERNELS")
+
+        def loader(name: str, **kwargs: object) -> str | None:
+            return os.environ.get("USE_HUB_KERNELS")
+
+        assert hf_from_pretrained_local_first(loader, "acme/model", purpose="test") == at_load
+
     def test_a_cold_cache_is_refused(
         self, offline: None, no_sockets: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
