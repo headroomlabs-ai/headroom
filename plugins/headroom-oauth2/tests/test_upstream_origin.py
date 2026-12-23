@@ -429,6 +429,56 @@ def test_grok_chat_direct_http_rejects_unconfigured_xai() -> None:
         assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
 
 
+@pytest.mark.parametrize("source", ["config", "env"])
+def test_grok_direct_with_explicit_default_openai_v1_is_withheld(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    if source == "config":
+        config: Any = SimpleNamespace(openai_api_url="https://api.openai.com/v1")
+    else:
+        monkeypatch.setenv("OPENAI_TARGET_API_URL", "https://api.openai.com/v1")
+        config = SimpleNamespace(backend="anthropic")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _NeverMint(), config=config),
+        _scope(
+            path="/v1/chat/completions",
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+@pytest.mark.parametrize(
+    ("openai_api_url", "expected"),
+    [
+        ("https://gateway.example/v1", b"Bearer MINTED"),
+        ("https://api.x.ai/v1", b"Bearer MINTED"),
+        ("https://api.openai.com/v1", b"Bearer CLIENT"),
+    ],
+)
+def test_grok_direct_target_resolution_matches_handler(
+    openai_api_url: str, expected: bytes
+) -> None:
+    config = SimpleNamespace(openai_api_url=openai_api_url)
+    app = _Recording()
+    provider = _Cached() if expected == b"Bearer MINTED" else _NeverMint()
+    _run(
+        OAuth2Middleware(app, provider, config=config),
+        _scope(
+            path="/v1/chat/completions",
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == expected
+
+
 def test_copilot_completions_passthrough_requires_explicit_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

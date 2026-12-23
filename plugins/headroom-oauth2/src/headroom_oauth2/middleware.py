@@ -49,7 +49,9 @@ from headroom.providers.registry import (
     DEFAULT_CLOUDCODE_API_URL,
     DEFAULT_GEMINI_API_URL,
     DEFAULT_VERTEX_API_URL,
+    ProviderApiOverrides,
     _is_anthropic_auth,
+    resolve_api_targets,
 )
 from headroom.proxy.project_policy import split_project_path
 
@@ -210,6 +212,19 @@ def _target_with_default(config: object | None, attr: str, env_var: str, default
     return value.strip() if isinstance(value, str) and value.strip() else default
 
 
+def _resolved_target(
+    config: object | None,
+    provider: str,
+    attr: str,
+    env_var: str,
+    default: str,
+) -> str:
+    """Use the same target normalization as the proxy's ``resolve_api_targets``."""
+    raw = _target_with_default(config, attr, env_var, default)
+    targets = resolve_api_targets(ProviderApiOverrides(**{provider: raw}))
+    return str(getattr(targets, provider))
+
+
 def _backend_handles_chat(config: object | None, path: str) -> bool:
     """True when a configured LiteLLM/any-LLM backend serves this chat route."""
     backend = str(getattr(config, "backend", "") or "").lower()
@@ -253,8 +268,8 @@ def _destination_is_configured(
 
     # Client-spoofable provider selectors: check the origin the route will dial.
     if headers.get("x-goog-api-key"):
-        gemini = _target_with_default(
-            config, "gemini_api_url", "GEMINI_TARGET_API_URL", DEFAULT_GEMINI_API_URL
+        gemini = _resolved_target(
+            config, "gemini", "gemini_api_url", "GEMINI_TARGET_API_URL", DEFAULT_GEMINI_API_URL
         )
         if _origin(gemini, require_scheme=False) not in explicit_origins:
             return False
@@ -262,16 +277,16 @@ def _destination_is_configured(
             # In the catch-all, x-goog-api-key selects Gemini ahead of Copilot/Grok.
             return True
     if not _is_anthropic_auth(headers) and is_copilot_completions_path(path):
-        openai_target = _target_with_default(
-            config, "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
+        openai_target = _resolved_target(
+            config, "openai", "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
         )
         # The catch-all selects Copilot ahead of the Grok fallback.
         return is_copilot_completions_host(openai_target) or (
             _origin(copilot_completions_base_url(), require_scheme=False) in explicit_origins
         )
     if is_grok_cli_request(headers):
-        openai_target = _target_with_default(
-            config, "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
+        openai_target = _resolved_target(
+            config, "openai", "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
         )
         egress = (
             XAI_API_URL if openai_target.rstrip("/") == DEFAULT_OPENAI_API_URL else openai_target
