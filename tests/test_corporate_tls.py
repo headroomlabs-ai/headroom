@@ -293,6 +293,33 @@ class TestProcessTrust:
         monkeypatch.setattr(truststore, "inject_into_ssl", lambda: calls.append(1))
         monkeypatch.setattr(ssl_context, "_process_trust_injected", False)
         yield calls
+        self._restore_hub_client()
+
+    @staticmethod
+    def _restore_hub_client() -> None:
+        try:
+            from huggingface_hub import set_client_factory
+            from huggingface_hub.utils._http import default_client_factory
+        except ImportError:
+            return
+        set_client_factory(default_client_factory)
+
+    def test_hub_downloads_follow_the_configured_trust(
+        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int]
+    ) -> None:
+        httpx2 = pytest.importorskip("httpx2")
+        from huggingface_hub import get_session
+
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", fake_zscaler["root"])
+        ensure_process_trust()
+        assert get_session().get(fake_zscaler["url"]).status_code == 200
+
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        self._restore_hub_client()
+        ensure_process_trust()
+        with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+            get_session().get(fake_zscaler["url"])
 
     def test_injects_once(self, _reset: list[int]) -> None:
         assert ensure_process_trust() is True

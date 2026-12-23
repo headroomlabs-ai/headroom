@@ -512,6 +512,32 @@ def build_websocket_ssl() -> ssl.SSLContext:
     return _build_context(["http/1.1"], _stdlib_default_context)
 
 
+def _pin_hub_trust() -> None:
+    """Make ``huggingface_hub`` downloads verify against Headroom's configured trust.
+
+    huggingface_hub 2.x builds its client on ``httpx2``, which trusts the OS
+    store by default, so an operator who left ``system`` out would still get it.
+    """
+    try:
+        import httpx2
+        from huggingface_hub import set_client_factory
+        from huggingface_hub.utils._http import hf_request_event_hook
+    except ImportError:
+        logger.debug("event=ssl_hub_pin_skipped reason=no_hub_2")
+        return
+
+    def _factory() -> httpx2.Client:
+        # Mirrors huggingface_hub's default_client_factory, plus ``verify``.
+        return httpx2.Client(
+            verify=_build_context(["http/1.1"], _bundled_default_context),
+            event_hooks={"request": [hf_request_event_hook]},
+            follow_redirects=True,
+            timeout=None,
+        )
+
+    set_client_factory(_factory)
+
+
 def ensure_process_trust() -> bool:
     """Make every TLS client in this *application* process use the OS store.
 
@@ -527,14 +553,17 @@ def ensure_process_trust() -> bool:
     embedding application's process is not ours to decide.
 
     Skipped when the operator pinned a replacement bundle (``SSL_CERT_FILE`` /
-    ``REQUESTS_CA_BUNDLE``) or opted out via ``HEADROOM_CERT_STORE``.
-    Idempotent. Returns True when injection is in place.
+    ``REQUESTS_CA_BUNDLE``) or opted out via ``HEADROOM_CERT_STORE``; then
+    ``huggingface_hub``, which defaults to the OS store on its own, is pinned
+    to the configured trust instead. Idempotent. Returns True when injection
+    is in place.
     """
     global _process_trust_injected
     os.environ[PROCESS_TRUST_ENV] = "1"
     if _process_trust_injected:
         return True
     if not _system_store_enabled():
+        _pin_hub_trust()
         return False
     try:
         import truststore
