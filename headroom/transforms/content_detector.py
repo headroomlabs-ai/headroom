@@ -254,7 +254,7 @@ def detect_content_type(content: str) -> DetectionResult:
 
     # 9. Check for source code
     code_result = _try_detect_code(content)
-    if code_result and code_result.confidence >= 0.5:
+    if code_result and code_result.confidence >= _CODE_MIN_CONFIDENCE:
         return code_result
 
     # 10. Space-aligned command output is last, only claims what would
@@ -781,17 +781,36 @@ def _has_outer_pipes(row: str) -> bool:
     return s.startswith("|") and _has_unescaped_trailing_pipe(s)
 
 
-def _md_header_cell_count(row: str, sep: str = "") -> int:
+def _has_matching_framed_md_row(lines: list[str], i: int, cols: int) -> bool:
+    """True when ``lines[i + 2]`` continues a framed markdown table of ``cols`` cells."""
+    if i + 2 >= len(lines):
+        return False
+    body = lines[i + 2]
+    return (
+        _has_outer_pipes(body) and _md_cell_count(body) == cols and not _is_md_separator_shape(body)
+    )
+
+
+def _md_header_cell_count(
+    row: str,
+    sep: str = "",
+    *,
+    lines: list[str] | None = None,
+    index: int = 0,
+) -> int:
     """Count columns in a candidate markdown header row.
 
-    When both header and separator have explicit outer frames (e.g.
-    ``| Job ||`` above ``|---|---|``), empty edge cells are preserved via
-    ``_md_cell_count``. Otherwise outer pipe runs are stripped so CSV rows like
-    ``||unknown``, ``unknown||``, or ``||unknown||`` above an unframed dash row
-    do not masquerade as multi-column markdown headers.
+    When header, separator, and the following body row form a framed markdown
+    table (e.g. ``| Job ||``, ``|---|---|``, ``| job-0 | ready |`` after a
+    caption), empty edge cells are preserved via ``_md_cell_count``. Otherwise
+    outer pipe runs are stripped so CSV rows like ``||unknown``, ``unknown||``,
+    ``||unknown||``, or ``|Job||`` above ``|---|---|`` inside an unframed
+    export do not masquerade as multi-column markdown headers.
     """
     if _has_outer_pipes(row) and _has_outer_pipes(sep):
-        return _md_cell_count(row)
+        cols = _md_cell_count(row)
+        if lines is not None and _has_matching_framed_md_row(lines, index, cols):
+            return cols
     s = row.strip().lstrip("|")
     while _has_unescaped_trailing_pipe(s):
         s = s[:-1]
@@ -814,9 +833,15 @@ def _is_md_separator_shape(row: str) -> bool:
     return all(_MD_SEP_CELL.match(c) for c in cells)
 
 
-def _has_collapsed_markdown_header(row: str, sep: str = "") -> bool:
+def _has_collapsed_markdown_header(
+    row: str,
+    sep: str = "",
+    *,
+    lines: list[str] | None = None,
+    index: int = 0,
+) -> bool:
     """True when escapes or inline code hide pipes so a piped header collapses to <2 cells."""
-    if _md_header_cell_count(row, sep) >= 2:
+    if _md_header_cell_count(row, sep, lines=lines, index=index) >= 2:
         return False
     raw_cells = [c.strip() for c in row.strip().strip("|").split("|") if c.strip()]
     return len(raw_cells) >= 2
@@ -828,9 +853,11 @@ def _has_markdown_table_shape(lines: list[str]) -> bool:
         header, sep = lines[i], lines[i + 1]
         if "|" not in header or not _is_md_separator_shape(sep):
             continue
-        if _has_collapsed_markdown_header(header, sep):
+        if _has_collapsed_markdown_header(header, sep, lines=lines, index=i):
             return True
-        if _md_header_cell_count(header, sep) >= 2 and not _is_md_separator(sep):
+        if _md_header_cell_count(header, sep, lines=lines, index=i) >= 2 and not _is_md_separator(
+            sep
+        ):
             return True
     return False
 
@@ -840,7 +867,7 @@ def _try_detect_markdown_table(lines: list[str]) -> DetectionResult | None:
     for i in range(len(lines) - 1):
         header, sep = lines[i], lines[i + 1]
         if "|" in header and _is_md_separator(sep):
-            cols = _md_header_cell_count(header, sep)
+            cols = _md_header_cell_count(header, sep, lines=lines, index=i)
             if cols >= 2:
                 return DetectionResult(
                     ContentType.TABULAR,
@@ -1154,6 +1181,10 @@ def _try_detect_structured_config(content: str) -> DetectionResult | None:
         min(0.9, 0.55 + share * 0.35),
         {"flavor": "yaml", "keys": yaml_keys, "list_items": yaml_lists},
     )
+
+
+# Confidence at which the regex chain accepts a ``_try_detect_code`` verdict.
+_CODE_MIN_CONFIDENCE = 0.5
 
 
 def _try_detect_code(content: str) -> DetectionResult | None:

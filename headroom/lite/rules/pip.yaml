@@ -1,0 +1,80 @@
+# pip and uv install chatter. Errors, "Successfully installed ..." and
+# resolver conflicts are kept.
+domain: pip
+scope:
+  # Markers only pip prints; a bare "Downloading x" or "Collecting x" is not enough.
+  - '^\s*(Requirement already satisfied: |Successfully installed |Installing collected packages: )'
+  - '^\s*(Downloading|Using cached) \S+\.(whl|tar\.gz|zip)\b'
+  - '^\s*WARNING: Retrying \(Retry\('
+  - '^\[notice\] '
+  - '^\s*(Resolved|Prepared|Installed|Audited|Built) \d+ packages? in'
+  - '^hint: Build failures usually indicate'
+rules:
+  - id: pip.already-satisfied
+    drop: '^\s*Requirement already satisfied: '
+    note: '[{n} already-satisfied requirements]'
+    examples:
+      - in: |
+          Requirement already satisfied: six in ./venv/lib/python3.11/site-packages (1.16.0)
+          Requirement already satisfied: idna>=2.5 in ./venv/lib/python3.11/site-packages (3.7)
+          Successfully installed foo-1.0
+        out: |
+          [2 already-satisfied requirements]
+          Successfully installed foo-1.0
+  - id: pip.fetch-progress
+    drop: '^\s*(Collecting \S+( \(from .*\))?\s*$|(Downloading|Using cached) \S+\.(whl|tar\.gz|zip)\b|Obtaining file:|Preparing metadata \(|Getting requirements to build|Installing build dependencies|Building wheel for \S+ \(|Created wheel for |Stored in directory: |  Downloading \S+ \()'
+    examples:
+      - in: |
+          Collecting requests
+            Downloading requests-2.32.3-py3-none-any.whl (64 kB)
+          Using cached idna-3.7-py3-none-any.whl (66 kB)
+          Installing collected packages: idna, requests
+          Successfully installed idna-3.7 requests-2.32.3
+        out: |
+          Installing collected packages: idna, requests
+          Successfully installed idna-3.7 requests-2.32.3
+  - id: pip.progress-bar
+    drop: '^\s*[━╸╺─]{8,}\s*[\d.]+/[\d.]+ [kMG]?B'
+    examples:
+      - in: |
+          Downloading numpy-2.0.0.whl (18.3 MB)
+             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 18.3/18.3 MB 40.1 MB/s eta 0:00:00
+          Successfully installed numpy-2.0.0
+        out: |
+          Downloading numpy-2.0.0.whl (18.3 MB)
+          Successfully installed numpy-2.0.0
+  - id: pip.new-release-notice
+    drop: '^\[notice\] (A new release of pip is available|To update, run: )'
+    examples:
+      - in: |
+          Successfully installed foo-1.0
+          [notice] A new release of pip is available: 24.0 -> 24.2
+          [notice] To update, run: pip install --upgrade pip
+        out: |
+          Successfully installed foo-1.0
+  - id: pip.retry-repeats
+    # Every retry prints the same warning (only the count differs); the first one
+    # says the network is down.
+    drop: '^\s*WARNING: Retrying \(Retry\(total=\d+'
+    keep_first: true
+    allow_error: true
+    note: '[{n} more retry warnings]'
+    examples:
+      - in: |
+          WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NewConnectionError'
+          WARNING: Retrying (Retry(total=3, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NewConnectionError'
+          WARNING: Retrying (Retry(total=2, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NewConnectionError'
+          ERROR: Could not find a version that satisfies the requirement foo
+        out: |
+          WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NewConnectionError'
+          [2 more retry warnings]
+          ERROR: Could not find a version that satisfies the requirement foo
+  - id: uv.build-failure-hint
+    drop: '^hint: Build failures usually indicate a problem with the package or the build environment\.?\s*$'
+    allow_error: true
+    examples:
+      - in: |
+          error: Failed to build `foo @ file:///workspace`
+          hint: Build failures usually indicate a problem with the package or the build environment.
+        out: |
+          error: Failed to build `foo @ file:///workspace`
