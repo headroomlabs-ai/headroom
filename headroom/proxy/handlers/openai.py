@@ -48,6 +48,7 @@ from headroom.proxy.helpers import (
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
+from headroom.proxy.memory_scope import resolve_memory_scope, strip_injected_memory
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
@@ -4326,6 +4327,17 @@ class OpenAIHandlerMixin:
             mode_name=get_memory_injection_mode(),
         )
         memory_decision.apply_to_tags(tags)
+        # Memory-affected requests must not share response-cache entries
+        # across scopes: the injected context (or memory-tool answer) is
+        # derived from the caller's memory scope, not the raw request.
+        memory_scope, tracker_partition = resolve_memory_scope(
+            decision=memory_decision,
+            memory_handler=self.memory_handler,
+            user_id=memory_user_id,
+            request_context=memory_request_ctx,
+            mode=getattr(self.config, "mode", None),
+        )
+        memory_context_injectable = tracker_partition is not None
 
         # Snapshot cache-key fields ONCE here (pre-upstream), reused verbatim
         # at the cache.set site below — re-reading body at set risks a mutated
@@ -4384,7 +4396,9 @@ class OpenAIHandlerMixin:
         # Only resolved when the cache can be used, so streaming and
         # cache-disabled requests never pay for identity resolution.
         cache_partition = (
-            compute_request_cache_partition(request) if self.cache and not stream else None
+            compute_request_cache_partition(request, memory_scope=memory_scope)
+            if self.cache and not stream and not memory_context_injectable
+            else None
         )
         # Check cache
         if self.cache and not stream and cache_partition is not None:
@@ -4524,7 +4538,10 @@ class OpenAIHandlerMixin:
         )
         await bind_http_file_session(self, request)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
-            openai_session_id, "openai", messages=original_client_messages
+            openai_session_id,
+            "openai",
+            messages=original_client_messages,
+            partition=tracker_partition,
         )
 
         # PR-A6 (P5-50, preps P0-6): session-sticky `OpenAI-Beta` merge.
@@ -5117,6 +5134,7 @@ class OpenAIHandlerMixin:
         # prepend. The cache hot zone (system messages) is sacrosanct —
         # invariant I2. See REALIGNMENT/03-phase-A-lockdown.md PR-A3.
         memory_context_injected = False
+        memory_injected_text: str | None = None
         memory_tools_injected = False
         # Memory tools this proxy injected and runs itself; every other call,
         # memory-named or not, goes back to the client.
@@ -5193,6 +5211,7 @@ class OpenAIHandlerMixin:
                             if bytes_appended > 0:
                                 optimized_messages = new_messages
                                 memory_context_injected = True
+                                memory_injected_text = memory_context
                                 log_memory_injection(
                                     request_id=request_id,
                                     session_id=None,
@@ -5672,6 +5691,7 @@ class OpenAIHandlerMixin:
                         waste_signals=waste_signals_dict,
                         prefix_tracker=openai_prefix_tracker,
                         optimized_messages=optimized_messages,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         backend=request_backend,
                         conversation_key=chat_conversation_key,
@@ -5890,6 +5910,9 @@ class OpenAIHandlerMixin:
                     # (hit / ttl_expiry / prefix_change) and record it BEFORE
                     # update_from_response overwrites the prior-turn state. Feeds the
                     # offline TTL learner (HEADROOM_CACHE_TTL_LEARN); best-effort.
+                    tracker_messages = strip_injected_memory(
+                        optimized_messages, memory_injected_text
+                    )
                     try:
                         from headroom.cache.ttl_observations import (
                             observations_enabled,
@@ -5906,7 +5929,7 @@ class OpenAIHandlerMixin:
                                 model=model,
                                 attribution=openai_prefix_tracker.classify_cache_miss(
                                     cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=optimized_messages,
+                                    current_forwarded_messages=tracker_messages,
                                 ),
                             )
                     except Exception as e:
@@ -5919,7 +5942,7 @@ class OpenAIHandlerMixin:
                     openai_prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=cache_write_tokens,
-                        messages=optimized_messages,
+                        messages=tracker_messages,
                         original_messages=original_client_messages,
                     )
 
@@ -6046,6 +6069,7 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=openai_prefix_tracker,
+                    injected_memory_text=memory_injected_text,
                     original_messages=original_client_messages,
                     outcome_provider=openai_chat_outcome_provider,
                     conversation_key=chat_conversation_key,
@@ -6438,6 +6462,7 @@ class OpenAIHandlerMixin:
                 )
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
+                tracker_messages = strip_injected_memory(optimized_messages, memory_injected_text)
                 try:
                     from headroom.cache.ttl_observations import (
                         observations_enabled,
@@ -6452,7 +6477,7 @@ class OpenAIHandlerMixin:
                             model=model,
                             attribution=openai_prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=optimized_messages,
+                                current_forwarded_messages=tracker_messages,
                             ),
                         )
                 except Exception as e:
@@ -6465,7 +6490,7 @@ class OpenAIHandlerMixin:
                 openai_prefix_tracker.update_from_response(
                     cache_read_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
-                    messages=optimized_messages,
+                    messages=tracker_messages,
                     original_messages=original_client_messages,
                 )
 

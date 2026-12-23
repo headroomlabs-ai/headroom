@@ -1,0 +1,218 @@
+"""Memory-scope partitioning for response caches and prefix trackers.
+
+When Headroom injects stored memories into a request, the forwarded bytes (and
+so the answer) depend on the caller's memory scope — the resolved user and
+project store — not just the client's raw request. Response-cache entries and
+prefix-tracker replay state must never cross those scopes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from headroom.proxy.internal_header_policy import MEMORY_SCOPE_HEADERS
+from headroom.proxy.modes import is_cache_mode
+
+
+def _resolve_store_scope(memory_handler: Any, request_context: Any | None) -> Any | None:
+    router = getattr(memory_handler, "_router", None)
+    scope_for = getattr(router, "scope_for", None)
+    if request_context is not None and callable(scope_for):
+        return scope_for(request_context)
+    return None
+
+
+def _scope_unresolved(memory_handler: Any, request_context: Any | None, scope: Any | None) -> bool:
+    if scope is not None:
+        mode = getattr(scope, "mode", None)
+        return (
+            getattr(mode, "value", str(mode)) == "project"
+            and getattr(scope, "project_key", None) is None
+            and getattr(scope, "db_path", None) is None
+        )
+    is_unresolved = getattr(memory_handler, "is_project_unresolved", None)
+    return bool(callable(is_unresolved) and is_unresolved(request_context))
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    if not hasattr(headers, "items"):
+        return None
+    for key, value in headers.items():
+        if str(key).lower() == name and value is not None:
+            text = str(value).strip()
+            return text or None
+    return None
+
+
+def _memory_scope_for(
+    user_id: str | None,
+    request_context: Any | None,
+    scope: Any | None,
+) -> str | None:
+    if not user_id:
+        return None
+    material: dict[str, Any] = {"user_id": str(user_id)}
+    if scope is not None:
+        project_key = getattr(scope, "project_key", None)
+        db_path = getattr(scope, "db_path", None)
+        if project_key is None and db_path is None:
+            return None
+        mode = getattr(scope, "mode", None)
+        material["mode"] = getattr(mode, "value", str(mode))
+        material["project_key"] = project_key
+        material["db_path"] = str(db_path) if db_path is not None else None
+    else:
+        headers = getattr(request_context, "headers", None) or {}
+        for name in sorted(MEMORY_SCOPE_HEADERS):
+            value = _header_value(headers, name)
+            if value:
+                material[name] = value
+    payload = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+
+def memory_scope_key(
+    memory_handler: Any | None,
+    user_id: str | None,
+    request_context: Any | None,
+) -> str | None:
+    """Stable digest of the memory store + user a request resolves to.
+
+    Returns ``None`` when no usable memory scope exists: no handler/user, or a
+    fail-closed unresolved project (``project`` storage mode with no target).
+    """
+    if memory_handler is None:
+        return None
+    scope = _resolve_store_scope(memory_handler, request_context)
+    return _memory_scope_for(user_id, request_context, scope)
+
+
+def _context_injection_active(
+    decision: Any,
+    memory_handler: Any | None,
+    request_context: Any | None,
+    mode: str | None,
+    scope: Any | None,
+) -> bool:
+    if not decision or not getattr(decision, "inject", False) or memory_handler is None:
+        return False
+    if is_cache_mode(mode):
+        return False
+    config = getattr(memory_handler, "config", None)
+    if config is not None and not getattr(config, "inject_context", False):
+        return False
+    memory_mode = getattr(config, "mode", None) if config is not None else None
+    if getattr(memory_mode, "value", memory_mode) == "tool":
+        return False
+    mode_name = getattr(decision, "mode_name", None)
+    if mode_name is None:
+        from headroom.proxy.helpers import get_memory_injection_mode
+
+        mode_name = get_memory_injection_mode()
+    if mode_name in ("disabled", "tool"):
+        return False
+    return not _scope_unresolved(memory_handler, request_context, scope)
+
+
+def memory_context_injection_active(
+    *,
+    decision: Any,
+    memory_handler: Any | None,
+    request_context: Any | None,
+    mode: str | None,
+) -> bool:
+    """True when this request can receive auto-injected memory context.
+
+    Cache mode skips context injection to keep the provider prefix byte-stable,
+    a handler without ``inject_context`` never appends context, ``tool`` memory
+    mode and the disabled/tool injection modes return no context, and a
+    fail-closed unresolved project has no store to read.
+    """
+    if not decision or not getattr(decision, "inject", False) or memory_handler is None:
+        return False
+    scope = _resolve_store_scope(memory_handler, request_context)
+    return _context_injection_active(decision, memory_handler, request_context, mode, scope)
+
+
+def resolve_memory_scope(
+    *,
+    decision: Any,
+    memory_handler: Any | None,
+    user_id: str | None,
+    request_context: Any | None,
+    mode: str | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(memory_scope, tracker_partition)`` for one request.
+
+    Resolves the memory store once and reuses ``decision.mode_name`` instead of
+    re-reading the injection-mode environment. ``memory_scope`` keys the
+    response-cache partition for any memory-enabled request;
+    ``tracker_partition`` is set only when memory context may be injected
+    (where the forwarded bytes carry scope-specific memory), and namespaces
+    the prefix tracker. Both are ``None`` when memory is inactive.
+    """
+    if not decision or not getattr(decision, "inject", False) or memory_handler is None:
+        return None, None
+    scope = _resolve_store_scope(memory_handler, request_context)
+    memory_scope = _memory_scope_for(user_id, request_context, scope)
+    if memory_scope is None:
+        return None, None
+    if not _context_injection_active(decision, memory_handler, request_context, mode, scope):
+        return memory_scope, None
+    return memory_scope, memory_scope
+
+
+def _strip_memory_from_text(text: str, injected_text: str) -> str | None:
+    for separator in ("\n\n", "\n"):
+        needle = separator + injected_text
+        index = text.rfind(needle)
+        if index >= 0:
+            return text[:index] + text[index + len(needle) :]
+    return None
+
+
+def strip_injected_memory(
+    messages: list[dict[str, Any]],
+    injected_text: str | None,
+) -> list[dict[str, Any]]:
+    """Remove the memory-context block Headroom appended before recording a snapshot.
+
+    Injection appends ``"\\n\\n" + injected_text`` verbatim to a text block (or
+    string content) of the latest user turn. Matches the newline-separated
+    injected block anywhere in the message text rather than only as a trailing
+    suffix, so later pipeline-extension or turn-hook mutations (appended
+    steering text, trimmed surrounding whitespace) still leave the proxy block
+    removable while user-authored text is preserved. Returns the input list
+    unchanged when nothing matches.
+    """
+    if not injected_text or not messages:
+        return messages
+    for idx in range(len(messages) - 1, -1, -1):
+        message = messages[idx]
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            stripped = _strip_memory_from_text(content, injected_text)
+            if stripped is not None:
+                return [*messages[:idx], {**message, "content": stripped}, *messages[idx + 1 :]]
+        if isinstance(content, list):
+            for block_idx, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                text = block.get("text")
+                if not isinstance(text, str):
+                    continue
+                stripped = _strip_memory_from_text(text, injected_text)
+                if stripped is not None:
+                    trimmed_block = {**block, "text": stripped}
+                    new_content = [
+                        *content[:block_idx],
+                        trimmed_block,
+                        *content[block_idx + 1 :],
+                    ]
+                    new_message = {**message, "content": new_content}
+                    return [*messages[:idx], new_message, *messages[idx + 1 :]]
+    return messages

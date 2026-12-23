@@ -2069,6 +2069,7 @@ class SessionTrackerStore:
         messages: list[dict[str, Any]] | None = None,
         cache_affinity: str | None = None,
         cache_ttl_seconds: int | None = None,
+        partition: str | None = None,
     ) -> PrefixCacheTracker:
         """Resolve the tracker for THIS conversation within a session id (#2085).
 
@@ -2113,11 +2114,20 @@ class SessionTrackerStore:
             cache_ttl_seconds: Resolved provider cache lifetime for this
                 request. It extends this lineage's cleanup retention before
                 the periodic sweep.
+            partition: Optional per-request scope (e.g. a memory scope digest)
+                that the forwarded bytes depend on. Trackers and lineages are
+                namespaced by it so two scopes never share replay state; the
+                caller's session id stays untouched for session-sticky state.
 
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
         from headroom.paths import retains_content
+
+        if partition:
+            # NUL cannot appear in an HTTP header, so the synthetic namespace
+            # cannot collide with a client-supplied session id.
+            session_id = f"{session_id}\x00p:{partition}"
 
         if (
             not messages

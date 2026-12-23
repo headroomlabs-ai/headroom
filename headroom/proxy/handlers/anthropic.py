@@ -95,6 +95,7 @@ from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
+from headroom.proxy.memory_scope import resolve_memory_scope, strip_injected_memory
 from headroom.proxy.model_router import estimate_input_tokens, request_max_tokens
 from headroom.proxy.nonstream_sse_policy import should_recover_sse_reply
 from headroom.proxy.outcome import RequestOutcome
@@ -1966,6 +1967,17 @@ class AnthropicHandlerMixin:
                 mode_name=get_memory_injection_mode(),
             )
             memory_decision.apply_to_tags(tags)
+            # Memory-affected requests must not share response-cache entries
+            # across scopes: the injected context (or memory-tool answer) is
+            # derived from the caller's memory scope, not the raw request.
+            memory_scope, tracker_partition = resolve_memory_scope(
+                decision=memory_decision,
+                memory_handler=self.memory_handler,
+                user_id=memory_user_id,
+                request_context=memory_request_ctx,
+                mode=getattr(self.config, "mode", None),
+            )
+            memory_context_injectable = tracker_partition is not None
 
             # Snapshot cache-key fields from the request body ONCE here
             # (pre-upstream) and reuse them verbatim at the cache.set site
@@ -2024,7 +2036,9 @@ class AnthropicHandlerMixin:
             # Only resolved when the cache can be used, so streaming and
             # cache-disabled requests never pay for identity resolution.
             cache_partition = (
-                compute_request_cache_partition(request) if self.cache and not stream else None
+                compute_request_cache_partition(request, memory_scope=memory_scope)
+                if self.cache and not stream and not memory_context_injectable
+                else None
             )
             # Check cache (non-streaming only)
             cache_hit = False
@@ -2285,6 +2299,7 @@ class AnthropicHandlerMixin:
                 messages=session_messages,
                 cache_affinity=cache_affinity,
                 cache_ttl_seconds=_cc_ttl,
+                partition=tracker_partition,
             )
             # Snapshot lineage state once.  Reusing the same pair for delta
             # extraction, byte-stable replay, and breakpoint placement keeps
@@ -3525,6 +3540,7 @@ class AnthropicHandlerMixin:
             # Gate both context and tools on request policy and storage scope.
             # Missing scope also blocks replay of previously injected definitions.
             memory_context_injected = False
+            memory_injected_text: str | None = None
             memory_tools_injected = False
             # Memory tools this proxy injected and must execute itself; the
             # streaming path withholds their calls from the client.
@@ -3604,6 +3620,7 @@ class AnthropicHandlerMixin:
                                 )
                                 if optimized_messages is not before:
                                     memory_context_injected = True
+                                    memory_injected_text = memory_context
                                     log_memory_injection(
                                         request_id=request_id,
                                         session_id=session_id,
@@ -4560,6 +4577,7 @@ class AnthropicHandlerMixin:
                             original_messages=original_client_messages,
                             prefix_tracker=prefix_tracker,
                             optimized_messages=optimized_messages,
+                            injected_memory_text=memory_injected_text,
                             backend=request_backend,
                             conversation_key=_conversation_key,
                             conversation_tokens_saved=_conversation_saved,
@@ -4678,8 +4696,9 @@ class AnthropicHandlerMixin:
                         # mode falls back to full unmodified passthrough every
                         # turn instead of compressing the append-only delta.
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
-                            optimized_messages
+                        tracker_forwarded = strip_injected_memory(
+                            self._without_proactive_expansion_messages(optimized_messages),
+                            memory_injected_text,
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -5047,6 +5066,7 @@ class AnthropicHandlerMixin:
                         memory_user_id=memory_user_id,
                         pipeline_timing=pipeline_timing,
                         prefix_tracker=prefix_tracker,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         conversation_key=_conversation_key,
                         conversation_tokens_saved=_conversation_saved,
@@ -5882,8 +5902,9 @@ class AnthropicHandlerMixin:
                         # CCR expansion turn: the client never resends it, so
                         # overlay must replay the pre-injection bytes (#4287).
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
-                            optimized_messages
+                        tracker_forwarded = strip_injected_memory(
+                            self._without_proactive_expansion_messages(optimized_messages),
+                            memory_injected_text,
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)

@@ -23,6 +23,12 @@ FRONT_RELAY_PROOF_HEADER = "x-headroom-front-proof"
 # forwarded upstream, whatever HEADROOM_STRIP_INTERNAL_HEADERS says.
 NEVER_FORWARDED_HEADERS: frozenset[str] = frozenset({PROXY_TOKEN_HEADER, FRONT_RELAY_PROOF_HEADER})
 
+# Headroom consumes these before forwarding, but they select the caller's
+# memory scope, which shapes any memory-injected answer.
+MEMORY_SCOPE_HEADERS: frozenset[str] = frozenset(
+    {"x-headroom-user-id", "x-headroom-project-id", "x-headroom-cwd"}
+)
+
 # Name components that mark an ``x-headroom-*`` header (or the tag key derived
 # from it by stripping the prefix) as credential material rather than a label.
 # Names are lower-cased, ``_`` is folded to ``-`` and the name is split on

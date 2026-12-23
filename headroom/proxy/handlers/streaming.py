@@ -46,6 +46,7 @@ import httpx
 from headroom.copilot_auth import apply_copilot_api_auth
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
+from headroom.proxy.memory_scope import strip_injected_memory
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
@@ -936,6 +937,7 @@ class StreamingMixin:
         pipeline_timing: dict[str, float] | None = None,
         prefix_tracker: Any | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: str | None = None,
         full_sse_data: str = "",
         parsed_response: dict[str, Any] | None = None,
         client: str | None = None,
@@ -1074,6 +1076,7 @@ class StreamingMixin:
                     _gemini_payload.get("contents", []),
                     _gemini_payload.get("systemInstruction"),
                 )
+            forwarded_messages = strip_injected_memory(forwarded_messages, injected_memory_text)
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
 
@@ -1206,6 +1209,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None = None,
         body_mutated: bool = True,
         mutation_reasons: list[str] | None = None,
+        injected_memory_text: str | None = None,
         memory_request_ctx: Any | None = None,
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
@@ -1257,6 +1261,7 @@ class StreamingMixin:
                 original_body_bytes=original_body_bytes,
                 body_mutated=body_mutated,
                 mutation_reasons=mutation_reasons,
+                injected_memory_text=injected_memory_text,
                 memory_request_ctx=memory_request_ctx,
                 outcome_provider=outcome_provider,
                 waste_signals=waste_signals,
@@ -1295,6 +1300,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None,
         body_mutated: bool,
         mutation_reasons: list[str] | None,
+        injected_memory_text: str | None,
         memory_request_ctx: Any | None,
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
@@ -1759,6 +1765,7 @@ class StreamingMixin:
                 pipeline_timing=pipeline_timing,
                 prefix_tracker=prefix_tracker,
                 original_messages=original_messages,
+                injected_memory_text=injected_memory_text,
                 client=client,
                 waste_signals=waste_signals,
                 status_code=upstream_response.status_code,
@@ -2202,6 +2209,7 @@ class StreamingMixin:
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=prefix_tracker,
                     original_messages=original_messages,
+                    injected_memory_text=injected_memory_text,
                     full_sse_data=_final_full_sse_data,
                     parsed_response=parsed_response,
                     client=client,
@@ -2264,6 +2272,7 @@ class StreamingMixin:
         original_messages: list[dict] | None = None,
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
+        injected_memory_text: str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
@@ -2453,6 +2462,7 @@ class StreamingMixin:
                     strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
                     if callable(strip_expansion) and provider == "anthropic":
                         tracker_messages = strip_expansion(tracker_messages)
+                    tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
                     if full_sse_bytes:
@@ -2561,6 +2571,7 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
@@ -2721,6 +2732,7 @@ class StreamingMixin:
                         if optimized_messages is not None
                         else body.get("messages", [])
                     )
+                    tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
                     prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
                         cache_write_tokens=cache_write_tokens,
