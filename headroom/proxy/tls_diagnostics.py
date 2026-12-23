@@ -546,24 +546,26 @@ def loopback_no_proxy_gap(environ: Mapping[str, str]) -> str | None:
     return proxy_var
 
 
-_BRACKETED_IPV6_ENTRY = re.compile(r"^\[(?P<addr>[^\]]*:[^\]]*)\](?::\d+)?$")
+_BRACKETED_IPV6_ENTRY = re.compile(r"^\[(?P<addr>[^\]]*:[^\]]*)\](?::(?P<port>\d+))?$")
 
 
 def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
-    """Strip brackets from IPv6 entries in ``NO_PROXY``/``no_proxy`` in place.
+    """Strip brackets from IPv6 entries in ``NO_PROXY`` in place.
 
     Container/VM environments commonly export ``NO_PROXY=...,::1,[::1]``.
     httpx (``trust_env``) cannot parse the bracketed form and raises
     ``InvalidURL: Invalid port: ':1]'`` while building its client, which
     killed proxy startup with an error that never mentions NO_PROXY
-    (#5404). The unbracketed form parses fine. A ``[addr]:port`` entry
-    loses its port — httpx has no unbracketed spelling for IPv6-plus-port,
-    and bypassing the proxy for that host on every port is the intent the
-    entry expresses. Returns the variables rewritten; an environment with
-    no bracketed entries is left byte-for-byte alone.
+    (#5404). The unbracketed form parses fine. A port-specific
+    ``[addr]:port`` entry is rewritten to ``all://[addr]:port``, the
+    spelling httpx accepts, so other ports on that host still use the
+    proxy. Variable names match case-insensitively (urllib lowercases
+    names when reading proxy settings on POSIX, so ``No_Proxy`` counts)
+    and keep their original spelling. Returns the variables rewritten;
+    an environment with no bracketed entries is left byte-for-byte alone.
     """
     written: list[str] = []
-    for var in ("NO_PROXY", "no_proxy"):
+    for var in [name for name in environ if name.lower() == "no_proxy"]:
         raw = environ.get(var)
         if not raw or "[" not in raw:
             continue
@@ -573,7 +575,8 @@ def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
             stripped = entry.strip()
             match = _BRACKETED_IPV6_ENTRY.match(stripped)
             if match:
-                stripped = match.group("addr")
+                port = match.group("port")
+                stripped = f"all://[{match.group('addr')}]:{port}" if port else match.group("addr")
                 changed = True
             if stripped and stripped not in entries:
                 entries.append(stripped)
