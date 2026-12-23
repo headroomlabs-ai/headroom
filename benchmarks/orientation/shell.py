@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 import httpx
@@ -115,13 +114,28 @@ def paths(files, requested):
 
 
 def glob_match(path, glob):
-    glob = glob.removeprefix("**/")
-    if "**" in glob or "{" in glob:
-        raise ValueError
+    """rg's glob syntax: "*" stays inside one directory, "**" crosses them, "{a,b}" alternates."""
     if "/" not in glob:
-        return fnmatchcase(PurePosixPath(path).name, glob)
-    have, want = path.split("/"), glob.lstrip("/").split("/")
-    return len(have) == len(want) and all(map(fnmatchcase, have, want))
+        path = PurePosixPath(path).name
+    pattern, depth = "", 0
+    for token in re.findall(r"\*\*/|\*\*|\[!?\]?[^\]]*\]|.", glob.lstrip("/")):
+        if token == "{":
+            depth += 1
+            pattern += "(?:"
+        elif token == "}" and depth:
+            depth -= 1
+            pattern += ")"
+        elif token == "," and depth:
+            pattern += "|"
+        elif token.startswith("[") and len(token) > 1:
+            pattern += token.replace("[!", "[^", 1)
+        else:
+            wildcards = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+            pattern += wildcards.get(token, re.escape(token))
+    try:
+        return bool(re.fullmatch(pattern, path))
+    except re.error as error:
+        raise ValueError(f"unsupported glob {glob!r}") from error
 
 
 def selected(path, globs):

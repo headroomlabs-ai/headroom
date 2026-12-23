@@ -37,6 +37,14 @@ def test_search_honors_file_filters(command):
 
 
 @needs_rg
+@pytest.mark.parametrize("glob", ["billing/**/*.py", "billing/{entry,ledger}.py"])
+def test_search_accepts_recursive_and_brace_globs(glob):
+    files = FILES | {"billing/ledger.py": "invoice_due\n", "queue/entry.py": "invoice_due\n"}
+    out = shell.shell(f"rg -g '{glob}' invoice_due", files)
+    assert "billing/entry.py" in out and "billing/ledger.py" in out and "queue" not in out
+
+
+@needs_rg
 def test_and_skips_after_failed_search():
     assert shell.shell("rg missing && cat billing/entry.py", FILES) == "No matches"
     assert "def invoice_due" in shell.shell("rg missing && ls ; cat billing/entry.py", FILES)
