@@ -847,6 +847,18 @@ class TestHuggingFaceDownloadOffline:
 
         assert hf_from_pretrained_local_first(loader, "acme/model", purpose="test") == at_load
 
+    def test_offline_overrides_an_operator_hub_kernels_opt_in(
+        self, offline: None, no_sockets: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from headroom.onnx_runtime import hf_from_pretrained_local_first
+
+        monkeypatch.setenv("USE_HUB_KERNELS", "YES")
+
+        def loader(name: str, **kwargs: object) -> str | None:
+            return os.environ.get("USE_HUB_KERNELS")
+
+        assert hf_from_pretrained_local_first(loader, "acme/model", purpose="test") == "NO"
+
     def test_a_cold_cache_is_refused(
         self, offline: None, no_sockets: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:

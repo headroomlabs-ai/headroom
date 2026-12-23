@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any
 
-from headroom.offline import guard_egress
+from headroom.offline import guard_egress, is_offline
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +255,8 @@ def hf_from_pretrained_local_first(
     this guard is what makes it one for model loaders.
 
     Also turns off Transformers' automatic Hub kernel loading for the process
-    (``USE_HUB_KERNELS=NO``) unless the operator set the variable themselves.
+    (``USE_HUB_KERNELS=NO``) unless the operator set the variable themselves;
+    under ``HEADROOM_OFFLINE`` it is turned off regardless.
 
     Args:
         loader: The ``from_pretrained``-style callable.
@@ -279,8 +280,12 @@ def hf_from_pretrained_local_first(
         to fall back to), or when the remote attempt itself fails.
     """
     # transformers>=5.25 otherwise fetches native "Hub kernels" at load time,
-    # outside this pin and offline guard. An explicit USE_HUB_KERNELS wins.
-    os.environ.setdefault("USE_HUB_KERNELS", "NO")
+    # outside this pin and the egress guard (even on a warm weight cache). An
+    # explicit USE_HUB_KERNELS wins, except over HEADROOM_OFFLINE.
+    if is_offline():
+        os.environ["USE_HUB_KERNELS"] = "NO"
+    else:
+        os.environ.setdefault("USE_HUB_KERNELS", "NO")
     kwargs.pop("local_files_only", None)
     # Local directories have no revision to pin — passing `revision=` to a
     # loader pointed at a path is, at best, ignored and at worst an error.
