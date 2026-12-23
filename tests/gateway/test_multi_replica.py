@@ -1857,3 +1857,94 @@ def test_a_late_booking_cancelled_before_its_write_can_be_retried(replicas, monk
     asyncio.run(cancelled_while_waiting())
     assert written == []
     assert proxy.gateway_shared_turns.dig_up(turn_id, None) == (tombstone, True)
+
+
+class _CancelWhileWaitingForTheExpiry(dict):  # type: ignore[type-arg]
+    """``expiry_bookings`` whose first lookup of ``turn_id`` reports the
+    expiry's booking as still running and cancels the handler waiting on it."""
+
+    def __init__(self, turn_id: str) -> None:
+        super().__init__()
+        self.turn_id, self.fired = turn_id, False
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        import asyncio
+
+        if key != self.turn_id or self.fired:
+            return super().get(key, default)
+        self.fired = True
+        loop = asyncio.get_running_loop()
+        loop.call_soon(asyncio.current_task().cancel)  # type: ignore[union-attr]
+        return loop.create_future()  # never finishes
+
+
+@pytest.mark.parametrize("timing", ["before-write", "during-write"])
+def test_a_cancelled_late_relay_redelivered_books_one_correction(
+    shared_redis, make_headroom_client, monkeypatch, timing
+):
+    """A late relay's handler is cancelled at /v1/compress/response, before
+    its correction write or while the shielded write runs, and the gateway
+    redelivers it. The ledger ends with one measured entry at the reported
+    usage's price, the expiry's estimate replaced, not doubled."""
+    import asyncio
+
+    model = "claude-sonnet-4-20250514"
+    client = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [client])
+    proxy = client.app.state.proxy
+    tracker, metrics = proxy.cost_tracker, proxy.metrics
+    turn_id = compress(client, {**_chat(big_tool_history(), "conv-cancel"), "model": model}).json()[
+        "turn_id"
+    ]
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    client.portal.call(proxy.gateway_turns.sweep)
+    client.portal.call(_yield_loop)
+    estimate = tracker.period_cost_breakdown()
+    assert (estimate["records"], estimate["estimated_records"]) == (1, 1)
+    assert estimate["measured_usd"] == 0 and estimate["estimated_usd"] > 0
+    output_before = metrics.tokens_output_total
+
+    corrections: list[Any] = []
+    record = proxy._record_request_outcome
+
+    async def recorded(outcome: Any) -> None:
+        corrections.append(outcome)
+        if timing == "during-write" and len(corrections) == 1:
+            # Cancel the handler while it awaits the shielded write.
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)  # type: ignore[union-attr]
+        await record(outcome)
+
+    monkeypatch.setattr(proxy, "_record_request_outcome", recorded)
+    if timing == "before-write":
+        monkeypatch.setattr(
+            proxy.gateway_turns, "expiry_bookings", _CancelWhileWaitingForTheExpiry(turn_id)
+        )
+    usage = {
+        "input_tokens": 1_000,
+        "cache_read_input_tokens": 8_000,
+        "cache_creation_input_tokens": 2_000,
+        "output_tokens": 300,
+    }
+    body = {"turn_id": turn_id, "status": 200, "usage": usage}
+    # The middleware reports the cancelled endpoint as it does a disconnect.
+    with pytest.raises(RuntimeError, match="No response returned"):
+        client.post("/v1/compress/response", json=body)
+    client.portal.call(_yield_loop)  # a shielded write finishes on its own
+
+    redelivered = client.post("/v1/compress/response", json=body)
+    if timing == "before-write":  # nothing was written: the claim was handed back
+        assert redelivered.json()["status"] == "late", redelivered.text
+    else:  # the write finished: the claim was settled
+        assert redelivered.status_code == 404, redelivered.text
+    assert client.post("/v1/compress/response", json=body).status_code == 404
+
+    assert [o.usage_correction for o in corrections] == [True]
+    assert corrections[0].output_tokens == 300
+    assert metrics.tokens_output_total == output_before + 300
+    # $0.0174 = 1,000 uncached at $3/M + 8,000 cache reads at $0.30/M
+    # + 2,000 5m writes at $3.75/M + 300 output at $15/M.
+    ledger = tracker.period_cost_breakdown()
+    assert (ledger["records"], ledger["estimated_records"]) == (1, 0)
+    assert ledger["estimated_usd"] == 0
+    assert ledger["measured_usd"] == pytest.approx(0.0174)
+    assert tracker.get_period_cost() == pytest.approx(0.0174)
