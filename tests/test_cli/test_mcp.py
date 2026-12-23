@@ -293,6 +293,55 @@ class TestMCPServeCommand:
             token=None,
         )
 
+    @pytest.mark.parametrize("bad_token", ["team€2026", "has space"])
+    def test_serve_http_refuses_unusable_token(self, monkeypatch, bad_token):
+        """A token that cannot appear in an Authorization header fails startup."""
+        monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_stdio = AsyncMock()
+        fake_server.run_streamable_http = AsyncMock()
+        fake_server.cleanup = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main,
+                [
+                    "mcp",
+                    "serve",
+                    "--transport",
+                    "http",
+                    "--host",
+                    "0.0.0.0",
+                    "--token",
+                    bad_token,
+                ],
+            )
+
+        assert result.exit_code != 0, result.output
+        assert "ASCII Bearer token" in result.output
+        assert bad_token not in result.output
+        assert "Traceback" not in result.output
+        fake_server.run_streamable_http.assert_not_awaited()
+
+    def test_serve_http_refuses_unusable_env_token(self, monkeypatch):
+        monkeypatch.setenv("HEADROOM_MCP_TOKEN", "team€2026")
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_streamable_http = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main, ["mcp", "serve", "--transport", "http", "--host", "0.0.0.0"]
+            )
+
+        assert result.exit_code != 0, result.output
+        assert "ASCII Bearer token" in result.output
+        assert "team€2026" not in result.output
+        fake_server.run_streamable_http.assert_not_awaited()
+
     def test_serve_http_reads_token_from_env(self, monkeypatch):
         """HEADROOM_MCP_TOKEN satisfies the non-loopback bind policy."""
         monkeypatch.setenv("HEADROOM_MCP_TOKEN", "env-token")

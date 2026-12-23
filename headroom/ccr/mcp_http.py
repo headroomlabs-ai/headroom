@@ -20,6 +20,7 @@ from headroom.proxy.bind_policy import (
     effective_mcp_http_host,
     enforce_mcp_http_bind_policy,
     resolve_mcp_http_token,
+    validate_mcp_http_token,
 )
 from headroom.proxy.loopback_guard import is_loopback_host
 
@@ -189,11 +190,13 @@ def create_streamable_http_app(
     streamable_http_app = StreamableHTTPASGIApp(session_manager)
     # An explicit app token wins, then the token the session manager froze at
     # bind time, then the environment.
-    auth_token = (
-        (token or "").strip()
-        or getattr(session_manager, "_headroom_mcp_token", None)
-        or resolve_mcp_http_token()
-    )
+    explicit_token = (token or "").strip()
+    if explicit_token:
+        auth_token: str | None = validate_mcp_http_token(explicit_token)
+    else:
+        auth_token = (
+            getattr(session_manager, "_headroom_mcp_token", None) or resolve_mcp_http_token()
+        )
     middleware = (
         [Middleware(_HTTPAuthMiddleware, token=auth_token)] if auth_token is not None else []
     )
@@ -224,6 +227,13 @@ async def serve_streamable_http(
     import uvicorn
 
     effective_host = effective_mcp_http_host(host)
+    if not is_loopback_host(effective_host) and resolve_mcp_http_token(token) is not None:
+        logger.warning(
+            "event=mcp_http_plaintext_bearer host=%s — MCP bearer tokens travel over "
+            "plain HTTP when clients connect directly; put a TLS-terminating proxy or "
+            "private network in front, or bind loopback.",
+            effective_host,
+        )
     session_manager = create_streamable_http_session_manager(
         server, host=effective_host, port=port, token=token
     )
@@ -233,6 +243,11 @@ async def serve_streamable_http(
         host=effective_host,
         port=port,
         log_level="debug" if debug else "warning",
+        # The auth middleware trusts scope["client"]; ProxyHeadersMiddleware
+        # rewrites it from X-Forwarded-For when FORWARDED_ALLOW_IPS is broad,
+        # which would let a remote caller claim loopback and skip the token.
+        # Keep the raw TCP peer, matching the proxy server's own uvicorn config.
+        proxy_headers=False,
     )
     uvicorn_server = uvicorn.Server(config)
     await uvicorn_server.serve()

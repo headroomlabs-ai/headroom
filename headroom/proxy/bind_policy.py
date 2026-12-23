@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -48,6 +49,7 @@ __all__ = [
     "enforce_mcp_http_bind_policy",
     "evaluate_bind_policy",
     "resolve_mcp_http_token",
+    "validate_mcp_http_token",
 ]
 
 logger = logging.getLogger(__name__)
@@ -236,6 +238,25 @@ def enforce_bind_policy(
     return decision
 
 
+_MCP_TOKEN_RE = re.compile(r"^[A-Za-z0-9\-._~+/]+=*$")
+
+
+def validate_mcp_http_token(token: str) -> str:
+    """Validate an MCP HTTP bearer token against the RFC 6750 b64token grammar.
+
+    Headers are decoded as Latin-1, so a configured token containing other
+    characters could never authenticate a real request; reject it at startup
+    without echoing the credential.
+    """
+    if not _MCP_TOKEN_RE.fullmatch(token):
+        raise ConfigurationError(
+            "HEADROOM_MCP_TOKEN / --token must be an ASCII Bearer token "
+            "(letters, digits, - . _ ~ + / and optional = padding, e.g. "
+            "`openssl rand -hex 32`); the configured value is not usable."
+        )
+    return token
+
+
 def resolve_mcp_http_token(
     token: str | None = None,
     *,
@@ -244,9 +265,8 @@ def resolve_mcp_http_token(
     """The MCP HTTP bearer token: explicit value, else :data:`MCP_TOKEN_ENV`."""
     env = os.environ if environ is None else environ
     explicit = (token or "").strip()
-    if explicit:
-        return explicit
-    return (env.get(MCP_TOKEN_ENV) or "").strip() or None
+    resolved = explicit or (env.get(MCP_TOKEN_ENV) or "").strip()
+    return validate_mcp_http_token(resolved) if resolved else None
 
 
 def effective_mcp_http_host(host: str | None) -> str:

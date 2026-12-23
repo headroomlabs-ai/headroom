@@ -278,9 +278,12 @@ async def test_serve_empty_host_binds_loopback_not_wildcard(
     captured: dict[str, Any] = {}
 
     class FakeConfig:
-        def __init__(self, app: Any, *, host: str, port: int, log_level: str) -> None:
+        def __init__(
+            self, app: Any, *, host: str, port: int, log_level: str, proxy_headers: bool
+        ) -> None:
             del app, port, log_level
             captured["host"] = host
+            captured["proxy_headers"] = proxy_headers
 
     class FakeServer:
         def __init__(self, config: Any) -> None:
@@ -294,7 +297,23 @@ async def test_serve_empty_host_binds_loopback_not_wildcard(
     )
     await mcp_http.serve_streamable_http(create_ccr_mcp_server(), host="", port=8788, path="/mcp")
 
-    assert captured == {"host": "127.0.0.1", "served": True}
+    assert captured == {"host": "127.0.0.1", "proxy_headers": False, "served": True}
+
+
+def test_invalid_app_token_is_rejected_before_start() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="127.0.0.1", port=8788
+    )
+    with pytest.raises(ConfigurationError):
+        create_streamable_http_app(session_manager, path="/mcp", token="team€2026")
+
+
+def test_invalid_env_token_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.proxy.bind_policy import resolve_mcp_http_token
+
+    monkeypatch.setenv("HEADROOM_MCP_TOKEN", "team€2026")
+    with pytest.raises(ConfigurationError):
+        resolve_mcp_http_token()
 
 
 def test_whitespace_token_falls_back_to_env() -> None:
