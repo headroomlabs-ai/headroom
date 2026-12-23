@@ -55,7 +55,12 @@ jobs:
         # as is. pip must not re-resolve it (fastembed's pillow<13 cap would
         # fail; see [tool.uv] override-dependencies), and the pip-audit action
         # has no --disable-pip input, so pip-audit runs directly.
-        run: uvx pip-audit==2.10.1 -r requirements-prod.txt --no-deps --disable-pip
+        # Ignored 2026-12-23: CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9), a Pillow
+        # ImageMath divide-by--1 crash with no fixed release (<= 13.0.0).
+        # Headroom never calls ImageMath. Remove once a fixed Pillow ships.
+        run: >-
+          uvx pip-audit==2.10.1 -r requirements-prod.txt --no-deps --disable-pip
+          --ignore-vuln CVE-2026-137940
 
   # ---- SCA: what `pip install headroom-ai[all]` gets ---------------------
   # The job above audits uv.lock, which the release image also installs
@@ -128,10 +133,12 @@ jobs:
           print("Pillow", PIL.__version__, "decodes images:", fixed)
           PY
 
+      # CVE-2026-137940 is ignored for the reason given in dependency-audit.
       - name: Audit it (pip-audit)
         if: steps.gate.outputs.run == 'true'
         run: |
           uvx pip-audit==2.10.1 -r published.txt --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940 \
             --format json -o audit.json || true
           python - <<'PY'
           import json
