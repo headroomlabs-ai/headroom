@@ -21,8 +21,15 @@ from dataclasses import dataclass
 
 from .content_detector import ContentType, detect_content_type
 
-# Mirrors content_detector's separator-cell pattern (e.g. ``| --- | :--: |``).
+# Mirrors content_detector's separator-cell pattern (e.g. ``| --- | :--: |``)
+# plus psql-style ``----+------+----`` separator lines and ``(N rows)`` footers.
 _MD_SEP_CELL = re.compile(r"^:?-{2,}:?$")
+_PSQL_SEP_LINE = re.compile(r"^\s*-+(?:\+-+)+\s*$")
+_TABLE_FOOTER_LINE = re.compile(r"^\s*\((\d+)\s+rows?\)\s*$", re.IGNORECASE)
+# What psql right-aligns: numbers, including ``money`` (``-$1,234.50``).
+_PSQL_NUMERIC_CELL = re.compile(
+    r"[-+]?[$€£¥]?[-+]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|NaN|[-+]?Infinity"
+)
 
 
 # ─── Public dataclasses (mirror SearchCompressor / LogCompressor surface) ────
@@ -91,6 +98,106 @@ def parse_csv(content: str, delimiter: str = ",") -> tuple[list[str], list[list[
     ]
     headers = [h.strip() for h in parsed[0]]
     return headers, parsed[1:]
+
+
+def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
+    """Parse an aligned ``psql`` pipe table (header + ``----+----`` + rows + optional ``(N rows)``).
+
+    Returns ``None`` unless the input positively matches the structural ``psql``
+    envelope (separator at line 1 with matching column count), leaving ordinary
+    pipe-delimited CSV files on the untouched :func:`parse_csv` path so quoted
+    newlines and edge whitespace are never altered.
+
+    Also returns ``None`` (so the caller passes the text through) when the
+    separator sits inside a quoted CSV field opened on the header line, when a
+    row carries a psql continuation marker (``+`` or ``.`` in place of the pad
+    space before ``|``, or a trailing ``+``), or when an ``(N rows)`` footer
+    disagrees with the parsed row count.
+    """
+    lines = [ln for ln in content.replace("\r\n", "\n").split("\n") if ln.strip()]
+    if len(lines) < 3 or not _PSQL_SEP_LINE.match(lines[1]):
+        return None
+    # A quote opened on the header line swallows the separator into a CSV
+    # field: the reader then needs both lines for its first record.
+    reader = csv.reader(io.StringIO("\n".join(lines[:2])), delimiter="|")
+    try:
+        next(reader)
+    except csv.Error:
+        return None
+    if reader.line_num != 1:
+        return None
+    headers = [c.strip() for c in lines[0].split("|")]
+    sep_cols = lines[1].count("+") + 1
+    if len(headers) < 2 or len(headers) != sep_cols:
+        return None
+    body = lines[2:]
+    declared: int | None = None
+    footer = _TABLE_FOOTER_LINE.match(body[-1])
+    if footer:
+        declared = int(footer.group(1))
+        body = body[:-1]
+    if not body:
+        return None
+    raw_rows = [ln.split("|") for ln in body]
+    if any(len(r) != len(headers) for r in raw_rows):
+        return None
+    # psql pads every cell with a space on both sides of ``|``; a value that
+    # wraps onto the next line puts ``+`` (or ``.`` in wrapped mode) before
+    # the ``|`` instead, and wrapped mode starts the continuation with ``.``
+    # after it. Joining those lines back is not supported, so leave the
+    # table verbatim.
+    if any(
+        not all(cell.endswith(" ") for cell in raw[:-1])
+        or any(cell and not cell.startswith(" ") for cell in raw[1:])
+        for raw in raw_rows
+    ):
+        return None
+    if declared is not None and declared != len(raw_rows):
+        return None
+    # A trailing ``+`` in the last column is either a continuation marker or a
+    # literal value such as ``C++``. A continuation adds a physical row, so a
+    # matching footer rules it out; without a footer, stay conservative.
+    if declared is None and any(raw[-1].rstrip().endswith("+") for raw in raw_rows):
+        return None
+    # Each separator segment spans a column's display width plus its two pad
+    # spaces.
+    widths = [len(seg.strip()) - 2 for seg in lines[1].split("+")]
+    columns = [
+        _psql_column_values(list(col), width=widths[i], last=i == len(headers) - 1)
+        for i, col in enumerate(zip(*raw_rows))
+    ]
+    if any(col is None for col in columns):
+        return None
+    return headers, [list(row) for row in zip(*columns)]
+
+
+def _psql_column_values(cells: list[str], *, width: int, last: bool) -> list[str] | None:
+    """Remove psql's display padding from one column's raw cells.
+
+    psql writes one pad space after ``|``, left-aligns text and right-aligns
+    numbers to the column's display ``width``, then right-pads every column
+    but the last. So after the single pad space, a leading space is data
+    (`` C++``) unless the column is right-aligned: every value then fills the
+    display width exactly. Trailing spaces in the last column are data too;
+    in other columns they cannot be told from the padding and are dropped.
+    Returns ``None`` when the padding cannot be told from the data.
+    """
+    values = [c[1:] if c.startswith(" ") else c for c in cells]
+    if not last:
+        values = [v.rstrip(" ") for v in values]
+    # psql pads with ASCII spaces only; other whitespace (U+00A0) is data.
+    stripped = [v.lstrip(" ") for v in values]
+    if stripped == values:
+        return values
+    # A value narrower than the display width is left-aligned text: its
+    # leading spaces are data.
+    if any(v and len(v) != width for v in values):
+        return values
+    # Every value fills the width: the leading spaces are right-alignment
+    # padding for a number, and indistinguishable from data otherwise.
+    if all(s == "" or _PSQL_NUMERIC_CELL.fullmatch(s) for s in stripped):
+        return stripped
+    return None
 
 
 def parse_markdown_table(content: str) -> tuple[list[str], list[list[str]]]:
@@ -199,7 +306,14 @@ def parse_tabular(
         headers, rows = parse_fixed_width(content)
     else:
         delimiter = detection.metadata.get("delimiter", ",")
-        headers, rows = parse_csv(content, delimiter)
+        if delimiter == "|":
+            psql_parsed = _parse_psql_table(content)
+            if psql_parsed is not None:
+                headers, rows = psql_parsed
+            else:
+                headers, rows = parse_csv(content, delimiter)
+        else:
+            headers, rows = parse_csv(content, delimiter)
 
     if not headers or not rows:
         return None
@@ -225,8 +339,92 @@ def parse_tabular(
 # ─── Compressor (text → records → SmartCrusher) ──────────────────────────────
 
 
+def _decode_hoisted_table(encoded: str) -> tuple[list[str], list[list[str]]] | None:
+    """Decode a ``# const: {...}`` + CSV hoisted table back to ``(headers, rows)``."""
+    prefix = "# const: "
+    if not encoded.startswith(prefix) or "\n" not in encoded:
+        return None
+    meta_line, csv_body = encoded.split("\n", 1)
+    try:
+        meta = json.loads(meta_line[len(prefix) :])
+    except ValueError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    columns = meta.get("columns")
+    const_map = meta.get("const")
+    if not isinstance(columns, list) or not isinstance(const_map, dict):
+        return None
+    try:
+        parsed = list(csv.reader(io.StringIO(csv_body)))
+    except csv.Error:
+        return None
+    if len(parsed) < 2:
+        return None
+    varying_headers = parsed[0]
+    varying_rows = parsed[1:]
+    expected_varying = [c for c in columns if c not in const_map]
+    if varying_headers != expected_varying:
+        return None
+    var_pos = {name: i for i, name in enumerate(varying_headers)}
+    rebuilt: list[list[str]] = []
+    for vrow in varying_rows:
+        if len(vrow) != len(varying_headers):
+            return None
+        rebuilt.append(
+            [const_map[col] if col in const_map else vrow[var_pos[col]] for col in columns]
+        )
+    return list(columns), rebuilt
+
+
+def _hoist_constant_columns(headers: list[str], rows: list[list[str]]) -> str | None:
+    """Losslessly compact a table by hoisting columns identical on every row.
+
+    Emits a self-delimiting JSON metadata line preserving full column order and
+    exact constant values (safely escaping commas, ``=``, and newlines), followed
+    by a compact CSV of only the varying columns. Self-verifies round-trip
+    equality against ``(headers, rows)`` before returning.
+    """
+    if len(rows) < 3 or len(headers) < 2:
+        return None
+    const_map: dict[str, str] = {}
+    varying_idx: list[int] = []
+    for idx, col_name in enumerate(headers):
+        first_val = rows[0][idx]
+        if all(r[idx] == first_val for r in rows[1:]):
+            const_map[col_name] = first_val
+        else:
+            varying_idx.append(idx)
+    if not const_map or not varying_idx:
+        return None
+
+    # Avoid emitting unquoted bare CR in CSV varying cells.
+    if any("\r" in r[i] for r in rows for i in varying_idx):
+        return None
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([headers[i] for i in varying_idx])
+    for r in rows:
+        writer.writerow([r[i] for i in varying_idx])
+    meta_json = json.dumps(
+        {"columns": headers, "const": const_map},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    # Drop only the writer's final line terminator: a trailing space in the
+    # last varying cell is data.
+    varying_csv = buf.getvalue().removesuffix("\n")
+    encoded = f"# const: {meta_json}\n{varying_csv}"
+    decoded = _decode_hoisted_table(encoded)
+    if decoded != (headers, rows):
+        return None
+    return encoded
+
+
 class TabularCompressor:
-    """Compresses tabular text by bridging it through SmartCrusher.
+    """Compresses tabular text by bridging it through SmartCrusher and lossless
+    constant-column hoisting, keeping whichever valid form is smaller.
 
     Public surface mirrors the other content-type compressors so the router
     and tests treat it uniformly.
@@ -266,11 +464,17 @@ class TabularCompressor:
         )
         result = crusher.crush(json_str, context, bias)
 
-        # SmartCrusher compressed the JSON form; compare its output against the
-        # original *tabular text*. Already-compact CSV may not beat its own
-        # source, so only adopt the result when it genuinely saves bytes.
-        savings = len(content) - len(result.compressed)
-        if not result.was_modified or savings < self.config.min_savings_chars:
+        best_text = result.compressed if result.was_modified else content
+        best_strategy = result.strategy or "tabular"
+
+        hoisted = _hoist_constant_columns(headers, rows)
+        if hoisted is not None and len(hoisted) < len(best_text):
+            best_text = hoisted
+            best_strategy = "tabular_const_hoist"
+
+        # Compare best candidate against the original *tabular text*.
+        savings = len(content) - len(best_text)
+        if best_text == content or savings < self.config.min_savings_chars:
             return TabularCompressionResult(
                 compressed=content,
                 original=content,
@@ -281,13 +485,13 @@ class TabularCompressor:
             )
 
         return TabularCompressionResult(
-            compressed=result.compressed,
+            compressed=best_text,
             original=content,
             was_modified=True,
             fmt=fmt,
             rows=len(rows),
             columns=len(headers),
-            strategy=result.strategy or "tabular",
+            strategy=best_strategy,
         )
 
 

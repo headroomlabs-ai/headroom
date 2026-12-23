@@ -18,6 +18,93 @@ Traditional compression forces a difficult tradeoff:
 
 CCR eliminates this tradeoff entirely. Compress aggressively, retrieve on demand.
 
+## Read tool output through an enterprise gateway
+
+Use HTTP retrieval when an agent can make authenticated HTTPS requests to
+your gateway but cannot mount the proxy's files. Run one dedicated Headroom
+compression sidecar on a private network. Set a strong `HEADROOM_PROXY_TOKEN`
+in the gateway and sidecar through your secret manager. Only these two
+services should have the token. Start the sidecar with these settings.
+
+```bash
+export HEADROOM_CCR_RETRIEVAL=http
+export HEADROOM_CCR_HTTP_BASE_URL=https://gateway.example
+export HEADROOM_COMPRESS_ALLOW_REMOTE=1
+export HEADROOM_CCR_BACKEND=memory
+headroom proxy --host 0.0.0.0 --port 8787
+```
+
+1. Authenticate the agent at the gateway. Use a stable, unique identity per
+   person (1–256 visible ASCII characters, excluding commas). Shared service accounts give everyone using them the same access.
+2. For the internal `POST /v1/compress`, set `config.mode` to `ccr` and
+   optionally provide `config.session_id`. The compressed tool output includes
+   a hint such as `GET https://gateway.example/v1/ccr/<handle>.json with gateway authentication`.
+3. Expose only `GET /v1/ccr/{handle}` for retrieval. Authenticate the caller
+   again and forward to the same Headroom instance. On **both** calls,
+   overwrite any client-supplied `X-Headroom-User-Id` with the authenticated
+   identity and `X-Headroom-Proxy-Token` with the service token. Strip client
+   credentials before forwarding. If relaying provider usage to
+   `POST /v1/usage`, send the same service token and user identity there too. Use TLS or an isolated service network.
+   Never expose the sidecar directly or forward arbitrary paths to it.
+4. Give the agent an authenticated HTTP client scoped to the gateway. For
+   example, with an existing private curl config containing the user's
+   gateway credential, fetch a small slice of an approved gateway URL.
+
+```bash
+curl --fail --silent --show-error --config ~/.config/company/gateway.curl \
+  'https://gateway.example/v1/ccr/<handle>.json?offset=0&limit=4096'
+```
+
+Use a fixed trusted origin for credentials. Never put keys in prompts or
+URLs. Disable gateway caching and redact payloads and credentials from logs.
+The response is raw bytes. The optional zero-based byte offset defaults to
+zero. Omit the limit for the rest of the output, or specify 1 to 16777216
+bytes. A slice can split a UTF-8 character. Missing, expired, evicted and
+other users' objects all return 404. Sessions control retention and replay.
+Users can retrieve their own objects across sessions.
+
+### Gateway adapters
+
+For Kong, see `examples/ccr_gateway/kong.yml`. The local demo uses Key Auth
+and a post-function to set the consumer ID. Its test POST route stands in
+for the gateway's internal compression call. Do not deploy the demo secrets
+or test route. The standard AI Prompt Compressor policy alone does not
+establish this identity contract. To run the isolated check from the repo root:
+
+```bash
+docker compose -f examples/ccr_gateway/compose.yaml up --build --abort-on-container-exit --exit-code-from client
+docker compose -f examples/ccr_gateway/compose.yaml down
+```
+
+For LiteLLM, register the callback below in the proxy. It takes the owner
+from `user_api_key_dict.user_id` and skips compression if it is missing.
+The gateway or its authenticated ingress must separately route GET requests
+using the same identity. The callback handles only the compression call.
+
+```python
+import os
+from headroom.integrations.litellm_callback import HeadroomCallback
+
+callback = HeadroomCallback(
+    sidecar_url="http://127.0.0.1:8787",
+    sidecar_token=os.environ["HEADROOM_PROXY_TOKEN"],
+)
+```
+
+### Storage and retention
+
+The sidecar stores plaintext originals in a private POSIX directory set by
+`HEADROOM_CCR_HTTP_DIR` (default `ccr-http` under the workspace). Use an
+encrypted volume for sensitive data. The default TTL is 86400 seconds
+(`HEADROOM_CCR_HTTP_TTL_SECONDS`). The shared budget is 512 MiB
+(`HEADROOM_CCR_HTTP_MAX_BYTES`). The oldest unpinned files are evicted first.
+Active sessions can pin data beyond the TTL. If a new original cannot fit,
+Headroom retains it inline. Cleanup runs at startup, periodically while
+running and on new writes. The separate legacy CCR store can retain another
+copy, so the example uses its memory backend. Stateless mode cannot be used
+with this HTTP store. Use a single sidecar for v1. Independent replicas
+with local disks cannot serve one another's links.
+
 ## Read original tool output from files
 
 If your coding agent can read the proxy's files, start a fresh Python proxy
