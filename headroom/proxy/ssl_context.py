@@ -512,12 +512,17 @@ def build_websocket_ssl() -> ssl.SSLContext:
     return _build_context(["http/1.1"], _stdlib_default_context)
 
 
-def _hub_context() -> ssl.SSLContext:
-    """Trust for Hub downloads when the OS store is not in force.
+def _httpx2_context() -> ssl.SSLContext:
+    """Headroom's trust for ``httpx2`` clients (``huggingface_hub`` 2.x downloads).
 
     Unlike :func:`_build_context`, extra roots and the strict toggle apply on
     top of certifi, never the stdlib default store, which holds OS-only roots.
     """
+    if _system_store_enabled():
+        try:
+            return _build_system_context(["http/1.1"])
+        except Exception as exc:
+            logger.warning("event=ssl_system_store_failed error=%r (falling back to bundled)", exc)
     replacement = _replacement_ca_path()
     if replacement is not None:
         ctx = _replacement_ca_context(replacement)
@@ -534,44 +539,20 @@ def _hub_context() -> ssl.SSLContext:
     return ctx
 
 
-def _pin_hub_trust() -> None:
-    """Make ``huggingface_hub`` downloads verify against Headroom's configured trust.
+def _pin_httpx2_trust() -> None:
+    """Make every ``httpx2`` client's default verification follow Headroom's trust.
 
-    huggingface_hub 2.x builds its clients on ``httpx2``, which trusts the OS
-    store by default, so an operator who left ``system`` out would still get it.
+    ``httpx2`` trusts the OS store only, unless told otherwise: without this,
+    certifi and the additive bundles are lost under the default policy, and an
+    operator who left ``system`` out still gets the OS store. ``httpx2`` looks
+    ``default_ssl_context`` up on ``httpcore2`` each time it builds a client.
     """
     try:
-        import httpx2
-        from huggingface_hub import set_async_client_factory, set_client_factory
-        from huggingface_hub.utils._http import (
-            async_hf_request_event_hook,
-            async_hf_response_event_hook,
-            hf_request_event_hook,
-        )
+        import httpcore2
     except ImportError:
-        logger.debug("event=ssl_hub_pin_skipped reason=no_hub_2")
         return
 
-    # Both mirror huggingface_hub's default factories, plus ``verify``.
-    set_client_factory(
-        lambda: httpx2.Client(
-            verify=_hub_context(),
-            event_hooks={"request": [hf_request_event_hook]},
-            follow_redirects=True,
-            timeout=None,
-        )
-    )
-    set_async_client_factory(
-        lambda: httpx2.AsyncClient(
-            verify=_hub_context(),
-            event_hooks={
-                "request": [async_hf_request_event_hook],
-                "response": [async_hf_response_event_hook],
-            },
-            follow_redirects=True,
-            timeout=None,
-        )
-    )
+    httpcore2.default_ssl_context = lambda *, _trust_env=True: _httpx2_context()
 
 
 def ensure_process_trust() -> bool:
@@ -589,17 +570,16 @@ def ensure_process_trust() -> bool:
     embedding application's process is not ours to decide.
 
     Skipped when the operator pinned a replacement bundle (``SSL_CERT_FILE`` /
-    ``REQUESTS_CA_BUNDLE``) or opted out via ``HEADROOM_CERT_STORE``; then
-    ``huggingface_hub``, which defaults to the OS store on its own, is pinned
-    to the configured trust instead. Idempotent. Returns True when injection
-    is in place.
+    ``REQUESTS_CA_BUNDLE``) or opted out via ``HEADROOM_CERT_STORE``.
+    ``httpx2`` picks its own store, so it is pointed at the configured trust
+    in every case. Idempotent. Returns True when injection is in place.
     """
     global _process_trust_injected
     os.environ[PROCESS_TRUST_ENV] = "1"
+    _pin_httpx2_trust()
     if _process_trust_injected:
         return True
     if not _system_store_enabled():
-        _pin_hub_trust()
         return False
     try:
         import truststore

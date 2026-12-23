@@ -68,6 +68,12 @@ _ENV_VARS = (
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    # ensure_process_trust() patches httpcore2 process-wide; undo it per test.
+    try:
+        import httpcore2
+    except ImportError:
+        return
+    monkeypatch.setattr(httpcore2, "default_ssl_context", httpcore2.default_ssl_context)
     tls_diagnostics._probe_cache.clear()
     tls_diagnostics._logged_hosts.clear()
 
@@ -292,39 +298,50 @@ class TestProcessTrust:
         truststore = pytest.importorskip("truststore")
         monkeypatch.setattr(truststore, "inject_into_ssl", lambda: calls.append(1))
         monkeypatch.setattr(ssl_context, "_process_trust_injected", False)
-        # CI exports HF_HUB_OFFLINE; these requests only reach the loopback server.
-        try:
-            from huggingface_hub import constants as hf_constants
-        except ImportError:
-            pass
-        else:
-            monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
         yield calls
-        self._restore_hub_client()
 
-    @staticmethod
-    def _restore_hub_client() -> None:
-        try:
-            from huggingface_hub import set_async_client_factory, set_client_factory
-            from huggingface_hub.utils._http import (
-                default_async_client_factory,
-                default_client_factory,
-            )
-        except ImportError:
-            return
-        set_client_factory(default_client_factory)
-        set_async_client_factory(default_async_client_factory)
+    @pytest.fixture
+    def hub(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """A fresh Hub client per test, able to reach the loopback server."""
+        pytest.importorskip("httpx2")
+        from huggingface_hub import close_session, constants
 
-    @pytest.mark.parametrize("setting", ["additive_bundle", "strict_off"])
-    async def test_bundled_hub_trust_keeps_the_bundled_roots(
+        # CI exports HF_HUB_OFFLINE; these requests never leave 127.0.0.1.
+        monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+        monkeypatch.setattr(ssl_context, "_system_ctx_cache", {})
+        close_session()
+        yield
+        close_session()
+
+    async def test_hub_downloads_follow_the_configured_trust(
+        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int], hub: None
+    ) -> None:
+        import httpx2
+        from huggingface_hub import close_session, get_async_session, get_session
+
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", fake_zscaler["root"])
+        ensure_process_trust()
+        assert get_session().get(fake_zscaler["url"]).status_code == 200
+
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        close_session()
+        with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+            get_session().get(fake_zscaler["url"])
+        async with get_async_session() as client:
+            with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.get(fake_zscaler["url"])
+
+    @pytest.mark.parametrize("setting", ["default", "additive_bundle", "strict_off"])
+    async def test_hub_trust_keeps_the_bundled_roots(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         fake_zscaler: dict,
         _reset: list[int],
+        hub: None,
         setting: str,
     ) -> None:
-        pytest.importorskip("httpx2")
         import certifi
         from huggingface_hub import get_async_session, get_session
 
@@ -334,40 +351,21 @@ class TestProcessTrust:
         extra.write_text(public[public.index("-----BEGIN") : public.index(end)] + end + "\n")
         # The server's root exists only in the "bundled" store, never in the OS one.
         monkeypatch.setattr(certifi, "where", lambda: fake_zscaler["root"])
-        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        if setting != "default":
+            monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
         if setting == "additive_bundle":
             monkeypatch.setenv("HEADROOM_CA_BUNDLE", str(extra))
-            roots = 2
-        else:
+        if setting == "strict_off":
             monkeypatch.setenv("HEADROOM_TLS_STRICT", "0")
-            roots = 1
         ensure_process_trust()
 
-        # No OS-only root slipped in, and the bundled one is still trusted.
-        assert len(ssl_context._hub_context().get_ca_certs()) == roots
+        if setting != "default":
+            # No OS-only root slipped in alongside the configured ones.
+            roots = 2 if setting == "additive_bundle" else 1
+            assert len(ssl_context._httpx2_context().get_ca_certs()) == roots
         assert get_session().get(fake_zscaler["url"]).status_code == 200
         async with get_async_session() as client:
             assert (await client.get(fake_zscaler["url"])).status_code == 200
-
-    async def test_hub_downloads_follow_the_configured_trust(
-        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int]
-    ) -> None:
-        httpx2 = pytest.importorskip("httpx2")
-        from huggingface_hub import get_async_session, get_session
-
-        monkeypatch.setenv("REQUESTS_CA_BUNDLE", fake_zscaler["root"])
-        ensure_process_trust()
-        assert get_session().get(fake_zscaler["url"]).status_code == 200
-
-        monkeypatch.delenv("REQUESTS_CA_BUNDLE")
-        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
-        self._restore_hub_client()
-        ensure_process_trust()
-        with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
-            get_session().get(fake_zscaler["url"])
-        async with get_async_session() as client:
-            with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
-                await client.get(fake_zscaler["url"])
 
     def test_injects_once(self, _reset: list[int]) -> None:
         assert ensure_process_trust() is True
