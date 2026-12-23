@@ -397,6 +397,9 @@ def observations(
                 continue
             start = i
             if matches.get(i + 1) == line:
+                # Keep the shown lines above too: an excerpt needs the import.
+                while start > 0 and matches.get(start) == src[start - 1]:
+                    start -= 1
                 end = i + 1
                 while end < len(src) and matches.get(end + 1) == src[end]:
                     end += 1
