@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from headroom.proxy.server import ProxyConfig, create_app
+from headroom.telemetry import session as beacon_session
 
 MEMORY_TOOLS = ("memory_save", "memory_search")
 
@@ -87,7 +88,9 @@ MEMORY_CALL = {
 CLIENT_CALL = {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "ls"}}
 
 
-def _run(upstream: list[httpx.Response]) -> tuple[httpx.Response, list[dict], _MemoryHandler]:
+def _run(
+    upstream: list[httpx.Response], outcomes: list[Any] | None = None
+) -> tuple[httpx.Response, list[dict], _MemoryHandler]:
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
@@ -110,6 +113,14 @@ def _run(upstream: list[httpx.Response]) -> tuple[httpx.Response, list[dict], _M
             return upstream[len(sent) - 1]
 
         proxy._retry_request = _fake_retry  # type: ignore[assignment]
+        if outcomes is not None:
+            record_outcome = proxy._record_request_outcome
+
+            async def _capture(outcome):  # noqa: ANN001
+                outcomes.append(outcome)
+                await record_outcome(outcome)
+
+            proxy._record_request_outcome = _capture  # type: ignore[method-assign]
         response = client.post(
             "/v1/messages",
             headers={
@@ -145,7 +156,10 @@ def test_mixed_turn_returns_client_tool_without_continuation() -> None:
 def test_memory_only_turn_continues_with_a_result_for_every_call() -> None:
     first = _message([MEMORY_CALL], "tool_use")
     final = _message([{"type": "text", "text": "us-east-1"}], "end_turn")
-    response, sent, _ = _run([httpx.Response(200, json=first), httpx.Response(200, json=final)])
+    outcomes: list[Any] = []
+    response, sent, _ = _run(
+        [httpx.Response(200, json=first), httpx.Response(200, json=final)], outcomes
+    )
 
     assert len(sent) == 2
     assistant, user = sent[1]["messages"][-2:]
@@ -156,6 +170,16 @@ def test_memory_only_turn_continues_with_a_result_for_every_call() -> None:
         {"type": "text", "text": "us-east-1"},
         {"type": "text", "text": "[headroom memory] memory_search done"},
     ]
+    # The beacon must see both model requests of this one turn, and must not
+    # take the continuation's usage as the size of the opening request.
+    [outcome] = outcomes
+    rows: list[dict[str, Any]] = []
+    aggregator = beacon_session.SessionAggregator(rows.append)
+    aggregator.record(outcome, now=1000.0, agent=("session-1", "helper-1"))
+    aggregator.flush_all()
+    [helper] = [r for r in rows[-1]["conversations"]["by_role"] if r["role"] == "helper"]
+    assert helper["calls"] == [0, 1, 0, 0, 0, 0]
+    assert helper["start_tokens_sum"] == 0
 
 
 def test_failed_continuation_is_not_logged_as_complete(caplog: pytest.LogCaptureFixture) -> None:

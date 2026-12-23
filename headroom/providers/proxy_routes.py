@@ -315,6 +315,7 @@ def _register_openai_responses_subpath_route(
             request,
             _api_target(proxy, "openai"),
             sub_path,
+            config=getattr(proxy, "config", None),
         )
 
     openai_responses_subpath.__name__ = (

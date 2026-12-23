@@ -21,6 +21,11 @@ if TYPE_CHECKING:
     from headroom.proxy.cost import CostTracker
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.cache.prefix_replay import (
+    memo_tenant,
+    prefix_replay_enabled,
+    replay_apply,
+)
 from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
@@ -35,6 +40,7 @@ from headroom.proxy.helpers import (
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
+from headroom.proxy.tenant_key import resolve_tenant_key
 from headroom.proxy.token_counting import gemini_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
 
@@ -67,6 +73,92 @@ class GeminiHandlerMixin:
         from headroom.proxy.token_counting import count_tokens_offloaded
 
         return await count_tokens_offloaded(self, model, messages)
+
+    @classmethod
+    def _model_turn_breaks(cls, messages: list[dict], contents: list[Any]) -> frozenset[int]:
+        """Message indexes where a model turn missing from ``messages`` ended a turn.
+
+        ``messages`` holds only contents with text, so a model turn that is only
+        a function call is not in it. It still ends the turn before it, which
+        prefix replay needs to know (see ``headroom.cache.prefix_replay.tail_spans``).
+        """
+        breaks: set[int] = set()
+        index = 1 if messages and messages[0].get("role") == "system" else 0
+        for content in contents:
+            if any(isinstance(p.get("text"), str) for p in cls._dict_parts(content)):
+                index += 1
+            elif isinstance(content, dict) and content.get("role") == "model":
+                breaks.add(index)
+        return frozenset(breaks)
+
+    async def _gemini_apply_pipeline(
+        self,
+        request,  # noqa: ANN001
+        headers: dict[str, str],
+        messages: list[dict],
+        contents: list[Any],
+        *,
+        model: str,
+        tokenizer,  # noqa: ANN001
+        context_limit: int,
+        frozen_count: int,
+        waste_messages: list[dict] | None = None,
+    ):  # noqa: ANN202 - TransformResult
+        """Run the compression pipeline on a Gemini view, off the event loop.
+
+        ``tokenizer`` is the handler's ruler: the replay recount and the
+        inflation guard compare against it (#5037). In replay mode
+        (``HEADROOM_PREFIX_MODE=replay``) the frozen prefix is recomputed from
+        the request instead of taken from the tracker.
+        """
+        from headroom.utils import extract_user_query
+
+        kwargs = {
+            "token_counter": tokenizer,
+            "model_limit": context_limit,
+            **proxy_pipeline_kwargs(self.config),
+        }
+        if not prefix_replay_enabled():
+            if waste_messages is not None:
+                kwargs["waste_messages"] = waste_messages
+            return await self._run_compression_in_executor(
+                lambda: self.openai_pipeline.apply(
+                    messages=messages,
+                    model=model,
+                    context=extract_user_query(messages),
+                    frozen_message_count=frozen_count,
+                    **kwargs,
+                ),
+                timeout=COMPRESSION_TIMEOUT_SECONDS,
+            )
+        # A key in the query string is the credential too.
+        credential = {"x-goog-api-key": request.query_params.get("key", ""), **headers}
+        breaks = self._model_turn_breaks(messages, contents)
+        tenant = memo_tenant(resolve_tenant_key(request)[0], credential)
+
+        def run():  # noqa: ANN202 - TransformResult
+            result = replay_apply(
+                lambda msgs, frozen: self.openai_pipeline.apply(
+                    messages=msgs,
+                    model=model,
+                    context=extract_user_query(msgs),
+                    frozen_message_count=frozen,
+                    **kwargs,
+                ),
+                messages,
+                tenant=tenant,
+                pipeline="gemini",
+                model=model,
+                kwargs=kwargs,
+                breaks=breaks,
+            )
+            # The live tail's counts cover only that tail: count the whole
+            # request here, still off the event loop.
+            result.tokens_before = tokenizer.count_messages(messages)
+            result.tokens_after = tokenizer.count_messages(result.messages)
+            return result
+
+        return await self._run_compression_in_executor(run, timeout=COMPRESSION_TIMEOUT_SECONDS)
 
     def _gemini_replay_forwarded_prefix(
         self,
@@ -458,7 +550,6 @@ class GeminiHandlerMixin:
             read_request_json_with_bytes,
         )
         from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
-        from headroom.utils import extract_user_query
 
         def _stream_url(base_url: str) -> str:
             query_parts = []
@@ -505,6 +596,9 @@ class GeminiHandlerMixin:
         if not isinstance(contents, list):
             # Malformed contents: nothing to compress, so forward the body as-is
             contents = []
+        from headroom.telemetry.session import record_images
+
+        record_images(contents, request_id)
 
         headers = dict(request.headers.items())
         headers.pop("host", None)
@@ -791,20 +885,16 @@ class GeminiHandlerMixin:
                 waste_messages, _ = self._gemini_contents_to_messages(
                     contents, system_instruction, include_function_responses=True
                 )
-                result = await self._run_compression_in_executor(
-                    lambda: self.openai_pipeline.apply(
-                        messages=messages,
-                        model=model,
-                        # The handler's ruler: the replay recount below and
-                        # the inflation guard compare against it (#5037).
-                        token_counter=tokenizer,
-                        model_limit=context_limit,
-                        context=extract_user_query(messages),
-                        frozen_message_count=gemini_frozen_count,
-                        waste_messages=waste_messages,
-                        **proxy_pipeline_kwargs(self.config),
-                    ),
-                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                result = await self._gemini_apply_pipeline(
+                    request,
+                    headers,
+                    messages,
+                    contents,
+                    model=model,
+                    tokenizer=tokenizer,
+                    context_limit=context_limit,
+                    frozen_count=gemini_frozen_count,
+                    waste_messages=waste_messages,
                 )
                 if result.messages != messages:
                     optimized_messages = result.messages
@@ -818,8 +908,9 @@ class GeminiHandlerMixin:
                 _compression_failed = True
                 logger.warning(f"[{request_id}] Gemini optimization failed: {e}")
 
-        # Guard: if "optimization" inflated tokens, revert to originals
-        if optimized_tokens > original_tokens:
+        # Guard: if "optimization" inflated tokens, revert to originals. Not in
+        # replay mode: earlier turns are recomputed compressed every turn.
+        if optimized_tokens > original_tokens and not prefix_replay_enabled():
             logger.warning(
                 f"[{request_id}] Optimization inflated tokens "
                 f"({original_tokens} -> {optimized_tokens}), reverting to original messages"
@@ -975,8 +1066,15 @@ class GeminiHandlerMixin:
                 inject_tool=True,
                 inject_system_instructions=ccr_inject_system_instructions,
             )
-            optimized_messages, injected_funcs, was_injected = injector.process_request(
-                optimized_messages, native_function_declarations
+            from headroom.ccr.history_index import HistoryIndex
+
+            # Off the event loop: verifying a marker the store misses indexes
+            # the whole request's history.
+            optimized_messages, injected_funcs, was_injected = await asyncio.to_thread(
+                injector.process_request,
+                optimized_messages,
+                native_function_declarations,
+                history=HistoryIndex(messages),
             )
             if was_injected:
                 native_function_declarations = injected_funcs
@@ -1141,6 +1239,9 @@ class GeminiHandlerMixin:
                         native_function_declarations,
                         api_call_fn,
                         provider="google",
+                        # The normalized messages hold each content's text parts
+                        # newline-joined, as compressed; the raw body holds the rest.
+                        history=[messages, json.loads(original_body_bytes)],
                     )
                     continuation_error = final_resp_json.get("_headroom_continuation_error")
                     if isinstance(continuation_error, dict):
@@ -1314,7 +1415,6 @@ class GeminiHandlerMixin:
         from fastapi.responses import JSONResponse
 
         from headroom.proxy.helpers import _read_request_json
-        from headroom.utils import extract_user_query
 
         start_time = time.time()
         request_id = await self._next_request_id()
@@ -1346,6 +1446,9 @@ class GeminiHandlerMixin:
 
         model = body.get("model", "unknown")
         contents = request_payload.get("contents", [])
+        from headroom.telemetry.session import record_images
+
+        record_images(contents, request_id)
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)
@@ -1424,20 +1527,16 @@ class GeminiHandlerMixin:
                 waste_messages, _ = self._gemini_contents_to_messages(
                     contents, system_instruction, include_function_responses=True
                 )
-                result = await self._run_compression_in_executor(
-                    lambda: self.openai_pipeline.apply(
-                        messages=messages,
-                        model=model,
-                        # The handler's ruler: the replay recount below and
-                        # the inflation guard compare against it (#5037).
-                        token_counter=tokenizer,
-                        model_limit=context_limit,
-                        context=extract_user_query(messages),
-                        frozen_message_count=gemini_frozen_count,
-                        waste_messages=waste_messages,
-                        **proxy_pipeline_kwargs(self.config),
-                    ),
-                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                result = await self._gemini_apply_pipeline(
+                    request,
+                    headers,
+                    messages,
+                    contents,
+                    model=model,
+                    tokenizer=tokenizer,
+                    context_limit=context_limit,
+                    frozen_count=gemini_frozen_count,
+                    waste_messages=waste_messages,
                 )
                 if result.messages != messages:
                     optimized_messages = result.messages
@@ -1447,7 +1546,7 @@ class GeminiHandlerMixin:
             except Exception as e:
                 logger.warning(f"[{request_id}] Cloud Code Assist optimization failed: {e}")
 
-        if optimized_tokens > original_tokens:
+        if optimized_tokens > original_tokens and not prefix_replay_enabled():
             logger.warning(
                 f"[{request_id}] Cloud Code Assist optimization inflated tokens "
                 f"({original_tokens} -> {optimized_tokens}), reverting to original messages"
@@ -1549,7 +1648,6 @@ class GeminiHandlerMixin:
         from fastapi.responses import JSONResponse, Response
 
         from headroom.proxy.helpers import _read_request_json
-        from headroom.utils import extract_user_query
 
         start_time = time.time()
         request_id = await self._next_request_id()
@@ -1657,19 +1755,15 @@ class GeminiHandlerMixin:
         if _decision.should_compress:
             try:
                 context_limit = self.openai_provider.get_context_limit(model)
-                result = await self._run_compression_in_executor(
-                    lambda: self.openai_pipeline.apply(
-                        messages=messages,
-                        model=model,
-                        # The handler's ruler: the replay recount below and
-                        # the inflation guard compare against it (#5037).
-                        token_counter=tokenizer,
-                        model_limit=context_limit,
-                        context=extract_user_query(messages),
-                        frozen_message_count=gemini_frozen_count,
-                        **proxy_pipeline_kwargs(self.config),
-                    ),
-                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                result = await self._gemini_apply_pipeline(
+                    request,
+                    headers,
+                    messages,
+                    contents,
+                    model=model,
+                    tokenizer=tokenizer,
+                    context_limit=context_limit,
+                    frozen_count=gemini_frozen_count,
                 )
                 if result.messages != messages:
                     optimized_messages = result.messages

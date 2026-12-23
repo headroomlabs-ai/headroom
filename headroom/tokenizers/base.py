@@ -12,7 +12,9 @@ import json
 import re
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Protocol, runtime_checkable
 
 #: Cap on the serialized form of a non-string tool-call field. A malformed
@@ -347,6 +349,31 @@ def _pdf_page_count(doc: bytes) -> int:
     return int(count.group(1)) if count and 0 < int(count.group(1)) <= _PDF_MAX_PAGES else 0
 
 
+# Hook accounting walks the same history repeatedly. Keep short fields out of
+# the shared cache, and bound the temporary keys to 1024 * 255 characters.
+_SHORT_LIMIT = 1024
+_short_counts: ContextVar[dict[tuple[TokenCountCache, str], int] | None] = ContextVar(
+    "short_token_counts", default=None
+)
+
+
+@contextmanager
+def hook_token_counts(*, reuse: bool = False) -> Iterator[None]:
+    """Share exact counts within one synchronous hook chain, per tokenizer."""
+    # Gateway workers already have a per-turn scope for the pipeline and
+    # final recount. A standalone hook chain still owns a fresh cache.
+    if reuse and _short_counts.get() is not None:
+        yield
+        return
+    counts: dict[tuple[TokenCountCache, str], int] = {}
+    token = _short_counts.set(counts)
+    try:
+        yield
+    finally:
+        counts.clear()
+        _short_counts.reset(token)
+
+
 class TokenCountCache:
     """Exact memo for ``count_text``.
 
@@ -389,6 +416,9 @@ class TokenCountCache:
 
     def get(self, text: str) -> int | None:
         """Return the stored count for *text*, or None."""
+        if len(text) < self._min_chars:
+            local = _short_counts.get()
+            return local.get((self, text)) if local is not None else None
         return self._counts.get(text)
 
     def put(self, text: str, count: int) -> None:
@@ -405,6 +435,13 @@ class TokenCountCache:
             self._counts[text] = count
             return
         if len(text) < self._min_chars:
+            local = _short_counts.get()
+            if (
+                local is not None
+                and len(text) < _COUNT_CACHE_MIN_CHARS
+                and len(local) < _SHORT_LIMIT
+            ):
+                local[self, text] = count
             return
         if len(text) > self._max_chars:
             return
@@ -415,6 +452,9 @@ class TokenCountCache:
         self._chars += len(text)
 
     def clear(self) -> None:
+        local = _short_counts.get()
+        if local is not None:
+            local.clear()
         self._counts.clear()
         self._chars = 0
 
