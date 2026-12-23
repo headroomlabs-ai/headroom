@@ -218,7 +218,7 @@ _ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _PRE_OPEN_RE = re.compile(r"^ {0,3}<pre(?:\s|>|$)", re.IGNORECASE)
 _PRE_CLOSE_RE = re.compile(r"</pre>", re.IGNORECASE)
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>(.*)$")
+_BLOCKQUOTE_RE = re.compile(r"^ {0,3}> ?(.*)$")
 _LIST_ITEM_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])(?:([ \t]+)(.*))?$")
 
 
@@ -443,7 +443,10 @@ def _advance_block_state(
     if blockquote_match:
         if not committed_stack:
             state.list_stack = candidate_stack
-        state.in_paragraph = bool(blockquote_match.group(1).strip())
+        quoted = blockquote_match.group(1)
+        while (nested_quote := _BLOCKQUOTE_RE.match(quoted)) is not None:
+            quoted = nested_quote.group(1)
+        state.in_paragraph = bool(quoted.strip()) and not _ATX_HEADING_RE.match(quoted)
         return False, None
 
     if not state.in_paragraph and not committed_stack:
