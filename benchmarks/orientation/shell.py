@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 
 import httpx
 from run import ao, tool
@@ -113,14 +114,38 @@ def paths(files, requested):
     }
 
 
+def glob_match(path, glob):
+    glob = glob.removeprefix("**/")
+    if "**" in glob or "{" in glob:
+        raise ValueError
+    if "/" not in glob:
+        return fnmatchcase(PurePosixPath(path).name, glob)
+    have, want = path.split("/"), glob.lstrip("/").split("/")
+    return len(have) == len(want) and all(map(fnmatchcase, have, want))
+
+
+def selected(path, globs):
+    """rg's -g rule: the last matching glob decides, and "!" excludes."""
+    keep = all(g.startswith("!") for g in globs)
+    for g in globs:
+        if glob_match(path, g.removeprefix("!")):
+            keep = not g.startswith("!")
+    return keep
+
+
+def found(files, requested):
+    return all(paths(files, [x]) for x in requested if not x.startswith("-"))
+
+
 def stage(args, files, pipe):
+    """Run one command; return its output and whether Bash would report success."""
     op, *rest = args
     if op == "pwd":
-        return "/repo"
+        return "/repo", True
     if op == "cd" and rest == ["/repo"]:
-        return ""
+        return "", True
     if op == "ls":
-        return "\n".join(paths(files, rest))
+        return "\n".join(paths(files, rest)), found(files, rest)
     if op in ("head", "tail"):
         n = (
             int(rest.pop(0).lstrip("-"))
@@ -131,29 +156,38 @@ def stage(args, files, pipe):
             n = int(rest[1])
             rest = rest[2:]
         lines = (pipe if pipe is not None else "\n".join(paths(files, rest).values())).splitlines()
-        return "\n".join(lines[:n] if op == "head" else lines[-n:])
+        ok = pipe is not None or found(files, rest)
+        return "\n".join(lines[:n] if op == "head" else lines[-n:]), ok
     if op == "cat":
-        return "\n".join(paths(files, rest).values())
+        return "\n".join(paths(files, rest).values()), found(files, rest)
     if op == "sed" and rest[0] == "-n":
         lo, hi = map(int, re.fullmatch(r"(\d+),(\d+)p", rest[1]).groups())
-        return "\n".join(
-            (pipe if pipe is not None else "\n".join(paths(files, rest[2:]).values())).splitlines()[
-                lo - 1 : hi
-            ]
-        )
+        text = pipe if pipe is not None else "\n".join(paths(files, rest[2:]).values())
+        ok = pipe is not None or found(files, rest[2:])
+        return "\n".join(text.splitlines()[lo - 1 : hi]), ok
     if op not in ("rg", "grep"):
         raise ValueError
     flags = ["-n"]
     pat = None
     scope = []
+    globs = []
+    files_only = False
     while rest:
         a = rest.pop(0)
         if a == "--files":
-            return "\n".join(paths(files, rest))
-        if a in ("-g", "--glob", "--include", "-t", "--type"):
-            rest.pop(0)
+            files_only = True
             continue
-        if a.startswith("--include=") or a in ("--", "-e", "--line-number", "--hidden"):
+        if a in ("-g", "--glob", "--include"):
+            globs.append(rest.pop(0))
+            continue
+        if a.startswith(("--glob=", "--include=")):
+            globs.append(a.split("=", 1)[1])
+            continue
+        if a in ("-t", "--type"):
+            if rest.pop(0) != "py":  # every fixture file is Python
+                raise ValueError
+            continue
+        if a in ("--", "-e", "--line-number", "--hidden"):
             continue
         if a in ("-A", "-B", "-C"):
             flags.append(a + str(min(30, int(rest.pop(0)))))
@@ -170,10 +204,17 @@ def stage(args, files, pipe):
             pat = a
         else:
             scope.append(a)
+    if files_only:
+        scope = ([pat] if pat else []) + scope
+    # rg searches a file named outright whatever the globs say; grep's --include does not.
+    named = {x.removeprefix("./") for x in scope} if op == "rg" else set()
+    searched = {p: c for p, c in paths(files, scope).items() if p in named or selected(p, globs)}
+    if files_only:
+        return "\n".join(searched), bool(searched)
     if not pat or len(pat) > 256:
         raise ValueError
     out = []
-    for p, c in ({"": pipe} if pipe is not None else paths(files, scope)).items():
+    for p, c in ({"": pipe} if pipe is not None else searched).items():
         r = subprocess.run(
             ["rg", "--no-config", *flags, "-e", pat, "-"],
             input=c,
@@ -187,7 +228,7 @@ def stage(args, files, pipe):
             out.append(p)
         else:
             out.extend((p + ":" if p else "") + s for s in r.stdout.splitlines())
-    return "\n".join(out)
+    return "\n".join(out), bool(out)
 
 
 def shell(cmd, files):
@@ -199,17 +240,22 @@ def shell(cmd, files):
         output = []
         part = []
         pipe = None
+        ok, skip = True, False
         for token in list(lexer) + [";"]:
-            if token in ("&&", ";", "|"):
-                if not part:
-                    continue
-                pipe = stage(part, files, pipe)
-                part = []
-                if token != "|":
-                    output.append(pipe)
-                    pipe = None
-            else:
+            if token not in ("&&", ";", "|"):
                 part.append(token)
+                continue
+            if not part:
+                continue
+            if not skip:
+                pipe, ok = stage(part, files, pipe)
+            part = []
+            if token == "|":
+                continue
+            if not skip:
+                output.append(pipe)
+            pipe = None
+            skip = token == "&&" and (skip or not ok)
         return "\n".join(output)[:10000] or "No matches"
     except (AttributeError, IndexError, TypeError, ValueError, subprocess.TimeoutExpired):
         return "Unsupported syntax. Use simple rg, grep, sed -n, cat, head, tail or ls."
@@ -290,6 +336,7 @@ def trial(job):
                     "model": m,
                     "max_output_tokens": 1200,
                     "store": False,
+                    "include": ["reasoning.encrypted_content"],
                     "input": messages,
                     "tools": [
                         {
@@ -337,11 +384,8 @@ def trial(job):
                     for x in data["output"]
                     if x["type"] == "function_call"
                 ]
-                messages.extend(
-                    {k: x[k] for k in ("type", "name", "arguments", "call_id")}
-                    for x in data["output"]
-                    if x["type"] == "function_call"
-                )
+                # Stateless requests must replay reasoning items along with the calls.
+                messages.extend(data["output"])
             if "--audit" in sys.argv:
                 blocks = data["content" if claude else "output"]
                 prose = sum(

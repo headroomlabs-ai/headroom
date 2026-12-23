@@ -101,6 +101,8 @@ def replay(root, folder, start, end, index=None):
                     continue
                 task = data.get("prompt", "")
                 snippet = "--excerpts" in sys.argv
+                if snippet and ao.independent(data):
+                    continue  # the live hook sends these no excerpt
                 hint = ao.brief(root, db, sid, task, True, now=now, index=index, excerpts=snippet)
                 early = [p for stamp, p in sorted(targets[child]) if stamp >= t][:3]
                 stats["early_python"] += bool(early)

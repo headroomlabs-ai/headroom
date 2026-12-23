@@ -8,6 +8,8 @@ Six generated single-expression fixes, with five warm prompts and one abstention
 
 With Bash as the only exploration tool, initial complete history cut Opus output by 25.4% and Sonnet output by 47.5%. Decoy-only history increased output by 17.4% and 0.3%. Among 31 increases, ten had identical prompts. Repeating the 21 warm increases with per-round accounting reproduced 13, all with higher pre-edit output. All 13 used symbol maps, decoys or caller-only context. The linked excerpt check was added after these experiments. It rejected every dispatch in a local 277-assignment replay. The uncensored and incomplete arms deliberately bypass that check.
 
+**The token results above need a rerun.** They were produced before three emulator fixes: OpenAI reasoning items were dropped between tool rounds (108 of the 144 trials are OpenAI, 91 of them multi-round with reasoning; 17 of the 38 warm repeats), search ignored `-g` and `--include`, and `&&` ran after a failed search. The saved rows do not record commands, so which trials the last two touched is unknown, Claude runs included.
+
 For all eight models, a synthetic warmed common prefix retained its control hit count when the hook appended an excerpt. Changing the first bytes lost the hit. The probe tests provider accounting with a fixed system prefix and tools. It cannot guarantee routing, TTL or cache behavior on live deployments.
 
 Run locally from this directory with Python, httpx, tiktoken and rg. The API scripts incur charges and read ANTHROPIC_API_KEY and OPENAI_API_KEY. The first commands only summarize saved results.
