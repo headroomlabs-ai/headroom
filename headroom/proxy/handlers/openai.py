@@ -12652,12 +12652,14 @@ class OpenAIHandlerMixin:
             _replay = prefix_replay_enabled()
             if _replay:
                 _replay_tenant = memo_tenant(resolve_tenant_key(request)[0], request.headers)
+            from headroom.ccr_http import legacy_references, session_key
+
             # A replay turn stores no history, so there is no other
             # conversation to fork away from: the derived id stands.
             if derived_session and not _replay:
 
                 def _stored_history(candidate: str) -> Any:
-                    key = f"compress\x00{candidate}"
+                    key = session_key(candidate)
                     tracker = self.session_tracker_store.peek(key)
                     shared = self.shared_compress_sessions
                     if shared is not None:
@@ -12687,8 +12689,6 @@ class OpenAIHandlerMixin:
             # into a sidecar session's tracker or replay cache (the same
             # trick SessionTrackerStore uses for its synthetic lineage
             # keys). A plain "compress:" string prefix was spoofable.
-            from headroom.ccr_http import legacy_references, session_key
-
             _session_key = session_key(session_id) if session_id else None
             if _session_key is not None and not _replay:
                 _tracker_provider = provider_for_body(body, model_name)
