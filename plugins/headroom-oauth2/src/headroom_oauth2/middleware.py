@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import os
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -243,16 +244,39 @@ def _resolved_target(
     return str(getattr(targets, provider))
 
 
+@lru_cache(maxsize=1)
+def _registered_backend_chat_paths() -> frozenset[str]:
+    """Exact POST paths the proxy registers for chat handlers served by a backend.
+
+    Route matching is exact (no trailing-slash trimming): a slash-suffixed path
+    misses the registered route and reaches the catch-all, which still honors
+    provider-selecting headers such as Grok's.
+    """
+    paths = {"/v1/messages"}  # dedicated route in proxy_routes
+    try:
+        from headroom.providers.route_specs import PROVIDER_HANDLER_ROUTES
+    except ImportError:
+        paths.update(("/v1/chat/completions", "/chat/completions"))
+        return frozenset(paths)
+    for spec in PROVIDER_HANDLER_ROUTES:
+        if spec.method.upper() == "POST" and spec.handler_name in (
+            "handle_openai_chat",
+            "handle_anthropic_messages",
+        ):
+            paths.add(spec.path)
+    return frozenset(paths)
+
+
 def _backend_handles_chat(config: object | None, method: str, path: str) -> bool:
     """True when a configured LiteLLM/any-LLM backend serves this chat route."""
     if not _backend_provider(config):
         return False
-    # Only the POST routes are registered for the handlers; other methods fall
-    # through to the catch-all, which still honors provider-selecting headers.
+    # Only the registered POST routes reach the handlers; other methods and
+    # unmatched paths fall through to the catch-all, which still honors
+    # provider-selecting headers.
     if (method or "").upper() != "POST":
         return False
-    normalized = split_project_path(path or "/")[1].rstrip("/") or "/"
-    return normalized in ("/v1/chat/completions", "/v1/messages")
+    return path in _registered_backend_chat_paths()
 
 
 def _destination_is_configured(

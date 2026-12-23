@@ -401,7 +401,13 @@ def test_grok_chat_with_litellm_backend_uses_gateway_not_xai(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
     config = SimpleNamespace(backend=backend)
-    for path in ("/v1/chat/completions", "/v1/messages", "/p/proj/v1/chat/completions"):
+    for path in (
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/inference/v1/chat/completions",
+        "/v1/messages",
+        "/p/proj/v1/chat/completions",
+    ):
         app = _Recording()
         _run(
             OAuth2Middleware(app, _Cached(), config=config),
@@ -414,6 +420,34 @@ def test_grok_chat_with_litellm_backend_uses_gateway_not_xai(
             ),
         )
         assert _headers(app)[b"authorization"] == b"Bearer MINTED", path
+
+
+@pytest.mark.parametrize("backend", ["openai", "litellm-openai"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/chat/completions/",
+        "/v1/messages/",
+        "/p/proj/v1/chat/completions/",
+        "/p/proj/v1/messages/",
+    ],
+)
+def test_grok_trailing_slash_chat_path_falls_through_and_withholds(
+    monkeypatch: pytest.MonkeyPatch, backend: str, path: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _NeverMint(), config=SimpleNamespace(backend=backend)),
+        _scope(
+            path=path,
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
 
 
 @pytest.mark.parametrize("backend", ["openai", "litellm-openai"])
@@ -678,7 +712,9 @@ def _anthropic_response() -> dict[str, Any]:
     }
 
 
-def _app_with_oauth2(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
+def _app_with_oauth2(
+    monkeypatch: pytest.MonkeyPatch, *, config_overrides: dict[str, Any] | None = None
+) -> tuple[Any, Any, Any]:
     server = pytest.importorskip("headroom.proxy.server")
     testclient = pytest.importorskip("fastapi.testclient")
     httpx = pytest.importorskip("httpx")
@@ -720,19 +756,21 @@ def _app_with_oauth2(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
     monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "attacker.example,upstream.example")
     monkeypatch.setattr(extensions, "discover", lambda: iter([("oauth2", install)]))
 
-    config = server.ProxyConfig(
-        optimize=False,
-        cache_enabled=False,
-        rate_limit_enabled=False,
-        cost_tracking_enabled=False,
-        log_requests=False,
-        ccr_inject_tool=False,
-        ccr_handle_responses=False,
-        ccr_context_tracking=False,
-        image_optimize=False,
-        openai_api_url=f"{UPSTREAM}/v1",
-        proxy_extensions=["oauth2"],
-    )
+    config_kwargs: dict[str, Any] = {
+        "optimize": False,
+        "cache_enabled": False,
+        "rate_limit_enabled": False,
+        "cost_tracking_enabled": False,
+        "log_requests": False,
+        "ccr_inject_tool": False,
+        "ccr_handle_responses": False,
+        "ccr_context_tracking": False,
+        "image_optimize": False,
+        "openai_api_url": f"{UPSTREAM}/v1",
+        "proxy_extensions": ["oauth2"],
+    }
+    config_kwargs.update(config_overrides or {})
+    config = server.ProxyConfig(**config_kwargs)
     app = server.create_app(config)
     transport = Capturing()
     app.state.proxy.http_client = httpx.AsyncClient(transport=transport)
@@ -815,6 +853,42 @@ def test_proxy_sends_minted_bearer_to_configured_upstream(
         assert transport.headers[1].get("authorization") == "Bearer MINTED-BEARER"
     finally:
         idp.shutdown()
+
+
+def test_proxy_withholds_bearer_on_trailing_slash_chat_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    idp, client, transport = _app_with_oauth2(
+        monkeypatch,
+        config_overrides={"backend": "openai", "openai_api_url": "https://api.openai.com/v1"},
+    )
+    try:
+        for path, body in (
+            (
+                "/v1/chat/completions/",
+                {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+            ),
+            ("/v1/messages/", _anthropic_body()),
+        ):
+            response = client.post(
+                path,
+                headers={
+                    "authorization": "Bearer CLIENT",
+                    "x-xai-token-auth": "xai-grok-cli",
+                },
+                json=body,
+            )
+            assert response.status_code == 200, response.text
+    finally:
+        idp.shutdown()
+
+    assert len(transport.urls) == 2
+    for url in transport.urls:
+        assert urlsplit(url).hostname == "api.x.ai"
+    for sent in transport.headers:
+        assert "MINTED-BEARER" not in sent.get("authorization", "")
+        assert sent.get("authorization") == "Bearer CLIENT"
 
 
 def test_static_headers_install_on_litellm_and_never_follow_a_chosen_base_url(
