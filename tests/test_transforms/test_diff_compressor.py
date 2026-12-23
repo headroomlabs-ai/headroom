@@ -403,6 +403,7 @@ class TestContextNormalization:
 
     def test_none_and_omitted_context_become_empty_string(self) -> None:
         compressor = object.__new__(DiffCompressor)
+        compressor.config = DiffCompressorConfig()
         fake_rust = _FakeRustDiffCompressor()
         compressor._rust = fake_rust
 
@@ -415,6 +416,7 @@ class TestContextNormalization:
 
     def test_non_empty_context_passes_through_unchanged(self) -> None:
         compressor = object.__new__(DiffCompressor)
+        compressor.config = DiffCompressorConfig()
         fake_rust = _FakeRustDiffCompressor()
         compressor._rust = fake_rust
 

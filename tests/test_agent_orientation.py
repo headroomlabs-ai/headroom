@@ -169,3 +169,52 @@ def test_compound_mismatch(repo):
         {"stdout": "def handle_request(x):\n    return WRONG\n"},
     )
     assert not agent(repo)
+
+
+def test_repeated_signature_is_not_read_twice(repo):
+    method = "    def create(\n        self,\n        model,\n    ):\n"
+    src = f"class A:\n{method}        return 1\n\n\nclass B:\n{method}        return 2\n"
+    (repo / "main.py").write_text(src, newline="\n")
+    shown = "".join(src.splitlines(keepends=True)[:6])
+    send(repo, "Bash", {"command": "head -n 6 main.py"}, {"stdout": shown})
+    prompt = agent(repo, "Fix create in main.py")["updatedInput"]["prompt"]
+    assert "main.py:2-" in prompt
+    assert "main.py:10-" not in prompt
+
+
+def test_stale_index_keeps_fresh_read(repo):
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "main.py"], cwd=repo, check=True)
+    cli(repo, "index")
+    edited = CODE.replace("PRIVATECOMMENT", "edited")
+    (repo / "main.py").write_text(edited, newline="\n")
+    read(repo, edited)
+    assert "main.py:3-4 handle_request" in agent(repo)["updatedInput"]["prompt"]
+
+
+@pytest.mark.parametrize("narrow_is_last", [False, True])
+def test_partial_read_keeps_complete_definition(repo, narrow_is_last):
+    def grep():
+        out = "main.py:3:def handle_request(x):"
+        send(repo, "Grep", {"pattern": "handle_request"}, {"content": out})
+
+    def narrow():
+        read(repo, "\n".join(CODE.splitlines()[:3]))
+
+    for step in [lambda: read(repo), narrow] if narrow_is_last else [grep, lambda: read(repo)]:
+        step()
+    prompt = agent(repo)["updatedInput"]["prompt"]
+    assert "main.py:3-4 handle_request | calls lib.parse_request" in prompt
+
+
+@pytest.mark.parametrize(
+    "command,output",
+    [
+        ("rg -n -A1 handle_request main.py", "3:def handle_request(x):\n4-{body}"),
+        ("nl -ba main.py", "     3\tdef handle_request(x):\n     4\t{body}"),
+    ],
+)
+def test_numbered_single_file(repo, command, output):
+    body = CODE.splitlines()[3]
+    send(repo, "Bash", {"command": command}, {"stdout": output.format(body=body)})
+    assert "main.py:3-4 handle_request" in agent(repo)["updatedInput"]["prompt"]

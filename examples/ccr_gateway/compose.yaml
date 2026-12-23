@@ -1,0 +1,43 @@
+# Run with docker compose up --abort-on-container-exit --exit-code-from client
+services:
+  ccr-sidecar:
+    build: ../..
+    image: headroom-ccr-demo
+    environment:
+      HEADROOM_CCR_RETRIEVAL: http
+      HEADROOM_CCR_HTTP_BASE_URL: https://gateway.example
+      HEADROOM_PROXY_TOKEN: sidecar-demo
+      HEADROOM_COMPRESS_ALLOW_REMOTE: "1"
+      HEADROOM_CCR_BACKEND: memory
+      HEADROOM_WORKSPACE_DIR: /tmp/state
+      HF_HUB_OFFLINE: "1"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    command: ["--host", "0.0.0.0", "--port", "8787"]
+  ccr-kong-check:
+    image: kong:3.9
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /tmp/kong.yml
+      KONG_NGINX_WORKER_PROCESSES: "1"
+    volumes:
+      - ./kong.yml:/tmp/kong.yml:ro
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 3s
+      retries: 20
+  client:
+    image: headroom-ccr-demo
+    pull_policy: never
+    depends_on:
+      ccr-sidecar:
+        condition: service_healthy
+      ccr-kong-check:
+        condition: service_healthy
+    volumes:
+      - ./check.py:/tmp/check.py:ro
+    entrypoint: ["python3", "/tmp/check.py"]
+    healthcheck:
+      disable: true
+networks:
+  default:
+    internal: true
