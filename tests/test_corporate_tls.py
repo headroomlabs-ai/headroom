@@ -292,6 +292,13 @@ class TestProcessTrust:
         truststore = pytest.importorskip("truststore")
         monkeypatch.setattr(truststore, "inject_into_ssl", lambda: calls.append(1))
         monkeypatch.setattr(ssl_context, "_process_trust_injected", False)
+        # CI exports HF_HUB_OFFLINE; these requests only reach the loopback server.
+        try:
+            from huggingface_hub import constants as hf_constants
+        except ImportError:
+            pass
+        else:
+            monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
         yield calls
         self._restore_hub_client()
 
