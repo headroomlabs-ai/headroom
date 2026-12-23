@@ -85,6 +85,45 @@ def _install_memory_stub(proxy: Any) -> None:
     router.backend_for = _backend_for
 
 
+_PROACTIVE_EXPANSION_TEXT = (
+    "<headroom_proactive_expansion>\nrecalled tool output\n</headroom_proactive_expansion>"
+)
+
+
+class _StubCCRTracker:
+    """Minimal tracker that always recommends one proactive expansion."""
+
+    def analyze_query(
+        self,
+        query: str,
+        current_turn: int | None = None,
+        *,
+        workspace_key: str,
+        present_hashes: Any = None,
+    ) -> list[object]:
+        return [object()]
+
+    def execute_expansions(self, recommendations: list[object]) -> list[dict[str, Any]]:
+        return [{"hash": "h1", "content": "recalled tool output"}]
+
+    def format_expansions_for_context(
+        self,
+        expansions: list[dict[str, Any]],
+        *,
+        workspace_label: str | None = None,
+    ) -> str:
+        return _PROACTIVE_EXPANSION_TEXT
+
+
+def _install_proactive_expansion_stub(proxy: Any) -> None:
+    proxy.ccr_context_tracker = _StubCCRTracker()
+    proxy.config.ccr_proactive_expansion = True
+    # The handler resolves the CCR workspace key only when a CCR output
+    # injection feature is enabled, even though proactive expansion is gated
+    # independently.
+    proxy.config.ccr_inject_system_instructions = True
+
+
 def _config(
     tmp_path: Any,
     *,
@@ -1165,3 +1204,144 @@ async def test_anthropic_cached_quote_keeps_injected_block_targeted(tmp_path: An
     assert blocks[0]["text"] == quote
     assert blocks[0]["cache_control"] == {"type": "ephemeral"}
     assert blocks[1]["text"] == "question"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_expansion_before_injection_keeps_client_quote(tmp_path: Any) -> None:
+    """Removing an expansion block must not shift the injection onto a client quote."""
+    from headroom.memory.storage_router import RequestContext
+
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+    _install_proactive_expansion_stub(proxy)
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _anthropic_reply("same answer")
+
+    proxy._retry_request = _fake_retry
+    memory_context = await proxy.memory_handler.search_and_format_context(
+        "alice",
+        [{"role": "user", "content": "question"}],
+        request_context=RequestContext(
+            headers={"x-headroom-project-id": "project-a"},
+            system_prompt="",
+            base_user_id="alice",
+            project_root_override=None,
+        ),
+    )
+    assert memory_context
+    quote = f"question\n\n{memory_context}"
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "cached prefix",
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": "question"},
+                    {"type": "text", "text": quote},
+                ],
+            }
+        ],
+    }
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/messages",
+            headers=_headers("/v1/messages", "alice", "project-a"),
+            json=body,
+        )
+    assert response.status_code == 200, response.text
+    forwarded_blocks = forwarded[0]["messages"][0]["content"]
+    assert forwarded_blocks[0]["text"] == "cached prefix"
+    assert "headroom_proactive_expansion" in forwarded_blocks[1]["text"]
+    assert forwarded_blocks[2]["text"] == f"question\n\n{memory_context}"
+    assert forwarded_blocks[3]["text"] == quote
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    blocks = snapshot[0]["content"]
+    assert blocks == [
+        {
+            "type": "text",
+            "text": "cached prefix",
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": "question"},
+        {"type": "text", "text": quote},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_streaming_expansion_before_injection_keeps_client_quote(
+    tmp_path: Any,
+) -> None:
+    from headroom.memory.storage_router import RequestContext
+
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    _install_proactive_expansion_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    upstream = _CapturingSSETransport(ANTHROPIC_SSE)
+    proxy.http_client = httpx.AsyncClient(transport=upstream)
+    proxy.http_client_h1 = proxy.http_client
+
+    memory_context = await proxy.memory_handler.search_and_format_context(
+        "alice",
+        [{"role": "user", "content": "question"}],
+        request_context=RequestContext(
+            headers={"x-headroom-project-id": "project-a"},
+            system_prompt="",
+            base_user_id="alice",
+            project_root_override=None,
+        ),
+    )
+    assert memory_context
+    quote = f"question\n\n{memory_context}"
+    original_blocks = [
+        {
+            "type": "text",
+            "text": "cached prefix",
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": "question"},
+        {"type": "text", "text": quote},
+    ]
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": True,
+        "messages": [{"role": "user", "content": original_blocks}],
+    }
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            async with client.stream(
+                "POST",
+                "/v1/messages",
+                headers=_headers("/v1/messages", "alice", "project-a"),
+                json=body,
+            ) as response:
+                await response.aread()
+                assert response.status_code == 200
+    finally:
+        await proxy.http_client.aclose()
+
+    forwarded_blocks = upstream.bodies[0]["messages"][0]["content"]
+    assert forwarded_blocks[0]["text"] == "cached prefix"
+    assert "headroom_proactive_expansion" in forwarded_blocks[1]["text"]
+    assert forwarded_blocks[2]["text"] == f"question\n\n{memory_context}"
+    assert forwarded_blocks[3]["text"] == quote
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    assert snapshot[0]["content"] == original_blocks

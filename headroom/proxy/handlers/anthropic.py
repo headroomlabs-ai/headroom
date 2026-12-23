@@ -4704,15 +4704,22 @@ class AnthropicHandlerMixin:
                         # mode falls back to full unmodified passthrough every
                         # turn instead of compressing the append-only delta.
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        forwarded_messages = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
                         )
                         stripped_forwarded = strip_injected_memory_for_snapshot(
-                            forwarded_messages, memory_injected_text
+                            optimized_messages, memory_injected_text
                         )
                         snapshot_ambiguous = stripped_forwarded is None
                         tracker_forwarded = (
-                            forwarded_messages if snapshot_ambiguous else stripped_forwarded
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -4723,7 +4730,7 @@ class AnthropicHandlerMixin:
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
                         message_token_counts = message_token_counts_for_stripped_snapshot(
                             prefix_tracker,
-                            forwarded_messages,
+                            forwarded_for_counts,
                             memory_injected_text,
                             extra_messages=(
                                 (assistant_message,) if assistant_message is not None else ()
@@ -5926,15 +5933,22 @@ class AnthropicHandlerMixin:
                         # CCR expansion turn: the client never resends it, so
                         # overlay must replay the pre-injection bytes (#4287).
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        forwarded_messages = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
                         )
                         stripped_forwarded = strip_injected_memory_for_snapshot(
-                            forwarded_messages, memory_injected_text
+                            optimized_messages, memory_injected_text
                         )
                         snapshot_ambiguous = stripped_forwarded is None
                         tracker_forwarded = (
-                            forwarded_messages if snapshot_ambiguous else stripped_forwarded
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)
@@ -5943,7 +5957,7 @@ class AnthropicHandlerMixin:
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
                         message_token_counts = message_token_counts_for_stripped_snapshot(
                             prefix_tracker,
-                            forwarded_messages,
+                            forwarded_for_counts,
                             memory_injected_text,
                             extra_messages=(
                                 (assistant_message,) if assistant_message is not None else ()

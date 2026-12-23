@@ -1068,8 +1068,7 @@ class StreamingMixin:
 
             forwarded_messages = body.get("messages", [])
             strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-            if callable(strip_expansion) and provider == "anthropic":
-                forwarded_messages = strip_expansion(forwarded_messages)
+            apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
             if not forwarded_messages and provider == "gemini":
                 # Gemini bodies carry contents[] rather than messages[] (Cloud
                 # Code Assist nests the payload under body["request"]).
@@ -1080,12 +1079,22 @@ class StreamingMixin:
                     _gemini_payload.get("contents", []),
                     _gemini_payload.get("systemInstruction"),
                 )
-            forwarded_for_counts = forwarded_messages
+            # Strip memory before removing Anthropic expansion blocks: the
+            # verified injection location is against the forwarded messages,
+            # and expansion removal can shift indices onto a later client quote.
+            forwarded_for_counts = (
+                strip_expansion(forwarded_messages) if apply_expansion_strip else forwarded_messages
+            )
             stripped_forwarded = strip_injected_memory_for_snapshot(
                 forwarded_messages, injected_memory_text
             )
             snapshot_ambiguous = stripped_forwarded is None
-            forwarded_messages = forwarded_for_counts if snapshot_ambiguous else stripped_forwarded
+            if snapshot_ambiguous:
+                forwarded_messages = forwarded_for_counts
+            elif apply_expansion_strip:
+                forwarded_messages = strip_expansion(stripped_forwarded)
+            else:
+                forwarded_messages = stripped_forwarded
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
             assistant_messages: list[dict[str, Any]] = []
@@ -2479,16 +2488,26 @@ class StreamingMixin:
                         else body.get("messages", [])
                     )
                     strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-                    if callable(strip_expansion) and provider == "anthropic":
-                        tracker_messages = strip_expansion(tracker_messages)
-                    forwarded_for_counts = tracker_messages
+                    apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
+                    # Strip memory before removing Anthropic expansion blocks:
+                    # the verified injection location is against the forwarded
+                    # messages, and expansion removal can shift indices onto a
+                    # later client quote.
+                    forwarded_for_counts = (
+                        strip_expansion(tracker_messages)
+                        if apply_expansion_strip
+                        else tracker_messages
+                    )
                     stripped_tracker_messages = strip_injected_memory_for_snapshot(
                         tracker_messages, injected_memory_text
                     )
                     snapshot_ambiguous = stripped_tracker_messages is None
-                    tracker_messages = (
-                        forwarded_for_counts if snapshot_ambiguous else stripped_tracker_messages
-                    )
+                    if snapshot_ambiguous:
+                        tracker_messages = forwarded_for_counts
+                    elif apply_expansion_strip:
+                        tracker_messages = strip_expansion(stripped_tracker_messages)
+                    else:
+                        tracker_messages = stripped_tracker_messages
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
                     assistant_messages: list[dict[str, Any]] = []
