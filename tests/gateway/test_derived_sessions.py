@@ -184,6 +184,19 @@ def test_colliding_conversations_fork_the_same_way_on_every_replica(
     _assert_forked_without_thrash(a1, b1, a2, b2)
 
 
+def test_colliding_conversations_fork_under_owner_scoped_http_ccr(monkeypatch, tmp_path) -> None:
+    """With HTTP CCR, trackers are stored under the authenticated owner's key:
+    the fork lookup must read that key, or every turn looks like a fresh
+    session and the two conversations thrash (A,A,A,A, not A,B,A,B)."""
+    from fastapi.testclient import TestClient
+
+    from tests.test_ccr_http import ALICE, app, gateway
+
+    gateway.__wrapped__(monkeypatch, tmp_path)  # the HTTP CCR environment
+    with TestClient(app(), client=("127.0.0.1", 5000), headers=ALICE) as client:
+        _assert_forked_without_thrash(*_interleave_colliding_conversations([client]))
+
+
 def test_a_session_whose_history_expired_forgets_its_cache(make_headroom_client) -> None:
     shared, cold = make_headroom_client(), make_headroom_client()
     first = _ok(_send(shared, _turn_one()))
