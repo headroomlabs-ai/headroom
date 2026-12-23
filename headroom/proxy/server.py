@@ -6710,6 +6710,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             return {"status": "cleared"}
         return {"status": "cache disabled"}
 
+    # A remote gateway that compresses through /v1/compress must also be able
+    # to resolve the CCR markers it receives. The same explicit opt-in drops
+    # the loopback guard on the GET retrieve route; inbound auth
+    # (HEADROOM_PROXY_TOKEN via _security_gate) still applies to remote peers.
+    _ccr_allow_remote = _get_env_bool("HEADROOM_COMPRESS_ALLOW_REMOTE", False)
+    _retrieve_get_dependencies = [] if _ccr_allow_remote else [Depends(_require_loopback)]
+
     # CCR (Compress-Cache-Retrieve) endpoints
     @app.post(
         "/v1/retrieve",
@@ -7064,9 +7071,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             status_code=404, detail=f"No TOIN pattern found with hash starting with: {hash_prefix}"
         )
 
-    @app.get("/v1/retrieve/{hash_key}", dependencies=[Depends(_require_loopback)])
+    @app.get("/v1/retrieve/{hash_key}", dependencies=_retrieve_get_dependencies)
     async def ccr_retrieve_get(hash_key: str):
-        """GET version of CCR retrieve for easier testing."""
+        """GET version of CCR retrieve for easier testing.
+
+        Loopback-only by default; an operator can opt an authorized remote
+        gateway in with the same ``HEADROOM_COMPRESS_ALLOW_REMOTE=1`` switch
+        that covers ``/v1/compress``.
+        """
         store = get_compression_store()
         entry_status = store.get_entry_status(hash_key, clean_expired=True)
 
@@ -7212,14 +7224,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # Loopback-only by default (guard added in #1537). An operator can opt in to
     # network access for an authorized in-network sidecar/gateway (e.g. Kong,
     # LiteLLM) on a trusted network by setting HEADROOM_COMPRESS_ALLOW_REMOTE=1,
-    # which drops ONLY this route's loopback dependency. Inbound auth
-    # (HEADROOM_PROXY_TOKEN via _security_gate) and network scoping still apply;
-    # all other _require_loopback routes are unaffected. Unset/false preserves
-    # today's loopback-only behavior.
+    # which drops the loopback dependency on this route and on
+    # GET /v1/retrieve/{hash_key} (the gateway's matching marker-resolution
+    # call). Inbound auth (HEADROOM_PROXY_TOKEN via _security_gate) and network
+    # scoping still apply; all other _require_loopback routes are unaffected.
+    # Unset/false preserves today's loopback-only behavior.
     _compress_dependencies = (
-        []
-        if _get_env_bool("HEADROOM_COMPRESS_ALLOW_REMOTE", False)
-        else [Depends(_require_loopback_or_container_gateway)]
+        [] if _ccr_allow_remote else [Depends(_require_loopback_or_container_gateway)]
     )
 
     gateway_store = proxy.gateway_retrieval

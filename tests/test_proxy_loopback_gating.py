@@ -429,6 +429,59 @@ def test_ccr_retrieve_hash_route_blocks_valid_hash_for_non_loopback() -> None:
         reset_compression_store()
 
 
+def test_ccr_retrieve_hash_route_allows_authenticated_remote_with_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remote gateway that can call /v1/compress can resolve its markers too."""
+    monkeypatch.setenv("HEADROOM_COMPRESS_ALLOW_REMOTE", "1")
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "s3cret-token")
+    ccr_hash = _seed_ccr_entry()
+    try:
+        network = TestClient(
+            _make_app(), base_url="http://headroom.internal:8787", client=("10.0.0.5", 5000)
+        )
+        assert network.get(f"/v1/retrieve/{ccr_hash}").status_code == 401
+        bad_token = network.get(
+            f"/v1/retrieve/{ccr_hash}", headers={"Authorization": "Bearer wrong"}
+        )
+        assert bad_token.status_code == 401
+
+        response = network.get(
+            f"/v1/retrieve/{ccr_hash}", headers={"Authorization": "Bearer s3cret-token"}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["original_content"] == "seeded-ccr-content"
+        # The opt-in covers only marker retrieval; sibling CCR routes stay loopback-only.
+        assert (
+            network.get(
+                "/v1/retrieve/stats", headers={"Authorization": "Bearer s3cret-token"}
+            ).status_code
+            == 404
+        )
+    finally:
+        reset_compression_store()
+
+
+def test_ccr_retrieve_hash_route_remote_stays_gated_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HEADROOM_COMPRESS_ALLOW_REMOTE", raising=False)
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "s3cret-token")
+    ccr_hash = _seed_ccr_entry()
+    try:
+        network = TestClient(
+            _make_app(), base_url="http://headroom.internal:8787", client=("10.0.0.5", 5000)
+        )
+        assert network.get(f"/v1/retrieve/{ccr_hash}").status_code == 401
+        response = network.get(
+            f"/v1/retrieve/{ccr_hash}", headers={"Authorization": "Bearer s3cret-token"}
+        )
+        assert response.status_code == 404
+        assert response.json() == GUARD_DENIAL
+    finally:
+        reset_compression_store()
+
+
 SETTINGS_GATED = [
     ("get", "/settings/schema"),
     ("get", "/settings"),
