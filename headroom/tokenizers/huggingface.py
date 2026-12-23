@@ -674,7 +674,7 @@ class HuggingFaceTokenizer(BaseTokenizer):
             # 3-token reply overhead), against a true 1,003 tokens. That is a
             # ~99.8% undercount on every HF-routed family whose resolved
             # tokenizer carries a chat template — llama, qwen, deepseek, phi,
-            # yi, falcon, starcoder. pyproject pins transformers>=5.5.0,<6.0,
+            # yi, falcon, starcoder. pyproject pins transformers>=5.25.0,<6.0,
             # so the affected version is the only installable one.
             formatted = self.tokenizer.apply_chat_template(
                 messages,
