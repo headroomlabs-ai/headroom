@@ -28,6 +28,7 @@ import sqlite3
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -494,6 +495,7 @@ class TrafficLearner:
         dedup_window: int = 100,
         min_evidence: int = 5,
         max_pending_patterns: int = 2048,
+        extra_preference_triggers: Sequence[str] | None = None,
     ) -> None:
         """Initialize the traffic learner.
 
@@ -506,6 +508,11 @@ class TrafficLearner:
             max_history: Number of recent tool calls to keep for pattern matching.
             dedup_window: Number of recent pattern hashes to track for dedup.
             min_evidence: Minimum times a pattern must be seen before saving.
+            extra_preference_triggers: Additional correction phrases (for
+                example "nie używaj" or "instead of") that start a user
+                preference. Matched as exact whole tokens, case-insensitively;
+                each phrase is independent ("nie używaj" does not match
+                "nie używajmy").
         """
         self._backend = backend
         self._user_id = user_id
@@ -513,6 +520,9 @@ class TrafficLearner:
         self._max_history = max_history
         self._min_evidence = min_evidence
         self._max_pending_patterns = max_pending_patterns
+        self._extra_preference_triggers = self._compile_extra_preference_triggers(
+            extra_preference_triggers
+        )
 
         # Recent tool call history for error→recovery matching
         self._tool_history: list[dict[str, Any]] = []
@@ -1115,7 +1125,7 @@ class TrafficLearner:
         cleaned = _canonicalize_user_text(self._strip_system_reminders(user_text))[:500]
         if not _is_learnable_user_text(cleaned):
             return []
-        correction = self._find_correction(cleaned)
+        correction = self._find_correction(cleaned, self._extra_preference_triggers)
         if correction is None:
             return []
 
@@ -1129,12 +1139,49 @@ class TrafficLearner:
         ]
 
     @classmethod
-    def _find_correction(cls, text: str) -> str | None:
+    def _compile_extra_preference_triggers(
+        cls, triggers: Sequence[str] | None
+    ) -> tuple[tuple[tuple[str, ...], int], ...]:
+        """Normalise caller-supplied phrases into whole-token trigger sequences.
+
+        Each phrase is tokenised on whitespace, lowercased, and stripped of the
+        same boundary punctuation ``_matches_sequence`` strips from input
+        tokens, so ``"Nie, używaj"`` matches the same way as ``"nie używaj"``.
+        Empty or punctuation-only phrases are rejected instead of silently
+        matching every message.
+        """
+        compiled: list[tuple[tuple[str, ...], int]] = []
+        for phrase in triggers or ():
+            if not isinstance(phrase, str):
+                raise ValueError(
+                    f"extra preference trigger must be a string, got {type(phrase).__name__}"
+                )
+            tokens = tuple(
+                word
+                for word in (
+                    token.strip(cls._TOKEN_STRIP_CHARS).lower() for token in phrase.split()
+                )
+                if word and any(char.isalnum() for char in word)
+            )
+            if not tokens:
+                raise ValueError(
+                    f"extra preference trigger {phrase!r} must contain at least one word"
+                )
+            compiled.append((tokens, 98))
+        return tuple(compiled)
+
+    @classmethod
+    def _find_correction(
+        cls,
+        text: str,
+        extra_triggers: Sequence[tuple[tuple[str, ...], int]] = (),
+    ) -> str | None:
         """Return the captured preference content or ``None``.
 
         Walks the input once, tokenising on whitespace. At every
         token position we try each trigger sequence in priority
-        order; the first satisfied trigger wins.
+        order (built-ins, then caller-supplied extras); the first
+        satisfied trigger wins.
         """
 
         tokens = cls._tokenize(text)
@@ -1142,7 +1189,7 @@ class TrafficLearner:
             return None
 
         for trigger_idx in range(len(tokens)):
-            for sequence, max_chars in cls._PREFERENCE_TRIGGERS:
+            for sequence, max_chars in (*cls._PREFERENCE_TRIGGERS, *extra_triggers):
                 if not cls._matches_sequence(tokens, trigger_idx, sequence):
                     continue
                 last_token_end = tokens[trigger_idx + len(sequence) - 1][2]

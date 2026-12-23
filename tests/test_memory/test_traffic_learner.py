@@ -3465,3 +3465,66 @@ def test_oversized_path_basename_skips_the_quadratic_edit_distance(monkeypatch):
     assert not tl._paths_related_as_typo(f"/a/{name}.rs", f"/a/{name}x.rs")
     assert tl._paths_related_as_typo("/a/staet.rs", "/a/state.rs")
     assert oversized == []
+
+
+# =============================================================================
+# Configurable preference triggers (#4225)
+# =============================================================================
+
+
+class TestExtraPreferenceTriggers:
+    def test_extra_trigger_extracts_non_english_preference(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        patterns = learner._extract_preferences("Nie używaj pipa do instalacji, używaj uv.")
+
+        assert len(patterns) == 1
+        assert patterns[0].category == PatternCategory.PREFERENCE
+        assert patterns[0].content.startswith("User preference: ")
+        assert "pipa" in patterns[0].content
+
+    def test_extra_triggers_match_whole_tokens_only(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        # "używajmy" is a different token, not a prefix match.
+        assert learner._extract_preferences("Nie używajmy pipa w tym projekcie.") == []
+
+        both_forms = TrafficLearner(
+            backend=None,
+            extra_preference_triggers=["nie używaj", "nie używajmy"],
+        )
+        patterns = both_forms._extract_preferences("Nie używajmy pipa w tym projekcie.")
+        assert len(patterns) == 1
+        assert "pipa" in patterns[0].content
+
+    def test_extra_trigger_handles_case_and_boundary_punctuation(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["Przestań"])
+        patterns = learner._extract_preferences("PRZESTAŃ, używaj starego skryptu.")
+
+        assert len(patterns) == 1
+        assert patterns[0].content == "User preference: używaj starego skryptu"
+
+    def test_builtin_english_triggers_still_work_with_extras(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        patterns = learner._extract_preferences("don't use git push, I'll push manually")
+        assert len(patterns) == 1
+        assert "git push" in patterns[0].content
+
+    @pytest.mark.parametrize("bad", ["", "   ", "...", ",", "—"])
+    def test_empty_or_punctuation_only_trigger_rejected(self, bad: str) -> None:
+        with pytest.raises(ValueError, match="at least one word"):
+            TrafficLearner(backend=None, extra_preference_triggers=[bad])
+
+    def test_non_string_trigger_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must be a string"):
+            TrafficLearner(backend=None, extra_preference_triggers=[42])  # type: ignore[list-item]
+
+    @pytest.mark.asyncio
+    async def test_extra_trigger_flows_through_on_messages(self) -> None:
+        learner = TrafficLearner(
+            backend=None,
+            min_evidence=1,
+            extra_preference_triggers=["zamiast tego"],
+        )
+        await learner.on_messages(
+            [{"role": "user", "content": "Zamiast tego używaj lokalnego cache'a."}]
+        )
+        assert learner.get_stats()["patterns_extracted"] >= 1

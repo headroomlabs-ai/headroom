@@ -1903,6 +1903,7 @@ class HeadroomProxy(
                 user_id=os.environ.get("HEADROOM_USER_ID", os.environ.get("USER", "default")),
                 agent_type=config.traffic_learning_agent_type,
                 min_evidence=config.traffic_learning_min_evidence,
+                extra_preference_triggers=config.traffic_learning_extra_preference_triggers,
             )
 
         # Code graph file watcher (live reindex on file changes)
