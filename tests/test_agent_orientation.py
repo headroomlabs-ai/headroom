@@ -228,3 +228,12 @@ def test_numbered_handoff_keeps_the_import_above(repo):
         send(repo, "Bash", {"command": f"nl -ba {name}"}, {"stdout": out})
     prompt = agent(repo, "parse_request", excerpts=True)["updatedInput"]["prompt"]
     assert "1\tfrom .lib import parse_request" in prompt
+
+
+@pytest.mark.parametrize("module", ["zeta", "package_with_a_long_name." * 3 + "lib"])
+def test_seen_import_does_not_hide_the_callee(repo, module):
+    calls = "".join(f"    stub{n}()\n" for n in range(6))
+    src = f"from {module} import parse_request\n\ndef handle_request(x):\n{calls}    parse_request(x)\n"
+    (repo / "main.py").write_text(src, newline="\n")
+    read(repo, src)
+    assert "parse_request" in agent(repo, "parse_request")["updatedInput"]["prompt"]
