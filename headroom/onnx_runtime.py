@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any
 
-from headroom.offline import guard_egress, is_offline
+from headroom.offline import guard_egress, is_offline, pin_hf_hub_telemetry_off
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +171,7 @@ def hf_hub_download_local_first(
     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
     revision = _resolve_revision(repo_id, revision)
+    pin_hf_hub_telemetry_off()  # even a cache hit can otherwise open a socket
 
     try:
         return str(hf_hub_download(repo_id, filename, revision=revision, local_files_only=True))
@@ -286,6 +287,7 @@ def hf_from_pretrained_local_first(
         os.environ["USE_HUB_KERNELS"] = "NO"
     else:
         os.environ.setdefault("USE_HUB_KERNELS", "NO")
+    pin_hf_hub_telemetry_off()  # even a cache hit can otherwise open a socket
     kwargs.pop("local_files_only", None)
     # Local directories have no revision to pin — passing `revision=` to a
     # loader pointed at a path is, at best, ignored and at worst an error.

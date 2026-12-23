@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -103,6 +104,7 @@ def apply_offline_env() -> None:
     if is_offline():
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        pin_hf_hub_telemetry_off()
 
 
 class _OfflineEnvPin:
@@ -138,6 +140,23 @@ class _OfflineEnvPin:
                     os.environ.pop(self.name, None)
                 else:
                     os.environ[self.name] = before
+
+
+_hf_telemetry_pin = _OfflineEnvPin("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def pin_hf_hub_telemetry_off() -> None:
+    """Under ``HEADROOM_OFFLINE``, stop huggingface_hub from dialling out.
+
+    huggingface_hub>=2 builds request headers even for a cache-only lookup, and
+    doing so refreshes its agent-harness registry over the network unless
+    telemetry is off. The environment variable covers a Hub not yet imported;
+    the constant, read at call time, covers one that already is.
+    """
+    _hf_telemetry_pin()
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is not None and is_offline():
+        setattr(constants, "HF_HUB_DISABLE_TELEMETRY", True)
 
 
 LITELLM_LOCAL_COST_MAP_ENV = "LITELLM_LOCAL_MODEL_COST_MAP"
