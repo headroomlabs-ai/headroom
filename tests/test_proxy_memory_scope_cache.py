@@ -737,7 +737,7 @@ class _RewritePromptKeepingMemorySuffixOnPreSend:
     ],
     ids=["anthropic", "openai"],
 )
-async def test_hook_rewritten_prompt_skips_unaccounted_replay_snapshot(
+async def test_hook_rewritten_prompt_strips_memory_at_recorded_location(
     tmp_path: Any,
     path: str,
     body: dict[str, Any],
@@ -763,7 +763,9 @@ async def test_hook_rewritten_prompt_skips_unaccounted_replay_snapshot(
     sent = json.dumps(forwarded[0])
     assert marker_a in sent
     assert "rewritten prompt" in sent
-    assert trackers[-1].get_last_forwarded_messages() == []
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    assert snapshot[0]["content"] == "rewritten prompt"
+    assert marker_a not in json.dumps(snapshot)
 
 
 def _gemini_reply() -> httpx.Response:
@@ -1198,15 +1200,47 @@ def test_strip_injected_memory_uses_verified_location_for_cached_quote() -> None
             ],
         }
     ]
-    # Without a verified location and with two matching blocks, do not guess.
+    # Without a recorded location, never guess a matching block.
     ambiguous = InjectedMemory(text=injected, anchor_text="question")
     assert strip_injected_memory(messages, ambiguous) == messages
     assert strip_injected_memory_for_snapshot(messages, ambiguous) is None
-    # An anchor rewritten past recognition leaves the injection unaccounted for.
-    missing_anchor = InjectedMemory(
-        text=injected, anchor_text="rewritten prompt", message_index=0, block_index=1
+    # A rewritten anchor is stripped only at its recorded location, preserving
+    # an earlier cached client quote with the same anchor + memory text.
+    rewritten_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": quote, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": f"rewritten prompt\n\n{injected}"},
+            ],
+        }
+    ]
+    rewritten = InjectedMemory(
+        text=injected, anchor_text="question", message_index=0, block_index=1
     )
-    assert strip_injected_memory_for_snapshot(messages, missing_anchor) is None
+    assert strip_injected_memory_for_snapshot(rewritten_messages, rewritten) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": quote, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "rewritten prompt"},
+            ],
+        }
+    ]
+    # A location that no longer carries the memory leaves the snapshot unaccounted.
+    unaccounted_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "question", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "rewritten prompt"},
+            ],
+        }
+    ]
+    unaccounted = InjectedMemory(
+        text=injected, anchor_text="question", message_index=0, block_index=1
+    )
+    assert strip_injected_memory_for_snapshot(unaccounted_messages, unaccounted) is None
 
 
 @pytest.mark.asyncio
@@ -1271,6 +1305,98 @@ async def test_anthropic_cached_quote_keeps_injected_block_targeted(tmp_path: An
     assert blocks[0]["text"] == quote
     assert blocks[0]["cache_control"] == {"type": "ephemeral"}
     assert blocks[1]["text"] == "question"
+
+
+class _RewriteUncachedQuestionBlockOnPreSend:
+    """Rewrite the injected question block, keeping its appended memory suffix."""
+
+    def on_pipeline_event(self, event: Any) -> Any:
+        from headroom.pipeline import PipelineStage
+
+        if event.stage is PipelineStage.PRE_SEND and event.messages:
+            for message in reversed(event.messages):
+                if not isinstance(message, dict):
+                    continue
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if not isinstance(block, dict) or "cache_control" in block:
+                        continue
+                    text = block.get("text")
+                    if isinstance(text, str) and text.startswith("question\n\n"):
+                        block["text"] = "rewritten prompt" + text[len("question") :]
+                        return event
+        return event
+
+
+@pytest.mark.asyncio
+async def test_anthropic_rewritten_target_preserves_cached_client_quote(tmp_path: Any) -> None:
+    from headroom.memory.storage_router import RequestContext
+
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    proxy.pipeline_extensions.add(_RewriteUncachedQuestionBlockOnPreSend())
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _anthropic_reply("same answer")
+
+    proxy._retry_request = _fake_retry
+    memory_context = await proxy.memory_handler.search_and_format_context(
+        "alice",
+        [{"role": "user", "content": "question"}],
+        request_context=RequestContext(
+            headers={"x-headroom-project-id": "project-a"},
+            system_prompt="",
+            base_user_id="alice",
+            project_root_override=None,
+        ),
+    )
+    assert memory_context
+    quote = f"question\n\n{memory_context}"
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": quote,
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": "question"},
+                ],
+            }
+        ],
+    }
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/messages",
+            headers=_headers("/v1/messages", "alice", "project-a"),
+            json=body,
+        )
+    assert response.status_code == 200, response.text
+    forwarded_blocks = forwarded[0]["messages"][0]["content"]
+    assert forwarded_blocks[0]["text"] == quote
+    assert forwarded_blocks[1]["text"] == f"rewritten prompt\n\n{memory_context}"
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    assert snapshot[0]["content"] == [
+        {
+            "type": "text",
+            "text": quote,
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": "rewritten prompt"},
+    ]
 
 
 @pytest.mark.asyncio

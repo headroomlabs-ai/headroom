@@ -746,7 +746,7 @@ class GeminiHandlerMixin:
             memory_handler=self.memory_handler,
             user_id=memory_user_id,
             request_context=memory_request_ctx,
-            mode=getattr(self.config, "mode", None),
+            mode=getattr(getattr(self, "config", None), "mode", None),
         )
 
         # Convert Gemini format to messages for optimization
@@ -982,7 +982,7 @@ class GeminiHandlerMixin:
             # the post-conversion structure exactly.
             try:
                 if self.memory_handler.config.inject_context and is_cache_mode(
-                    getattr(self.config, "mode", None)
+                    getattr(getattr(self, "config", None), "mode", None)
                 ):
                     # Cache mode never injects context, so the next-turn prefix
                     # bytes stay byte-equal to this turn's bytes. Skip the search

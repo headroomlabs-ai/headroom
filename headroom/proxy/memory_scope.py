@@ -328,10 +328,19 @@ def _strip_at_location(
     if not isinstance(message, dict):
         return None
     content = message.get("content")
+
+    def _strip_text(text: str) -> str | None:
+        stripped = _strip_anchored_memory(text, injected)
+        if stripped is None:
+            # The recorded target is the provenance: a hook may rewrite the
+            # prompt anchor while keeping the appended memory suffix.
+            stripped = _strip_memory_from_text(text, injected.text)
+        return stripped
+
     if block_index is None:
         if not isinstance(content, str):
             return None
-        stripped = _strip_anchored_memory(content, injected)
+        stripped = _strip_text(content)
         if stripped is None:
             return None
         return [
@@ -347,7 +356,7 @@ def _strip_at_location(
     text = block.get("text")
     if not isinstance(text, str):
         return None
-    stripped = _strip_anchored_memory(text, injected)
+    stripped = _strip_text(text)
     if stripped is None:
         return None
     trimmed_block = {**block, "text": stripped}
@@ -359,30 +368,6 @@ def _strip_at_location(
     ]
 
 
-def _anchor_candidates(
-    messages: list[dict[str, Any]],
-    injected: InjectedMemory,
-) -> list[tuple[int, int | None]]:
-    candidates: list[tuple[int, int | None]] = []
-    for message_index in range(len(messages) - 1, -1, -1):
-        message = messages[message_index]
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            if _strip_anchored_memory(content, injected) is not None:
-                candidates.append((message_index, None))
-        elif isinstance(content, list):
-            for block_index, block in enumerate(content):
-                if (
-                    isinstance(block, dict)
-                    and isinstance(block.get("text"), str)
-                    and _strip_anchored_memory(block["text"], injected) is not None
-                ):
-                    candidates.append((message_index, block_index))
-    return candidates
-
-
 def _strip_injected_memory_outcome(
     messages: list[dict[str, Any]],
     injected_memory_text: InjectedMemory | str | None,
@@ -391,25 +376,18 @@ def _strip_injected_memory_outcome(
     if injected is None or not messages:
         return messages, False
     if injected.anchor_text is not None:
-        # Prefer the location captured at injection time; it must still match
-        # the anchor suffix (indices may have shifted, so never trust blindly).
-        if injected.message_index is not None:
-            verified = _strip_at_location(
-                messages, injected, injected.message_index, injected.block_index
-            )
-            if verified is not None:
-                return verified, False
-        candidates = _anchor_candidates(messages, injected)
-        if len(candidates) == 1:
-            message_index, block_index = candidates[0]
-            unique = _strip_at_location(messages, injected, message_index, block_index)
-            if unique is not None:
-                return unique, False
+        # Only the recorded injection location carries provenance. Never fall
+        # back to scanning other messages/blocks by text: an earlier client
+        # block may quote the same question + memory and must stay intact.
+        if injected.message_index is None:
             return messages, True
-        if len(candidates) > 1:
-            return messages, True
-        # No block carries anchor + memory (a hook rewrote or removed it):
-        # fail closed rather than recording a snapshot that may retain memory.
+        verified = _strip_at_location(
+            messages, injected, injected.message_index, injected.block_index
+        )
+        if verified is not None:
+            return verified, False
+        # The recorded target no longer carries this memory (a hook removed
+        # it, or the block layout changed): fail closed rather than guess.
         return messages, True
 
     injected_text = injected.text
@@ -451,11 +429,11 @@ def strip_injected_memory(
 ) -> list[dict[str, Any]]:
     """Remove the memory-context block Headroom appended before recording a snapshot.
 
-    With an :class:`InjectedMemory`, tries the verified injection location
-    first and then an unambiguous anchored text match, preserving later hook
-    steering and never guessing between multiple matching blocks. A bare string
-    falls back to legacy target selection. Returns the input list unchanged
-    when nothing matches or the target is ambiguous.
+    With an :class:`InjectedMemory`, removes the memory only at the recorded
+    injection location (preserving later hook steering and rewritten prompt
+    anchors); it never guesses another block by text. A bare string falls back
+    to legacy target selection. Returns the input list unchanged when nothing
+    matches or the target is unaccounted for.
     """
     stripped, _ambiguous = _strip_injected_memory_outcome(messages, injected_memory_text)
     return stripped
