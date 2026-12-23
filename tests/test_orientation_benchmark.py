@@ -45,6 +45,25 @@ def test_search_accepts_recursive_and_brace_globs(glob):
 
 
 @needs_rg
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("rg -l -g '!{billing,queue}/' invoice_due", "search/entry.py"),
+        ("rg -l -g '!billing' invoice_due", "queue/entry.py\nsearch/entry.py"),
+        ("rg -l -g '!billing' invoice_due billing", "billing/entry.py"),
+        ("grep -rl --include='{entry,legacy}.py' invoice_due", "No matches"),
+    ],
+)
+def test_search_filters_follow_each_tool(command, expected):
+    files = dict.fromkeys(
+        ["billing/entry.py", "queue/entry.py", "search/entry.py"], "invoice_due\n"
+    )
+    if "queue" not in expected:
+        del files["queue/entry.py"]
+    assert shell.shell(command, files) == expected
+
+
+@needs_rg
 def test_and_skips_after_failed_search():
     assert shell.shell("rg missing && cat billing/entry.py", FILES) == "No matches"
     assert "def invoice_due" in shell.shell("rg missing && ls ; cat billing/entry.py", FILES)

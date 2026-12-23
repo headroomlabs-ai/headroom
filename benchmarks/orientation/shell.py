@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 import httpx
@@ -138,13 +139,28 @@ def glob_match(path, glob):
         raise ValueError(f"unsupported glob {glob!r}") from error
 
 
-def selected(path, globs):
-    """rg's -g rule: the last matching glob decides, and "!" excludes."""
-    keep = all(g.startswith("!") for g in globs)
+def verdict(path, globs, is_dir):
+    """The last rg -g glob matching this entry: True to search, False if "!", else None."""
+    keep = None
     for g in globs:
-        if glob_match(path, g.removeprefix("!")):
+        body = g.removeprefix("!")
+        if body.endswith("/") and not is_dir:
+            continue
+        if glob_match(path, body.rstrip("/")):
             keep = not g.startswith("!")
     return keep
+
+
+def selected(path, globs, roots):
+    """rg -g: an excluded directory is not entered, except one named on the command line."""
+    parts = path.split("/")
+    depth = max((len(r.split("/")) for r in roots if path.startswith(r + "/")), default=0)
+    if any(
+        verdict("/".join(parts[:i]), globs, True) is False for i in range(depth + 1, len(parts))
+    ):
+        return False
+    keep = verdict(path, globs, False)
+    return all(g.startswith("!") for g in globs) if keep is None else keep
 
 
 def found(files, requested):
@@ -191,11 +207,11 @@ def stage(args, files, pipe):
         if a == "--files":
             files_only = True
             continue
-        if a in ("-g", "--glob", "--include"):
-            globs.append(rest.pop(0))
-            continue
-        if a.startswith(("--glob=", "--include=")):
-            globs.append(a.split("=", 1)[1])
+        flag, eq, value = a.partition("=")
+        if flag in ("-g", "--glob", "--include"):
+            if (flag == "--include") != (op == "grep"):
+                raise ValueError
+            globs.append(value if eq else rest.pop(0))
             continue
         if a in ("-t", "--type"):
             if rest.pop(0) != "py":  # every fixture file is Python
@@ -220,9 +236,17 @@ def stage(args, files, pipe):
             scope.append(a)
     if files_only:
         scope = ([pat] if pat else []) + scope
-    # rg searches a file named outright whatever the globs say; grep's --include does not.
-    named = {x.removeprefix("./") for x in scope} if op == "rg" else set()
-    searched = {p: c for p, c in paths(files, scope).items() if p in named or selected(p, globs)}
+    if op == "grep":  # --include is a plain fnmatch of the basename: braces are literal
+        searched = {
+            p: c
+            for p, c in paths(files, scope).items()
+            if not globs or any(fnmatchcase(PurePosixPath(p).name, g) for g in globs)
+        }
+    else:  # rg searches a file named outright whatever the globs say
+        roots = [x.removeprefix("./").rstrip("/") for x in scope]
+        searched = {
+            p: c for p, c in paths(files, scope).items() if p in roots or selected(p, globs, roots)
+        }
     if files_only:
         return "\n".join(searched), bool(searched)
     if not pat or len(pat) > 256:
