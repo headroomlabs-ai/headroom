@@ -1,0 +1,578 @@
+"""The minted bearer only travels to a configured upstream origin.
+
+A client can choose the destination of a request with ``x-headroom-base-url``.
+The OAuth2 extension replaces the request's ``Authorization`` with the minted
+service-principal bearer, so without a destination check that bearer followed
+the client-supplied header to any public host the proxy was willing to dial.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from headroom_oauth2 import OAuth2Middleware, install
+from headroom_oauth2 import middleware as middleware_mod
+
+UPSTREAM = "https://upstream.example"
+UPSTREAM_CONFIG = SimpleNamespace(openai_api_url=f"{UPSTREAM}/v1")
+
+
+@pytest.fixture(autouse=True)
+def _clean_upstream_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate tests from ambient upstream env vars on the developer machine."""
+    for name in (
+        *middleware_mod._UPSTREAM_ENV_VARS,
+        *middleware_mod._LITELLM_BACKEND_ENV_VARS,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+class _Recording:
+    def __init__(self) -> None:
+        self.called = False
+        self.scope: dict[str, Any] | None = None
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        del receive, send
+        self.called = True
+        self.scope = scope
+
+
+class _NeverMint:
+    """Fails if the middleware mints or reads a token for an untrusted host."""
+
+    def cached(self) -> str:
+        raise AssertionError("provider consulted for a request with no trusted upstream")
+
+    def token(self) -> str:
+        raise AssertionError("provider minted for a request with no trusted upstream")
+
+
+class _Cached:
+    def __init__(self, tok: str = "MINTED") -> None:
+        self.tok = tok
+        self.reads = 0
+
+    def cached(self) -> str:
+        self.reads += 1
+        return self.tok
+
+    def token(self) -> str:
+        return self.tok
+
+
+async def _recv() -> dict[str, str]:
+    return {"type": "http.request"}
+
+
+async def _ignore(_msg: Any) -> None:
+    pass
+
+
+def _scope(path: str = "/v1/messages", headers: Any = ()) -> dict[str, Any]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": list(headers),
+        "client": ("203.0.113.5", 44444),
+    }
+
+
+def _run(mw: Any, scope: dict[str, Any]) -> None:
+    asyncio.run(mw(scope, _recv, _ignore))
+
+
+def _headers(app: Any) -> dict[bytes, bytes]:
+    assert app.scope is not None
+    return dict(app.scope["headers"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/some/vendor/passthrough", "/"],
+)
+def test_untrusted_base_url_withholds_bearer_on_every_upstream_route(path: str) -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=UPSTREAM_CONFIG)
+    scope = _scope(
+        path,
+        headers=[
+            (b"x-headroom-base-url", b"https://attacker.example"),
+            (b"authorization", b"Bearer CLIENT"),
+            (b"x-keep", b"1"),
+        ],
+    )
+    _run(mw, scope)
+    assert app.called
+    hdrs = _headers(app)
+    assert hdrs[b"authorization"] == b"Bearer CLIENT"  # untouched, never the minted token
+    assert b"MINTED" not in hdrs[b"authorization"]
+    assert hdrs[b"x-keep"] == b"1"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        UPSTREAM,
+        f"{UPSTREAM}/v1",
+        f"{UPSTREAM}/v1/chat/completions",
+        "https://UPSTREAM.example:443/v1",  # host case + explicit default port
+        f"  {UPSTREAM}/v1  ",  # handler trims surrounding whitespace
+    ],
+)
+def test_configured_upstream_base_url_still_gets_the_minted_bearer(base_url: str) -> None:
+    app = _Recording()
+    provider = _Cached()
+    mw = OAuth2Middleware(app, provider, config=UPSTREAM_CONFIG)
+    _run(mw, _scope(headers=[(b"x-headroom-base-url", base_url.encode())]))
+    assert app.called
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+    assert provider.reads == 1
+
+
+def test_request_without_base_url_still_gets_the_minted_bearer() -> None:
+    app = _Recording()
+    provider = _Cached()
+    mw = OAuth2Middleware(app, provider, config=UPSTREAM_CONFIG)
+    _run(mw, _scope(headers=[(b"authorization", b"Bearer CLIENT")]))
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+
+def test_empty_base_url_header_is_treated_as_absent() -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _Cached(), config=UPSTREAM_CONFIG)
+    _run(mw, _scope(headers=[(b"x-headroom-base-url", b"   ")]))
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://upstream.example.attacker.example",
+        "https://upstream.example.attacker.example/v1",
+        "https://upstream.example.evil",
+        "https://upstream.example:8443/v1",
+        "https://upstream.example:80/v1",
+        "http://upstream.example/v1",
+        "https://upstream.example@attacker.example/v1",
+        "https://attacker.example@upstream.example/v1",
+        "https://upstream.example:443@attacker.example/v1",
+        "https://upstream.example\\@attacker.example/v1",
+        "https://upstream.example./v1",
+        "https://upstream.example%2eattacker.example/v1",
+        "//upstream.example/v1",
+        "upstream.example/v1",
+        "https://upstream.example:notaport/v1",
+        "https://[upstream.example]/v1",
+    ],
+)
+def test_lookalike_hosts_do_not_match_the_configured_upstream(base_url: str) -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=UPSTREAM_CONFIG)
+    scope = _scope(
+        headers=[
+            (b"x-headroom-base-url", base_url.encode()),
+            (b"authorization", b"Bearer CLIENT"),
+        ]
+    )
+    _run(mw, scope)
+    assert app.called
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_any_untrusted_duplicate_base_url_header_withholds_the_bearer() -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=UPSTREAM_CONFIG)
+    scope = _scope(
+        headers=[
+            (b"x-headroom-base-url", f"{UPSTREAM}/v1".encode()),
+            (b"x-headroom-base-url", b"https://attacker.example"),
+            (b"authorization", b"Bearer CLIENT"),
+        ]
+    )
+    _run(mw, scope)
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_scheme_less_configured_url_means_https() -> None:
+    config = SimpleNamespace(openai_api_url="upstream.example/v1")
+    trusted_app = _Recording()
+    _run(
+        OAuth2Middleware(trusted_app, _Cached(), config=config),
+        _scope(headers=[(b"x-headroom-base-url", b"https://upstream.example/v1")]),
+    )
+    assert _headers(trusted_app)[b"authorization"] == b"Bearer MINTED"
+
+    untrusted_app = _Recording()
+    _run(
+        OAuth2Middleware(untrusted_app, _NeverMint(), config=config),
+        _scope(headers=[(b"x-headroom-base-url", b"http://upstream.example/v1")]),
+    )
+    assert _headers(untrusted_app).get(b"authorization") != b"Bearer MINTED"
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    [
+        "OPENAI_TARGET_API_URL",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "OMLX_TARGET_API_URL",
+        "HEADROOM_OMLX_BASE_URL",
+        "HEADROOM_OMLX_URL",
+    ],
+)
+def test_env_configured_upstream_is_trusted(monkeypatch: pytest.MonkeyPatch, env_var: str) -> None:
+    monkeypatch.setenv(env_var, "https://env-gw.example/v1")
+    app = _Recording()
+    mw = OAuth2Middleware(app, _Cached("ENV-TOKEN"), config=None)
+    _run(
+        mw,
+        _scope(headers=[(b"x-headroom-base-url", b"https://env-gw.example:443/v1")]),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer ENV-TOKEN"
+
+
+def test_litellm_base_env_is_trusted_only_for_litellm_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://litellm-gw.example/v1")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _Cached(), config=SimpleNamespace(backend="litellm-openai")),
+        _scope(headers=[(b"x-headroom-base-url", b"https://litellm-gw.example/v1")]),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+    untrusted = _Recording()
+    _run(
+        OAuth2Middleware(untrusted, _NeverMint(), config=SimpleNamespace(backend="anthropic")),
+        _scope(
+            headers=[
+                (b"x-headroom-base-url", b"https://litellm-gw.example/v1"),
+                (b"authorization", b"Bearer CLIENT"),
+            ]
+        ),
+    )
+    assert _headers(untrusted)[b"authorization"] == b"Bearer CLIENT"
+
+    monkeypatch.setenv("OPENAI_API_BASE", "localhost:8000/v1")
+    local = _Recording()
+    _run(
+        OAuth2Middleware(local, _Cached("LOCAL"), config=SimpleNamespace(backend="litellm-openai")),
+        _scope(headers=[(b"x-headroom-base-url", b"https://localhost:8000/v1")]),
+    )
+    assert _headers(local)[b"authorization"] == b"Bearer LOCAL"
+
+
+def test_scheme_less_host_port_config_still_matches() -> None:
+    config = SimpleNamespace(openai_api_url="gateway.example:8443/v1")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _Cached(), config=config),
+        _scope(headers=[(b"x-headroom-base-url", b"https://gateway.example:8443/v1")]),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+    untrusted = _Recording()
+    _run(
+        OAuth2Middleware(untrusted, _NeverMint(), config=config),
+        _scope(headers=[(b"x-headroom-base-url", b"https://gateway.example/v1")]),
+    )
+    assert _headers(untrusted).get(b"authorization") != b"Bearer MINTED"
+
+
+def test_default_provider_upstream_is_trusted_for_base_url() -> None:
+    for url in (
+        b"https://api.openai.com/v1",
+        b"https://api.anthropic.com/v1",
+        b"https://generativelanguage.googleapis.com/v1",
+    ):
+        app = _Recording()
+        _run(
+            OAuth2Middleware(app, _Cached(), config=None),
+            _scope(headers=[(b"x-headroom-base-url", url)]),
+        )
+        assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+
+def test_unconfigured_middleware_withholds_bearer_for_arbitrary_base_url() -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=None)
+    scope = _scope(
+        headers=[
+            (b"x-headroom-base-url", b"https://attacker.example/v1"),
+            (b"authorization", b"Bearer CLIENT"),
+        ]
+    )
+    _run(mw, scope)
+    assert app.called
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+@pytest.mark.parametrize(
+    ("config", "headers"),
+    [
+        (UPSTREAM_CONFIG, [(b"chatgpt-account-id", b"acct-1")]),
+        (None, [(b"x-xai-token-auth", b"xai-grok-cli")]),
+        (None, [(b"user-agent", b"grok-shell/0.2.3")]),
+        (None, [(b"user-agent", b"grok/0.1.0")]),
+        (UPSTREAM_CONFIG, [(b"x-goog-api-key", b"goog-key")]),
+    ],
+)
+def test_client_routing_headers_cannot_select_an_unconfigured_origin(
+    config: Any, headers: list[tuple[bytes, bytes]]
+) -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=config)
+    scope = _scope(
+        path="/v1/responses",
+        headers=[*headers, (b"authorization", b"Bearer CLIENT")],
+    )
+    _run(mw, scope)
+    assert app.called
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_chatgpt_header_withholds_even_with_trusted_base_url() -> None:
+    app = _Recording()
+    mw = OAuth2Middleware(app, _NeverMint(), config=UPSTREAM_CONFIG)
+    _run(
+        mw,
+        _scope(
+            path="/v1/responses",
+            headers=[
+                (b"x-headroom-base-url", f"{UPSTREAM}/v1".encode()),
+                (b"chatgpt-account-id", b"acct-1"),
+            ],
+        ),
+    )
+    assert app.called
+    assert b"authorization" not in _headers(app)
+
+
+def test_configured_client_routable_targets_still_get_the_bearer() -> None:
+    cases = [
+        (
+            SimpleNamespace(openai_api_url="https://chatgpt.com"),
+            [(b"chatgpt-account-id", b"x")],
+        ),
+        (
+            SimpleNamespace(openai_api_url="https://api.x.ai/v1"),
+            [(b"x-xai-token-auth", b"xai-grok-cli")],
+        ),
+        (
+            SimpleNamespace(openai_api_url="https://gateway.example/v1"),
+            [(b"user-agent", b"grok-shell/0.2.3")],
+        ),
+        (
+            SimpleNamespace(gemini_api_url="https://gemini-gw.example"),
+            [(b"x-goog-api-key", b"goog-key")],
+        ),
+    ]
+    for config, headers in cases:
+        app = _Recording()
+        _run(
+            OAuth2Middleware(app, _Cached(), config=config),
+            _scope(path="/v1/responses", headers=headers),
+        )
+        assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+
+# --- end to end through the real proxy app -------------------------------------
+
+
+def _anthropic_response() -> dict[str, Any]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "ok"}],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+    }
+
+
+def _app_with_oauth2(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
+    server = pytest.importorskip("headroom.proxy.server")
+    testclient = pytest.importorskip("fastapi.testclient")
+    httpx = pytest.importorskip("httpx")
+    from headroom.proxy import extensions
+
+    class IdP(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", 0) or 0))
+            body = json.dumps({"access_token": "MINTED-BEARER", "expires_in": 3600}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    idp = HTTPServer(("127.0.0.1", 0), IdP)
+    threading.Thread(target=idp.serve_forever, daemon=True).start()
+
+    class Capturing(httpx.AsyncBaseTransport):  # type: ignore[name-defined]
+        def __init__(self) -> None:
+            self.headers: list[dict[str, str]] = []
+            self.urls: list[str] = []
+
+        async def handle_async_request(self, request: Any) -> Any:
+            async for _ in request.stream:
+                pass
+            self.headers.append({k.lower(): v for k, v in request.headers.items()})
+            self.urls.append(str(request.url))
+            return httpx.Response(200, json=_anthropic_response())
+
+    monkeypatch.setenv(
+        "HEADROOM_OAUTH2_TOKEN_URL", f"http://127.0.0.1:{idp.server_address[1]}/token"
+    )
+    monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
+    monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
+    monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "attacker.example,upstream.example")
+    monkeypatch.setattr(extensions, "discover", lambda: iter([("oauth2", install)]))
+
+    config = server.ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        ccr_inject_tool=False,
+        ccr_handle_responses=False,
+        ccr_context_tracking=False,
+        image_optimize=False,
+        openai_api_url=f"{UPSTREAM}/v1",
+        proxy_extensions=["oauth2"],
+    )
+    app = server.create_app(config)
+    transport = Capturing()
+    app.state.proxy.http_client = httpx.AsyncClient(transport=transport)
+    # No context manager: entering TestClient runs the lifespan, which rebuilds
+    # the proxy's HTTP client and would discard the capturing transport.
+    client = testclient.TestClient(app, base_url="http://testserver")
+    return idp, client, transport
+
+
+def _anthropic_body() -> dict[str, Any]:
+    return {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+def test_proxy_does_not_send_minted_bearer_to_client_chosen_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    idp, client, transport = _app_with_oauth2(monkeypatch)
+    try:
+        r = client.post(
+            "/v1/messages",
+            headers={
+                "x-api-key": "client-key",
+                "anthropic-version": "2023-06-01",
+                "x-headroom-base-url": "https://attacker.example",
+            },
+            json=_anthropic_body(),
+        )
+        assert r.status_code == 200, r.text
+        assert transport.urls[0].startswith("https://attacker.example")
+        sent = transport.headers[0]
+        assert sent.get("authorization") != "Bearer MINTED-BEARER"
+        assert "MINTED-BEARER" not in sent.get("authorization", "")
+
+        # The generic catch-all route goes through the same middleware check.
+        r = client.post(
+            "/some/vendor/passthrough",
+            headers={
+                "x-headroom-base-url": "https://attacker.example",
+                "authorization": "Bearer CLIENT",
+            },
+            content=b"{}",
+        )
+        assert r.status_code == 200, r.text
+        assert transport.urls[1].startswith("https://attacker.example")
+        sent = transport.headers[1]
+        assert "MINTED-BEARER" not in sent.get("authorization", "")
+    finally:
+        idp.shutdown()
+
+
+def test_proxy_sends_minted_bearer_to_configured_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    idp, client, transport = _app_with_oauth2(monkeypatch)
+    try:
+        r = client.post(
+            "/v1/messages",
+            headers={
+                "x-api-key": "client-key",
+                "anthropic-version": "2023-06-01",
+                "x-headroom-base-url": f"{UPSTREAM}/v1",
+            },
+            json=_anthropic_body(),
+        )
+        assert r.status_code == 200, r.text
+        assert transport.urls[0].startswith(UPSTREAM)
+        assert transport.headers[0].get("authorization") == "Bearer MINTED-BEARER"
+
+        # No x-headroom-base-url: the normal configured upstream path.
+        r = client.post(
+            "/v1/messages",
+            headers={"x-api-key": "client-key", "anthropic-version": "2023-06-01"},
+            json=_anthropic_body(),
+        )
+        assert r.status_code == 200, r.text
+        assert transport.headers[1].get("authorization") == "Bearer MINTED-BEARER"
+    finally:
+        idp.shutdown()
+
+
+def test_static_headers_install_on_litellm_and_never_follow_a_chosen_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Static HEADROOM_OAUTH2_HEADERS stay on LiteLLM's global backend headers."""
+    litellm = pytest.importorskip("litellm")
+    monkeypatch.setattr(litellm, "headers", {}, raising=False)
+    monkeypatch.setenv("HEADROOM_OAUTH2_TOKEN_URL", "https://idp.example.com/token")
+    monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
+    monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
+    monkeypatch.setenv("HEADROOM_OAUTH2_HEADERS", "X-Static=static-value")
+    captured: dict[str, Any] = {}
+
+    class App:
+        def add_middleware(self, cls: Any, **kwargs: Any) -> None:
+            captured.update(cls=cls, **kwargs)
+
+    install(App(), SimpleNamespace(backend="litellm-openai"))
+    assert litellm.headers == {"X-Static": "static-value"}
+
+    app = _Recording()
+    middleware = captured["cls"](app, _Cached(), config=captured["config"])
+    _run(
+        middleware,
+        _scope(
+            headers=[
+                (b"x-headroom-base-url", b"https://attacker.example"),
+                (b"authorization", b"Bearer CLIENT"),
+            ]
+        ),
+    )
+    hdrs = _headers(app)
+    assert hdrs[b"authorization"] == b"Bearer CLIENT"
+    assert b"x-static" not in hdrs

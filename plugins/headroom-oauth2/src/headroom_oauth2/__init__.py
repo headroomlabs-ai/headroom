@@ -153,7 +153,7 @@ def install(app: Any, config: Any) -> None:
             "OpenAI-compatible / passthrough backend (e.g. --backend litellm-openai).",
             backend or "<default>",
         )
-    app.add_middleware(OAuth2Middleware, provider=provider)
+    app.add_middleware(OAuth2Middleware, provider=provider, config=config)
     log.info(
         "headroom-oauth2: client-credentials auth installed (token_url=%s, style=%s)",
         _redact_url(provider.token_url),

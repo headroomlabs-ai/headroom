@@ -63,3 +63,16 @@ Requires `headroom-ai` ≥ 0.40, where extension middleware runs inside the
 proxy's `HEADROOM_PROXY_TOKEN` gate: clients may then authenticate with
 `Authorization: Bearer <proxy token>` and the gate checks it before this
 extension replaces it with the upstream bearer.
+
+The destination is checked as well: a request with `x-headroom-base-url` gets the
+bearer only when that URL's resolved origin (scheme, hostname, effective port)
+matches an upstream configured for the proxy (`--openai-api-url` /
+`OPENAI_TARGET_API_URL`, `--anthropic-api-url` / `ANTHROPIC_TARGET_API_URL`,
+`ANTHROPIC_FOUNDRY_BASE_URL`, the OMLX envs, `OPENAI_API_BASE` for a LiteLLM
+backend, or a built-in provider default). Client-routing headers that pick a
+different provider (`ChatGPT-Account-ID` / Codex auth, Grok headers/UA,
+`x-goog-api-key`) get the bearer only when the selected target is explicitly
+configured. For any other host the request is forwarded untouched — no minted
+bearer, no static `HEADROOM_OAUTH2_HEADERS` and no token mint. Static headers are
+installed on LiteLLM's backend headers only and never follow a client-chosen base
+URL.
