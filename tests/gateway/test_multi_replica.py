@@ -1901,7 +1901,7 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
 
     from headroom.proxy import outcome as outcome_module
 
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-4-6"
     client = make_headroom_client(cost_tracking_enabled=True)
     clock = FakeClock(monkeypatch, [client])
     proxy = client.app.state.proxy
