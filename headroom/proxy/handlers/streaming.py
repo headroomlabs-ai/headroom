@@ -48,6 +48,7 @@ from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
 from headroom.proxy.memory_scope import (
     InjectedMemory,
+    max_frozen_messages_for_injected_memory,
     message_token_counts_for_stripped_snapshot,
     strip_injected_memory_for_snapshot,
 )
@@ -1156,6 +1157,9 @@ class StreamingMixin:
                     messages=next_forwarded,
                     message_token_counts=message_token_counts,
                     original_messages=next_original,
+                    max_frozen_messages=max_frozen_messages_for_injected_memory(
+                        injected_memory_text
+                    ),
                 )
 
         # Active-compression denominator (``attempted_input_tokens``) is
@@ -2549,6 +2553,9 @@ class StreamingMixin:
                             messages=next_forwarded,
                             message_token_counts=message_token_counts,
                             original_messages=next_original,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
                         )
 
                 # Active-compression denominator derived inside
@@ -2801,6 +2808,9 @@ class StreamingMixin:
                             messages=stripped_tracker_messages,
                             message_token_counts=message_token_counts,
                             original_messages=original_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
                         )
 
                 # CCR Feedback: record headroom_retrieve tool calls so

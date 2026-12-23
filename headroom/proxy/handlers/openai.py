@@ -51,6 +51,7 @@ from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.memory_scope import (
     InjectedMemory,
     capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory_for_snapshot,
@@ -5962,6 +5963,9 @@ class OpenAIHandlerMixin:
                             messages=tracker_messages,
                             message_token_counts=message_token_counts,
                             original_messages=original_client_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                memory_injected_text
+                            ),
                         )
 
                     await self._record_request_outcome(
@@ -6519,6 +6523,9 @@ class OpenAIHandlerMixin:
                         messages=tracker_messages,
                         message_token_counts=message_token_counts,
                         original_messages=original_client_messages,
+                        max_frozen_messages=max_frozen_messages_for_injected_memory(
+                            memory_injected_text
+                        ),
                     )
 
                 # OpenAI has no write penalty — uncached = total - cached

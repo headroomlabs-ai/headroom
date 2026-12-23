@@ -98,6 +98,7 @@ from headroom.proxy.memory_query import MemoryQuery
 from headroom.proxy.memory_scope import (
     InjectedMemory,
     capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory_for_snapshot,
@@ -4766,6 +4767,9 @@ class AnthropicHandlerMixin:
                                 messages=next_forwarded_messages,
                                 message_token_counts=message_token_counts,
                                 original_messages=next_original_messages,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
                             )
 
                         await self._record_request_outcome(
@@ -5039,6 +5043,10 @@ class AnthropicHandlerMixin:
                     tokens_saved = 0
                     _conversation_saved = None
                     transforms_applied = []
+                    # The restored client body discards the memory append too;
+                    # snapshot tracking must not try to strip an edit that was
+                    # never forwarded.
+                    memory_injected_text = None
 
                 log_cache_breakpoints(
                     request_id=request_id,
@@ -6006,6 +6014,9 @@ class AnthropicHandlerMixin:
                                 messages=next_forwarded_messages,
                                 message_token_counts=message_token_counts,
                                 original_messages=next_original_messages,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
                             )
 
                         # Cache response under the SAME key it was looked up by:

@@ -41,6 +41,7 @@ from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.memory_scope import (
     InjectedMemory,
     capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
     strip_injected_memory_for_snapshot,
@@ -1340,6 +1341,9 @@ class GeminiHandlerMixin:
                             messages=stripped_messages,
                             message_token_counts=message_token_counts,
                             original_messages=messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                memory_injected_text
+                            ),
                         )
 
                 # optimized_tokens carries Gemini's own promptTokenCount, which is

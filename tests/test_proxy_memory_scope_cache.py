@@ -189,6 +189,13 @@ def _anthropic_reply(text: str) -> httpx.Response:
     )
 
 
+def _anthropic_cache_write_reply(text: str, cache_write_tokens: int) -> httpx.Response:
+    reply = _anthropic_reply(text)
+    payload = reply.json()
+    payload["usage"]["cache_creation_input_tokens"] = cache_write_tokens
+    return httpx.Response(200, json=payload)
+
+
 def _openai_reply(text: str) -> httpx.Response:
     return httpx.Response(
         200,
@@ -1405,3 +1412,130 @@ async def test_anthropic_streaming_expansion_before_injection_keeps_client_quote
 
     snapshot = trackers[-1].get_last_forwarded_messages()
     assert snapshot[0]["content"] == original_blocks
+
+
+@pytest.mark.asyncio
+async def test_anthropic_repeated_prompt_reinjects_memory_after_full_message_cache(
+    tmp_path: Any,
+) -> None:
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _anthropic_cache_write_reply("same answer", 10000)
+
+    proxy._retry_request = _fake_retry
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "question"},
+                    {
+                        "type": "text",
+                        "text": "tail",
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                ],
+            }
+        ],
+    }
+    marker = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        first = await client.post(
+            "/v1/messages", headers=_headers("/v1/messages", "alice", "project-a"), json=body
+        )
+        assert first.status_code == 200, first.text
+        assert trackers[-1].get_frozen_message_count() == 0
+        second = await client.post(
+            "/v1/messages", headers=_headers("/v1/messages", "alice", "project-a"), json=body
+        )
+        assert second.status_code == 200, second.text
+
+    assert marker in json.dumps(forwarded[0])
+    assert marker in json.dumps(forwarded[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+async def test_signed_thinking_wire_fallback_refreshes_tracker(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    monkeypatch.setenv("HEADROOM_THINKING_PRESERVING_MUTATIONS", "0")
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    sent_bodies: list[dict[str, Any]] = []
+    if stream:
+        upstream = _CapturingSSETransport(ANTHROPIC_SSE)
+        proxy.http_client = httpx.AsyncClient(transport=upstream)
+        proxy.http_client_h1 = proxy.http_client
+
+        def _sent() -> dict[str, Any]:
+            return upstream.bodies[0]
+    else:
+
+        async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+            sent_bodies.append(copy.deepcopy(req_body))
+            return _anthropic_reply("same answer")
+
+        proxy._retry_request = _fake_retry
+
+        def _sent() -> dict[str, Any]:
+            return sent_bodies[0]
+
+    body = {
+        "model": "claude-opus-5",
+        "max_tokens": 64,
+        "stream": stream,
+        "messages": [
+            {"role": "user", "content": "What is my secret?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "private", "signature": "sig123"},
+                    {"type": "text", "text": "Working."},
+                ],
+            },
+            {"role": "user", "content": "Continue."},
+        ],
+    }
+    marker = _memory_marker("alice", "project-a")
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            if stream:
+                async with client.stream(
+                    "POST",
+                    "/v1/messages",
+                    headers=_headers("/v1/messages", "alice", "project-a"),
+                    json=body,
+                ) as response:
+                    await response.aread()
+                    assert response.status_code == 200
+            else:
+                response = await client.post(
+                    "/v1/messages",
+                    headers=_headers("/v1/messages", "alice", "project-a"),
+                    json=body,
+                )
+                assert response.status_code == 200, response.text
+    finally:
+        if stream:
+            await proxy.http_client.aclose()
+
+    assert marker not in json.dumps(_sent())
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    assert snapshot[: len(body["messages"])] == body["messages"]
+    assert len(snapshot) > len(body["messages"])

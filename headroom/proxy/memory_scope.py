@@ -194,6 +194,23 @@ def _coerce_injected_memory(value: InjectedMemory | str | None) -> InjectedMemor
     return None
 
 
+def max_frozen_messages_for_injected_memory(
+    injected_memory_text: InjectedMemory | str | None,
+) -> int | None:
+    """Upper bound on leading frozen messages when memory was injected.
+
+    A provider cache breakpoint after the memory-bearing text can report the
+    whole user message as cached, which would freeze that message. The replay
+    snapshot strips the memory, so freezing it would stop the next repeated
+    live turn from receiving recalled context. Capping the boundary before the
+    injected message keeps that turn eligible for a fresh injection.
+    """
+    injected = _coerce_injected_memory(injected_memory_text)
+    if injected is None or injected.message_index is None:
+        return None
+    return max(injected.message_index, 0)
+
+
 def capture_injected_memory(
     before_messages: list[dict[str, Any]],
     after_messages: list[dict[str, Any]],
