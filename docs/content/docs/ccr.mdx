@@ -372,8 +372,17 @@ agent runs, set `HEADROOM_CCR_TTL_SECONDS` before starting the proxy:
 HEADROOM_CCR_TTL_SECONDS=7200 headroom proxy
 ```
 
-Check the effective setting at `/v1/retrieve/stats` under
-`store.default_ttl_seconds`.
+The global store keeps at most 1000 entries by default and evicts the oldest past
+that cap. On a shared gateway, or when `HEADROOM_CCR_TTL_SECONDS` is longer than
+the default, set `HEADROOM_CCR_MAX_ENTRIES` so a marker's original is not evicted
+before its session ends:
+
+```bash
+HEADROOM_CCR_MAX_ENTRIES=5000 headroom proxy
+```
+
+Check the effective settings at `/v1/retrieve/stats` under
+`store.default_ttl_seconds` and `store.max_entries`.
 
 ## Message-level CCR
 
