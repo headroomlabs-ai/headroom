@@ -85,6 +85,11 @@ def symbols(source: str, lo: int, hi: int) -> Iterator[Fact]:
         )
 
 
+def completeness(fact: Fact) -> tuple[int, int]:
+    """Rank two sightings of one definition: more of its body, then more of its calls."""
+    return fact[2], len(fact[3])
+
+
 def observe(
     root: Path,
     db: Path,
@@ -114,6 +119,15 @@ def observe(
             "DELETE FROM seen WHERE stamp<? OR (sid=? AND path=? AND sha!=?)",
             (now - TTL, session, rel, sha),
         )
+        row = conn.execute(
+            "SELECT facts FROM seen WHERE sid=? AND path=? AND first=?", (session, rel, start)
+        ).fetchone()
+        if row:
+            # A narrower read from the same line must not erase what a wider one saw.
+            best = {fact[1]: fact for fact in facts}
+            for fact in json.loads(row[0]):
+                best[fact[1]] = max(best.get(fact[1], fact), fact, key=completeness)
+            facts = sorted(best.values(), key=lambda f: f[1])[:300]
         conn.execute(
             "INSERT OR REPLACE INTO seen VALUES(?,?,?,?,?,?)",
             (session, rel, sha, start, json.dumps(facts), now),
@@ -163,10 +177,11 @@ def rank(
 ) -> list[tuple[int, str, str, str]]:
     tokens = words(prompt)
     names = set(re.findall(r"\w+", prompt))
-    candidates = {}
+    candidates: dict[tuple[str, str, int], tuple[tuple[int, int], tuple[int, str, str, str]]] = {}
     for path, sha, facts in rows:
         context = words(path) & tokens
-        for name, first, last, calls in facts:
+        for fact in facts:
+            name, first, last, calls = fact
             overlap = words(name) & tokens
             exact = name in names and len(name) >= 5
             edges = [
@@ -186,8 +201,12 @@ def rank(
             line = f"{path}:{first}-{last} {name}"
             if calls and not locations:
                 line += " | calls " + ", ".join(calls)
-            candidates[path, first] = (score, path, sha, line)
-    return sorted(candidates.values(), key=lambda r: (-r[0], r[1], r[3]))
+            # The hash is in the key so a stale index row cannot replace a fresh read.
+            key = path, sha, first
+            seen = completeness(fact)
+            if key not in candidates or seen > candidates[key][0]:
+                candidates[key] = (seen, (score, path, sha, line))
+    return sorted((c[1] for c in candidates.values()), key=lambda r: (-r[0], r[1], r[3]))
 
 
 def build_index(root: Path, index: Path) -> int:
@@ -347,11 +366,16 @@ def observations(
         return
     # Only inspect paths named in a command or a numbered search result.
     paths = dict.fromkeys(re.findall(r"(?<![\w./-])([\w./-]+\.py)\b", cmd))
+    named = list(paths)
     numbered: dict[str, dict[int, str]] = {}
     for match in re.finditer(r"(?m)^([\w./-]+\.py)[:-](\d{1,8})[:-]([^\n]*)$", text):
         path, num, line = match.groups()
         paths.setdefault(path, None)
         numbered.setdefault(path, {})[int(num)] = line
+    # `rg -n` on one file and `nl -ba` omit the filename. Each line is still verified below.
+    if len(named) == 1 and not numbered:
+        bare = re.findall(r"(?m)^ *(\d{1,8})[:\t-]([^\n]*)$", text)
+        numbered[named[0]] = {int(num): line for num, line in bare}
     lines = text.splitlines()
     # Anchor unnumbered spans on definition lines, then extend by exact equality.
     anchors: dict[str, int] = {}
@@ -389,6 +413,11 @@ def observations(
                 ):
                     end += 1
                 if end - start < 3 and not (start == 0 and end == len(src)):
+                    continue
+                block = src[start:end]
+                # Unnumbered text found twice in a file does not say which copy was shown.
+                copies = (k for k, text in enumerate(src) if text == block[0])
+                if sum(src[k : k + len(block)] == block for k in copies) > 1:
                     continue
             else:
                 continue
