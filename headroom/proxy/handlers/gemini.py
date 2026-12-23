@@ -56,6 +56,37 @@ def _usage_int(value: Any, default: int = 0) -> int:
     return int(value)
 
 
+def _gemini_attempted_input_tokens(
+    tokenizer: Any,
+    original_messages: list[dict[str, Any]],
+    forwarded_messages: list[dict[str, Any]],
+    frozen_count: int,
+    original_tokens: int,
+) -> int:
+    """Tokens this turn was allowed to compress (``attempted_input_tokens``).
+
+    Mirrors the live-zone denominator the other providers report: messages
+    inside the frozen prefix that were forwarded byte-identically this turn are
+    not eligible. Messages after the frozen prefix are, plus any frozen message
+    whose forwarded form differs from the client's original - on a prefix-replay
+    turn the replayed compressed prefix contributes to ``tokens_saved``, so its
+    original tokens must be in the denominator too. Falls back to
+    ``original_tokens`` when the messages cannot be counted.
+    """
+    try:
+        frozen = max(0, min(int(frozen_count or 0), len(original_messages)))
+        live = original_messages[frozen:]
+        changed_frozen = [
+            original
+            for index, original in enumerate(original_messages[:frozen])
+            if index >= len(forwarded_messages) or forwarded_messages[index] != original
+        ]
+        counted = int(tokenizer.count_messages([*changed_frozen, *live]))
+        return counted if counted > 0 else original_tokens
+    except Exception:
+        return original_tokens
+
+
 class _GeminiContinuationError(Exception):
     def __init__(self, status_code: int, content: bytes, headers: dict[str, str]) -> None:
         super().__init__(f"Gemini continuation failed with HTTP {status_code}")
@@ -1142,6 +1173,13 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    attempted_input_tokens=_gemini_attempted_input_tokens(
+                        tokenizer,
+                        messages,
+                        optimized_messages,
+                        gemini_frozen_count,
+                        original_tokens,
+                    ),
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
@@ -1313,20 +1351,36 @@ class GeminiHandlerMixin:
                     else original_tokens
                 )
 
-                # Eligible-tracking is TODO for Gemini; pass the full
-                # pre-compression request size as the fallback denominator.
-                # This makes Gemini's contribution to the aggregate
-                # active_savings_percent equal its whole-request ratio —
-                # not ideal but coherent until per-part live-zone
-                # tracking exists for this provider.
+                # Eligible denominator: live-zone messages (plus any frozen
+                # message replayed in a different compressed form), not the
+                # whole pre-compression request. Falls back to original_tokens
+                # when the messages cannot be counted, and is clamped to the
+                # lifted baseline so the active-savings ratio never exceeds
+                # 100% when the provider reports more tokens than our estimate.
                 #
                 # Gemini reports read-side context-cache only via
                 # ``cachedContentTokenCount``. There is no write counter
                 # in the Gemini response; cache writes happen out-of-band
                 # via the explicit Cache API. cache_write_* fields on the
-                # outcome stay at their 0 defaults — the dataclass
+                # outcome stay at their 0 defaults - the dataclass
                 # handles "this provider doesn't have this concept"
                 # without per-handler conditionals.
+                attempted_input_tokens = max(
+                    0,
+                    min(
+                        max(
+                            _gemini_attempted_input_tokens(
+                                tokenizer,
+                                messages,
+                                optimized_messages,
+                                gemini_frozen_count,
+                                original_tokens,
+                            ),
+                            tokens_saved,
+                        ),
+                        effective_original_tokens,
+                    ),
+                )
                 outcome = RequestOutcome(
                     request_id=request_id,
                     provider=provider_name,
@@ -1340,7 +1394,7 @@ class GeminiHandlerMixin:
                     tokens_saved=tokens_saved,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
-                    attempted_input_tokens=total_input_tokens + tokens_saved,
+                    attempted_input_tokens=attempted_input_tokens,
                     cache_read_tokens=cache_read_tokens,
                     uncached_input_tokens=uncached_input_tokens,
                     total_latency_ms=total_latency,
@@ -1615,6 +1669,13 @@ class GeminiHandlerMixin:
             conversation_key=self._gemini_conversation_key(gemini_prefix_tracker),
             # None on a bypassed turn: its 0 is not the running total.
             conversation_tokens_saved=(max(0, tokens_saved) if _decision.should_compress else None),
+            attempted_input_tokens=_gemini_attempted_input_tokens(
+                tokenizer,
+                messages,
+                optimized_messages,
+                gemini_frozen_count,
+                original_tokens,
+            ),
         )
 
     async def handle_gemini_stream_generate_content(

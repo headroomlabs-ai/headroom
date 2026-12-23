@@ -352,6 +352,7 @@ class RequestOutcome:
         conversation_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
+        attempted_input_tokens: int | None = None,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -363,6 +364,7 @@ class RequestOutcome:
         Centralises six derivations:
 
           * ``attempted_input_tokens = optimized_tokens + tokens_saved``
+            unless the caller supplies a live-zone denominator explicitly
           * ``num_messages = len(body["messages"])``
           * ``request_messages`` conditional on ``log_full_messages``
           * ``turn_id`` via ``compute_turn_id`` — pre-refactor only the
@@ -428,7 +430,11 @@ class RequestOutcome:
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
             savings_measure=savings_measure,
-            attempted_input_tokens=optimized_tokens + tokens_saved,
+            attempted_input_tokens=(
+                optimized_tokens + tokens_saved
+                if attempted_input_tokens is None
+                else max(0, attempted_input_tokens)
+            ),
             status_code=status_code,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,

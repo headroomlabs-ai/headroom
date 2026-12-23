@@ -1,0 +1,229 @@
+"""Gemini reports a live-zone denominator for active savings (#4446).
+
+Before this, Gemini passed the whole pre-compression request size as
+``attempted_input_tokens`` on both the buffered and streaming paths, while the
+Anthropic/OpenAI handlers divide by only the messages compression was allowed
+to touch. The aggregation in /stats sums the fields across providers, so the
+mixed denominators skewed ``active_savings_percent``.
+
+These tests cover the helper's frozen-prefix rules and drive both Gemini
+outcome paths through the real handler with a mocked upstream.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+fastapi = pytest.importorskip("fastapi")
+httpx = pytest.importorskip("httpx")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from headroom.proxy.handlers.gemini import _gemini_attempted_input_tokens  # noqa: E402
+from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+
+MODEL = "gemini-2.5-flash"
+
+
+@pytest.fixture(autouse=True)
+def _allow_python_only_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run these handler tests even when the Rust extension is not built."""
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setattr(
+        "headroom.proxy.server._check_rust_core", lambda: ("disabled", "test-python-only")
+    )
+
+
+class _CountingTokenizer:
+    def __init__(self, per_message: int = 10) -> None:
+        self.per_message = per_message
+        self.calls: list[list[dict[str, Any]]] = []
+
+    def count_messages(self, messages: list[dict[str, Any]]) -> int:
+        self.calls.append(list(messages))
+        return self.per_message * len(messages)
+
+
+def test_attempted_helper_excludes_untouched_frozen_prefix() -> None:
+    tokenizer = _CountingTokenizer()
+    original = [
+        {"role": "system", "content": "frozen system"},
+        {"role": "user", "content": "frozen user"},
+        {"role": "user", "content": "live user"},
+    ]
+    forwarded = [
+        original[0],
+        original[1],
+        {"role": "user", "content": "compressed live user"},
+    ]
+
+    attempted = _gemini_attempted_input_tokens(tokenizer, original, forwarded, 2, 300)
+
+    assert attempted == 10
+    assert [m["content"] for m in tokenizer.calls[0]] == ["live user"]
+
+
+def test_attempted_helper_includes_changed_frozen_messages() -> None:
+    tokenizer = _CountingTokenizer()
+    original = [
+        {"role": "system", "content": "raw system"},
+        {"role": "user", "content": "raw frozen user"},
+        {"role": "user", "content": "live user"},
+    ]
+    forwarded = [
+        {"role": "system", "content": "[z] raw system"},
+        original[1],
+        {"role": "user", "content": "compressed live user"},
+    ]
+
+    attempted = _gemini_attempted_input_tokens(tokenizer, original, forwarded, 2, 300)
+
+    # Replayed/compressed frozen messages are part of tokens_saved, so their
+    # original tokens belong in the denominator too.
+    assert attempted == 20
+    assert [m["content"] for m in tokenizer.calls[0]] == ["raw system", "live user"]
+
+
+def test_attempted_helper_falls_back_when_nothing_is_countable() -> None:
+    tokenizer = _CountingTokenizer()
+    original = [{"role": "user", "content": "frozen"}]
+    # count_messages([]) returns 0 -> use the caller's baseline.
+    assert _gemini_attempted_input_tokens(tokenizer, original, original, 1, 77) == 77
+
+    class _BrokenTokenizer:
+        def count_messages(self, messages: list[dict[str, Any]]) -> int:
+            raise RuntimeError("tokenizer failed")
+
+    assert _gemini_attempted_input_tokens(_BrokenTokenizer(), original, original, 0, 77) == 77
+
+
+def _config() -> ProxyConfig:
+    return ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+
+
+def _request_body() -> dict[str, Any]:
+    return {
+        "systemInstruction": {"parts": [{"text": "system prompt " * 20}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "user request " * 40}]},
+            {"role": "model", "parts": [{"text": "model answer " * 40}]},
+        ],
+    }
+
+
+def _fake_apply(**kwargs: Any) -> SimpleNamespace:
+    frozen = kwargs.get("frozen_message_count") or 0
+    out = [
+        {**message, "content": f"[z] {message['content']}"}
+        if index >= frozen and isinstance(message.get("content"), str)
+        else message
+        for index, message in enumerate(kwargs["messages"])
+    ]
+    return SimpleNamespace(
+        messages=out,
+        transforms_applied=["fake:mark-unfrozen"],
+        timing={},
+        tokens_before=1000,
+        tokens_after=900,
+        waste_signals=None,
+    )
+
+
+def _provider(request: httpx.Request) -> httpx.Response:
+    usage = {
+        "promptTokenCount": 10_000,
+        "candidatesTokenCount": 5,
+        "cachedContentTokenCount": 0,
+    }
+    if ":streamGenerateContent" in str(request.url):
+        chunks = (
+            'data: {"candidates": [{"content": {"role": "model", '
+            '"parts": [{"text": "ack"}]}, "finishReason": "STOP"}]}\n\n'
+            + f"data: {json.dumps({'usageMetadata': usage})}\n\n"
+        )
+        return httpx.Response(
+            200, content=chunks.encode(), headers={"content-type": "text/event-stream"}
+        )
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "ack"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": usage,
+        },
+    )
+
+
+def _install_stubs(proxy):  # noqa: ANN001, ANN202
+    outcomes: list[Any] = []
+
+    async def record(outcome):  # noqa: ANN001
+        outcomes.append(outcome)
+
+    # The python-only test lifecycle disables optimization; re-enable it so the
+    # handler exercises the compression and outcome paths under test.
+    proxy.config.optimize = True
+    proxy.openai_pipeline.apply = _fake_apply
+    proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_provider))
+    proxy._record_request_outcome = AsyncMock(side_effect=record)
+    tracker = MagicMock()
+    proxy._gemini_resolve_prefix_tracker = AsyncMock(return_value=(tracker, 1))
+
+    def replay(optimized_messages, messages, prefix_tracker, frozen_count, tokenizer):  # noqa: ANN001
+        return SimpleNamespace(messages=optimized_messages, tokens=None)
+
+    proxy._gemini_replay_forwarded_prefix = MagicMock(side_effect=replay)
+    return outcomes
+
+
+def test_gemini_buffered_uses_live_zone_denominator() -> None:
+    app = create_app(_config())
+    with TestClient(app) as client:
+        proxy = client.app.state.proxy
+        outcomes = _install_stubs(proxy)
+        response = client.post(
+            f"/v1beta/models/{MODEL}:generateContent?key=test-key",
+            json=_request_body(),
+        )
+
+    assert response.status_code == 200, response.text[:300]
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    # Frozen system message is not eligible this turn: the denominator is the
+    # original live-zone subset, strictly smaller than the full request.
+    assert 0 < outcome.attempted_input_tokens < outcome.original_tokens
+    assert outcome.tokens_saved > 0
+    assert outcome.attempted_input_tokens >= outcome.tokens_saved
+
+
+def test_gemini_streaming_uses_live_zone_denominator() -> None:
+    app = create_app(_config())
+    with TestClient(app) as client:
+        proxy = client.app.state.proxy
+        outcomes = _install_stubs(proxy)
+        response = client.post(
+            f"/v1beta/models/{MODEL}:streamGenerateContent?key=test-key&alt=sse",
+            json=_request_body(),
+        )
+        response.read()
+
+    assert response.status_code == 200, response.text[:300]
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert 0 < outcome.attempted_input_tokens < outcome.original_tokens
+    assert outcome.tokens_saved > 0
+    assert outcome.attempted_input_tokens >= outcome.tokens_saved

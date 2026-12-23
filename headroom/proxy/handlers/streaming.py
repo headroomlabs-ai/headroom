@@ -947,6 +947,7 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
+        attempted_input_tokens: int | None = None,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
 
@@ -1127,13 +1128,13 @@ class StreamingMixin:
                 original_messages=next_original,
             )
 
-        # Active-compression denominator (``attempted_input_tokens``) is
-        # derived inside ``RequestOutcome.from_stream`` as
-        # ``optimized_tokens + tokens_saved``. No frozen_message_count
-        # propagates to the streaming finalizer yet — per-message
-        # live-zone tracking is a follow-up. Without this fallback the
-        # dashboard headline collapses to 0% even when compression is
-        # happening (issue #455).
+        # Active-compression denominator (``attempted_input_tokens``) defaults
+        # inside ``RequestOutcome.from_stream`` to
+        # ``optimized_tokens + tokens_saved``. Providers that can compute a
+        # live-zone denominator (Gemini) pass it explicitly; clamp it to the
+        # lifted baseline and at least ``tokens_saved`` so the active-savings
+        # ratio stays within 0-100%. Without this fallback the dashboard
+        # headline collapses to 0% even when compression is happening (#455).
         # Thinking split and stop_reason for the streaming path. Streaming is
         # where the agentic traffic is, so without this the split — and the one
         # feedback signal an adaptive ceiling can learn from — would exist only
@@ -1149,6 +1150,15 @@ class StreamingMixin:
         _stream_stop_reason = (
             parsed_response.get("stop_reason") if isinstance(parsed_response, dict) else None
         )
+        effective_attempted_tokens: int | None = None
+        if attempted_input_tokens is not None:
+            effective_attempted_tokens = max(
+                0,
+                min(
+                    max(attempted_input_tokens, tokens_saved),
+                    effective_original_tokens,
+                ),
+            )
         outcome = RequestOutcome.from_stream(
             thinking_tokens=_stream_thinking.tokens,
             thinking_inferred=_stream_thinking.inferred,
@@ -1181,6 +1191,7 @@ class StreamingMixin:
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
             savings_measure=savings_measure,
+            attempted_input_tokens=effective_attempted_tokens,
         )
         await self._record_request_outcome(outcome)
 
@@ -1218,6 +1229,7 @@ class StreamingMixin:
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
+        attempted_input_tokens: int | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1269,6 +1281,7 @@ class StreamingMixin:
                 serve_ccr_retrieval=serve_ccr_retrieval,
                 output_arm_key=output_arm_key,
                 declared_context_limit=declared_context_limit,
+                attempted_input_tokens=attempted_input_tokens,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1307,6 +1320,7 @@ class StreamingMixin:
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
+        attempted_input_tokens: int | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1765,6 +1779,7 @@ class StreamingMixin:
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
                 savings_measure=savings_measure,
+                attempted_input_tokens=attempted_input_tokens,
             )
             self._cleanup_mid_turn_stream(session_key)
             return Response(
@@ -2213,6 +2228,7 @@ class StreamingMixin:
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
                     savings_measure=savings_measure,
+                    attempted_input_tokens=attempted_input_tokens,
                 )
                 # A next turn naming this response keeps this request's arm.
                 remember_response_arm_key(stream_state.get("response_id"), output_arm_key)
