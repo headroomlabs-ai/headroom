@@ -298,17 +298,55 @@ class TestProcessTrust:
     @staticmethod
     def _restore_hub_client() -> None:
         try:
-            from huggingface_hub import set_client_factory
-            from huggingface_hub.utils._http import default_client_factory
+            from huggingface_hub import set_async_client_factory, set_client_factory
+            from huggingface_hub.utils._http import (
+                default_async_client_factory,
+                default_client_factory,
+            )
         except ImportError:
             return
         set_client_factory(default_client_factory)
+        set_async_client_factory(default_async_client_factory)
 
-    def test_hub_downloads_follow_the_configured_trust(
+    @pytest.mark.parametrize("setting", ["additive_bundle", "strict_off"])
+    async def test_bundled_hub_trust_keeps_the_bundled_roots(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        fake_zscaler: dict,
+        _reset: list[int],
+        setting: str,
+    ) -> None:
+        pytest.importorskip("httpx2")
+        import certifi
+        from huggingface_hub import get_async_session, get_session
+
+        extra = tmp_path / "extra.pem"
+        public = Path(certifi.where()).read_text(encoding="utf-8")
+        end = "-----END CERTIFICATE-----"
+        extra.write_text(public[public.index("-----BEGIN") : public.index(end)] + end + "\n")
+        # The server's root exists only in the "bundled" store, never in the OS one.
+        monkeypatch.setattr(certifi, "where", lambda: fake_zscaler["root"])
+        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        if setting == "additive_bundle":
+            monkeypatch.setenv("HEADROOM_CA_BUNDLE", str(extra))
+            roots = 2
+        else:
+            monkeypatch.setenv("HEADROOM_TLS_STRICT", "0")
+            roots = 1
+        ensure_process_trust()
+
+        # No OS-only root slipped in, and the bundled one is still trusted.
+        assert len(ssl_context._hub_context().get_ca_certs()) == roots
+        assert get_session().get(fake_zscaler["url"]).status_code == 200
+        async with get_async_session() as client:
+            assert (await client.get(fake_zscaler["url"])).status_code == 200
+
+    async def test_hub_downloads_follow_the_configured_trust(
         self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int]
     ) -> None:
         httpx2 = pytest.importorskip("httpx2")
-        from huggingface_hub import get_session
+        from huggingface_hub import get_async_session, get_session
 
         monkeypatch.setenv("REQUESTS_CA_BUNDLE", fake_zscaler["root"])
         ensure_process_trust()
@@ -320,6 +358,9 @@ class TestProcessTrust:
         ensure_process_trust()
         with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
             get_session().get(fake_zscaler["url"])
+        async with get_async_session() as client:
+            with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.get(fake_zscaler["url"])
 
     def test_injects_once(self, _reset: list[int]) -> None:
         assert ensure_process_trust() is True

@@ -512,30 +512,66 @@ def build_websocket_ssl() -> ssl.SSLContext:
     return _build_context(["http/1.1"], _stdlib_default_context)
 
 
+def _hub_context() -> ssl.SSLContext:
+    """Trust for Hub downloads when the OS store is not in force.
+
+    Unlike :func:`_build_context`, extra roots and the strict toggle apply on
+    top of certifi, never the stdlib default store, which holds OS-only roots.
+    """
+    replacement = _replacement_ca_path()
+    if replacement is not None:
+        ctx = _replacement_ca_context(replacement)
+    else:
+        ctx = _bundled_default_context()
+        additive = _additive_ca_paths()
+        for path in additive:
+            ctx.load_verify_locations(cafile=path)
+        if additive:
+            ctx = _relax_x509_strict_for_custom_ca(ctx, path=additive[0])
+        elif tls_strict_disabled():
+            ctx = _clear_x509_strict(ctx, reason="env_toggle")
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
 def _pin_hub_trust() -> None:
     """Make ``huggingface_hub`` downloads verify against Headroom's configured trust.
 
-    huggingface_hub 2.x builds its client on ``httpx2``, which trusts the OS
+    huggingface_hub 2.x builds its clients on ``httpx2``, which trusts the OS
     store by default, so an operator who left ``system`` out would still get it.
     """
     try:
         import httpx2
-        from huggingface_hub import set_client_factory
-        from huggingface_hub.utils._http import hf_request_event_hook
+        from huggingface_hub import set_async_client_factory, set_client_factory
+        from huggingface_hub.utils._http import (
+            async_hf_request_event_hook,
+            async_hf_response_event_hook,
+            hf_request_event_hook,
+        )
     except ImportError:
         logger.debug("event=ssl_hub_pin_skipped reason=no_hub_2")
         return
 
-    def _factory() -> httpx2.Client:
-        # Mirrors huggingface_hub's default_client_factory, plus ``verify``.
-        return httpx2.Client(
-            verify=_build_context(["http/1.1"], _bundled_default_context),
+    # Both mirror huggingface_hub's default factories, plus ``verify``.
+    set_client_factory(
+        lambda: httpx2.Client(
+            verify=_hub_context(),
             event_hooks={"request": [hf_request_event_hook]},
             follow_redirects=True,
             timeout=None,
         )
-
-    set_client_factory(_factory)
+    )
+    set_async_client_factory(
+        lambda: httpx2.AsyncClient(
+            verify=_hub_context(),
+            event_hooks={
+                "request": [async_hf_request_event_hook],
+                "response": [async_hf_response_event_hook],
+            },
+            follow_redirects=True,
+            timeout=None,
+        )
+    )
 
 
 def ensure_process_trust() -> bool:
