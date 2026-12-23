@@ -32,7 +32,13 @@ import json
 import logging
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
+from headroom.copilot_auth import (
+    copilot_completions_base_url,
+    is_copilot_completions_host,
+    is_copilot_completions_path,
+)
 from headroom.providers.codex.endpoints import CHATGPT_BACKEND_API_URL
 from headroom.providers.codex.runtime import DEFAULT_API_URL as DEFAULT_OPENAI_API_URL
 from headroom.providers.codex.runtime import resolve_codex_routing
@@ -43,15 +49,53 @@ from headroom.providers.registry import (
     DEFAULT_CLOUDCODE_API_URL,
     DEFAULT_GEMINI_API_URL,
     DEFAULT_VERTEX_API_URL,
+    _is_anthropic_auth,
 )
 from headroom.proxy.project_policy import split_project_path
-from headroom.proxy.upstream_trust import Origin, parse_origin
 
 from .provider import OAuth2Error
 
 log = logging.getLogger("headroom_oauth2")
 
 _BASE_URL_HEADER = b"x-headroom-base-url"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+Origin = tuple[str, str, int]
+
+
+def _origin(value: str | None, *, require_scheme: bool = False) -> Origin | None:
+    """Return ``(scheme, host, effective_port)`` for ``value``, or ``None``.
+
+    Self-contained (not a new core symbol) so the plugin keeps working across
+    its advertised headroom-ai range. Parsed rather than prefix-compared:
+    userinfo, backslashes and control characters are refused outright, and a
+    scheme-less ``host:port`` is reparsed as ``//host:port`` rather than read
+    as a scheme.
+    """
+    candidate = (value or "").strip()
+    if not candidate or any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        if parsed.hostname is None and "//" not in candidate:
+            parsed = urlsplit(f"//{candidate}")
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if not scheme:
+        if require_scheme:
+            return None
+        scheme = "https"
+    if scheme not in _DEFAULT_PORTS:
+        return None
+    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
+
 
 # Config attributes that hold an operator-designated provider upstream.
 _UPSTREAM_CONFIG_ATTRS: tuple[str, ...] = (
@@ -80,6 +124,8 @@ _UPSTREAM_ENV_VARS: tuple[str, ...] = (
     "OMLX_TARGET_API_URL",
     "HEADROOM_OMLX_BASE_URL",
     "HEADROOM_OMLX_URL",
+    "GITHUB_COPILOT_PROXY_URL",
+    "GITHUB_COPILOT_API_URL",
 )
 
 # LiteLLM / any-llm read these for the backend's own upstream; they are not a
@@ -129,12 +175,12 @@ def _configured_upstream_origins(
     explicit = {
         origin
         for candidate in candidates
-        if (origin := parse_origin(candidate, require_scheme=False)) is not None
+        if (origin := _origin(candidate, require_scheme=False)) is not None
     }
     defaults = {
         origin
         for url in _DEFAULT_UPSTREAM_URLS
-        if (origin := parse_origin(url, require_scheme=False)) is not None
+        if (origin := _origin(url, require_scheme=False)) is not None
     }
     return frozenset(explicit), frozenset(explicit | defaults)
 
@@ -164,6 +210,15 @@ def _target_with_default(config: object | None, attr: str, env_var: str, default
     return value.strip() if isinstance(value, str) and value.strip() else default
 
 
+def _backend_handles_chat(config: object | None, path: str) -> bool:
+    """True when a configured LiteLLM/any-LLM backend serves this chat route."""
+    backend = str(getattr(config, "backend", "") or "").lower()
+    if not backend.startswith(("litellm", "anyllm")):
+        return False
+    normalized = split_project_path(path or "/")[1].rstrip("/") or "/"
+    return normalized in ("/v1/chat/completions", "/v1/messages")
+
+
 def _destination_is_configured(
     scope: dict,
     config: object | None,
@@ -172,23 +227,28 @@ def _destination_is_configured(
 ) -> bool:
     """True when the request's resolved destination is a configured upstream."""
     headers = _header_map(scope)
+    path = split_project_path(scope.get("path") or "/")[1]
     overrides = [value.strip() for value in _base_url_values(scope) if value.strip()]
     if overrides:
         if not all_origins:
             return False
         for value in overrides:
-            origin = parse_origin(value, require_scheme=True)
+            origin = _origin(value, require_scheme=True)
             if origin is None or origin not in all_origins:
                 return False
 
-    # ChatGPT auth routing wins over x-headroom-base-url in the Responses handler.
+    # ChatGPT auth routing wins over x-headroom-base-url and provider selectors.
     if resolve_codex_routing(headers).is_chatgpt_auth:
-        chatgpt_origin = parse_origin(CHATGPT_BACKEND_API_URL, require_scheme=False)
-        if chatgpt_origin not in explicit_origins:
-            return False
+        chatgpt_origin = _origin(CHATGPT_BACKEND_API_URL, require_scheme=False)
+        return chatgpt_origin in explicit_origins
 
     if overrides:
         # Other handlers let the checked base URL win over provider-selecting headers.
+        return True
+
+    # A configured LiteLLM/any-LLM backend owns the chat egress and ignores
+    # direct-HTTP provider routing (e.g. Grok -> api.x.ai) on these routes.
+    if _backend_handles_chat(config, path):
         return True
 
     # Client-spoofable provider selectors: check the origin the route will dial.
@@ -196,8 +256,19 @@ def _destination_is_configured(
         gemini = _target_with_default(
             config, "gemini_api_url", "GEMINI_TARGET_API_URL", DEFAULT_GEMINI_API_URL
         )
-        if parse_origin(gemini, require_scheme=False) not in explicit_origins:
+        if _origin(gemini, require_scheme=False) not in explicit_origins:
             return False
+        if is_copilot_completions_path(path):
+            # In the catch-all, x-goog-api-key selects Gemini ahead of Copilot/Grok.
+            return True
+    if not _is_anthropic_auth(headers) and is_copilot_completions_path(path):
+        openai_target = _target_with_default(
+            config, "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
+        )
+        # The catch-all selects Copilot ahead of the Grok fallback.
+        return is_copilot_completions_host(openai_target) or (
+            _origin(copilot_completions_base_url(), require_scheme=False) in explicit_origins
+        )
     if is_grok_cli_request(headers):
         openai_target = _target_with_default(
             config, "openai_api_url", "OPENAI_TARGET_API_URL", DEFAULT_OPENAI_API_URL
@@ -205,7 +276,7 @@ def _destination_is_configured(
         egress = (
             XAI_API_URL if openai_target.rstrip("/") == DEFAULT_OPENAI_API_URL else openai_target
         )
-        if parse_origin(egress, require_scheme=False) not in explicit_origins:
+        if _origin(egress, require_scheme=False) not in explicit_origins:
             return False
     return True
 

@@ -247,7 +247,10 @@ def test_litellm_base_env_is_trusted_only_for_litellm_backends(
     app = _Recording()
     _run(
         OAuth2Middleware(app, _Cached(), config=SimpleNamespace(backend="litellm-openai")),
-        _scope(headers=[(b"x-headroom-base-url", b"https://litellm-gw.example/v1")]),
+        _scope(
+            path="/v1/responses",
+            headers=[(b"x-headroom-base-url", b"https://litellm-gw.example/v1")],
+        ),
     )
     assert _headers(app)[b"authorization"] == b"Bearer MINTED"
 
@@ -255,10 +258,11 @@ def test_litellm_base_env_is_trusted_only_for_litellm_backends(
     _run(
         OAuth2Middleware(untrusted, _NeverMint(), config=SimpleNamespace(backend="anthropic")),
         _scope(
+            path="/v1/responses",
             headers=[
                 (b"x-headroom-base-url", b"https://litellm-gw.example/v1"),
                 (b"authorization", b"Bearer CLIENT"),
-            ]
+            ],
         ),
     )
     assert _headers(untrusted)[b"authorization"] == b"Bearer CLIENT"
@@ -267,7 +271,10 @@ def test_litellm_base_env_is_trusted_only_for_litellm_backends(
     local = _Recording()
     _run(
         OAuth2Middleware(local, _Cached("LOCAL"), config=SimpleNamespace(backend="litellm-openai")),
-        _scope(headers=[(b"x-headroom-base-url", b"https://localhost:8000/v1")]),
+        _scope(
+            path="/v1/responses",
+            headers=[(b"x-headroom-base-url", b"https://localhost:8000/v1")],
+        ),
     )
     assert _headers(local)[b"authorization"] == b"Bearer LOCAL"
 
@@ -384,6 +391,108 @@ def test_configured_client_routable_targets_still_get_the_bearer() -> None:
             _scope(path="/v1/responses", headers=headers),
         )
         assert _headers(app)[b"authorization"] == b"Bearer MINTED"
+
+
+def test_grok_chat_with_litellm_backend_uses_gateway_not_xai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    config = SimpleNamespace(backend="litellm-openai")
+    for path in ("/v1/chat/completions", "/v1/messages", "/p/proj/v1/chat/completions"):
+        app = _Recording()
+        _run(
+            OAuth2Middleware(app, _Cached(), config=config),
+            _scope(
+                path=path,
+                headers=[
+                    (b"x-xai-token-auth", b"xai-grok-cli"),
+                    (b"authorization", b"Bearer CLIENT"),
+                ],
+            ),
+        )
+        assert _headers(app)[b"authorization"] == b"Bearer MINTED", path
+
+
+def test_grok_chat_direct_http_rejects_unconfigured_xai() -> None:
+    for config in (SimpleNamespace(backend="anthropic"), None):
+        app = _Recording()
+        _run(
+            OAuth2Middleware(app, _NeverMint(), config=config),
+            _scope(
+                path="/v1/chat/completions",
+                headers=[
+                    (b"x-xai-token-auth", b"xai-grok-cli"),
+                    (b"authorization", b"Bearer CLIENT"),
+                ],
+            ),
+        )
+        assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_copilot_completions_passthrough_requires_explicit_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = "/v1/engines/copilot-codex/completions"
+    withheld = _Recording()
+    _run(
+        OAuth2Middleware(withheld, _NeverMint(), config=UPSTREAM_CONFIG),
+        _scope(path=path, headers=[(b"authorization", b"Bearer CLIENT")]),
+    )
+    assert _headers(withheld)[b"authorization"] == b"Bearer CLIENT"
+
+    configured = _Recording()
+    _run(
+        OAuth2Middleware(
+            configured,
+            _Cached(),
+            config=SimpleNamespace(openai_api_url="https://copilot-proxy.githubusercontent.com"),
+        ),
+        _scope(path=path),
+    )
+    assert _headers(configured)[b"authorization"] == b"Bearer MINTED"
+
+    monkeypatch.setenv("GITHUB_COPILOT_PROXY_URL", "https://copilot-gw.example")
+    override = _Recording()
+    _run(
+        OAuth2Middleware(override, _Cached(), config=UPSTREAM_CONFIG),
+        _scope(path=path),
+    )
+    assert _headers(override)[b"authorization"] == b"Bearer MINTED"
+
+
+def test_plugin_imports_without_new_core_parse_origin() -> None:
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    import headroom
+
+    import headroom_oauth2
+
+    plugin_src = pathlib.Path(headroom_oauth2.__file__).resolve().parents[1]
+    core_root = pathlib.Path(headroom.__file__).resolve().parents[1]
+    code = (
+        "import headroom.proxy.upstream_trust as ut\n"
+        "if hasattr(ut, 'parse_origin'):\n"
+        "    del ut.parse_origin\n"
+        "from headroom_oauth2 import OAuth2Middleware, install\n"
+        "from headroom_oauth2 import middleware\n"
+        "assert OAuth2Middleware is not None and install.fail_closed\n"
+        "assert middleware._origin('https://upstream.example', require_scheme=True) == "
+        "('https', 'upstream.example', 443)\n"
+        "print('ok')\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{plugin_src}{os.pathsep}{core_root}",
+        "HEADROOM_REQUIRE_RUST_CORE": "false",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
 
 
 # --- end to end through the real proxy app -------------------------------------

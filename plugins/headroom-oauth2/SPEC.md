@@ -98,7 +98,9 @@ ignored and the proxy starts without the middleware, as it did before #4737.
   routed through the proxy inherits it transparently.
 - **Providers:** effective for OpenAI-compatible / passthrough litellm backends (those that forward
   the request bearer upstream). `bedrock`/`vertex`/`sagemaker` authenticate from env and ignore the
-  bearer -> the extension warns and is a no-op there.
+  bearer -> the extension warns and is a no-op there. On a non-passthrough LiteLLM backend a
+  client-supplied model stays pinned to the backend's own provider prefix, so it cannot select a
+  different LiteLLM provider/egress host.
 - **Multi-process (multiple workers):** the token cache is per-process; each worker mints/refreshes
   independently. Acceptable for client-credentials (idempotent, low rate); no shared state, no
   cross-process lock needed. Documented so operators can size token-endpoint rate limits.

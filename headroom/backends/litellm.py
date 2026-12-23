@@ -1301,8 +1301,10 @@ class LiteLLMBackend(Backend):
             # Otherwise prepend provider/
             return f"{self.provider}/{anthropic_model}"
 
-        # If already has provider prefix, use as-is
-        if "/" in anthropic_model:
+        # Only the configured provider's own prefix may pass through untouched.
+        # Any other slash-qualified string would let a client-supplied model
+        # select a different LiteLLM provider (and egress host).
+        if anthropic_model.startswith(f"{self.provider}/"):
             return anthropic_model
 
         # Fallback: construct provider/model format

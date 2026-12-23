@@ -36,7 +36,9 @@ works behind corporate SSL-inspection where bundled-root TLS stacks fail.
 
 **Effective backends:** the injected bearer reaches the upstream only for OpenAI-compatible /
 passthrough litellm providers. `bedrock` / `vertex` / `sagemaker` authenticate from env and
-ignore it, so this extension is a no-op there (it logs a warning at startup).
+ignore it, so this extension is a no-op there (it logs a warning at startup). On a
+non-passthrough LiteLLM backend, a client-supplied model keeps the backend's provider
+prefix (e.g. `azure/...`), so it cannot switch egress to another LiteLLM provider.
 
 **Transport:** `token_url` must be `https` (loopback `http` is allowed for tests; set
 `HEADROOM_OAUTH2_ALLOW_INSECURE=1` to override). Tokens are minted with the standard library
