@@ -837,6 +837,28 @@ def check_proxy_env(environ: Mapping[str, str]) -> CheckResult | None:
     )
 
 
+def check_preset(environ: Mapping[str, str]) -> CheckResult:
+    """Show HEADROOM_PRESET and, per preset-owned variable, its value and source."""
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    # Validate what startup validates: the shell plus the preset's defaults.
+    effective = dict(environ)
+    try:
+        name = presets.apply_preset(effective)
+    except ConfigurationError as exc:
+        return CheckResult(name="preset", status=FAIL, summary=str(exc))
+    rows = presets.preset_sources(effective)
+    return CheckResult(
+        name="preset",
+        status=PASS,
+        summary=f"{name or 'none (laptop defaults)'} (this shell)",
+        hint="; ".join(f"{var}={value} ({source})" for var, value, source in rows)
+        if name
+        else None,
+    )
+
+
 # (label, url, required). Required endpoints fail the check; the rest only warn
 # because Headroom degrades (no ML compression, estimated token counts) rather
 # than breaking when they are unreachable.
@@ -1344,6 +1366,7 @@ def doctor(
     if not proxy_tls:
         trust_row.summary += " (this shell; proxy not reporting)"
     checks.append(trust_row)
+    checks.append(check_preset(os.environ))
     proxy_env_check = check_proxy_env(os.environ)
     if proxy_env_check is not None:
         checks.append(proxy_env_check)

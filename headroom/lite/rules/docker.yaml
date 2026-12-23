@@ -1,0 +1,29 @@
+# docker build (BuildKit plain progress) and docker pull layer chatter.
+domain: docker
+scope:
+  - '^#\d+ \[internal\] load build definition'
+  - '^[0-9a-f]{12}: (Pulling fs layer|Pull complete|Already exists)'
+rules:
+  - id: docker.buildkit-transfer
+    drop: '^#\d+ (sha256:[0-9a-f]{64} [\d.]+[kMG]?B / [\d.]+[kMG]?B|transferring (dockerfile|context): |resolve [^ ]+ [\d.]+s done|extracting sha256:|exporting layers|writing image sha256:|naming to |load build definition from |load \.dockerignore|load metadata for )'
+    examples:
+      - in: |
+          #1 [internal] load build definition from Dockerfile
+          #1 transferring dockerfile: 312B done
+          #5 sha256:9b3e5a1c2f9e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b 1.05MB / 29.13MB 0.3s
+          #6 [2/4] RUN pip install -r requirements.txt
+        out: |
+          #1 [internal] load build definition from Dockerfile
+          #6 [2/4] RUN pip install -r requirements.txt
+  - id: docker.pull-layers
+    drop: '^[0-9a-f]{12}: (Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Already exists|Downloading|Extracting)\b'
+    examples:
+      - in: |
+          latest: Pulling from library/python
+          a2318d6c47ec: Pulling fs layer
+          a2318d6c47ec: Download complete
+          a2318d6c47ec: Pull complete
+          Status: Downloaded newer image for python:latest
+        out: |
+          latest: Pulling from library/python
+          Status: Downloaded newer image for python:latest
