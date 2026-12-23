@@ -1878,6 +1878,17 @@ class _CancelWhileWaitingForTheExpiry(dict):  # type: ignore[type-arg]
         return loop.create_future()  # never finishes
 
 
+async def _until(done: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Yield the loop until ``done()``, failing after ``timeout`` seconds."""
+    import asyncio
+
+    async def poll() -> None:
+        while not done():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
 @pytest.mark.parametrize("timing", ["before-write", "during-write"])
 def test_a_cancelled_late_relay_redelivered_books_one_correction(
     shared_redis, make_headroom_client, monkeypatch, timing
@@ -1888,6 +1899,8 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     usage's price, the expiry's estimate replaced, not doubled."""
     import asyncio
 
+    from headroom.proxy import outcome as outcome_module
+
     model = "claude-sonnet-4-20250514"
     client = make_headroom_client(cost_tracking_enabled=True)
     clock = FakeClock(monkeypatch, [client])
@@ -1897,8 +1910,16 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
         "turn_id"
     ]
     clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    written: list[Any] = []  # outcomes whose funnel write finished
+    emit = outcome_module.emit_request_outcome
+
+    async def emit_and_note(proxy_: Any, outcome: Any) -> None:
+        await emit(proxy_, outcome)
+        written.append(outcome)
+
+    monkeypatch.setattr(outcome_module, "emit_request_outcome", emit_and_note)
     client.portal.call(proxy.gateway_turns.sweep)
-    client.portal.call(_yield_loop)
+    client.portal.call(_until, lambda: len(written) == 1)  # the expiry's booking
     estimate = tracker.period_cost_breakdown()
     assert (estimate["records"], estimate["estimated_records"]) == (1, 1)
     assert estimate["measured_usd"] == 0 and estimate["estimated_usd"] > 0
@@ -1929,7 +1950,8 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     # The middleware reports the cancelled endpoint as it does a disconnect.
     with pytest.raises(RuntimeError, match="No response returned"):
         client.post("/v1/compress/response", json=body)
-    client.portal.call(_yield_loop)  # a shielded write finishes on its own
+    if timing == "during-write":  # the shielded write finishes on its own
+        client.portal.call(_until, lambda: len(written) == 2)
 
     redelivered = client.post("/v1/compress/response", json=body)
     if timing == "before-write":  # nothing was written: the claim was handed back
@@ -1939,6 +1961,7 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     assert client.post("/v1/compress/response", json=body).status_code == 404
 
     assert [o.usage_correction for o in corrections] == [True]
+    assert [o.usage_correction for o in written] == [False, True]
     assert corrections[0].output_tokens == 300
     assert metrics.tokens_output_total == output_before + 300
     # $0.0174 = 1,000 uncached at $3/M + 8,000 cache reads at $0.30/M
