@@ -43,7 +43,7 @@ from headroom.proxy.memory_scope import (
     capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
-    strip_injected_memory,
+    strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.outcome import RequestOutcome
@@ -1327,16 +1327,20 @@ class GeminiHandlerMixin:
                 # clean 200 with a parsed body feeds the tracker: nothing was
                 # cached for an error or an unparseable response.
                 if response.status_code == 200 and isinstance(resp_json, dict):
-                    message_token_counts = message_token_counts_for_stripped_snapshot(
-                        gemini_prefix_tracker, optimized_messages, memory_injected_text
+                    stripped_messages = strip_injected_memory_for_snapshot(
+                        optimized_messages, memory_injected_text
                     )
-                    gemini_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=max(total_input_tokens - cache_read_tokens, 0),
-                        messages=strip_injected_memory(optimized_messages, memory_injected_text),
-                        message_token_counts=message_token_counts,
-                        original_messages=messages,
-                    )
+                    if stripped_messages is not None:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            gemini_prefix_tracker, optimized_messages, memory_injected_text
+                        )
+                        gemini_prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=max(total_input_tokens - cache_read_tokens, 0),
+                            messages=stripped_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=messages,
+                        )
 
                 # optimized_tokens carries Gemini's own promptTokenCount, which is
                 # on the provider's tokenizer scale (it feeds billing/dashboard),

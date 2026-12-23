@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from headroom.proxy.internal_header_policy import MEMORY_SCOPE_HEADERS
 from headroom.proxy.modes import is_cache_mode
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_store_scope(memory_handler: Any, request_context: Any | None) -> Any | None:
@@ -167,17 +170,18 @@ def resolve_memory_scope(
 
 @dataclass(frozen=True)
 class InjectedMemory:
-    """The memory block Headroom appended and the text it was appended to.
+    """The memory block Headroom appended and where it was appended.
 
     ``anchor_text`` is the exact pre-append text of the mutated message/block,
-    captured at injection time (string content or one content block). Stripping
-    matches ``anchor_text + separator + text`` in whichever block it ends up in
-    after later transformations, instead of re-deriving the target from the
-    final message shape.
+    captured at injection time. ``message_index``/``block_index`` preserve its
+    verified location (``block_index is None`` means string content); stripping
+    tries that location first, requiring the anchor suffix to still be present.
     """
 
     text: str
     anchor_text: str | None = None
+    message_index: int | None = None
+    block_index: int | None = None
 
 
 def _coerce_injected_memory(value: InjectedMemory | str | None) -> InjectedMemory | None:
@@ -212,7 +216,12 @@ def capture_injected_memory(
                 anchor = before_content
             else:
                 anchor = after_content[: -len(suffix)]
-            return InjectedMemory(text=injected_text, anchor_text=anchor)
+            return InjectedMemory(
+                text=injected_text,
+                anchor_text=anchor,
+                message_index=idx,
+                block_index=None,
+            )
         if isinstance(after_content, list):
             before_blocks = before_content if isinstance(before_content, list) else []
             for block_idx, block in enumerate(after_content):
@@ -233,7 +242,12 @@ def capture_injected_memory(
                     anchor = before_text
                 else:
                     anchor = text[: -len(suffix)]
-                return InjectedMemory(text=injected_text, anchor_text=anchor)
+                return InjectedMemory(
+                    text=injected_text,
+                    anchor_text=anchor,
+                    message_index=idx,
+                    block_index=block_idx,
+                )
     return InjectedMemory(text=injected_text, anchor_text=None)
 
 
@@ -285,54 +299,99 @@ def _injection_target_block_index(content: list[Any]) -> int | None:
     return None
 
 
-def strip_injected_memory(
+def _strip_at_location(
+    messages: list[dict[str, Any]],
+    injected: InjectedMemory,
+    message_index: int,
+    block_index: int | None,
+) -> list[dict[str, Any]] | None:
+    if not (0 <= message_index < len(messages)):
+        return None
+    message = messages[message_index]
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if block_index is None:
+        if not isinstance(content, str):
+            return None
+        stripped = _strip_anchored_memory(content, injected)
+        if stripped is None:
+            return None
+        return [
+            *messages[:message_index],
+            {**message, "content": stripped},
+            *messages[message_index + 1 :],
+        ]
+    if not isinstance(content, list) or not (0 <= block_index < len(content)):
+        return None
+    block = content[block_index]
+    if not isinstance(block, dict):
+        return None
+    text = block.get("text")
+    if not isinstance(text, str):
+        return None
+    stripped = _strip_anchored_memory(text, injected)
+    if stripped is None:
+        return None
+    trimmed_block = {**block, "text": stripped}
+    new_content = [*content[:block_index], trimmed_block, *content[block_index + 1 :]]
+    return [
+        *messages[:message_index],
+        {**message, "content": new_content},
+        *messages[message_index + 1 :],
+    ]
+
+
+def _anchor_candidates(
+    messages: list[dict[str, Any]],
+    injected: InjectedMemory,
+) -> list[tuple[int, int | None]]:
+    candidates: list[tuple[int, int | None]] = []
+    for message_index in range(len(messages) - 1, -1, -1):
+        message = messages[message_index]
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            if _strip_anchored_memory(content, injected) is not None:
+                candidates.append((message_index, None))
+        elif isinstance(content, list):
+            for block_index, block in enumerate(content):
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and _strip_anchored_memory(block["text"], injected) is not None
+                ):
+                    candidates.append((message_index, block_index))
+    return candidates
+
+
+def _strip_injected_memory_outcome(
     messages: list[dict[str, Any]],
     injected_memory_text: InjectedMemory | str | None,
-) -> list[dict[str, Any]]:
-    """Remove the memory-context block Headroom appended before recording a snapshot.
-
-    With an :class:`InjectedMemory` anchor, locates the appended block by
-    matching the captured anchor + injected suffix in whichever message/block
-    it ends up in after downstream transformations, preserving later hook
-    steering and never guessing an unrelated block. A bare string falls back to
-    legacy target selection. Returns the input list unchanged when nothing
-    matches.
-    """
+) -> tuple[list[dict[str, Any]], bool]:
     injected = _coerce_injected_memory(injected_memory_text)
     if injected is None or not messages:
-        return messages
+        return messages, False
     if injected.anchor_text is not None:
-        for idx in range(len(messages) - 1, -1, -1):
-            message = messages[idx]
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                stripped = _strip_anchored_memory(content, injected)
-                if stripped is not None:
-                    return [
-                        *messages[:idx],
-                        {**message, "content": stripped},
-                        *messages[idx + 1 :],
-                    ]
-            if isinstance(content, list):
-                for block_idx, block in enumerate(content):
-                    if not isinstance(block, dict):
-                        continue
-                    text = block.get("text")
-                    if not isinstance(text, str):
-                        continue
-                    stripped = _strip_anchored_memory(text, injected)
-                    if stripped is not None:
-                        trimmed_block = {**block, "text": stripped}
-                        new_content = [
-                            *content[:block_idx],
-                            trimmed_block,
-                            *content[block_idx + 1 :],
-                        ]
-                        new_message = {**message, "content": new_content}
-                        return [*messages[:idx], new_message, *messages[idx + 1 :]]
-        return messages
+        # Prefer the location captured at injection time; it must still match
+        # the anchor suffix (indices may have shifted, so never trust blindly).
+        if injected.message_index is not None:
+            verified = _strip_at_location(
+                messages, injected, injected.message_index, injected.block_index
+            )
+            if verified is not None:
+                return verified, False
+        candidates = _anchor_candidates(messages, injected)
+        if len(candidates) == 1:
+            message_index, block_index = candidates[0]
+            unique = _strip_at_location(messages, injected, message_index, block_index)
+            if unique is not None:
+                return unique, False
+            return messages, False
+        if len(candidates) > 1:
+            return messages, True
+        return messages, False
 
     injected_text = injected.text
     for idx in range(len(messages) - 1, -1, -1):
@@ -343,28 +402,62 @@ def strip_injected_memory(
         if isinstance(content, str):
             stripped = _strip_memory_from_text(content, injected_text)
             if stripped is not None:
-                return [*messages[:idx], {**message, "content": stripped}, *messages[idx + 1 :]]
-            return messages
+                return [
+                    *messages[:idx],
+                    {**message, "content": stripped},
+                    *messages[idx + 1 :],
+                ], False
+            return messages, False
         if isinstance(content, list):
             target_idx = _injection_target_block_index(content)
             if target_idx is None:
-                return messages
+                return messages, False
             block = content[target_idx]
             text = block.get("text")
             if not isinstance(text, str):
-                return messages
+                return messages, False
             stripped = _strip_memory_from_text(text, injected_text)
             if stripped is None:
-                return messages
+                return messages, False
             trimmed_block = {**block, "text": stripped}
-            new_content = [
-                *content[:target_idx],
-                trimmed_block,
-                *content[target_idx + 1 :],
-            ]
+            new_content = [*content[:target_idx], trimmed_block, *content[target_idx + 1 :]]
             new_message = {**message, "content": new_content}
-            return [*messages[:idx], new_message, *messages[idx + 1 :]]
-    return messages
+            return [*messages[:idx], new_message, *messages[idx + 1 :]], False
+    return messages, False
+
+
+def strip_injected_memory(
+    messages: list[dict[str, Any]],
+    injected_memory_text: InjectedMemory | str | None,
+) -> list[dict[str, Any]]:
+    """Remove the memory-context block Headroom appended before recording a snapshot.
+
+    With an :class:`InjectedMemory`, tries the verified injection location
+    first and then an unambiguous anchored text match, preserving later hook
+    steering and never guessing between multiple matching blocks. A bare string
+    falls back to legacy target selection. Returns the input list unchanged
+    when nothing matches or the target is ambiguous.
+    """
+    stripped, _ambiguous = _strip_injected_memory_outcome(messages, injected_memory_text)
+    return stripped
+
+
+def strip_injected_memory_for_snapshot(
+    messages: list[dict[str, Any]],
+    injected_memory_text: InjectedMemory | str | None,
+) -> list[dict[str, Any]] | None:
+    """Stripped snapshot for replay tracking, or ``None`` if the target is ambiguous.
+
+    Callers must not record a replay snapshot when this returns ``None``:
+    guessing could corrupt client content or retain injected memory.
+    """
+    stripped, ambiguous = _strip_injected_memory_outcome(messages, injected_memory_text)
+    if ambiguous:
+        logger.warning(
+            "Injected memory target is ambiguous after transformation; skipping replay snapshot"
+        )
+        return None
+    return stripped
 
 
 def message_token_counts_for_stripped_snapshot(

@@ -49,7 +49,7 @@ from headroom.proxy import public_errors
 from headroom.proxy.memory_scope import (
     InjectedMemory,
     message_token_counts_for_stripped_snapshot,
-    strip_injected_memory,
+    strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
@@ -1081,7 +1081,11 @@ class StreamingMixin:
                     _gemini_payload.get("systemInstruction"),
                 )
             forwarded_for_counts = forwarded_messages
-            forwarded_messages = strip_injected_memory(forwarded_messages, injected_memory_text)
+            stripped_forwarded = strip_injected_memory_for_snapshot(
+                forwarded_messages, injected_memory_text
+            )
+            snapshot_ambiguous = stripped_forwarded is None
+            forwarded_messages = forwarded_for_counts if snapshot_ambiguous else stripped_forwarded
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
             assistant_messages: list[dict[str, Any]] = []
@@ -1130,19 +1134,20 @@ class StreamingMixin:
                 # cache-write concept (#3394).
                 tracker_cache_write = max(effective_optimized_tokens - cache_read_tokens, 0)
 
-            message_token_counts = message_token_counts_for_stripped_snapshot(
-                prefix_tracker,
-                forwarded_for_counts,
-                injected_memory_text,
-                extra_messages=tuple(assistant_messages),
-            )
-            prefix_tracker.update_from_response(
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=tracker_cache_write,
-                messages=next_forwarded,
-                message_token_counts=message_token_counts,
-                original_messages=next_original,
-            )
+            if not snapshot_ambiguous:
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    prefix_tracker,
+                    forwarded_for_counts,
+                    injected_memory_text,
+                    extra_messages=tuple(assistant_messages),
+                )
+                prefix_tracker.update_from_response(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=tracker_cache_write,
+                    messages=next_forwarded,
+                    message_token_counts=message_token_counts,
+                    original_messages=next_original,
+                )
 
         # Active-compression denominator (``attempted_input_tokens``) is
         # derived inside ``RequestOutcome.from_stream`` as
@@ -2477,7 +2482,13 @@ class StreamingMixin:
                     if callable(strip_expansion) and provider == "anthropic":
                         tracker_messages = strip_expansion(tracker_messages)
                     forwarded_for_counts = tracker_messages
-                    tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
+                    )
+                    snapshot_ambiguous = stripped_tracker_messages is None
+                    tracker_messages = (
+                        forwarded_for_counts if snapshot_ambiguous else stripped_tracker_messages
+                    )
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
                     assistant_messages: list[dict[str, Any]] = []
@@ -2506,19 +2517,20 @@ class StreamingMixin:
                                 f"ttl_exceeded={miss.ttl_exceeded}"
                             )
                             await self.metrics.record_cache_miss_attribution(provider, miss.reason)
-                    message_token_counts = message_token_counts_for_stripped_snapshot(
-                        prefix_tracker,
-                        forwarded_for_counts,
-                        injected_memory_text,
-                        extra_messages=tuple(assistant_messages),
-                    )
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=next_forwarded,
-                        message_token_counts=message_token_counts,
-                        original_messages=next_original,
-                    )
+                    if not snapshot_ambiguous:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            injected_memory_text,
+                            extra_messages=tuple(assistant_messages),
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=next_forwarded,
+                            message_token_counts=message_token_counts,
+                            original_messages=next_original,
+                        )
 
                 # Active-compression denominator derived inside
                 # ``from_stream`` as ``optimized + saved``. Bedrock
@@ -2757,17 +2769,20 @@ class StreamingMixin:
                         else body.get("messages", [])
                     )
                     forwarded_for_counts = tracker_messages
-                    tracker_messages = strip_injected_memory(tracker_messages, injected_memory_text)
-                    message_token_counts = message_token_counts_for_stripped_snapshot(
-                        prefix_tracker, forwarded_for_counts, injected_memory_text
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
                     )
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=tracker_messages,
-                        message_token_counts=message_token_counts,
-                        original_messages=original_messages,
-                    )
+                    if stripped_tracker_messages is not None:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker, forwarded_for_counts, injected_memory_text
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=stripped_tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_messages,
+                        )
 
                 # CCR Feedback: record headroom_retrieve tool calls so
                 # TOIN learns which fields matter. Streaming path can't

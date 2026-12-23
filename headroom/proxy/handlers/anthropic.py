@@ -100,7 +100,7 @@ from headroom.proxy.memory_scope import (
     capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
-    strip_injected_memory,
+    strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.model_router import estimate_input_tokens, request_max_tokens
 from headroom.proxy.nonstream_sse_policy import should_recover_sse_reply
@@ -4707,8 +4707,12 @@ class AnthropicHandlerMixin:
                         forwarded_messages = self._without_proactive_expansion_messages(
                             optimized_messages
                         )
-                        tracker_forwarded = strip_injected_memory(
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
                             forwarded_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_messages if snapshot_ambiguous else stripped_forwarded
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -4748,13 +4752,14 @@ class AnthropicHandlerMixin:
                                 await self.metrics.record_cache_miss_attribution(
                                     provider_name, miss.reason
                                 )
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            message_token_counts=message_token_counts,
-                            original_messages=next_original_messages,
-                        )
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                            )
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -5924,8 +5929,12 @@ class AnthropicHandlerMixin:
                         forwarded_messages = self._without_proactive_expansion_messages(
                             optimized_messages
                         )
-                        tracker_forwarded = strip_injected_memory(
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
                             forwarded_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_messages if snapshot_ambiguous else stripped_forwarded
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)
@@ -5976,13 +5985,14 @@ class AnthropicHandlerMixin:
                                     provider_name, miss.reason
                                 )
 
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            message_token_counts=message_token_counts,
-                            original_messages=next_original_messages,
-                        )
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                            )
 
                         # Cache response under the SAME key it was looked up by:
                         # cache_lookup_messages is the raw pre-mutation snapshot, not

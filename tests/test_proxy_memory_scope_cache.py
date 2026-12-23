@@ -1062,3 +1062,106 @@ async def test_anthropic_repair_keeps_original_question_and_strips_memory(
     ]
     assert "question" in texts
     assert any("retrieved data" in text for text in texts)
+
+
+def test_strip_injected_memory_uses_verified_location_for_cached_quote() -> None:
+    from headroom.proxy.memory_scope import (
+        InjectedMemory,
+        strip_injected_memory,
+        strip_injected_memory_for_snapshot,
+    )
+
+    injected = "PRIVATE_MEMORY_TEST"
+    quote = f"question\n\n{injected}"
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": quote, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": quote},
+            ],
+        }
+    ]
+    located = InjectedMemory(
+        text=injected,
+        anchor_text="question",
+        message_index=0,
+        block_index=1,
+    )
+    assert strip_injected_memory(messages, located) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": quote, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "question"},
+            ],
+        }
+    ]
+    # Without a verified location and with two matching blocks, do not guess.
+    ambiguous = InjectedMemory(text=injected, anchor_text="question")
+    assert strip_injected_memory(messages, ambiguous) == messages
+    assert strip_injected_memory_for_snapshot(messages, ambiguous) is None
+
+
+@pytest.mark.asyncio
+async def test_anthropic_cached_quote_keeps_injected_block_targeted(tmp_path: Any) -> None:
+    from headroom.memory.storage_router import RequestContext
+
+    app = create_app(_config(tmp_path, mode="token", cache_enabled=False, optimize=False))
+    proxy = app.state.proxy
+    _install_memory_stub(proxy)
+    trackers = _spy_trackers(proxy)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        forwarded.append(copy.deepcopy(req_body))
+        return _anthropic_reply("same answer")
+
+    memory_context = await proxy.memory_handler.search_and_format_context(
+        "alice",
+        [{"role": "user", "content": "question"}],
+        request_context=RequestContext(
+            headers={"x-headroom-project-id": "project-a"},
+            system_prompt="",
+            base_user_id="alice",
+            project_root_override=None,
+        ),
+    )
+    assert memory_context
+    quote = f"question\n\n{memory_context}"
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": quote,
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": "question"},
+                ],
+            }
+        ],
+    }
+    proxy._retry_request = _fake_retry
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/messages",
+            headers=_headers("/v1/messages", "alice", "project-a"),
+            json=body,
+        )
+    assert response.status_code == 200, response.text
+    forwarded_blocks = forwarded[0]["messages"][0]["content"]
+    assert forwarded_blocks[0]["text"] == quote
+    assert forwarded_blocks[1]["text"] == f"question\n\n{memory_context}"
+
+    snapshot = trackers[-1].get_last_forwarded_messages()
+    blocks = snapshot[0]["content"]
+    assert blocks[0]["text"] == quote
+    assert blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert blocks[1]["text"] == "question"

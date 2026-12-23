@@ -53,7 +53,7 @@ from headroom.proxy.memory_scope import (
     capture_injected_memory,
     message_token_counts_for_stripped_snapshot,
     resolve_memory_scope,
-    strip_injected_memory,
+    strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
@@ -5919,8 +5919,12 @@ class OpenAIHandlerMixin:
                     # (hit / ttl_expiry / prefix_change) and record it BEFORE
                     # update_from_response overwrites the prior-turn state. Feeds the
                     # offline TTL learner (HEADROOM_CACHE_TTL_LEARN); best-effort.
-                    tracker_messages = strip_injected_memory(
+                    stripped_snapshot = strip_injected_memory_for_snapshot(
                         optimized_messages, memory_injected_text
+                    )
+                    snapshot_ambiguous = stripped_snapshot is None
+                    tracker_messages = (
+                        optimized_messages if snapshot_ambiguous else stripped_snapshot
                     )
                     message_token_counts = message_token_counts_for_stripped_snapshot(
                         openai_prefix_tracker, optimized_messages, memory_injected_text
@@ -5951,13 +5955,14 @@ class OpenAIHandlerMixin:
                             describe_exception(e),
                         )
 
-                    openai_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=tracker_messages,
-                        message_token_counts=message_token_counts,
-                        original_messages=original_client_messages,
-                    )
+                    if not snapshot_ambiguous:
+                        openai_prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_client_messages,
+                        )
 
                     await self._record_request_outcome(
                         RequestOutcome(
@@ -6475,7 +6480,11 @@ class OpenAIHandlerMixin:
                 )
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
-                tracker_messages = strip_injected_memory(optimized_messages, memory_injected_text)
+                stripped_snapshot = strip_injected_memory_for_snapshot(
+                    optimized_messages, memory_injected_text
+                )
+                snapshot_ambiguous = stripped_snapshot is None
+                tracker_messages = optimized_messages if snapshot_ambiguous else stripped_snapshot
                 message_token_counts = message_token_counts_for_stripped_snapshot(
                     openai_prefix_tracker, optimized_messages, memory_injected_text
                 )
@@ -6503,13 +6512,14 @@ class OpenAIHandlerMixin:
                         describe_exception(e),
                     )
 
-                openai_prefix_tracker.update_from_response(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    messages=tracker_messages,
-                    message_token_counts=message_token_counts,
-                    original_messages=original_client_messages,
-                )
+                if not snapshot_ambiguous:
+                    openai_prefix_tracker.update_from_response(
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
+                        messages=tracker_messages,
+                        message_token_counts=message_token_counts,
+                        original_messages=original_client_messages,
+                    )
 
                 # OpenAI has no write penalty — uncached = total - cached
                 uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
