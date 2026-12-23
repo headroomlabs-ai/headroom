@@ -328,19 +328,10 @@ def _strip_at_location(
     if not isinstance(message, dict):
         return None
     content = message.get("content")
-
-    def _strip_text(text: str) -> str | None:
-        stripped = _strip_anchored_memory(text, injected)
-        if stripped is None:
-            # The recorded target is the provenance: a hook may rewrite the
-            # prompt anchor while keeping the appended memory suffix.
-            stripped = _strip_memory_from_text(text, injected.text)
-        return stripped
-
     if block_index is None:
         if not isinstance(content, str):
             return None
-        stripped = _strip_text(content)
+        stripped = _strip_anchored_memory(content, injected)
         if stripped is None:
             return None
         return [
@@ -356,7 +347,7 @@ def _strip_at_location(
     text = block.get("text")
     if not isinstance(text, str):
         return None
-    stripped = _strip_text(text)
+    stripped = _strip_anchored_memory(text, injected)
     if stripped is None:
         return None
     trimmed_block = {**block, "text": stripped}
@@ -430,10 +421,10 @@ def strip_injected_memory(
     """Remove the memory-context block Headroom appended before recording a snapshot.
 
     With an :class:`InjectedMemory`, removes the memory only at the recorded
-    injection location (preserving later hook steering and rewritten prompt
-    anchors); it never guesses another block by text. A bare string falls back
-    to legacy target selection. Returns the input list unchanged when nothing
-    matches or the target is unaccounted for.
+    injection location when its anchor + suffix still match (preserving later
+    hook steering); it never guesses another block by text. A bare string
+    falls back to legacy target selection. Returns the input list unchanged
+    when nothing matches or the target is unaccounted for.
     """
     stripped, _ambiguous = _strip_injected_memory_outcome(messages, injected_memory_text)
     return stripped
