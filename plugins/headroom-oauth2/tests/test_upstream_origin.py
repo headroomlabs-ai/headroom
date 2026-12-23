@@ -241,13 +241,14 @@ def test_env_configured_upstream_is_trusted(monkeypatch: pytest.MonkeyPatch, env
     assert _headers(app)[b"authorization"] == b"Bearer ENV-TOKEN"
 
 
+@pytest.mark.parametrize("backend", ["litellm-openai", "openai"])
 def test_litellm_base_env_is_trusted_only_for_litellm_backends(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     monkeypatch.setenv("OPENAI_API_BASE", "https://litellm-gw.example/v1")
     app = _Recording()
     _run(
-        OAuth2Middleware(app, _Cached(), config=SimpleNamespace(backend="litellm-openai")),
+        OAuth2Middleware(app, _Cached(), config=SimpleNamespace(backend=backend)),
         _scope(
             path="/v1/responses",
             headers=[(b"x-headroom-base-url", b"https://litellm-gw.example/v1")],
@@ -394,11 +395,12 @@ def test_configured_client_routable_targets_still_get_the_bearer() -> None:
         assert _headers(app)[b"authorization"] == b"Bearer MINTED"
 
 
+@pytest.mark.parametrize("backend", ["openai", "litellm-openai"])
 def test_grok_chat_with_litellm_backend_uses_gateway_not_xai(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
-    config = SimpleNamespace(backend="litellm-openai")
+    config = SimpleNamespace(backend=backend)
     for path in ("/v1/chat/completions", "/v1/messages", "/p/proj/v1/chat/completions"):
         app = _Recording()
         _run(
@@ -428,6 +430,26 @@ def test_grok_chat_direct_http_rejects_unconfigured_xai() -> None:
             ),
         )
         assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+    # Anthropic backend stays direct HTTP: a configured gateway is the egress.
+    gateway = _Recording()
+    _run(
+        OAuth2Middleware(
+            gateway,
+            _Cached(),
+            config=SimpleNamespace(
+                backend="anthropic", openai_api_url="https://gateway.example/v1"
+            ),
+        ),
+        _scope(
+            path="/v1/chat/completions",
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(gateway)[b"authorization"] == b"Bearer MINTED"
 
 
 @pytest.mark.parametrize("source", ["config", "env"])
@@ -544,6 +566,57 @@ def test_plugin_imports_without_new_core_parse_origin() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "ok"
+
+
+def test_antigravity_cloudcode_passthrough_requires_explicit_sandbox_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = "/v1internal:generateContent"
+    headers = [
+        (b"user-agent", b"Antigravity/1.2.3"),
+        (b"authorization", b"Bearer CLIENT"),
+    ]
+    for config in (
+        UPSTREAM_CONFIG,
+        SimpleNamespace(cloudcode_api_url="https://cloudcode-pa.googleapis.com"),
+        None,
+    ):
+        app = _Recording()
+        _run(OAuth2Middleware(app, _NeverMint(), config=config), _scope(path=path, headers=headers))
+        assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+    configured = _Recording()
+    _run(
+        OAuth2Middleware(
+            configured,
+            _Cached(),
+            config=SimpleNamespace(
+                cloudcode_api_url="https://daily-cloudcode-pa.sandbox.googleapis.com"
+            ),
+        ),
+        _scope(path=path),
+    )
+    assert _headers(configured)[b"authorization"] == b"Bearer MINTED"
+
+    monkeypatch.setenv(
+        "CLOUDCODE_TARGET_API_URL", "https://daily-cloudcode-pa.sandbox.googleapis.com"
+    )
+    env_configured = _Recording()
+    _run(
+        OAuth2Middleware(env_configured, _Cached(), config=None),
+        _scope(
+            path="/v1/v1internal:generateContent", headers=[(b"user-agent", b"antigravity/2.0")]
+        ),
+    )
+    assert _headers(env_configured)[b"authorization"] == b"Bearer MINTED"
+
+    # Non-Antigravity Cloud Code keeps existing behavior (configured/default target).
+    normal = _Recording()
+    _run(
+        OAuth2Middleware(normal, _Cached(), config=UPSTREAM_CONFIG),
+        _scope(path=path, headers=[(b"user-agent", b"google-cloud-sdk/1.0")]),
+    )
+    assert _headers(normal)[b"authorization"] == b"Bearer MINTED"
 
 
 # --- end to end through the real proxy app -------------------------------------

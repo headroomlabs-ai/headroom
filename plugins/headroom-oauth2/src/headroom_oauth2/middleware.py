@@ -39,6 +39,11 @@ from headroom.copilot_auth import (
     is_copilot_completions_host,
     is_copilot_completions_path,
 )
+from headroom.providers.cloudcode import (
+    ANTIGRAVITY_DAILY_API_URL,
+    is_antigravity_user_agent,
+    normalize_cloudcode_passthrough_path,
+)
 from headroom.providers.codex.endpoints import CHATGPT_BACKEND_API_URL
 from headroom.providers.codex.runtime import DEFAULT_API_URL as DEFAULT_OPENAI_API_URL
 from headroom.providers.codex.runtime import resolve_codex_routing
@@ -145,9 +150,22 @@ _DEFAULT_UPSTREAM_URLS: tuple[str, ...] = (
 )
 
 
+def _backend_provider(config: object | None) -> str:
+    """Map a configured backend name the way ``create_proxy_backend`` does."""
+    backend = str(getattr(config, "backend", "") or "").strip().lower()
+    if not backend or backend == "anthropic":
+        return ""
+    if backend == "anyllm" or backend.startswith("anyllm-"):
+        return "anyllm"
+    provider = backend.removeprefix("litellm-")
+    if provider in ("vertex", "google-vertex", "googlevertex"):
+        return "vertex_ai"
+    return provider
+
+
 def _uses_litellm_target_env(config: object | None) -> bool:
-    backend = str(getattr(config, "backend", "") or "").lower()
-    return backend.startswith(("litellm", "anyllm"))
+    # LiteLLM's OpenAI provider (bare "openai" or "litellm-openai") reads these.
+    return _backend_provider(config) in ("openai", "anyllm")
 
 
 def _configured_upstream_origins(
@@ -227,8 +245,7 @@ def _resolved_target(
 
 def _backend_handles_chat(config: object | None, path: str) -> bool:
     """True when a configured LiteLLM/any-LLM backend serves this chat route."""
-    backend = str(getattr(config, "backend", "") or "").lower()
-    if not backend.startswith(("litellm", "anyllm")):
+    if not _backend_provider(config):
         return False
     normalized = split_project_path(path or "/")[1].rstrip("/") or "/"
     return normalized in ("/v1/chat/completions", "/v1/messages")
@@ -260,6 +277,13 @@ def _destination_is_configured(
     if overrides:
         # Other handlers let the checked base URL win over provider-selecting headers.
         return True
+
+    # Cloud Code internal passthrough: Antigravity clients are sent to the daily
+    # sandbox host by cloudcode_passthrough_target, even without configuring it.
+    if normalize_cloudcode_passthrough_path(path) is not None:
+        if not is_antigravity_user_agent(headers.get("user-agent")):
+            return True  # non-Antigravity keeps its configured/default Cloud Code target
+        return _origin(ANTIGRAVITY_DAILY_API_URL, require_scheme=False) in explicit_origins
 
     # A configured LiteLLM/any-LLM backend owns the chat egress and ignores
     # direct-HTTP provider routing (e.g. Grok -> api.x.ai) on these routes.
