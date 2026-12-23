@@ -881,3 +881,36 @@ def test_strip_injected_memory_only_removes_the_appended_suffix() -> None:
             ],
         }
     ]
+
+
+def test_strip_injected_memory_targets_injected_block_not_earlier_cached_quote() -> None:
+    """A cached user block quoting memory text must not be the block stripped."""
+    from headroom.proxy.memory_scope import strip_injected_memory
+
+    injected = "PRIVATE_MEMORY_TEST"
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"client quote\n\n{injected}",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"type": "text", "text": f"question\n\n{injected}"},
+            ],
+        }
+    ]
+    assert strip_injected_memory(messages, injected) == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"client quote\n\n{injected}",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"type": "text", "text": "question"},
+            ],
+        }
+    ]

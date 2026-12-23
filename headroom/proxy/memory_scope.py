@@ -173,19 +173,48 @@ def _strip_memory_from_text(text: str, injected_text: str) -> str | None:
     return None
 
 
+def _injection_target_block_index(content: list[Any]) -> int | None:
+    """Index of the block memory injection mutates in an Anthropic/OpenAI message.
+
+    Anthropic appends to the first text block without ``cache_control`` (skipping
+    cached blocks); OpenAI appends to the first ``text``/``input_text`` block.
+    Mirroring that selection keeps stripping away from earlier user-authored
+    blocks that merely contain the same text.
+    """
+    has_cache_controlled = any(
+        isinstance(block, dict) and "cache_control" in block for block in content
+    )
+    for block_idx, block in enumerate(content):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("text", "input_text"):
+            continue
+        if has_cache_controlled and "cache_control" in block:
+            continue
+        return block_idx
+    # Defensive fallback for test doubles/blocks without an explicit type.
+    for block_idx, block in enumerate(content):
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            if has_cache_controlled and "cache_control" in block:
+                continue
+            return block_idx
+    return None
+
+
 def strip_injected_memory(
     messages: list[dict[str, Any]],
     injected_text: str | None,
 ) -> list[dict[str, Any]]:
     """Remove the memory-context block Headroom appended before recording a snapshot.
 
-    Injection appends ``"\\n\\n" + injected_text`` verbatim to a text block (or
-    string content) of the latest user turn. Matches the newline-separated
-    injected block anywhere in the message text rather than only as a trailing
-    suffix, so later pipeline-extension or turn-hook mutations (appended
-    steering text, trimmed surrounding whitespace) still leave the proxy block
-    removable while user-authored text is preserved. Returns the input list
-    unchanged when nothing matches.
+    Injection appends ``"\\n\\n" + injected_text`` verbatim to the first eligible
+    text block (or string content) of the latest user turn. Stripping targets
+    that same block only and matches the newline-separated injected block
+    anywhere within its text, so later pipeline-extension or turn-hook
+    mutations (appended steering text, trimmed surrounding whitespace) still
+    leave the proxy block removable without touching user-authored blocks that
+    happen to contain similar text. Returns the input list unchanged when
+    nothing matches.
     """
     if not injected_text or not messages:
         return messages
@@ -198,23 +227,26 @@ def strip_injected_memory(
             stripped = _strip_memory_from_text(content, injected_text)
             if stripped is not None:
                 return [*messages[:idx], {**message, "content": stripped}, *messages[idx + 1 :]]
+            return messages
         if isinstance(content, list):
-            for block_idx, block in enumerate(content):
-                if not isinstance(block, dict):
-                    continue
-                text = block.get("text")
-                if not isinstance(text, str):
-                    continue
-                stripped = _strip_memory_from_text(text, injected_text)
-                if stripped is not None:
-                    trimmed_block = {**block, "text": stripped}
-                    new_content = [
-                        *content[:block_idx],
-                        trimmed_block,
-                        *content[block_idx + 1 :],
-                    ]
-                    new_message = {**message, "content": new_content}
-                    return [*messages[:idx], new_message, *messages[idx + 1 :]]
+            block_idx = _injection_target_block_index(content)
+            if block_idx is None:
+                return messages
+            block = content[block_idx]
+            text = block.get("text")
+            if not isinstance(text, str):
+                return messages
+            stripped = _strip_memory_from_text(text, injected_text)
+            if stripped is None:
+                return messages
+            trimmed_block = {**block, "text": stripped}
+            new_content = [
+                *content[:block_idx],
+                trimmed_block,
+                *content[block_idx + 1 :],
+            ]
+            new_message = {**message, "content": new_content}
+            return [*messages[:idx], new_message, *messages[idx + 1 :]]
     return messages
 
 
