@@ -902,3 +902,36 @@ def test_refresh_refuses_when_trailing_assignments_cannot_keep_their_table(tmp_p
 
     assert result.status == RegisterStatus.FAILED
     assert config.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.windows_newline
+def test_enola_refresh_over_crlf_config_writes_lf_and_keeps_user_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from headroom import fsutil
+
+    fdopen = fsutil.os.fdopen
+    writes: list[dict] = []
+
+    def checked_fdopen(*args, **kwargs):  # type: ignore[no-untyped-def]
+        writes.append(kwargs)
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("newline") == ""
+        return fdopen(*args, **kwargs)
+
+    monkeypatch.setattr(fsutil.os, "fdopen", checked_fdopen)
+    registrar = _make_registrar(tmp_path)
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b'model = "o3"\r\n\r\n[mcp_servers.other]\r\ncommand = "other"\r\n')
+    spec = ServerSpec(name="enola", command="/bin/enola", args=("mcp",), env={"A": "1"})
+
+    assert registrar.register_server(spec).status is RegisterStatus.REGISTERED
+    assert registrar.register_server(spec).status is RegisterStatus.ALREADY
+    raw = config.read_bytes()
+    assert b"\r" not in raw
+    data = tomllib.loads(raw.decode())
+    assert data["model"] == "o3"
+    assert data["mcp_servers"]["other"]["command"] == "other"
+    assert data["mcp_servers"]["enola"]["command"] == "/bin/enola"
+    assert writes

@@ -706,3 +706,34 @@ def test_diff_specs_does_not_leak_extra_or_env_values() -> None:
     assert "keep" not in diff
     assert "headers" in diff
     assert "TOKEN" in diff
+
+
+@pytest.mark.windows_newline
+def test_enola_refresh_over_crlf_config_writes_lf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from headroom import fsutil
+
+    fdopen = fsutil.os.fdopen
+    writes: list[dict[str, Any]] = []
+
+    def checked_fdopen(*args: Any, **kwargs: Any) -> Any:
+        writes.append(kwargs)
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("newline") == ""
+        return fdopen(*args, **kwargs)
+
+    monkeypatch.setattr(fsutil.os, "fdopen", checked_fdopen)
+    registrar = _registrar(tmp_path)
+    path = tmp_path / "opencode.json"
+    path.write_bytes(b'{\r\n  "theme": "dark",\r\n  "mcp": {}\r\n}\r\n')
+    spec = ServerSpec(name="enola", command="/bin/enola", args=("mcp",))
+
+    assert registrar.register_server(spec).status is RegisterStatus.REGISTERED
+    assert registrar.register_server(spec).status is RegisterStatus.ALREADY
+    raw = path.read_bytes()
+    assert b"\r" not in raw
+    data = json.loads(raw)
+    assert data["theme"] == "dark"
+    assert data["mcp"]["enola"]["command"] == ["/bin/enola", "mcp"]
+    assert writes

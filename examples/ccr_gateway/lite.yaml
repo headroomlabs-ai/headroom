@@ -1,0 +1,11 @@
+model_list:
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_base: http://127.0.0.1:18861/echo
+      api_key: local-test
+litellm_settings:
+  callbacks: [lite_adapter.callback]
+  telemetry: false
+general_settings:
+  custom_auth: lite_adapter.authenticate

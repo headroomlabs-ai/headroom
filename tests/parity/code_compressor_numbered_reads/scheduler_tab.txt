@@ -1,0 +1,31 @@
+1	import heapq
+2	import time
+3	
+4	
+5	class Scheduler:
+6	    """Run callbacks at or after their due time."""
+7	
+8	    def __init__(self, clock=time.monotonic):
+9	        self._clock = clock
+10	        self._queue = []
+11	        self._counter = 0
+12	
+13	    def schedule(self, delay, callback, *args):
+14	        due = self._clock() + delay
+15	        self._counter += 1
+16	        heapq.heappush(self._queue, (due, self._counter, callback, args))
+17	        return self._counter
+18	
+19	    def run_pending(self):
+20	        ran = 0
+21	        now = self._clock()
+22	        while self._queue and self._queue[0][0] <= now:
+23	            _, _, callback, args = heapq.heappop(self._queue)
+24	            callback(*args)
+25	            ran += 1
+26	        return ran
+27	
+28	    def next_due(self):
+29	        if not self._queue:
+30	            return None
+31	        return max(0.0, self._queue[0][0] - self._clock())
