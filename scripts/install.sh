@@ -548,8 +548,9 @@ remove_persistent_container() {
     return 0
   fi
   # Trust "already gone" only when the daemon answers and does not list it.
+  # Match the whole line in Bash: a `grep` that errors would look like "gone".
   if names="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" &&
-    ! grep -Fxq "${container_name}" <<<"${names}"; then
+    [[ $'\n'"${names}"$'\n' != *$'\n'"${container_name}"$'\n'* ]]; then
     return 0
   fi
   die "Could not remove container '${container_name}' for profile '${profile}'; the profile was left in place. Check that Docker is running and that you may use it, then run the same command again. Docker reported: ${output:-no output}"

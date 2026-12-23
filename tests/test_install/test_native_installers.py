@@ -394,6 +394,44 @@ def _exercise_persistent_removal_failures(
         env.pop("FAKE_DOCKER_EXTRA_NAMES", None)
 
 
+def _exercise_failed_name_lookup(
+    wrapper_command: list[str], env: dict[str, str], home: Path, shim_dir: Path
+) -> None:
+    """A name lookup that errors must not be read as "the container is gone"."""
+    profile_root = home / ".headroom" / "deploy" / "broken"
+    _run(
+        [*wrapper_command, "install", "apply", "--profile", "broken", "--port", str(_free_port())],
+        env=env,
+    )
+    shim_dir.mkdir()
+    grep_shim = shim_dir / "grep"
+    grep_shim.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+    grep_shim.chmod(0o755)
+    failing_env = {
+        **env,
+        "PATH": f"{shim_dir}{os.pathsep}{env['PATH']}",
+        "FAKE_DOCKER_FAIL": "rm",
+        "FAKE_DOCKER_EXTRA_NAMES": "alpha,headroom-broken,zulu",
+    }
+
+    results = {
+        action: _run(
+            [*wrapper_command, "install", action, "--profile", "broken"],
+            env=failing_env,
+            check=False,
+        )
+        for action in ("stop", "remove")
+    }
+
+    assert {action: r.returncode != 0 for action, r in results.items()} == {
+        "stop": True,
+        "remove": True,
+    }
+    for action, result in results.items():
+        assert "Could not remove container 'headroom-broken'" in result.stderr, action
+    assert (profile_root / "docker-native.env").is_file()
+
+
 def _run(
     command: list[str],
     *,
@@ -730,6 +768,7 @@ def test_bash_persistent_removal_reports_docker_failures(tmp_path: Path) -> None
         _run(["bash", str(REPO_ROOT / "scripts" / "install.sh")], env=env, cwd=REPO_ROOT)
         wrapper = home / ".local" / "bin" / "headroom"
         _exercise_persistent_removal_failures([str(wrapper)], env, home)
+        _exercise_failed_name_lookup([str(wrapper)], env, home, tmp_path / "grep-shim")
     finally:
         _cleanup_fake_docker(env)
 
