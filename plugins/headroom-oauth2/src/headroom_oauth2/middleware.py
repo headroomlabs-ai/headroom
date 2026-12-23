@@ -267,9 +267,15 @@ def _registered_backend_chat_paths() -> frozenset[str]:
     return frozenset(paths)
 
 
-def _backend_handles_chat(config: object | None, method: str, path: str) -> bool:
-    """True when a configured LiteLLM/any-LLM backend serves this chat route."""
-    if not _backend_provider(config):
+def _backend_handles_chat(
+    config: object | None,
+    method: str,
+    path: str,
+    *,
+    backend_available: bool = True,
+) -> bool:
+    """True when an initialized LiteLLM/any-LLM backend serves this chat route."""
+    if not backend_available or not _backend_provider(config):
         return False
     # Only the registered POST routes reach the handlers; other methods and
     # unmatched paths fall through to the catch-all, which still honors
@@ -284,6 +290,8 @@ def _destination_is_configured(
     config: object | None,
     explicit_origins: frozenset[Origin],
     all_origins: frozenset[Origin],
+    *,
+    backend_available: bool = True,
 ) -> bool:
     """True when the request's resolved destination is a configured upstream."""
     headers = _header_map(scope)
@@ -313,9 +321,14 @@ def _destination_is_configured(
             return True  # non-Antigravity keeps its configured/default Cloud Code target
         return _origin(ANTIGRAVITY_DAILY_API_URL, require_scheme=False) in explicit_origins
 
-    # A configured LiteLLM/any-LLM backend owns the chat egress and ignores
+    # An initialized LiteLLM/any-LLM backend owns the chat egress and ignores
     # direct-HTTP provider routing (e.g. Grok -> api.x.ai) on these routes.
-    if _backend_handles_chat(config, str(scope.get("method") or ""), path):
+    if _backend_handles_chat(
+        config,
+        str(scope.get("method") or ""),
+        path,
+        backend_available=backend_available,
+    ):
         return True
 
     # Client-spoofable provider selectors: check the origin the route will dial.
@@ -386,10 +399,17 @@ def is_local_route(path: str) -> bool:
 class OAuth2Middleware:
     """ASGI middleware that replaces the request Authorization with a minted bearer."""
 
-    def __init__(self, app: Any, provider: Any, config: Any = None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        provider: Any,
+        config: Any = None,
+        backend_available: bool = True,
+    ) -> None:
         self.app = app
         self.provider = provider
         self.config = config
+        self.backend_available = bool(backend_available)
         self.explicit_origins, self.upstream_origins = _configured_upstream_origins(config)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -400,7 +420,11 @@ class OAuth2Middleware:
             await self.app(scope, receive, send)
             return
         if not _destination_is_configured(
-            scope, self.config, self.explicit_origins, self.upstream_origins
+            scope,
+            self.config,
+            self.explicit_origins,
+            self.upstream_origins,
+            backend_available=self.backend_available,
         ):
             log.debug(
                 "oauth2: withholding bearer; request destination is not a configured upstream"

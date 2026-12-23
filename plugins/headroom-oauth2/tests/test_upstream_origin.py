@@ -471,6 +471,31 @@ def test_grok_non_post_chat_path_falls_through_and_withholds(
     assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
 
 
+@pytest.mark.parametrize("backend", ["openai", "litellm-openai"])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_uninitialized_backend_chat_route_falls_through_and_withholds(
+    monkeypatch: pytest.MonkeyPatch, backend: str, path: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    app = _Recording()
+    _run(
+        OAuth2Middleware(
+            app,
+            _NeverMint(),
+            config=SimpleNamespace(backend=backend),
+            backend_available=False,
+        ),
+        _scope(
+            path=path,
+            headers=[
+                (b"x-xai-token-auth", b"xai-grok-cli"),
+                (b"authorization", b"Bearer CLIENT"),
+            ],
+        ),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
 def test_grok_non_post_chat_path_allows_explicit_selector_target() -> None:
     app = _Recording()
     _run(
@@ -889,6 +914,35 @@ def test_proxy_withholds_bearer_on_trailing_slash_chat_routes(
     for sent in transport.headers:
         assert "MINTED-BEARER" not in sent.get("authorization", "")
         assert sent.get("authorization") == "Bearer CLIENT"
+
+
+def test_proxy_withholds_bearer_when_configured_backend_failed_to_initialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = pytest.importorskip("headroom.proxy.server")
+    monkeypatch.setattr(server, "create_proxy_backend", lambda **kwargs: None)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    idp, client, transport = _app_with_oauth2(
+        monkeypatch,
+        config_overrides={"backend": "openai", "openai_api_url": "https://api.openai.com/v1"},
+    )
+    try:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={
+                "authorization": "Bearer CLIENT",
+                "x-xai-token-auth": "xai-grok-cli",
+            },
+            json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert response.status_code == 200, response.text
+    finally:
+        idp.shutdown()
+
+    assert len(transport.urls) == 1
+    sent = transport.headers[0]
+    assert "MINTED-BEARER" not in sent.get("authorization", "")
+    assert sent.get("authorization") == "Bearer CLIENT"
 
 
 def test_static_headers_install_on_litellm_and_never_follow_a_chosen_base_url(
