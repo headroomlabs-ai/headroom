@@ -4479,7 +4479,9 @@ def inject_tool_search_deferral(
     deferred = 0
     dropped_cache_control = False
     dropped_marker: dict[str, Any] | None = None
-    last_resident_real: dict[str, Any] | None = None
+    # Index into ``out``, not the tool itself: relocating the breakpoint replaces
+    # that slot with a copy and never writes onto the caller's dict (#4172).
+    last_resident_real_idx: int | None = None
     resident_has_cache_control = False
 
     # Clients disagree on casing and leading namespace markers for the same tool:
@@ -4498,7 +4500,7 @@ def inject_tool_search_deferral(
             # tools stay resident and unchanged.
             out.append(tool)
             if isinstance(tool, dict) and not tool.get("type"):
-                last_resident_real = tool
+                last_resident_real_idx = len(out) - 1
                 resident_has_cache_control = resident_has_cache_control or bool(
                     tool.get("cache_control")
                 )
@@ -4520,10 +4522,17 @@ def inject_tool_search_deferral(
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
-    if dropped_cache_control and not resident_has_cache_control and last_resident_real is not None:
-        last_resident_real["cache_control"] = (
+    # The marker goes on a shallow copy so the caller's ``tools`` stay unchanged.
+    if (
+        dropped_cache_control
+        and not resident_has_cache_control
+        and last_resident_real_idx is not None
+    ):
+        anchored = dict(out[last_resident_real_idx])
+        anchored["cache_control"] = (
             dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
         )
+        out[last_resident_real_idx] = anchored
     return out
 
 
