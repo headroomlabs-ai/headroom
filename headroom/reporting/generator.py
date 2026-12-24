@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +11,13 @@ from ..utils import format_cost
 
 if TYPE_CHECKING:
     pass
+
+
+def _utc_bound(dt: datetime | None) -> datetime | None:
+    """Normalize a filter bound to the naive UTC used by stored timestamps."""
+    if dt is not None and dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _get_jinja2_template(template_str: str):
@@ -410,6 +417,10 @@ def _build_waste_histogram(
         "history_bloat": 0,
     }
 
+    # Stored timestamps are naive UTC; compare against bounds in the same form.
+    start_time = _utc_bound(start_time)
+    end_time = _utc_bound(end_time)
+
     for metrics in storage.iter_all():
         if start_time and metrics.timestamp < start_time:
             continue
@@ -471,6 +482,10 @@ def _get_top_waste_requests(
 ) -> list[dict[str, Any]]:
     """Get top requests by waste."""
     requests: list[dict[str, Any]] = []
+
+    # Stored timestamps are naive UTC; compare against bounds in the same form.
+    start_time = _utc_bound(start_time)
+    end_time = _utc_bound(end_time)
 
     for metrics in storage.iter_all():
         if start_time and metrics.timestamp < start_time:
