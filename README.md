@@ -16,7 +16,7 @@
 
 <p>
   <b><a href="https://docs.headroomlabs.ai/docs/quickstart">Quickstart</a></b> ·
-  <b><a href="#headroom-for-teams">Headroom for Teams</a></b> ·
+  <b><a href="https://www.headroomlabs.ai/#enterprise">Enterprise</a></b> ·
   <a href="#get-started-60-seconds">Install</a> ·
   <a href="#proof-measured-token-savings">Proof</a> ·
   <a href="#agent-compatibility">Agents</a> ·
@@ -24,6 +24,9 @@
   <a href="https://discord.gg/yRmaUNpsPJ">Discord</a> ·
   <a href="https://github.com/headroomlabs-ai/headroom/blob/main/llms.txt">llms.txt</a>
 </p>
+
+<p><b>Running Headroom across a team?</b> Headroom Enterprise adds on-prem deployment,
+deep attribution and bigger savings. <a href="https://www.headroomlabs.ai/#enterprise">Talk to us →</a></p>
 
 <sub><b>AI agents / LLMs:</b> read <a href="https://github.com/headroomlabs-ai/headroom/blob/main/llms.txt"><code>/llms.txt</code></a> here, or fetch
 <a href="https://docs.headroomlabs.ai/llms.txt">the live index</a> ·
@@ -75,7 +78,7 @@ Zero code changes. [Agent compatibility](#agent-compatibility) ·
 [Proxy](https://docs.headroomlabs.ai/docs/proxy)
 
 <p align="center">
-  <a href="https://headroomlabs.ai"><img src="https://raw.githubusercontent.com/headroomlabs-ai/headroom/main/.github/assets/enterprise-perk.svg" alt="Headroom Enterprise for teams. Talk to us: hello@headroomlabs.ai." width="880"></a>
+  <a href="https://www.headroomlabs.ai/#enterprise"><img src="https://raw.githubusercontent.com/headroomlabs-ai/headroom/main/.github/assets/enterprise-perk.svg" alt="Headroom Enterprise for teams. Talk to us: hello@headroomlabs.ai." width="880"></a>
 </p>
 
 <div align="center">
@@ -694,7 +697,7 @@ building bigger savings for teams and enterprises in Headroom Enterprise, which 
 - And many more features
 
 If you're a team or an enterprise, **talk to us**:
-[hello@headroomlabs.ai](mailto:hello@headroomlabs.ai) · [headroomlabs.ai](https://headroomlabs.ai)
+[hello@headroomlabs.ai](mailto:hello@headroomlabs.ai) · [headroomlabs.ai](https://www.headroomlabs.ai/#enterprise)
 
 Everything in this repo stays open source under Apache 2.0.
 
