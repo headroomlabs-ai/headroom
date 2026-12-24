@@ -588,6 +588,41 @@ def test_builtin_log_name_does_not_import_external_entry_point_log(
     ]
 
 
+def test_entrypoint_wildcard_is_rejected_while_plain_wildcard_still_loads_all(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """entrypoint:* must not act as the all-plugins wildcard (Devin)."""
+    loads: list[str] = []
+    inits: list[str] = []
+    _patch_compressor_entries(
+        monkeypatch,
+        [
+            _FakeCompressorEntry("acme_logs", "compact", loads, inits),
+            _FakeCompressorEntry("compact", "other_logs", loads, inits),
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        rejected_router = ContentRouter(_router_config_for_selection({"entrypoint:*"}))
+
+    assert loads == []
+    assert inits == []
+    assert rejected_router._active_external_compressors == []
+    assert "entrypoint:*" in caplog.text
+    assert "'*' is the wildcard" in caplog.text
+    assert "requires a concrete entry-point name" in caplog.text
+
+    plain_config = _router_config_for_selection({"*"})
+    plain_router = ContentRouter(plain_config)
+    assert loads == ["acme_logs", "compact"]
+    assert inits == ["compact", "other_logs"]
+    assert all(_enable_flags(plain_config).values())
+    assert [c.descriptor.name for c in plain_router._active_external_compressors] == [
+        "compact",
+        "other_logs",
+    ]
+
+
 def test_router_construction_is_unchanged_by_default_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

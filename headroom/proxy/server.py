@@ -1246,7 +1246,9 @@ def _external_compressor_selection(compressors: set[str] | None) -> list[str] | 
     built-ins are legacy descriptor-name selections: they are rejected with a
     migration warning listing the available entry points and never passed to
     discovery, because a descriptor name is only known after loading and could
-    otherwise load an unrelated plugin whose entry-point name collides. The
+    otherwise load an unrelated plugin whose entry-point name collides.
+    ``entrypoint:*`` is rejected too: the bare ``"*"`` token is the wildcard on
+    its own, while ``entrypoint:`` requires a concrete entry-point name. The
     returned names are raw entry-point names for
     ``ContentRouterConfig.active_external_compressors``.
 
@@ -1263,17 +1265,30 @@ def _external_compressor_selection(compressors: set[str] | None) -> list[str] | 
         return None
     external: set[str] = set()
     rejected: set[str] = set()
+    prefixed_wildcard = False
     for token in selected:
         if token == "*":
             continue
         if token.startswith(EXTERNAL_COMPRESSOR_PREFIX):
             entry_name = token[len(EXTERNAL_COMPRESSOR_PREFIX) :].strip()
-            if entry_name:
+            if entry_name == "*":
+                prefixed_wildcard = True
+            elif entry_name:
                 external.add(entry_name)
             else:
                 rejected.add(token)
         elif token not in BUILTIN_COMPRESSOR_FLAGS:
             rejected.add(token)
+    if prefixed_wildcard:
+        logger.warning(
+            "compressor selection %s is ignored: '*' is the wildcard selector on "
+            "its own; %s<entry-point-name> requires a concrete entry-point name "
+            "(use '*' to enable every compressor, or %s<entry-point-name> for one "
+            "plugin).",
+            f"{EXTERNAL_COMPRESSOR_PREFIX}*",
+            EXTERNAL_COMPRESSOR_PREFIX,
+            EXTERNAL_COMPRESSOR_PREFIX,
+        )
     if rejected:
         from headroom.transforms.compressor_registry import CompressorRegistry
 

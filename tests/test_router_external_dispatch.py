@@ -377,6 +377,7 @@ def test_default_config_has_no_external_selection():
         ({"smart_crusher", "kompress"}, None),
         ({"my_ext"}, None),  # legacy bare external name → rejected, not loaded
         ({"entrypoint:"}, None),  # empty entry-point name → rejected
+        ({"entrypoint:*"}, None),  # wildcard needs a concrete entry-point name
         ({"entrypoint:my_ext"}, ["my_ext"]),
         ({"kompress", "entrypoint:my_ext"}, ["my_ext"]),
         ({"entrypoint:b_ext", "entrypoint:a_ext"}, ["a_ext", "b_ext"]),  # sorted
