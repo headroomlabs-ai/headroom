@@ -14,6 +14,8 @@ Tests covering:
 import json
 import time
 
+import pytest
+
 from headroom.config import ReadLifecycleConfig
 from headroom.transforms.read_lifecycle import (
     ReadLifecycleManager,
@@ -93,7 +95,7 @@ def make_openai_tool_result(tool_call_id: str, content: str) -> dict:
     }
 
 
-def make_anthropic_read(tool_call_id: str, file_path: str) -> dict:
+def make_anthropic_read(tool_call_id: str, file_path: str, **extra_args: object) -> dict:
     """Create an Anthropic-format assistant message with a Read tool call."""
     return {
         "role": "assistant",
@@ -102,7 +104,7 @@ def make_anthropic_read(tool_call_id: str, file_path: str) -> dict:
                 "type": "tool_use",
                 "id": tool_call_id,
                 "name": "Read",
-                "input": {"file_path": file_path},
+                "input": {"file_path": file_path, **extra_args},
             }
         ],
     }
@@ -879,22 +881,37 @@ class TestSupersededRangeCoverage:
         for call_id in fresh_ids:
             assert by_id[call_id] == LARGE_CONTENT, call_id
 
-    def test_non_integer_offsets_are_treated_as_full_reads(self):
+    @pytest.mark.parametrize("pad", [0, 15], ids=["pairwise", "sweep"])
+    @pytest.mark.parametrize(
+        ("reread_kwargs", "result_text", "is_error"),
+        [
+            ({"offset": "invalid"}, REJECTED_EDIT, True),
+            ({"offset": "invalid"}, LARGE_CONTENT, False),
+            ({}, REJECTED_EDIT, True),
+        ],
+        ids=["invalid-bounds-rejected", "invalid-bounds-result", "full-reread-rejected"],
+    )
+    def test_invalid_or_rejected_reread_does_not_supersede_successful_read(
+        self, pad: int, reread_kwargs: dict, result_text: str, is_error: bool
+    ):
         messages = [
-            make_openai_read("r0", "/src/app.py", offset=10, limit=5),
-            make_openai_read("r1", "/src/app.py", offset="oops", limit="bad"),
+            make_anthropic_read(f"p{i}", "/src/app.py", offset=100 + i, limit=1) for i in range(pad)
         ]
-        for i in range(2, 17):
-            messages.append(make_openai_read(f"r{i}", "/src/app.py", offset=100 + i, limit=1))
+        messages.append(make_anthropic_read("r0", "/src/app.py", offset=10, limit=5))
+        messages.append(make_anthropic_tool_result("r0", LARGE_CONTENT))
+        messages.append(make_anthropic_read("r1", "/src/app.py", **reread_kwargs))
+        reread_result = make_anthropic_tool_result("r1", result_text)
+        reread_result["content"][0]["is_error"] = is_error
+        messages.append(reread_result)
 
         config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
         result = ReadLifecycleManager(config).apply(messages)
 
-        # r1's invalid range is ignored, making it a full read that supersedes
-        # r0; later partial reads cannot supersede that full read.
-        assert result.reads_total == 17
-        assert result.reads_superseded == 1
-        assert result.reads_fresh == 16
+        assert result.reads_total == pad + 2
+        assert result.reads_superseded == 0
+        assert result.reads_fresh == pad + 2
+        assert result.messages[pad + 1]["content"][0]["content"] == LARGE_CONTENT
+        assert result.messages[pad + 3]["content"][0]["content"] == result_text
 
 
 class TestReadLifecycleScaling:

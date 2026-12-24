@@ -27,7 +27,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from ..config import (
     _MUTATING_TOOL_NAMES,
@@ -38,12 +38,22 @@ from ..config import (
 logger = logging.getLogger(__name__)
 
 _PAIRWISE_READ_LIMIT = 16
-_ToolCallMetadata = tuple[str, str | None, int | None, int | None, int]
+_ToolCallMetadata = tuple[str, str | None, int | None, int | None, int, bool]
 
 
 def _optional_int(value: Any) -> int | None:
     """Return ``value`` only when it is a real integer (not a JSON bool)."""
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parse_read_bounds(args: dict[str, Any]) -> tuple[int | None, int | None, bool]:
+    """Extract Read offset/limit and whether any supplied bound was invalid."""
+    raw_offset = args.get("offset")
+    raw_limit = args.get("limit")
+    offset = _optional_int(raw_offset)
+    limit = _optional_int(raw_limit)
+    valid = (raw_offset is None or offset is not None) and (raw_limit is None or limit is not None)
+    return offset, limit, valid
 
 
 class ReadState(str, Enum):
@@ -66,6 +76,7 @@ class FileOperation:
     content_size: int = 0  # Size of tool_result content (for reads only)
     read_offset: int | None = None  # Line offset for partial reads
     read_limit: int | None = None  # Line limit for partial reads
+    read_invalid: bool = False  # Rejected/re-read with malformed bounds — covers nothing
 
 
 @dataclass
@@ -221,18 +232,20 @@ class ReadLifecycleManager:
                 file_path = None
                 offset = None
                 limit = None
+                bounds_valid = True
                 try:
                     args = json.loads(func.get("arguments", "{}"))
                 except (json.JSONDecodeError, TypeError):
                     args = None
                 if isinstance(args, dict):  # arguments may decode to a list/str/number
                     file_path = args.get("file_path") or args.get("path")
-                    offset = _optional_int(args.get("offset"))
-                    limit = _optional_int(args.get("limit"))
+                    offset, limit, bounds_valid = _parse_read_bounds(args)
                 # file_path is a dict key downstream; an unhashable value must not reach it.
                 if not isinstance(file_path, str):
                     file_path = None
-                self._record_tool_metadata(metadata, tc_id, name, file_path, offset, limit, msg_idx)
+                self._record_tool_metadata(
+                    metadata, tc_id, name, file_path, offset, limit, msg_idx, bounds_valid
+                )
 
             # Anthropic format: content blocks with type=tool_use
             content = msg.get("content", [])
@@ -250,13 +263,15 @@ class ReadLifecycleManager:
                 file_path = None
                 offset = None
                 limit = None
+                bounds_valid = True
                 if isinstance(inp, dict):
                     file_path = inp.get("file_path") or inp.get("path")
-                    offset = _optional_int(inp.get("offset"))
-                    limit = _optional_int(inp.get("limit"))
+                    offset, limit, bounds_valid = _parse_read_bounds(inp)
                 if not isinstance(file_path, str):
                     file_path = None
-                self._record_tool_metadata(metadata, tc_id, name, file_path, offset, limit, msg_idx)
+                self._record_tool_metadata(
+                    metadata, tc_id, name, file_path, offset, limit, msg_idx, bounds_valid
+                )
 
         return metadata
 
@@ -269,13 +284,14 @@ class ReadLifecycleManager:
         offset: int | None,
         limit: int | None,
         msg_idx: int,
+        bounds_valid: bool,
     ) -> None:
         # Duplicate ids keep the first-seen message index (matching the old
         # message scan) while the latest call's arguments still win.
         previous = metadata.get(tc_id)
         if previous is not None:
             msg_idx = previous[4]
-        metadata[tc_id] = (name, file_path, offset, limit, msg_idx)
+        metadata[tc_id] = (name, file_path, offset, limit, msg_idx, bounds_valid)
 
     def _build_file_operation_index(
         self,
@@ -288,8 +304,9 @@ class ReadLifecycleManager:
         """
         file_ops: dict[str, list[FileOperation]] = defaultdict(list)
         failed_ids = self._failed_tool_use_ids(messages)
+        errored_ids = self._errored_tool_use_ids(messages)
 
-        for tc_id, (name, file_path, offset, limit, msg_idx) in tool_metadata.items():
+        for tc_id, (name, file_path, offset, limit, msg_idx, bounds_valid) in tool_metadata.items():
             if not file_path:
                 continue
 
@@ -310,10 +327,39 @@ class ReadLifecycleManager:
                     operation=operation,
                     read_offset=offset if operation == "read" else None,
                     read_limit=limit if operation == "read" else None,
+                    read_invalid=(
+                        operation == "read"
+                        and (not bounds_valid or tc_id in errored_ids or tc_id in failed_ids)
+                    ),
                 )
             )
 
         return dict(file_ops)
+
+    @staticmethod
+    def _errored_tool_use_ids(messages: list[dict[str, Any]]) -> set[str]:
+        """Ids whose tool result is an error and therefore not Read coverage."""
+        errored: set[str] = set()
+        for msg in messages:
+            if msg.get("role") == "tool":
+                tool_call_id = msg.get("tool_call_id")
+                if isinstance(tool_call_id, str) and (
+                    msg.get("is_error") or _rejected_before_running(msg.get("content"))
+                ):
+                    errored.add(tool_call_id)
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                tool_use_id = block.get("tool_use_id")
+                if isinstance(tool_use_id, str) and (
+                    block.get("is_error") or _rejected_before_running(block.get("content"))
+                ):
+                    errored.add(tool_use_id)
+        return errored
 
     @staticmethod
     def _failed_tool_use_ids(messages: list[dict[str, Any]]) -> set[str]:
@@ -343,14 +389,20 @@ class ReadLifecycleManager:
         return failed
 
     @staticmethod
-    def _read_bounds(read: FileOperation) -> tuple[int, int] | None:
-        """Return (start, end) bounds for a partial read; None for a full read."""
-        offset = _optional_int(read.read_offset)
-        limit = _optional_int(read.read_limit)
-        if offset is None and limit is None:
+    def _read_bounds(read: FileOperation) -> tuple[int, int] | Literal["invalid"] | None:
+        """Return partial bounds, None for a full read, or "invalid" for bad bounds."""
+        if read.read_invalid:
+            return "invalid"
+        raw_offset = read.read_offset
+        raw_limit = read.read_limit
+        if (raw_offset is not None and _optional_int(raw_offset) is None) or (
+            raw_limit is not None and _optional_int(raw_limit) is None
+        ):
+            return "invalid"
+        if raw_offset is None and raw_limit is None:
             return None
-        start = offset or 0
-        return start, start + (limit or 2000)
+        start = raw_offset or 0
+        return start, start + (raw_limit or 2000)
 
     @staticmethod
     def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
@@ -358,11 +410,14 @@ class ReadLifecycleManager:
 
         A full-file read (no offset/limit) covers everything.
         A partial read only covers another partial if its range is a superset.
+        Rejected or malformed reads cover nothing.
         """
         later_bounds = ReadLifecycleManager._read_bounds(later)
+        earlier_bounds = ReadLifecycleManager._read_bounds(earlier)
+        if later_bounds == "invalid" or earlier_bounds == "invalid":
+            return False
         if later_bounds is None:
             return True
-        earlier_bounds = ReadLifecycleManager._read_bounds(earlier)
         if earlier_bounds is None:
             return False
         return later_bounds[0] <= earlier_bounds[0] and later_bounds[1] >= earlier_bounds[1]
@@ -384,7 +439,7 @@ class ReadLifecycleManager:
         bounds = [self._read_bounds(read) for read in reads]
         flags = [False] * len(reads)
 
-        partial_starts = sorted({b[0] for b in bounds if b is not None})
+        partial_starts = sorted({b[0] for b in bounds if isinstance(b, tuple)})
         start_index = {start: idx + 1 for idx, start in enumerate(partial_starts)}
         tree: list[int | None] = [None] * (len(partial_starts) + 1)
 
@@ -422,7 +477,9 @@ class ReadLifecycleManager:
 
             for i in group:
                 read_bounds = bounds[i]
-                if read_bounds is None:
+                if read_bounds == "invalid":
+                    flags[i] = False
+                elif read_bounds is None:
                     flags[i] = later_full
                 elif later_full:
                     flags[i] = True
@@ -432,6 +489,8 @@ class ReadLifecycleManager:
 
             for i in group:
                 read_bounds = bounds[i]
+                if read_bounds == "invalid":
+                    continue
                 if read_bounds is None:
                     later_full = True
                 else:
