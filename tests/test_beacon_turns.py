@@ -705,7 +705,7 @@ def test_a_long_stream_completing_last_does_not_replace_what_the_newer_refresh_w
         _fold(10_420.0, model="new", **same),
     )
 
-    assert stats.cold[T.COLD_EVENTS.index("model_switch")] == 1, "only A switched"
+    assert stats.cold == [1, 2, 0, 0, 0, 0, 0], "A arrived before B refreshed: it switched nothing"
     assert sum(stats.gap_ratio[2]) == 1
 
 
@@ -718,11 +718,12 @@ def test_a_long_stream_completing_last_after_a_dropped_capture_is_not_an_early_e
         _fold(10_000.0, **same),
         _skip(10_320.0),
         _fold(10_400.0, {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}, **same),
-        _fold(10_420.0, **same),
     )
+    misses, early = sum(stats.gap_ratio[1]), list(stats.gap_ratio[2])
+    _fold(10_420.0, **same)(stats)
 
-    assert sum(stats.gap_ratio[1]) == 2, "A's and C's misses are still counted"
-    assert stats.gap_ratio[2] == [0] * 6, "but neither as early"
+    assert sum(stats.gap_ratio[1]) == misses + 1, "C's miss is still counted"
+    assert stats.gap_ratio[2] == early, "but not as early"
 
 
 @pytest.mark.parametrize("a_completes", [10_020.0, 10_400.0])
@@ -901,3 +902,94 @@ def test_the_next_turn_does_not_depend_on_the_order_turns_completed_in(scenario)
         expected = (1, 0) if is_rewrite else (0, 1)
         for order in itertools.permutations(range(len(turns))):
             assert _next_turn_after(turns, order, history) == expected, (history, order)
+
+
+def _overlapping_pair(a_completes):
+    """A arrives at 10000 and B, of the same conversation and segment, at
+    10400; each refreshes the cache 10 s after it arrived and reads nothing.
+    Folded in completion order."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1}
+    a = _fold(
+        a_completes,
+        {"total_latency_ms": (a_completes - 10_000.0) * 1000, "ttfb_ms": 10_000.0},
+        **same,
+    )
+    b = _fold(10_420.0, {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}, **same)
+    return same, _sequence(*([a, b] if a_completes < 10_420.0 else [b, a]))
+
+
+def test_overlapping_turns_completing_in_order_time_the_later_from_the_earlier():
+    _, stats = _overlapping_pair(a_completes=10_020.0)
+
+    assert stats.gap_ratio[1] == [0, 0, 0, 0, 1, 0], "390 s over a 300 s lifetime: expired"
+    assert stats.gap_ratio[2] == [0] * 6
+    assert stats.shared_misses[T.bucket(T.TURN_GAP_EDGES_S, 390.0)] == 1
+    assert sum(stats.gap_misses) == sum(stats.shared_misses) == 1, "A has nothing before it"
+
+
+def test_a_turn_is_never_timed_from_a_refresh_after_it_arrived():
+    """A, the first request, completes after B did: it cannot have used B's
+    refresh at 10410, so it has no gap. The next turn is still timed from it."""
+    same, stats = _overlapping_pair(a_completes=10_500.0)
+
+    assert sum(stats.gap_misses) == sum(stats.shared_misses) == 0
+    assert stats.gap_ratio == [[0] * 6, [0] * 6, [0] * 6]
+    assert stats.cold[T.COLD_EVENTS.index("first_turn")] == 2
+
+    _fold(10_510.0, **same)(stats)
+    in_60_to_120_s = T.TURN_GAP_EDGES_S.index(120.0)
+    assert stats.gap_misses[in_60_to_120_s] == 1, "100 s since B's refresh, the newest"
+    assert stats.shared_misses[in_60_to_120_s] == 1
+
+
+def test_an_overlapped_turn_is_timed_and_compared_with_the_newest_refresh_before_it():
+    """X refreshed at 10010 under model old. A (model old) arrives at 10100, B
+    (model new) at 10200 and completes first: A follows X, 90 s on, and
+    switched nothing."""
+    same = {"ttl": "5m", "system_digest": 1}
+    timing = {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}
+    stats = _sequence(
+        _fold(10_020.0, timing, model="old", **same),
+        _fold(10_220.0, timing, model="new", **same),
+        _fold(10_300.0, {"total_latency_ms": 200_000.0, "ttfb_ms": 10_000.0}, model="old", **same),
+    )
+
+    assert stats.gap_misses[T.TURN_GAP_EDGES_S.index(120.0)] == 1
+    assert stats.shared_misses[T.TURN_GAP_EDGES_S.index(120.0)] == 1
+    assert stats.cold[T.COLD_EVENTS.index("model_switch")] == 1, "only B switched"
+    assert sum(stats.gap_ratio[2]) == 1, "A's miss, unchanged and within the lifetime"
+
+
+def test_an_overlapped_turn_whose_history_was_since_replaced_is_not_called_a_rewrite():
+    """X carried (11, 22); B extended it, refreshed after A arrived and
+    completed first. What A grew from is no longer known: no rewrite, and no
+    early eviction either."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    timing = {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}
+    stats = _sequence(
+        _fold(10_020.0, timing, history=(11, 22), **same),
+        _fold(10_220.0, timing, history=(11, 22, 33, 44), **same),
+    )
+    before = (list(stats.cold), list(stats.gap_ratio[2]))
+    _fold(
+        10_300.0,
+        {"total_latency_ms": 200_000.0, "ttfb_ms": 10_000.0},
+        history=(11, 22, 55, 66),
+        **same,
+    )(stats)
+
+    assert stats.cold[1:] == before[0][1:], "no event is claimed"
+    assert stats.gap_ratio[2] == before[1]
+
+
+def test_a_turn_older_than_every_refresh_kept_has_no_gap_and_no_event():
+    """The refreshes kept are bounded. Past that, what came before a long
+    request is unknown, which is not to say nothing did."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1}
+    stats = _sequence(*(_fold(10_100.0 + index, **same) for index in range(T.MAX_REFRESHES + 1)))
+    before = (list(stats.cold), sum(stats.gap_misses), sum(stats.shared_misses))
+    _fold(10_200.0, {"total_latency_ms": 200_000.0, "ttfb_ms": 10_000.0}, **same)(stats)
+
+    assert stats.cold[1:] == before[0][1:]
+    assert (sum(stats.gap_misses), sum(stats.shared_misses)) == before[1:]
+    assert len(T._conversation("c").refreshes) == T.MAX_REFRESHES

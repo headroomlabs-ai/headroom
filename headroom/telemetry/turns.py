@@ -57,6 +57,7 @@ from __future__ import annotations
 import random
 import threading
 from array import array
+from bisect import bisect_right, insort
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -204,7 +205,7 @@ ROW_FIELDS = (
     "harness",  # e: HARNESSES
     "stop",  # e: STOP_REASONS
     "kind",  # e: TURN_KINDS
-    "gap",  # 0 first turn of the conversation, else 1 + index into TURN_GAP_EDGES_S
+    "gap",  # 0 no earlier turn known, else 1 + index into TURN_GAP_EDGES_S
     "miss",  # e: CACHE_MISS_REASONS
     "uncached",  # b: provider-reported uncached input tokens
     "cache_read",  # b
@@ -286,6 +287,9 @@ MAX_CONVERSATIONS = 256
 MAX_MARKERS = 512
 MAX_COUNTED_RETRIEVALS = 64
 MAX_SEGMENTS = 512
+# Cache refreshes remembered per conversation and per segment. More than one,
+# because a request that others overtook is timed from the one before it.
+MAX_REFRESHES = 32
 # Histories remembered per conversation key.
 MAX_BRANCHES = 8
 
@@ -406,25 +410,31 @@ class TurnObservation:
     tools_digest: int = 0
 
 
-@dataclass
-class _Conversation:
-    turn: int = 0
-    # When the provider last processed a request of this conversation, which
-    # is when it refreshed the cache: the request's arrival plus its time to
-    # first byte, not its completion. 0 until one has been.
-    last_seen: float = 0.0
-    # marker hash -> (turn that emitted it, FOLD_CLASSES index), oldest first
-    markers: dict[str, tuple[int, int]] = field(default_factory=dict)
-    # (assistant position, marker hash) of retrievals already counted, so a
-    # request the client sends twice does not count its retrieval twice.
-    counted: dict[tuple[int, str], None] = field(default_factory=dict)
-    # What the last turn was sent with, to tell what changed. `described` is
-    # False when that turn was skipped and so nothing about it is known.
+@dataclass(frozen=True)
+class _Refresh:
+    """One time the provider processed a request, and so refreshed its cache:
+    the request's arrival plus its time to first byte, not its completion."""
+
+    at: float
+    # What the request was sent with, to tell what the next one changed.
+    # `described` is False for a skipped turn, of which nothing is known.
     described: bool = False
     model: str = ""
     endpoint: str = ""
     system_digest: int = 0
     tools_digest: int = 0
+
+
+@dataclass
+class _Conversation:
+    turn: int = 0
+    # Oldest first, the newest MAX_REFRESHES of them.
+    refreshes: list[_Refresh] = field(default_factory=list)
+    # marker hash -> (turn that emitted it, FOLD_CLASSES index), oldest first
+    markers: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # (assistant position, marker hash) of retrievals already counted, so a
+    # request the client sends twice does not count its retrieval twice.
+    counted: dict[tuple[int, str], None] = field(default_factory=dict)
     # (cache refresh time, history digests) of each recent turn, oldest
     # refresh first. More than one, because conversations that open with the
     # same prompt (parallel subagents) share a key and each has its own
@@ -435,10 +445,10 @@ class _Conversation:
 
 # Conversation key -> state, least recently used first.
 _conversations: dict[str, _Conversation] = {}
-# (endpoint, tenant, model, system digest, tools digest) -> when a request
-# last carried that segment, in any conversation. Least recently used first.
-# In memory only.
-_segments: dict[tuple[str, str, str, int, int], float] = {}
+# (endpoint, tenant, model, system digest, tools digest) -> when requests
+# last carried that segment, in any conversation: the newest MAX_REFRESHES
+# times, oldest first. Least recently used segment first. In memory only.
+_segments: dict[tuple[str, str, str, int, int], list[float]] = {}
 _conversations_lock = threading.Lock()
 
 
@@ -449,8 +459,21 @@ def reset_conversations() -> None:
         _segments.clear()
 
 
+def _remember_refresh(state: _Conversation, refresh: _Refresh) -> None:
+    """Outcomes arrive in completion order, not refresh order: sort them in."""
+    insort(state.refreshes, refresh, key=lambda kept: kept.at)
+    del state.refreshes[:-MAX_REFRESHES]
+
+
+def _refresh_before(state: _Conversation, arrived: float) -> _Refresh | None:
+    """The newest refresh a request that arrived then could have used."""
+    count = bisect_right(state.refreshes, arrived, key=lambda kept: kept.at)
+    return state.refreshes[count - 1] if count else None
+
+
 def _touch_segment(observation: TurnObservation, arrived: float, refreshed: float) -> float | None:
-    """Seconds this turn's segment sat idle before it, or None when unseen.
+    """Seconds this turn's segment sat idle before it, or None when no
+    refresh of it before this turn arrived is known.
 
     `arrived` is when the request reached the proxy and `refreshed` when the
     provider had processed it, which is what the next request is timed from.
@@ -469,31 +492,41 @@ def _touch_segment(observation: TurnObservation, arrived: float, refreshed: floa
         observation.tools_digest,
     )
     with _conversations_lock:
-        last = _segments.get(key)
-        # Outcomes arrive in completion order, not refresh order: keep the newest.
-        newest = refreshed if last is None else max(last, refreshed)
-        remember_bounded(_segments, key, newest, MAX_SEGMENTS)
-    return None if last is None else max(arrived - last, 0.0)
+        times = _segments.get(key, [])
+        count = bisect_right(times, arrived)
+        gap = arrived - times[count - 1] if count else None
+        # Outcomes arrive in completion order, not refresh order: sort it in.
+        insort(times, refreshed)
+        remember_bounded(_segments, key, times[-MAX_REFRESHES:], MAX_SEGMENTS)
+    return gap
 
 
-def _cold_event(state: _Conversation, observation: TurnObservation) -> str:
-    """Why this turn could not have found the conversation's cache warm."""
-    if not state.last_seen:
-        # Nothing of this conversation has reached the provider's cache yet.
-        return "first_turn"
-    if not state.described:
-        # The turn before was skipped: what it was sent with is not known, so
-        # nothing is known to have changed.
-        return "none"
-    if observation.endpoint != state.endpoint:
+def _cold_event(
+    state: _Conversation, observation: TurnObservation, arrived: float, previous: _Refresh | None
+) -> str | None:
+    """Why this turn could not have found the conversation's cache warm.
+
+    `previous` is the refresh it is compared with. None when what came before
+    it is not known, so nothing can be said to have changed or not to have.
+    """
+    if previous is None:
+        # Nothing of this conversation had reached the provider's cache yet,
+        # unless what had is no longer remembered.
+        return "first_turn" if len(state.refreshes) < MAX_REFRESHES else None
+    if not previous.described:
+        return None
+    if observation.endpoint != previous.endpoint:
         return "endpoint_changed"
-    if observation.model != state.model:
+    if observation.model != previous.model:
         return "model_switch"
-    if observation.tools_digest != state.tools_digest:
+    if observation.tools_digest != previous.tools_digest:
         return "tools_changed"
-    if observation.system_digest != state.system_digest:
+    if observation.system_digest != previous.system_digest:
         return "system_changed"
-    return "history_rewritten" if _history_rewritten(state, observation) else "none"
+    rewritten = _history_rewritten(state, observation, arrived)
+    if rewritten is None:
+        return None
+    return "history_rewritten" if rewritten else "none"
 
 
 def _history_tail(observation: TurnObservation) -> array[int]:
@@ -522,15 +555,21 @@ def _supersedes(newer: tuple[float, Sequence[int]], older: tuple[float, Sequence
     return newer[0] >= older[0] and _starts_with(newer[1], older[1])
 
 
-def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bool:
+def _history_rewritten(
+    state: _Conversation, observation: TurnObservation, arrived: float
+) -> bool | None:
     """The request starts with none of the histories recent turns carried.
 
     A request with no assistant turn opens a conversation rather than
-    continuing one, so it rewrites nothing.
+    continuing one, so it rewrites nothing. None when it cannot be told: a
+    history refreshed after this request arrived may have replaced the one it
+    continues.
     """
     if not observation.history or not state.tails or observation.assistant_index is None:
         return False  # nothing to compare, so not known to have changed
-    return not any(_extends(observation, tail) for _, tail in state.tails)
+    if any(_extends(observation, tail) for _, tail in state.tails):
+        return False
+    return None if state.tails[-1][0] > arrived else True
 
 
 def _remember_history(state: _Conversation, observation: TurnObservation, refreshed: float) -> None:
@@ -815,8 +854,7 @@ def skip_turn(
     state = _conversation(conversation)
     state.turn += 1
     if kind != TURN_KINDS[0] and kind not in _FAILED_KINDS:
-        state.described = False
-        state.last_seen = now
+        _remember_refresh(state, _Refresh(now))
 
 
 def fold_turn(
@@ -844,28 +882,30 @@ def fold_turn(
     took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
     waited = min(max(float(get("ttfb_ms", 0.0) or 0.0), 0.0) / 1000.0, took)
     arrived = now - took
-    gap = max(arrived - state.last_seen, 0.0) if state.last_seen else None
-    cold = _index(COLD_EVENTS, _cold_event(state, observation))
-    # Whether the turn before is known well enough to say nothing changed.
-    comparable = state.described
+    # Requests overlap and complete out of order: a turn is timed from, and
+    # compared with, what had reached the provider when it arrived, not what
+    # was folded last.
+    previous = _refresh_before(state, arrived)
+    gap = None if previous is None else arrived - previous.at
+    event = _cold_event(state, observation, arrived, previous)
+    cold = _index(COLD_EVENTS, event or "none")
     state.turn = turn
     # A request the provider refused or failed read and wrote no cache: it
     # leaves the clock and what the conversation was last sent with alone.
     shared = None
     if kind not in _FAILED_KINDS:
         shared = _touch_segment(observation, arrived, arrived + waited)
-        # Requests overlap and complete out of order: a long stream that
-        # finishes last may have refreshed the cache before one that did not,
-        # and then neither the clock nor what was sent is the newest, nor
-        # whether that is known.
-        if arrived + waited >= state.last_seen:
-            state.last_seen = arrived + waited
-            state.model, state.endpoint = observation.model, observation.endpoint
-            state.system_digest, state.tools_digest = (
-                observation.system_digest,
-                observation.tools_digest,
-            )
-            state.described = True
+        _remember_refresh(
+            state,
+            _Refresh(
+                arrived + waited,
+                described=True,
+                model=observation.model,
+                endpoint=observation.endpoint,
+                system_digest=observation.system_digest,
+                tools_digest=observation.tools_digest,
+            ),
+        )
         _remember_history(state, observation, arrived + waited)
 
     stats.n += 1
@@ -966,7 +1006,7 @@ def fold_turn(
         # proxy described, and the request's OWN lifetime not yet over.
         # Decided here and not from `cache_miss`, whose tracker times every
         # request against one configured lifetime.
-        if not hit and gap < lifetime and comparable and COLD_EVENTS[cold] == "none":
+        if not hit and gap < lifetime and event == "none":
             stats.gap_ratio[2][gap_ratio - 1] += 1
     expected = max(observation.expected_cached or 0, 0)
     read_ratio = 0
