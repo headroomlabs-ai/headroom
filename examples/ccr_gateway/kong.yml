@@ -1,0 +1,36 @@
+# Local DB-less integration test only. Replace all credentials before deployment.
+_format_version: "3.0"
+consumers:
+  - username: alice
+    keyauth_credentials:
+      - key: alice-demo
+  - username: bob
+    keyauth_credentials:
+      - key: bob-demo
+services:
+  - name: headroom
+    url: http://ccr-sidecar:8787
+    routes:
+      - name: read-original
+        paths: ["~/v1/ccr/[a-f0-9]{64}\\.(json|txt)$"]
+        methods: [GET]
+        strip_path: false
+      # Test stand-in for the private compression call from a gateway adapter.
+      - name: test-compress
+        paths: ["~/v1/compress$"]
+        methods: [POST]
+        strip_path: false
+    plugins:
+      - name: key-auth
+        config:
+          hide_credentials: true
+      - name: post-function
+        config:
+          access:
+            - |
+              local consumer = kong.client.get_consumer()
+              if not consumer then
+                return kong.response.exit(403)
+              end
+              kong.service.request.set_header("X-Headroom-User-Id", consumer.id)
+              kong.service.request.set_header("X-Headroom-Proxy-Token", "sidecar-demo")
