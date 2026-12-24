@@ -8,6 +8,7 @@ that split after a restart with zero session traffic.
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import urlsplit
 
 import pytest
@@ -183,4 +184,27 @@ def test_history_keeps_one_lifetime_total_and_retains_checkpoints() -> None:
             2
         )
 
+        browser.close()
+
+
+def test_history_keeps_utc_rollup_dates_west_of_utc() -> None:
+    history = _sample_history()
+    point = history["series"]["daily"][0]
+    history["series"]["weekly"] = [{**point, "timestamp": "2026-03-30T00:00:00Z"}]
+    history["series"]["monthly"] = [{**point, "timestamp": "2026-04-01T00:00:00Z"}]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(locale="en-US", timezone_id="America/Los_Angeles")
+        _install_dashboard_routes(page, _session_stats_no_cache(), _lifetime_cache_payload())
+        page.route("**/stats-history*", lambda route: route.fulfill(json=history))
+        page.goto("http://headroom.local/dashboard")
+        page.get_by_role("button", name="Historical", exact=True).click()
+
+        expect(page.get_by_text("Apr 2026", exact=True)).to_be_visible()
+        expect(page.get_by_text("Mar 30", exact=True)).to_be_visible()
+        expect(page.get_by_text("Apr 5", exact=True)).to_be_visible()
+        expect(page.get_by_text("Apr 1 to Apr 5", exact=True)).to_be_visible()
+        # Checkpoints are instants, so April 1 at midnight UTC is still March 31 in LA.
+        expect(page.get_by_text(re.compile(r"^Mar 31, 05:00\s*PM$"))).to_be_visible()
         browser.close()
