@@ -2150,13 +2150,19 @@ def ccr_retrieval_marker(
     as an item-structured payload that compression mangled. The source
     line span is reported so a reader can tell content was compressed
     away rather than absent (#2586).
+
+    Says the text above is lossy, not exact (#5387). Kompress drops words
+    inside lines, so a model that reads the shortened lines as the real
+    output quotes them as file content and then treats the retrieved
+    original as a contradiction. "Original intact" stays so the marker
+    does not read as data corruption (#3098).
     """
     source_lines = ccr_source.count("\n") + 1
     line_word = "line" if source_lines == 1 else "lines"
     return (
         f"\n[{n_words} words compressed to {compressed_count}"
         f" (from {source_lines} source {line_word})."
-        " Original content preserved."
+        " Lossy: words dropped, text above is not exact. Original intact."
         f" Retrieve more: hash={cache_key}]"
     )
 
