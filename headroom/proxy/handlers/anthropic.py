@@ -130,6 +130,57 @@ _LOCAL_OMLX_MODEL_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _live_ends(messages: list[dict[str, Any]]) -> dict[int, int]:
+    """Map each earlier user message to the last index of the request that sent it new.
+
+    A client sends a request whenever a user message is answered, so the
+    requests of a conversation end at each user message followed by an
+    assistant reply, and at the newest message. Each earlier user message was
+    new (part of the turn after the last assistant reply) in the request that
+    ends at the first such boundary at or after it. Messages new in this very
+    request are left out. Empty unless the newest message is the user's.
+    """
+    roles = [m.get("role") if isinstance(m, dict) else None for m in messages]
+    if not roles or roles[-1] != "user":
+        return {}
+    last = len(roles) - 1
+    ends = [i for i in range(last) if roles[i] == "user" and roles[i + 1] == "assistant"]
+    out: dict[int, int] = {}
+    j = 0
+    for i in range(last):
+        while j < len(ends) and ends[j] < i:
+            j += 1
+        if roles[i] == "user" and j < len(ends):
+            out[i] = ends[j]
+    return out
+
+
+def _marks_newest_message(messages: list[dict[str, Any]]) -> bool:
+    """True when the client put a ``cache_control`` marker on its newest message."""
+    if not messages or not isinstance(messages[-1], dict):
+        return False
+    last = messages[-1]
+    content = last.get("content")
+    return "cache_control" in last or (
+        isinstance(content, list)
+        and any(isinstance(b, dict) and "cache_control" in b for b in content)
+    )
+
+
+def _cache_usage_reported(usage: Any) -> bool:
+    """True when a response's ``usage`` carries both prompt-cache counters.
+
+    Both must be ints: a gateway that drops either, or sends it as null,
+    reports no cache activity it can vouch for (a lone
+    ``cache_read_input_tokens: 0`` has no write signal), which must not read
+    as a cold cache.
+    """
+    return isinstance(usage, dict) and all(
+        isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+    )
+
+
 def is_omlx_local_model(model: Any) -> bool:
     """Return True only when ``model`` explicitly targets local oMLX inference.
 
@@ -2304,6 +2355,70 @@ class AnthropicHandlerMixin:
             # policy is off (router ignores idle_seconds unless enabled) and near
             # 0 for back-to-back agent turns (cache still warm → no decay).
             idle_seconds = getattr(prefix_tracker, "_idle_seconds_at_fetch", 0.0)
+            # With no record of this lineage (a new conversation, or a lost
+            # record: a restart without HEADROOM_PREFIX_STATE_FILE, another
+            # proxy instance, an evicted tracker), each earlier user message is
+            # compressed as a proxy that held the record compressed it. That
+            # proxy saw the provider's cache usage. For a Claude model it saw
+            # none when the request carries no message breakpoint, since Claude
+            # reads and writes cache entries only at breakpoints (see
+            # messages_can_hit_prompt_cache): it priced P_alive = 0, the same as
+            # a lineage whose last response reported cache usage and cached
+            # nothing. Otherwise the provider confirmed each turn as it was
+            # forwarded while new, and the record replayed those bytes from then
+            # on. ``live_ends`` names the request each message was new in, so
+            # the router treats it as it did then (compression is deterministic):
+            # the newest message verbatim if it was a prompt or the client marked
+            # it, otherwise gated against what followed it in that request.
+            #
+            # No better than before: a restart without the state file after a
+            # turn that cached nothing, two instances taking turns from the
+            # first request with string content, and a cache-mode restart with
+            # list content. Worse: a cache the client built before any proxy
+            # saw the conversation, when each request sends two user messages
+            # (the first of each pair is gated as new against a cache that holds
+            # it verbatim). Also not covered: a provider that confirmed less
+            # than the whole turn.
+            #
+            # Text user messages reach the gate only when compress_user_messages
+            # resolves on, as under the default "coding" savings profile;
+            # HEADROOM_COMPRESS_USER_MESSAGES=0, or a ProxyConfig built with no
+            # profile, leaves them verbatim. Tool results reach it either way.
+            from headroom.cache.prefix_tracker import messages_can_hit_prompt_cache
+            from headroom.cache_economics import caches_only_at_breakpoints
+
+            _cache_known_cold = getattr(prefix_tracker, "cache_known_cold", None)
+            _cache_has_record = getattr(prefix_tracker, "cache_has_record", None)
+            _no_record = callable(_cache_has_record) and not _cache_has_record()
+            cache_cold = (callable(_cache_known_cold) and bool(_cache_known_cold())) or (
+                _no_record
+                and caches_only_at_breakpoints(model)
+                and not messages_can_hit_prompt_cache(
+                    original_client_messages, top_level_marker="cache_control" in body
+                )
+            )
+            from headroom.paths import retains_content
+
+            # Only the net-cost gate reads live_ends. HEADROOM_STATE=none keeps
+            # no forwarded snapshot, so in token mode a proxy holding the record
+            # recompresses every turn rather than replaying it: no arrival view.
+            live_ends = (
+                _live_ends(messages)
+                if _no_record
+                and not cache_cold
+                and os.environ.get("HEADROOM_NET_COST_POLICY") == "1"
+                and (retains_content() or is_cache_mode(self.config.mode))
+                else {}
+            )
+            # What the router kept verbatim in a turn's newest message: in cache
+            # mode, whose later turns take the stable-delta path, block content;
+            # otherwise text under the client's marker.
+            live_verbatim: str | None = None
+            if live_ends:
+                if is_cache_mode(self.config.mode):
+                    live_verbatim = "blocks"
+                elif _marks_newest_message(original_client_messages):
+                    live_verbatim = "text"
             if is_cache_mode(self.config.mode):
                 frozen_message_count = self._strict_previous_turn_frozen_count(
                     original_client_messages,
@@ -2543,7 +2658,10 @@ class AnthropicHandlerMixin:
                         # Recompute the frozen prefix from the request instead
                         # of replaying a stored copy (headroom.cache.prefix_replay).
                         # Runs inline: a background pass would send a tail one
-                        # way now and another way once it lands.
+                        # way now and another way once it lands. idle_seconds
+                        # and cache_cold stay out: they are this process's view
+                        # of the lineage, and every earlier tail must compress
+                        # to the same bytes on any replica, with or without it.
                         _replay_kwargs = {
                             "token_counter": tokenizer,
                             "model_limit": context_limit,
@@ -2645,6 +2763,9 @@ class AnthropicHandlerMixin:
                                     frozen_message_count=frozen_message_count,
                                     prefix_replay_guaranteed=True,
                                     idle_seconds=idle_seconds,
+                                    cache_cold=cache_cold,
+                                    live_ends=live_ends,
+                                    live_verbatim=live_verbatim,
                                     biases=biases,
                                     protect=protect,
                                     request_id=request_id,
@@ -2693,6 +2814,9 @@ class AnthropicHandlerMixin:
                                             frozen_message_count=frozen_message_count,
                                             prefix_replay_guaranteed=True,
                                             idle_seconds=idle_seconds,
+                                            cache_cold=cache_cold,
+                                            live_ends=live_ends,
+                                            live_verbatim=live_verbatim,
                                             biases=biases,
                                             protect=protect,
                                             request_id=request_id,
@@ -2747,6 +2871,9 @@ class AnthropicHandlerMixin:
                                         frozen_message_count=frozen_message_count,
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -2782,6 +2909,9 @@ class AnthropicHandlerMixin:
                                     context=extract_user_query(messages),
                                     frozen_message_count=frozen_message_count,
                                     prefix_replay_guaranteed=True,
+                                    cache_cold=cache_cold,
+                                    live_ends=live_ends,
+                                    live_verbatim=live_verbatim,
                                     biases=biases,
                                     protect=protect,
                                     request_id=request_id,
@@ -2846,6 +2976,9 @@ class AnthropicHandlerMixin:
                                         context=extract_user_query(messages),
                                         frozen_message_count=frozen_message_count,
                                         prefix_replay_guaranteed=True,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -2925,6 +3058,9 @@ class AnthropicHandlerMixin:
                                         # here as on every other path (#1174).
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -3074,7 +3210,7 @@ class AnthropicHandlerMixin:
             # ALSO skip when overlay_cached_prefix just replayed a byte-identical
             # cached prefix (token mode): reverting to the raw originals there
             # would re-forward the uncompressed prefix and BUST the live prompt
-            # cache — trading a 90% read discount for a full re-write — which is
+            # cache — trading a 90-97.5% read discount for a full re-write — which is
             # far more expensive than the small tail inflation this guard exists
             # to avoid. The nominal "inflation" is also an artifact of comparing
             # the cached (compressed) forwarding against the raw original count.
@@ -4716,6 +4852,7 @@ class AnthropicHandlerMixin:
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            cache_usage_reported=_cache_usage_reported(usage),
                         )
 
                         await self._record_request_outcome(
@@ -5931,6 +6068,9 @@ class AnthropicHandlerMixin:
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            cache_usage_reported=_cache_usage_reported(
+                                resp_json.get("usage") if isinstance(resp_json, dict) else None
+                            ),
                         )
 
                         # Cache response under the SAME key it was looked up by:

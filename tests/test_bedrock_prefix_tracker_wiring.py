@@ -298,3 +298,81 @@ def test_bedrock_streaming_advances_prefix_tracker_turn() -> None:
         "the reconstructed assistant message from the SSE stream never "
         "reached the tracker"
     )
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage", "cold"),
+    [
+        # Cache counts only in message_delta still record a cold turn.
+        (
+            {"input_tokens": 0},
+            {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            True,
+        ),
+        # Zeros in message_delta never hide a message_start hit.
+        (
+            {"input_tokens": 1000, "cache_read_input_tokens": 500},
+            {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            False,
+        ),
+        # Both counters split across the two events are both seen.
+        (
+            {"input_tokens": 0, "cache_read_input_tokens": 0},
+            {"cache_creation_input_tokens": 0},
+            True,
+        ),
+        # A lone read counter, or nulls, claim nothing: unknown, not cold.
+        ({"input_tokens": 0, "cache_read_input_tokens": 0}, {}, False),
+        (
+            {"input_tokens": 0},
+            {"cache_read_input_tokens": None, "cache_creation_input_tokens": None},
+            False,
+        ),
+    ],
+)
+def test_bedrock_streaming_cache_counts_in_message_delta(start_usage, delta_usage, cold) -> None:
+    message_start = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "model": "claude-3-5-sonnet-20241022",
+            "role": "assistant",
+            "type": "message",
+            "content": [],
+            "usage": start_usage,
+        },
+    }
+    message_delta = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn"},
+        "usage": {"output_tokens": 5, **delta_usage},
+    }
+    events = [
+        StreamEvent(event_type=e["type"], data=e, raw_sse=_sse_data(e["type"], e))
+        for e in [message_start, message_delta, {"type": "message_stop"}]
+    ]
+    with patch(
+        "headroom.proxy.server.AnyLLMBackend",
+        return_value=_make_bedrock_streaming_backend(events),
+    ):
+        app = create_app(_cache_config())
+        proxy = app.state.proxy
+        with TestClient(app) as client:
+            resp = client.post(
+                "/v1/messages",
+                json={
+                    "model": "claude-3-5-sonnet-20241022",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                },
+                headers={
+                    "x-api-key": "sk-ant-test",
+                    "anthropic-version": "2023-06-01",
+                    "x-headroom-session-id": "bedrock-delta-session",
+                },
+            )
+            assert resp.status_code == 200, resp.text[:200]
+    tracker = proxy.session_tracker_store.get_or_create("bedrock-delta-session", "anthropic")
+    assert tracker._turn_number == 1
+    assert tracker.cache_known_cold() is cold

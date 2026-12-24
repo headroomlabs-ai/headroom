@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from headroom.cache_economics import CACHE_ECONOMICS as _CACHE_ECONOMICS
+from headroom.cache_economics import cache_read_multiplier
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.proxy.budget_basis_policy import (
@@ -226,6 +227,11 @@ def header_safe_transforms(transforms: list[str]) -> list[str]:
     to their legacy counter shape for the header. Full detail stays in the
     structured ``transforms_applied`` list (dashboards, request logs, the
     desktop activity feed) — only the opaque header is normalized.
+
+    A tag that repeats is sent once as ``tag*count``, in the order it first
+    appeared (the :func:`_summarize_transforms` form), since a per-message tag
+    would otherwise grow the header with the conversation past what HTTP
+    clients accept (aiohttp reads at most 8,190 bytes per header line).
     """
     safe: list[str] = []
     for t in transforms:
@@ -237,7 +243,10 @@ def header_safe_transforms(transforms: list[str]) -> list[str]:
             safe.append(f"read_lifecycle:{parts[1]}" if len(parts) >= 2 else t)
         else:
             safe.append(t)
-    return safe
+    counts: dict[str, int] = {}
+    for t in safe:
+        counts[t] = counts.get(t, 0) + 1
+    return [f"{k}*{v}" if v > 1 else k for k, v in counts.items()]
 
 
 def build_prefix_cache_stats(
@@ -314,6 +323,7 @@ def build_prefix_cache_stats(
                             )
                             cache_prices = None
                         best_tokens = tokens_sent
+                        read_mult = cache_read_multiplier(model_name, econ["read_multiplier"])
 
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
@@ -1063,7 +1073,7 @@ class CostTracker:
             model: Model name for pricing lookup
             input_tokens: Non-cached input tokens (excludes cache_read)
             output_tokens: Output tokens
-            cache_read_tokens: Tokens served from cache (~10% of input rate)
+            cache_read_tokens: Tokens served from cache (~2.5-10% of input rate, per model)
             cache_write_tokens: Tokens written to cache (~125% of input rate)
         """
         if model.startswith("passthrough:"):

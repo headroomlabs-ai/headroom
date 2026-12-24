@@ -1192,6 +1192,40 @@ def normalize_message_cache_control(
     return out if changed else messages
 
 
+def messages_can_hit_prompt_cache(messages: Any, *, top_level_marker: bool = False) -> bool:
+    """Whether an Anthropic request can read or write a cache entry ending in ``messages``.
+
+    Anthropic writes a cache entry only at a ``cache_control`` breakpoint, for
+    the prefix ``tools``, ``system``, ``messages`` up to and including that
+    block, and a read walks backward from a breakpoint looking for an entry an
+    earlier request wrote. A request with no breakpoint in ``messages`` can
+    therefore neither read nor write any entry that covers a message; a
+    breakpoint on ``tools`` or ``system`` only caches what comes before every
+    message, which no message edit can invalidate.
+
+    A request has a message breakpoint when:
+
+    - the body has a top-level ``cache_control`` (automatic caching marks the
+      last cacheable block);
+    - a message, or anything inside it, carries ``cache_control``;
+    - a message has list content: when the client marks no message,
+      :func:`normalize_message_cache_control` places one marker on the last
+      block-style message itself.
+
+    So the answer is False only for string-content messages without markers.
+    """
+    if top_level_marker:
+        return True
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if "cache_control" in msg or isinstance(msg.get("content"), list):
+            return True
+    return False
+
+
 def mirror_client_message_cache_control(
     messages: list[dict[str, Any]],
     client_messages: list[dict[str, Any]] | None,
@@ -1338,6 +1372,10 @@ class PrefixCacheTracker:
         # net-cost/TTL P_alive gate could never see idle time. The handler reads
         # this and forwards it to the pipeline as `idle_seconds`.
         self._idle_seconds_at_fetch: float = 0.0
+        # The latest response reported cache usage and cached nothing (see
+        # cache_known_cold). Carried in each turn's state, so a sibling fork
+        # that reuses the same turn number cannot overwrite it.
+        self._cache_cold: bool = False
         # Turn state after each recent request's response (None while it is in
         # flight), keyed by the turn SessionTrackerStore issued it. A request
         # resumes the state of the turn it extends, so a fork's response never
@@ -1374,6 +1412,29 @@ class PrefixCacheTracker:
         # non-kept turns to keep dropped on subsequent warm turns.
         self.reasoning_drop_upto: int = 0
 
+    def cache_known_cold(self) -> bool:
+        """True when the turn this request resumed was observed to cache nothing.
+
+        That turn's response reported its prompt-cache usage and both counters
+        were zero, so the provider holds no prefix for this conversation. A
+        fresh tracker (a new conversation, or one this proxy instance has not
+        seen since a restart or behind another instance) and a response
+        without cache fields are not evidence either way: False. (The
+        Anthropic handler prices a lineage with no record on its own; see
+        ``cache_has_record``.)
+        """
+        state = self._request_turn_state()
+        return bool(state[0] > 0 and state[1] <= 0 and len(state) > 6 and state[6])
+
+    def cache_has_record(self) -> bool:
+        """True when the turn this request resumed has a recorded response.
+
+        False for a lineage this proxy instance has not seen answered: a new
+        conversation, or one whose tracker was lost (a restart without
+        ``HEADROOM_PREFIX_STATE_FILE``, another instance, an evicted tracker).
+        """
+        return bool(self._request_turn_state()[0] > 0)
+
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.
 
@@ -1395,6 +1456,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        cache_usage_reported: bool = False,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1407,9 +1469,15 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            cache_usage_reported: The response carried the prompt-cache
+                counters (zeros included), so zero/zero means nothing was
+                cached rather than that the counters are missing.
         """
         self._last_activity = time.time()
         self._turn_number += 1
+        self._cache_cold = bool(
+            cache_usage_reported and cache_read_tokens + cache_write_tokens == 0
+        )
         self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)
@@ -1466,6 +1534,7 @@ class PrefixCacheTracker:
             self._last_original_messages,
             self._last_forwarded_messages,
             self.reasoning_drop_upto,
+            self._cache_cold,
         )
 
     def _request_turn_state(self) -> tuple[Any, ...]:
@@ -1511,7 +1580,8 @@ class PrefixCacheTracker:
                 self._last_original_messages,
                 self._last_forwarded_messages,
                 self.reasoning_drop_upto,
-            ) = state
+            ) = state[:6]
+            self._cache_cold = bool(state[6]) if len(state) > 6 else False
 
     def request_reasoning_drop_floor(self) -> int:
         """Return the sticky reasoning-drop floor for this request's resolved turn."""
@@ -1850,6 +1920,26 @@ def _deref(table: list[Any], refs: list[int]) -> list[Any]:
     if not all(type(i) is int and 0 <= i < len(table) for i in refs):
         raise ValueError("message reference out of range")
     return [table[i] for i in refs]
+
+
+def _cold_keys(tracker: PrefixCacheTracker) -> list[int]:
+    """The ``_turn_states`` keys whose state observed a cold cache.
+
+    Keyed per state, not per turn number: sibling forks share a turn number,
+    and each keeps its own mark. The keys are the turn ids the store issued,
+    which a restart keeps.
+    """
+    return [t for t, s in tracker._turn_states.items() if s is not None and len(s) > 6 and s[6]]
+
+
+def _load_cold_marks(meta: dict[str, Any]) -> tuple[bool, set[int]]:
+    """The live state's cold mark and the cold ``_turn_states`` keys; a file
+    written before they were saved has none cold."""
+    keys = meta.get("cold_keys", [])
+    state = meta.get("cold_state", False)
+    if not isinstance(keys, list) or not isinstance(state, bool):
+        raise ValueError("cold marks are malformed")
+    return state, {int(t) for t in keys}
 
 
 def _decode_turn_state(table: list[Any], state: list[Any]) -> tuple[Any, ...]:
@@ -2491,6 +2581,10 @@ class SessionTrackerStore:
             "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
             "maturation": None if maturation is None else maturation.export_state(),
+            # Per-state cold marks; the six-field states stay as older
+            # readers parse them, and files written before load none cold.
+            "cold_keys": _cold_keys(tracker),
+            "cold_state": tracker._cache_cold,
         }
         return meta, list(index)
 
@@ -2552,7 +2646,10 @@ class SessionTrackerStore:
             tracker._last_forwarded_messages,
             tracker.reasoning_drop_upto,
         ) = _decode_turn_state(table, meta["state"])
-        tracker._turn_states = {int(t): _decode_turn_state(table, s) for t, s in meta["turns"]}
+        tracker._cache_cold, cold_turns = _load_cold_marks(meta)
+        tracker._turn_states = {
+            int(t): (*_decode_turn_state(table, s), int(t) in cold_turns) for t, s in meta["turns"]
+        }
         tracker.restored_from_disk = True
         if meta["maturation"] is not None:
             from headroom.transforms.read_maturation import ReadMaturationManager

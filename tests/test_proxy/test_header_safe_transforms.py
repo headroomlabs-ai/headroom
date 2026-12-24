@@ -36,3 +36,13 @@ def test_joined_header_remains_unambiguous():
     header = ",".join(header_safe_transforms(tags))
     # One token per tag — no stray commas leaking in from enriched detail.
     assert header.split(",") == ["smart_crush:2", "read_lifecycle:stale", "router:excluded:tool"]
+
+
+def test_repeated_tags_are_counted_once():
+    tags = ["router:excluded:tool", "smart_crush:2:A,B", "router:excluded:tool", "smart_crush:2:C"]
+    assert header_safe_transforms(tags) == ["router:excluded:tool*2", "smart_crush:2*2"]
+
+
+def test_a_tag_per_message_keeps_the_header_short():
+    header = ",".join(header_safe_transforms(["router:protected:user_message"] * 5000))
+    assert header == "router:protected:user_message*5000"

@@ -32,13 +32,13 @@ Each LLM provider implements caching differently. Headroom applies the optimal s
 
 ### Anthropic
 
-Anthropic supports explicit `cache_control` blocks that mark content as cacheable. Cached input tokens cost **90% less** than regular input tokens.
+Anthropic supports explicit `cache_control` blocks that mark content as cacheable. Cached input tokens cost **90% less** than regular input tokens (95% less on Opus 5.5 and Sonnet 5.5, 97.5% less on Fable/Mythos 5.1 and 5.2; see [Anthropic's pricing](https://platform.claude.com/docs/en/about-claude/pricing)).
 
 Keep the stable prefix byte-identical, then place provider cache markers where your client or orchestrator already assembles the request. Headroom's job is to surface prefix instability, not repair it.
 
 | Metric | Value |
 |---|---|
-| Cache read discount | 90% off input price |
+| Cache read discount | 90% off input price (95% on Opus/Sonnet 5.5, 97.5% on Fable/Mythos 5.1/5.2) |
 | Cache write cost | 25% premium on first write |
 | Cache TTL | 5 minutes (extended on hit) |
 

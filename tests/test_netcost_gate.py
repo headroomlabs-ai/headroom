@@ -46,6 +46,9 @@ def _messages(tool_content: str, suffix_filler_words: int) -> list[dict]:
     ]
 
 
+FENCED_REPLY = "Next I will run:\n```sh\ncat records.json\n```"
+
+
 def _tool_slot_compressed(result, messages) -> bool:
     return result.messages[1]["content"] != messages[1]["content"]
 
@@ -89,6 +92,24 @@ class TestNetCostGate:
         one_hour = router.apply([dict(m) for m in messages], tokenizer)
         assert not _tool_slot_compressed(one_hour, messages)
         assert any(t.startswith("netcost:skip:") for t in one_hour.transforms_applied)
+
+    @pytest.mark.parametrize(("model", "read"), [("gpt-4o", 0.1), ("claude-opus-5-5", 0.05)])
+    def test_read_multiplier_follows_tokenizer_model(self, router, monkeypatch, model, read):
+        from headroom.transforms.compression_policy import CompressionPolicy
+
+        seen: list[float | None] = []
+        original = CompressionPolicy.net_mutation_gain
+
+        def spy(self, *args, **kwargs):
+            seen.append(kwargs.get("read_multiplier"))
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(CompressionPolicy, "net_mutation_gain", spy)
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = _messages(_tool_json(300), suffix_filler_words=1000)
+        tokenizer = Tokenizer(_provider.get_token_counter("gpt-4o"), model)
+        router.apply([dict(m) for m in messages], tokenizer)
+        assert seen and all(r == read for r in seen)
 
     def test_request_one_hour_marker_overrides_env_fallback(self, router, tokenizer, monkeypatch):
         monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
@@ -610,3 +631,231 @@ class TestNetCostIdleCompaction:
         result = router.apply([dict(m) for m in messages], tokenizer, idle_seconds=59.0)
         assert _tool_slot_compressed(result, messages)
         assert "router:netcost_idle_compaction" in result.transforms_applied
+
+
+def _gate_gains(router, monkeypatch, **gate_kwargs) -> tuple[bool, list[float]]:
+    """Run ``_net_cost_allows`` once and return its decision and the gains it computed."""
+    from headroom.transforms.compression_policy import CompressionPolicy
+
+    gains: list[float] = []
+    original = CompressionPolicy.net_mutation_gain
+
+    def spy(self, *args, **kwargs):
+        gain = original(self, *args, **kwargs)
+        gains.append(gain)
+        return gain
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CompressionPolicy, "net_mutation_gain", spy)
+        allowed = router._net_cost_allows(
+            slot_idx=0,
+            route_counts={},
+            transforms_applied=[],
+            write_multiplier=1.25,
+            **gate_kwargs,
+        )
+    return allowed, gains
+
+
+class TestNetCostKnownColdCache:
+    """A fresh or known-cold lineage has no cached suffix, so a zero idle gap is not warm."""
+
+    def _p_alive_seen(self, router, tokenizer, monkeypatch, **apply_kwargs) -> list[float]:
+        from headroom.transforms.compression_policy import CompressionPolicy
+
+        seen: list[float] = []
+        original = CompressionPolicy.net_mutation_gain
+
+        def spy(self, delta_t, suffix_tokens, expected_reads, p_alive, **kwargs):
+            seen.append(p_alive)
+            return original(self, delta_t, suffix_tokens, expected_reads, p_alive, **kwargs)
+
+        monkeypatch.setattr(CompressionPolicy, "net_mutation_gain", spy)
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = _messages(_tool_json(300), suffix_filler_words=1000)
+        router.apply([dict(m) for m in messages], tokenizer, **apply_kwargs)
+        return seen
+
+    def test_cold_cache_drops_the_warm_penalty(self, router, tokenizer, monkeypatch):
+        seen = self._p_alive_seen(router, tokenizer, monkeypatch, idle_seconds=0.0, cache_cold=True)
+        assert seen and all(p == 0.0 for p in seen)
+
+    def test_warm_follow_up_keeps_the_warm_penalty(self, router, tokenizer, monkeypatch):
+        seen = self._p_alive_seen(
+            router, tokenizer, monkeypatch, idle_seconds=0.0, cache_cold=False
+        )
+        assert seen and all(p == 1.0 for p in seen)
+
+    @staticmethod
+    def _resent_before_a_long_turn() -> list[dict]:
+        """A big tool output, a short reply after it, then a long turn."""
+        return [
+            {"role": "user", "content": "fetch the records"},
+            {"role": "tool", "content": _tool_json(2000)},
+            {"role": "user", "content": "ok"},
+            {"role": "user", "content": "analysis context word " * 40000},
+        ]
+
+    @pytest.mark.parametrize(
+        ("cache_cold", "ends", "compressed"),
+        [
+            # Cold: no cached suffix, the edit is free.
+            (True, None, True),
+            # Warm, against the whole suffix: the long turn is worth more.
+            (False, None, False),
+            # No record, new in a request that ended at slot 2: priced warm
+            # against what followed it there, as it was then.
+            (False, {1: 2}, True),
+            # The newest message of the request it was new in: nothing followed.
+            (False, {1: 1}, True),
+            # New in this request: priced against its whole suffix.
+            (False, {1: 3}, False),
+            # Cold: the map changes nothing.
+            (True, {1: 2}, True),
+        ],
+    )
+    def test_slot_is_priced_as_the_request_it_was_new_in(
+        self, router, tokenizer, monkeypatch, cache_cold, ends, compressed
+    ):
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = self._resent_before_a_long_turn()
+        result = router.apply(
+            [dict(m) for m in messages],
+            tokenizer,
+            idle_seconds=0.0,
+            cache_cold=cache_cold,
+            live_ends=ends,
+        )
+        assert _tool_slot_compressed(result, messages) is compressed
+
+    def test_live_slots_have_their_own_telemetry(self, router, tokenizer, monkeypatch):
+        """A slot priced as it was new is not a frozen slot the gate unlocked."""
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = self._resent_before_a_long_turn()
+        result = router.apply(
+            [dict(m) for m in messages],
+            tokenizer,
+            idle_seconds=0.0,
+            cache_cold=False,
+            live_ends={1: 2},
+        )
+        assert _tool_slot_compressed(result, messages)
+        assert "router:netcost_arrival" in result.transforms_applied
+        assert "router:netcost_frozen_unlock" not in result.transforms_applied
+
+    @pytest.mark.parametrize(
+        ("reply", "verbatim", "compressed"),
+        [
+            # A prompt: the router kept the newest message verbatim.
+            ("ok", None, False),
+            # A reply to a fenced command is an observation, compressed when new.
+            (FENCED_REPLY, None, True),
+            # ... unless the client's marker covered its text.
+            (FENCED_REPLY, "text", False),
+        ],
+        ids=["prompt", "observation", "marked-observation"],
+    )
+    def test_newest_message_of_its_request_keeps_its_bytes_then(
+        self, router, tokenizer, monkeypatch, reply, verbatim, compressed
+    ):
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = [
+            {"role": "user", "content": "fetch the records"},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": _tool_json(2000)},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "summarize"},
+        ]
+        result = router.apply(
+            [dict(m) for m in messages],
+            tokenizer,
+            idle_seconds=0.0,
+            cache_cold=False,
+            live_ends={0: 0, 2: 2},
+            live_verbatim=verbatim,
+            compress_user_messages=True,
+        )
+        assert (result.messages[2]["content"] != messages[2]["content"]) is compressed
+
+    def test_proof_inputs_admit_cold_and_skip_warm(self, router, monkeypatch):
+        """Opus 5.5 proof: 10,185 tokens removed before a 6,009-token suffix, R=10."""
+        common = {
+            "original_tokens": 12_000,
+            "compressed_tokens": 12_000 - 10_185,
+            "suffix_tokens": [16_194, 6_009],
+            "read_multiplier": 0.05,
+        }
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=0.0, **common)
+        assert allowed is True
+        assert gains == [pytest.approx(17_314.5)]
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=1.0, **common)
+        assert allowed is False
+        assert gains == [pytest.approx(-2_118.3)]
+
+    def test_restart_rewrite_priced_cold_or_warm(self, router, monkeypatch):
+        """A restarted proxy on a warm Opus 5.5 cache, if the rewrite changed bytes.
+
+        18,000 tokens removed before a 30,000-token cached suffix, R=3. Priced
+        cold, the gate admits at +24,300 a rewrite that would cost 33,300 more
+        than skipping were the provider cache still warm. That is why a request with no record is priced cold only when it
+        carries no message breakpoint; otherwise ``live_ends`` has each
+        earlier slot treated as the request it was new in treated it.
+        """
+        monkeypatch.setenv("HEADROOM_NET_COST_EXPECTED_READS", "3")
+        common = {
+            "original_tokens": 20_000,
+            "compressed_tokens": 2_000,
+            "suffix_tokens": [48_000, 30_000],
+            "read_multiplier": 0.05,
+        }
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=None, **common)
+        assert (allowed, gains) == (False, [pytest.approx(-33_300.0)])
+        allowed, gains = _gate_gains(router, monkeypatch, p_alive_override=0.0, **common)
+        assert (allowed, gains) == (True, [pytest.approx(24_300.0)])
+
+
+class TestNetCostGatewayAlias:
+    """A gateway alias is priced at the cache-read rate of the model it maps to."""
+
+    ALIAS_MAP = '{"claude-opus": "claude-opus-5-5"}'
+
+    @pytest.mark.parametrize("model", ["claude-opus", "claude-opus-5-5"])
+    def test_alias_and_target_use_the_same_read_rate(self, router, monkeypatch, model):
+        from headroom.transforms.compression_policy import CompressionPolicy
+
+        monkeypatch.setenv("HEADROOM_MODEL_ALIAS_MAP", self.ALIAS_MAP)
+        seen: list[float | None] = []
+        original = CompressionPolicy.net_mutation_gain
+
+        def spy(self, *args, **kwargs):
+            seen.append(kwargs.get("read_multiplier"))
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(CompressionPolicy, "net_mutation_gain", spy)
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        messages = _messages(_tool_json(300), suffix_filler_words=1000)
+        tokenizer = Tokenizer(_provider.get_token_counter("gpt-4o"), model)
+        router.apply([dict(m) for m in messages], tokenizer)
+        assert seen and all(r == 0.05 for r in seen)
+
+    def test_alias_and_target_make_the_same_warm_decision(self, router, monkeypatch):
+        """10,000 tokens removed before a 6,000-token warm suffix, R=10."""
+        from headroom.cache_economics import cache_read_multiplier
+
+        monkeypatch.setenv("HEADROOM_MODEL_ALIAS_MAP", self.ALIAS_MAP)
+        results = {}
+        for model in ("claude-opus", "claude-opus-5-5"):
+            results[model] = _gate_gains(
+                router,
+                monkeypatch,
+                original_tokens=11_000,
+                compressed_tokens=1_000,
+                suffix_tokens=[16_000, 6_000],
+                p_alive_override=1.0,
+                read_multiplier=cache_read_multiplier(model, 0.1),
+            )
+        assert results["claude-opus"] == results["claude-opus-5-5"]
+        assert results["claude-opus"] == (False, [pytest.approx(-2_200.0)])
+        # Without the map the alias falls back to the standard 0.1x rate.
+        monkeypatch.delenv("HEADROOM_MODEL_ALIAS_MAP")
+        assert cache_read_multiplier("claude-opus", 0.1) == 0.1

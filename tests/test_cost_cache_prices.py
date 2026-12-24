@@ -215,6 +215,59 @@ class TestGetCachePrices:
         assert row["cache_pricing_source"] == "provider_default"
         assert row["savings_usd"] == pytest.approx(0.5)
 
+    def test_provider_default_read_ratio_follows_the_claude_model(self, monkeypatch):
+        """Opus 5.5 bills cache hits at 0.05x, not the family's 0.1x."""
+        from headroom.proxy.cost import build_prefix_cache_stats
+        from headroom.proxy.prometheus_metrics import PrometheusMetrics
+
+        model = "claude-opus-5-5-headroom-test"
+        _patch_litellm(
+            monkeypatch,
+            {model: {"input_cost_per_token": 1e-6, "litellm_provider": "anthropic"}},
+        )
+        tracker = CostTracker()
+        tracker._tokens_sent_by_model[model] = 1_000_000
+        monkeypatch.setattr(tracker, "_get_list_price", lambda model: 1.0)
+        metrics = PrometheusMetrics()
+        metrics.cache_by_provider["anthropic"].update(
+            {
+                "requests": 1,
+                "hit_requests": 1,
+                "cache_read_tokens": 1_000_000,
+            }
+        )
+        row = build_prefix_cache_stats(metrics, tracker)["by_provider"]["anthropic"]
+        assert row["cache_pricing_source"] == "provider_default"
+        assert row["savings_usd"] == pytest.approx(0.95)
+
+    @pytest.mark.parametrize("model", ["claude-opus", "claude-opus-5-5-headroom-test"])
+    def test_provider_default_read_ratio_follows_a_gateway_alias_target(self, monkeypatch, model):
+        """A gateway alias of Opus 5.5 gets the target's 0.05x, as the target does."""
+        from headroom.proxy.cost import build_prefix_cache_stats
+        from headroom.proxy.prometheus_metrics import PrometheusMetrics
+
+        monkeypatch.setenv(
+            "HEADROOM_MODEL_ALIAS_MAP", '{"claude-opus": "claude-opus-5-5-headroom-test"}'
+        )
+        _patch_litellm(
+            monkeypatch,
+            {model: {"input_cost_per_token": 1e-6, "litellm_provider": "anthropic"}},
+        )
+        tracker = CostTracker()
+        tracker._tokens_sent_by_model[model] = 1_000_000
+        monkeypatch.setattr(tracker, "_get_list_price", lambda model: 1.0)
+        metrics = PrometheusMetrics()
+        metrics.cache_by_provider["anthropic"].update(
+            {
+                "requests": 1,
+                "hit_requests": 1,
+                "cache_read_tokens": 1_000_000,
+            }
+        )
+        row = build_prefix_cache_stats(metrics, tracker)["by_provider"]["anthropic"]
+        assert row["cache_pricing_source"] == "provider_default"
+        assert row["savings_usd"] == pytest.approx(0.95)
+
     def test_canonical_litellm_cache_only_cost_matches_dashboard(self, monkeypatch):
         import litellm
 

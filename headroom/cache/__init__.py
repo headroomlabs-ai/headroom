@@ -5,7 +5,7 @@ across different LLM providers. Each provider has different caching
 mechanisms and this module abstracts those differences.
 
 Provider Caching Differences:
-- Anthropic: Explicit cache_control blocks, 90% savings, 5-min TTL
+- Anthropic: Explicit cache_control blocks, 90-97.5% savings by model, 5-min TTL
 - OpenAI: Automatic prefix caching, 50% savings, no user control
 - Google: Separate CachedContent API, 75% savings + storage costs
 

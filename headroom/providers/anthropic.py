@@ -176,7 +176,7 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
 
 # Fallback pricing - LiteLLM is preferred source
 # NOTE: These are ESTIMATES. Always verify against actual Anthropic billing.
-# Last updated: 2026-11-17 (platform.claude.com/docs/en/about-claude/pricing)
+# Last updated: 2026-12-20 (platform.claude.com/docs/en/about-claude/pricing)
 #
 # Newer ids still come before their prefixes, but order no longer decides a
 # match: `_is_release_of` refuses to read "claude-sonnet-5-5-..." as a release
@@ -205,10 +205,11 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
     "claude-opus-4-6": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
     # Claude 4.5 (current Opus tier — same rates as 4.6–4.8)
     "claude-opus-4-5-20251101": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
-    # Claude Sonnet 5.5 / 5: $2 in / $10 out, cache read $0.20. Sonnet 5's
-    # launch rate became its standard price; the scheduled 2026-09-01 rise to
-    # $3/$15 was cancelled.
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cached_input": 0.20},
+    # Claude Sonnet 5.5: $2 in / $10 out, cache read $0.10 (0.05x input).
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cached_input": 0.10},
+    # Claude Sonnet 5: $2 in / $10 out, cache read $0.20. Its launch rate
+    # became its standard price; the scheduled 2026-09-01 rise to $3/$15 was
+    # cancelled.
     "claude-sonnet-5": {"input": 2.00, "output": 10.00, "cached_input": 0.20},
     # Claude Sonnet 4.6 / 4.5: $3 in / $15 out, cache read $0.30
     "claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "cached_input": 0.30},

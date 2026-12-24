@@ -33,12 +33,44 @@ def test_breakeven_share_is_39_5_percent() -> None:
     assert cache_ttl.ttl_breakeven_share() == pytest.approx(0.3947, abs=1e-4)
 
 
-def test_breakeven_is_model_independent() -> None:
+def test_breakeven_is_base_rate_independent() -> None:
     """Every term scales with base input, so the threshold is a pure ratio."""
     for base in (1.00, 3.00, 5.00, 15.00):
         r = cache_ttl.cache_rates_per_1m(base)
         share = (r["write_1h"] - r["write_5m"]) / (r["write_1h"] - r["read"])
         assert share == pytest.approx(cache_ttl.ttl_breakeven_share())
+
+
+@pytest.mark.parametrize(
+    ("model", "read"),
+    [
+        ("claude-fable-5-2", 0.025),
+        ("claude-mythos-5-1-20261001", 0.025),
+        ("claude-opus-5-5", 0.05),
+        ("us.anthropic.claude-sonnet-5-5-v1:0", 0.05),
+        ("anthropic/claude-opus-5.5", 0.05),
+        ("claude-fable-5", 0.10),
+        ("claude-fable-5-20261101", 0.10),
+        ("claude-sonnet-5", 0.10),
+        ("claude-haiku-5-5", 0.10),
+        ("claude-opus-4-8", 0.10),
+        (None, 0.10),
+    ],
+)
+def test_read_rate_follows_the_model(model: str | None, read: float) -> None:
+    """https://platform.claude.com/docs/en/about-claude/pricing#prompt-caching"""
+    rates = cache_ttl.cache_rates_per_1m(4.00, model)
+    assert rates["read"] == pytest.approx(4.00 * read)
+    assert rates["write_5m"] == pytest.approx(5.00)
+    assert rates["write_1h"] == pytest.approx(8.00)
+    assert cache_ttl.ttl_breakeven_share(model) == pytest.approx(0.75 / (2.00 - read))
+
+
+def test_read_multiplier_keeps_the_callers_default_off_claude() -> None:
+    from headroom.cache_economics import cache_read_multiplier
+
+    assert cache_read_multiplier("gpt-5.5", 0.5) == 0.5
+    assert cache_read_multiplier("claude-opus-5-5", 0.5) == 0.05
 
 
 class TestBreakevenDecision:

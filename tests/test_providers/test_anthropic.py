@@ -1,5 +1,7 @@
 """Tests for Anthropic provider."""
 
+import re
+
 import pytest
 
 
@@ -535,10 +537,10 @@ class TestAnthropicCostEstimation:
             ("claude-fable-5-1", {"input": 10.00, "output": 50.00, "cached_input": 0.25}),
             ("claude-opus-5-5", {"input": 4.00, "output": 20.00, "cached_input": 0.20}),
             ("claude-opus-5", {"input": 5.00, "output": 25.00, "cached_input": 0.50}),
-            ("claude-sonnet-5-5", {"input": 2.00, "output": 10.00, "cached_input": 0.20}),
+            ("claude-sonnet-5-5", {"input": 2.00, "output": 10.00, "cached_input": 0.10}),
             ("claude-haiku-5-5", {"input": 0.10, "output": 0.50, "cached_input": 0.01}),
             # Suffixed ids must resolve to their own row, not a shorter prefix's.
-            ("claude-sonnet-5-5[1m]", {"input": 2.00, "output": 10.00, "cached_input": 0.20}),
+            ("claude-sonnet-5-5[1m]", {"input": 2.00, "output": 10.00, "cached_input": 0.10}),
             ("claude-haiku-5-5-20261001", {"input": 0.10, "output": 0.50, "cached_input": 0.01}),
             ("claude-fable-5-1-20261001", {"input": 10.00, "output": 50.00, "cached_input": 0.25}),
             ("claude-fable-5-2-20261101", {"input": 8.00, "output": 40.00, "cached_input": 0.20}),
@@ -557,6 +559,16 @@ class TestAnthropicCostEstimation:
     )
     def test_pricing_claude_5_point_releases(self, anthropic_provider, model, expected):
         assert anthropic_provider._get_pricing(model) == expected
+
+    def test_claude_5_cache_read_prices_match_read_multiplier(self):
+        from headroom.cache_economics import cache_read_multiplier
+        from headroom.providers.anthropic import ANTHROPIC_PRICING
+
+        rows = {m: p for m, p in ANTHROPIC_PRICING.items() if re.match(r"claude-[a-z]+-5(-|$)", m)}
+        assert "claude-sonnet-5-5" in rows
+        for model, price in rows.items():
+            ratio = price["cached_input"] / price["input"]
+            assert ratio == pytest.approx(cache_read_multiplier(model)), model
 
     @pytest.mark.parametrize(
         "model",
