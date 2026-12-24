@@ -175,6 +175,22 @@ def _join_kept_words_by_line(words: list[str], line_ids: list[int], kept_ids: se
     return "".join(parts)
 
 
+def _fully_protected(
+    content: str, words: list[str], line_ids: list[int], protected: set[int], original: str | None
+) -> bool:
+    """Skip scoring only when keeping every word reproduces the exact source."""
+    if original is not None and original != content:
+        return False
+    if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
+        return False
+    for word, line in zip(words, line_ids, strict=True):
+        # Avoid scanning long opaque strings with the protection regex twice.
+        if line not in protected and (len(word) > 256 or not _KOMPRESS_MUST_KEEP_RE.search(word)):
+            return False
+    # Even an all-kept block can shrink via whitespace normalization.
+    return _join_kept_words_by_line(words, line_ids, set(range(len(words)))) == content
+
+
 def _tabular_protected_line_ids(content: str) -> set[int]:
     """Flag lines in a run of >=3 consecutive lines with a consistent fixed-width
     column count (ls -l, ps, etc.), so compression keeps each such row whole
@@ -2408,6 +2424,8 @@ class KompressCompressor(Transform):
             return self._passthrough(content, n_words)
 
         protected_line_ids = _tabular_protected_line_ids(content)
+        if _fully_protected(content, words, line_ids, protected_line_ids, ccr_original):
+            return self._passthrough(content, n_words)
 
         # Cooperative wall-clock budget (#1171): kompress ONNX inference is
         # O(tokens) and non-preemptible once the request's asyncio timeout fires,
@@ -2654,6 +2672,8 @@ class KompressCompressor(Transform):
                     if compressed_tokens >= original_tokens:
                         return self._passthrough(content, n_words)
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    return self._passthrough(content, n_words)
 
             ratio = compressed_tokens / original_tokens if original_tokens else 1.0
             result = KompressResult(
@@ -2827,6 +2847,20 @@ class KompressCompressor(Transform):
         if getattr(self, "_degraded_reason", None) is not None:
             return [self._passthrough(c, len(c.split())) for c in contents]
 
+        # Backend detection loads the model. Only preflight a cold batch,
+        # stopping at the first input that could benefit from inference.
+        if self.config.model_id not in _kompress_cache:
+            passthrough = []
+            for content, original in zip(contents, ccr_sources, strict=True):
+                words, line_ids = _words_by_line(content)
+                if len(words) >= max(10, self.config.min_input_words) and not _fully_protected(
+                    content, words, line_ids, _tabular_protected_line_ids(content), original
+                ):
+                    break
+                passthrough.append(self._passthrough(content, len(words)))
+            else:
+                return passthrough
+
         # Fast path: on backends where batch-dim parallelism does NOT help
         # (ONNX CPU, PyTorch CPU), fall back to sequential `compress()`
         # internally. This keeps the public API consistent while avoiding the
@@ -2871,7 +2905,9 @@ class KompressCompressor(Transform):
         _floor = max(10, self.config.min_input_words)
         chunk_queue: list[tuple[int, int, list[str], float | None]] = []
         for i, (words, ratio) in enumerate(zip(word_lists, ratios, strict=True)):
-            if len(words) < _floor:
+            if len(words) < _floor or _fully_protected(
+                contents[i], words, line_id_lists[i], protected_line_ids_list[i], ccr_sources[i]
+            ):
                 results[i] = self._passthrough(contents[i], len(words))
                 continue
             for chunk_start in range(0, len(words), max_chunk_words):
@@ -2879,7 +2915,7 @@ class KompressCompressor(Transform):
                 chunk_queue.append((i, chunk_start, chunk_words, ratio))
 
         if not chunk_queue:
-            # Every input was short — all passthrough, no model needed.
+            # Every input was short or protected — all passthrough, no model needed.
             return [r for r in results if r is not None]
 
         # Load model once for the whole batch.
@@ -3097,6 +3133,9 @@ class KompressCompressor(Transform):
                         results[text_idx] = self._passthrough(content, n_words)
                         continue
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    results[text_idx] = self._passthrough(content, n_words)
+                    continue
 
             results[text_idx] = KompressResult(
                 compressed=compressed,

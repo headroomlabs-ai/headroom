@@ -21,6 +21,7 @@ ASTs; verified by the grammar-parity canary):
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +30,8 @@ sys.path.insert(0, str(REPO))
 
 
 def main() -> int:
+    # The process-wide syntax breaker would make fixtures depend on order.
+    os.environ["HEADROOM_CODE_SYNTAX_BREAKER"] = "0"
     from tests.parity.recorder import (
         _docstring_mode_inputs,
         _varied_code_inputs,
