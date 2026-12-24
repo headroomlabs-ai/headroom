@@ -1651,7 +1651,7 @@ def test_lookups_are_charged_to_the_network_not_the_credential(
     )
     # A loopback caller counts as trusted, which is where a credential used to
     # become part of the key.
-    with TestClient(_app(), client=("127.0.0.1", 50000)) as client:
+    with TestClient(_app(), client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         for index in range(2):
             client.get(
                 "/v1/models",
