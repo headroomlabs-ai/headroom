@@ -20,6 +20,7 @@ from headroom.memory.config import (
     TextBackend,
     VectorBackend,
 )
+from headroom.memory.ports import MemoryFilter
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -114,6 +115,15 @@ async def create_memory_system(
 
     # Create vector index
     vector_index = _create_vector_index(config)
+
+    # HNSW lives in process memory and nothing reads its saved file back, so fill it
+    # from the store. Otherwise a restart loses every memory saved or imported before.
+    from headroom.memory.adapters.hnsw import HNSWVectorIndex
+
+    if isinstance(vector_index, HNSWVectorIndex):
+        await vector_index.index_batch(
+            await store.query(MemoryFilter(limit=config.hnsw_max_entries))
+        )
 
     # Create text index
     text_index = _create_text_index(config)
