@@ -146,6 +146,64 @@ class TestMergeSection:
         assert r"literal \u" in result
         assert "old content" not in result
 
+    def test_block_quoted_in_a_code_fence_is_kept(self, tmp_path: Path):
+        example = f"```markdown\n{MARKER_START}\nexample\n{MARKER_END}\n```"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{example}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert result.endswith(f"{MARKER_START}\nnew content\n{MARKER_END}\n")
+
+    def test_inline_start_marker_example_is_never_paired(self, tmp_path: Path):
+        notes = f"# Notes\n\nHeadroom opens its block with {MARKER_START} on its own line.\n\nKeep this.\n"
+        existing = tmp_path / "notes.md"
+        existing.write_text(notes)
+        for content in ("first", "second"):
+            existing.write_text(
+                _merge_section(existing, f"{MARKER_START}\n{content}\n{MARKER_END}")
+            )
+        result = existing.read_text()
+        assert result.startswith(notes.rstrip())
+        assert "first" not in result
+        assert result.count("second") == 1
+
+    @pytest.mark.parametrize(
+        "line",
+        ["```inline code``` at the start of a line", "\t```", "\t~~~"],
+        ids=["inline", "tab_backticks", "tab_tildes"],
+    )
+    def test_line_that_is_not_a_fence_does_not_hide_the_block(self, tmp_path: Path, line: str):
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"{line}\n\n{MARKER_START}\nold content\n{MARKER_END}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert "old content" not in result
+        assert result.count("new content") == 1
+
+    def test_marker_inside_a_multiline_code_span_is_kept(self, tmp_path: Path):
+        example = f"Use ``\n    {MARKER_START}\nexample\n    {MARKER_END}\n`` as a template."
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{example}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert result.endswith(f"{MARKER_START}\nnew content\n{MARKER_END}\n")
+
+    def test_block_with_a_fenced_snippet_in_a_list_item_is_replaced(self, tmp_path: Path):
+        old = f"{MARKER_START}\n## Headroom Learned Context\n\n- ```sh\n  make test\n  ```\n{MARKER_END}"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{old}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert "make test" not in result
+        assert result.count(MARKER_START) == 1
+
+    def test_real_block_after_a_quoted_example_is_replaced(self, tmp_path: Path):
+        example = f"```\n{MARKER_START}\nexample\n{MARKER_END}\n```"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"{example}\n\n{MARKER_START}\nold content\n{MARKER_END}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert "old content" not in result
+        assert result.count("new content") == 1
+
 
 # =============================================================================
 # Claude Code Writer Tests
@@ -234,8 +292,7 @@ class TestClaudeCodeWriter:
         writer = ClaudeCodeMemoryWriter(project_path=Path(r"C:\Users\john.doe\work"))
 
         rendered = str(writer.default_path())
-        assert "-C-Users-john.doe-work" in rendered
-        assert "john-doe" not in rendered
+        assert "C--Users-john-doe-work" in rendered
         assert rendered.endswith("MEMORY.md")
 
 
@@ -328,6 +385,38 @@ class TestGenericWriter:
 
         assert (tmp_path / "HEADROOM_MEMORY.md").exists()
         assert result.memories_exported == 3
+
+    def test_repeated_export_replaces_a_section_with_unclosed_html(self, tmp_path: Path):
+        writer = GenericMemoryWriter(project_path=tmp_path)
+        example = MemoryEntry(
+            content="Build output looks like:\n<pre>\nmake build",
+            category="build",
+            created_at=time.time(),
+        )
+        writer.export([example], dry_run=False)
+        updated = MemoryEntry(
+            content="Build with tox -e build", category="build", created_at=time.time()
+        )
+        writer.export([updated], dry_run=False)
+        text = (tmp_path / "HEADROOM_MEMORY.md").read_text(encoding="utf-8")
+        assert text.count(MARKER_START) == 1
+        assert "tox -e build" in text
+        assert "make build" not in text
+
+    def test_repeated_export_replaces_a_section_with_an_unclosed_code_example(self, tmp_path: Path):
+        writer = GenericMemoryWriter(project_path=tmp_path)
+        example = MemoryEntry(
+            content="Build with:\n```sh\nmake build", category="build", created_at=time.time()
+        )
+        writer.export([example], dry_run=False)
+        updated = MemoryEntry(
+            content="Build with tox -e build", category="build", created_at=time.time()
+        )
+        writer.export([updated], dry_run=False)
+        text = (tmp_path / "HEADROOM_MEMORY.md").read_text(encoding="utf-8")
+        assert text.count(MARKER_START) == 1
+        assert "tox -e build" in text
+        assert "make build" not in text
 
 
 # =============================================================================

@@ -1995,8 +1995,9 @@ def test_wrap_codex_memory_prepare_only_uses_local_db_without_persisting_it(
             return None
 
     class FakeClaudeCodeAdapter:
-        def __init__(self, memory_dir: Path) -> None:
+        def __init__(self, memory_dir: Path, project_path: Path | None = None) -> None:
             self.memory_dir = memory_dir
+            self.project_path = project_path
 
     def fake_build_sync_backend(db_path: str) -> FakeBackend:
         backend_paths.append(db_path)
@@ -2005,6 +2006,8 @@ def test_wrap_codex_memory_prepare_only_uses_local_db_without_persisting_it(
     async def fake_sync_import(
         backend: FakeBackend, adapter: FakeClaudeCodeAdapter, user_id: str
     ) -> int:
+        # The import is scoped to this checkout, so a sibling's Claude folder is skipped.
+        assert adapter.project_path == project_dir
         imported_users.append(user_id)
         return 0
 

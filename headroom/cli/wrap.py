@@ -7881,7 +7881,7 @@ def _prepare_codex_wrap_state(
             async def _import_claude_memories() -> int:
                 backend = _build_sync_backend(db_path)
                 await backend._ensure_initialized()
-                adapter = ClaudeCodeAdapter(claude_memory_dir)
+                adapter = ClaudeCodeAdapter(claude_memory_dir, project_path=Path.cwd())
                 count = await sync_import(backend, adapter, mem_user)
                 await backend.close()
                 return count
