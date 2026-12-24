@@ -166,7 +166,7 @@ def test_first_run_opens_one_issue_keyed_to_the_iso_week(harness):
     (issue,) = state()["issues"]
     assert issue["title"] == "CodeQL triage: week of 2026-10-05 (2 critical/high open)"
     assert "<!-- codeql-triage:2026-W41 -->" in issue["body"]
-    assert "Critical: 1, high: 1." in issue["body"]  # medium is out of scope
+    assert "Critical: 1, high: 1." in issue["body"]  # medium is counted apart
     assert "https://github.com/o/r/security/code-scanning" in issue["body"]
 
 
@@ -188,7 +188,7 @@ def test_public_issue_and_comments_carry_only_counts(harness):
     assert "critical 1, high 2" in comment["body"]
     # The hidden state markers hold counts only, nothing derived from alert ids.
     markers = re.findall(r"<!-- codeql-triage-state:(.*?) -->", public_text)
-    assert markers == ["c1-h1", "c1-h2"]
+    assert markers == ["c1-h1-m0", "c1-h2-m0"]
 
 
 def test_rerun_same_day_creates_nothing(harness):
@@ -200,6 +200,18 @@ def test_rerun_same_day_creates_nothing(harness):
     (issue,) = state()["issues"]
     assert issue["comments"] == []
     assert "Nothing to do" in result.stdout
+
+
+def test_a_rerun_reports_a_changed_medium_count(harness):
+    set_alerts, state, _, run = harness
+    set_alerts(_alert(1, "medium"), _alert(2, "medium"))
+    run("2026-10-05")  # the issue says two medium alerts are open
+    set_alerts(_alert(1, "medium"))  # one dismissed
+    run("2026-10-06")
+    run("2026-10-07")  # nothing new since that comment
+
+    (comment,) = state()["issues"][0]["comments"]
+    assert "critical 0, high 0, medium 1." in comment["body"]
 
 
 def test_later_dispatch_reuses_a_closed_issue(harness):
@@ -259,7 +271,7 @@ def test_issue_carries_a_priority_label_for_vanta(harness):
     all_clear, medium_only, open_alert = state()["issues"]
     assert all_clear["labels"] == ["security", "P3"]
     assert medium_only["labels"] == ["security", "P2"]
-    assert "Medium alerts open when this issue was opened: 1 " in medium_only["body"]
+    assert "Medium alerts open when this issue was opened: 1. " in medium_only["body"]
     assert open_alert["labels"] == ["security", "P1"]
 
 

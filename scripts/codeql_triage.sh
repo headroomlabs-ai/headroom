@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Weekly CodeQL triage issue, run by .github/workflows/codeql-triage.yml.
 #
-# The issue is public, so it carries only counts of open critical/high alerts
-# and a link to the code scanning page (visible to authorized roles only):
+# The issue is public, so it carries only counts of open critical/high/medium
+# alerts and a link to the code scanning page (visible to authorized roles only):
 # never an alert's rule, file, line or number.
 #
 # Idempotent per ISO week. The week key is the ISO week of "today" (UTC), so a
@@ -58,7 +58,7 @@ marker="<!-- codeql-triage:${week_key} -->"
 # nothing in them is expanded and no single-quoted '$' or backtick is left for
 # ShellCheck (SC2016) to misread.
 alert_rows_jq=$(cat <<'JQ'
-.[] | select(.rule.security_severity_level == "critical" or .rule.security_severity_level == "high")
+.[] | select(.rule.security_severity_level | IN("critical", "high", "medium"))
     | "\(.rule.security_severity_level) \(.updated_at // .created_at)"
 JQ
 )
@@ -67,7 +67,7 @@ JQ
 last_state_jq=$(cat <<'JQ'
 .[0] as $issue
 | ([$issue] + (.[1:] | add // []))
-| map(select(.user.login == $bot) | {at: .created_at, s: ((.body // "") | capture("<!-- codeql-triage-state:(?<s>c[0-9]+-h[0-9]+) -->") | .s)})
+| map(select(.user.login == $bot) | {at: .created_at, s: ((.body // "") | capture("<!-- codeql-triage-state:(?<s>c[0-9]+-h[0-9]+(-m[0-9]+)?) -->") | .s)})
 | last // empty
 | "\(.s) \(.at)"
 JQ
@@ -86,15 +86,15 @@ older_weeks_jq=$(cat <<'JQ'
 JQ
 )
 
-# One "<severity> <updated_at>" row per open critical/high alert. Kept local:
+# One "<severity> <updated_at>" row per open critical/high/medium alert. Kept local:
 # only the counts are written to the issue.
-alerts_json="$(gh api --paginate -X GET "repos/$REPO/code-scanning/alerts" -f state=open -f per_page=100)"
-alerts="$(printf '%s' "$alerts_json" | jq -r "$alert_rows_jq")"
+alerts="$(gh api --paginate -X GET "repos/$REPO/code-scanning/alerts" -f state=open -f per_page=100 \
+  | jq -r "$alert_rows_jq")"
 critical="$(printf '%s' "$alerts" | grep -c '^critical ' || true)"
 high="$(printf '%s' "$alerts" | grep -c '^high ' || true)"
-medium="$(printf '%s' "$alerts_json" | jq -r '.[] | .rule.security_severity_level' | grep -c '^medium$' || true)"
+medium="$(printf '%s' "$alerts" | grep -c '^medium ' || true)"
 count=$((critical + high))
-state="c${critical}-h${high}"
+state="c${critical}-h${high}-m${medium}"
 state_marker="<!-- codeql-triage-state:${state} -->"
 link="https://github.com/$REPO/security/code-scanning?query=is%3Aopen+severity%3Acritical%2Chigh"
 # Priority label for Vanta (see the header).
@@ -161,14 +161,14 @@ if [ -n "$existing" ]; then
   changed_since="$(printf '%s\n' "$alerts" \
     | awk -v at="$recorded_at" 'NF == 2 && $2 > at { n++ } END { print n + 0 }')"
   if [ -n "$recorded" ] && [ "$recorded_state" = "$state" ] && [ "$changed_since" -eq 0 ]; then
-    echo "Week $week_key already has issue #$existing and the open critical/high alerts are unchanged. Nothing to do."
+    echo "Week $week_key already has issue #$existing and the open alerts are unchanged. Nothing to do."
     promote_and_supersede_if_open "$existing"
     exit 0
   fi
   {
     echo "$state_marker"
-    echo "Re-run on $today: the open critical/high alerts changed since the last update."
-    echo "Now open: critical $critical, high $high. Review them in code scanning: $link"
+    echo "Re-run on $today: the open alerts changed since the last update."
+    echo "Now open: critical $critical, high $high, medium $medium. Details are in code scanning: https://github.com/$REPO/security/code-scanning"
   } > comment.md
   gh issue comment "$existing" --repo "$REPO" --body-file comment.md
   echo "Week $week_key: posted updated counts to #$existing."
@@ -187,7 +187,7 @@ fi
   echo "### Open critical/high alerts: $count"
   echo
   if [ "$count" -eq 0 ] && [ "$medium" -gt 0 ]; then
-    echo "None. Medium alerts open when this issue was opened: $medium (re-runs track critical/high only). Fix or dismiss them, then close this issue."
+    echo "None. Medium alerts open when this issue was opened: $medium. Fix or dismiss them, then close this issue."
   elif [ "$count" -eq 0 ]; then
     echo "None. Close this issue to record the review."
   else
