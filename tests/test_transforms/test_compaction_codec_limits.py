@@ -10,7 +10,11 @@ from __future__ import annotations
 import json
 import time
 
-from headroom.transforms.compaction_codec import expand_compacted, factor_values
+from headroom.transforms.compaction_codec import (
+    MAX_PATH_SEGMENTS,
+    expand_compacted,
+    factor_values,
+)
 from headroom.transforms.smart_crusher import SmartCrusher
 
 
@@ -60,6 +64,31 @@ def test_decoded_output_is_bounded_by_the_text() -> None:
     start = time.perf_counter()
     assert expand_compacted(text) is None
     assert time.perf_counter() - start < 2.0
+
+
+def test_column_names_with_empty_path_segments_are_rejected() -> None:
+    # "." * 63 (64 empty segments at the segment limit) costs zero path
+    # characters while _assign builds 63 nested objects per row.
+    empty_segments = "." * (MAX_PATH_SEGMENTS - 1)
+    assert expand_compacted(f'[2]{{{empty_segments}:string}}\n""\n""\n') is None
+    for text in (
+        "[1]{a..b:string}\nx\n",
+        "[1]{.a:string}\nx\n",
+        "[1]{a.:string}\nx\n",
+        "[1]{.:string}\nx\n",
+        "[1]{:string}\nx\n",
+    ):
+        assert expand_compacted(text) is None, text
+
+
+def test_deep_path_cells_are_charged_per_allocated_object() -> None:
+    # A 64-segment name is legal (see the parity fixtures) and each present
+    # cell allocates 64 nested objects. Charging only path characters let
+    # these 50 short rows stay under the 64x cap; charging the allocated
+    # objects rejects the render. Mirrors the Rust decoder's test.
+    name = ".".join(["a"] * MAX_PATH_SEGMENTS)
+    text = f"[50]{{{name}:string}}\n" + '""\n' * 50
+    assert expand_compacted(text) is None
 
 
 def test_header_and_legend_lines_hold_no_cr() -> None:
