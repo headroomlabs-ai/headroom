@@ -1,0 +1,82 @@
+# pytest / unittest / Django test-runner noise. Failures, errors, the
+# "short test summary info" block and the final counts are never touched.
+domain: pytest
+scope:
+  - '^=+ test session starts =+\s*$'
+  - '^=+ .*\b\d+ (passed|failed|error|errors|skipped)\b.* in [\d.]+s'
+  - '^Ran \d+ tests? in [\d.]+s'
+rules:
+  - id: pytest.header
+    drop: '^(platform \w+ -- Python \d|rootdir: |configfile: |plugins: |cachedir: |asyncio: mode=|testpaths: |Django settings: |hypothesis profile |benchmark: |metadata: \{|django: version: |cov: )'
+    examples:
+      - in: |
+          ============================= test session starts ==============================
+          platform linux -- Python 3.11.9, pytest-8.3.2, pluggy-1.5.0
+          rootdir: /workspace
+          configfile: pyproject.toml
+          plugins: anyio-4.4.0, asyncio-0.23.8, cov-5.0.0
+          asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None
+          collected 12 items
+        out: |
+          ============================= test session starts ==============================
+          collected 12 items
+  - id: pytest.warnings-docs-link
+    drop: '^-- Docs: https://docs\.pytest\.org/en/\S+/how-to/capture-warnings\.html\s*$'
+    examples:
+      - in: |
+          -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+          ======================== 3 passed, 1 warning in 0.12s =========================
+        out: |
+          ======================== 3 passed, 1 warning in 0.12s =========================
+  - id: pytest.progress-all-passing
+    # A progress line with no F/E in it: only passes, skips and xfails.
+    drop: '^(\S+\.py )?[.sxX]+\s+\[\s*\d+%\]\s*$'
+    note: '[{n} progress lines with no failures]'
+    examples:
+      - in: |
+          tests/test_a.py ........                                                 [ 40%]
+          tests/test_b.py ...F..                                                   [ 70%]
+          tests/test_c.py ......s                                                  [100%]
+          === 1 failed, 9 passed in 0.31s ===
+        out: |
+          [1 progress lines with no failures]
+          tests/test_b.py ...F..                                                   [ 70%]
+          [1 progress lines with no failures]
+          === 1 failed, 9 passed in 0.31s ===
+  - id: pytest.progress-bare-dots
+    drop: '^[.sxX]{10,}\s*$'
+    note: '[{n} progress lines with no failures]'
+    examples:
+      - in: |
+          ..........................................
+          ....F.....
+          === 1 failed, 9 passed in 0.31s ===
+        out: |
+          [1 progress lines with no failures]
+          ....F.....
+          === 1 failed, 9 passed in 0.31s ===
+  - id: pytest.verbose-passed
+    drop: '::\S.*\sPASSED(\s+\[\s*\d+%\])?\s*$'
+    note: '[{n} PASSED lines]'
+    examples:
+      - in: |
+          tests/test_a.py::test_one PASSED                                         [ 33%]
+          tests/test_a.py::test_two FAILED                                         [ 66%]
+          tests/test_a.py::test_three PASSED                                       [100%]
+          === 1 failed, 9 passed in 0.31s ===
+        out: |
+          [1 PASSED lines]
+          tests/test_a.py::test_two FAILED                                         [ 66%]
+          [1 PASSED lines]
+          === 1 failed, 9 passed in 0.31s ===
+  - id: django.test-database
+    drop: '^(Creating|Destroying|Cloning) test database for alias ''\w+''(\.\.\.|…)?\s*$'
+    examples:
+      - in: |
+          Creating test database for alias 'default'...
+          System check identified no issues (0 silenced).
+          Destroying test database for alias 'default'...
+          Ran 4 tests in 0.020s
+        out: |
+          System check identified no issues (0 silenced).
+          Ran 4 tests in 0.020s

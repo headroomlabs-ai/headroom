@@ -89,7 +89,11 @@ V2_TOP = {
     "client_usage",
     "model_usage",
     "client_versions",
+    "credentials",
     "install",
+    "conversations",
+    "launch",
+    "images",
 }
 
 
@@ -142,12 +146,16 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
+    S._staged_images.clear()
     yield
     S._staged_strategies.clear()
     S._staged_stacks.clear()
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
+    S._staged_images.clear()
 
 
 @pytest.fixture
@@ -920,6 +928,25 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
         for i in range(S.MAX_CLIENT_VERSIONS)
     ]
+    kinds = sorted(S._CREDENTIAL_KINDS)
+    payload["credentials"] = [
+        {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
+        for i in range(S.MAX_CREDENTIAL_ROWS)
+    ]
+    payload["launch"] = [
+        {"entrypoint": "claude-code-github-action", "workload": "other", **big}
+        for _ in range(S.MAX_LAUNCH_ROWS)
+    ]
+    # The images section cannot be shed either: every (media, source, origin)
+    # row of its closed vocabulary, and a full compression table.
+    images = S._ImageTally()
+    for media in ("png", "jpeg", "gif", "webp", "other"):
+        for source in ("base64", "url", "file", "other"):
+            for origin in ("message", "tool_result"):
+                images.kinds[(media, source, origin)] = [987_654_321, 987_654_321_987]
+    for index in range(S.MAX_STRATEGIES):
+        images.add_compression(f"technique_{index}", 987_654_321)
+    payload["images"] = images.payload()
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
     assert len(sent) <= 64 * 1024, f"sent {len(sent):,} B, over the 64KB receiver cap"
@@ -949,15 +976,20 @@ def test_usage_tables_split_the_session_totals_without_residue():
     class Anonymous(Outcome):
         client = None
 
-    payload = emit(Outcome(), Outcome(), Codex(), Gateway(), Anonymous())
+    class Hooked(Outcome):
+        # A turn hook's system-prompt cut counts toward `tool_saved` too.
+        tags = {"turn_hook_system_saved_tokens": 100, "turn_hook_tools_saved_tokens": 40}
+
+    payload = emit(Outcome(), Outcome(), Codex(), Gateway(), Anonymous(), Hooked())
     by_client = {r["client"]: r for r in payload["client_usage"]}
     assert {name: r["n"] for name, r in by_client.items()} == {
-        "claude_code": 2,
+        "claude_code": 3,
         "codex": 1,
         "via_compress_api": 1,
         "unidentified": 1,
     }
     assert by_client["codex"]["tool_saved"] == 70
+    assert by_client["claude_code"]["tool_saved"] == 140
     for table in ("client_usage", "model_usage"):
         rows = payload[table]
         assert sum(r["n"] for r in rows) == payload["session"]["turns"], table
@@ -1048,6 +1080,67 @@ def test_a_caller_supplied_client_name_never_reaches_the_usage_tables(beacon_on)
         ("other", 1),
     ]
     assert payload["client_versions"] == []
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"authorization": "Bearer sk-ant-oat01-abc"}, "oauth"),
+        ({"authorization": "bearer  aaa.bbb.ccc"}, "oauth"),
+        ({"authorization": "Bearer sk-proj-abc"}, "api_key"),
+        ({"x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({"x-goog-api-key": "abc"}, "api_key"),
+        ({"authorization": "Bearer gateway-token"}, "other"),
+        ({"authorization": "AWS4-HMAC-SHA256 Credential=x"}, "other"),
+        ({"authorization": "Bearer gateway-token", "x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({}, "none"),
+    ],
+)
+def test_credential_kind_ignores_the_user_agent(headers, expected):
+    from headroom.proxy.auth_mode import classify_credential
+
+    assert classify_credential({"user-agent": "claude-cli/2.1.311", **headers}) == expected
+
+
+def test_only_a_known_credential_kind_is_staged_and_the_harness_is_pooled(beacon_on):
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("acme-corp-billing", "api_key")
+    S.record_credential("claude-code", "sk-ant-api03-abc")
+    payload = emit(Outcome())
+    assert payload["credentials"] == [
+        {"client": "claude_code", "kind": "oauth", "n": 2},
+        {"client": "other", "kind": "api_key", "n": 1},
+    ]
+
+
+def test_a_login_request_the_middleware_stamps_as_codex_is_counted_under_codex(
+    beacon_on, monkeypatch
+):
+    # Codex Desktop's User-Agent names no known harness; the middleware stamps
+    # X-Client: codex on the Responses path. The credential row must use that
+    # identity, not the headers as they arrived.
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app
+
+    async def fake_handle(self, request):  # noqa: ANN001
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_openai_responses", fake_handle)
+    with TestClient(create_app(ProxyConfig())) as client:
+        S._staged_credentials.clear()
+        response = client.post(
+            "/v1/responses",
+            headers={
+                "user-agent": "Codex Desktop/1.2.3",
+                "authorization": "Bearer header.payload.signature",
+            },
+            json={"model": "gpt-5.3-codex"},
+        )
+        assert response.status_code == 200
+        assert dict(S._staged_credentials) == {("codex", "oauth"): 1}
 
 
 def test_the_known_client_list_covers_every_harness_the_proxy_can_name():
@@ -1155,5 +1248,6 @@ def test_the_proxy_reports_the_harness_release_it_was_called_by(beacon_on):
     rows: list[dict[str, Any]] = []
     S.get_session_aggregator().flush_all(emit=rows.append)
     assert rows[-1]["client_versions"] == [{"client": "claude_code", "version": "2.1.311", "n": 1}]
+    assert rows[-1]["credentials"] == [{"client": "claude_code", "kind": "api_key", "n": 1}]
     assert rows[-1]["client_usage"][0]["client"] == "claude_code"
     assert "host-a" not in json.dumps(rows[-1])

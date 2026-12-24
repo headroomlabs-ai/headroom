@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -127,6 +128,18 @@ logger = logging.getLogger("headroom.proxy")
 
 _CODEX_WIRE_DEBUG_ENV = "HEADROOM_CODEX_WIRE_DEBUG"
 _CODEX_WIRE_DEBUG_DIR_ENV = "HEADROOM_CODEX_WIRE_DEBUG_DIR"
+
+
+GATEWAY_KOMPRESS_ENV = "HEADROOM_GATEWAY_KOMPRESS"
+
+
+def gateway_kompress_setting() -> bool | None:
+    """``HEADROOM_GATEWAY_KOMPRESS`` as on (True), off (False) or unset (None)."""
+
+    raw = os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
 
 
 def codex_wire_debug_enabled() -> bool:
@@ -1499,6 +1512,17 @@ def get_body_too_large_status() -> int:
     )
 
 
+def upstream_text_for_log(text: str) -> str:
+    """Upstream error text for a log line, or only its size when it may not be logged.
+
+    Below ``HEADROOM_STATE=full`` an upstream error body can echo request
+    content, so logs carry its length instead (see ``paths.logs_content``).
+    """
+    from headroom.paths import logs_content
+
+    return text if logs_content() else f"<{len(text)} chars withheld>"
+
+
 def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
     """Decode bytes to a string for **log/diagnostic display only**.
 
@@ -2262,8 +2286,8 @@ def _strip_internal_headers(headers: dict[str, str]) -> dict[str, str]:
     """
     mode = get_strip_internal_headers_mode()
     if mode == "disabled":
-        # Always return a copy so callers can mutate without surprise.
-        return dict(headers)
+        # A copy without the Headroom credentials (NEVER_FORWARDED_HEADERS).
+        return strip_internal_headers(headers, mode=mode)
     from headroom.proxy.tenant_key import (
         DEFAULT_TENANT_KEY_HEADER,
         TENANT_KEY_HEADER_ENV_VAR,
@@ -2319,6 +2343,51 @@ def merge_extra_headers(
     merged = {k: v for k, v in headers.items() if k.lower() not in lowered}
     merged.update(extra)
     return merged
+
+
+@functools.cache
+def _warn_openai_api_key_unset_once() -> None:
+    logger.warning(
+        "OpenAI request has no Authorization or api-key header and OPENAI_API_KEY is "
+        "not set; the upstream will likely reject it with 401. Send a key from the "
+        "client or set OPENAI_API_KEY in the proxy environment."
+    )
+
+
+def apply_openai_api_key_fallback(
+    headers: dict[str, str],
+    *,
+    upstream_url: str | None,
+    config: Any = None,
+    request_id: str | None = None,
+) -> dict[str, str]:
+    """Add the process OpenAI key only for a configured HTTPS OpenAI upstream.
+
+    The WebSocket OpenAI handshake has always used ``OPENAI_API_KEY`` as a
+    fallback. Keep the HTTP behavior aligned, but only send the process key to
+    the configured OpenAI target. A request-controlled custom base URL must not
+    redirect that credential to another provider or a plaintext HTTP endpoint.
+    """
+    if any(key.lower() in {"authorization", "api-key"} for key in headers):
+        return headers
+
+    from headroom.proxy.upstream_trust import is_trusted_openai_upstream
+
+    if not is_trusted_openai_upstream(upstream_url, config):
+        return headers
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        _warn_openai_api_key_unset_once()
+        return headers
+
+    authenticated = dict(headers)
+    authenticated["Authorization"] = f"Bearer {api_key}"
+    logger.debug(
+        "[%s] applied OPENAI_API_KEY fallback for trusted HTTP upstream",
+        request_id or "",
+    )
+    return authenticated
 
 
 def log_outbound_headers(
@@ -4512,6 +4581,30 @@ def _tool_search_reference_names(content: Any) -> list[str]:
             name = _tool_entry_name(entry)
             if name:
                 names.append(name)
+    return names
+
+
+def referenced_tool_names(messages: Any) -> set[str]:
+    """Return the tool names a ``tool_reference`` anywhere in ``messages`` loads.
+
+    A deferred (``defer_loading``) tool is billed only once a reference to it
+    is in the history. Both carriers count: Anthropic's server-side
+    ``tool_search_tool_result`` block and a client-side search's plain
+    ``tool_result`` (VS Code Copilot Chat). Never raises on odd shapes.
+    """
+    names: set[str] = set()
+    if not isinstance(messages, list):
+        return names
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in (
+                _TOOL_SEARCH_RESULT_TYPE,
+                "tool_result",
+            ):
+                names.update(_tool_search_reference_names(block.get("content")))
     return names
 
 
