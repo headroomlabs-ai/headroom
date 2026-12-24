@@ -8,6 +8,7 @@ These tests verify that:
 5. Streaming buffer detection works
 """
 
+import hashlib
 import json
 
 import pytest
@@ -16,6 +17,7 @@ from headroom.cache.compression_store import (
     get_compression_store,
     reset_compression_store,
 )
+from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.response_handler import (
     CCRResponseHandler,
     CCRToolCall,
@@ -285,6 +287,33 @@ class TestCCRRetrievalExecution:
         assert content["hash"] == hash_key
         # Full content is always returned — the complete original round-trips.
         assert json.loads(content["original_content"]) == items
+
+    def test_retrieval_keeps_non_ascii_text_readable(self):
+        """Non-Latin originals reach the model as text, not as \\uXXXX escapes."""
+        original = "ERROR Ошибка оплаты: нет связи с банком 支付失败"
+        hash_key = get_compression_store().store(original=original, compressed="[]")
+
+        result = CCRResponseHandler()._execute_retrieval(
+            CCRToolCall(tool_call_id="test_123", hash_key=hash_key)
+        )
+
+        assert result.success
+        assert original in result.content
+        assert json.loads(result.content)["original_content"] == original
+
+    def test_retrieval_from_history_keeps_non_ascii_text_readable(self):
+        """The history fallback serves the same readable text as the store."""
+        original = "\n".join(f"INFO Обработан заказ №{i}" for i in range(50))
+        hash_key = hashlib.sha256(original.encode()).hexdigest()[:24]
+        history = HistoryIndex([{"role": "tool", "content": original}])
+
+        result = CCRResponseHandler()._execute_retrieval(
+            CCRToolCall(tool_call_id="test_123", hash_key=hash_key), history
+        )
+
+        assert result.success
+        assert "INFO Обработан заказ №49" in result.content
+        assert json.loads(result.content)["original_content"] == original
 
     def test_retrieval_nonexistent_hash(self):
         """Handle retrieval of nonexistent hash."""

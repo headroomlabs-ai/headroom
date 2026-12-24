@@ -126,6 +126,7 @@ def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRT
             # producer's item count (zero for prose, the array length for JSON).
             {"hash": ccr_call.hash_key, "original_content": original},
             indent=2,
+            ensure_ascii=False,
         ),
         success=True,
         items_retrieved=1,
@@ -331,6 +332,9 @@ class CCRResponseHandler:
                         "original_item_count": entry.original_item_count,
                     },
                     indent=2,
+                    # The model reads this string: \uXXXX escapes make non-Latin
+                    # text cost several times the tokens of the original.
+                    ensure_ascii=False,
                 )
                 return CCRToolResult(
                     tool_call_id=ccr_call.tool_call_id,
