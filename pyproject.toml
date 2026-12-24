@@ -125,7 +125,7 @@ proxy = [
     # falls back to heuristics there. Transitive ORT backends use the same gate.
     "onnxruntime>=1.24.0; python_version>='3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     "onnxruntime>=1.16.0,<1.24.0; python_version<'3.11' or (python_version<'3.14' and sys_platform == 'darwin' and platform_machine == 'x86_64')",
-    "transformers>=5.5.0,<6.0",   # Tokenizer only (for Kompress)
+    "transformers>=5.25.0,<6.0",   # Tokenizer only (for Kompress)
     # File watcher for live code graph reindexing (--code-graph). watchdog 6.0.0
     # publishes no macOS wheel for Python 3.14, so installing it there needs a C
     # compiler. The watcher is optional and skips itself when watchdog is absent.
@@ -168,7 +168,7 @@ ml = [
     # PyTorch does not publish wheels for macOS 15 x86_64 at this floor, which
     # makes `headroom-ai[all]` unsatisfiable on Intel Macs (#1931).
     "torch>=2.12.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "transformers>=5.5.0,<6.0",
+    "transformers>=5.25.0,<6.0",
     # transformers >= 5.x requires huggingface-hub >= 1.5.0,< 3.0; pinning
     # the floor here prevents Kompress from silently falling back to
     # "unavailable" when a sibling install (e.g. `pip install
@@ -300,7 +300,7 @@ mcp = [
 voice = [
     "onnxruntime>=1.24.0; python_version>='3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     "onnxruntime>=1.16.0,<1.24.0; python_version<'3.11' or (python_version<'3.14' and sys_platform == 'darwin' and platform_machine == 'x86_64')",
-    "transformers>=5.5.0,<6.0",
+    "transformers>=5.25.0,<6.0",
     "torch>=2.12.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 # Voice training (includes voice deps + training extras)
@@ -467,8 +467,8 @@ constraint-dependencies = [
     "langsmith>=0.9.0",
     # CVE-2026-49825 (fix 0.4.5) and CVE-2026-141555 (fix 0.4.7) — transitive via lxml[html-clean]
     "lxml-html-clean>=0.4.7",
-    # CVE-2026-5241 (High) — direct optional dep for proxy/ml/voice; fix at 5.5.0
-    "transformers>=5.5.0",
+    # CVE-2026-5241 (High, fix 5.5.0) and CVE-2026-145808 (fix 5.25.0) — direct optional dep for proxy/ml/voice
+    "transformers>=5.25.0",
     # GHSA-xmj3-9gf7-h52w — Windows wheel namespace path traversal.
     "setuptools>=84.1.0",
     # CVE-2026-112940/112913/112907 (4.2.1), CVE-2026-144349/144350/144351 (4.3.0). The patched series requires Python 3.11;

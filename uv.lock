@@ -36,7 +36,7 @@ constraints = [
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "pygments", specifier = ">=2.20.0" },
     { name = "setuptools", specifier = ">=84.1.0" },
-    { name = "transformers", specifier = ">=5.5.0" },
+    { name = "transformers", specifier = ">=5.25.0" },
 ]
 overrides = [{ name = "pillow", specifier = ">=13.0.0" }]
 
@@ -2059,9 +2059,9 @@ requires-dist = [
     { name = "torch", marker = "(platform_machine != 'x86_64' or sys_platform != 'darwin') and extra == 'ml'", specifier = ">=2.12.1" },
     { name = "torch", marker = "(platform_machine != 'x86_64' or sys_platform != 'darwin') and extra == 'voice'", specifier = ">=2.12.1" },
     { name = "trafilatura", marker = "extra == 'html'", specifier = ">=1.6.0" },
-    { name = "transformers", marker = "extra == 'ml'", specifier = ">=5.5.0,<6.0" },
-    { name = "transformers", marker = "extra == 'proxy'", specifier = ">=5.5.0,<6.0" },
-    { name = "transformers", marker = "extra == 'voice'", specifier = ">=5.5.0,<6.0" },
+    { name = "transformers", marker = "extra == 'ml'", specifier = ">=5.25.0,<6.0" },
+    { name = "transformers", marker = "extra == 'proxy'", specifier = ">=5.25.0,<6.0" },
+    { name = "transformers", marker = "extra == 'voice'", specifier = ">=5.25.0,<6.0" },
     { name = "tree-sitter", marker = "extra == 'code'", specifier = ">=0.26.0,<0.27" },
     { name = "tree-sitter-language-pack", marker = "extra == 'code'", specifier = ">=0.10.0,<1.0" },
     { name = "truststore", specifier = ">=0.10.0" },
