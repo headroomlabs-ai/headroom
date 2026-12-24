@@ -84,6 +84,86 @@ _DIFF_HEADER_PATTERN = re.compile(
 
 _DIFF_CHANGE_PATTERN = re.compile(r"^[+-][^+-]")
 
+_AMBIGUOUS_SHEBANG_WORD = re.compile(r"""['"\\$\v\f\r]""")
+_SHELLS = {"bash", "sh", "dash", "ksh", "zsh"}
+
+
+def _split_env_string(args: str) -> list[str] | None:
+    """Mirror the Rust splitter and decline ambiguous GNU env syntax."""
+    words: list[str] = []
+    word: list[str] | None = None
+    quote = ""
+    for char in args:
+        if char in "\v\f\r" or (quote != "'" and char in "\\$"):
+            return None
+        if not quote and char in " \t\n":
+            if word is not None:
+                words.append("".join(word))
+                word = None
+            continue
+        if word is None:
+            if char == "#":
+                break
+            word = []
+        if char == quote:
+            quote = ""
+        elif not quote and char in "\"'":
+            quote = char
+        else:
+            word.append(char)
+    if quote:
+        return None
+    if word is not None:
+        words.append("".join(word))
+    return words
+
+
+def _has_shell_shebang(line: str) -> bool:
+    if not line.startswith("#!"):
+        return False
+    # Only spaces and tabs separate the interpreter from its arguments.
+    parts = re.split(r"[ \t]+", line[2:].lstrip(" \t"), maxsplit=1)
+    if _AMBIGUOUS_SHEBANG_WORD.search(parts[0]):
+        return False
+    program = parts[0].rsplit("/", 1)[-1]
+    if program != "env":
+        return program in _SHELLS
+    if len(parts) < 2:
+        return False
+
+    # Match the env options handled by read_shebang in the Rust compressor.
+    args = parts[1]
+    split = re.match(r"(?:-S|--split-string(?:=|[ \t]|$))", args)
+    if split:
+        words = _split_env_string(args[split.end() :])
+        if words is None:
+            return False
+    else:
+        if _AMBIGUOUS_SHEBANG_WORD.search(args):
+            return False
+        words = re.split(r"[ \t]+", args)
+    tokens = iter(words)
+    options = True
+    for word in tokens:
+        if word.startswith("-"):
+            if not options:
+                return False
+            if word == "--":
+                options = False
+            elif word in {"-u", "--unset", "-C", "--chdir"}:
+                next(tokens, None)
+            elif word.startswith(("--unset=", "--chdir=", "-u", "-C")):
+                continue
+            elif word not in {"-i", "-", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
+                return False
+            continue
+        if "=" in word:
+            options = False
+            continue
+        return word.rsplit("/", 1)[-1] in _SHELLS
+    return False
+
+
 # Code patterns by language
 _CODE_PATTERNS = {
     "python": [
@@ -1029,6 +1109,11 @@ def _try_detect_code(content: str) -> DetectionResult | None:
     lines = content.split("\n")[:100]  # Check first 100 lines
     if not lines:
         return None
+
+    # A short script can fall below the three-line threshold for keyword detection.
+    first_line = lines[0].removesuffix("\r") if len(lines) > 1 else lines[0]
+    if _has_shell_shebang(first_line):
+        return DetectionResult(ContentType.SOURCE_CODE, 0.95, {"language": "bash"})
 
     language_scores: dict[str, int] = {}
 

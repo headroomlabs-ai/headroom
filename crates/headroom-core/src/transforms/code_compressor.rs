@@ -1019,9 +1019,9 @@ const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'
 /// Split an `env -S` string as GNU env does, conservatively: space, tab and
 /// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
 /// carriage return anywhere (the splitting depends on the coreutils
-/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
-/// not modelled, so they yield `None`.
-fn split_env_string(s: &str) -> Option<Vec<String>> {
+/// version), escapes, `$` expansion and unbalanced quotes yield `None`.
+/// The flag records whether an unquoted comment ended the argument list.
+fn split_env_string(s: &str) -> Option<(Vec<String>, bool)> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote: Option<char> = None;
@@ -1036,7 +1036,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
                 word.get_or_insert_with(String::new);
             }
             (None, '\\' | '$') => return None,
-            (None, '#') if word.is_none() => return None,
+            (None, '#') if word.is_none() => return Some((words, true)),
             (None, ' ' | '\t' | '\n') => words.extend(word.take()),
             (None, c) => word.get_or_insert_with(String::new).push(c),
         }
@@ -1045,7 +1045,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
         return None;
     }
     words.extend(word);
-    Some(words)
+    Some((words, false))
 }
 
 /// Read the shebang opening `sample`. A direct interpreter path names its
@@ -1055,6 +1055,10 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
 /// value, and `VAR=value` assignments precede the program. Anything else
 /// makes the shebang ambiguous.
 fn read_shebang(sample: &str) -> Shebang {
+    fn base(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or_default()
+    }
+
     let Some(rest) = sample
         .trim_start_matches('\u{feff}')
         .lines()
@@ -1070,15 +1074,15 @@ fn read_shebang(sample: &str) -> Shebang {
     // read with confidence.
     let unquoted =
         |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
-    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
     if path.is_empty() || !unquoted(path) {
         return Shebang::Ambiguous;
     }
     if base(path) != "env" {
-        return Shebang::Program(base(path));
+        return Shebang::Program(base(path).to_string());
     }
     // Tokens before `-S` are plain words; `-S` splits everything after it.
     let mut tokens: Vec<String> = Vec::new();
+    let mut has_comment = false;
     let mut remaining = args.trim_start();
     while !remaining.is_empty() {
         let (word, tail) = remaining.split_once([' ', '\t']).unwrap_or((remaining, ""));
@@ -1087,9 +1091,10 @@ fn read_shebang(sample: &str) -> Shebang {
             .or_else(|| (word == "--split-string").then_some(""))
             .or_else(|| word.strip_prefix("-S"));
         if let Some(attached) = split {
-            let Some(words) = split_env_string(&format!("{attached} {tail}")) else {
+            let Some((words, comment)) = split_env_string(&format!("{attached} {tail}")) else {
                 return Shebang::Ambiguous;
             };
+            has_comment = comment;
             tokens.extend(words);
             break;
         }
@@ -1100,8 +1105,11 @@ fn read_shebang(sample: &str) -> Shebang {
         remaining = tail.trim_start();
     }
     let mut tokens = tokens.into_iter();
+    let mut options = true;
     while let Some(token) = tokens.next() {
         match token.as_str() {
+            "--" if options => options = false,
+            t if !options && t.starts_with('-') => return Shebang::Ambiguous,
             "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
             "-u" | "--unset" | "-C" | "--chdir" => {
                 if tokens.next().is_none() {
@@ -1111,9 +1119,20 @@ fn read_shebang(sample: &str) -> Shebang {
             t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
             t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
             t if t.starts_with('-') => return Shebang::Ambiguous,
-            t if t.contains('=') => {}
-            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
-            t => return Shebang::Program(base(t)),
+            t if t.contains('=') => options = false,
+            t => {
+                let program = base(t);
+                // BusyBox selects an applet from its arguments. For other
+                // launchers, only relax the comment and path rules when
+                // the interpreter itself is a supported shell.
+                if program.is_empty()
+                    || program == "busybox"
+                    || (!is_shell(program) && (has_comment || t.contains(ENV_SPLIT_SEPARATORS)))
+                {
+                    return Shebang::Ambiguous;
+                }
+                return Shebang::Program(program.to_string());
+            }
         }
     }
     Shebang::Ambiguous
@@ -1121,6 +1140,10 @@ fn read_shebang(sample: &str) -> Shebang {
 
 fn is_shell(program: &str) -> bool {
     matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
+}
+
+pub(super) fn has_shell_shebang(line: &str) -> bool {
+    matches!(read_shebang(line), Shebang::Program(program) if is_shell(&program))
 }
 
 /// True when the shebang forbids rewriting `code` as `language`: it is
@@ -4035,6 +4058,11 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // it, even with a hint.
         let body = js_parseable_shell_body();
         for shebang in [
+            "#!/usr/bin/env -S busybox sh # use the bundled shell",
+            "#!/usr/bin/env -S \"/opt/my bin/busybox\" sh",
+            "#!/usr/bin/env -S busybox sh",
+            "#!/usr/bin/env -S launcher sh # shell",
+            "#!/usr/bin/env -S \"/opt/my bin/launcher\" sh",
             "#!/usr/bin/env --frobnicate bash",
             "#!/usr/bin/env -S \"bash",
             "#!/usr/bin/env -S ${SHELL}",

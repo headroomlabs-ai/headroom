@@ -31,6 +31,65 @@ from headroom.transforms.error_detection import (
 )
 
 
+def test_shell_shebang_identifies_short_scripts() -> None:
+    for header in (
+        "#!/bin/bash",
+        "#!/bin/sh -e",
+        "#!/usr/bin/env bash",
+        "#!/usr/bin/env -S sh -e",
+        "#!/usr/bin/env -S --chdir=/tmp --unset=HOME bash",
+        "#!/usr/bin/env -S bash # use Bash from PATH",
+        '#!/usr/bin/env -S "/opt/my bin/bash" -e',
+        "#!/usr/bin/env -S -- bash",
+        "#!/usr/bin/env -S -- X=1 /bin/bash",
+        "#!/usr/bin/env -S X=foo#bar bash",
+        '#!/usr/bin/env -S "bash"',
+        '#!/usr/bin/env -S "/bin/bash" -e',
+        "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
+    ):
+        result = detect_content_type(f"{header}\ncd build\nexec make all")
+        assert result.content_type == ContentType.SOURCE_CODE
+        assert result.metadata["language"] == "bash"
+
+
+def test_plain_shebang_separators() -> None:
+    for program in ("/bin/bash", "/usr/bin/env bash"):
+        for separator in ("\x0b", "\x0c", "\r"):
+            script = f"#!{program}{separator}-e\ncd build\nexec make all"
+            assert detect_content_type(script).content_type == ContentType.PLAIN_TEXT
+        script = f"#!{program}\t-e\ncd build\nexec make all"
+        assert detect_content_type(script).metadata["language"] == "bash"
+
+
+def test_shell_shebang_with_crlf() -> None:
+    result = detect_content_type("#!/usr/bin/env -S bash -e\r\ncd build\r\nexec make all\r\n")
+    assert result.content_type == ContentType.SOURCE_CODE
+    assert result.metadata["language"] == "bash"
+
+
+def test_shell_name_in_an_argument_is_not_a_shell_shebang() -> None:
+    for header in (
+        "#!/usr/bin/other bash",
+        "#!/usr/bin/env",
+        "#!/usr/bin/env -S --unknown bash",
+        '#!/usr/bin/env -S "bash',
+        "#!/bin/bashful",
+        "#!/usr/bin/env -S -u X node bash",
+        "#!/usr/bin/env -S -C bash node",
+        '#!/usr/bin/env -S "node bash"',
+        "#!/usr/bin/env -S node # bash",
+        "#!/usr/bin/env -S X=1 # bash",
+        "#!/usr/bin/env -S -- node bash",
+        "#!/usr/bin/env -S -- -i bash",
+        "#!/usr/bin/env -S #/bin/bash",
+        "#!/usr/bin/env -S X=a\x0bnode bash",
+        "#!/usr/bin/env -S X=a\x0cnode bash",
+        "#!/usr/bin/env -S X=a\rnode bash",
+        "Documentation\n#!/bin/bash",
+    ):
+        assert detect_content_type(header).content_type == ContentType.PLAIN_TEXT
+
+
 def test_detect_content_type_handles_empty_and_plain_text() -> None:
     empty = detect_content_type("   ")
     assert empty.content_type is ContentType.PLAIN_TEXT
