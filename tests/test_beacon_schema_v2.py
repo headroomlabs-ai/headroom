@@ -1071,6 +1071,22 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on, e
     assert payload["shapes"]["by_content"], "the turn section crowded out every shape row"
 
 
+def test_shape_rows_kept_whole_are_not_marked_truncated(beacon_on, monkeypatch):
+    """Dropping the turn aggregates can free enough for every shape row."""
+    S.record_content_shape("content", "strategy", 9000, 3000)
+    payload = emit(turn_outcome(busy_turn(0)))
+    payload["turns"]["rows"].update(data=[], retrieval_data=[])
+    shapes = json.loads(json.dumps(payload["shapes"]))
+    without = {key: value for key, value in payload.items() if key != "turns"}
+    whole = len(S._fit_to_wire(without, S.resource_attributes(), compress=False))
+    monkeypatch.setattr(S, "_MAX_WIRE_BYTES", whole + 100)
+
+    sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+
+    assert len(sent) <= whole + 100 and "turns" not in payload
+    assert payload["shapes"] == shapes
+
+
 def test_a_body_just_over_the_budget_loses_only_the_turn_rows_it_must(beacon_on, monkeypatch):
     """Rows are trimmed one at a time, evenly across the sorted sample, and
     the retrieval rows and every shape row stay."""

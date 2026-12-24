@@ -2332,7 +2332,9 @@ MIN_SHAPE_ROWS_SENT = 16
 
 
 def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress: bool) -> bytes:
-    """Encode `payload`, shedding shape rows until it fits `_MAX_WIRE_BYTES`.
+    """Encode `payload`, shedding sampled rows until it fits `_MAX_WIRE_BYTES`.
+
+    Turn rows and shape rows go first, then the whole `turns` section.
 
     Budgets what ARRIVES, so the check runs against the compressed length when
     compression is on. That is what makes this self-cancelling: once gzip ships,
@@ -2375,6 +2377,7 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
         by_content = sorted(shapes.get("by_content") or [], key=lambda r: -r.get("n", 0))
         by_tool = sorted(shapes.get("by_tool") or [], key=lambda r: -r.get("n", 0))
         shape_rows = max(len(by_content), len(by_tool))
+        already_cut = bool(shapes.get("truncated"))
 
         def keep_turn_rows(count: int) -> None:
             # Spread evenly over the sorted sample, so what is left is one.
@@ -2389,7 +2392,7 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
                 by_content[:count], key=lambda r: (r.get("content", ""), r.get("strategy", ""))
             )
             shapes["by_tool"] = sorted(by_tool[:count], key=lambda r: r.get("shape", ""))
-            shapes["truncated"] = True
+            shapes["truncated"] = already_cut or count < shape_rows
 
         def fit(keep: Callable[[int], None], lo: int, hi: int) -> bool:
             """Keep the most rows in [lo, hi] that fit; False if `lo` does not.
