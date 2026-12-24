@@ -71,10 +71,13 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # ensure_process_trust() patches httpcore2 process-wide; undo it per test.
     try:
         import httpcore2
+        from httpcore2._async import connection as async_connection
+        from httpcore2._sync import connection as sync_connection
     except ImportError:
         pass
     else:
-        monkeypatch.setattr(httpcore2, "default_ssl_context", httpcore2.default_ssl_context)
+        for module in (httpcore2, sync_connection, async_connection):
+            monkeypatch.setattr(module, "default_ssl_context", module.default_ssl_context)
     tls_diagnostics._probe_cache.clear()
     tls_diagnostics._logged_hosts.clear()
 
@@ -367,6 +370,22 @@ class TestProcessTrust:
         assert get_session().get(fake_zscaler["url"]).status_code == 200
         async with get_async_session() as client:
             assert (await client.get(fake_zscaler["url"])).status_code == 200
+
+    async def test_https_proxy_handshake_follows_the_configured_trust(
+        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int], hub: None
+    ) -> None:
+        import httpx2
+
+        # The proxy's root is in no OS store, only in the additive bundle.
+        monkeypatch.setenv("HEADROOM_CA_BUNDLE", fake_zscaler["root"])
+        ensure_process_trust()
+
+        # A plain-http target makes the proxy handshake the only TLS one.
+        proxy, target = fake_zscaler["url"], "http://hub.invalid/"
+        with httpx2.Client(proxy=proxy, trust_env=False) as client:
+            assert client.get(target).status_code == 200
+        async with httpx2.AsyncClient(proxy=proxy, trust_env=False) as client:
+            assert (await client.get(target)).status_code == 200
 
     def test_httpx2_clients_never_share_a_context(self, _reset: list[int]) -> None:
         # truststore toggles check_hostname on the context during a handshake.

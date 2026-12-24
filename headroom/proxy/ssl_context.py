@@ -554,13 +554,22 @@ def _pin_httpx2_trust() -> None:
     certifi and the additive bundles are lost under the default policy, and an
     operator who left ``system`` out still gets the OS store. ``httpx2`` looks
     ``default_ssl_context`` up on ``httpcore2`` each time it builds a client.
+
+    The handshake with an ``https://`` proxy is separate: ``httpx2`` leaves its
+    context unset, and the connection modules use the name they imported.
     """
     try:
         import httpcore2
+        from httpcore2._async import connection as async_connection
+        from httpcore2._sync import connection as sync_connection
     except ImportError:
         return
 
-    httpcore2.default_ssl_context = lambda *, _trust_env=True: _httpx2_context()
+    def _default_ssl_context(*, _trust_env: bool = True) -> ssl.SSLContext:
+        return _httpx2_context()
+
+    for module in (httpcore2, sync_connection, async_connection):
+        setattr(module, "default_ssl_context", _default_ssl_context)  # noqa: B010
 
 
 def ensure_process_trust() -> bool:
