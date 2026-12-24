@@ -41,10 +41,21 @@ Public Python API: `OAuth2ClientCredentials`, `OAuth2Middleware`, `OAuth2Error`,
 - **None unless explicitly enabled.** The entry point is dormant until `--proxy-extension oauth2`
   is passed, and even then a **no-op** unless `HEADROOM_OAUTH2_TOKEN_URL` is set.
 - When active, it **overwrites the request `Authorization` header** with the minted bearer before
-  the backend runs. The client's own `Authorization`/`x-api-key` is intentionally replaced (the
-  proxy authenticates to the gateway on the client's behalf). *Compatibility note:* because the
-  request then carries a bearer, Headroom classifies it as OAuth-mode auth — same as supplying a
-  bearer yourself; no new classification path.
+  the backend runs. The client's own `Authorization` is intentionally replaced (the proxy
+  authenticates to the gateway on the client's behalf); other headers such as `x-api-key` are
+  forwarded as before. *Compatibility note:* because the request then carries a bearer, Headroom
+  classifies it as OAuth-mode auth — same as supplying a bearer yourself; no new classification
+  path.
+- A request carrying the client-chosen `x-headroom-base-url` header gets the minted bearer only
+  when every value's parsed origin (scheme, hostname, effective port) matches an upstream
+  configured for the proxy (`openai_api_url` / `OPENAI_TARGET_API_URL`, `anthropic_api_url`,
+  `ANTHROPIC_TARGET_API_URL`, `ANTHROPIC_FOUNDRY_BASE_URL`, the OMLX envs, LiteLLM's
+  `OPENAI_API_BASE` when a LiteLLM/any-llm backend is selected, or a built-in provider default).
+  Client-routing headers that select a provider (`ChatGPT-Account-ID` / Codex auth, Grok
+  `x-xai-token-auth` / UA, `x-goog-api-key`) are accepted only when that selected target is an
+  explicitly configured upstream. Any other destination is still proxied, but with no minted
+  bearer and no mint: the request is forwarded with its own headers. Lookalike hosts, other
+  schemes/ports, userinfo tricks and malformed URLs do not match.
 - No change to defaults, the request/response body, model routing, or compression.
 
 ## User stories (Given / When / Then)
@@ -87,7 +98,9 @@ ignored and the proxy starts without the middleware, as it did before #4737.
   routed through the proxy inherits it transparently.
 - **Providers:** effective for OpenAI-compatible / passthrough litellm backends (those that forward
   the request bearer upstream). `bedrock`/`vertex`/`sagemaker` authenticate from env and ignore the
-  bearer -> the extension warns and is a no-op there.
+  bearer -> the extension warns and is a no-op there. On a non-passthrough LiteLLM backend a
+  client-supplied model stays pinned to the backend's own provider prefix, so it cannot select a
+  different LiteLLM provider/egress host.
 - **Multi-process (multiple workers):** the token cache is per-process; each worker mints/refreshes
   independently. Acceptable for client-credentials (idempotent, low rate); no shared state, no
   cross-process lock needed. Documented so operators can size token-endpoint rate limits.
@@ -97,8 +110,12 @@ ignored and the proxy starts without the middleware, as it did before #4737.
 - Secrets are env-only; **never logged** and **never returned** to the client.
 - The IdP error body is **drained, not surfaced** (may echo sensitive context).
 - `token_url` is **https-enforced** (loopback exception for tests; explicit opt-out env).
-- The minted bearer is sent only to the configured upstream; the client's inbound credential is
-  replaced, not forwarded onward.
+- The minted bearer is sent only to the configured upstream. A client-chosen
+  `x-headroom-base-url` that does not resolve to a configured upstream origin gets no bearer
+  (and costs no mint); on requests that do receive the bearer the client's inbound `Authorization`
+  is replaced, while other headers (e.g. `x-api-key`) are still forwarded as before.
+- Static `HEADROOM_OAUTH2_HEADERS` are installed on LiteLLM's backend headers only, so they are
+  never attached to a client-chosen `x-headroom-base-url` host.
 
 ## Observability / logging / telemetry
 

@@ -98,3 +98,16 @@ def test_credential_itself_is_returned_verbatim() -> None:
     """Only the scheme is case-folded; the credential keeps its exact case."""
     mixed = "sk-AbC-123-XyZ"
     assert _caller_key_from_headers({"authorization": f"bearer {mixed}"}) == mixed
+
+
+def test_non_passthrough_backend_cannot_switch_provider_by_model() -> None:
+    """A client-supplied model must stay on the backend's own LiteLLM provider."""
+    pytest.importorskip("litellm")
+    from headroom.backends.litellm import LiteLLMBackend
+
+    azure = LiteLLMBackend(provider="azure")
+    assert azure.map_model_id("gpt-4") == "azure/gpt-4"
+    assert azure.map_model_id("azure/gpt-4") == "azure/gpt-4"
+    assert azure.map_model_id("openai/gpt-4") == "azure/openai/gpt-4"
+    vertex = LiteLLMBackend(provider="vertex_ai")
+    assert vertex.map_model_id("openai/gpt-4") == "vertex_ai/openai/gpt-4"

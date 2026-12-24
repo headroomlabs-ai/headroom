@@ -36,7 +36,9 @@ works behind corporate SSL-inspection where bundled-root TLS stacks fail.
 
 **Effective backends:** the injected bearer reaches the upstream only for OpenAI-compatible /
 passthrough litellm providers. `bedrock` / `vertex` / `sagemaker` authenticate from env and
-ignore it, so this extension is a no-op there (it logs a warning at startup).
+ignore it, so this extension is a no-op there (it logs a warning at startup). On a
+non-passthrough LiteLLM backend, a client-supplied model keeps the backend's provider
+prefix (e.g. `azure/...`), so it cannot switch egress to another LiteLLM provider.
 
 **Transport:** `token_url` must be `https` (loopback `http` is allowed for tests; set
 `HEADROOM_OAUTH2_ALLOW_INSECURE=1` to override). Tokens are minted with the standard library
@@ -63,3 +65,16 @@ Requires `headroom-ai` ≥ 0.40, where extension middleware runs inside the
 proxy's `HEADROOM_PROXY_TOKEN` gate: clients may then authenticate with
 `Authorization: Bearer <proxy token>` and the gate checks it before this
 extension replaces it with the upstream bearer.
+
+The destination is checked as well: a request with `x-headroom-base-url` gets the
+bearer only when that URL's resolved origin (scheme, hostname, effective port)
+matches an upstream configured for the proxy (`--openai-api-url` /
+`OPENAI_TARGET_API_URL`, `--anthropic-api-url` / `ANTHROPIC_TARGET_API_URL`,
+`ANTHROPIC_FOUNDRY_BASE_URL`, the OMLX envs, `OPENAI_API_BASE` for a LiteLLM
+backend, or a built-in provider default). Client-routing headers that pick a
+different provider (`ChatGPT-Account-ID` / Codex auth, Grok headers/UA,
+`x-goog-api-key`) get the bearer only when the selected target is explicitly
+configured. For any other host the request is forwarded untouched — no minted
+bearer, no static `HEADROOM_OAUTH2_HEADERS` and no token mint. Static headers are
+installed on LiteLLM's backend headers only and never follow a client-chosen base
+URL.
