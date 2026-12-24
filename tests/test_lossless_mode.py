@@ -170,11 +170,12 @@ def test_diff_strip_index_keeps_plus_minus() -> None:
 # --------------------------------------------------------------------------
 # compact_lossless dispatch + safety gates
 # --------------------------------------------------------------------------
-def test_compact_lossless_log_roundtrips_modulo_ansi() -> None:
-    log = "\x1b[31mfail\x1b[0m\n" + "fail\n" * 5
+def test_compact_lossless_log_is_byte_exact() -> None:
+    log = "\x1b[31mfail\x1b[0m\n" + "fail\n" * 20
     out = compact_lossless(log, "log")
-    # recoverable modulo ANSI: expand back == de-ANSI'd original
-    assert expand_runs(out) == strip_ansi(log)
+    # colour codes are content here: they survive the fold
+    assert out.startswith("\x1b[31mfail\x1b[0m\n")
+    assert expand_runs(out) == log
     assert len(out) < len(log)
 
 

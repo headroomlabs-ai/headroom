@@ -39,7 +39,7 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
-from .compression_store import pin_request_entries
+from .compression_store import pin_request_entries, store_refused_this_pass
 
 logger = logging.getLogger(__name__)
 
@@ -355,8 +355,10 @@ def _replay_tails(
                     end,
                 )
                 segment = copy.deepcopy(stripped[start:end])
-            if memo is not None:
-                # The live tail is next turn's first frozen tail.
+            if memo is not None and not store_refused_this_pass():
+                # The live tail is next turn's first frozen tail. After a CCR
+                # refusal it may hold a fallback that is only right while the
+                # store is full.
                 memo.put(key, segment)
             if live:
                 last_result = result

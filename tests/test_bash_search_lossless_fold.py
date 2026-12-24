@@ -17,12 +17,14 @@ import pytest
 
 from headroom.providers import OpenAIProvider
 from headroom.tokenizer import Tokenizer
+from headroom.transforms.content_detector import ContentType
 from headroom.transforms.content_router import (
     ContentRouter,
     ContentRouterConfig,
     _bash_command_is_search,
     _bash_command_lists_files,
     _bash_program,
+    _detect_content,
 )
 from headroom.transforms.lossless_compaction import search_heading, search_unheading
 
@@ -213,6 +215,23 @@ def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, toke
     assert any(t.endswith(":lossless_search") for t in transforms)
     assert search_unheading(out, clocks=True) == text
     assert [c for c in clocks if c not in out] == []
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_java_log_that_the_python_detector_calls_tabular_keeps_every_clock(
+    ccr, tokenizer, monkeypatch
+):
+    # The Python detector (no ONNX Runtime, or Windows) takes the comma in
+    # `Nov 24, 2026` for a CSV delimiter. The tabular compressor then competes
+    # with the search fold, and keeps only a sample of the records.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    row = _PREFIXED_CLOCKS["java-util-logging"]
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    assert _detect_content(text).content_type is ContentType.TABULAR
+    out, transforms = _route("cat app.log", text, ccr, tokenizer)
+    assert any(t.endswith(":lossless_search") for t in transforms), transforms
+    assert search_unheading(out, clocks=True) == text
 
 
 class _KeepEveryWordKompress:
