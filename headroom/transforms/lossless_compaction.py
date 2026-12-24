@@ -148,9 +148,49 @@ def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | No
     return splits
 
 
-# unified-diff ``index <sha>..<sha> <mode>`` line. The diff still applies
-# without it (git only uses it for rename/blob bookkeeping).
+# unified-diff ``index <sha>..<sha> <mode>`` line. A text diff still applies
+# without it (git only uses it for rename/blob bookkeeping); a binary one does
+# not, as git apply reads the binary file's blob IDs from it.
 _DIFF_INDEX_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+( [0-7]+)?$")
+# The lines git may print between ``diff --git`` and the ``index`` line.
+_GIT_EXTENDED_HEADERS = (
+    "old mode ",
+    "new mode ",
+    "deleted file mode ",
+    "new file mode ",
+    "copy from ",
+    "copy to ",
+    "rename from ",
+    "rename to ",
+    "similarity index ",
+    "dissimilarity index ",
+)
+# The start of a text hunk, read from the lines after an ``index`` line.
+_DIFF_HUNK_START_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ")
+# What follows a file header with no body: the next file's header or the ``-- ``
+# signature line that ends a format-patch patch (or the end of the text).
+_DIFF_NO_BODY_RE = re.compile(r"diff --git |-- (?:\n|$)")
+# Git's empty blob, in SHA-1 and in SHA-256 repositories.
+_EMPTY_BLOB_IDS = (
+    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+)
+
+
+def _is_empty_file_index(mode_line: str, index_line: str) -> bool:
+    """The index line of an empty file added or deleted.
+
+    The mode line says which side holds the file, and that side's ID (short or
+    ``--full-index``) is git's empty blob, so the line names no content.
+    """
+    old, new = index_line.split(" ")[1].split("..")
+    if mode_line.startswith("new file mode "):
+        blob = new
+    elif mode_line.startswith("deleted file mode "):
+        blob = old
+    else:
+        return False
+    return any(full.startswith(blob) for full in _EMPTY_BLOB_IDS)
 
 
 def strip_ansi(text: str) -> str:
@@ -216,12 +256,12 @@ class _OutputBudget:
     refused before it is allocated.
     """
 
-    def __init__(self, max_chars: int | None, had_trailing: bool) -> None:
+    def __init__(self, max_chars: int | None, had_trailing: bool, newline: int = 1) -> None:
         self.max_chars = max_chars
         self.used = 0
         # Without a trailing newline, the join drops the newline charged to
-        # the last line, so one more character fits.
-        self.slack = 0 if had_trailing else 1
+        # the last line, so that many more characters fit.
+        self.slack = 0 if had_trailing else newline
 
     def take(self, chars: int) -> None:
         if self.max_chars is None:
@@ -529,11 +569,33 @@ def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
 
 
 def diff_strip_index(text: str) -> str:
-    """Drop ``index <sha>..<sha>`` lines from a unified diff (still applies)."""
+    """Drop the ``index <sha>..<sha>`` line of each text file in a git diff (still applies).
+
+    Only a ``diff --git`` header's line goes: where a text hunk follows it, or
+    where an empty file is added or deleted and no body follows. Any other line
+    keeps blob IDs nothing else holds: a binary file's, which ``git apply``
+    needs, a nonempty file's under ``--irreversible-delete``, or one cut off
+    before its body. An example header quoted in a commit message stays too, as
+    message text follows it.
+    """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
-    out = [line for line in lines if not _DIFF_INDEX_RE.match(line)]
+    out: list[str] = []
+    in_header = False
+    for i, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            in_header = True
+        elif in_header:
+            in_header = line.startswith(_GIT_EXTENDED_HEADERS)
+            if _DIFF_INDEX_RE.match(line):
+                following = "\n".join(lines[i + 1 : i + 4])
+                if _DIFF_HUNK_START_RE.match(following) or (
+                    (i + 1 == len(lines) or _DIFF_NO_BODY_RE.match(following))
+                    and _is_empty_file_index(lines[i - 1], line)
+                ):
+                    continue
+        out.append(line)
     return _join(out, had_trailing)
 
 
@@ -608,13 +670,28 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
     must match the flag the fold was made with (``\\`` then counts as ``/``).
     ``max_chars`` bounds the output as in :func:`expand_runs`; without it, one
     long header can be copied onto every row after it.
+
+    Text whose every line ends in ``\\r\\n`` (the fold :func:`compact_lossless`
+    gives a ``\\r\\n`` listing) is decoded as its ``\\n`` form, and each line
+    gets its ``\\r`` back.
+    """
+    if _all_crlf(text):
+        lf = _path_unheading(text.replace("\r\n", "\n"), max_chars, backslash, newline=2)
+        return lf.replace("\n", "\r\n")
+    return _path_unheading(text, max_chars, backslash, newline=1)
+
+
+def _path_unheading(text: str, max_chars: int | None, backslash: bool, *, newline: int) -> str:
+    """:func:`path_unheading` once the ``\\r\\n`` line endings are handled.
+
+    ``newline`` is what each output newline will cost in the returned text.
     """
     seps = ("/", "\\") if backslash else ("/",)
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
     is_base = [ln != "" and "/" not in ln and not (backslash and "\\" in ln) for ln in lines]
-    budget = _OutputBudget(max_chars, had_trailing)
+    budget = _OutputBudget(max_chars, had_trailing, newline)
     out: list[str] = []
     current: str | None = None
     n = len(lines)
@@ -622,7 +699,7 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
     while i < n:
         line = lines[i]
         if current is not None and is_base[i]:
-            budget.take(len(current) + len(line) + 1)
+            budget.take(len(current) + len(line) + newline)
             out.append(current + line)
             i += 1
             continue
@@ -631,7 +708,7 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
             i += 1
             continue
         current = None
-        budget.take(len(line) + 1)
+        budget.take(len(line) + newline)
         out.append(line)
         i += 1
     return _join(out, had_trailing)
@@ -639,6 +716,11 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
 
 def _smaller(candidate: str, original: str) -> bool:
     return len(candidate) < len(original)
+
+
+def _all_crlf(text: str) -> bool:
+    """Every ``\\n`` in ``text`` ends a ``\\r\\n``, and there is at least one."""
+    return "\r\n" in text and text.count("\n") == text.count("\r\n")
 
 
 #: Env kill-switch for every fold in this module. Read per call (not cached at
@@ -672,9 +754,25 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     must reconstruct the original shape itself, which costs output tokens on
     reasoning models. Operators need to be able to turn that off without
     resorting to ``--no-optimize`` (which disables all compression).
+
+    A path listing or diff whose every line ends in ``\\r\\n`` (output that went
+    through a PowerShell pipeline) is folded as ``\\n`` text and given its
+    ``\\r`` back: those folds match whole lines, and a trailing ``\\r`` stops
+    them from matching any. The mapping is exact when no ``\\n`` stands alone.
+    The other folds already fold such text as it is, and their inverses read
+    what they return.
     """
     if not content or not _lossless_compaction_enabled():
         return content
+    if kind in ("paths", "diff") and _all_crlf(content):
+        folded = _compact_lossless(content.replace("\r\n", "\n"), kind, listing)
+        candidate = folded.replace("\n", "\r\n")
+        return candidate if _smaller(candidate, content) else content
+    return _compact_lossless(content, kind, listing)
+
+
+def _compact_lossless(content: str, kind: str, listing: bool) -> str:
+    """:func:`compact_lossless` once the ``\\r\\n`` line endings are handled."""
     try:
         if kind == "log":
             # ANSI is non-semantic and dropped one-way; run-collapse must be

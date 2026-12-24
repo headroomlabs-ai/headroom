@@ -1,0 +1,147 @@
+From 46408f2b3879482c3946a2423f47490be2dc40e2 Mon Sep 17 00:00:00 2001
+From: p <p@p>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH 1/2] Raise twelve settings
+
+
+diff --git a/settings.py b/settings.py
+index f7e1f36..7ce239b 100644
+--- a/settings.py
++++ b/settings.py
+@@ -6,7 +6,7 @@ setting_4 = 4
+ setting_5 = 5
+ setting_6 = 6
+ setting_7 = 7
+-setting_8 = 8
++setting_8 = 1008
+ setting_9 = 9
+ setting_10 = 10
+ setting_11 = 11
+@@ -22,7 +22,7 @@ setting_20 = 20
+ setting_21 = 21
+ setting_22 = 22
+ setting_23 = 23
+-setting_24 = 24
++setting_24 = 1024
+ setting_25 = 25
+ setting_26 = 26
+ setting_27 = 27
+@@ -38,7 +38,7 @@ setting_36 = 36
+ setting_37 = 37
+ setting_38 = 38
+ setting_39 = 39
+-setting_40 = 40
++setting_40 = 1040
+ setting_41 = 41
+ setting_42 = 42
+ setting_43 = 43
+@@ -54,7 +54,7 @@ setting_52 = 52
+ setting_53 = 53
+ setting_54 = 54
+ setting_55 = 55
+-setting_56 = 56
++setting_56 = 1056
+ setting_57 = 57
+ setting_58 = 58
+ setting_59 = 59
+@@ -70,7 +70,7 @@ setting_68 = 68
+ setting_69 = 69
+ setting_70 = 70
+ setting_71 = 71
+-setting_72 = 72
++setting_72 = 1072
+ setting_73 = 73
+ setting_74 = 74
+ setting_75 = 75
+@@ -86,7 +86,7 @@ setting_84 = 84
+ setting_85 = 85
+ setting_86 = 86
+ setting_87 = 87
+-setting_88 = 88
++setting_88 = 1088
+ setting_89 = 89
+ setting_90 = 90
+ setting_91 = 91
+@@ -102,7 +102,7 @@ setting_100 = 100
+ setting_101 = 101
+ setting_102 = 102
+ setting_103 = 103
+-setting_104 = 104
++setting_104 = 1104
+ setting_105 = 105
+ setting_106 = 106
+ setting_107 = 107
+@@ -118,7 +118,7 @@ setting_116 = 116
+ setting_117 = 117
+ setting_118 = 118
+ setting_119 = 119
+-setting_120 = 120
++setting_120 = 1120
+ setting_121 = 121
+ setting_122 = 122
+ setting_123 = 123
+@@ -134,7 +134,7 @@ setting_132 = 132
+ setting_133 = 133
+ setting_134 = 134
+ setting_135 = 135
+-setting_136 = 136
++setting_136 = 1136
+ setting_137 = 137
+ setting_138 = 138
+ setting_139 = 139
+@@ -150,7 +150,7 @@ setting_148 = 148
+ setting_149 = 149
+ setting_150 = 150
+ setting_151 = 151
+-setting_152 = 152
++setting_152 = 1152
+ setting_153 = 153
+ setting_154 = 154
+ setting_155 = 155
+@@ -166,7 +166,7 @@ setting_164 = 164
+ setting_165 = 165
+ setting_166 = 166
+ setting_167 = 167
+-setting_168 = 168
++setting_168 = 1168
+ setting_169 = 169
+ setting_170 = 170
+ setting_171 = 171
+@@ -182,7 +182,7 @@ setting_180 = 180
+ setting_181 = 181
+ setting_182 = 182
+ setting_183 = 183
+-setting_184 = 184
++setting_184 = 1184
+ setting_185 = 185
+ setting_186 = 186
+ setting_187 = 187
+-- 
+2.55.0.windows.2
+
+
+From 2e7d2aa494623fc39a1ac6db34c1310a6e017247 Mon Sep 17 00:00:00 2001
+From: p <p@p>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH 2/2] Explain the header
+
+The old patch started with
+
+diff --git a/example b/example
+index 0123abc..def4567 100644
+--- a/example
++++ b/example
+
+and nothing else.
+
+diff --git a/notes.txt b/notes.txt
+new file mode 100644
+index 0000000..879de50
+--- /dev/null
++++ b/notes.txt
+@@ -0,0 +1,2 @@
++one
++TWO
+-- 
+2.55.0.windows.2
+
