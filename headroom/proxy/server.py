@@ -3244,7 +3244,7 @@ class HeadroomProxy(
                 )
 
                 logger.warning(
-                    f"Request failed (attempt {attempt + 1}), retrying in {delay_with_jitter:.0f}ms: {e}"
+                    f"Request failed (attempt {attempt + 1}), retrying in {delay_with_jitter:.0f}ms: {e!r}"
                 )
                 if await self._wait_for_retry_delay_or_shutdown(delay_with_jitter / 1000):
                     logger.info(

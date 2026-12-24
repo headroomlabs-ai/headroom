@@ -13543,7 +13543,7 @@ class OpenAIHandlerMixin:
                 request.method,
                 path,
                 _path_for_log(url),
-                e,
+                repr(e),
             )
             from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
@@ -13760,7 +13760,7 @@ class OpenAIHandlerMixin:
                     request.method,
                     path,
                     _path_for_log(url),
-                    e,
+                    repr(e),
                 )
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
