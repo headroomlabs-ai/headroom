@@ -1042,6 +1042,46 @@ def _client_marker_positions(
     return positions
 
 
+def _nested_sub_blocks(
+    messages: list[dict[str, Any]],
+) -> list[tuple[int, int, Any, list[Any]]]:
+    """(message, block, tool_use_id, sub-blocks) of every block with list content."""
+    found = []
+    for mi, msg in enumerate(messages):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for bi, b in enumerate(content):
+            inner = b.get("content") if isinstance(b, dict) else None
+            if isinstance(inner, list):
+                found.append((mi, bi, b.get("tool_use_id"), inner))
+    return found
+
+
+def _client_nested_checkpoint_survives(
+    client_messages: list[dict[str, Any]], out: list[dict[str, Any]]
+) -> bool:
+    """True when a client marker inside a tool result is still on its sub-block outbound.
+
+    A sub-block that compression merged away maps to the last surviving one,
+    where the merge and ``prefix_replay._restore_cache_control`` both put its
+    marker. A marker the prefix replay restored on another sub-block of the
+    same result is an earlier turn's, not the client's current checkpoint.
+    """
+    # Keyed by position only: a malformed tool_use_id may be an unhashable list.
+    outbound = {(mi, bi): (tid, inner) for mi, bi, tid, inner in _nested_sub_blocks(out)}
+    for mi, bi, tid, inner in _nested_sub_blocks(client_messages):
+        o_tid, o_inner = outbound.get((mi, bi), (None, None))
+        if tid != o_tid or not o_inner:
+            continue
+        for si, sub in enumerate(inner):
+            if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
+                target = o_inner[min(si, len(o_inner) - 1)]
+                if isinstance(target, dict) and isinstance(target.get("cache_control"), dict):
+                    return True
+    return False
+
+
 def normalize_message_cache_control(
     messages: list[dict[str, Any]],
     previous_forwarded_messages: list[dict[str, Any]] | None = None,
@@ -1123,6 +1163,7 @@ def normalize_message_cache_control(
         *,
         anchor: bool,
         block_idx: int | None = None,
+        anchor_floor: int = -1,
     ) -> bool:
         msg = out[target_idx]
         content = msg.get("content")
@@ -1139,6 +1180,11 @@ def normalize_message_cache_control(
             breakpoint_index = _breakpoint_index(
                 content, msg, target_idx, previous_forwarded_messages
             )
+            if breakpoint_index <= anchor_floor:
+                # Re-anchoring would land on or before an earlier client
+                # checkpoint in this message, overwriting its TTL and leaving
+                # the final block unmarked: keep the client's final block.
+                breakpoint_index = len(content) - 1
         else:
             breakpoint_index = len(content) - 1
         # Anthropic content blocks are dictionaries, but callers can still
@@ -1173,7 +1219,10 @@ def normalize_message_cache_control(
             for mi, bi, marker in positions:
                 is_newest = (mi, bi) == (newest_mi, newest_bi)
                 if is_newest and newest_on_final_block:
-                    placed = _place(mi, marker, anchor=True)
+                    earlier_in_message = [b for m, b, _ in positions[:-1] if m == mi]
+                    placed = _place(
+                        mi, marker, anchor=True, anchor_floor=max(earlier_in_message, default=-1)
+                    )
                 else:
                     placed = _place(mi, marker, anchor=False, block_idx=bi)
                 placed_any = placed or placed_any
@@ -1181,7 +1230,19 @@ def normalize_message_cache_control(
                 return out
             return messages
 
-    if not place_unmarked and client_messages is not None and not positions:
+    if (
+        client_messages is not None
+        and not positions
+        and (not place_unmarked or _client_nested_checkpoint_survives(client_messages, out))
+    ):
+        # A checkpoint the client put inside a tool_result is still the
+        # client's message breakpoint: adding a generated one on top can push
+        # the request past the four-breakpoint budget, and the budget guard
+        # would then drop the client's nested checkpoint instead. Only while
+        # it survives on the same sub-block outbound: a path that
+        # stripped it (the cache-mode delta) still needs the generated
+        # breakpoint, and a nested marker replayed from an earlier turn's
+        # prefix is not the client's current checkpoint.
         return out if changed else messages
 
     # Legacy: re-place exactly one breakpoint on the last block-style message.
