@@ -483,6 +483,31 @@ snapshot — not a delta — carrying:
   of 15 allow-listed `HEADROOM_*` variables, each reduced to a short slug; the list is
   `_CONFIG_ENV_KEYS` in `headroom/telemetry/session.py`). `headroom telemetry --show` prints
   the exact payload.
+- **Conversations** (`conversations`): how many separate conversations the session carried,
+  and its turns and tokens split three ways: a coding agent's `main` conversation, the
+  `helper` (sub-agent) conversations it started, and `unknown` for everything else. For each
+  group there are two small histograms: how many tokens a conversation's first request
+  carried, and how many model calls it made, plus a count of conversations that were already
+  under way when first seen. A conversation is only called a helper when the
+  agent says so itself; today that is Claude Code, which marks a sub-agent's requests with an
+  `x-claude-code-agent-id` header. Headroom uses that header and
+  `x-claude-code-session-id` to group requests in memory and sends neither: the payload
+  holds the counts, never an id, an agent name or anything from the prompt.
+- **How the agent was started** (`launch`): the session's turns and tokens split by how
+  Claude Code says it was started: an interactive session, a headless run (`claude -p`, the
+  GitHub Action, the Agent SDK) or a turn started by a scheduled task. Claude Code states
+  this in an attribution line at the top of its system prompt
+  (`x-anthropic-billing-header: ... cc_entrypoint=cli; cc_workload=cron;`). Headroom reads
+  those two fields and nothing else: not the Claude Code version or any other field on the
+  line, and no other part of the prompt. Each value is sent only if it is on a fixed list of
+  known Claude Code values (`cli`, `sdk-cli`, `sdk-ts`, `sdk-py`, `claude-vscode`,
+  `claude-code-github-action`; `cron`); anything else is counted as `other`, a request
+  with no such line (every other client) as `none`, and a session reports at most 12 rows.
+- **Credential kind** (`credentials`): how many requests each coding agent made with a login
+  (`oauth`, for example a Claude subscription), with an API key (`api_key`), with some other
+  credential (`other`) or with none. Headroom looks only at which header carried the
+  credential and at its public prefix (`sk-ant-oat`, `sk-`); no part of the credential is
+  sent or logged.
 
 Alongside each report go resource attributes: a random per-install UUID, Headroom version,
 OS type, CPU architecture, and — when known — install mode and detected stack.
