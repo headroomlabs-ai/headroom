@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from headroom.cache.prefix_replay import skipped_in_replay
 from headroom.log_safety import describe_exception
 from headroom.proxy.tool_schema_savings_policy import (
     HOOK_TOOL_DETAIL,
@@ -104,6 +105,19 @@ class TurnContext:
     # Keys compare within one endpoint: the same session header gives a
     # different key on /v1/messages and /v1/responses.
     conversation: str | None = None
+    # Names of hooks that asked, in ``on_request``, to see this turn's response
+    # (see :meth:`request_redrive`). Read by the gateway contract to decide
+    # whether the turn carries the ``redrive`` obligation.
+    redrive_requests: set[str] = field(default_factory=set)
+
+    def request_redrive(self, hook_name: str) -> None:
+        """Ask for this turn's response half: ``hook_name`` changed the request
+        in a way its ``on_response`` may need to re-drive. Pass the hook's
+        ``name``, or its class name if the hook has no ``name``.
+
+        Only consulted for hooks that set ``declares_redrive = True``; a hook
+        without it is assumed to need every turn's response, as before."""
+        self.redrive_requests.add(hook_name)
 
     def record_savings(
         self,
@@ -162,6 +176,19 @@ class TurnHook(Protocol):
     # re-drive in ``on_response`` leave it unset and run buffered-only. Absent ⇒
     # False (conservative). See :func:`run_request_hooks`.
     stream_safe: bool
+
+    # Optional: set True if this hook calls ``ctx.request_redrive(self.name)`` in
+    # ``on_request`` on exactly the turns its ``on_response`` may need to
+    # re-drive. Absent ⇒ False: every buffered turn is assumed to need it.
+    declares_redrive: bool
+
+    # Optional: set False if this hook's ``on_request`` message rewrites are
+    # not prefix-stable, i.e. its output for message i depends on anything but
+    # messages 0..i (later messages, the turn number, hook state, the clock).
+    # Absent ⇒ True. ``HEADROOM_PREFIX_MODE=replay`` re-runs hooks over the
+    # whole history every turn, so it skips such a hook (see
+    # :func:`headroom.cache.prefix_replay.warn_prefix_unstable`).
+    prefix_stable: bool
 
     # Optional: run order among registered hooks, lowest first (stable for
     # ties; absent ⇒ DEFAULT_HOOK_PRIORITY). Convention: routers 10-49 (an
@@ -327,6 +354,7 @@ def run_request_hooks(
     ctx: TurnContext,
     *,
     stream_safe_only: bool = False,
+    prefix_stable_only: bool = False,
     system_forwarded: Callable[[TurnContext], bool] | None = None,
     measured_messages: Callable[[TurnContext], Any] | None = None,
 ) -> None:
@@ -351,6 +379,9 @@ def run_request_hooks(
     attribute run; fold-only hooks (which never re-drive) set it and thus keep
     working on streamed OpenAI-compatible traffic. Default off ⇒ conservative:
     a hook is treated as buffered-only unless it declares itself stream-safe.
+
+    ``prefix_stable_only=True`` (replay mode) skips hooks that set
+    ``prefix_stable = False``.
     """
     # Deferral booked before or by a hook; reconciled once every hook has run,
     # since a later hook may un-defer booked tools (tool search's hot tools).
@@ -368,6 +399,8 @@ def run_request_hooks(
     after_system: int | None = None
     for hook in registered_turn_hooks():
         if stream_safe_only and not getattr(hook, "stream_safe", False):
+            continue
+        if prefix_stable_only and getattr(hook, "prefix_stable", True) is False:
             continue
         fn = getattr(hook, "on_request", None)
         if fn is None:
@@ -470,15 +503,23 @@ def run_request_hooks(
 
 
 async def run_response_hooks(
-    ctx: TurnContext, response: dict[str, Any], call_model: CallModel
+    ctx: TurnContext,
+    response: dict[str, Any],
+    call_model: CallModel,
+    *,
+    prefix_stable_only: bool = False,
 ) -> dict[str, Any]:
     """Run every hook's ``on_response``, chaining any replacements.
 
     Returns the (possibly replaced) response. Inert when no hooks are registered
     (returns ``response`` unchanged); a failing hook is logged and skipped.
+    ``prefix_stable_only`` skips the hooks :func:`run_request_hooks` skipped,
+    so a hook never answers a turn whose request it did not see.
     """
     current = response
     for hook in registered_turn_hooks():
+        if prefix_stable_only and getattr(hook, "prefix_stable", True) is False:
+            continue
         fn = getattr(hook, "on_response", None)
         if fn is None:
             continue
@@ -504,9 +545,13 @@ async def run_responses_create_hooks(
 
     Inert (returns False) when no hook defines the method. A failing hook is
     logged and skipped. A sync method is accepted as well as a coroutine.
+    Replay mode skips hooks that set ``prefix_stable = False``, as
+    :func:`run_request_hooks` does.
     """
     current: dict[str, Any] = body
     for hook in registered_turn_hooks():
+        if skipped_in_replay(hook):
+            continue
         fn = getattr(hook, "on_responses_create", None)
         if fn is None:
             continue

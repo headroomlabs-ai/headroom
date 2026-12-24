@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict, deque
 from contextvars import ContextVar
@@ -1331,6 +1332,11 @@ class PrefixCacheTracker:
         # restored or re-created tracker counts its transcript once more
         # rather than aliasing another conversation.
         self.savings_key: str = os.urandom(8).hex()
+        # When a compress session last renewed the CCR entries its transcript
+        # points at (see ``CompressionStore.renew``); per replica, not shared.
+        self.ccr_renewed_at: float = 0.0
+        # The retention that check renewed for; a longer one re-checks at once.
+        self.ccr_renewed_for: float = 0.0
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads
@@ -1917,6 +1923,9 @@ class SessionTrackerStore:
         # snapshot is the one in ``_lineages``.
         self._lineage_history: dict[str, deque[tuple[list[Any], int]]] = {}
         self._turn_counter = itertools.count(1)
+        # Orders :meth:`replace` (a worker thread) with removals (the loop),
+        # so a tracker swapped in never revives one evicted meanwhile.
+        self._removal_lock = threading.Lock()
         self._max_bytes = budget_bytes(SESSION_TRACKER_MAX_MB_ENV, DEFAULT_SESSION_TRACKER_MAX_MB)
         self._max_sessions = count_limit(
             SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
@@ -2054,7 +2063,8 @@ class SessionTrackerStore:
 
     def _discard_tracker(self, tracker_key: str) -> None:
         """Remove a tracker and any lineage indexes that point to it."""
-        self._trackers.pop(tracker_key, None)
+        with self._removal_lock:
+            self._trackers.pop(tracker_key, None)
         self._lineage_history.pop(tracker_key, None)
         for session_id, family in list(self._lineages.items()):
             family.pop(tracker_key, None)
@@ -2359,9 +2369,10 @@ class SessionTrackerStore:
         if now - self._last_cleanup < self._cleanup_interval:
             return
 
-        expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
-        for sid in expired:
-            del self._trackers[sid]
+        with self._removal_lock:
+            expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
+            for sid in expired:
+                del self._trackers[sid]
 
         if expired:
             # Keep the lineage index in step with the tracker map.
@@ -2605,6 +2616,17 @@ class SessionTrackerStore:
             return False
         self._trackers[key] = tracker
         return True
+
+    def replace(self, key: str, current: PrefixCacheTracker, tracker: PrefixCacheTracker) -> bool:
+        """Put ``tracker`` under ``key`` only while ``current`` is still the one
+        there; ``False`` when it was evicted, expired or replaced meanwhile, so
+        a turn that fetched a newer copy never brings an evicted session back
+        past the tracker cap. Safe from a worker thread."""
+        with self._removal_lock:
+            if self._trackers.get(key) is not current:
+                return False
+            self._trackers[key] = tracker
+            return True
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

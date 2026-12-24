@@ -292,6 +292,10 @@ class PipelineExtensionManager:
     def enabled(self) -> bool:
         return bool(self._extensions)
 
+    @property
+    def extensions(self) -> tuple[Any, ...]:
+        return tuple(self._extensions)
+
     def add(self, extension: Any) -> None:
         """Attach an extension after construction.
 
@@ -317,8 +321,13 @@ class PipelineExtensionManager:
         response: Any = None,
         outcome: OutcomeSnapshot | None = None,
         metadata: dict[str, Any] | None = None,
+        prefix_stable_only: bool = False,
     ) -> PipelineEvent:
-        """Emit a canonical lifecycle event and return the final event state."""
+        """Emit a canonical lifecycle event and return the final event state.
+
+        ``prefix_stable_only=True`` (send stages in replay mode) skips
+        extensions that set ``prefix_stable = False``: their message rewrites
+        cannot be reproduced by re-running them over the whole history."""
 
         event = PipelineEvent(
             stage=stage,
@@ -335,6 +344,8 @@ class PipelineExtensionManager:
         )
 
         for extension in self._extensions:
+            if prefix_stable_only and getattr(extension, "prefix_stable", True) is False:
+                continue
             handler = getattr(extension, "on_pipeline_event", None)
             if not callable(handler):
                 continue

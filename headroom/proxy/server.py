@@ -166,6 +166,7 @@ from headroom.proxy.helpers import (
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
+    tool_search_deferral_enabled,
 )
 from headroom.proxy.internal_header_policy import FRONT_RELAY_PROOF_HEADER
 from headroom.proxy.kompress_health_detail_policy import (
@@ -1562,6 +1563,7 @@ class HeadroomProxy(
         # attached by headroom.proxy.gateway_extension.install, which
         # create_app runs by default (HEADROOM_GATEWAY_CONTRACT=0 leaves it out).
         self.gateway_turns = None
+        self._gateway_tasks: list[asyncio.Task[Any]] = []
 
         self.logger = (
             RequestLogger(
@@ -2504,6 +2506,15 @@ class HeadroomProxy(
             self._undo_exit_signal_save = _save_prefix_state_on_exit_signal(
                 self.session_tracker_store, self._prefix_state_file
             )
+        from headroom.proxy.gateway_turn import start_gateway_tasks
+
+        self._gateway_tasks = start_gateway_tasks(self)
+        from headroom.cache.prefix_replay import warn_prefix_unstable
+        from headroom.proxy.turn_hooks import registered_turn_hooks
+
+        warn_prefix_unstable(
+            [*registered_turn_hooks(), self.config.hooks], self.pipeline_extensions.extensions
+        )
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",
@@ -2590,7 +2601,7 @@ class HeadroomProxy(
                 _eff.get("min_chars_for_block_compression", "default(500)"),
                 _eff.get("compress_user_messages", False),
                 _dedupe,
-                os.environ.get("HEADROOM_TOOL_SEARCH", "1") in ("1", "true", "yes", "on", "auto"),
+                tool_search_deferral_enabled(),
             )
         except Exception:  # never let a banner line block startup
             logger.debug("effective savings-profile banner skipped", exc_info=True)
@@ -2916,6 +2927,12 @@ class HeadroomProxy(
 
         if self.memory_handler and hasattr(self.memory_handler, "close"):
             await self.memory_handler.close()
+
+        gateway_tasks = getattr(self, "_gateway_tasks", [])
+        for task in gateway_tasks:
+            task.cancel()
+        await asyncio.gather(*gateway_tasks, return_exceptions=True)
+        self._gateway_tasks = []
 
         if self.shared_compress_sessions is not None:
             with contextlib.suppress(Exception):
@@ -6041,12 +6058,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         # Model-routing section: populated only when an extension registered a
         # routing-stats provider (headroom.proxy.routing_stats); None otherwise.
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
         from headroom.proxy.routing_stats import get_routing_stats
 
         return {
             "summary": summary,
             "agent_usage": agent_usage,
             "routing": get_routing_stats(),
+            # Plugin condensing by outcome (condensed / as_written_pinned),
+            # per request and per conversation.
+            "condense_outcomes": get_condense_outcomes().snapshot(),
             "savings": {
                 "total_tokens": total_tokens_all_layers,
                 "per_project": persistent_savings.get("projects", {}),
@@ -6539,6 +6560,23 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 payload["persistence"] = {**persistence, "error": None}
         return payload
 
+    _savings_at_start = proxy.metrics.savings_tracker.lifetime_totals()
+
+    @app.get("/stats/savings")
+    async def stats_savings():
+        """Requests, input tokens before/after, tokens and estimated dollars
+        saved, since this process started and over the persisted lifetime."""
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+        from headroom.proxy.savings_summary import savings_summary
+
+        tracker = proxy.metrics.savings_tracker
+        return savings_summary(
+            tracker.lifetime_totals(),
+            _savings_at_start,
+            persisted=tracker.persisted,
+            condense=get_condense_outcomes().snapshot(),
+        )
+
     @app.post(
         "/stats/reset",
         dependencies=[Depends(_require_loopback), Depends(_require_same_origin)],
@@ -6546,6 +6584,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def stats_reset():
         """Reset in-memory proxy stats for local test/debug isolation."""
         await proxy.metrics.reset_runtime()
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+
+        get_condense_outcomes().reset()
         if proxy.cost_tracker:
             proxy.cost_tracker.reset_runtime()
         async with _stats_snapshot_lock:

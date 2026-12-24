@@ -38,8 +38,10 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import functools
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -51,10 +53,32 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from headroom.cache.memory_budget import approx_bytes, budget_bytes
+from headroom.cache.prefix_replay import prefix_replay_enabled
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
+from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
+from headroom.proxy.gateway_responses import TOOLS_PLAN_KEY as GATEWAY_TOOLS_PLAN_KEY
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
-from headroom.proxy.gateway_responses import carries_view, is_responses_body
+from headroom.proxy.gateway_responses import (
+    carries_view,
+    has_tool_carriers,
+    is_responses_body,
+    restore_additional_tools,
+    set_responses_tools,
+    view_maps_back,
+)
+from headroom.proxy.gateway_shared_turns import (
+    AMBIGUOUS,
+    CLAIMED,
+    GRACE_SECONDS,
+    TAKEN,
+    TOMBSTONE_SECONDS,
+    UNAVAILABLE,
+    answers_tombstone,
+    claim_window_open,
+    decode_outcome,
+    encode_outcome,
+)
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
@@ -84,6 +108,7 @@ BODY_CONTROL_KEYS: frozenset[str] = frozenset(
         "gateway",
         "token_budget",
         GATEWAY_RESPONSES_VIEW_MARKER,
+        GATEWAY_TOOLS_PLAN_KEY,
         GATEWAY_NATIVE_VIEW_MARKER,
     }
 )
@@ -95,11 +120,19 @@ ANTHROPIC_BETA_HEADER = "anthropic-beta"
 # Request headers the gateway may hand over; every other name is ignored.
 GATEWAY_REQUEST_HEADERS: frozenset[str] = frozenset({ANTHROPIC_BETA_HEADER})
 
-DEFAULT_TURN_TTL_SECONDS = 120.0
+# Long agent turns (big outputs, slow providers, retries) outlive minutes; a
+# gateway may ask for a turn-specific TTL up to the cap (gateway.turn_ttl_seconds).
+DEFAULT_TURN_TTL_SECONDS = 900.0
+MAX_TURN_TTL_SECONDS = 3600.0
+TURN_SWEEP_ENV = "HEADROOM_GATEWAY_TURN_SWEEP_SECONDS"
+DEFAULT_TURN_SWEEP_SECONDS = 30.0
 DEFAULT_MAX_PENDING_TURNS = 10_000
 GATEWAY_PENDING_MAX_MB_ENV = "HEADROOM_GATEWAY_PENDING_MAX_MB"
 DEFAULT_GATEWAY_PENDING_MAX_MB = 256
 DEFAULT_MAX_REDRIVES = 8
+# An owner that could not confirm its claim on a shared turn (Redis answered
+# neither the take nor the delete) tries again this long after.
+CLAIM_RETRY_SECONDS = 30.0
 
 # Strong references to fire-and-forget bookkeeping tasks (outcome recording
 # for an expired turn, cancelling its parked coroutine). asyncio keeps only a
@@ -136,6 +169,20 @@ class GatewayRequestError(ValueError):
 
 
 @dataclass(frozen=True)
+class GatewayUpstream:
+    """``gateway.upstream``: where the gateway will send this turn (optional).
+
+    ``provider`` is lowercased (``"anthropic"``, ``"bedrock"``, ``"openai"`` …);
+    ``base_url`` is the provider endpoint the gateway calls. Either may be
+    absent. Today only tool-search deferral reads it: the first-party
+    ``tool_search_tool_*`` shape is valid only on Anthropic's own API.
+    """
+
+    provider: str | None = None
+    base_url: str | None = None
+
+
+@dataclass(frozen=True)
 class GatewayCapabilities:
     """What the gateway declared it can do for this turn.
 
@@ -149,10 +196,19 @@ class GatewayCapabilities:
     can_relay_response: bool = False
     session_affinity: bool = True
     plugin_version: str | None = None
+    # The gateway's own idea of how long this turn's response half may take
+    # (capped at MAX_TURN_TTL_SECONDS); None uses the registry TTL.
+    turn_ttl_seconds: float | None = None
     # Client request headers the gateway forwarded (lowercase name -> value),
     # only the ones Headroom merges into the ``headers`` it hands back
     # (``anthropic-beta`` today). Never forwarded anywhere by Headroom.
     request_headers: dict[str, str] = field(default_factory=dict)
+    # Opt-in: place a cache breakpoint on an Anthropic body whose client marked
+    # no message. Off by default, because a cache write bills 1.25x input and a
+    # client that chose not to cache must not pay it (#4678).
+    place_breakpoint: bool = False
+    # ``None`` when the gateway did not say; core then never defers tools.
+    upstream: GatewayUpstream | None = None
     compact_response: bool = False
 
     @property
@@ -178,6 +234,7 @@ _BOOL_FIELDS: tuple[tuple[str, bool], ...] = (
     ("compact_response", False),
     ("can_relay_response", False),
     ("session_affinity", True),
+    ("place_breakpoint", False),
 )
 
 
@@ -202,7 +259,38 @@ def parse_gateway_block(body: dict[str, Any]) -> GatewayCapabilities | None:
     plugin_version = raw.get("plugin_version")
     values["plugin_version"] = str(plugin_version) if plugin_version is not None else None
     values["request_headers"] = _parse_request_headers(raw.get("request_headers"))
+    ttl = raw.get("turn_ttl_seconds")
+    if ttl is not None and (
+        isinstance(ttl, bool)
+        or not isinstance(ttl, (int, float))
+        or not math.isfinite(ttl)
+        or ttl <= 0
+    ):
+        raise GatewayRequestError(
+            f"gateway.turn_ttl_seconds must be a positive finite number, got {ttl!r}."
+        )
+    values["turn_ttl_seconds"] = min(float(ttl), MAX_TURN_TTL_SECONDS) if ttl else None
+    values["upstream"] = _parse_upstream(raw.get("upstream"))
     return GatewayCapabilities(**values)
+
+
+def _parse_upstream(raw: Any) -> GatewayUpstream | None:
+    """``gateway.upstream``: an object with optional string ``provider`` and
+    ``base_url``; unknown keys are ignored, a wrong type is a 400."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise GatewayRequestError(f"gateway.upstream must be an object, got {type(raw).__name__}.")
+    values: dict[str, str | None] = {}
+    for name in ("provider", "base_url"):
+        value = raw.get(name)
+        if value is not None and not isinstance(value, str):
+            raise GatewayRequestError(f"gateway.upstream.{name} must be a string, got {value!r}.")
+        values[name] = (value.strip() or None) if isinstance(value, str) else None
+    provider = values["provider"]
+    return GatewayUpstream(
+        provider=provider.lower() if provider else None, base_url=values["base_url"]
+    )
 
 
 def _parse_request_headers(raw: Any) -> dict[str, str]:
@@ -649,6 +737,7 @@ class PendingTurn:
     outcome_draft: RequestOutcome | None
     created_at: float
     deadline: float
+    ttl_seconds: float = DEFAULT_TURN_TTL_SECONDS
     rounds: int = 0
     max_rounds: int = DEFAULT_MAX_REDRIVES
     runner: SuspendedHookRunner | None = None
@@ -659,6 +748,9 @@ class PendingTurn:
     usage: NormalizedUsage | None = None
     # Every counter summed across rounds: the turn's bill.
     billed: NormalizedUsage | None = None
+    # Each billed provider call's usage, in order. Booked one call at a time, so a
+    # long-context tier follows each call's own prompt, never their sum.
+    call_usages: list[NormalizedUsage] = field(default_factory=list)
     # A second response-half call while one is being driven would race the
     # parked coroutine; the handler answers 409 instead.
     in_flight: bool = False
@@ -671,14 +763,33 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # A copy is in the shared store (usage-only turn, see gateway_shared_turns):
+    # booking it means taking that copy first.
+    shared: bool = False
+    # The shared write's reply was lost, so a copy may be in the shared store:
+    # booking it asks Redis first, but books when Redis cannot answer.
+    maybe_shared: bool = False
+    # This replica claimed the shared record and must settle the claim once
+    # the turn is booked (see ``SharedTurns.settle``).
+    claimed: bool = False
     # The client's original /v1/compress body, held only for this turn:
     # headroom_retrieve is answered from it before the CCR store.
     history: Any = None
     # Approximate bytes of ``body``, set by the registry for its byte budget.
     size_bytes: int = 0
-    # The exact steering block output shaping placed on this OpenAI chat body;
-    # a chat re-drive puts back exactly this. None: shaping placed none.
+    # The exact steering block output shaping placed on this OpenAI chat or
+    # Responses body; a re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
+    # Responses turns: how many messages the hooks' view of the pre-shaping
+    # body had, so a re-drive can tell the view from what a hook appended.
+    view_len: int | None = None
+    # ``gateway.place_breakpoint`` marked this Anthropic body's transcript; a
+    # re-drive marks its own the same way, or it pays the cached prefix again.
+    breakpoint_placed: bool = False
+    # Usage of a relay that stopped before booking and handed its claim back
+    # (usage, billed, calls): booked on expiry only if this replica then wins
+    # the claim; a later relay here replaces it.
+    interrupted: tuple[Any, Any, list[Any]] | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -731,6 +842,8 @@ class PendingTurnRegistry:
             else budget_bytes(GATEWAY_PENDING_MAX_MB_ENV, DEFAULT_GATEWAY_PENDING_MAX_MB)
         )
         self._bytes = 0
+        # Bytes of turns awaiting a claim: charged beside the live turns.
+        self._awaiting_bytes = 0
         self._on_expire = on_expire
         self._clock = clock
         self._turns: OrderedDict[str, PendingTurn] = OrderedDict()
@@ -740,6 +853,67 @@ class PendingTurnRegistry:
         # Outcome drafts whose expiry ran with no event loop to record them
         # on; flushed by the next expiry that does (see on_turn_expired).
         self.orphaned_outcomes: list[RequestOutcome] = []
+        # turn_id -> the task booking that turn's expiry: a late relay waits
+        # for it, so its settlement never runs before the estimate it settles.
+        self.expiry_bookings: dict[str, asyncio.Task[Any]] = {}
+        # Turns booked on expiry, when no shared store holds their tombstone:
+        # turn_id -> (expires_at, tombstone). Bounded like the turns.
+        self._tombstones: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        # Shared turns whose owner could not yet confirm its claim (see
+        # retry_claim): outside the live-turn cap, so an eviction for room
+        # never discards a booking, and bounded like it.
+        self._awaiting_claim: OrderedDict[str, PendingTurn] = OrderedDict()
+
+    def bury(self, turn_id: str, tombstone: dict[str, Any], ttl_seconds: float) -> None:
+        with self._lock:
+            self._tombstones[turn_id] = (self._clock() + ttl_seconds, tombstone)
+            while len(self._tombstones) > self.max_entries:
+                self._tombstones.popitem(last=False)
+
+    def dig_up(self, turn_id: str, round_no: int | None) -> tuple[dict[str, Any] | None, bool]:
+        """``(tombstone, consumed)``: see :func:`dig_up_turn`."""
+        with self._lock:
+            expires_at, tombstone = self._tombstones.get(turn_id, (0.0, None))
+            if tombstone is None or expires_at <= self._clock():
+                self._tombstones.pop(turn_id, None)
+                return None, False
+            if not answers_tombstone(tombstone, round_no):
+                return tombstone, False
+            del self._tombstones[turn_id]
+        return tombstone, True
+
+    def retry_claim(self, turn: PendingTurn, seconds: float) -> None:
+        """Keep ``turn`` for another expiry in ``seconds``: its owner could not
+        yet confirm that it, and not another replica, books it. Kept apart from
+        the live turns, at most ``max_entries`` of them; past that the oldest is
+        dropped with a WARNING (a missing row is safer than a double booking).
+
+        Only a usage-only turn is shared, so only one gets here, and booking it
+        needs its claim and usage, not the request: the retry keeps a copy
+        without the body, history or hook context, so retries never hold
+        request content beyond the byte budget."""
+        record = dataclasses.replace(
+            turn, body={}, ctx=None, history=None, runner=None, steering_block=None
+        )
+        record.size_bytes = _held_bytes(record)
+        with self._lock:
+            record.deadline = self._clock() + seconds
+            previous = self._awaiting_claim.pop(turn.turn_id, None)
+            if previous is not None:
+                self._awaiting_bytes -= previous.size_bytes
+            self._awaiting_bytes += record.size_bytes
+            self._awaiting_claim[turn.turn_id] = record
+            overflow = []
+            while len(self._awaiting_claim) > self.max_entries:
+                _, dropped = self._awaiting_claim.popitem(last=False)
+                self._awaiting_bytes -= dropped.size_bytes
+                overflow.append(dropped.turn_id)
+        for turn_id in overflow:
+            logger.warning(
+                "gateway turn %s: too many turns awaiting a claim Redis could not "
+                "confirm; not booking it, as another replica may have",
+                turn_id,
+            )
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
@@ -768,12 +942,20 @@ class PendingTurnRegistry:
                 for t in self._turns.values()
                 if t.in_flight and t.turn_id != turn.turn_id
             )
-            fits_beside_in_flight = in_flight_bytes + turn.size_bytes <= self.max_bytes
+            # Turns awaiting a claim hold their bodies too and cannot be
+            # evicted for room either: count them like the in-flight ones.
+            fits_beside_in_flight = (
+                in_flight_bytes + self._awaiting_bytes + turn.size_bytes <= self.max_bytes
+            )
             # A body larger than the whole budget does not empty the registry.
             limit_bytes = 0 < turn.size_bytes <= self.max_bytes
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
-                counted = self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                counted = (
+                    self._bytes + self._awaiting_bytes
+                    if fits_beside_in_flight
+                    else self._bytes - in_flight_bytes
+                )
                 over_bytes = limit_bytes and counted + turn.size_bytes > self.max_bytes
                 if not over_count and not over_bytes:
                     break
@@ -836,8 +1018,12 @@ class PendingTurnRegistry:
         now = self._clock()
         with self._lock:
             dropped = self._sweep_locked(now)
-            turn = self._turns.get(turn_id)
+            turn = self._turns.get(turn_id) or self._awaiting_claim.get(turn_id)
         self._notify(dropped)
+        if turn is None and any(t.turn_id == turn_id for t in dropped):
+            # Its expiry may have kept it to retry a claim (retry_claim).
+            with self._lock:
+                turn = self._awaiting_claim.get(turn_id)
         return turn
 
     def pop(self, turn_id: str) -> PendingTurn | None:
@@ -845,7 +1031,10 @@ class PendingTurnRegistry:
             turn = self._turns.pop(turn_id, None)
             if turn is not None:
                 self._bytes -= turn.size_bytes
-            return turn
+            awaiting = self._awaiting_claim.pop(turn_id, None)
+            if awaiting is not None:
+                self._awaiting_bytes -= awaiting.size_bytes
+            return awaiting or turn
 
     def sweep(self, now: float | None = None) -> list[PendingTurn]:
         with self._lock:
@@ -859,7 +1048,11 @@ class PendingTurnRegistry:
             self._turns.pop(turn.turn_id, None)
             self._bytes -= turn.size_bytes
         self._expired += len(expired)
-        return expired
+        due = [t for t in self._awaiting_claim.values() if t.deadline <= now and not t.in_flight]
+        for turn in due:
+            del self._awaiting_claim[turn.turn_id]
+            self._awaiting_bytes -= turn.size_bytes
+        return expired + due
 
     def _notify(self, dropped: list[PendingTurn]) -> None:
         if not dropped or self._on_expire is None:
@@ -878,11 +1071,12 @@ class PendingTurnRegistry:
         with self._lock:
             return {
                 "pending": len(self._turns),
+                "awaiting_claim": len(self._awaiting_claim),
                 "expired": self._expired,
                 "evicted": self._evicted,
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries,
-                "bytes": self._bytes,
+                "bytes": self._bytes + self._awaiting_bytes,
                 "max_bytes": self.max_bytes,
             }
 
@@ -894,7 +1088,7 @@ class PendingTurnRegistry:
             return ComponentStats(
                 name="gateway_pending_turns",
                 entry_count=len(self._turns),
-                size_bytes=self._bytes,
+                size_bytes=self._bytes + self._awaiting_bytes,
                 budget_bytes=self.max_bytes or None,
                 evictions=self._evicted,
             )
@@ -942,6 +1136,10 @@ def _held_bytes(turn: PendingTurn) -> int:
     return held
 
 
+def _forget_booking(bookings: dict[str, Any], turn_id: str, _task: Any) -> None:
+    bookings.pop(turn_id, None)
+
+
 def _spawn(coro: Any) -> asyncio.Task[Any] | None:
     """Schedule bookkeeping on the running loop; ``None`` when there is none."""
     try:
@@ -953,6 +1151,267 @@ def _spawn(coro: Any) -> asyncio.Task[Any] | None:
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return task
+
+
+async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: float) -> None:
+    """Expire pending turns on a timer, so a turn whose relay never comes is
+    booked even when no later request runs the lazy sweep."""
+    while True:
+        await asyncio.sleep(interval)
+        registry.sweep()
+
+
+def start_gateway_tasks(proxy: Any) -> list[asyncio.Task[Any]]:
+    """Background tasks on the running loop: the turn sweep
+    (``HEADROOM_GATEWAY_TURN_SWEEP_SECONDS``, ``0`` turns it off) and, when
+    this replica advertises a URL, its heartbeat."""
+    loop = asyncio.get_running_loop()
+    tasks: list[asyncio.Task[Any]] = []
+    registry = getattr(proxy, "gateway_turns", None)
+    interval = _env_float(TURN_SWEEP_ENV, DEFAULT_TURN_SWEEP_SECONDS)
+    if registry is not None and interval > 0:
+        sweep = sweep_turns_periodically(registry, interval)
+        tasks.append(loop.create_task(sweep, name="headroom-gateway-turn-sweeper"))
+    directory = getattr(proxy, "gateway_replica", None)
+    if directory is not None and directory.url is not None:
+        tasks.append(loop.create_task(directory.heartbeat(), name="headroom-replica-heartbeat"))
+    return tasks
+
+
+async def forward_to_owner(
+    proxy: Any, request: Any, turn_id: str, body: dict[str, Any]
+) -> tuple[Any, str | None]:
+    """The owner's answer to a response half that landed on another replica:
+    ``(answer, None)``; ``(None, reason)`` when another replica owns the turn
+    but could not answer; ``(None, None)`` when no other replica owns it (this
+    one does, or the turn id names none)."""
+    directory = getattr(proxy, "gateway_replica", None)
+    owner = owner_of(turn_id)
+    if directory is None or owner is None or owner == directory.replica_id:
+        return None, None
+    forwarded_from = request.headers.get(FORWARDED_HEADER)
+    if forwarded_from:
+        return None, f"replica {forwarded_from} already forwarded it here"
+    url = directory.url_of(owner, turn_id)
+    if url is None:
+        return None, "no URL for the owner in the shared store (no pin, advertisement lapsed)"
+    answer, reason = await directory.forward(url, body)
+    if answer is not None and answer.status_code == 404:
+        return answer, "the owner does not know the turn either"
+    return answer, (reason or None)
+
+
+def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
+    """Leave a tombstone for a turn booked without usage, so its late relay
+    can still book the usage (see :func:`book_late_relay`)."""
+    relayed = bool(turn.call_usages)
+    tombstone = {
+        "request_id": draft.request_id,
+        "provider": draft.provider,
+        "model": draft.model,
+        "client": draft.client,
+        "project": draft.project,
+        # What the expiry booked as an estimated prompt (none once rounds
+        # had relayed their billed usage); a late relay books only the
+        # provider's input beyond it.
+        "booked_input_tokens": 0 if relayed else draft.optimized_tokens,
+        # The round the turn was waiting for: a late relay must answer it.
+        "round": turn.rounds,
+        # The budget ledger that booked the estimate: only a relay landing on
+        # this replica can replace it (each replica has its own budget). None
+        # once calls had relayed: the expiry booked those calls, never the
+        # one still owed, so the late call adds its own bill and settles
+        # nothing (an earlier call's estimated prompt is that call's spend).
+        "ledger": None
+        if relayed
+        else getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None),
+    }
+    store_tombstone(proxy, turn.turn_id, tombstone)
+
+
+def store_tombstone(proxy: Any, turn_id: str, tombstone: dict[str, Any]) -> None:
+    """Keep ``tombstone`` for a late relay: in the shared store, else locally."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None and shared.bury(turn_id, tombstone):
+        return
+    registry = getattr(proxy, "gateway_turns", None)
+    if registry is not None:
+        registry.bury(turn_id, tombstone, TOMBSTONE_SECONDS)
+
+
+def dig_up_turn(
+    proxy: Any, turn_id: str, round_no: int | None
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """``(tombstone, consumed, retry)`` for a late relay naming ``round_no``.
+    The tombstone is taken only when the relay answers its round, so a stale
+    round leaves it and its deadline as they were for the right one. A shared
+    one is claimed (see :meth:`SharedTurns.dig_up`) until the relay settles
+    or releases it. ``retry`` is True when Redis could not answer or another
+    delivery's claim is unsettled: the gateway should send the relay again."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    found: Any = None
+    if shared is not None:
+        found, consumed = shared.dig_up(turn_id, round_no)
+        if isinstance(found, dict):
+            return found, consumed, False
+    registry = getattr(proxy, "gateway_turns", None)
+    tombstone, consumed = (
+        registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
+    )
+    return tombstone, consumed, tombstone is None and (found is UNAVAILABLE or found is CLAIMED)
+
+
+def _usage_correction(
+    request_id: str,
+    usage: NormalizedUsage,
+    of: dict[str, Any],
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> RequestOutcome:
+    """A booking of ``usage`` for a request already counted: tokens and cost
+    only (``usage_correction``), never a request, failure or saving. ``of``
+    names the request: its provider, model, client and project."""
+    correction = RequestOutcome(
+        request_id=request_id,
+        provider=str(of.get("provider") or ""),
+        model=str(of.get("model") or ""),
+        original_tokens=0,
+        optimized_tokens=0,
+        output_tokens=0,
+        tokens_saved=0,
+        attempted_input_tokens=0,
+        client=of.get("client"),
+        project=of.get("project"),
+        usage_correction=True,
+    )
+    return complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
+
+
+def turn_bookings(
+    turn: PendingTurn, draft: RequestOutcome, *, status: int, latency_ms: float | None
+) -> list[RequestOutcome]:
+    """What booking ``turn`` records: its outcome, then one usage correction
+    per further billed call. The turn counts once as a request and a saving,
+    and each call is priced at its own prompt, as the provider billed it.
+
+    The outcome carries the first call's usage, the call whose prompt
+    Headroom compressed and estimated, so the estimate stands in only for
+    that call's missing input and never for a later call's. A turn whose
+    final call failed books every billed call as a correction, because the
+    failed outcome itself books no spend."""
+    calls = turn.call_usages
+    head = calls[0] if calls and status < 400 else None
+    outcome = complete_outcome(draft, head, status=status, latency_ms=latency_ms)
+    further = calls[1:] if head is not None else calls
+    of = {
+        "provider": draft.provider,
+        "model": draft.model,
+        "client": draft.client,
+        "project": draft.project,
+    }
+    later = [
+        _usage_correction(f"{draft.request_id}:call{n}", usage, of, status=200, latency_ms=None)
+        for n, usage in enumerate(further, start=len(calls) - len(further))
+    ]
+    return [outcome, *later]
+
+
+async def book_late_relay(
+    proxy: Any,
+    turn_id: str,
+    tombstone: dict[str, Any],
+    usage: NormalizedUsage | None,
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> Any:
+    """Answer a relay for a turn already booked on expiry. Its usage is booked
+    as a correction (``usage_correction``): tokens and cost only, never a
+    second request, failure or saving, because the expiry booked those."""
+    from fastapi.responses import JSONResponse
+
+    failed = status >= 400
+    # A failed call is billed nothing, usage or not: settle the estimate to that.
+    booking = NormalizedUsage() if usage is None and failed else usage
+    if booking is not None:
+        completed = _usage_correction(
+            f"{tombstone.get('request_id') or turn_id}:late",
+            booking,
+            tombstone,
+            status=status,
+            latency_ms=latency_ms,
+        )
+        booked = int(tombstone.get("booked_input_tokens") or 0)
+        ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
+        # Settle only with an input count to settle to: a relay without one
+        # (cache counts alone are not a prompt) leaves the estimate as the
+        # prompt's cost; an explicit 0, or a failed call, replaces it.
+        input_reported = booking.input_tokens is not None or failed
+        here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
+        await proxy._record_request_outcome(
+            dataclasses.replace(
+                completed,
+                expiry_booked_input_tokens=booked,
+                expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
+            )
+        )
+    logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
+    return JSONResponse(
+        {
+            "action": "done",
+            "status": "late",
+            "turn_id": turn_id,
+            "response": None,
+            "frozen_message_count": None,
+            "usage_applied": False,
+            "rounds": 0,
+            "billed_usage": usage.as_anthropic() if usage is not None else None,
+        }
+    )
+
+
+async def book_claimed_late_relay(
+    proxy: Any,
+    turn_id: str,
+    tombstone: dict[str, Any],
+    usage: NormalizedUsage | None,
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> Any:
+    """:func:`book_late_relay`, then settle this replica's claim on the shared
+    tombstone. A cancel once the outcome write has begun settles it too: the
+    write is shielded and may still finish, so the correction must never be
+    handed out again. A cancel before it, or any other failure, hands the
+    claim back to a retry here."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    registry = getattr(proxy, "gateway_turns", None)
+    pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
+    if pending is not None:
+        # The relay can arrive in the same sweep that expired the turn,
+        # before the expiry's booking has run: settle after it.
+        try:
+            await asyncio.wait({pending})
+        except asyncio.CancelledError:
+            if shared is not None:
+                shared.release_dug_up(turn_id)  # nothing written yet
+            raise
+    try:
+        answer = await book_late_relay(
+            proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+        )
+    except asyncio.CancelledError:
+        if shared is not None:
+            shared.settle_dug_up(turn_id)
+        raise
+    except Exception:
+        if shared is not None:
+            shared.release_dug_up(turn_id)
+        raise
+    if shared is not None:
+        shared.settle_dug_up(turn_id)
+    return answer
 
 
 def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
@@ -972,19 +1431,52 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     registry = getattr(proxy, "gateway_turns", None)
     orphans: list[RequestOutcome] | None = getattr(registry, "orphaned_outcomes", None)
 
+    draft = turn.outcome_draft
+    recovered = False
+    if draft is not None:
+        claimed = claim_shared_turn(proxy, turn)
+        if claimed is None:
+            # Redis could not say whether another replica took the turn:
+            # book it only once that is known, not on a guess.
+            if registry is not None:
+                registry.retry_claim(turn, CLAIM_RETRY_SECONDS)
+                return
+        if not claimed:
+            draft = None  # another replica took the relay and booked it
+        elif turn.interrupted is not None:
+            # This replica's own relay stopped before booking and nobody
+            # retried it: book the provider usage it carried. A billed call is
+            # usage, not an estimate, so no late correction is left for it; a
+            # failed call (none billed) keeps its correction tombstone.
+            turn.usage, turn.billed, calls = turn.interrupted
+            turn.call_usages.extend(calls)
+            turn.interrupted = None
+            recovered = bool(calls)
+    turn.outcome_draft = None
     if turn.runner is not None:
         _spawn(turn.runner.cancel())
 
-    draft = turn.outcome_draft
-    turn.outcome_draft = None
+    bookings: list[RequestOutcome] = []
+    if draft is not None:
+        # Calls relayed before expiry are billed usage, not an estimate.
+        bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
+        draft = bookings[0]
+        if not recovered:
+            bury_turn(proxy, turn, draft)
+        settle_claim(proxy, turn)
     to_record: list[RequestOutcome] = []
     if orphans:
         to_record.extend(orphans)
         orphans.clear()
-    if draft is not None:
-        to_record.append(draft)
+    to_record.extend(bookings)
     for outcome in to_record:
-        if _spawn(proxy._record_request_outcome(outcome)) is None:
+        task = _spawn(proxy._record_request_outcome(outcome))
+        if task is not None and outcome is draft and registry is not None:
+            registry.expiry_bookings[turn.turn_id] = task
+            task.add_done_callback(
+                functools.partial(_forget_booking, registry.expiry_bookings, turn.turn_id)
+            )
+        if task is None:
             if orphans is not None:
                 orphans.append(outcome)
             logger.warning(
@@ -1039,36 +1531,125 @@ def compact_gateway_tools(tools: Any) -> tuple[Any, list[str]]:
     return tools, transforms
 
 
-# Emitted when a turn hook (the tool-search extension's native tier) deferred
-# tool schemas: it writes core's ``tool_search_deferred_*`` tags and the label
-# is derived from them here, so /stats, the outcome and the response half see
-# exactly what the chat path's built-in deferral produces.
+# Emitted when tool schemas were deferred, by core (:func:`defer_gateway_tools`)
+# or by a turn hook (the tool-search extension's native tier). Both write core's
+# ``tool_search_deferred_*`` tags and the label is derived from them, so /stats,
+# the outcome and the response half see what the chat path's deferral produces.
 NATIVE_DEFERRAL_LABEL = "tool_search:native_deferral"
+# Sent beside a deferred tools array. The first-party API does not need it
+# (tool search is GA there) and accepts it; the tool-search extension has
+# always sent it on this path, so gateways see the same headers either way.
+TOOL_SEARCH_BETA = "advanced-tool-use-2025-11-20"
+
+
+# Tag the request hooks read: True/False when ``gateway.upstream`` says whether
+# the upstream takes the first-party tool-search shape, absent when unknown.
+TOOL_SEARCH_UPSTREAM_TAG = "tool_search_upstream_ok"
+
+
+def gateway_upstream_accepts_tool_search(upstream: GatewayUpstream | None) -> bool | None:
+    """Whether this turn's upstream takes Anthropic's first-party tool search
+    shape (``tool_search_tool_*`` + ``defer_loading``); ``None`` when the
+    gateway did not say.
+
+    Only the gateway knows where the turn goes: ``provider == "anthropic"``,
+    and when a ``base_url`` is given it must be one the proxy would defer for
+    itself. Without ``gateway.upstream`` core does not guess from its own
+    configuration (a gateway may route a plain ``claude-*`` name to Bedrock or
+    Vertex, which reject the shape), so core never defers then.
+    """
+    if upstream is None:
+        return None
+    if upstream.provider != "anthropic":
+        return False
+    from headroom.proxy.helpers import anthropic_first_party_tool_search_supported
+
+    return upstream.base_url is None or anthropic_first_party_tool_search_supported(
+        upstream.base_url
+    )
+
+
+def defer_gateway_tools(
+    tools: Any, *, tags: dict[str, Any], count_text: Callable[[str], int] | None
+) -> tuple[Any, list[str], dict[str, str]]:
+    """Core's native Anthropic tool deferral on the gateway contract (D1).
+
+    The chat path's deferral (:func:`~headroom.proxy.helpers.apply_tool_search_deferral`,
+    same resident set, threshold, tags and estimated ``tool_search`` booking).
+    The caller has checked the provider, the upstream and the shape. Returns
+    ``(tools, transforms, provider_headers)``; ``tools`` by identity when
+    nothing was deferred. A pure function of ``tools``, so the tools prefix
+    stays byte-stable across turns. Skipped when a hook declares
+    ``owns_tool_deferral``; a hook that does not and runs later sees the
+    search tool and stands down, so nothing is booked twice.
+    """
+    from headroom.proxy.helpers import apply_tool_search_deferral, tools_are_anthropic_shaped
+
+    if not tools_are_anthropic_shaped(tools):
+        return tools, [], {}
+    deferred_tools, count, tokens = apply_tool_search_deferral(
+        tools, tags, count_text or (lambda _text: 0)
+    )
+    if not count:
+        return tools, [], {}
+    return (
+        deferred_tools,
+        [f"{NATIVE_DEFERRAL_LABEL}:{count}tools:{tokens}tok"],
+        {ANTHROPIC_BETA_HEADER: TOOL_SEARCH_BETA},
+    )
+
+
 TOOL_SEARCH_REPAIR_LABEL = "router:tool_search_repair"
+TOOL_SEARCH_REF_REPAIR_LABEL = "router:tool_search_ref_repair"
+CCR_RETRIEVE_REPAIR_LABEL = "router:ccr_retrieve_repair"
 
 
-def repair_tool_search_history(
+def repair_history(
     messages: list[dict[str, Any]], tools: Any, *, provider: str
-) -> tuple[list[dict[str, Any]], int]:
-    """Tool-search history repair (chat-handler parity, request-only).
+) -> tuple[list[dict[str, Any]], Any, list[str]]:
+    """The proxy's three history repairs, in its order (request-only).
 
-    Once a turn deferred, the client's transcript carries Anthropic's
-    ``server_tool_use`` / ``tool_search_tool_result`` blocks for good, and
-    upstream validates every ``tool_reference`` in them against THIS request's
-    tools. A side request with a different, smaller tools array (Claude Code's
-    Stop-hook evaluator, ``/compact``) would 400 — so, as on the chat path,
-    the blocks the outbound tools cannot support are dropped. Deterministic
-    (same request -> same output), and it must be the LAST stage that can
-    invalidate a reference: after deferral and after the hooks.
+    Returns ``(messages, tools, labels)``; inputs come back by identity when
+    nothing needed repairing. Anthropic validates every reference in the
+    request against THIS request's tools, and a client replays one transcript
+    on side requests with a different, smaller tools array (Claude Code's
+    Stop-hook evaluator, ``/compact``), so each would 400 without its repair:
+
+    1. ``tools``: a ``tool_reference`` naming a typed search tool (the search
+       mechanism is never a reference target) is dropped. First, because it
+       shrinks what the history references below can resolve against.
+    2. ``server_tool_use`` / ``tool_search_tool_result`` blocks the tools
+       cannot support become text in place.
+    3. ``headroom_retrieve`` ``tool_use`` / ``tool_result`` pairs become text
+       when the tools do not declare it. CCR's own injection
+       (:func:`arm_ccr_redrive`) runs later and only adds the tool, so a
+       neutralized pair stays valid.
+
+    Deterministic (same request, same output), and it must be the LAST stage
+    that can invalidate a reference: after deferral and after the hooks.
     """
     if provider != "anthropic":
-        return messages, 0
-    from headroom.proxy.helpers import strip_unsupported_tool_search_blocks
+        return messages, tools, []
+    from headroom.proxy.helpers import (
+        strip_unsupported_ccr_retrieve_blocks,
+        strip_unsupported_tool_search_blocks,
+        strip_unsupported_tool_search_references,
+    )
 
+    labels: list[str] = []
+    repaired_tools, refs = strip_unsupported_tool_search_references(tools)
+    if refs:
+        tools = repaired_tools
+        labels.append(f"{TOOL_SEARCH_REF_REPAIR_LABEL}:{int(refs)}refs")
     repaired, stripped = strip_unsupported_tool_search_blocks(messages, tools)
-    if not stripped:
-        return messages, 0
-    return repaired, int(stripped)
+    if stripped:
+        messages = repaired
+        labels.append(f"{TOOL_SEARCH_REPAIR_LABEL}:{int(stripped)}blocks")
+    repaired, neutralized = strip_unsupported_ccr_retrieve_blocks(messages, tools)
+    if neutralized:
+        messages = repaired
+        labels.append(f"{CCR_RETRIEVE_REPAIR_LABEL}:{int(neutralized)}blocks")
+    return messages, tools, labels
 
 
 @dataclass
@@ -1111,6 +1692,7 @@ class RequestTransformer:
         caps: GatewayCapabilities,
         system: Any = None,
         conversation: str | None = None,
+        tool_search_upstream_ok: bool | None = None,
     ) -> None:
         self.provider = provider
         self.system = system
@@ -1121,6 +1703,8 @@ class RequestTransformer:
         self.caps = caps
         # ``TurnContext.conversation``: the gateway session, when one is named.
         self.conversation = conversation
+        # :func:`gateway_upstream_accepts_tool_search` for this turn.
+        self.tool_search_upstream_ok = tool_search_upstream_ok
         self.result: RequestTransformResult | None = None
         # Tool-definition tokens the request hooks ADDED (e.g. a search tool).
         # The compress handler adds it to ``tokens_after``: it is sent too.
@@ -1172,7 +1756,14 @@ class RequestTransformer:
             or self.hook_tool_saved_tokens > 0
         )
 
-    def run(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def run(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """``sent``: see :meth:`headroom.proxy.compress_turn.CompressTurn.transform`."""
+        # Copies by value: a hook may replace a list slot or edit a message (or
+        # a nested block) in place, and ``sent`` can share those dicts.
+        before_hooks = copy.deepcopy(messages) if sent is not None else messages
+        sent = copy.deepcopy(sent)
         transforms: list[str] = []
         headers: dict[str, str] = {}
         messages_rewritten = False
@@ -1181,13 +1772,22 @@ class RequestTransformer:
 
         ctx: TurnContext | None = None
         redrive_armed = False
-        hooks = registered_turn_hooks()
+        # Replay mode re-runs hooks over the whole history each turn, which
+        # reproduces only prefix-stable rewrites; the others are skipped.
+        replay = prefix_replay_enabled()
+        hooks = [
+            h
+            for h in registered_turn_hooks()
+            if not replay or getattr(h, "prefix_stable", True) is not False
+        ]
         count_messages: Callable[[list[dict[str, Any]]], int] | None = None
         count_tools: Callable[[Any], int] | None = None
+        count_text: Callable[[str], int] | None = None
         try:
             tokenizer = self._get_tokenizer()
             count_messages = tokenizer.count_messages
             count_tools = _count_tools_with(tokenizer)
+            count_text = tokenizer.count_text
         except Exception:
             logger.debug("gateway turn: tokenizer unavailable; hook savings uncounted")
         if tool_transforms:
@@ -1200,6 +1800,27 @@ class RequestTransformer:
             if compacted_before is not None and compacted_after is not None:
                 self.compaction_tokens_before = compacted_before
                 self.compaction_tokens_after = compacted_after
+
+        # Core deferral after compaction and before the hooks: the chat
+        # handler's order. Booked on the tags, not on the compaction counts.
+        # Hooks read the upstream decision from the tags; a hook that owns
+        # deferral (the tool-search extension, with its own resident set and
+        # threshold) replaces core's.
+        from headroom.proxy.helpers import tool_search_deferral_enabled
+
+        if self.tool_search_upstream_ok is not None:
+            self.tags[TOOL_SEARCH_UPSTREAM_TAG] = self.tool_search_upstream_ok
+        deferral_headers: dict[str, str] = {}
+        if (
+            self.tool_search_upstream_ok
+            and self.provider == "anthropic"
+            and not any(getattr(h, "owns_tool_deferral", False) for h in hooks)
+            and tool_search_deferral_enabled()
+        ):
+            tools, deferral_transforms, deferral_headers = defer_gateway_tools(
+                tools, tags=self.tags, count_text=count_text
+            )
+            transforms.extend(deferral_transforms)
 
         # Built even with no hook registered: the response half drives CCR
         # retrieval through the same context (messages + live tools).
@@ -1215,6 +1836,7 @@ class RequestTransformer:
             system=self.system,
             conversation=self.conversation,
         )
+        ctx.provider_headers.update(deferral_headers)
         if hooks:
             msg_before = _safe_count(count_messages, messages)
             system_before = count_system_tokens(count_messages, self.system)
@@ -1230,7 +1852,9 @@ class RequestTransformer:
                 else None
             )
             deferred_before = self.tags.get("tool_search_deferred_tools")
-            run_request_hooks(ctx, stream_safe_only=not self.caps.redrive_allowed)
+            run_request_hooks(
+                ctx, stream_safe_only=not self.caps.redrive_allowed, prefix_stable_only=replay
+            )
             messages = ctx.messages
             tools = ctx.tools
             system_after = count_system_tokens(count_messages, ctx.system)
@@ -1242,9 +1866,6 @@ class RequestTransformer:
                 self.system_tokens_before = system_before
                 self.system_tokens_after = system_after
                 transforms.append("turn_hook:system")
-            # Provider headers the hooks asked for become the contract's
-            # ``headers`` object; the gateway sets them on the provider call.
-            headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
             deferred_after = self.tags.get("tool_search_deferred_tools")
             if deferred_after and deferred_after != deferred_before:
                 transforms.append(
@@ -1281,20 +1902,37 @@ class RequestTransformer:
             # Only hooks that ran can re-drive, and with redrive allowed every
             # hook ran; a fold-only (stream_safe) hook never comes back.
             redrive_armed = self.caps.redrive_allowed and any(
-                getattr(h, "on_response", None) is not None and not getattr(h, "stream_safe", False)
-                for h in hooks
+                _hook_needs_redrive(h, ctx) for h in hooks
             )
+
+        # Provider headers core and the hooks asked for become the contract's
+        # ``headers`` object; the gateway sets them on the provider call.
+        headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
+
+        if sent is not None:
+            # A hook must not rewrite what the session already sent (that
+            # busts the provider's cache from there on). Restored BEFORE the
+            # repair below, so a reference the repair drops stays dropped.
+            from headroom.proxy.session_engine import restore_hook_prefix
+
+            restored = restore_hook_prefix(before_hooks, messages, sent)
+            if restored is not messages:
+                messages = restored
+                if ctx is not None:
+                    ctx.messages = messages
 
         # History repair last: nothing past this point may change the tools
         # the references are validated against (CCR injection only adds).
         try:
-            messages, stripped = repair_tool_search_history(messages, tools, provider=self.provider)
-            if stripped:
-                transforms.append(f"{TOOL_SEARCH_REPAIR_LABEL}:{stripped}blocks")
+            repaired, tools, repair_labels = repair_history(messages, tools, provider=self.provider)
+            transforms.extend(repair_labels)
+            ctx.tools = tools
+            if repaired is not messages:
+                messages = repaired
                 messages_rewritten = True
                 ctx.messages = messages
         except Exception:
-            logger.exception("gateway turn: tool-search history repair failed; messages unchanged")
+            logger.exception("gateway turn: history repair failed; messages unchanged")
 
         self.result = RequestTransformResult(
             messages=messages,
@@ -1307,6 +1945,19 @@ class RequestTransformer:
             system=ctx.system,
         )
         return messages
+
+
+def _hook_needs_redrive(hook: Any, ctx: TurnContext) -> bool:
+    """Whether ``hook`` needs this turn's response half to re-drive the model.
+
+    A hook that declares re-drive per turn (``declares_redrive``) needs it only
+    when its ``on_request`` called ``ctx.request_redrive``; any other buffered
+    hook with an ``on_response`` is assumed to need it on every turn."""
+    if getattr(hook, "on_response", None) is None or getattr(hook, "stream_safe", False):
+        return False
+    if not getattr(hook, "declares_redrive", False):
+        return True
+    return getattr(hook, "name", type(hook).__name__) in ctx.redrive_requests
 
 
 def _safe_count(counter: Callable[[Any], int] | None, value: Any) -> int | None:
@@ -1399,7 +2050,9 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                 raise
             except Exception:
                 logger.exception("gateway turn %s: CCR retrieval failed", turn.turn_id)
-        return await run_response_hooks(ctx, current, call_model)
+        return await run_response_hooks(
+            ctx, current, call_model, prefix_stable_only=prefix_replay_enabled()
+        )
 
     return run
 
@@ -1437,10 +2090,12 @@ def build_provider_body(
     if carries_view(body):
         out, applied = apply_responses_view(out, messages)
         out.pop("messages", None)
-        if not applied and messages:
+        if not applied and not view_maps_back(out, messages):
             # The transcript goes out as it arrived while the answer's
             # `tokens_after` says otherwise, so say so once rather than let a
-            # gateway quietly report a saving that was not taken.
+            # gateway quietly report a saving that was not taken. A view that
+            # lines up but had nothing to shorten (a one-line `input` string,
+            # most short turns) is not this and is not worth a warning.
             logger.warning(
                 "gateway turn: Responses view did not map back; forwarding the original input"
             )
@@ -1454,6 +2109,7 @@ def build_provider_body(
         out["messages"] = messages
     if tools is not None:
         out["tools"] = tools
+    restore_additional_tools(out, body.get(GATEWAY_TOOLS_PLAN_KEY))
     return out
 
 
@@ -1527,6 +2183,55 @@ def wire_shape(body: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Cache breakpoint placement                                                   #
+# --------------------------------------------------------------------------- #
+
+
+def _marks_a_message(messages: list[Any]) -> bool:
+    return any(
+        isinstance(block, dict) and "cache_control" in block
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for block in message["content"]
+    )
+
+
+def place_unmarked_breakpoint(provider_body: dict[str, Any], client_messages: Any) -> bool:
+    """Give an Anthropic body whose client marked no message one breakpoint.
+
+    Only on ``gateway.place_breakpoint: true``: a cache write bills 1.25x the
+    input rate, so a gateway whose client chose not to cache keeps that
+    choice by default (#4678, ``place_unmarked=False`` in session mode).
+    Proxy parity when opted in: ``/v1/messages`` runs ``normalize_message_cache_control``
+    with ``place_unmarked`` on, so a client that sends no ``cache_control``
+    (a plain SDK caller behind a gateway) still gets its growing transcript
+    prompt-cached instead of billed in full on every turn. The marker goes on
+    the newest block-style message, deterministically, so turn N+1 reads what
+    turn N wrote. A client that marked any message keeps its own placement,
+    and a body already at Anthropic's breakpoint limit (system and tools
+    markers) gets nothing, so the budget guard never has to undo this.
+    """
+    messages = provider_body.get("messages")
+    if not isinstance(messages, list) or not isinstance(client_messages, list):
+        return False
+    if _marks_a_message(client_messages):
+        return False
+    from headroom.cache.prefix_tracker import normalize_message_cache_control
+    from headroom.proxy.helpers import ANTHROPIC_MAX_CACHE_BREAKPOINTS, count_cache_breakpoints
+
+    counts = count_cache_breakpoints(
+        provider_body.get("system"), messages, provider_body.get("tools")
+    )
+    if counts["total"] >= ANTHROPIC_MAX_CACHE_BREAKPOINTS:
+        return False
+    placed = normalize_message_cache_control(messages, None, client_messages=client_messages)
+    if placed is messages:
+        return False
+    provider_body["messages"] = placed
+    return True
+
+
+# --------------------------------------------------------------------------- #
 # Output shaping                                                               #
 # --------------------------------------------------------------------------- #
 
@@ -1547,7 +2252,8 @@ def shape_gateway_body(
     ``steering_allowed_for(config)`` (off in ``mode="cache"``), the
     conversation-stable ``HEADROOM_OUTPUT_HOLDOUT`` arm, and the level from
     ``resolve_verbosity_level``. Anthropic bodies get the block appended to
-    ``system``; OpenAI chat bodies to the last system/developer message.
+    ``system``; OpenAI chat bodies to the last system/developer message;
+    Responses bodies to ``instructions``.
 
     The (arm, stratum) label always goes on ``transforms`` when the shaper is
     enabled — treatment or control — because that label is what the outcome
@@ -1560,8 +2266,9 @@ def shape_gateway_body(
     the steering block: the client resends its own system prompt every turn
     and the block is re-appended deterministically. Never raises.
 
-    Returns the steering block placed on an OpenAI chat body, which a chat
-    re-drive must put back exactly (see ``PendingTurn.steering_block``);
+    Returns the steering block placed on an OpenAI chat or Responses body,
+    which a re-drive must put back exactly (see ``PendingTurn.steering_block``):
+    both rebuild that field from the hook's view, which predates shaping.
     None when none was placed or the body is Anthropic's, whose ``system``
     a re-drive sends unchanged.
     """
@@ -1569,16 +2276,20 @@ def shape_gateway_body(
         from headroom.proxy.output_savings import (
             assign_arm,
             conversation_key_from_body,
+            conversation_key_from_responses_body,
+            conversation_label,
             stratum_key,
             stratum_label,
         )
         from headroom.proxy.output_shaper import (
             OutputShaperSettings,
+            classify_responses_turn,
             classify_turn,
             output_holdout_fraction,
             resolve_verbosity_level,
             shape_openai_chat_request,
             shape_request,
+            shape_responses_request,
             shaper_enabled_for,
             steering_allowed_for,
         )
@@ -1591,22 +2302,44 @@ def shape_gateway_body(
         )
         if not settings.enabled:
             return None
-        arm = assign_arm(conversation_key_from_body(provider_body), output_holdout_fraction())
+        responses = is_responses_body(provider_body)
+        conversation = (
+            conversation_key_from_responses_body(provider_body)
+            if responses
+            else conversation_key_from_body(provider_body)
+        )
+        arm = assign_arm(conversation, output_holdout_fraction())
         messages = provider_body.get("messages")
-        turn_kind = classify_turn(messages if isinstance(messages, list) else []).value
+        turn_kind = (
+            classify_responses_turn(provider_body.get("input"))
+            if responses
+            else classify_turn(messages if isinstance(messages, list) else [])
+        ).value
         stratum = stratum_key(
             turn_kind=turn_kind,
             input_tokens=int(input_tokens or 0),
             model=model_name,
-            has_tools=bool(provider_body.get("tools")),
+            # A Codex body declares its tools in `additional_tools` items.
+            has_tools=bool(provider_body.get("tools")) or has_tool_carriers(provider_body),
         )
+        # The conversation rides with the stratum, as on the proxy: it is the
+        # unit the arm was assigned to, so the ledger counts conversations.
         transforms.append(stratum_label(arm, stratum))
+        transforms.append(conversation_label(conversation))
         if arm != "treatment":
             return None
         level, _src = resolve_verbosity_level(settings)
 
         block = None
-        if provider == "anthropic":
+        if responses:
+            # Steering goes on the ``instructions`` tail (the Responses cache
+            # hot zone); a copy keeps the client's own value untouched.
+            if provider_body.get("instructions") is not None:
+                provider_body["instructions"] = copy.deepcopy(provider_body["instructions"])
+            result = shape_responses_request(provider_body, settings, level_override=level)
+            if result.changed:
+                block = steering_text(level)
+        elif provider == "anthropic":
             if provider_body.get("system") is not None:
                 provider_body["system"] = copy.deepcopy(provider_body["system"])
             result = shape_request(provider_body, settings, level_override=level)
@@ -1646,14 +2379,18 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    ttl_seconds: float | None = None,
     history: Any = None,
     steering_block: str | None = None,
+    breakpoint_placed: bool = False,
 ) -> PendingTurn | None:
-    """Register the turn when there is something to wait for; ``None`` otherwise."""
+    """Register the turn when there is something to wait for; ``None`` otherwise.
+    ``ttl_seconds`` is the gateway's hint, already capped; else the registry's."""
     registry = getattr(proxy, "gateway_turns", None)
     if registry is None or not obligations:
         return None
     now = time.time()
+    ttl = ttl_seconds or registry.ttl_seconds
     turn = PendingTurn(
         turn_id=turn_id,
         session_key=session_key,
@@ -1665,7 +2402,8 @@ def register_pending_turn(
         obligations=list(obligations),
         outcome_draft=outcome_draft,
         created_at=now,
-        deadline=now + registry.ttl_seconds,
+        deadline=now + ttl,
+        ttl_seconds=ttl,
         max_rounds=_env_int("HEADROOM_GATEWAY_MAX_REDRIVES", DEFAULT_MAX_REDRIVES),
         tags=tags,
         client=client,
@@ -1673,9 +2411,141 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        breakpoint_placed=breakpoint_placed,
+        view_len=(
+            len(ctx.messages)
+            if ctx is not None and wire_shape == "openai_responses" and ctx.messages is not None
+            else None
+        ),
     )
     registry.register(turn)
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None and outcome_draft is not None and obligations == [OBLIGATION_RELAY_USAGE]:
+        record = {
+            "outcome": encode_outcome(outcome_draft),
+            "session_key": session_key,
+            "session_id": session_id,
+            "provider": provider,
+            "model": model,
+            "client": client,
+            "wire_shape": wire_shape,
+        }
+        stored = shared.put(turn_id, record, ttl)
+        turn.shared = stored is True
+        turn.maybe_shared = stored is AMBIGUOUS
+    if not turn.shared:
+        pin_owner(proxy, turn)  # written before /v1/compress answers
     return turn
+
+
+def pin_owner(proxy: Any, turn: PendingTurn) -> None:
+    """Only the owner can answer ``turn``: pin its URL to the turn for the
+    turn's remaining life, so a response half on another replica still finds
+    it when the owner's advertisement has lapsed."""
+    directory = getattr(proxy, "gateway_replica", None)
+    if directory is not None:
+        directory.pin_turn(turn.turn_id, turn.ttl_seconds + GRACE_SECONDS)
+
+
+def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
+    """Take a shared turn's record before booking it; ``False`` when another
+    replica already took it. A record that is simply gone (it expired before
+    anyone took it, as when this replica's sweep ran late) is booked here: no
+    one else could have. Without the store the local copy is the only one that
+    can book, so it may. When the take fails, the record is deleted instead,
+    atomically keeping another replica's claim; ``None`` when Redis answers
+    neither, so the caller books nothing until it can tell (the turn stays
+    shared). Past the window a taken marker lives, it gives up with a WARNING,
+    as for a record that is gone. A turn that only may be shared (its write's
+    reply was lost) is booked whenever Redis does not show another replica's
+    claim: counted when unsure, never left unbooked."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if not (turn.shared or turn.maybe_shared) or shared is None:
+        return True
+    maybe = turn.maybe_shared
+    turn.shared = turn.maybe_shared = False
+    record = shared.take(turn.turn_id)
+    if record is CLAIMED:
+        # another replica is booking it, or will lose its lease
+        turn.shared, turn.maybe_shared = not maybe, maybe
+        return None
+    if isinstance(record, dict):
+        turn.claimed = True
+    if record is UNAVAILABLE:
+        discarded = shared.discard(turn.turn_id)
+        if discarded is TAKEN:
+            return False  # the take failed, but another replica's claim is there
+        if not discarded:
+            if maybe:
+                logger.warning(
+                    "gateway turn %s: Redis could not say whether another replica took "
+                    "this turn, whose shared write was never confirmed; booking it here",
+                    turn.turn_id,
+                )
+                return True
+            if claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
+                turn.shared = True  # still to be claimed
+                return None
+            logger.warning(
+                "gateway turn %s: Redis could not confirm this replica's claim before "
+                "any taken marker expired; not booking it, as another replica may have",
+                turn.turn_id,
+            )
+            return False
+        return True
+    if (
+        record is None
+        and not maybe
+        and not claim_window_open(turn.created_at, turn.ttl_seconds, time.time())
+    ):
+        logger.warning(
+            "gateway turn %s: its shared record and any taken marker have expired; "
+            "not booking it, as another replica may already have",
+            turn.turn_id,
+        )
+        return False
+    return record is not TAKEN
+
+
+def settle_claim(proxy: Any, turn: PendingTurn) -> None:
+    """After booking ``turn``: its shared claim no longer needs the record."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if turn.claimed and shared is not None:
+        turn.claimed = False
+        shared.settle(turn.turn_id)
+
+
+def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None, bool]:
+    """A usage-only turn another replica registered, taken from the shared
+    store so this replica books it; ``None`` when there is none. The flag is
+    True when Redis could not answer or another replica's claim is still
+    unsettled: the relay may yet be booked, so the gateway should retry."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    record = shared.take(turn_id) if shared is not None else None
+    if not isinstance(record, dict):
+        return None, record is UNAVAILABLE or record is CLAIMED
+    try:
+        draft = decode_outcome(record["outcome"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
+        return None, False
+    now = time.time()
+    return PendingTurn(
+        turn_id=turn_id,
+        session_key=record.get("session_key"),
+        session_id=record.get("session_id"),
+        provider=str(record.get("provider") or draft.provider),
+        model=str(record.get("model") or draft.model),
+        body={},
+        ctx=None,
+        obligations=[OBLIGATION_RELAY_USAGE],
+        outcome_draft=draft,
+        created_at=now,
+        deadline=now,
+        client=record.get("client"),
+        wire_shape=record.get("wire_shape"),
+        claimed=True,
+    ), False
 
 
 # --------------------------------------------------------------------------- #
@@ -1706,11 +2576,15 @@ async def apply_session_usage(
     """
     if turn.session_key is None:
         return None, False
-    tracker = proxy.session_tracker_store.peek(turn.session_key)
-    if tracker is None:
+    tracker: Any = proxy.session_tracker_store.peek(turn.session_key)
+    shared = proxy.shared_compress_sessions
+    # A replica that took over a shared turn may hold no tracker for its
+    # session; with a shared store the session's state is fetched below.
+    if tracker is None and shared is None:
         return None, False
     if usage is None or not usage.should_apply:
-        return tracker.get_frozen_message_count(), False
+        frozen = tracker.get_frozen_message_count() if tracker is not None else None
+        return frozen, False
     comp_cache = proxy._peek_compression_cache(turn.session_key)
     cache_read = usage.cache_read or 0
     cache_write = usage.cache_write or 0
@@ -1718,11 +2592,37 @@ async def apply_session_usage(
     from headroom.proxy.handlers.openai import _SESSION_TURN_LOCK_TIMEOUT_SECONDS
     from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
 
+    store = proxy.session_tracker_store
+
+    def _frozen_now() -> int | None:
+        return tracker.get_frozen_message_count() if tracker is not None else None
+
     def _apply() -> int | None:
+        nonlocal tracker
         lock = comp_cache.session_turn_lock if comp_cache is not None else None
         if lock is not None and not lock.acquire(timeout=_SESSION_TURN_LOCK_TIMEOUT_SECONDS):
             raise TimeoutError(f"session turn lock busy for {turn.session_id!r}")
+        shared_lock = ""
         try:
+            if shared is not None:
+                # As /v1/usage does: confirm the session's current state, shared
+                # by every replica, and publish the confirmation back to it.
+                shared_lock = shared.lock(
+                    turn.session_key,
+                    _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                    COMPRESSION_TIMEOUT_SECONDS + _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                )
+                newer = shared.fetch(store, turn.session_key, tracker)
+                if newer is not None:
+                    # Replaces only the local tracker still in place: a replica
+                    # that never compressed this session, or whose tracker was
+                    # evicted meanwhile, applies and publishes without keeping a
+                    # copy, so relays cannot grow its store past the tracker cap.
+                    if tracker is not None:
+                        store.replace(turn.session_key, tracker, newer)
+                    tracker = newer
+            if tracker is None:
+                return None  # expired everywhere
             last_returned = tracker.get_last_forwarded_messages()
             if not last_returned:
                 return None
@@ -1732,10 +2632,16 @@ async def apply_session_usage(
                 messages=last_returned,
                 original_messages=tracker.get_last_original_messages(),
             )
+            if shared is not None:
+                shared.publish(store, turn.session_key, tracker)
             return int(tracker.get_frozen_message_count())
         finally:
-            if lock is not None:
-                lock.release()
+            try:
+                if shared is not None:
+                    shared.unlock(turn.session_key, shared_lock)
+            finally:
+                if lock is not None:
+                    lock.release()
 
     try:
         frozen = await proxy._run_compression_in_executor(
@@ -1747,9 +2653,9 @@ async def apply_session_usage(
             turn.turn_id,
             turn.session_id,
         )
-        return tracker.get_frozen_message_count(), False
+        return _frozen_now(), False
     if frozen is None:
-        return tracker.get_frozen_message_count(), False
+        return _frozen_now(), False
     return frozen, True
 
 
@@ -1791,6 +2697,7 @@ def complete_outcome(
         draft,
         output_tokens=usage.output_tokens or 0,
         provider_input_tokens=billed_input,
+        provider_input_reported=usage.input_tokens is not None,
         uncached_input_tokens=uncached_input,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
@@ -1839,21 +2746,63 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         # messages back the way the request half did, and when a step carries
         # none, leave the transcript exactly as it is.
         if step.messages is not None:
+            from headroom.proxy.gateway_responses import append_input, continuation_items
             from headroom.proxy.gateway_responses import apply_view as apply_responses_view
+            from headroom.proxy.gateway_responses import build_view as build_responses_view
 
-            redrive_body, applied = apply_responses_view(redrive_body, step.messages)
-            if not applied and step.messages:
+            # The hook saw a view of the pre-shaping body: when shaping created
+            # the instructions slot, that view has no slot for it. (Blank client
+            # instructions did get one, so the view's length decides.) Anything
+            # after those slots is a continuation the hook appended.
+            hook_len = turn.view_len if turn.view_len is not None else len(step.messages)
+            base = redrive_body
+            if (
+                turn.steering_block is not None
+                and redrive_body.get("instructions") == turn.steering_block
+            ):
+                unshaped = {k: v for k, v in redrive_body.items() if k != "instructions"}
+                if len(build_responses_view(unshaped).slots) == hook_len:
+                    base = unshaped
+            slots = len(build_responses_view(base).slots)
+            appended = (
+                continuation_items(step.messages[slots:]) if len(step.messages) >= slots else None
+            )
+            if appended is None:
                 logger.warning(
                     "gateway turn %s: re-drive view did not map back; sending the original input",
                     turn.turn_id,
                 )
+            else:
+                redrive_body, applied = apply_responses_view(base, step.messages[:slots])
+                if not applied and not view_maps_back(base, step.messages[:slots]):
+                    logger.warning(
+                        "gateway turn %s: re-drive view did not map back; "
+                        "sending the original input",
+                        turn.turn_id,
+                    )
+                if appended:
+                    redrive_body = append_input(redrive_body, appended)
+            # The view's instructions slot predates output shaping: put the
+            # block back on whatever instructions the hook left, or this round
+            # busts the prefix the provider just cached.
+            from headroom.proxy.output_steering import with_responses_steering
+
+            instructions = with_responses_steering(
+                redrive_body.get("instructions"), turn.steering_block
+            )
+            if instructions is not None:
+                redrive_body["instructions"] = instructions
     else:
         # The hook's view predates output shaping: put back the steering block
         # the provider already has cached, or this round busts the prefix.
         from headroom.proxy.output_steering import with_openai_chat_steering
 
         redrive_body["messages"] = with_openai_chat_steering(step.messages, turn.steering_block)
-    if step.tools is not None:
+        if turn.breakpoint_placed:
+            place_unmarked_breakpoint(redrive_body, step.messages)
+    if step.tools is not None and turn.responses_shape:
+        set_responses_tools(redrive_body, step.tools)
+    elif step.tools is not None:
         redrive_body["tools"] = step.tools
     return {
         "action": "redrive",
@@ -1928,9 +2877,56 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         except GatewayRequestError as e:
             return _error(400, "invalid_request", e.message)
 
+    round_no = body.get("round")
+    if round_no is not None and (
+        isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 0
+    ):
+        return _error(400, "invalid_request", "round must be a non-negative integer.")
+
     registry = getattr(proxy, "gateway_turns", None)
-    turn = registry.get(turn_id) if registry is not None else None
+    turn: PendingTurn | None = registry.get(turn_id) if registry is not None else None
+    claim_unsettled = False
+    if turn is None and round_no in (None, 0):
+        # A usage-only turn registered on another replica (no affinity). Taken
+        # only once nothing below can reject the call, or the turn is lost.
+        turn, claim_unsettled = turn_from_shared_store(proxy, turn_id)
     if turn is None:
+        # A re-drive turn parked on its owner (turn_id names it).
+        forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
+        tombstone, consumed, late_unsettled = (
+            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False, False)
+        )
+        if tombstone is not None and not consumed:
+            # Not this turn's pending round: the correction stays for it.
+            return _error(
+                400,
+                "round_out_of_sequence",
+                f"Turn {turn_id!r} expired waiting for round {tombstone.get('round')}, "
+                f"got {round_no}.",
+            )
+        if tombstone is not None:
+            return await book_claimed_late_relay(
+                proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+            )
+        if reason is not None:
+            # Another replica's turn that nobody answers: its usage is lost.
+            logger.warning(
+                "gateway turn %s: answering unknown_turn, no shared record here; owner "
+                "replica %s: %s",
+                turn_id,
+                owner_of(turn_id),
+                reason,
+            )
+        if forwarded is not None:
+            return forwarded
+        if claim_unsettled or late_unsettled:
+            # The shared record may be claimed with nobody booking it yet (a
+            # claim whose reply was lost): a retry recovers or takes it over.
+            return _error(
+                503,
+                "shared_store_unavailable",
+                f"Turn {turn_id!r} cannot be confirmed as booked yet; retry the same relay.",
+            )
         return _error(
             404,
             "unknown_turn",
@@ -1952,12 +2948,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     # (the `round` this endpoint returned). Without it a gateway whose socket
     # dropped after we answered "redrive" would re-post round 0 and the parked
     # hook would take it as the answer to a re-drive the gateway never sent —
-    # and the usage below would bill that response twice.
-    round_no = body.get("round")
-    if round_no is not None and (
-        isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 0
-    ):
-        return _error(400, "invalid_request", "round must be a non-negative integer.")
+    # and the usage below would bill that response twice. (Validated above.)
     if round_no is not None and round_no != turn.rounds:
         if round_no > turn.rounds:
             return _error(
@@ -1975,11 +2966,30 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             f"Round {round_no} of turn {turn_id!r} was already answered.",
         )
 
+    claimed = claim_shared_turn(proxy, turn)
+    if claimed is None:
+        return _error(
+            503,
+            "shared_store_unavailable",
+            f"Turn {turn_id!r} cannot be confirmed as unbooked while Redis is unavailable; "
+            "retry the same relay.",
+        )
+    if not claimed:
+        if registry is not None:
+            registry.pop(turn_id)
+        return _error(
+            404, "unknown_turn", f"Turn {turn_id!r} was already finished on another replica."
+        )
+    # What this relay adds, so a hand-back below can take it out again.
+    turn.interrupted = None  # this relay's usage replaces an interrupted one's
+    held_usage = (turn.usage, turn.billed, len(turn.call_usages))
     turn.in_flight = True
     try:
         if usage is not None:
             turn.usage = usage if turn.usage is None else turn.usage.merged_with(usage)
             turn.billed = usage if turn.billed is None else turn.billed.summed_with(usage)
+            if status < 400:  # a failed call is not billed
+                turn.call_usages.append(usage)
 
         step: Step | None = None
         if turn.hooks_armed and turn.ctx is not None:
@@ -2017,8 +3027,10 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                     await turn.runner.cancel()
                 step = Step("done", response=None)
             else:
-                # Refresh the deadline: the gateway is actively working the turn.
-                turn.deadline = time.time() + (registry.ttl_seconds if registry else 0)
+                # Refresh the deadline: the gateway is actively working the
+                # turn. The owner's URL pin must last as long.
+                turn.deadline = time.time() + turn.ttl_seconds
+                pin_owner(proxy, turn)
                 if registry is not None:
                     registry.recharge(turn, _held_bytes(turn))
                 return JSONResponse(_redrive_payload(turn, step))
@@ -2026,14 +3038,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         final_response = step.response if step is not None else None
         frozen, applied = await apply_session_usage(proxy, turn, turn.usage)
         if turn.outcome_draft is not None:
-            outcome = complete_outcome(
-                turn.outcome_draft,
-                turn.billed or turn.usage,
-                status=status,
-                latency_ms=latency_ms,
-            )
+            bookings = turn_bookings(turn, turn.outcome_draft, status=status, latency_ms=latency_ms)
             turn.outcome_draft = None
-            await proxy._record_request_outcome(outcome)
+            for outcome in bookings:
+                await proxy._record_request_outcome(outcome)
+            settle_claim(proxy, turn)
         _emit_response_received(
             proxy, turn, final_response if final_response is not None else response, status
         )
@@ -2051,6 +3060,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if (
             turn.rounds > 0
             and billed
+            and turn.billed is not None
             and isinstance(answer, dict)
             and isinstance(answer.get("usage"), dict)
         ):
@@ -2072,3 +3082,18 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         )
     finally:
         turn.in_flight = False
+        if turn.claimed and turn.outcome_draft is not None:
+            # Stopped (cancelled or failed) before the outcome write began:
+            # hand the claim back so a retry on any replica books the usage.
+            # Once the write began it may finish after a cancel, so it stays.
+            # An owner's retained copy forgets this relay's usage and asks
+            # Redis again before it books (the retry may have booked it).
+            shared = getattr(proxy, "gateway_shared_turns", None)
+            if shared is not None:
+                turn.claimed = False
+                turn.shared = True
+                calls = held_usage[2]
+                turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
+                turn.usage, turn.billed = held_usage[0], held_usage[1]
+                del turn.call_usages[calls:]
+                shared.unclaim(turn.turn_id)

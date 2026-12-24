@@ -3,6 +3,8 @@ and stateless mode refuses a store that would keep content off the host."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from headroom import paths
@@ -398,3 +400,47 @@ def test_responses_redrive_charges_only_what_the_continuation_adds():
     assert registry.stats()["bytes"] < 8 * KB
     registry.register(_pending("new", 1 * KB))
     assert registry.get("parked") is not None
+
+
+def _held_content(registry: PendingTurnRegistry, turn_ids: list[str]) -> int:
+    """Request content the registry still holds for ``turn_ids``."""
+    held = (registry.get(turn_id) for turn_id in turn_ids)
+    return sum(len(json.dumps(t.body)) + len(json.dumps(t.history)) for t in held if t)
+
+
+def test_a_turn_awaiting_a_claim_keeps_its_claim_but_not_its_request_content():
+    """A turn kept for a claim retry keeps what booking needs (its claim and
+    usage), not the request body: retained content stays within the byte
+    budget, no live turn is evicted for room a retry would keep, and no retry
+    is dropped for bytes (its claim may already be in Redis)."""
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
+    ids = ["awaiting", "big", "a", "b", "c", "d"]
+    awaiting = _pending("awaiting", 60 * KB)
+    awaiting.history = {"messages": [{"role": "user", "content": "y" * 60 * KB}]}
+    awaiting.shared = True
+    awaiting.outcome_draft = draft = object()
+    awaiting.call_usages = usages = [object()]
+    registry.register(awaiting)
+    registry.pop("awaiting")
+    registry.retry_claim(awaiting, 30)
+    registry.register(_pending("a", 30 * KB))
+    registry.register(_pending("b", 30 * KB))
+    big = _pending("big", 90 * KB)
+    registry.register(big)
+    registry.pop("big")
+    registry.retry_claim(big, 30)
+    registry.register(_pending("c", 30 * KB))
+    registry.register(_pending("d", 30 * KB))
+
+    assert registry.stats()["bytes"] <= 100 * KB
+    assert _held_content(registry, ids) <= 100 * KB
+    assert registry.get("c") is not None and registry.get("d") is not None
+    retry = registry.get("awaiting")
+    assert retry is not None and registry.get("big") is not None
+    # Everything the expiry needs to confirm the claim and book the relay.
+    assert (retry.turn_id, retry.shared, retry.outcome_draft) == ("awaiting", True, draft)
+    assert (retry.created_at, retry.ttl_seconds, retry.call_usages) == (
+        awaiting.created_at,
+        awaiting.ttl_seconds,
+        usages,
+    )

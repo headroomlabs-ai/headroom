@@ -160,6 +160,23 @@ def with_openai_chat_steering(messages: Any, block: str | None) -> Any:
     return copied
 
 
+def with_responses_steering(instructions: Any, block: str | None) -> Any:
+    """Responses ``instructions`` carrying ``block`` the way shaping placed it.
+
+    The Responses counterpart of :func:`with_openai_chat_steering`: the same
+    placement as :func:`apply_openai_responses_verbosity_steering`, so
+    instructions shaping already steered come back byte for byte, and ones a
+    hook rewrote keep the edit with the block on their tail.
+    """
+    if block is None:
+        return instructions
+    if instructions is None:
+        return block
+    if not isinstance(instructions, str):
+        return instructions
+    return replace_or_append_steering_block(instructions, block)[0]
+
+
 def input_already_steered(items: Any) -> bool:
     """True when a user message in a Responses ``input`` ends with a steering block.
 

@@ -1206,8 +1206,12 @@ class SavingsTracker:
         # ``estimate_request_savings_usd``, which produces it.
         estimated_savings_usd: Mapping[str, Any] | None = None,
         timestamp: datetime | str | None = None,
+        # False for usage that belongs to a request already counted (a late
+        # gateway usage relay): tokens and cost move, request counts do not.
+        count_request: bool = True,
     ) -> bool:
         """Persist a canonical display-session update for every request."""
+        n = int(count_request)
         timestamp_dt = (
             _parse_timestamp(timestamp)
             if isinstance(timestamp, str)
@@ -1361,7 +1365,7 @@ class SavingsTracker:
                 6,
             )
 
-            lifetime["requests"] += 1
+            lifetime["requests"] += n
             lifetime["tokens_saved"] += delta_tokens_saved
             lifetime["compression_savings_usd"] = round(
                 lifetime["compression_savings_usd"] + delta_savings_usd,
@@ -1420,7 +1424,7 @@ class SavingsTracker:
                 session["started_at"] = _to_utc_iso(timestamp_dt)
                 self._state["display_session"] = session
 
-            session["requests"] += 1
+            session["requests"] += n
             session["tokens_saved"] += delta_tokens_saved
             session["compression_savings_usd"] = round(
                 session["compression_savings_usd"] + delta_savings_usd,
@@ -1458,7 +1462,7 @@ class SavingsTracker:
 
             self._record_by_model_locked(
                 model,
-                requests_delta=1,
+                requests_delta=n,
                 tokens_saved_delta=delta_tokens_saved,
                 tool_tokens_saved_delta=delta_tool_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
@@ -1469,7 +1473,7 @@ class SavingsTracker:
             self._record_project_locked(
                 project,
                 timestamp_dt=timestamp_dt,
-                requests_delta=1,
+                requests_delta=n,
                 tokens_saved_delta=delta_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
                 input_tokens_delta=delta_input_tokens,
@@ -1740,6 +1744,16 @@ class SavingsTracker:
             )
             result[model] = view
         return result
+
+    def lifetime_totals(self) -> dict[str, Any]:
+        """The persisted lifetime counters alone, without history or projects."""
+        with self._lock:
+            return dict(self._state["lifetime"])
+
+    @property
+    def persisted(self) -> bool:
+        """Whether the totals survive a restart (False in stateless mode)."""
+        return not self._stateless
 
     def lifetime_response(self) -> dict[str, Any]:
         """Return the durable aggregate used only by ``/stats-lifetime``."""

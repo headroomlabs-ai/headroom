@@ -319,6 +319,9 @@ async def test_funnel_passes_canonical_record_tokens_shape() -> None:
         # Headroom's own count of the forwarded prompt, apart from the billed
         # count above, so the savings tier matches metrics.record_request.
         "local_tokens": 300,
+        # Labels the budget entry, so a late gateway usage relay can replace
+        # this request's estimate with the provider's bill.
+        "budget_ref": o.request_id,
     }
 
 

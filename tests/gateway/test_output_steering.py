@@ -427,3 +427,136 @@ def test_label_rides_the_deferred_outcome_and_yields_output_savings(
     assert len(recorded) == 1
     assert recorded[0]["output_tokens"] == 100
     assert recorded[0]["output_tokens_saved"] == 900
+
+
+@pytest.mark.parametrize(
+    ("client_instructions", "hook_instructions", "hook_user_text"),
+    [
+        ("You are Codex.", None, None),
+        ("You are Codex.", "Hook rewrote the instructions.", None),
+        (None, None, None),
+        (None, None, "hi, edited by the hook"),
+        ("  ", None, "hi, edited by the hook"),
+    ],
+    ids=[
+        "client-instructions",
+        "hook-edit",
+        "no-client-instructions",
+        "no-client-instructions-input-edit",
+        "blank-client-instructions-input-edit",
+    ],
+)
+def test_responses_redrive_keeps_the_steering_shaping_applied(
+    monkeypatch,
+    client_instructions: str | None,
+    hook_instructions: str | None,
+    hook_user_text: str | None,
+) -> None:
+    """A Responses re-drive rebuilds ``instructions`` from the hook's view, which
+    predates shaping. Round 1 must carry the block round 0 sent; a hook's own
+    edit to the instructions survives with the block on its tail. With no client
+    instructions, shaping adds a slot the view lacks: the hook's input edit must
+    still be forwarded, not dropped for the original input."""
+    import copy
+
+    from headroom.proxy import output_shaper
+    from headroom.proxy.gateway_responses import build_view, message_text
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload, shape_gateway_body
+    from headroom.proxy.output_verbosity_policy import steering_text
+
+    monkeypatch.setattr(output_shaper, "shaper_enabled_for", lambda config: True)
+    monkeypatch.setattr(output_shaper, "steering_allowed_for", lambda config: True)
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
+
+    client: dict[str, Any] = {
+        "model": "gpt-5-codex",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ],
+    }
+    if client_instructions is not None:
+        client["instructions"] = client_instructions
+    view = build_view(client).messages  # what the hook sees: pre-shaping
+    round0 = copy.deepcopy(client)
+    block = shape_gateway_body(
+        round0,
+        provider="openai",
+        model_name="gpt-5-codex",
+        config=object(),
+        input_tokens=100,
+        transforms=[],
+    )
+    assert block == steering_text(2) and STEERING_SENTINEL in round0["instructions"]
+    if hook_instructions is not None:
+        view = [
+            dict(m, content=hook_instructions) if message_text(m) == client_instructions else m
+            for m in view
+        ]
+    if hook_user_text is not None:
+        view = [dict(m, content=hook_user_text) if message_text(m) == "hi" else m for m in view]
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=round0,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+        steering_block=block,
+    )
+
+    round1 = _redrive_payload(turn, Step(kind="redrive", messages=view, tools=None))["request"]
+
+    if hook_instructions is not None:
+        assert client_instructions is not None
+        assert round1["instructions"].startswith(hook_instructions)
+        assert round1["instructions"].endswith(round0["instructions"][len(client_instructions) :])
+    else:
+        assert round1["instructions"] == round0["instructions"]
+    assert round1["instructions"].count(STEERING_SENTINEL) == 1
+    sent_user_text = message_text(build_view({"input": round1["input"]}).messages[-1])
+    assert sent_user_text == (hook_user_text or "hi")
+
+
+@pytest.mark.parametrize("instructions", ["You are Codex.", None], ids=["appended", "created"])
+def test_responses_steering_is_in_the_forwarded_token_count(
+    make_headroom_client, monkeypatch, instructions
+) -> None:
+    """Steering appended to (or creating) Responses ``instructions`` is
+    forwarded, so ``tokens_after`` counts it and the saving shrinks by it."""
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    body: dict[str, Any] = {
+        "model": "gpt-5-codex",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    if instructions is not None:
+        body["instructions"] = instructions
+
+    def _out(shaper: str) -> dict[str, Any]:
+        monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", shaper)
+        resp = compress(make_headroom_client(optimize=False), dict(body))
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    plain, shaped = _out("0"), _out("1")
+    forwarded = shaped["body"]["instructions"]
+    assert STEERING_SENTINEL in forwarded
+    count = get_tokenizer("gpt-5-codex").count_messages
+    steering = count([{"role": "system", "content": forwarded}]) - (
+        count([{"role": "system", "content": instructions}]) if instructions else 0
+    )
+    assert steering > 0
+    assert shaped["tokens_before"] == plain["tokens_before"]
+    assert shaped["tokens_after"] == plain["tokens_after"] + steering

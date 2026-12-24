@@ -145,6 +145,84 @@ def carries_view(body: Any) -> bool:
     return isinstance(body, dict) and body.get(VIEW_MARKER) is True
 
 
+#: Where :func:`lift_additional_tools` keeps the plan that puts Codex's tool
+#: carriers back. A Headroom control key: stripped before a provider sees it.
+TOOLS_PLAN_KEY = "_headroom_additional_tools_plan"
+
+
+def lift_additional_tools(body: dict[str, Any]) -> int:
+    """Move Codex's ``additional_tools`` input items into top-level ``tools``.
+
+    Codex >= 0.149 sends its tool definitions as ``input`` items (25 KB, about
+    40% of a Codex request) and no top-level ``tools``. Every tools consumer on
+    the gateway turn -- schema compaction, the tool-search hooks, tools token
+    accounting -- reads ``tools``, so on this path none of them saw a Codex
+    tool. The proxy path has lifted them since #3185; this is the same lift.
+    The carriers hold no text slot, so the view is the same either way.
+    :func:`restore_additional_tools` puts them back before the body leaves.
+    Returns the number of definitions lifted.
+    """
+    from headroom.proxy.handlers.openai import _lift_codex_additional_tools
+
+    plan: list[dict[str, Any]] = []
+    lifted = _lift_codex_additional_tools(body, restore_plan=plan)
+    if lifted:
+        body[TOOLS_PLAN_KEY] = plan
+    return lifted
+
+
+def restore_additional_tools(out: dict[str, Any], plan: Any) -> None:
+    """Write top-level ``tools`` back into the carriers *plan* recorded.
+
+    The provider must get the shape Codex sent: a stateful Codex session that
+    gets its tools as a request parameter instead of transcript items loses
+    them after the first turn (#3186).
+    """
+    from headroom.proxy.handlers.openai import _restore_codex_additional_tools
+
+    if isinstance(plan, list) and plan:
+        _restore_codex_additional_tools(out, plan)
+
+
+def set_responses_tools(body: dict[str, Any], tools: Any) -> None:
+    """Set *tools* on a Responses provider body, inside its carriers when
+    the client sent them that way (a re-drive's reloaded tools)."""
+    plan: list[dict[str, Any]] = []
+    if not body.get("tools"):
+        from headroom.proxy.handlers.openai import _lift_codex_additional_tools
+
+        _lift_codex_additional_tools(body, restore_plan=plan)
+    if plan or not has_tool_carriers(body):
+        body["tools"] = tools
+        restore_additional_tools(body, plan)
+        return
+    # The lift is switched off (HEADROOM_CODEX_ADDITIONAL_TOOLS_LIFT=0), so the
+    # carriers were never lifted and *tools* holds only what a hook added:
+    # append those to the first carrier rather than send both shapes at once.
+    items = list(body["input"])
+    first = next(i for i, item in enumerate(items) if _is_carrier(item))
+    carrier = dict(items[first])
+    names = {t.get("name") for t in carrier["tools"] if isinstance(t, dict)}
+    added = [t for t in tools or [] if not (isinstance(t, dict) and t.get("name") in names)]
+    carrier["tools"] = [*carrier["tools"], *added]
+    items[first] = carrier
+    body["input"] = items
+
+
+def _is_carrier(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "additional_tools"
+        and isinstance(item.get("tools"), list)
+    )
+
+
+def has_tool_carriers(body: dict[str, Any]) -> bool:
+    """Does this Responses body declare tools in ``additional_tools`` items?"""
+    items = body.get("input")
+    return isinstance(items, list) and any(_is_carrier(item) for item in items)
+
+
 def _part_text(part: Any) -> str | None:
     if not isinstance(part, dict):
         return None
@@ -286,16 +364,86 @@ def message_text(message: Any) -> str | None:
     return None
 
 
+def view_maps_back(body: dict[str, Any], messages: list[dict[str, Any]]) -> bool:
+    """Do *messages* line up one-to-one with *body*'s text slots?"""
+    return len(messages) == len(build_view(body).slots)
+
+
+def continuation_items(messages: list[Any]) -> list[dict[str, Any]] | None:
+    """Responses ``input`` items for messages a re-drive appended after the view.
+
+    A provider item (it has a ``type``: ``function_call``, ``reasoning``, ...)
+    goes back exactly as given, call ids and opaque fields included; a
+    chat-shaped message becomes the equivalent items. ``None`` when one cannot
+    be encoded, so the caller never forwards half a continuation.
+    """
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            return None
+        if "type" in message:
+            items.append(message)
+            continue
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            text = message_text(message)
+            if not isinstance(call_id, str) or text is None:
+                return None
+            items.append({"type": "function_call_output", "call_id": call_id, "output": text})
+            continue
+        if not isinstance(role, str) or not role:
+            return None
+        calls = message.get("tool_calls") or []
+        text = message_text(message) if message.get("content") is not None else ""
+        if text is None or (not text and not calls):
+            return None
+        if text:
+            part = "output_text" if role == "assistant" else "input_text"
+            items.append(
+                {"type": "message", "role": role, "content": [{"type": part, "text": text}]}
+            )
+        for call in calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(function, dict) or not isinstance(call.get("id"), str):
+                return None
+            items.append(
+                {
+                    "type": "function_call",
+                    "call_id": call["id"],
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments") or "",
+                }
+            )
+    return items
+
+
+def append_input(body: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    """A copy of *body* whose ``input`` ends with *items* (a bare string input
+    becomes its user message first)."""
+    data = body.get("input")
+    if isinstance(data, str):
+        data = (
+            [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": data}]}]
+            if data
+            else []
+        )
+    elif not isinstance(data, list):
+        data = []
+    return {**body, "input": [*data, *items]}
+
+
 def apply_view(
     body: dict[str, Any],
     messages: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], bool]:
     """Write the view's text back into a copy of *body*.
 
-    Returns ``(body, applied)``. ``applied`` is False when the messages do not
-    line up with the slots rebuilt from *body*, in which case the body comes
-    back untouched: a transcript we cannot map confidently is one we must not
-    rewrite.
+    Returns ``(body, applied)``. ``applied`` is False when no text changed,
+    and also when the messages do not line up with the slots rebuilt from
+    *body* (:func:`view_maps_back` tells the two apart), in which case the
+    body comes back untouched: a transcript we cannot map confidently is one
+    we must not rewrite.
     """
     view = build_view(body)
     if len(messages) != len(view.slots):

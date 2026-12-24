@@ -4527,6 +4527,57 @@ def inject_tool_search_deferral(
     return out
 
 
+def tool_search_deferral_enabled() -> bool:
+    """``HEADROOM_TOOL_SEARCH`` (default on); ``0`` opts out of core deferral."""
+    return os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "auto",
+    )
+
+
+def apply_tool_search_deferral(
+    tools: Any, tags: dict[str, Any], count_text: Callable[[str], int]
+) -> tuple[Any, int, int]:
+    """Core's Anthropic deferral plus its booking, shared by ``/v1/messages``
+    and the gateway contract. The caller has already decided the upstream
+    accepts the first-party shape.
+
+    Returns ``(tools, deferred_tools, deferred_tokens)``; ``tools`` comes back
+    by identity when nothing was deferred. ``tool_search_mode`` names WHO
+    deferred ("client" when the client already sends the search shape,
+    "headroom" when this did, "none" otherwise), so a stand-down is not
+    mistaken for the feature being off.
+
+    The saving is booked estimated, NOT realized: it is our own serialization
+    of what we asked the provider to defer, not a measurement of what it
+    excluded. ``usage`` carries no deferral field and ``count_tokens`` rejects
+    any request containing a tool-search tool, and an intermediary that
+    rebuilds the tools array (Bedrock Converse converters, gateway transforms)
+    drops ``defer_loading`` silently and still returns 200.
+    """
+    client_defers = request_already_defers_tools(tools)
+    deferred_tools = inject_tool_search_deferral(tools)
+    if deferred_tools is tools:
+        tags["tool_search_mode"] = "client" if client_defers else "none"
+        return tools, 0, 0
+    tags["tool_search_mode"] = "headroom"
+    deferred = [t for t in deferred_tools if isinstance(t, dict) and t.get("defer_loading")]
+    try:
+        saved_tokens = int(count_text(json.dumps(deferred, default=str)))
+    except Exception:  # a counter failure must not undo the deferral
+        logger.debug("tool search: deferred-token count failed; booking 0", exc_info=True)
+        saved_tokens = 0
+    tags["tool_search_deferred_tools"] = len(deferred)
+    tags["tool_search_deferred_tokens"] = saved_tokens
+    from headroom.proxy.savings_attribution import record_savings
+
+    record_savings(tags, "tool_search", tokens=saved_tokens, realized=False, estimated=True)
+    return deferred_tools, len(deferred), saved_tokens
+
+
 # ---------------------------------------------------------------------------
 # Tool-search history repair (issue #2805).
 #
