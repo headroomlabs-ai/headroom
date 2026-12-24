@@ -35,6 +35,7 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _BINARY = getattr(os, "O_BINARY", 0)
+_NEW_FILE_MODE = 0o600
 
 
 def _dirfd_supported() -> bool:
@@ -490,11 +491,11 @@ def append_text(
             if _dirfd_supported():
                 parent_fd = _open_dir_nofollow(root_real, relative.parts[:-1], target)
                 try:
-                    fd = os.open(relative.parts[-1], flags, 0o666, dir_fd=parent_fd)
+                    fd = os.open(relative.parts[-1], flags, _NEW_FILE_MODE, dir_fd=parent_fd)
                 finally:
                     os.close(parent_fd)
             else:
-                fd = os.open(normalized_target, flags, 0o666)
+                fd = os.open(normalized_target, flags, _NEW_FILE_MODE)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise _symlink_error(target, f"{target} is a symlink") from exc
@@ -514,11 +515,11 @@ def append_text(
         if _dirfd_supported():
             parent_fd = _open_parent_nofollow(target.parent)
             try:
-                fd = os.open(target.name, flags, 0o666, dir_fd=parent_fd)
+                fd = os.open(target.name, flags, _NEW_FILE_MODE, dir_fd=parent_fd)
             finally:
                 os.close(parent_fd)
         else:
-            fd = os.open(target, flags, 0o666)
+            fd = os.open(target, flags, _NEW_FILE_MODE)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise _symlink_error(target, f"{target} is a symlink") from exc
