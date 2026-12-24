@@ -1147,8 +1147,10 @@ class TrafficLearner:
         Each phrase is tokenised on whitespace, lowercased, and stripped of the
         same boundary punctuation ``_matches_sequence`` strips from input
         tokens, so ``"Nie, używaj"`` matches the same way as ``"nie używaj"``.
-        Empty or punctuation-only phrases are rejected instead of silently
-        matching every message.
+        All non-empty normalized tokens are preserved, including symbol tokens
+        such as ``->`` in ``"prefer ->"``. The whole phrase must contain at
+        least one alphanumeric character, so empty or punctuation-only phrases
+        are rejected instead of silently matching every message.
         """
         compiled: list[tuple[tuple[str, ...], int]] = []
         for phrase in triggers or ():
@@ -1161,14 +1163,39 @@ class TrafficLearner:
                 for word in (
                     token.strip(cls._TOKEN_STRIP_CHARS).lower() for token in phrase.split()
                 )
-                if word and any(char.isalnum() for char in word)
+                if word
             )
-            if not tokens:
+            if not tokens or not any(char.isalnum() for char in phrase):
                 raise ValueError(
                     f"extra preference trigger {phrase!r} must contain at least one word"
                 )
             compiled.append((tokens, 98))
         return tuple(compiled)
+
+    @classmethod
+    def _custom_match_has_no_sentence_break(
+        cls, text: str, match_start: int, last_token_end: int
+    ) -> bool:
+        """Whether a custom trigger match stays inside one sentence.
+
+        Rejects a sentence terminator inside the matched span (``"Nie.
+        Używaj"`` crosses a full stop; ``"Przestań!"`` ends the trigger's own
+        sentence) and a newline or terminator between the last matched token
+        and the start of the captured tail (``"Przestań\\nCzy..."``). Commas,
+        semicolons and colons remain valid pre-capture separators
+        (``"Przestań, używaj..."``).
+        """
+        sentence_breaks = cls._SENTENCE_TERMINATORS | {"\r"}
+        if any(char in sentence_breaks for char in text[match_start:last_token_end]):
+            return False
+        capture_start = last_token_end
+        n = len(text)
+        while capture_start < n and (
+            text[capture_start].isspace() or text[capture_start] in cls._PRE_CAPTURE_PUNCT
+        ):
+            capture_start += 1
+        separator = text[last_token_end:capture_start]
+        return not any(char in sentence_breaks for char in separator)
 
     @classmethod
     def _find_correction(
@@ -1181,7 +1208,10 @@ class TrafficLearner:
         Walks the input once, tokenising on whitespace. At every
         token position we try each trigger sequence in priority
         order (built-ins, then caller-supplied extras); the first
-        satisfied trigger wins.
+        satisfied trigger wins. Built-in triggers keep their existing
+        tail-only content. A custom trigger keeps its original matched
+        phrase in front of the captured tail so opposing directives
+        (``"nie używaj X"`` vs ``"używaj X"``) stay distinct.
         """
 
         tokens = cls._tokenize(text)
@@ -1189,7 +1219,7 @@ class TrafficLearner:
             return None
 
         for trigger_idx in range(len(tokens)):
-            for sequence, max_chars in (*cls._PREFERENCE_TRIGGERS, *extra_triggers):
+            for sequence, max_chars in cls._PREFERENCE_TRIGGERS:
                 if not cls._matches_sequence(tokens, trigger_idx, sequence):
                     continue
                 last_token_end = tokens[trigger_idx + len(sequence) - 1][2]
@@ -1197,6 +1227,18 @@ class TrafficLearner:
                 if captured is None:
                     continue
                 return captured
+            for sequence, max_chars in extra_triggers:
+                if not cls._matches_sequence(tokens, trigger_idx, sequence):
+                    continue
+                match_start = tokens[trigger_idx][1]
+                last_token_end = tokens[trigger_idx + len(sequence) - 1][2]
+                if not cls._custom_match_has_no_sentence_break(text, match_start, last_token_end):
+                    continue
+                captured = cls._capture_after(text, last_token_end, max_chars)
+                if captured is None:
+                    continue
+                matched_phrase = text[match_start:last_token_end].strip()
+                return f"{matched_phrase} {captured}".strip()
         return None
 
     @classmethod
