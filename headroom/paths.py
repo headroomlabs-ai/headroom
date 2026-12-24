@@ -184,6 +184,11 @@ def state_level(environ: Mapping[str, str] | None = None) -> str:
         return raw_state
 
     if raw_stateless:
+        # Flag-only ``headroom proxy --stateless`` exports HEADROOM_STATELESS=1
+        # so child processes skip workspace writes, without opting into the
+        # stricter HEADROOM_STATE=no_content retention guards.
+        if env.get("_HEADROOM_CLI_STATELESS") == "1" and stateless_env_enabled(raw_stateless):
+            return "full"
         if stateless_env_enabled(raw_stateless):
             if "HEADROOM_STATELESS" not in preset_set:
                 _warn_once(
@@ -229,6 +234,8 @@ def logs_content() -> bool:
     raw_state = _env("HEADROOM_STATE").lower()
     if raw_state:
         return raw_state == "full"
+    if _env("_HEADROOM_CLI_STATELESS") == "1":
+        return True
     return not stateless_env_enabled(os.environ.get("HEADROOM_STATELESS"))
 
 

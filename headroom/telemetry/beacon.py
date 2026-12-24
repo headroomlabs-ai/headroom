@@ -111,11 +111,12 @@ def beacon_off_reason() -> str | None:
     * offline mode — no network is no network;
     * ``DO_NOT_TRACK`` — the cross-tool convention, honoured because a user who
       has already stated this preference should not have to state it again;
-    * ``HEADROOM_BEACON`` — the beacon's own switch; an explicit on-value keeps
-      the beacon on even when local stats are off;
-    * ``HEADROOM_TELEMETRY=off`` (or false/0/no/disable/disabled) — people set
-      the telemetry switch to mean "send nothing", so an explicit off stops the
-      upload too.
+    * ``HEADROOM_TELEMETRY=off`` (or false/0/no/disable/disabled) — the
+      canonical opt-out advertised in notices; an explicit off stops uploads
+      even when the deprecated ``HEADROOM_BEACON=on`` is also set;
+    * ``HEADROOM_BEACON`` — deprecated alias; an explicit off-value stops
+      uploads and an explicit on-value enables them when ``HEADROOM_TELEMETRY``
+      is not off.
 
     Only an explicit *off* on ``HEADROOM_TELEMETRY`` reaches the beacon. Its
     *on* still means only "aggregate stats locally": turning on local stats must
@@ -135,12 +136,12 @@ def beacon_off_reason() -> str | None:
     local = os.environ.get("HEADROOM_TELEMETRY", "").lower().strip()
     if raw:
         _warn_deprecated_beacon(raw, local)
+    if local in _OFF_VALUES:
+        return f"HEADROOM_TELEMETRY={local}"
     if raw in _OFF_VALUES:
         return f"HEADROOM_BEACON={raw}"
     if raw in _ON_VALUES:
         return None
-    if local in _OFF_VALUES:
-        return f"HEADROOM_TELEMETRY={local}"
     return None if BEACON_DEFAULT_ON else "default (opt-in)"
 
 

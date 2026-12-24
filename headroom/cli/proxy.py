@@ -1630,9 +1630,23 @@ def proxy(
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and
     # child processes see the same answer as paths.process_is_stateless().
+    # When statelessness comes solely from the --stateless CLI flag (neither
+    # retention env var was set by the operator), mark the export so
+    # state_level() does not treat it as an explicit HEADROOM_STATE=no_content
+    # override and reject in-memory --log-messages.
     if is_stateless:
         os.environ["HEADROOM_TOIN_BACKEND"] = "none"
+        operator_retention_env = bool(
+            (os.environ.get("HEADROOM_STATE") or "").strip()
+            or (os.environ.get("HEADROOM_STATELESS") or "").strip()
+        )
+        if stateless and not operator_retention_env:
+            os.environ["_HEADROOM_CLI_STATELESS"] = "1"
+        else:
+            os.environ.pop("_HEADROOM_CLI_STATELESS", None)
         os.environ["HEADROOM_STATELESS"] = "1"
+    else:
+        os.environ.pop("_HEADROOM_CLI_STATELESS", None)
 
     # Licence token (HEADROOM_LICENSE; HEADROOM_LICENSE_KEY is a deprecated
     # alias). Having one set never enables outbound usage reporting: that

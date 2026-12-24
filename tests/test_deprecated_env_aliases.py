@@ -50,12 +50,15 @@ def _clean_env(monkeypatch):
     for var in (
         "HEADROOM_STATE",
         "HEADROOM_STATELESS",
+        "_HEADROOM_CLI_STATELESS",
         "HEADROOM_BEACON",
         "HEADROOM_TELEMETRY",
         "HEADROOM_OFFLINE",
         "DO_NOT_TRACK",
         "HEADROOM_PRESET",
         "_HEADROOM_PRESET_SET",
+        "HEADROOM_CACHE_TTL_LEARN",
+        "HEADROOM_CACHE_TTL_OBS_PATH",
     ):
         monkeypatch.delenv(var, raising=False)
     paths.set_process_stateless(False)
@@ -135,6 +138,118 @@ def test_stateless_enforces_no_content_guards_in_proxy(monkeypatch):
         create_app(ProxyConfig(mode="token", rate_limit_enabled=False, cost_tracking_enabled=False))
 
 
+def test_cli_stateless_flag_with_log_messages_preserves_in_memory_logging(monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("click")
+    import os
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+    from headroom.proxy.server import _check_state_level, create_app
+
+    captured: dict[str, object] = {}
+
+    def fake_run_server(config, **kwargs):
+        state = paths.state_level()
+        if state != "full":
+            _check_state_level(config, state)
+        app = create_app(config)
+        captured["state"] = state
+        captured["config"] = config
+        captured["proxy"] = app.state.proxy
+        captured["env_stateless"] = os.environ.get("HEADROOM_STATELESS")
+        captured["process_stateless"] = paths.process_is_stateless()
+        captured["persistence_allowed"] = paths.persistence_allowed("cli_stateless_test")
+
+    with patch("headroom.proxy.server.run_server", side_effect=fake_run_server):
+        result = CliRunner().invoke(main, ["proxy", "--stateless", "--log-messages"])
+
+    assert result.exit_code == 0, result.output
+    assert captured["state"] == "full"
+    assert captured["config"].stateless is True
+    assert captured["config"].log_full_messages is True
+    assert captured["proxy"].logger is not None
+    assert captured["proxy"].logger.log_file is None
+    assert captured["proxy"].logger.log_full_messages is True
+    assert captured["env_stateless"] == "1"
+    assert captured["process_stateless"] is True
+    assert captured["persistence_allowed"] is False
+
+
+def test_explicit_stateless_env_with_log_messages_still_fails_guard(monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("click")
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+    from headroom.proxy.server import _check_state_level
+
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+
+    def fake_run_server(config, **kwargs):
+        state = paths.state_level()
+        if state != "full":
+            _check_state_level(config, state)
+
+    with patch("headroom.proxy.server.run_server", side_effect=fake_run_server):
+        result = CliRunner().invoke(main, ["proxy", "--stateless", "--log-messages"])
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, ConfigurationError)
+    assert "HEADROOM_STATE=no_content" in str(result.exception)
+
+
+def test_ttl_observations_honor_state_full_override_and_stateless_no_write(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from headroom.cache import ttl_observations
+
+    obs_path = tmp_path / "observations.jsonl"
+    monkeypatch.setenv("HEADROOM_CACHE_TTL_LEARN", "1")
+    monkeypatch.setenv("HEADROOM_CACHE_TTL_OBS_PATH", str(obs_path))
+
+    # Canonical HEADROOM_STATE=full overrides deprecated HEADROOM_STATELESS=1.
+    monkeypatch.setenv("HEADROOM_STATE", "full")
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+    ttl_observations.record_cache_observation(
+        provider="openai",
+        model="fixture",
+        attribution=SimpleNamespace(reason="hit", is_miss=False),
+    )
+    assert obs_path.exists()
+    rows = [json.loads(line) for line in obs_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["model"] == "fixture"
+
+    # Stateless via deprecated alias, HEADROOM_STATE=no_content, or process flag suppresses writes.
+    obs_path.unlink()
+    monkeypatch.delenv("HEADROOM_STATE", raising=False)
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+    ttl_observations.record_cache_observation(
+        provider="openai", model="fixture", attribution=SimpleNamespace()
+    )
+    assert not obs_path.exists()
+
+    monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+    monkeypatch.setenv("HEADROOM_STATE", "no_content")
+    ttl_observations.record_cache_observation(
+        provider="openai", model="fixture", attribution=SimpleNamespace()
+    )
+    assert not obs_path.exists()
+
+    monkeypatch.delenv("HEADROOM_STATE", raising=False)
+    paths.set_process_stateless(True)
+    ttl_observations.record_cache_observation(
+        provider="openai", model="fixture", attribution=SimpleNamespace()
+    )
+    assert not obs_path.exists()
+
+
 # --- HEADROOM_BEACON -> HEADROOM_TELEMETRY -------------------------------
 
 
@@ -178,6 +293,27 @@ def test_preset_injected_beacon_off_does_not_warn(monkeypatch, env_logs):
 def test_provider_zdr_refuses_beacon_on():
     with pytest.raises(ConfigurationError, match="HEADROOM_BEACON.*provider-zdr"):
         presets.apply_preset({"HEADROOM_PRESET": "provider-zdr", "HEADROOM_BEACON": "on"})
+
+
+def test_telemetry_off_overrides_beacon_on_and_warns_once(monkeypatch, env_logs):
+    _, beacon_log = env_logs
+    monkeypatch.setenv("HEADROOM_BEACON", "on")
+    monkeypatch.setenv("HEADROOM_TELEMETRY", "off")
+
+    assert beacon.is_telemetry_enabled() is False
+    assert beacon.is_beacon_enabled() is False
+    assert beacon.beacon_off_reason() == "HEADROOM_TELEMETRY=off"
+    warnings = [m for m in beacon_log.messages if "telemetry_env_deprecated" in m]
+    assert len(warnings) == 1
+
+
+def test_telemetry_on_never_enables_beacon_when_beacon_off(monkeypatch):
+    monkeypatch.setenv("HEADROOM_TELEMETRY", "on")
+    monkeypatch.setenv("HEADROOM_BEACON", "off")
+
+    assert beacon.is_telemetry_enabled() is True
+    assert beacon.is_beacon_enabled() is False
+    assert beacon.beacon_off_reason() == "HEADROOM_BEACON=off"
 
 
 def test_telemetry_notice_leads_with_canonical_headroom_telemetry_off(monkeypatch):
