@@ -7,6 +7,7 @@ survive proxy restarts and can be shared by multiple Headroom frontends.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import logging
@@ -303,6 +304,109 @@ def _empty_cache_delta() -> dict[str, Any]:
         "cache_savings_usd_delta": 0.0,
         "cache_read_cost_usd_delta": 0.0,
     }
+
+
+# ``/stats-history`` series name -> bucket size passed to ``_bucket_start``.
+_ROLLUP_SERIES = {"hourly": "hour", "daily": "day", "weekly": "week", "monthly": "month"}
+
+
+def _empty_rollup_breakdown() -> dict[str, Any]:
+    """Zeroed per-provider, per-agent or per-model share of a rollup bucket."""
+    return {
+        "tokens_saved": 0,
+        "compression_savings_usd_delta": 0.0,
+        "total_input_tokens_delta": 0,
+        "total_input_cost_usd_delta": 0.0,
+        **_empty_cache_delta(),
+    }
+
+
+def _empty_rollup_bucket(timestamp: str) -> dict[str, Any]:
+    """Zeroed rollup bucket; ``_build_rollup`` sets the running totals per checkpoint."""
+    return {
+        "timestamp": timestamp,
+        "tokens_saved": 0,
+        "compression_savings_usd_delta": 0.0,
+        "total_tokens_saved": 0,
+        "compression_savings_usd": 0.0,
+        "total_input_tokens_delta": 0,
+        "total_input_tokens": 0,
+        "total_input_cost_usd_delta": 0.0,
+        "total_input_cost_usd": 0.0,
+        "output_tokens_saved_delta": 0,
+        "output_savings_usd_delta": 0.0,
+        "tool_tokens_saved_delta": 0,
+        "tool_schema_savings_usd_delta": 0.0,
+        "tool_tokens_saved": 0,
+        "tool_schema_savings_usd": 0.0,
+        "total_output_cost_usd_delta": 0.0,
+        "total_output_cost_usd": 0.0,
+        **_empty_cache_delta(),
+        "by_provider": {},
+        "by_agent": {},
+        "by_model": {},
+    }
+
+
+def _coerce_rollup_numbers(target: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Fill ``target``'s numeric fields from ``raw``, coerced to the template's types."""
+    for key, default in target.items():
+        value = raw.get(key)
+        if key == "cache_read_cost_usd_delta" and value is None:
+            target[key] = None  # unknown read cost stays unknown
+        elif isinstance(default, int):
+            target[key] = _coerce_int(value)
+        elif isinstance(default, float):
+            target[key] = round(_coerce_float(value), 6)
+    return target
+
+
+def _merge_rollup_breakdown(target: dict[str, Any], share: dict[str, Any]) -> None:
+    """Add one normalized rollup breakdown into another."""
+    for key, value in share.items():
+        if key == "cache_read_cost_usd_delta" and (value is None or target[key] is None):
+            target[key] = None
+        elif isinstance(value, float):
+            target[key] = round(target[key] + value, 6)
+        else:
+            target[key] += value
+
+
+def _normalize_rollup_bucket(raw: Any) -> dict[str, Any] | None:
+    """Rebuild a persisted rollup bucket in the shape ``_build_rollup`` makes."""
+    if not isinstance(raw, dict):
+        return None
+    timestamp = _parse_timestamp(raw.get("timestamp"))
+    if timestamp is None:
+        return None
+    bucket = _coerce_rollup_numbers(_empty_rollup_bucket(_to_utc_iso(timestamp)), raw)
+    for dimension in ("by_provider", "by_agent", "by_model"):
+        shares = raw.get(dimension)
+        if not isinstance(shares, dict):
+            continue
+        normalized = bucket[dimension]
+        for name, share in shares.items():
+            if not isinstance(name, str) or not isinstance(share, dict):
+                continue
+            # Same cap on agent and model names as ``_build_rollup``; overflow is summed.
+            key = bounded_model_key(name, normalized) if dimension != "by_provider" else name
+            values = _coerce_rollup_numbers(_empty_rollup_breakdown(), share)
+            if key in normalized:
+                _merge_rollup_breakdown(normalized[key], values)
+            else:
+                normalized[key] = values
+    return bucket
+
+
+def _normalize_history_carry(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    carry: dict[str, dict[str, Any]] = {}
+    for bucket in _ROLLUP_SERIES.values():
+        normalized = _normalize_rollup_bucket(raw.get(bucket))
+        if normalized is not None:
+            carry[bucket] = normalized
+    return carry
 
 
 def _normalize_model(value: Any) -> str:
@@ -1791,10 +1895,13 @@ class SavingsTracker:
         snapshot = self.snapshot()
         raw_history = snapshot["history"]
         series = {
-            "hourly": self._build_rollup(raw_history, bucket="hour"),
-            "daily": self._build_rollup(raw_history, bucket="day"),
-            "weekly": self._build_rollup(raw_history, bucket="week"),
-            "monthly": self._build_rollup(raw_history, bucket="month"),
+            name: self._build_rollup(
+                raw_history,
+                bucket=bucket,
+                baseline=snapshot["history_baseline"],
+                carry=snapshot["history_carry"].get(bucket),
+            )
+            for name, bucket in _ROLLUP_SERIES.items()
         }
         history = self._history_for_response(raw_history, mode=history_mode)
         return {
@@ -1868,6 +1975,7 @@ class SavingsTracker:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             history = [dict(item) for item in self._state["history"]]
+            baseline = self._state.get("history_baseline")
             return {
                 "schema_version": SCHEMA_VERSION,
                 "storage_path": str(self._path),
@@ -1877,6 +1985,8 @@ class SavingsTracker:
                     "rollover_inactivity_minutes": (self._display_session_inactivity_minutes),
                 },
                 "history": history,
+                "history_baseline": dict(baseline) if baseline else None,
+                "history_carry": copy.deepcopy(self._state.get("history_carry") or {}),
                 "retention": {
                     "max_history_points": self._max_history_points,
                     "max_history_age_days": self._max_history_age_days,
@@ -1910,6 +2020,8 @@ class SavingsTracker:
             },
             "display_session": _empty_display_session(),
             "history": [],
+            "history_baseline": None,
+            "history_carry": {},
             "projects": {},
             "by_model": {},
         }
@@ -2121,9 +2233,23 @@ class SavingsTracker:
             },
             "display_session": _normalize_display_session(raw.get("display_session")),
             "history": normalized_history,
+            "history_baseline": _normalize_history_entry(raw.get("history_baseline")),
+            "history_carry": _normalize_history_carry(raw.get("history_carry")),
             "projects": _normalize_projects(raw.get("projects")),
             "by_model": _normalize_by_model(raw.get("by_model")),
         }
+        if (
+            "history_baseline" not in raw
+            and self._max_history_points > 0
+            and len(normalized_history) >= self._max_history_points
+            and lifetime_requests != len(normalized_history)
+        ):
+            # Written before trimming kept a baseline, and at the point cap.
+            # Each request adds at most one checkpoint, so with more requests
+            # than checkpoints some may have been trimmed, and the first
+            # checkpoint's totals would include them. Diff from that checkpoint
+            # instead of zero; only its own request drops out of the rollups.
+            state["history_baseline"] = normalized_history[0]
         raw_lifetime_metrics = raw.get("lifetime_metrics")
         if isinstance(raw_lifetime_metrics, dict):
             state["lifetime_metrics"] = raw_lifetime_metrics
@@ -2187,7 +2313,7 @@ class SavingsTracker:
         }
 
     def _trim_history_locked(self, reference_time: datetime | None = None) -> None:
-        history = self._state["history"]
+        original = history = self._state["history"]
         if not history:
             return
 
@@ -2205,7 +2331,41 @@ class SavingsTracker:
         if self._max_history_points > 0 and len(history) > self._max_history_points:
             history = history[-self._max_history_points :]
 
+        if len(history) < len(original):
+            # Found by identity: the age filter keeps the recent checkpoints,
+            # which are not always one run at the end of the list.
+            first_kept = next(i for i, item in enumerate(original) if item is history[0])
+            if first_kept > 0:
+                self._fold_trimmed_locked(original[:first_kept], history[0])
+
         self._state["history"] = history
+
+    def _fold_trimmed_locked(
+        self, dropped: list[dict[str, Any]], first_kept: dict[str, Any]
+    ) -> None:
+        """Keep what trimmed checkpoints contributed to the rollups.
+
+        Checkpoints hold running totals, so ``_build_rollup`` diffs each one
+        against the checkpoint before it. ``history_baseline`` is the last
+        dropped checkpoint, for the first kept one to diff against.
+        ``history_carry`` holds, per bucket size, what the dropped checkpoints
+        added to the bucket the first kept checkpoint falls in, so that bucket
+        still counts them.
+        """
+        previous = self._state.get("history_carry") or {}
+        baseline = self._state.get("history_baseline")
+        first_timestamp = _parse_timestamp(first_kept.get("timestamp"))
+        carry: dict[str, dict[str, Any]] = {}
+        if first_timestamp is not None:
+            for bucket in _ROLLUP_SERIES.values():
+                first_key = _to_utc_iso(_bucket_start(first_timestamp, bucket))
+                for entry in self._build_rollup(
+                    dropped, bucket, baseline=baseline, carry=previous.get(bucket)
+                ):
+                    if entry["timestamp"] == first_key:
+                        carry[bucket] = entry
+        self._state["history_carry"] = carry
+        self._state["history_baseline"] = dropped[-1]
 
     def _history_for_response(
         self,
@@ -2289,6 +2449,8 @@ class SavingsTracker:
                 "lifetime": self._state["lifetime"],
                 "display_session": self._state["display_session"],
                 "history": self._state["history"],
+                "history_baseline": self._state.get("history_baseline"),
+                "history_carry": self._state.get("history_carry", {}),
                 "projects": self._state.get("projects", {}),
                 "by_model": self._state.get("by_model", {}),
                 "lifetime_metrics": lifetime_metrics,
@@ -2386,22 +2548,34 @@ class SavingsTracker:
         self,
         history: list[dict[str, Any]],
         bucket: str,
+        baseline: dict[str, Any] | None = None,
+        carry: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         if not history:
             return []
 
         aggregated: dict[str, dict[str, Any]] = {}
-        prev_total_tokens = 0
-        prev_total_usd = 0.0
-        prev_total_input_tokens = 0
-        prev_total_input_cost_usd = 0.0
-        prev_output_tokens = 0
-        prev_output_usd = 0.0
-        prev_tool_tokens = 0
-        prev_tool_usd = 0.0
-        prev_output_cost_usd = 0.0
-        prev_cache_read_tokens = 0
-        prev_cache_savings_usd = 0.0
+        # ``baseline`` and ``carry`` stand in for checkpoints trimmed from the
+        # front of the history (see ``_fold_trimmed_locked``). Without them the
+        # first checkpoint is diffed against zero, and its bucket, provider,
+        # agent and model take every trimmed request.
+        first_timestamp = _parse_timestamp(history[0].get("timestamp"))
+        if carry and first_timestamp is not None:
+            first_key = _to_utc_iso(_bucket_start(first_timestamp, bucket))
+            if carry.get("timestamp") == first_key:
+                aggregated[first_key] = copy.deepcopy(carry)
+        base = baseline or {}
+        prev_total_tokens = _coerce_int(base.get("total_tokens_saved"))
+        prev_total_usd = _coerce_float(base.get("compression_savings_usd"))
+        prev_total_input_tokens = _coerce_int(base.get("total_input_tokens"))
+        prev_total_input_cost_usd = _coerce_float(base.get("total_input_cost_usd"))
+        prev_output_tokens = _coerce_int(base.get("output_tokens_saved"))
+        prev_output_usd = _coerce_float(base.get("output_savings_usd"))
+        prev_tool_tokens = _coerce_int(base.get("tool_tokens_saved"))
+        prev_tool_usd = _coerce_float(base.get("tool_schema_savings_usd"))
+        prev_output_cost_usd = _coerce_float(base.get("total_output_cost_usd"))
+        prev_cache_read_tokens = _coerce_int(base.get("cache_read_tokens"))
+        prev_cache_savings_usd = _coerce_float(base.get("cache_savings_usd"))
         # What the bucket's cache reads actually COST, priced per checkpoint
         # with the same function that put them into ``total_input_cost_usd``.
         # Consumers need it to take reads out of the input bill, and cannot
@@ -2490,32 +2664,9 @@ class SavingsTracker:
             prev_tool_usd = total_tool_usd
             prev_output_cost_usd = total_output_cost_usd
 
-            entry = aggregated.setdefault(
-                bucket_key,
-                {
-                    "timestamp": bucket_key,
-                    "tokens_saved": 0,
-                    "compression_savings_usd_delta": 0.0,
-                    "total_tokens_saved": total_tokens_saved,
-                    "compression_savings_usd": total_usd,
-                    "total_input_tokens_delta": 0,
-                    "total_input_tokens": total_input_tokens,
-                    "total_input_cost_usd_delta": 0.0,
-                    "total_input_cost_usd": total_input_cost_usd,
-                    "output_tokens_saved_delta": 0,
-                    "output_savings_usd_delta": 0.0,
-                    "tool_tokens_saved_delta": 0,
-                    "tool_schema_savings_usd_delta": 0.0,
-                    "tool_tokens_saved": total_tool_tokens,
-                    "tool_schema_savings_usd": total_tool_usd,
-                    "total_output_cost_usd_delta": 0.0,
-                    "total_output_cost_usd": total_output_cost_usd,
-                    **_empty_cache_delta(),
-                    "by_provider": {},
-                    "by_agent": {},
-                    "by_model": {},
-                },
-            )
+            if bucket_key not in aggregated:
+                aggregated[bucket_key] = _empty_rollup_bucket(bucket_key)
+            entry = aggregated[bucket_key]
             entry["tokens_saved"] += delta_tokens
             entry["compression_savings_usd_delta"] = round(
                 entry["compression_savings_usd_delta"] + delta_usd,
@@ -2563,16 +2714,7 @@ class SavingsTracker:
                 or delta_cache_read_tokens
             ):
                 provider = _normalize_provider(point.get("provider"))
-                prov = entry["by_provider"].setdefault(
-                    provider,
-                    {
-                        "tokens_saved": 0,
-                        "compression_savings_usd_delta": 0.0,
-                        "total_input_tokens_delta": 0,
-                        "total_input_cost_usd_delta": 0.0,
-                        **_empty_cache_delta(),
-                    },
-                )
+                prov = entry["by_provider"].setdefault(provider, _empty_rollup_breakdown())
                 _add_cache(
                     prov,
                     delta_cache_read_tokens,
@@ -2595,16 +2737,13 @@ class SavingsTracker:
                 # OpenCode both hit anthropic; Codex vs OpenCode both hit
                 # openai), so dashboards need this dimension for honest
                 # per-connector rows.
+                # Agent names can come from the X-Client header and model
+                # names from request bodies, so both get the lifetime map's
+                # cap. Without it a carried bucket (see ``_fold_trimmed_locked``)
+                # would gain a key for every new name and never drop one.
                 agent = _normalize_agent(point.get("agent"))
                 agent_entry = entry["by_agent"].setdefault(
-                    agent,
-                    {
-                        "tokens_saved": 0,
-                        "compression_savings_usd_delta": 0.0,
-                        "total_input_tokens_delta": 0,
-                        "total_input_cost_usd_delta": 0.0,
-                        **_empty_cache_delta(),
-                    },
+                    bounded_model_key(agent, entry["by_agent"]), _empty_rollup_breakdown()
                 )
                 _add_cache(
                     agent_entry,
@@ -2624,14 +2763,7 @@ class SavingsTracker:
                 )
 
                 mod = entry["by_model"].setdefault(
-                    model,
-                    {
-                        "tokens_saved": 0,
-                        "compression_savings_usd_delta": 0.0,
-                        "total_input_tokens_delta": 0,
-                        "total_input_cost_usd_delta": 0.0,
-                        **_empty_cache_delta(),
-                    },
+                    bounded_model_key(model, entry["by_model"]), _empty_rollup_breakdown()
                 )
                 _add_cache(
                     mod, delta_cache_read_tokens, delta_cache_savings_usd, delta_cache_read_cost_usd
