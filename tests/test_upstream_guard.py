@@ -333,7 +333,7 @@ _BLOCKED = "outbound network blocked in test"
 # before dialing pick their upstream when it arrives.
 _WS_FIRST_FRAME = {"type": "response.create", "response": {"model": "gpt-5", "input": "x"}}
 _WS_MAX_FRAMES = 20
-# Each WebSocket probe must close within this, frames included: an accepted
+# Each WebSocket probe must close within this, handshake and frames included: a
 # socket that goes silent fails the sweep naming its route instead of hanging.
 _WS_PROBE_DEADLINE_SECONDS = 10.0
 
@@ -353,22 +353,6 @@ def _expected_ws_close(exc: WebSocketDisconnect, frames: list[str]) -> bool:
     return (exc.code, exc.reason) == (1011, "upstream connection failed")
 
 
-def _receive_text_by(ws: Any, deadline: float) -> str:
-    """``ws.receive_text()`` that raises TimeoutError at ``deadline`` (monotonic).
-
-    The test session's own receive has no timeout, so it waits on the session's
-    stream through its portal under a deadline instead.
-    """
-
-    async def receive() -> Any:
-        with anyio.fail_after(max(deadline - time.monotonic(), 0)):
-            return await ws._send_rx.receive()
-
-    message = ws.portal.call(receive)
-    ws._raise_on_close(message)
-    return str(message["text"])
-
-
 def _probe_websocket(
     client: TestClient,
     path: str,
@@ -379,29 +363,51 @@ def _probe_websocket(
 
     A policy refusal or a failed dial to the blocked default upstream is
     expected and returns None. Any other close, a socket left open past the
-    frame cap, or one silent past the deadline returns a description naming
-    the route. A handler crash is re-raised by the test client.
+    frame cap, or one silent past the deadline (before or after accepting)
+    returns a description naming the route. A handler crash is re-raised by
+    the test client.
     """
     deadline = time.monotonic() + deadline_seconds
     frames: list[str] = []
-    stalled = False
+    stalled = accepted = False
+    session = client.websocket_connect(path, headers=headers)
+
+    def receive() -> Any:
+        async def receive_by_deadline() -> Any:
+            with anyio.fail_after(max(deadline - time.monotonic(), 0)):
+                return await session._send_rx.receive()
+
+        nonlocal stalled
+        try:
+            return session.portal.call(receive_by_deadline)
+        except TimeoutError:
+            stalled = True
+            raise
+
+    # The session's own receive has no timeout, and entering the session waits
+    # in it for the handler to accept or close. Replacing it before entering
+    # puts the handshake under the same deadline as the frames.
+    session.receive = receive  # type: ignore[method-assign]
     try:
-        with client.websocket_connect(path, headers=headers) as ws:
+        with session as ws:
+            accepted = True
             ws.send_json(_WS_FIRST_FRAME)
-            try:
-                for _ in range(_WS_MAX_FRAMES):
-                    frames.append(_receive_text_by(ws, deadline))
-            except TimeoutError:
-                stalled = True
-    except WebSocketDisconnect as exc:
-        # After a stall, leaving the session disconnects the waiting handler,
-        # which may surface here; the stall is the failure to report.
-        if not stalled:
-            if _expected_ws_close(exc, frames):
-                return None
-            return f"{path}: {exc.code} {exc.reason!r} {frames}"
-    if stalled:
-        return f"{path}: no frame or close within {deadline_seconds:g}s after {len(frames)} frames"
+            for _ in range(_WS_MAX_FRAMES):
+                frames.append(ws.receive_text())
+    except Exception as exc:
+        # Leaving a stalled session cancels or disconnects the waiting handler,
+        # and whatever it raises then can surface here in place of the timeout;
+        # the stall is the failure to report.
+        if stalled:
+            waited = f"within {deadline_seconds:g}s"
+            if not accepted:
+                return f"{path}: handshake neither accepted nor closed {waited}"
+            return f"{path}: no frame or close {waited} after {len(frames)} frames"
+        if not isinstance(exc, WebSocketDisconnect):
+            raise
+        if _expected_ws_close(exc, frames):
+            return None
+        return f"{path}: {exc.code} {exc.reason!r} {frames}"
     return f"{path}: still open after {len(frames)} frames"
 
 
@@ -533,6 +539,25 @@ def test_a_silent_websocket_fails_the_probe_within_its_deadline() -> None:
 
     assert failure == "/v1/silent: no frame or close within 0.5s after 0 frames"
     assert time.monotonic() - started < 5
+
+
+def test_a_websocket_that_never_accepts_fails_the_probe_within_its_deadline() -> None:
+    """A handler waiting before it accepts or closes must not hang the handshake."""
+    app = FastAPI()
+
+    @app.websocket("/v1/never-accepts")
+    async def never_accepts(websocket: WebSocket) -> None:
+        # Bounded so a probe without a handshake deadline fails instead of hanging.
+        with anyio.move_on_after(4):
+            await anyio.Event().wait()
+        await websocket.close()
+
+    started = time.monotonic()
+    with TestClient(app) as client:
+        failure = _probe_websocket(client, "/v1/never-accepts", {}, deadline_seconds=0.5)
+
+    assert failure == "/v1/never-accepts: handshake neither accepted nor closed within 0.5s"
+    assert time.monotonic() - started < 3
 
 
 def test_sweep_blocker_ignores_an_inherited_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
