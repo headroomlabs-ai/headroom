@@ -806,30 +806,59 @@ def test_a_negotiated_price_covers_the_models_aliases_across_refreshes(
             assert get_model_pricing(name).input_cost_per_1m == pytest.approx(9.0)
 
 
-def test_registered_prices_hold_while_a_refresh_is_being_installed(monkeypatch, isolated_catalog):
-    """LiteLLM binds the new table before replaying registrations; a request priced between sees ours."""
-    model, alias = "headroom-test-held-target", "headroom-test-held-latest"
-    deepseek, ours = next(iter(_DEEPSEEK_V4_PRICING.items()))
+def test_requests_priced_while_a_refresh_is_installed_pay_the_registered_rate(
+    monkeypatch, isolated_catalog
+):
+    """LiteLLM binds the new table before it replays registrations; the budget books our rates then."""
+    from headroom.proxy.cost import CostTracker
+
+    model, alias = "claude-headroom-test-held", "claude-headroom-test-held-latest"
+    deepseek = "deepseek-flash"
     listed = {**NEW_ROW, "input_cost_per_token": 4e-06}
     litellm.register_model({model: {**listed, "input_cost_per_token": 9e-06}})
-    peak = {**litellm.model_cost[deepseek], "input_cost_per_token": 1.0}
-    seen: list[dict[str, float]] = []
-    replay = litellm.utils.reapply_runtime_model_cost_registrations
+    fetched = {
+        model: listed,
+        alias: {"alias_of": model},
+        deepseek: {**litellm.model_cost[deepseek], "input_cost_per_token": 3e-07},
+    }
+    fetched[deepseek].pop("off_peak_pricing", None)  # peak hours, whenever the test runs
+    install_known_models = litellm.install_known_models
+    booked: dict[str, float] = {}
 
-    def look_then_replay() -> None:
-        table = litellm.model_cost
-        seen.append(
-            {name: table[name]["input_cost_per_token"] for name in (model, alias, deepseek)}
-        )
-        replay()
+    def book_then_install(table) -> None:
+        for name in (model, alias, deepseek):
+            tracker = CostTracker()
+            tracker.record_tokens(name, 0, 1_000_000, uncached_tokens=1_000_000)
+            booked[name] = sum(entry.cost_usd for entry in tracker._budget_costs)
+        install_known_models(table)
 
     with monkeypatch.context() as patched:
-        patched.setattr(litellm.utils, "reapply_runtime_model_cost_registrations", look_then_replay)
-        live_prices.merge_litellm_prices(
-            {model: listed, alias: {"alias_of": model}, deepseek: peak, NEW_MODEL: NEW_ROW}
-        )
+        patched.setattr(litellm, "install_known_models", book_then_install)
+        live_prices.merge_litellm_prices(fetched)
 
-    assert seen == [{model: 9e-06, alias: 9e-06, deepseek: ours["input_cost_per_token"]}]
+    assert booked == {
+        model: pytest.approx(9.0),
+        alias: pytest.approx(9.0),
+        deepseek: pytest.approx(0.15),
+    }
+
+
+def test_a_partial_off_peak_registration_takes_refreshed_public_windows(isolated_catalog):
+    """Only the registered part of a nested block outlives a refresh, as in LiteLLM's replay."""
+    model = "claude-headroom-test-off-peak"
+
+    def listed(output: float, hours: str) -> dict:
+        windows = [{"hours_utc": hours, "weekdays": [1, 2, 3, 4, 5, 6, 7]}]
+        block = {"input_cost_per_token": 2e-06, "output_cost_per_token": output, "windows": windows}
+        return {**NEW_ROW, "off_peak_pricing": block}
+
+    live_prices.merge_litellm_prices({model: listed(1e-05, "00:00-06:00")})
+    litellm.register_model({model: {"off_peak_pricing": {"input_cost_per_token": 1e-06}}})
+    refreshed = listed(8e-06, "01:00-05:00")
+    live_prices.merge_litellm_prices({model: refreshed})
+
+    expected = {**refreshed["off_peak_pricing"], "input_cost_per_token": 1e-06}
+    assert litellm.model_cost[model]["off_peak_pricing"] == expected
 
 
 @pytest.mark.parametrize("order", ["refresh_then_reload", "reload_then_refresh", "refresh_twice"])

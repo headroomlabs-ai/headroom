@@ -112,9 +112,10 @@ def _hold_registered_prices(catalog: dict[str, Any], current: dict[str, Any]) ->
     """Lay prices registered on ``current`` rows onto the same rows of ``catalog``.
 
     LiteLLM binds an installed table before it replays registrations, so a
-    request priced in between would otherwise take the public rate. Rows whose
-    alias group changed are left to the replay, which knows the name each price
-    was registered under.
+    request priced in between would otherwise take the public rate.
+    What cannot be told from the live row is left to the replay: blocks such as ``off_peak_pricing``, whose live value mixes registered and
+    old public rates, and rows whose alias group changed, where the name a price
+    was registered under decides.
     """
     for key, row in current.items():
         fields = getattr(row, "registered_fields", None)
@@ -123,7 +124,8 @@ def _hold_registered_prices(catalog: dict[str, Any], current: dict[str, Any]) ->
             continue
         others = (name for name in row.names if name != key)
         if all(catalog.get(name, {}).get("alias_of") == key for name in others):
-            catalog[key] = {**listed, **{f: row[f] for f in fields if f in row}}
+            held = {f: row[f] for f in fields if f in row and not isinstance(row[f], (dict, list))}
+            catalog[key] = {**listed, **held}
 
 
 def merge_litellm_prices(models: dict[str, Any]) -> int:
