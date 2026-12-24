@@ -244,6 +244,17 @@ HANDWRITTEN = {
     "path_conflict_reverse": "[1]{a.b:int,a:int}\n1,2\n",
     "path_65_segments": "[1]{" + ".".join(["a"] * 65) + ":int}\n1\n",
     "path_64_segments": "[1]{" + ".".join(["a"] * 64) + ":int}\n1\n",
+    "path_empty_segment": "[1]{a..b:string}\nx\n",
+    "path_empty_column": "[40]{:int}\n" + "1\n" * 40,
+    "path_empty_trailing_segment": "[40]{meta.:int}\n" + "1\n" * 40,
+    "path_empty_segments_deep_bounded": "[40]{" + "." * 63 + ":int}\n" + "1\n" * 40,
+    "path_64_segments_charge": "[50]{" + ".".join(["a"] * 64) + ":string}\n" + '""\n' * 50,
+    "path_64_segments_legend_charge": "[80]{"
+    + ".".join(["a"] * 64)
+    + ":string} __dict:1\n@"
+    + ".".join(["a"] * 64)
+    + '=[""]\n'
+    + "0\n" * 80,
     "brace_in_name": "[1]{a}b:int}\n1\n",
     "dict_ok": '[3]{p:string?} __dict:1\n@p=["x","y,z"]\n0\n1\nnull\n',
     "dict_quoted_literal": '[2]{p:string} __dict:1\n@p=["x"]\n0\n"7"\n',

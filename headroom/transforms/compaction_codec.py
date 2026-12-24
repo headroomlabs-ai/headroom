@@ -40,6 +40,14 @@ array / object      CSV-quoted JSON (``json``)  the value
 array of objects    quoted render (``table``)   the array
 ==================  ==========================  ============================
 
+Resource limits mirror ``verify.rs``: a column name splits on ``.`` into at
+most 64 segments, and each present cell is charged its segment characters
+plus ``5 * (1 + segment count)`` for the objects ``_assign`` allocates along
+it and its value text, against ``64 * len(text)`` output characters. Empty
+path segments (older renders such as ``[N]{:int}`` and ``[N]{meta.:int}``)
+are read for compatibility and charged the same per-object cost; new tables
+never author them.
+
 Compatibility with renders written before this grammar: tables decode as
 before; bucket blocks without an ``__order:`` line, and ``json`` cells holding
 the old ``{"_compaction": ...}`` nested form, decode to ``None`` (their order or
@@ -71,9 +79,13 @@ MAX_TABLE_NESTING = 3
 #: serde_json's recursion limit: a deeper ``json`` cell is "not JSON" in both.
 MAX_JSON_DEPTH = 127
 #: Most decoded output per character of text: each present cell is charged
-#: its column path plus its value text (the legend string for a legend cell),
-#: in characters; decoding stops past this multiple of the text's length.
+#: its column path's segments, the objects ``_assign`` allocates along it,
+#: plus its value text (the legend string for a legend cell), in characters;
+#: decoding stops past this multiple of the text's length.
 MAX_EXPANSION = 64
+#: JSON punctuation each object ``_assign`` allocates adds to the decoded
+#: output (``{"key":`` and its closing ``}``); charged per allocated object.
+OBJECT_CHARS = 5
 #: Python's smallest allowed int-digit limit; longer number tokens reject.
 MAX_NUMBER_LEN = 640
 
@@ -160,12 +172,16 @@ def same_json(a: Any, b: Any) -> bool:
 
 
 class _Column:
-    __slots__ = ("name", "path", "path_chars", "kind", "legend")
+    __slots__ = ("name", "path", "path_cost", "kind", "legend")
 
     def __init__(self, name: str, kind: str) -> None:
         self.name = name
         self.path = name.split(".")
-        self.path_chars = sum(len(segment) for segment in self.path)
+        path_chars = sum(len(segment) for segment in self.path)
+        # Segment characters plus per-object overhead for the nested
+        # objects ``_assign`` allocates (at least one per allocated
+        # object, i.e. ``1 + segment count``); mirrors verify.rs.
+        self.path_cost = path_chars + OBJECT_CHARS * (1 + len(self.path))
         self.kind = kind
         self.legend: list[str] | None = None
 
@@ -342,6 +358,10 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         kind = tag[:-1] if tag.endswith("?") else tag
         if not sep or kind not in _TYPES or name.count(".") >= MAX_PATH_SEGMENTS:
             raise _Reject
+        # Empty path segments are legacy-read compatible (older producers
+        # emitted ``:int`` / ``meta.:int``); ``path_cost`` still charges
+        # every allocated object, empty-segment levels included. New
+        # tables never author them (see the Rust compactor).
         cols.append(_Column(name, kind))
     if len({c.name for c in cols}) != len(cols):
         raise _Reject  # a repeated column name
@@ -456,9 +476,9 @@ class _Decoder:
             index = _decimal(text)
             if index >= len(col.legend):
                 raise _Reject
-            self.charge(col.path_chars + len(col.legend[index]))
+            self.charge(col.path_cost + len(col.legend[index]))
             return True, col.legend[index]
-        self.charge(col.path_chars + len(text))
+        self.charge(col.path_cost + len(text))
         if not quoted and text == NULL_TOKEN:
             return True, None
         if col.legend is not None:

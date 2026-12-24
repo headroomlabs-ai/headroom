@@ -64,8 +64,9 @@
 //!   its last record: no leading or trailing text, no CR outside quotes.
 //!   Quoted cells keep CR, LF and CRLF verbatim. At most 64 MiB, and at
 //!   most 64 characters of output per character of text: each present
-//!   cell costs its column path plus its value text (the legend string
-//!   for a legend cell).
+//!   cell costs its column path's segment characters, `5 × (1 + segment
+//!   count)` for the objects `assign` allocates along it, plus its value
+//!   text (the legend string for a legend cell).
 //! - **Removal.** A text containing `<<ccr:`, `__dropped:`,
 //!   `_ccr_dropped` or `Retrieve more: hash=` *anywhere* (quoted or not)
 //!   is not reversible from the text and decodes to nothing. The opt-in
@@ -75,8 +76,12 @@
 //!   serde_json (with `arbitrary_precision`) reads such object keys as
 //!   numbers or raw values, so the two decoders could not agree; producers
 //!   leave input containing it uncompacted.
-//! - **Names.** A column name is split on `.` into a path (at most 64
-//!   segments) and its cells are assigned along it, creating objects.
+//! - **Names.** A column name is split on `.` into a path of at most 64
+//!   segments and its cells are assigned along it, creating objects. An
+//!   empty segment (including an empty column name) is read for
+//!   compatibility with older producers (e.g. `[N]{:int}`,
+//!   `[N]{meta.:int}`) and charged like every allocated path object; new
+//!   tables never author empty segments (the compactor declines them).
 //!   Assigning over an existing key, or through a non-object, rejects the
 //!   text. Keys appear in the decoded object in column order.
 //! - **Cells.** In every column a bare empty cell is an absent key and a
@@ -184,7 +189,10 @@ fn compaction_to_json(c: &Compaction) -> Value {
             "_schema": schema_to_json(schema),
             "_kept": rows.len(),
             "_total": original_count,
-            "_rows": rows.iter().map(row_to_json).collect::<Vec<_>>(),
+            "_rows": rows
+                .iter()
+                .map(|row| row_to_json(row, schema.fields.len()))
+                .collect::<Vec<_>>(),
         }),
         Compaction::Buckets {
             discriminator,
@@ -200,7 +208,11 @@ fn compaction_to_json(c: &Compaction) -> Value {
                 .map(|b| json!({
                     "_key": b.key.clone(),
                     "_schema": schema_to_json(&b.schema),
-                    "_rows": b.rows.iter().map(row_to_json).collect::<Vec<_>>(),
+                    "_rows": b
+                        .rows
+                        .iter()
+                        .map(|row| row_to_json(row, b.schema.fields.len()))
+                        .collect::<Vec<_>>(),
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -235,8 +247,31 @@ fn schema_to_json(s: &Schema) -> Value {
     )
 }
 
-fn row_to_json(row: &Row) -> Value {
-    Value::Array(row.0.iter().map(cell_to_json).collect())
+fn row_to_json(row: &Row, columns: usize) -> Value {
+    debug_assert_row_shape(row, columns);
+    // JSON rows stay positional: absent columns render as null, matching
+    // `CellValue::Missing`.
+    let mut cells = vec![Value::Null; columns];
+    for (col, cell) in &row.0 {
+        if let Some(slot) = cells.get_mut(*col) {
+            *slot = cell_to_json(cell);
+        }
+    }
+    Value::Array(cells)
+}
+
+/// Debug check for [`Row`]'s sparse invariant: sorted, unique, in-range
+/// columns with no `Missing` entries. Release builds trust the compactor
+/// and ignore malformed extras deterministically.
+fn debug_assert_row_shape(row: &Row, columns: usize) {
+    debug_assert!(
+        row.0.windows(2).all(|w| w[0].0 < w[1].0)
+            && row
+                .0
+                .iter()
+                .all(|(col, cell)| *col < columns && !matches!(cell, CellValue::Missing)),
+        "row must hold sorted, unique, in-range, non-Missing cells: {row:?}"
+    );
 }
 
 fn cell_to_json(c: &CellValue) -> Value {
@@ -382,13 +417,25 @@ fn write_table(
 
     // Rows.
     for row in rows {
-        let cells: Vec<String> = row
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format_cell(c, json_cols.get(i).copied().unwrap_or(false), fmt))
-            .collect();
-        out.push_str(&cells.join(","));
+        debug_assert_row_shape(row, schema.fields.len());
+        let mut next = 0usize;
+        for col in 0..schema.fields.len() {
+            if col > 0 {
+                out.push(',');
+            }
+            let cell = match row.0.get(next) {
+                Some((c, cell)) if *c == col => {
+                    next += 1;
+                    cell
+                }
+                _ => &CellValue::Missing,
+            };
+            out.push_str(&format_cell(
+                cell,
+                json_cols.get(col).copied().unwrap_or(false),
+                fmt,
+            ));
+        }
         out.push('\n');
     }
 }
@@ -635,11 +682,12 @@ fn write_kv_table(
     out.push('\n');
 
     for row in rows {
-        // Compactor invariant: one cell per schema field. zip() would
-        // silently drop extras — fail loudly in debug builds instead.
-        debug_assert_eq!(row.0.len(), schema.fields.len());
+        debug_assert_row_shape(row, schema.fields.len());
         let mut wrote_first = false;
-        for (field, cell) in schema.fields.iter().zip(row.0.iter()) {
+        for (col, cell) in &row.0 {
+            let Some(field) = schema.fields.get(*col) else {
+                continue;
+            };
             let rendered = match cell {
                 CellValue::Missing => continue,
                 CellValue::Scalar(v) => kv_scalar(v),

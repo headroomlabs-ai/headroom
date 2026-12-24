@@ -1349,5 +1349,47 @@
   "render": "[16]{id:int,m.y:int,m.x:int}\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n1,1,2\n2,3,4\n",
   "lossless": null,
   "expected": "[{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}},{\"id\":1,\"m\":{\"y\":1,\"x\":2}},{\"id\":2,\"m\":{\"y\":3,\"x\":4}}]"
+ },
+ {
+  "name": "handwritten/path_empty_segment",
+  "input": null,
+  "render": "[1]{a..b:string}\nx\n",
+  "lossless": null,
+  "expected": "[{\"a\":{\"\":{\"b\":\"x\"}}}]"
+ },
+ {
+  "name": "handwritten/path_empty_column",
+  "input": null,
+  "render": "[40]{:int}\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n",
+  "lossless": null,
+  "expected": "[{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1},{\"\":1}]"
+ },
+ {
+  "name": "handwritten/path_empty_trailing_segment",
+  "input": null,
+  "render": "[40]{meta.:int}\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n",
+  "lossless": null,
+  "expected": "[{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}},{\"meta\":{\"\":1}}]"
+ },
+ {
+  "name": "handwritten/path_empty_segments_deep_bounded",
+  "input": null,
+  "render": "[40]{...............................................................:int}\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n",
+  "lossless": null,
+  "expected": null
+ },
+ {
+  "name": "handwritten/path_64_segments_charge",
+  "input": null,
+  "render": "[50]{a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a:string}\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n",
+  "lossless": null,
+  "expected": null
+ },
+ {
+  "name": "handwritten/path_64_segments_legend_charge",
+  "input": null,
+  "render": "[80]{a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a:string} __dict:1\n@a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a=[\"\"]\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n",
+  "lossless": null,
+  "expected": null
  }
 ]

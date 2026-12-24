@@ -38,11 +38,15 @@ pub const MAX_TABLE_NESTING: usize = 3;
 /// recursion limit, so a deeper cell is "not JSON" in both decoders.
 pub const MAX_JSON_DEPTH: usize = 127;
 /// Most decoded output per character of text: every present cell is
-/// charged its column path plus its value text (the legend string for a
-/// legend cell), in characters, and decoding stops past this multiple of
-/// the text's length. A long name or legend value repeated on every row
-/// cannot blow the output up.
+/// charged its column path's segments, the objects `assign` allocates
+/// along it, plus its value text (the legend string for a legend cell),
+/// in characters, and decoding stops past this multiple of the text's
+/// length. A long name or legend value repeated on every row cannot blow
+/// the output up, and a deep path cannot allocate nested objects for free.
 pub const MAX_EXPANSION: usize = 64;
+/// JSON punctuation each object `assign` allocates adds to the decoded
+/// output (`{"key":` and its closing `}`); charged per allocated object.
+const OBJECT_CHARS: usize = 5;
 /// Longest number token. Python refuses to parse longer integers by
 /// default (`sys.int_info.str_digits_check_threshold` is 640), so both
 /// decoders reject them instead of disagreeing.
@@ -159,8 +163,11 @@ enum Kind {
 struct Column {
     name: String,
     path: Vec<String>,
-    /// Characters in the path's segments: what a cell is charged for it.
-    path_chars: usize,
+    /// Characters a present cell is charged for its path: segment
+    /// characters plus per-object overhead for the nested objects
+    /// `assign` allocates (at least one per allocated object, i.e.
+    /// `1 + segment count`).
+    path_cost: usize,
     kind: Kind,
     legend: Option<Vec<String>>,
 }
@@ -279,11 +286,11 @@ impl Decoder<'_> {
         if let Some(legend) = &col.legend {
             if !cell.quoted && cell.text != "null" {
                 let s = legend.get(parse_decimal(&cell.text)?)?;
-                self.charge(col.path_chars + s.chars().count())?;
+                self.charge(col.path_cost + s.chars().count())?;
                 return Some(Some(Value::String(s.clone())));
             }
         }
-        self.charge(col.path_chars + cell.text.chars().count())?;
+        self.charge(col.path_cost + cell.text.chars().count())?;
         if !cell.quoted && cell.text == "null" {
             return Some(Some(Value::Null));
         }
@@ -378,9 +385,18 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
                 _ => return None,
             };
             let path: Vec<String> = name.split('.').map(str::to_string).collect();
-            (path.len() <= MAX_PATH_SEGMENTS).then_some(Column {
+            if path.len() > MAX_PATH_SEGMENTS {
+                return None;
+            }
+            let path_chars: usize = path.iter().map(|s| s.chars().count()).sum();
+            // Empty path segments are legacy-read compatible (older
+            // producers emitted `:int` / `meta.:int`); `path_cost` still
+            // charges every allocated object, empty-segment levels
+            // included, so they cannot bypass the expansion budget. New
+            // tables never author them (see the compactor).
+            Some(Column {
                 name: name.to_string(),
-                path_chars: path.iter().map(|s| s.chars().count()).sum(),
+                path_cost: path_chars + OBJECT_CHARS * (1 + path.len()),
                 path,
                 kind,
                 legend: None,
@@ -996,5 +1012,48 @@ mod tests {
         let mut other = items.clone();
         other[2] = json!({"id": 99});
         assert!(!decodes_to(&render(&items), &other));
+    }
+
+    #[test]
+    fn legacy_empty_path_segment_tables_still_decode_within_budget() {
+        // Older SmartCrusher releases emitted `:int` / `meta.:int`; the
+        // decoder still reads them and charges every allocated object.
+        let text = format!("[40]{{:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), Some(vec![json!({"": 1}); 40]));
+        let text = format!("[40]{{meta.:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), Some(vec![json!({"meta": {"": 1}}); 40]));
+        assert_eq!(
+            decode("[1]{a..b:string}\nx\n"),
+            Some(vec![json!({"a": {"": {"b": "x"}}})])
+        );
+        // A deep empty-segment table still charges `5 * (1 + segments)`
+        // per cell, so 40 short rows overflow the 64x budget instead of
+        // allocating 64 nested objects for free per row.
+        let deep = ".".repeat(MAX_PATH_SEGMENTS - 1);
+        let text = format!("[40]{{{deep}:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), None);
+    }
+
+    #[test]
+    fn deep_path_cells_are_charged_per_allocated_object() {
+        // A 64-segment name is legal (see the parity fixtures) and each
+        // present cell allocates 64 nested objects. Before the fix a cell
+        // was charged only its path characters (64) and empty value (0),
+        // so these 50 short rows stayed under the 64x cap; charging the
+        // allocated objects rejects the render.
+        let name = vec!["a"; MAX_PATH_SEGMENTS].join(".");
+        let text = format!("[50]{{{name}:string}}\n{}", "\"\"\n".repeat(50));
+        assert_eq!(decode(&text), None);
+    }
+
+    #[test]
+    fn legend_cells_are_charged_for_the_paths_objects() {
+        // A legend cell charges the same path/object cost as a literal
+        // cell: 80 bare indices into an empty legend value stay under the
+        // old path-chars-only charge but overflow the per-object charge.
+        let name = vec!["a"; MAX_PATH_SEGMENTS].join(".");
+        let mut text = format!("[80]{{{name}:string}} __dict:1\n@{name}=[\"\"]\n");
+        text.push_str(&"0\n".repeat(80));
+        assert_eq!(decode(&text), None);
     }
 }
