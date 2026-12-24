@@ -117,13 +117,14 @@ use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
 use super::pipeline::reformats::{
-    csv_schema_table, lossless_pass, TerminalCleanup, LOSSLESS_STRATEGIES, STRATEGY_CSV_SCHEMA,
+    csv_schema_table, lossless_pass, PathHeading, TerminalCleanup, LOSSLESS_STRATEGIES,
+    STRATEGY_CSV_SCHEMA,
 };
 use super::pipeline::JsonMinifier;
 use super::pipeline::ReformatTransform;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
 use super::smart_crusher::{SmartCrusher, SmartCrusherConfig};
-use super::terminal_command::cleanable_tool_use_ids;
+use super::terminal_command::{command_allows_cleanup, command_lists_files, shell_tool_use_ids};
 use crate::ccr::{compute_key, marker_for, CcrStore};
 use crate::tokenizer::get_tokenizer;
 
@@ -1111,7 +1112,9 @@ fn compress_anthropic_live_zone_since(
     // Tool results that may get terminal cleanup: output of a known build
     // or test command (see `terminal_command`). Everything else, including
     // file reads and blocks with no matching call, keeps its bytes.
-    let cleanable = cleanable_tool_use_ids(messages);
+    let cleanable = shell_tool_use_ids(messages, command_allows_cleanup);
+    // Output of a known file listing command, whose `./setup.py` rows are paths.
+    let listings = shell_tool_use_ids(messages, command_lists_files);
 
     for slot in plan {
         let outcome = match slot.kind {
@@ -1130,8 +1133,12 @@ fn compress_anthropic_live_zone_since(
                 tool_use_id,
             } => {
                 let detected = detect_content_type(&content_text);
-                let terminal_cleanup = block_type == "tool_result"
-                    && tool_use_id.is_some_and(|id| cleanable.contains(&id));
+                let call_in = |ids: &HashSet<String>| {
+                    block_type == "tool_result"
+                        && tool_use_id.as_ref().is_some_and(|id| ids.contains(id))
+                };
+                let terminal_cleanup = call_in(&cleanable);
+                let listing = call_in(&listings);
                 let outcome: BlockOutcome = compress_one_block(
                     &content_text,
                     detected.content_type,
@@ -1143,6 +1150,7 @@ fn compress_anthropic_live_zone_since(
                     &mut replacements,
                     ccr_store,
                     terminal_cleanup,
+                    listing,
                     request_started,
                 );
                 outcome
@@ -1162,6 +1170,7 @@ fn compress_anthropic_live_zone_since(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    false,
                     false,
                     request_started,
                 )
@@ -1230,6 +1239,8 @@ fn compress_anthropic_live_zone_since(
 ///
 /// `terminal_cleanup` is true only for the result of a known build or
 /// test command; it lets [`TerminalCleanup`] strip colour codes first.
+/// `listing` is true only for the result of a known file listing command;
+/// it lets [`PathHeading`] fold rows directly under `./` or `../`.
 #[allow(clippy::too_many_arguments)]
 fn compress_one_block(
     content_text: &str,
@@ -1242,6 +1253,7 @@ fn compress_one_block(
     replacements: &mut Vec<Replacement>,
     ccr_store: Option<&dyn CcrStore>,
     terminal_cleanup: bool,
+    listing: bool,
     request_started: Instant,
 ) -> BlockOutcome {
     // 1. Byte-threshold gate. Empty content always falls through to
@@ -1253,17 +1265,18 @@ fn compress_one_block(
     //    gets them when the result is strictly smaller in tokens, and is
     //    left as it is otherwise. No CCR marker, nothing stored.
     if !content_text.is_empty() && content_text.len() < threshold_for(content_type) {
-        let shrunk = marker_free_below_threshold(content_text, content_type, terminal_cleanup)
-            .and_then(|(compressed, strategy)| {
-                let original_tokens = tokenizer.count_text(content_text);
-                let compressed_tokens = tokenizer.count_text(&compressed);
-                (compressed_tokens < original_tokens).then_some((
-                    compressed,
-                    strategy,
-                    original_tokens,
-                    compressed_tokens,
-                ))
-            });
+        let shrunk =
+            marker_free_below_threshold(content_text, content_type, terminal_cleanup, listing)
+                .and_then(|(compressed, strategy)| {
+                    let original_tokens = tokenizer.count_text(content_text);
+                    let compressed_tokens = tokenizer.count_text(&compressed);
+                    (compressed_tokens < original_tokens).then_some((
+                        compressed,
+                        strategy,
+                        original_tokens,
+                        compressed_tokens,
+                    ))
+                });
         let action = match shrunk {
             Some((compressed, strategy, original_tokens, compressed_tokens)) => {
                 let action = BlockAction::Compressed {
@@ -1298,6 +1311,7 @@ fn compress_one_block(
         content_text,
         content_type,
         terminal_cleanup,
+        listing,
         request_started,
         ccr_store.is_some(),
     ) {
@@ -1812,6 +1826,7 @@ fn dispatch_compressor(
     text: &str,
     content_type: ContentType,
     terminal_cleanup: bool,
+    listing: bool,
     request_started: Instant,
     ccr_store_wired: bool,
 ) -> DispatchResult {
@@ -1839,7 +1854,7 @@ fn dispatch_compressor(
     // the folded text: a line-dropping compressor must not separate a
     // fold's header from its rows), and the marker-free rewrite is the
     // fallback when that arm declines.
-    let (cleaned, best) = marker_free_pass(text, content_type, terminal_cleanup);
+    let (cleaned, best) = marker_free_pass(text, content_type, terminal_cleanup, listing);
     let Some((folded, strategy)) = best else {
         return dispatch_lossy_or_table(text, content_type, request_started, ccr_store_wired);
     };
@@ -1882,7 +1897,8 @@ fn is_marker_free(strategy: &str) -> bool {
 }
 
 /// Terminal cleanup (only when `terminal_cleanup` is set, outside
-/// byte-exact mode), then the [`lossless_pass`] on its output. Returns the
+/// byte-exact mode), then the [`lossless_pass`] on its output, or for a known
+/// `listing` the path fold that takes its top-level rows. Returns the
 /// cleaned text, if cleanup changed anything, and the best marker-free
 /// rewrite. A rewrite that includes cleanup is tagged `terminal_cleanup`,
 /// never a lossless strategy, even when a fold ran after it.
@@ -1890,6 +1906,7 @@ fn marker_free_pass(
     text: &str,
     content_type: ContentType,
     terminal_cleanup: bool,
+    listing: bool,
 ) -> (Option<String>, Option<(String, &'static str)>) {
     if !lossless_compaction_enabled() {
         return (None, None);
@@ -1899,7 +1916,12 @@ fn marker_free_pass(
         && TerminalCleanup.applies_to().contains(&content_type))
     .then(|| TerminalCleanup.normalize(text))
     .flatten();
-    let folded = lossless_pass(cleaned.as_deref().unwrap_or(text), content_type);
+    let input = cleaned.as_deref().unwrap_or(text);
+    let folded = listing
+        .then(|| PathHeading.fold_listing(input))
+        .flatten()
+        .map(|out| (out, PathHeading.name()))
+        .or_else(|| lossless_pass(input, content_type));
     let best = match (&cleaned, folded) {
         (Some(_), Some((out, _))) => Some((out, TerminalCleanup.name())),
         (Some(c), None) => Some((c.clone(), TerminalCleanup.name())),
@@ -1916,6 +1938,7 @@ fn marker_free_below_threshold(
     text: &str,
     content_type: ContentType,
     terminal_cleanup: bool,
+    listing: bool,
 ) -> Option<(String, &'static str)> {
     if arm_disabled(content_type) || !lossless_compaction_enabled() {
         return None;
@@ -1926,7 +1949,7 @@ fn marker_free_below_threshold(
         }
         return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
     }
-    marker_free_pass(text, content_type, terminal_cleanup).1
+    marker_free_pass(text, content_type, terminal_cleanup, listing).1
 }
 
 /// [`dispatch_lossy`], with the verified csv-schema table for a JSON
@@ -2728,6 +2751,7 @@ pub fn compress_openai_chat_live_zone(
             &mut replacements,
             None,  // PR-C2: no CCR store yet on the OpenAI path.
             false, // no command signal on this path: no terminal cleanup
+            false, // nor a known listing
             request_started,
         );
         block_outcomes.push(outcome);
@@ -3241,6 +3265,7 @@ pub fn compress_openai_responses_live_zone(
             &mut replacements,
             None,  // PR-C3: no CCR store on the Responses path yet.
             false, // no command signal on this path: no terminal cleanup
+            false, // nor a known listing
             request_started,
         );
         block_outcomes.push(outcome);
