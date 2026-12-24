@@ -28,6 +28,7 @@ from headroom.cache.prefix_replay import (
 )
 from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.log_safety import safe_id
+from headroom.providers.cloudcode import ANTIGRAVITY_DAILY_API_URL
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.compression_decision import CompressionDecision
 from headroom.proxy.handlers._failure_logging import log_request_failure
@@ -47,7 +48,6 @@ from headroom.proxy.upstream_watchdog import gateway_timeout_status
 logger = logging.getLogger("headroom.proxy")
 
 DEFAULT_CLOUDCODE_API_URL = "https://cloudcode-pa.googleapis.com"
-ANTIGRAVITY_DAILY_API_URL = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 
 
 def _usage_int(value: Any, default: int = 0) -> int:

@@ -5,7 +5,7 @@ from __future__ import annotations
 CLOUDCODE_INTERNAL_PREFIX = "v1internal:"
 CLOUDCODE_VERSIONED_INTERNAL_PREFIX = "v1/v1internal:"
 
-ANTIGRAVITY_DAILY_API_URL = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+ANTIGRAVITY_DAILY_API_URL = "https://daily-cloudcode-pa.googleapis.com"
 
 
 def normalize_cloudcode_passthrough_path(path: str) -> str | None:
@@ -34,7 +34,7 @@ def is_antigravity_user_agent(user_agent: str | None) -> bool:
 def cloudcode_passthrough_target(user_agent: str | None, default_target: str) -> str:
     """Resolve the Cloud Code passthrough upstream for a request.
 
-    Antigravity clients must reach the daily sandbox host — the same host
+    Antigravity clients must reach the daily host — the same host
     the Gemini handler resolves for ``generateContent`` — while every other
     client keeps the configured Cloud Code target.
     """
