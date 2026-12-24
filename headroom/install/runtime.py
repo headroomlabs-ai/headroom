@@ -862,6 +862,17 @@ def wait_ready(
     return False
 
 
+def wait_ready_while_alive(manifest: DeploymentManifest, timeout_seconds: int) -> bool:
+    """Wait for a slow start, giving up early if the runtime exits."""
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline and runtime_alive(manifest):
+        if probe_ready(manifest.health_url):
+            return True
+        time.sleep(1)
+    return False
+
+
 def runtime_ready(manifest: DeploymentManifest) -> bool:
     """Return ready only when health and deployment identity both match."""
     from .health import probe_ready as current_probe_ready
@@ -919,6 +930,23 @@ def runtime_status(manifest: DeploymentManifest) -> str:
         _clear_pid(manifest.profile, expected_pid=pid)
         return "stopped"
     return "running"
+
+
+def runtime_alive(manifest: DeploymentManifest) -> bool:
+    """Return whether the runtime is up, as opposed to crashing and being restarted."""
+
+    if runtime_status(manifest) != "running":
+        return False
+    if runtime_ownership(manifest) != "docker-supervisor":
+        return True
+    # `docker ps` also lists a container that is waiting to be restarted after
+    # a crash, so runtime_status() reports a crash loop as "running".
+    result = run(
+        ["docker", "ps", "--filter", "status=restarting", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+    )
+    return manifest.container_name not in result.stdout.splitlines()
 
 
 def detect_current_deployment() -> tuple[DeploymentManifest | None, str]:
