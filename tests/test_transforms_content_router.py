@@ -1905,6 +1905,61 @@ def test_pinning_skips_already_compressed(monkeypatch: pytest.MonkeyPatch) -> No
     assert result["content"][0]["text"] == pinned
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Read full output: x " + "x" * 1000,
+        "Retrieve more: hash= " + "x" * 1000,
+        "Retrieve original: hash=nothex " + "x" * 1000,
+        "<<ccr:...>> " + "x" * 1000,
+    ],
+)
+def test_pinning_ignores_literal_marker_phrases_without_shape(
+    monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    router = ContentRouter(ContentRouterConfig())
+
+    def fake_compress(content, context: str = "", bias: float = 1.0, precomputed_detection=None):
+        return SimpleNamespace(
+            compressed=content[: len(content) // 2] + "[compressed]",
+            compression_ratio=0.5,
+            strategy_used=CompressionStrategy.SMART_CRUSHER,
+        )
+
+    monkeypatch.setattr(router, "compress", fake_compress)
+    msg = {"role": "tool", "content": [{"type": "text", "text": content}]}
+    result = router._process_content_blocks(
+        msg,
+        msg["content"],
+        "",
+        [],
+        set(),
+        set(),
+    )
+
+    assert "[compressed]" in result["content"][0]["text"]
+
+
+def test_pinning_keeps_gateway_file_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    router = _make_router_with_mock_compress(monkeypatch)
+    handle = "a" * 64 + ".json"
+    pinned = (
+        f"Read full output: GET https://gateway.example/v1/ccr/{handle} "
+        "with gateway authentication " + "x" * 1000
+    )
+    msg = {"role": "tool", "content": [{"type": "text", "text": pinned}]}
+    result = router._process_content_blocks(
+        msg,
+        msg["content"],
+        "",
+        [],
+        set(),
+        set(),
+    )
+
+    assert result["content"][0]["text"] == pinned
+
+
 def test_detect_backend_env_python_forces_python_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
