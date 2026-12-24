@@ -600,20 +600,49 @@ function Start-PersistentDockerInstall {
     Write-PersistentManifest -Profile $Profile -Image $Image -Port $Port -Backend $Backend -AnyllmProvider $AnyllmProvider -Region $Region -Mode $Mode -Memory $Memory -TelemetryEnabled $TelemetryEnabled -ProxyArgs $proxyArgs
 }
 
+# Stop and delete a persistent container. A container that is already gone
+# counts as removed; any other failure (daemon down, permission denied) throws
+# so no caller reports success or deletes the profile.
+function Remove-PersistentContainer {
+    param(
+        [string]$Profile,
+        [string]$ContainerName
+    )
+
+    # Docker's stderr is captured, not streamed, so an already-absent container
+    # stays a quiet success. Windows PowerShell turns redirected native stderr
+    # into a terminating error under 'Stop', hence 'Continue' in this scope.
+    $ErrorActionPreference = 'Continue'
+    # Graceful shutdown first; a failure here shows up in the rm below.
+    docker stop $ContainerName 2>$null | Out-Null
+    $output = (docker rm -f $ContainerName 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0) {
+        return
+    }
+    # Trust "already gone" only when the daemon answers and does not list it.
+    # Docker names are case-sensitive, so 'headroom-Broken' is not 'headroom-broken'.
+    $names = @(docker ps -a --format '{{.Names}}' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $names -cnotcontains $ContainerName) {
+        return
+    }
+    if (-not $output) {
+        $output = 'no output'
+    }
+    throw "Could not remove container '$ContainerName' for profile '$Profile'; the profile was left in place. Check that Docker is running and that you may use it, then run the same command again. Docker reported: $output"
+}
+
 function Stop-PersistentDockerInstall {
     param([string]$Profile)
 
     $state = Read-PersistentState -Profile $Profile
-    docker stop $state.container_name | Out-Null 2>$null
-    docker rm -f $state.container_name | Out-Null 2>$null
+    Remove-PersistentContainer -Profile $Profile -ContainerName $state.container_name
 }
 
 function Remove-PersistentDockerInstall {
     param([string]$Profile)
 
     $state = Read-PersistentState -Profile $Profile
-    docker stop $state.container_name | Out-Null 2>$null
-    docker rm -f $state.container_name | Out-Null 2>$null
+    Remove-PersistentContainer -Profile $Profile -ContainerName $state.container_name
     $root = Get-PersistentProfileRoot -Profile $Profile
     if (Test-Path $root) {
         Remove-Item -Recurse -Force -Path $root
