@@ -4054,6 +4054,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             app.state.periodic_toin_stats_task = None
             app.state.periodic_malloc_trim_task = None
             app.state.orphan_watchdog_task = None
+            app.state.price_refresh_task = None
         except BaseException:
             stop_loop_watchdog()
             raise
@@ -4063,6 +4064,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 previous_handler = _install_loop_exception_handler()
                 # Startup
                 await proxy.startup()
+                # Current model prices, fetched off the startup path (see module).
+                from headroom.pricing.live_prices import refresh_periodically
+
+                app.state.price_refresh_task = asyncio.create_task(refresh_periodically())
                 if proxy.file_retrieval is not None:
                     await asyncio.to_thread(proxy.file_retrieval.cleanup)
                     app.state.ccr_cleanup_task = asyncio.create_task(
@@ -4139,6 +4144,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     )
 
             stop_loop_watchdog()
+
+            price_refresh_task = app.state.price_refresh_task
+            if price_refresh_task is not None:
+                price_refresh_task.cancel()
+                await _timed(
+                    asyncio.gather(price_refresh_task, return_exceptions=True),
+                    label="price_refresh.stop",
+                    timeout=3.0,
+                )
+                app.state.price_refresh_task = None
 
             if app.state.ccr_cleanup_task is not None:
                 app.state.ccr_cleanup_task.cancel()

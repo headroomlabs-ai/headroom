@@ -59,12 +59,12 @@ import math
 import re
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
 from typing import Any
 
 from headroom.cache_economics import CACHE_ECONOMICS
 from headroom.log_safety import describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.price_table_generation import complete_prices, generation_cached
 from headroom.pricing.cache_ttl import CACHE_WRITE_MULTIPLIERS
 
 logger = logging.getLogger(__name__)
@@ -417,7 +417,7 @@ def long_context_tier(info: dict[str, Any]) -> tuple[int, str] | None:
     return None
 
 
-@lru_cache(maxsize=_RATE_CACHE_MAXSIZE)
+@generation_cached(maxsize=_RATE_CACHE_MAXSIZE)
 def long_context_threshold(model: str) -> int:
     """Billed-prompt size above which ``model`` pays its long-context rates.
 
@@ -444,8 +444,14 @@ def _canonical_cache_rate(litellm: Any, model: str, field: str, *, long_context:
     """
     tokens = long_context_threshold(model) + 1 if long_context else 1
     try:
-        input_cost, _ = litellm.cost_per_token(
-            model=model, prompt_tokens=tokens, completion_tokens=0, **{field: tokens}
+        from headroom.pricing.litellm_pricing import call_litellm
+
+        input_cost, _ = call_litellm(
+            litellm.cost_per_token,
+            model=model,
+            prompt_tokens=tokens,
+            completion_tokens=0,
+            **{field: tokens},
         )
         rate = float(input_cost) / tokens
     except Exception:
@@ -473,7 +479,7 @@ def _catalog_row(model: str) -> tuple[Any, str, dict[str, Any]] | None:
     return litellm, resolved_model, info
 
 
-@lru_cache(maxsize=_RATE_CACHE_MAXSIZE)
+@generation_cached(maxsize=_RATE_CACHE_MAXSIZE)
 def resolve_rates(
     model: str,
     *,
@@ -667,6 +673,7 @@ def _fallback_cache_rates(model: str, provider: str | None, base: float) -> Cach
     return None if family is None else _ratio_rates(base, family, BASIS_FALLBACK_PROVIDER_RATIO)
 
 
+@complete_prices()
 def long_context_premium_avoided_usd(
     model: str,
     mix: CacheMix,
@@ -770,6 +777,7 @@ class PricedSavings:
         return self.usd / self.usd_list if self.usd_list else 1.0
 
 
+@complete_prices()
 def price_savings(
     tokens: int,
     *,
