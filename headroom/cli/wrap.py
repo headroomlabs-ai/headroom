@@ -129,6 +129,7 @@ from headroom.providers.codex.install import (
     cleanup_codex_auth_helper,
     codex_auth_helper_is_referenced,
     codex_auth_helper_path,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom, retag_to_native
@@ -3375,7 +3376,8 @@ def _codex_session_launch_settings(
         overrides.extend(
             (
                 f"{_codex_dotted_key(*prefix, 'base_url')}={_codex_toml_value(proxy_url)}",
-                f"{_codex_dotted_key(*prefix, 'supports_websockets')}=true",
+                f"{_codex_dotted_key(*prefix, 'supports_websockets')}="
+                f"{str(codex_supports_websockets(environ)).lower()}",
             )
         )
         env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
@@ -3924,7 +3926,7 @@ def _inject_codex_provider_config(port: int) -> str | None:
         "[model_providers.headroom]\n"
         'name = "OpenAI via Headroom proxy"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        f"supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         # Inline table keeps the key inside this section so
@@ -7894,7 +7896,8 @@ def _prepare_codex_wrap_state(
 
     # Inject Headroom provider into Codex config so WebSocket traffic also
     # routes through the proxy.  Codex ignores OPENAI_BASE_URL for its WS
-    # transport unless a custom provider declares supports_websockets = true.
+    # transport unless a custom provider declares supports_websockets = true
+    # (false in stateless mode: see codex_supports_websockets).
     # NOTE: this must run BEFORE _inject_memory_mcp_config because it rewrites
     # the config file.  Re-inject MCP config after if memory is enabled.
     if persistent_routing:
