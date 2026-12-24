@@ -59,7 +59,13 @@ from typing import TYPE_CHECKING, Any
 
 from headroom.ccr_files import FileRetrieval
 
-from ..cache.compression_store import admit_deferred, defer_writes, without_pins
+from ..cache.compression_store import (
+    admit_deferred,
+    defer_writes,
+    keep_deferred,
+    store_refused_this_pass,
+    without_pins,
+)
 from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
@@ -2774,11 +2780,13 @@ class CompressionCache:
     ) -> None:
         """Store a compressed result (Tier 2).  Thread-safe.
 
-        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        A no-op in ``HEADROOM_STATE=none``: the result is content. Also after
+        a CCR write was refused for room in this pass, as in :meth:`mark_skip`:
+        the result may be a fallback that is only right while the store is full.
         """
         from headroom.paths import retains_content
 
-        if not retains_content():
+        if not retains_content() or store_refused_this_pass():
             return
         with self._lock:
             self._disk_reads.pop(key, None)
@@ -2813,8 +2821,6 @@ class CompressionCache:
         Not after a CCR write was refused for room in this pass: the output
         may have stayed verbatim for that reason alone.
         """
-        from ..cache.compression_store import store_refused_this_pass
-
         if store_refused_this_pass():
             return
         with self._lock:
@@ -4395,7 +4401,8 @@ class ContentRouter(Transform):
                 outcomes.append(result)
                 continue
             tasks.append(task)
-            outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
+            with _reversibility_gated(task[5]):
+                outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
         return tasks, outcomes
 
     def compress(
@@ -5686,9 +5693,12 @@ class ContentRouter(Transform):
             and not _BELOW_LOSSY_FLOOR.get()
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
-            split = self._relevance_split_compress(content, kind, context)
-            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
-                _ll_content
+            with defer_writes() as held:
+                split = self._relevance_split_compress(content, kind, context)
+            if (
+                split is not None
+                and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(_ll_content)
+                and keep_deferred(held)
             ):
                 return (
                     split,
@@ -5753,16 +5763,19 @@ class ContentRouter(Transform):
                 and not _BELOW_LOSSY_FLOOR.get()
                 and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content)
             ):
-                lossy = self._apply_strategy_to_content(
-                    content,
-                    strategy,
-                    context,
-                    language,
-                    question,
-                    bias,
-                    _allow_embedded=False,
-                    _lossless_stage=False,
-                )
+                # A losing or refused result must not leave its CCR entries
+                # behind: they would take room from a later tool result.
+                with defer_writes() as held:
+                    lossy = self._apply_strategy_to_content(
+                        content,
+                        strategy,
+                        context,
+                        language,
+                        question,
+                        bias,
+                        _allow_embedded=False,
+                        _lossless_stage=False,
+                    )
                 # With markers on, tool output rejects an unmarked lossy result
                 # of these strategies (#1307), so it must not displace the fold.
                 unrecoverable = (
@@ -5771,8 +5784,10 @@ class ContentRouter(Transform):
                     and strategy in self.LOSSY_UNMARKED_STRATEGIES
                     and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
                 )
-                if not unrecoverable and lossy[1] <= fold_result[1] * (
-                    1 - self._lossy_min_extra_savings
+                if (
+                    not unrecoverable
+                    and lossy[1] <= fold_result[1] * (1 - self._lossy_min_extra_savings)
+                    and keep_deferred(held)
                 ):
                     self._record_to_toin(
                         strategy=strategy,
@@ -5787,7 +5802,10 @@ class ContentRouter(Transform):
                 return fold_result
             if _lossy_after_fold:
                 try:
-                    _komp, _komp_tokens = self._try_ml_compressor(_ll_content, context, question)
+                    with defer_writes() as held:
+                        _komp, _komp_tokens = self._try_ml_compressor(
+                            _ll_content, context, question
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("lossy-after-fold failed: %s", exc)
                     _komp, _komp_tokens = None, None
@@ -5796,6 +5814,7 @@ class ContentRouter(Transform):
                     and _komp_tokens is not None
                     and _komp_tokens <= fold_result[1] * (1 - self._lossy_min_extra_savings)
                     and len(_komp) < len(_ll_content)
+                    and keep_deferred(held)
                 ):
                     return (
                         _komp,
@@ -6172,7 +6191,8 @@ class ContentRouter(Transform):
                 and not self._looks_like_diff(content)
             ):
                 try:
-                    _layer_k, _layer_kt = self._try_ml_compressor(compressed, context, question)
+                    with defer_writes() as held:
+                        _layer_k, _layer_kt = self._try_ml_compressor(compressed, context, question)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("lossless_then_lossy layer failed: %s", exc)
                     _layer_k, _layer_kt = None, None
@@ -6181,6 +6201,7 @@ class ContentRouter(Transform):
                     and _layer_kt is not None
                     and _layer_kt <= compressed_tokens * (1 - self._lossy_min_extra_savings)
                     and len(_layer_k) < len(compressed)
+                    and keep_deferred(held)
                 ):
                     compressed, compressed_tokens = _layer_k, _layer_kt
                     actual_strategy = CompressionStrategy.KOMPRESS
