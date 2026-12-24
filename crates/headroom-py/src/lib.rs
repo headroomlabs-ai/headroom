@@ -1881,11 +1881,14 @@ impl PyTextCrusher {
 ///   cannot be paired.
 /// - `breakpoints`, `cache_ttl` (0 none, 1 five minutes, 2 one hour, 3 other),
 ///   `system_digest`, `tools_digest`: of the forwarded body.
+/// - `history_digests`: a running digest of the forwarded history after each
+///   of its messages. `model`: the model id the forwarded body names, raw.
 ///
-/// `retrievals`, the marker hashes and the two digests are for matching in
-/// memory and must not be exported. Raises `ValueError` for an unknown dialect or a body that
-/// cannot be read; the message says where the parser stopped and quotes none
-/// of the body. Releases the GIL while it reads the bodies.
+/// `retrievals`, the marker hashes, `system_digest`, `tools_digest`,
+/// `history_digests` and `model` are for matching in memory and must not be
+/// exported. Raises `ValueError` for an unknown dialect or a body that cannot
+/// be read; the message says where the parser stopped and quotes none of the
+/// body. Releases the GIL while it reads the bodies.
 #[pyfunction]
 fn turn_features<'py>(
     py: Python<'py>,

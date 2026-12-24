@@ -562,22 +562,36 @@ fn decode_string(literal: &str) -> Cow<'_, str> {
     serde_json::from_str::<String>(literal).map_or(Cow::Borrowed(literal), Cow::Owned)
 }
 
-/// Hash a JSON number by its value: an integer that fits 64 bits as that
-/// integer, any other number as the nearest `f64`, as `serde_json` reads it.
+/// Hash a JSON number by its exact value, never through a float: an integer as
+/// its digits, any other number (`-0` too, as `serde_json` reads it) as its
+/// sign, its significant digits and the power of ten that scales them. The two
+/// kinds have their own tags, so `100` and `100.0` differ at any size.
 fn hash_number(text: &str, hasher: &mut std::hash::DefaultHasher) {
-    if !text.contains(['.', 'e', 'E']) {
-        if let Ok(value) = text.parse::<u64>() {
-            return (b'u', value).hash(hasher);
-        }
-        if text != "-0" {
-            if let Ok(value) = text.parse::<i64>() {
-                return (b'i', value).hash(hasher);
-            }
-        }
+    if text != "-0" && !text.contains(['.', 'e', 'E']) {
+        return (b'i', text).hash(hasher);
     }
-    match text.parse::<f64>() {
-        Ok(value) => (b'f', value.to_bits()).hash(hasher),
-        Err(_) => (b'x', text).hash(hasher),
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, power) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    let dropped = digits.len() - significant.len();
+    let significant = significant.trim_start_matches('0');
+    if significant.is_empty() {
+        return (b'f', negative, "", 0i128).hash(hasher);
+    }
+    let scale = power.parse::<i128>().ok().and_then(|power| {
+        power
+            .checked_sub(fraction.len() as i128)?
+            .checked_add(dropped as i128)
+    });
+    match scale {
+        Some(scale) => (b'f', negative, significant, scale).hash(hasher),
+        // An exponent past 128 bits: the spelling is all there is to go by.
+        None => (b'x', text).hash(hasher),
     }
 }
 
@@ -1787,6 +1801,49 @@ mod tests {
                 assert_ne!(other.0, original.0, "{changed} at {depth}");
                 assert_ne!(other.1[1], original.1[1], "{changed} at {depth}");
                 assert_eq!(other.1[0], original.1[0], "{changed} at {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn digests_are_of_the_exact_number() {
+        // The number as a tool schema's default and as a tool call's argument.
+        let digests = |number: &str| {
+            let body = format!(
+                r#"{{"tools":[{{"name":"f","input_schema":{{"default":{number}}}}}],"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"v":{number}}}}}]}}]}}"#
+            );
+            let tools = extract(body.as_bytes(), Dialect::AnthropicMessages)
+                .unwrap()
+                .tools_digest;
+            let history = history_digests(body.as_bytes());
+            assert_eq!(history.len(), 2);
+            (tools, history[1])
+        };
+        for (one, other) in [
+            ("18446744073709551616", "18446744073709551617"),
+            ("-9223372036854775809", "-9223372036854775810"),
+            ("18446744073709551616", "18446744073709551616.0"),
+            ("100", "100.0"),
+            ("0.123456789012345678901", "0.123456789012345678902"),
+            ("90071992547409.90", "90071992547409.91"),
+            ("1e-400", "0.0"),
+            ("1e400", "2e400"),
+            ("1e400", "1e401"),
+            ("1.5", "-1.5"),
+        ] {
+            let (one_tools, one_history) = digests(one);
+            let (other_tools, other_history) = digests(other);
+            assert_ne!(one_tools, other_tools, "tools: {one} and {other}");
+            assert_ne!(one_history, other_history, "history: {one} and {other}");
+        }
+        for same in [
+            &["100.0", "1e2", "1E+2", "10.0e1", "1000e-1", "0.1e03"][..],
+            &["18446744073709551616.0", "1.8446744073709551616e19"],
+            &["0.0", "0e5", "0.000"],
+            &["1e400", "10e399", "0.01e402"],
+        ] {
+            for spelling in same {
+                assert_eq!(digests(spelling), digests(same[0]), "{spelling}");
             }
         }
     }

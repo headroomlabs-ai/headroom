@@ -70,3 +70,26 @@ def test_the_tools_and_history_digests_are_of_the_value_at_any_depth(depth, spel
 
     assert read(spelling) == original
     assert read('{"a":"y","b":1}') != original
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "same"),
+    [
+        ("18446744073709551616", "18446744073709551617", False),
+        ("18446744073709551616", "18446744073709551616.0", False),
+        ("0.123456789012345678901", "0.123456789012345678902", False),
+        ("18446744073709551616.0", "1.8446744073709551616e19", True),
+        ("100.0", "1E+2", True),
+    ],
+)
+def test_the_tools_and_history_digests_are_of_the_exact_number(one, other, same):
+    def read(number: str) -> tuple:
+        body = (
+            '{"tools":[{"name":"f","input_schema":{"default":' + number + "}}],"
+            '"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":'
+            '[{"type":"tool_use","id":"t1","name":"f","input":{"v":' + number + "}}]}]}"
+        ).encode()
+        found = core.turn_features(body, body, "anthropic")
+        return found["tools_digest"], found["history_digests"][-1]
+
+    assert [a == b for a, b in zip(read(one), read(other), strict=True)] == [same, same]
