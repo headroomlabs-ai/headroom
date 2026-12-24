@@ -230,6 +230,13 @@ fn compute_key_freqs(items: &[Value]) -> BTreeMap<String, usize> {
     freqs
 }
 
+/// True when a column name splits on `.` into an empty path segment
+/// (including a wholly empty name). Decoders still read such names from
+/// older renders for compatibility, but new tables must not author them.
+fn has_empty_path_segment(name: &str) -> bool {
+    name.split('.').any(str::is_empty)
+}
+
 fn build_homogeneous_table(
     items: &[Value],
     key_freqs: &BTreeMap<String, usize>,
@@ -239,6 +246,11 @@ fn build_homogeneous_table(
     budget: &mut TableBudget,
 ) -> Compaction {
     let ordered_keys = column_order(items, key_freqs);
+    // Empty-segment names are legacy-read only: the compactor declines
+    // before rendering a new table with them (`:int`, `meta.:int`).
+    if ordered_keys.iter().any(|k| has_empty_path_segment(k)) {
+        return Compaction::Untouched(Value::Array(items.to_vec()));
+    }
     // Budget the declared shape before building any schema or row: one
     // key-rich row followed by empty objects must not expand into a dense
     // rows x columns matrix, and nested/bucketed tables share one pool.
@@ -481,6 +493,12 @@ fn flatten_uniform_nested(
             }
         };
 
+        // Flattening an empty inner key would author `parent.` (an empty
+        // path segment); skip flattening and keep the object as JSON.
+        if inner_keys.iter().any(|k| has_empty_path_segment(k)) {
+            i += 1;
+            continue;
+        }
         let parent_name = specs[i].name.clone();
         let new_specs: Vec<FieldSpec> = inner_keys
             .iter()
@@ -1226,6 +1244,24 @@ mod tests {
                 .map(count)
                 .sum(),
             Compaction::OpaqueRef { .. } | Compaction::Untouched(_) => 0,
+        }
+    }
+
+    #[test]
+    fn new_tables_never_author_empty_path_segments() {
+        // Legacy decoders read `:int` / `meta.:int`, but the compactor
+        // declines newly authored tables with empty-segment column names.
+        let empty_key: Vec<Value> = (0..40).map(|_| json!({"": 1})).collect();
+        assert!(matches!(
+            compact(&empty_key, &cfg()),
+            Compaction::Untouched(_)
+        ));
+        let nested_empty: Vec<Value> = (0..40).map(|_| json!({"meta": {"": 1}})).collect();
+        match compact(&nested_empty, &cfg()) {
+            Compaction::Table { schema, .. } => {
+                assert_eq!(schema.field_names(), vec!["meta"]);
+            }
+            other => panic!("expected Table, got {other:?}"),
         }
     }
 

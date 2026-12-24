@@ -66,19 +66,20 @@ def test_decoded_output_is_bounded_by_the_text() -> None:
     assert time.perf_counter() - start < 2.0
 
 
-def test_column_names_with_empty_path_segments_are_rejected() -> None:
-    # "." * 63 (64 empty segments at the segment limit) costs zero path
-    # characters while _assign builds 63 nested objects per row.
-    empty_segments = "." * (MAX_PATH_SEGMENTS - 1)
-    assert expand_compacted(f'[2]{{{empty_segments}:string}}\n""\n""\n') is None
-    for text in (
-        "[1]{a..b:string}\nx\n",
-        "[1]{.a:string}\nx\n",
-        "[1]{a.:string}\nx\n",
-        "[1]{.:string}\nx\n",
-        "[1]{:string}\nx\n",
-    ):
-        assert expand_compacted(text) is None, text
+def test_legacy_empty_path_segment_artifacts_still_decode() -> None:
+    # Older SmartCrusher releases emitted ``:int`` / ``meta.:int``; the
+    # decoder still reads them and charges every allocated object.
+    assert expand_compacted("[40]{:int}\n" + "1\n" * 40) == [{"": 1}] * 40
+    assert expand_compacted("[40]{meta.:int}\n" + "1\n" * 40) == [{"meta": {"": 1}}] * 40
+    assert expand_compacted("[1]{a..b:string}\nx\n") == [{"a": {"": {"b": "x"}}}]
+
+
+def test_deep_empty_segment_table_is_charged_per_allocated_object() -> None:
+    # 40 short rows with 64 empty segments each still charge 5 * (1 + 64)
+    # per cell, overflowing the 64x output budget.
+    name = "." * (MAX_PATH_SEGMENTS - 1)
+    text = f"[40]{{{name}:int}}\n" + "1\n" * 40
+    assert expand_compacted(text) is None
 
 
 def test_deep_path_cells_are_charged_per_allocated_object() -> None:

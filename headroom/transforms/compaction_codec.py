@@ -41,11 +41,12 @@ array of objects    quoted render (``table``)   the array
 ==================  ==========================  ============================
 
 Resource limits mirror ``verify.rs``: a column name splits on ``.`` into at
-most 64 non-empty segments (an empty segment, including an empty column
-name, rejects the text), and each present cell is charged its segment
-characters plus ``5 * (1 + segment count)`` for the objects ``_assign``
-allocates along it and its value text, against ``64 * len(text)`` output
-characters.
+most 64 segments, and each present cell is charged its segment characters
+plus ``5 * (1 + segment count)`` for the objects ``_assign`` allocates along
+it and its value text, against ``64 * len(text)`` output characters. Empty
+path segments (older renders such as ``[N]{:int}`` and ``[N]{meta.:int}``)
+are read for compatibility and charged the same per-object cost; new tables
+never author them.
 
 Compatibility with renders written before this grammar: tables decode as
 before; bucket blocks without an ``__order:`` line, and ``json`` cells holding
@@ -357,10 +358,10 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         kind = tag[:-1] if tag.endswith("?") else tag
         if not sep or kind not in _TYPES or name.count(".") >= MAX_PATH_SEGMENTS:
             raise _Reject
-        # An empty segment (including a wholly empty name) buys nested
-        # objects for no path characters; reject it at header parse.
-        if any(segment == "" for segment in name.split(".")):
-            raise _Reject
+        # Empty path segments are legacy-read compatible (older producers
+        # emitted ``:int`` / ``meta.:int``); ``path_cost`` still charges
+        # every allocated object, empty-segment levels included. New
+        # tables never author them (see the Rust compactor).
         cols.append(_Column(name, kind))
     if len({c.name for c in cols}) != len(cols):
         raise _Reject  # a repeated column name

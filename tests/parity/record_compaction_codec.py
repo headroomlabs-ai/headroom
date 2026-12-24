@@ -245,7 +245,9 @@ HANDWRITTEN = {
     "path_65_segments": "[1]{" + ".".join(["a"] * 65) + ":int}\n1\n",
     "path_64_segments": "[1]{" + ".".join(["a"] * 64) + ":int}\n1\n",
     "path_empty_segment": "[1]{a..b:string}\nx\n",
-    "path_empty_segments_only": "[2]{" + "." * 63 + ':string}\n""\n""\n',
+    "path_empty_column": "[40]{:int}\n" + "1\n" * 40,
+    "path_empty_trailing_segment": "[40]{meta.:int}\n" + "1\n" * 40,
+    "path_empty_segments_deep_bounded": "[40]{" + "." * 63 + ":int}\n" + "1\n" * 40,
     "path_64_segments_charge": "[50]{" + ".".join(["a"] * 64) + ":string}\n" + '""\n' * 50,
     "path_64_segments_legend_charge": "[80]{"
     + ".".join(["a"] * 64)

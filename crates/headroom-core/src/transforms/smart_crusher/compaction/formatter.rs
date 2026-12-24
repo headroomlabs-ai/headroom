@@ -77,11 +77,13 @@
 //!   numbers or raw values, so the two decoders could not agree; producers
 //!   leave input containing it uncompacted.
 //! - **Names.** A column name is split on `.` into a path of at most 64
-//!   non-empty segments (an empty segment, including an empty column
-//!   name, rejects the text), and its cells are assigned along it,
-//!   creating objects. Assigning over an existing key, or through a
-//!   non-object, rejects the text. Keys appear in the decoded object in
-//!   column order.
+//!   segments and its cells are assigned along it, creating objects. An
+//!   empty segment (including an empty column name) is read for
+//!   compatibility with older producers (e.g. `[N]{:int}`,
+//!   `[N]{meta.:int}`) and charged like every allocated path object; new
+//!   tables never author empty segments (the compactor declines them).
+//!   Assigning over an existing key, or through a non-object, rejects the
+//!   text. Keys appear in the decoded object in column order.
 //! - **Cells.** In every column a bare empty cell is an absent key and a
 //!   bare `null` is JSON null. Otherwise, by column type:
 //!   `string`: the cell text, bare or quoted.

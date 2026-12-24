@@ -385,12 +385,15 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
                 _ => return None,
             };
             let path: Vec<String> = name.split('.').map(str::to_string).collect();
-            // An empty segment (including a wholly empty name) buys nested
-            // objects for no path characters; reject it at header parse.
-            if path.iter().any(String::is_empty) || path.len() > MAX_PATH_SEGMENTS {
+            if path.len() > MAX_PATH_SEGMENTS {
                 return None;
             }
             let path_chars: usize = path.iter().map(|s| s.chars().count()).sum();
+            // Empty path segments are legacy-read compatible (older
+            // producers emitted `:int` / `meta.:int`); `path_cost` still
+            // charges every allocated object, empty-segment levels
+            // included, so they cannot bypass the expansion budget. New
+            // tables never author them (see the compactor).
             Some(Column {
                 name: name.to_string(),
                 path_cost: path_chars + OBJECT_CHARS * (1 + path.len()),
@@ -1012,24 +1015,23 @@ mod tests {
     }
 
     #[test]
-    fn column_names_with_empty_path_segments_are_rejected() {
-        // The crafted array: a column named "." * 63 (64 empty segments, at
-        // the segment limit) costs zero path characters and its "" values
-        // cost zero, while `assign` builds 63 nested objects per row.
-        let empty_segments = ".".repeat(MAX_PATH_SEGMENTS - 1);
-        let crafted = format!("[2]{{{empty_segments}:string}}\n\"\"\n\"\"\n");
-        assert_eq!(decode(&crafted), None);
-        // Empty segments anywhere in a dotted name — and an empty column
-        // name (one empty segment) — are rejected at header parse.
-        for text in [
-            "[1]{a..b:string}\nx\n",
-            "[1]{.a:string}\nx\n",
-            "[1]{a.:string}\nx\n",
-            "[1]{.:string}\nx\n",
-            "[1]{:string}\nx\n",
-        ] {
-            assert_eq!(decode(text), None, "{text:?}");
-        }
+    fn legacy_empty_path_segment_tables_still_decode_within_budget() {
+        // Older SmartCrusher releases emitted `:int` / `meta.:int`; the
+        // decoder still reads them and charges every allocated object.
+        let text = format!("[40]{{:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), Some(vec![json!({"": 1}); 40]));
+        let text = format!("[40]{{meta.:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), Some(vec![json!({"meta": {"": 1}}); 40]));
+        assert_eq!(
+            decode("[1]{a..b:string}\nx\n"),
+            Some(vec![json!({"a": {"": {"b": "x"}}})])
+        );
+        // A deep empty-segment table still charges `5 * (1 + segments)`
+        // per cell, so 40 short rows overflow the 64x budget instead of
+        // allocating 64 nested objects for free per row.
+        let deep = ".".repeat(MAX_PATH_SEGMENTS - 1);
+        let text = format!("[40]{{{deep}:int}}\n{}", "1\n".repeat(40));
+        assert_eq!(decode(&text), None);
     }
 
     #[test]
