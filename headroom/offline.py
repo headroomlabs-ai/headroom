@@ -68,6 +68,9 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -158,6 +161,39 @@ def pin_hf_hub_telemetry_off() -> None:
     constants: Any = sys.modules.get("huggingface_hub.constants")
     if constants is not None and is_offline():
         constants.HF_HUB_DISABLE_TELEMETRY = True
+
+
+_hf_cache_only_active: ContextVar[bool] = ContextVar("headroom_hf_cache_only", default=False)
+
+
+@contextmanager
+def hf_cache_only() -> Iterator[None]:
+    """Keep a cache-only huggingface_hub lookup off the network, online too.
+
+    Hub builds request headers before it honours ``local_files_only``, and that
+    refreshes its agent-harness registry over the network. Inside this block,
+    in this thread only, agent detection is skipped. Telemetry stays as the
+    operator set it everywhere else.
+    """
+    try:
+        from huggingface_hub.utils import _headers
+    except ImportError:
+        yield
+        return
+    headers: Any = _headers
+    detect = getattr(headers, "detect_agent", None)  # absent before Hub 2.x
+    if detect is not None and not getattr(detect, "_headroom_wrapped", False):
+
+        def detect_unless_cache_only() -> str | None:
+            return None if _hf_cache_only_active.get() else detect()
+
+        detect_unless_cache_only._headroom_wrapped = True  # type: ignore[attr-defined]
+        headers.detect_agent = detect_unless_cache_only
+    token = _hf_cache_only_active.set(True)
+    try:
+        yield
+    finally:
+        _hf_cache_only_active.reset(token)
 
 
 LITELLM_LOCAL_COST_MAP_ENV = "LITELLM_LOCAL_MODEL_COST_MAP"
