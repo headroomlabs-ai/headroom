@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 pytest.importorskip("mcp")
@@ -11,11 +15,13 @@ import httpx2
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from headroom.ccr import mcp_http
 from headroom.ccr.mcp_http import (
     create_streamable_http_app,
     create_streamable_http_session_manager,
 )
 from headroom.ccr.mcp_server import create_ccr_mcp_server
+from headroom.exceptions import ConfigurationError
 
 pytestmark = pytest.mark.anyio
 
@@ -72,15 +78,18 @@ _INITIALIZE = {
 }
 
 
-async def _post_initialize(app, base_url: str, headers: dict[str, str]) -> httpx2.Response:
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url=base_url
-    ) as http_client:
-        return await http_client.post(
-            "/mcp",
-            json=_INITIALIZE,
-            headers={"Accept": "application/json, text/event-stream", **headers},
-        )
+async def _post_initialize(
+    app: Any,
+    base_url: str,
+    headers: dict[str, str] | list[tuple[bytes, bytes]],
+    *,
+    client: tuple[str, int] | None = ("127.0.0.1", 123),
+) -> httpx2.Response:
+    transport = httpx2.ASGITransport(app=app, client=client)  # type: ignore[arg-type]
+    merged = httpx2.Headers({"Accept": "application/json, text/event-stream"})
+    merged.update(headers)
+    async with httpx2.AsyncClient(transport=transport, base_url=base_url) as http_client:
+        return await http_client.post("/mcp", json=_INITIALIZE, headers=merged)
 
 
 @pytest.mark.parametrize(
@@ -109,6 +118,7 @@ async def test_streamable_http_refuses_foreign_host_or_origin(
 
 async def test_streamable_http_accepts_configured_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_MCP_ALLOWED_HOSTS", "mcp.internal:8788")
+    monkeypatch.setenv("HEADROOM_MCP_TOKEN", "test-token")
     session_manager = create_streamable_http_session_manager(
         create_ccr_mcp_server(), host="0.0.0.0", port=8788
     )
@@ -144,3 +154,224 @@ async def test_streamable_http_accepts_loopback_as_clients_address_it(
         response = await _post_initialize(app, base_url, {"Origin": base_url})
 
     assert response.status_code == 200, response.text
+
+
+MCP_TOKEN = "s3cr3t-mcp-token"
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "mcp.internal"])
+async def test_non_loopback_bind_without_token_is_refused(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+    with pytest.raises(ConfigurationError) as exc_info:
+        create_streamable_http_session_manager(create_ccr_mcp_server(), host=host, port=8788)
+    message = str(exc_info.value)
+    assert "Refusing to bind" in message
+    assert "HEADROOM_MCP_TOKEN" in message
+    assert "HEADROOM_ALLOW_UNAUTHENTICATED_BIND" in message
+
+
+async def test_acknowledged_open_bind_serves_without_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+    monkeypatch.setenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", "1")
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp")
+
+    async with session_manager.run():
+        response = await _post_initialize(
+            app, "http://127.0.0.1:8788", {}, client=("10.0.0.5", 4321)
+        )
+
+    assert response.status_code == 200, response.text
+
+
+async def test_non_loopback_peer_requires_bearer_token() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token=MCP_TOKEN
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp", token=MCP_TOKEN)
+    remote = ("10.0.0.5", 4321)
+
+    async with session_manager.run():
+        missing = await _post_initialize(app, "http://127.0.0.1:8788", {}, client=remote)
+        wrong = await _post_initialize(
+            app, "http://127.0.0.1:8788", {"Authorization": "Bearer wrong"}, client=remote
+        )
+        non_ascii = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            [(b"authorization", "Bearer töken".encode("latin-1"))],
+            client=remote,
+        )
+        accepted = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": f"Bearer {MCP_TOKEN}"},
+            client=remote,
+        )
+
+    for rejected in (missing, wrong, non_ascii):
+        assert rejected.status_code == 401
+        assert rejected.headers.get("www-authenticate") == "Bearer"
+        assert "mcp-session-id" not in rejected.headers
+    assert accepted.status_code == 200, accepted.text
+    assert "mcp-session-id" in accepted.headers
+
+
+async def test_session_manager_token_enforces_auth_without_app_token() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token=MCP_TOKEN
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp")
+    remote = ("10.0.0.5", 4321)
+
+    async with session_manager.run():
+        missing = await _post_initialize(app, "http://127.0.0.1:8788", {}, client=remote)
+        accepted = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": f"Bearer {MCP_TOKEN}"},
+            client=remote,
+        )
+
+    assert missing.status_code == 401
+    assert accepted.status_code == 200, accepted.text
+
+
+async def test_manager_token_wins_over_different_env_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_MCP_TOKEN", "old-env-token")
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token="new-token"
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp")
+    remote = ("10.0.0.5", 4321)
+
+    async with session_manager.run():
+        old = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": "Bearer old-env-token"},
+            client=remote,
+        )
+        accepted = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": "Bearer new-token"},
+            client=remote,
+        )
+
+    assert old.status_code == 401
+    assert accepted.status_code == 200, accepted.text
+
+
+async def test_serve_empty_host_binds_loopback_not_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeConfig:
+        def __init__(
+            self, app: Any, *, host: str, port: int, log_level: str, proxy_headers: bool
+        ) -> None:
+            del app, port, log_level
+            captured["host"] = host
+            captured["proxy_headers"] = proxy_headers
+
+    class FakeServer:
+        def __init__(self, config: Any) -> None:
+            del config
+
+        async def serve(self) -> None:
+            captured["served"] = True
+
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(Config=FakeConfig, Server=FakeServer)
+    )
+    await mcp_http.serve_streamable_http(create_ccr_mcp_server(), host="", port=8788, path="/mcp")
+
+    assert captured == {"host": "127.0.0.1", "proxy_headers": False, "served": True}
+
+
+def test_invalid_app_token_is_rejected_before_start() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="127.0.0.1", port=8788
+    )
+    with pytest.raises(ConfigurationError):
+        create_streamable_http_app(session_manager, path="/mcp", token="team€2026")
+
+
+def test_invalid_env_token_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.proxy.bind_policy import resolve_mcp_http_token
+
+    monkeypatch.setenv("HEADROOM_MCP_TOKEN", "team€2026")
+    with pytest.raises(ConfigurationError):
+        resolve_mcp_http_token()
+
+
+def test_whitespace_token_falls_back_to_env() -> None:
+    from headroom.proxy.bind_policy import resolve_mcp_http_token
+
+    assert resolve_mcp_http_token("   ", environ={"HEADROOM_MCP_TOKEN": " secret "}) == "secret"
+
+
+async def test_loopback_peer_is_exempt_on_non_loopback_bind() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token=MCP_TOKEN
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp", token=MCP_TOKEN)
+
+    async with session_manager.run():
+        response = await _post_initialize(app, "http://127.0.0.1:8788", {})
+
+    assert response.status_code == 200, response.text
+
+
+async def test_missing_peer_address_is_not_treated_as_loopback() -> None:
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token=MCP_TOKEN
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp", token=MCP_TOKEN)
+
+    async with session_manager.run():
+        response = await _post_initialize(app, "http://127.0.0.1:8788", {}, client=None)
+
+    assert response.status_code == 401
+
+
+async def test_env_token_protects_non_loopback_peer_and_keeps_host_origin_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_MCP_TOKEN", "env-secret")
+    monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788
+    )
+    app = create_streamable_http_app(session_manager, path="/mcp")
+    remote = ("10.0.0.5", 4321)
+
+    async with session_manager.run():
+        missing = await _post_initialize(app, "http://127.0.0.1:8788", {}, client=remote)
+        accepted = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": "Bearer env-secret"},
+            client=remote,
+        )
+        foreign_origin = await _post_initialize(
+            app,
+            "http://127.0.0.1:8788",
+            {"Authorization": "Bearer env-secret", "Origin": "https://page.example"},
+            client=remote,
+        )
+
+    assert missing.status_code == 401
+    assert accepted.status_code == 200, accepted.text
+    assert foreign_origin.status_code == 403

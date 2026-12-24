@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 from typing import Any
@@ -9,9 +10,18 @@ from typing import Any
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from headroom.log_safety import safe_id
+from headroom.proxy.bind_policy import (
+    effective_mcp_http_host,
+    enforce_mcp_http_bind_policy,
+    resolve_mcp_http_token,
+    validate_mcp_http_token,
+)
 from headroom.proxy.loopback_guard import is_loopback_host
 
 logger = logging.getLogger(__name__)
@@ -30,6 +40,64 @@ def _normalize_path(path: str) -> str:
     if normalized != "/":
         normalized = normalized.rstrip("/")
     return normalized
+
+
+def _bearer_token(scope: Scope) -> str | None:
+    """Return the ``Authorization: Bearer <token>`` credential from raw ASGI headers."""
+    for name, value in scope.get("headers") or ():
+        if name.lower() != b"authorization":
+            continue
+        auth = value.decode("latin-1")
+        if not auth.lower().startswith("bearer "):
+            return None
+        return auth[7:].strip() or None
+    return None
+
+
+class _HTTPAuthMiddleware:
+    """Require the MCP bearer token from non-loopback Streamable HTTP peers.
+
+    Loopback peers are exempt, the same trust boundary the proxy's inbound
+    auth uses (and the SDK's Host/Origin transport check still runs inside
+    this layer for DNS-rebinding protection). A missing ASGI ``client``
+    address is not loopback, so the gate fails closed.
+    """
+
+    def __init__(self, app: Any, *, token: str) -> None:
+        if not token:
+            raise ValueError("MCP HTTP auth middleware requires a token")
+        self.app = app
+        # Pre-encode for constant-time comparison; compare_digest on str raises
+        # TypeError for non-ASCII input, which would turn a 401 into a 500.
+        self.token_bytes = token.encode("utf-8")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        peer = client[0] if client else None
+        if is_loopback_host(peer):
+            await self.app(scope, receive, send)
+            return
+        provided = _bearer_token(scope)
+        if provided is not None and hmac.compare_digest(
+            provided.encode("utf-8", "replace"), self.token_bytes
+        ):
+            await self.app(scope, receive, send)
+            return
+        logger.warning(
+            "event=mcp_http_auth_rejected path=%s client=%s reason=%s",
+            safe_id(scope.get("path")),
+            safe_id(peer) if peer else "-",
+            "missing_token" if provided is None else "bad_token",
+        )
+        response = JSONResponse(
+            {"error": "unauthorized"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+        await response(scope, receive, send)
 
 
 class StreamableHTTPASGIApp:
@@ -82,13 +150,28 @@ def transport_security_settings(host: str, port: int) -> TransportSecuritySettin
 
 
 def create_streamable_http_session_manager(
-    server: Any, *, host: str = "127.0.0.1", port: int = 8788
+    server: Any,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8788,
+    token: str | None = None,
 ) -> StreamableHTTPSessionManager:
-    """Build the SDK session manager for an existing MCP server bound to ``host:port``."""
-    return StreamableHTTPSessionManager(
+    """Build the SDK session manager for an existing MCP server bound to ``host:port``.
+
+    A non-loopback bind with no token (``token`` or ``HEADROOM_MCP_TOKEN``)
+    raises :class:`~headroom.proxy.bind_policy.OpenBindRefused` unless the open
+    bind is acknowledged via ``HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1``. The
+    resolved token is carried to :func:`create_streamable_http_app`, which
+    enables its auth middleware even when the caller passes no ``token`` there.
+    """
+    effective_host = effective_mcp_http_host(host)
+    resolved_token = enforce_mcp_http_bind_policy(effective_host, token)
+    session_manager = StreamableHTTPSessionManager(
         app=server.server,
-        security_settings=transport_security_settings(host, port),
+        security_settings=transport_security_settings(effective_host, port),
     )
+    session_manager._headroom_mcp_token = resolved_token  # type: ignore[attr-defined]
+    return session_manager
 
 
 def create_streamable_http_app(
@@ -96,9 +179,27 @@ def create_streamable_http_app(
     *,
     path: str,
     debug: bool = False,
+    token: str | None = None,
 ) -> Starlette:
-    """Build the Starlette app that exposes the MCP server over HTTP."""
+    """Build the Starlette app that exposes the MCP server over HTTP.
+
+    With ``token`` (or ``HEADROOM_MCP_TOKEN``) set — or a token resolved by
+    :func:`create_streamable_http_session_manager` — non-loopback callers must
+    send ``Authorization: Bearer <token>``; loopback callers are exempt.
+    """
     streamable_http_app = StreamableHTTPASGIApp(session_manager)
+    # An explicit app token wins, then the token the session manager froze at
+    # bind time, then the environment.
+    explicit_token = (token or "").strip()
+    if explicit_token:
+        auth_token: str | None = validate_mcp_http_token(explicit_token)
+    else:
+        auth_token = (
+            getattr(session_manager, "_headroom_mcp_token", None) or resolve_mcp_http_token()
+        )
+    middleware = (
+        [Middleware(_HTTPAuthMiddleware, token=auth_token)] if auth_token is not None else []
+    )
     return Starlette(
         debug=debug,
         routes=[
@@ -108,6 +209,7 @@ def create_streamable_http_app(
                 methods=["GET", "POST", "DELETE", "OPTIONS"],
             )
         ],
+        middleware=middleware,
         lifespan=lambda app: session_manager.run(),
     )
 
@@ -119,17 +221,33 @@ async def serve_streamable_http(
     port: int,
     path: str,
     debug: bool = False,
+    token: str | None = None,
 ) -> None:
     """Serve the MCP server over Streamable HTTP with uvicorn."""
     import uvicorn
 
-    session_manager = create_streamable_http_session_manager(server, host=host, port=port)
+    effective_host = effective_mcp_http_host(host)
+    if not is_loopback_host(effective_host) and resolve_mcp_http_token(token) is not None:
+        logger.warning(
+            "event=mcp_http_plaintext_bearer host=%s — MCP bearer tokens travel over "
+            "plain HTTP when clients connect directly; put a TLS-terminating proxy or "
+            "private network in front, or bind loopback.",
+            effective_host,
+        )
+    session_manager = create_streamable_http_session_manager(
+        server, host=effective_host, port=port, token=token
+    )
     starlette_app = create_streamable_http_app(session_manager, path=path, debug=debug)
     config = uvicorn.Config(
         starlette_app,
-        host=host,
+        host=effective_host,
         port=port,
         log_level="debug" if debug else "warning",
+        # The auth middleware trusts scope["client"]; ProxyHeadersMiddleware
+        # rewrites it from X-Forwarded-For when FORWARDED_ALLOW_IPS is broad,
+        # which would let a remote caller claim loopback and skip the token.
+        # Keep the raw TCP peer, matching the proxy server's own uvicorn config.
+        proxy_headers=False,
     )
     uvicorn_server = uvicorn.Server(config)
     await uvicorn_server.serve()
