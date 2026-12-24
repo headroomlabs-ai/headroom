@@ -232,16 +232,15 @@ class MemoryHandler:
         self.config = config
         self.agent_type = agent_type
         self._backend: LocalBackend | Any = None
+        db_path = Path(os.path.abspath(config.db_path))
         storage_root = (
-            Path(config.storage_root)
-            if config.storage_root
-            else (Path(config.db_path).resolve().parent / "memories")
+            Path(config.storage_root) if config.storage_root else (db_path.parent / "memories")
         )
         self._router = BackendRouter(
             BackendRouterConfig(
                 mode=config.storage_mode,
                 root_dir=storage_root,
-                global_db_path=Path(config.db_path).resolve(),
+                global_db_path=db_path,
             )
         )
         self._initialized = False

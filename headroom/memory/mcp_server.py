@@ -39,6 +39,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
+from headroom.memory.storage_paths import guard_memory_db_path
 
 logger = logging.getLogger("headroom.memory.mcp")
 
@@ -158,6 +159,10 @@ async def _warm_up_backend(backend: LocalBackend, user_id: str) -> None:
 
 def create_memory_server(db_path: str, user_id: str = "default") -> Server:
     """Create an MCP server backed by headroom's local memory."""
+
+    # A project's ``.headroom/memory.db`` is repository-controlled: refuse a
+    # symlinked store or graph DB before any backend or SQLite file is created.
+    db_path = str(guard_memory_db_path(db_path, create_parent=True))
 
     # MCP 2.x takes handlers as constructor callbacks, so the ``Server`` is built
     # at the end of this factory once the handler closures below exist.
@@ -402,6 +407,7 @@ def _memory_mcp_startup_context(
     configured_db: str, cwd: Path, db_flag_present: bool
 ) -> dict[str, str | bool]:
     """Describe the DB path the memory MCP server will try to open."""
+    guard_memory_db_path(configured_db, cwd=cwd)
     configured_path = Path(configured_db).expanduser()
     resolved_path = (
         configured_path if configured_path.is_absolute() else (cwd / configured_path)
@@ -460,6 +466,7 @@ def main() -> None:
         format="%(name)s: %(message)s",
     )
 
+    guarded_db = str(guard_memory_db_path(args.db, create_parent=True))
     startup = _memory_mcp_startup_context(
         configured_db=args.db,
         cwd=Path.cwd(),
@@ -480,7 +487,7 @@ def main() -> None:
         startup["resolution"],
     )
 
-    asyncio.run(_run(args.db, args.user))
+    asyncio.run(_run(guarded_db, args.user))
 
 
 if __name__ == "__main__":

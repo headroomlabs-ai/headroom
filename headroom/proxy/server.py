@@ -70,6 +70,7 @@ except ImportError:
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from headroom import fsutil
 from headroom._version import __version__
 from headroom.agent_savings import DEFAULT_PROFILE, proxy_pipeline_kwargs
 from headroom.cache.compression_feedback import get_compression_feedback
@@ -1794,12 +1795,19 @@ class HeadroomProxy(
             )
         elif config.memory_enabled:
             # Resolve memory DB path: empty → project-scoped default
+            from headroom.memory.storage_paths import guard_memory_db_path
+
             _mem_db_path = config.memory_db_path
             if not _mem_db_path:
-                _mem_dir = Path.cwd() / ".headroom"
-                _mem_dir.mkdir(parents=True, exist_ok=True)
-                _mem_db_path = str(_mem_dir / "memory.db")
-                logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
+                _mem_db_path = str(Path.cwd() / ".headroom" / "memory.db")
+            if fsutil.is_home_path(Path.cwd()) and not config.memory_db_path:
+                # Project mode in $HOME behaves like user-global state.
+                Path(_mem_db_path).parent.mkdir(parents=True, exist_ok=True)
+            else:
+                _mem_db_path = str(
+                    guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
+                )
+            logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
             # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
             # into the typed ``MemoryMode`` enum. Unknown values raise

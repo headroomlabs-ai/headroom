@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from headroom import fsutil
 from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
 
 _MARKER_START = "<!-- headroom:memory:start -->"
@@ -40,8 +41,26 @@ class CodexAdapter(AgentMemoryAdapter):
     def __init__(self, agents_md_path: Path | str | None = None) -> None:
         self._path = Path(agents_md_path) if agents_md_path else Path.cwd() / "AGENTS.md"
 
+    def _project_root(self) -> Path | None:
+        """Project root for this AGENTS.md, or None for home/global state."""
+        root = self._path.parent
+        return None if fsutil.is_home_path(root) else root
+
+    def _is_safe_project_path(self) -> bool:
+        root = self._project_root()
+        if root is None:
+            return True
+        try:
+            fsutil.check_write_path(root)
+            fsutil.check_write_path(self._path, root=root)
+        except OSError:
+            return False
+        return True
+
     async def read_memories(self) -> list[AgentMemory]:
         """Read memories from the headroom section of AGENTS.md."""
+        if not self._is_safe_project_path():
+            return []
         if not self._path.exists():
             return []
 
@@ -80,6 +99,12 @@ class CodexAdapter(AgentMemoryAdapter):
         if not memories:
             return 0
 
+        # AGENTS.md sits in the repository, so a committed symlink must not
+        # redirect synced memory text outside the project.
+        root = self._project_root()
+        if root is not None:
+            fsutil.check_write_path(root)
+            fsutil.check_write_path(self._path, root=root)
         existing_content = self._path.read_text(encoding="utf-8") if self._path.exists() else ""
 
         # Facts already in the managed section — preserve them (dedup by the
@@ -119,14 +144,22 @@ class CodexAdapter(AgentMemoryAdapter):
             else:
                 content = existing_content.rstrip() + "\n\n" + section + "\n"
         else:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            if root is not None:
+                fsutil.makedirs_confined(self._path.parent, root=root)
+            else:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
             content = section + "\n"
 
-        self._path.write_text(content, encoding="utf-8", newline="\n")
+        if root is not None:
+            fsutil.write_text(self._path, content, follow_symlinks=False, root=root)
+        else:
+            fsutil.write_text(self._path, content)
         return added
 
     def fingerprint(self) -> str:
         """Hash of AGENTS.md contents."""
+        if not self._is_safe_project_path():
+            return "error"
         if not self._path.exists():
             return "empty"
         try:

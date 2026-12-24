@@ -7,6 +7,7 @@ injection mechanism for each agent system (CLAUDE.md, .cursorrules, etc.).
 from __future__ import annotations
 
 import html
+import os
 import re
 import subprocess
 from abc import ABC, abstractmethod
@@ -20,6 +21,7 @@ from markdown_it.token import Token
 
 from headroom._subprocess import run
 
+from .. import fsutil
 from ..managed_block import sanitize_block_text
 from ._shared import claude_config_dir
 from .models import (
@@ -759,13 +761,41 @@ def _merge_into_file(file_path: Path, new_recommendations: list[Recommendation])
     return head + section + tail
 
 
+def _project_write_root(path: Path, project_root: Path) -> Path | None:
+    """Return *project_root* when *path* is a project-controlled target.
+
+    Repository-controlled instruction files live inside the project and must
+    neither follow a committed symlink nor resolve outside the project root.
+    User-global targets (``~/.claude/projects/.../MEMORY.md``,
+    ``~/.codex/instructions.md``) and the home directory acting as a project
+    keep the existing dotfile-symlink behavior.
+    """
+    root = Path(os.path.abspath(project_root))
+    if fsutil.is_home_path(root):
+        return None
+    try:
+        Path(os.path.abspath(path)).relative_to(root)
+    except ValueError:
+        return None
+    return project_root
+
+
 def _write_block(
-    result: WriteResult, path: Path, recommendations: list[Recommendation], dry_run: bool
+    result: WriteResult,
+    path: Path,
+    recommendations: list[Recommendation],
+    dry_run: bool,
+    *,
+    root: Path | None = None,
 ) -> bool:
     """Merge *recommendations* into *path*; a block that would be hidden becomes a warning.
 
-    Returns False when *path* was left unchanged for that reason.
+    Returns False when *path* was left unchanged for that reason. When *root* is
+    given, *path* is project-controlled: a symlinked target or parent, or a
+    target escaping *root*, is refused before the file is read or written.
     """
+    if root is not None:
+        path = fsutil.confined_path(path, root=root)
     try:
         content = _merge_into_file(path, recommendations)
     except _HiddenBlockError as error:
@@ -773,8 +803,12 @@ def _write_block(
         return False
     result.add(path, content)
     if not dry_run:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        if root is not None:
+            fsutil.makedirs_confined(path.parent, root=root)
+            fsutil.write_text(path, content, follow_symlinks=False, root=root)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fsutil.write_text(path, content)
     return True
 
 
@@ -849,15 +883,19 @@ def _ensure_git_ignored(target_path: Path, dry_run: bool) -> str | None:
     # anchoring would need the path relative to the repo root, which differs
     # when the project is a subdirectory of a larger repo.
     # git shares info/exclude across linked worktrees via the common dir.
-    exclude = Path(common_dir.stdout.strip() or ".git")
-    exclude = (repo / exclude / "info" / "exclude").resolve()
+    common = Path(common_dir.stdout.strip() or ".git")
+    git_dir = Path(os.path.abspath(common if common.is_absolute() else repo / common))
+    exclude = git_dir / "info" / "exclude"
     try:
-        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude = fsutil.confined_path(exclude, root=git_dir)
+        fsutil.makedirs_confined(exclude.parent, root=git_dir)
         prior = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
         prefix = "" if not prior or prior.endswith("\n") else "\n"
-        exclude.write_text(
+        fsutil.write_text(
+            exclude,
             f"{prior}{prefix}\n# Personal `headroom learn` output, not team-shared\n{name}\n",
-            encoding="utf-8",
+            follow_symlinks=False,
+            root=git_dir,
         )
     except OSError:
         return None  # read-only .git, exotic setup: the write is best-effort
@@ -908,6 +946,17 @@ class ClaudeCodeWriter(ContextWriter):
 
         if context_recs:
             target_path = self._resolve_context_path(project)
+            root = _project_write_root(target_path, project.project_path)
+            if (
+                root is None
+                and self._context_target is not None
+                and not Path(self._context_target).expanduser().is_absolute()
+                and project.project_path != Path.home()
+            ):
+                # A relative --target must stay inside the project root.
+                root = project.project_path
+            if root is not None:
+                target_path = fsutil.confined_path(target_path, root=root)
             # Only ever auto-ignore a file whose name marks it personal: an
             # explicit --target CLAUDE.md is a deliberate opt-in to the shared
             # file, and ~/.claude/CLAUDE.md may sit in a dotfiles repo.
@@ -923,14 +972,20 @@ class ClaudeCodeWriter(ContextWriter):
             migrated = self._legacy_recommendations(project, target_path)
             new_sections = {_one_line(r.section) for r in context_recs}
             carried = [r for r in migrated or [] if _one_line(r.section) not in new_sections]
-            if _write_block(result, target_path, context_recs + carried, dry_run) and (
+            if _write_block(result, target_path, context_recs + carried, dry_run, root=root) and (
                 migrated is not None
             ):
                 self._strip_legacy_block(project, target_path, result, dry_run)
 
         if memory_recs:
             memory_path = self._resolve_memory_path(project)
-            _write_block(result, memory_path, memory_recs, dry_run)
+            _write_block(
+                result,
+                memory_path,
+                memory_recs,
+                dry_run,
+                root=_project_write_root(memory_path, project.project_path),
+            )
 
         return result
 
@@ -960,6 +1015,10 @@ class ClaudeCodeWriter(ContextWriter):
         legacy_path = project.project_path / "CLAUDE.md"
         if self._context_target is not None or project.project_path == Path.home():
             return None
+        try:
+            legacy_path = fsutil.confined_path(legacy_path, root=project.project_path)
+        except OSError:
+            return None
         if target_path == legacy_path or not legacy_path.exists():
             return None
         legacy_text = _read_text_tolerant(legacy_path)
@@ -984,6 +1043,11 @@ class ClaudeCodeWriter(ContextWriter):
         ``dry_run`` (no writes, warning still set).
         """
         legacy_path = project.project_path / "CLAUDE.md"
+        root = project.project_path
+        try:
+            legacy_path = fsutil.confined_path(legacy_path, root=root)
+        except OSError:
+            return
         cleaned = _strip_marker_block(_read_text_tolerant(legacy_path))
         gitignore_hint = f" Ensure {target_path.name} is in your .gitignore so it stays personal."
         if cleaned:
@@ -995,7 +1059,7 @@ class ClaudeCodeWriter(ContextWriter):
                 f"{target_path.name}. Review the diff before committing.{gitignore_hint}"
             )
             if not dry_run:
-                legacy_path.write_text(cleaned, encoding="utf-8", newline="\n")
+                fsutil.write_text(legacy_path, cleaned, follow_symlinks=False, root=root)
         else:
             # CLAUDE.md held nothing but the Headroom block — remove the husk.
             result.warnings.append(
@@ -1033,11 +1097,23 @@ class CodexWriter(ContextWriter):
 
         if context_recs:
             agents_md = project.context_file or (project.project_path / "AGENTS.md")
-            _write_block(result, agents_md, context_recs, dry_run)
+            _write_block(
+                result,
+                agents_md,
+                context_recs,
+                dry_run,
+                root=_project_write_root(agents_md, project.project_path),
+            )
 
         if memory_recs:
             instructions_md = project.memory_file or (project.data_path.parent / "instructions.md")
-            _write_block(result, instructions_md, memory_recs, dry_run)
+            _write_block(
+                result,
+                instructions_md,
+                memory_recs,
+                dry_run,
+                root=_project_write_root(instructions_md, project.project_path),
+            )
 
         return result
 
@@ -1063,7 +1139,13 @@ class GeminiWriter(ContextWriter):
             return result
 
         gemini_md = project.context_file or (project.project_path / "GEMINI.md")
-        _write_block(result, gemini_md, recommendations, dry_run)
+        _write_block(
+            result,
+            gemini_md,
+            recommendations,
+            dry_run,
+            root=_project_write_root(gemini_md, project.project_path),
+        )
 
         return result
 
@@ -1089,6 +1171,12 @@ class GrokWriter(ContextWriter):
             return result
 
         grok_md = project.context_file or (project.project_path / "GROK.md")
-        _write_block(result, grok_md, recommendations, dry_run)
+        _write_block(
+            result,
+            grok_md,
+            recommendations,
+            dry_run,
+            root=_project_write_root(grok_md, project.project_path),
+        )
 
         return result
