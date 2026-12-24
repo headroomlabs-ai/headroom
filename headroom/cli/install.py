@@ -213,8 +213,12 @@ def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool =
             f"Deployment '{manifest.profile}' is still starting; a first start downloads "
             f"models. Waiting up to {_SLOW_START_TIMEOUT_SECONDS // 60} more minutes..."
         )
-        if wait_ready_while_alive(manifest, timeout_seconds=_SLOW_START_TIMEOUT_SECONDS):
-            return
+        try:
+            if wait_ready_while_alive(manifest, timeout_seconds=_SLOW_START_TIMEOUT_SECONDS):
+                return
+        except KeyboardInterrupt:
+            # The rollback in _apply_manifest handles Abort, not KeyboardInterrupt.
+            raise click.Abort("interrupted while waiting for it to become ready") from None
     raise click.ClickException(f"Deployment '{manifest.profile}' did not become ready after start.")
 
 

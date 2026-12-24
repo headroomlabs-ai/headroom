@@ -1006,13 +1006,17 @@ def _slow_start(monkeypatch, *, ready_at: float | None, exits_at: float | None =
     stops: list[str] = []
 
     def alive() -> bool:
-        return not stops and (exits_at is None or clock["now"] < exits_at)
+        return bool(started) and (exits_at is None or clock["now"] < exits_at)
 
     def status(manifest) -> str:
-        return "running" if started and alive() else "stopped"
+        return "running" if alive() else "stopped"
 
     def ready(url: str) -> bool:
-        return bool(started) and alive() and ready_at is not None and clock["now"] >= ready_at
+        return alive() and ready_at is not None and clock["now"] >= ready_at
+
+    def stop(manifest) -> None:
+        stops.append(manifest.profile)
+        started.clear()
 
     started: list[str] = []
     for module in ("headroom.cli.install", "headroom.install.runtime"):
@@ -1024,19 +1028,17 @@ def _slow_start(monkeypatch, *, ready_at: float | None, exits_at: float | None =
         lambda seconds: clock.update(now=clock["now"] + seconds),
     )
     monkeypatch.setattr("headroom.cli.install.start_detached_agent", started.append)
-    monkeypatch.setattr(
-        "headroom.cli.install.stop_runtime", lambda manifest: stops.append(manifest.profile)
-    )
+    monkeypatch.setattr("headroom.cli.install.stop_runtime", stop)
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda manifest, **kwargs: [])
     monkeypatch.setattr("headroom.cli.install.remove_supervisor", lambda manifest: None)
     return clock, stops
 
 
-def _deploy_detached(monkeypatch):
+def _deploy_detached(monkeypatch, *args: str):
     monkeypatch.setattr("headroom.cli.install._detect_nvidia_gpu_names", lambda: [])
     monkeypatch.setattr("headroom.cli.install._command_available", lambda command: False)
     return CliRunner().invoke(
-        main, ["deploy", "--memory", "--providers", "manual", "--scope", "provider"]
+        main, ["deploy", "--memory", "--providers", "manual", "--scope", "provider", *args]
     )
 
 
@@ -1079,6 +1081,26 @@ def test_deploy_stops_waiting_once_the_runtime_exits_or_the_limit_passes(
     assert "Deployment 'default' did not become ready after start." in result.output
     assert clock["now"] == fails_at
     assert load_state_manifest("default") is None
+
+
+def test_ctrl_c_during_the_longer_wait_restores_the_previous_deployment(monkeypatch) -> None:
+    _slow_start(monkeypatch, ready_at=0)
+    assert _deploy_detached(monkeypatch, "--port", "9999").exit_code == 0
+    _slow_start(monkeypatch, ready_at=None)
+
+    def ctrl_c(manifest, timeout_seconds: int) -> bool:
+        _slow_start(monkeypatch, ready_at=0)  # the previous deployment starts normally
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(inst, "wait_ready_while_alive", ctrl_c)
+
+    result = _deploy_detached(monkeypatch, "--port", "8787")
+
+    assert result.exit_code == 1
+    assert "still starting" in result.output
+    assert "Restoring previous deployment 'default'..." in result.output
+    assert "Aborted!" in result.output
+    assert load_state_manifest("default").port == 9999
 
 
 def test_install_start_restarts_wedged_runtime_under_single_lock(monkeypatch) -> None:
