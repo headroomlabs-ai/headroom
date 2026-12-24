@@ -227,6 +227,33 @@ class TestTimeoutOverrides:
 class TestWorkerConfiguration:
     """Test worker process configuration."""
 
+    @pytest.mark.parametrize(
+        ("excluded", "protected", "compressors"),
+        [
+            (None, frozenset(), None),
+            (set(), frozenset(), set()),
+            ({"search"}, frozenset({"read"}), {"json"}),
+        ],
+    )
+    def test_worker_config_round_trips_sets(self, monkeypatch, excluded, protected, compressors):
+        from headroom.proxy import server
+        from headroom.proxy.models import ProxyConfig
+
+        config = ProxyConfig(
+            exclude_tools=excluded,
+            protect_tool_results=protected,
+            compressors=compressors,
+        )
+        payload = json.dumps(server._proxy_config_payload(config))
+        monkeypatch.setenv(server._MULTI_WORKER_CONFIG_ENV, payload)
+        monkeypatch.delenv(server._MULTI_WORKER_SECRETS_ENV, raising=False)
+
+        restored = server._proxy_config_from_env()
+        assert restored.exclude_tools == excluded
+        assert restored.compressors == compressors
+        assert restored.protect_tool_results == protected
+        assert isinstance(restored.protect_tool_results, frozenset)
+
     def test_uvicorn_workers_parameter(self):
         """Test that uvicorn accepts workers parameter."""
         uvicorn = pytest.importorskip("uvicorn")
