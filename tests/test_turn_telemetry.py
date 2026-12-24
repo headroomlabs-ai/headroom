@@ -808,8 +808,8 @@ def test_a_dropped_read_moves_the_conversation_as_a_described_turn_would(
     """A turn the reader drops falls back to the outcome's key and timings.
     It must move the conversation exactly as the same turn described would:
     the same conversation, and its idle clock set to when the provider
-    refreshed the cache (the first event of a stream), not to when the
-    response completed. The third turn then sees the same gap either way."""
+    refreshed the cache (the first event of a stream, the completion of a
+    buffered reply). The third turn then sees the same gap either way."""
     dropped = _three_turns(monkeypatch, path, stream, drop_middle=True)
     S._aggregator = None
     T.reset_conversations()
@@ -820,9 +820,10 @@ def test_a_dropped_read_moves_the_conversation_as_a_described_turn_would(
     second[T.bucket(T.TURN_GAP_EDGES_S, 100.0)] = 1
     assert sum(dropped) == 1, dropped
     assert dropped == [d - s for d, s in zip(described, second)], (dropped, described)
-    if stream:
-        # The provider refreshed the cache at 101, 80 s before the third turn.
-        assert dropped[T.bucket(T.TURN_GAP_EDGES_S, 80.0)] == 1, dropped
+    # A streamed reply's first event dates the refresh: 101, 80 s before the
+    # third turn. A buffered one is dated by its completion at 180.
+    idle = 80.0 if stream else 1.0
+    assert dropped[T.bucket(T.TURN_GAP_EDGES_S, idle)] == 1, dropped
 
 
 def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(beacon):

@@ -413,7 +413,8 @@ class TurnObservation:
 @dataclass(frozen=True)
 class _Refresh:
     """One time the provider processed a request, and so refreshed its cache:
-    the request's arrival plus its time to first byte, not its completion."""
+    the request's arrival plus its time to first byte, or its completion when
+    no first byte was timed."""
 
     at: float
     # What the request was sent with, to tell what the next one changed.
@@ -835,11 +836,13 @@ def _provider_times(now: float, get: Callable[..., Any]) -> tuple[float, float]:
     `now` is when the response completed. The provider looked its cache up
     when the request arrived, and refreshed it when it had processed the
     request, about when the first byte came back: a long stream after that
-    is idle time for the cache.
+    is idle time for the cache. A buffered reply has no measured first byte
+    (`ttfb_ms` is 0): its completion is the nearest time known.
     """
     took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
-    waited = min(max(float(get("ttfb_ms", 0.0) or 0.0), 0.0) / 1000.0, took)
-    return now - took, now - took + waited
+    first_byte = float(get("ttfb_ms", 0.0) or 0.0) / 1000.0
+    arrived = now - took
+    return arrived, arrived + first_byte if 0.0 < first_byte < took else now
 
 
 def _no_timings(name: str, default: Any = None) -> Any:
