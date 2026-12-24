@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar
@@ -153,43 +153,50 @@ def resolve_litellm_model(model: str) -> str:
 _catalog_index: tuple[dict[str, Any], int, dict[str, str]] | None = None
 
 
-def publish_price_table(table: dict[str, Any]) -> None:
-    """Make ``table`` LiteLLM's price table, with Headroom's index of it built first.
+def publish_price_table(catalog: dict[str, Any]) -> None:
+    """Install ``catalog`` as LiteLLM's price table, and publish Headroom's index of it.
 
-    ``table`` must not be changed afterwards: readers may be iterating it. The
-    generation advances after the table is bound, then LiteLLM's caches of the
-    old one are dropped. The publication counts as a lookup of the old
+    ``catalog`` is a document as LiteLLM publishes it (``alias_of`` rows
+    included) and goes in through LiteLLM's own install. That makes a model and
+    its aliases one row and writes every ``register_model`` call (Headroom's
+    DeepSeek rows, an operator's negotiated prices) back on top, so a
+    registered price covers the aliases too. Raises ``ValueError`` when LiteLLM
+    has no such install or refuses the catalog; the current table then stands.
+
+    The generation advances after the table is bound, then LiteLLM's caches of
+    the old one are dropped. The publication counts as a lookup of the old
     generation until it returns, so nothing is memoised under the new one while
     LiteLLM's caches may still hold old rows (see
     :func:`~headroom.price_table_generation.stale_lookups_in_flight`); a lookup
     of the old table that stores rows after the drop is itself still in flight,
     and drops them on its way out (:func:`call_litellm`). A caller with more
     caches to clear after this holds :func:`tracked_lookup` across them too.
-
-    On litellm >= 1.113 the table goes in through litellm's own reload path
-    (``adopt_model_cost_map``), which writes every ``register_model`` call
-    (Headroom's DeepSeek rows and an operator's own prices) back on top, exactly
-    as litellm's background reload does. Older litellm has no such record, so
-    the table is bound directly.
     """
     global _catalog_index
+    install = litellm_catalog_install()
+    if install is None:
+        raise ValueError("this litellm cannot install a price catalog and keep registered prices")
+    document = json.dumps(catalog).encode()
     with tracked_lookup():
-        adopt = _litellm_adopt_model_cost_map()
-        if adopt is not None:
-            adopt(table)
-        else:
-            litellm.model_cost = table
+        refused = getattr(install(document), "reason", None)
+        if refused is not None:
+            raise ValueError(f"litellm refused the price catalog: {refused}")
         table = litellm.model_cost
         _catalog_index = (table, len(table), {key.lower(): key for key in table})
         advance_price_table_generation()
         invalidate_litellm_lookup_caches()
 
 
-def _litellm_adopt_model_cost_map() -> Callable[[dict[str, Any]], Any] | None:
-    """litellm's reload entry point (>= 1.113), or None on a release without one."""
+def litellm_catalog_install() -> Callable[[bytes], Any] | None:
+    """LiteLLM's ``install_model_cost_map``, or None on a release without one.
+
+    Every LiteLLM Headroom's requirement allows (>= 1.114.2) has it. An older
+    one forced in past the requirement keeps no record of registered prices, so
+    a refresh there would replace them.
+    """
     core = getattr(litellm, "litellm_core_utils", None)
-    adopt = getattr(getattr(core, "get_model_cost_map", None), "adopt_model_cost_map", None)
-    return adopt if callable(adopt) else None
+    install = getattr(getattr(core, "get_model_cost_map", None), "install_model_cost_map", None)
+    return install if callable(install) else None
 
 
 def invalidate_litellm_lookup_caches() -> None:
@@ -273,7 +280,8 @@ def _resolve_litellm_model_uncached(model: str) -> str:
 
 #: Bare names Claude Code sends that LiteLLM lists only under a provider prefix.
 _PREFIXED_SOURCES = {"MiniMax-M3": "minimax/MiniMax-M3"}
-#: The bare rows :func:`_register_minimax_pricing` made from their prefixed row.
+#: The bare rows :func:`_register_minimax_pricing` made from their prefixed row,
+#: until a refreshed table lists the bare name itself.
 _mirrored_bare_rows: set[str] = set()
 
 
@@ -316,7 +324,7 @@ def _register_minimax_pricing() -> None:
     Pricing mirrors the upstream DB (input $0.60/M, output $2.40/M,
     cache read $0.12/M as of 2026-06). Each bare row made here is recorded,
     so a price refresh keeps it in step with its prefixed row
-    (:func:`mirrored_rows`).
+    (:func:`mirrored_aliases`) until LiteLLM lists the bare name itself.
     """
     if not LITELLM_AVAILABLE:
         return
@@ -330,17 +338,18 @@ def _register_minimax_pricing() -> None:
             _mirrored_bare_rows.add(bare)
 
 
-def mirrored_rows(model_cost: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Copies of ``model_cost``'s prefixed rows for the bare rows Headroom made.
-
-    A bare row that LiteLLM's table supplied itself was never made by Headroom
-    and is not mirrored, so its own rates stand.
-    """
+def mirrored_aliases(catalog: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """``alias_of`` rows tying the bare rows Headroom made to their prefixed rows in ``catalog``."""
     return {
-        bare: dict(model_cost[source])
+        bare: {"alias_of": source}
         for bare in _mirrored_bare_rows
-        if (source := _PREFIXED_SOURCES[bare]) in model_cost
+        if (source := _PREFIXED_SOURCES[bare]) in catalog
     }
+
+
+def release_mirrored_rows(supplied: Iterable[str]) -> None:
+    """Stop mirroring the bare names LiteLLM's table now ``supplied`` itself."""
+    _mirrored_bare_rows.difference_update(supplied)
 
 
 _register_minimax_pricing()
@@ -618,21 +627,11 @@ def _inject_deepseek_pricing() -> None:
     """
     if not LITELLM_AVAILABLE:
         return
-    # Our fields only, so LiteLLM's replay after a reload keeps upstream metadata.
-    _register_litellm_rows(deepseek_rows({}))
-
-
-def deepseek_rows(model_cost: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Headroom's DeepSeek rows, each merged over what ``model_cost`` holds for it.
-
-    Also used by :mod:`headroom.pricing.live_prices`, so a refreshed upstream
-    table cannot put the peak rate back.
-    """
     rows: dict[str, dict[str, Any]] = {}
     for model_name, pricing in _DEEPSEEK_V4_PRICING.items():
-        for key in (model_name, f"deepseek/{model_name}"):
-            rows[key] = {**model_cost.get(key, {}), **pricing}
-    return rows
+        rows[model_name] = dict(pricing)
+        rows[f"deepseek/{model_name}"] = dict(pricing)
+    _register_litellm_rows(rows)
 
 
 _inject_deepseek_pricing()

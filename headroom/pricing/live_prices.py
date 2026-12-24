@@ -16,7 +16,8 @@ during import, so its first refresh changes nothing.
 
 Off unless ``HEADROOM_PRICE_REFRESH`` is ``1``, ``true``, ``on`` or ``yes``, so
 an existing deployment prices exactly as before until its operator opts in.
-``HEADROOM_OFFLINE`` and a missing litellm always disable it.
+``HEADROOM_OFFLINE``, a missing litellm and one older than Headroom's requirement
+always disable it.
 """
 
 from __future__ import annotations
@@ -46,16 +47,24 @@ _MIN_MODELS = 1000
 
 def is_price_refresh_enabled() -> bool:
     from headroom.offline import is_offline
-    from headroom.pricing.litellm_pricing import LITELLM_AVAILABLE
+    from headroom.pricing.litellm_pricing import LITELLM_AVAILABLE, litellm_catalog_install
 
     if is_offline() or not LITELLM_AVAILABLE:
         return False
-    return os.environ.get("HEADROOM_PRICE_REFRESH", "").strip().lower() in {
+    if os.environ.get("HEADROOM_PRICE_REFRESH", "").strip().lower() not in {
         "1",
         "on",
         "true",
         "yes",
-    }
+    }:
+        return False
+    if litellm_catalog_install() is None:
+        logger.warning(
+            "event=price_table_refresh_unsupported; HEADROOM_PRICE_REFRESH is set, but this "
+            "litellm would lose prices set with register_model. Install litellm >= 1.114.2."
+        )
+        return False
+    return True
 
 
 def fetch_litellm_prices(timeout: float = _FETCH_TIMEOUT_SECONDS) -> dict[str, Any]:
@@ -99,80 +108,47 @@ def _clear_price_caches() -> None:
     _resolve_litellm_model.cache_clear()
 
 
-#: Longest ``alias_of`` chain followed; deeper (or cyclic) aliases are dropped.
-_MAX_ALIAS_DEPTH = 4
-
-
-def _resolve_aliases(models: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Rows with each ``alias_of`` row replaced by its target's prices.
-
-    Current tables publish aliases such as ``bedrock/claude-opus-latest`` as a
-    row holding only ``alias_of``; older litellm releases cannot follow it, so
-    the row would carry no price. An alias whose target is missing is left out,
-    keeping whatever the bundled table had for that name.
-    """
-    resolved: dict[str, dict[str, Any]] = {}
-    for key, row in models.items():
-        target, depth = row, 0
-        while "alias_of" in target and depth < _MAX_ALIAS_DEPTH:
-            nxt = models.get(target["alias_of"])
-            if not isinstance(nxt, dict):
-                break
-            target, depth = nxt, depth + 1
-        if "alias_of" in target:
-            continue
-        own = {k: v for k, v in row.items() if k != "alias_of"}
-        resolved[key] = {**target, **own} if target is not row else dict(row)
-    return resolved
-
-
 def merge_litellm_prices(models: dict[str, Any]) -> int:
-    """Merge ``models`` into LiteLLM's table and drop stale caches.
+    """Merge ``models``, a catalog as LiteLLM publishes it, into LiteLLM's table.
 
     Each fetched row replaces the current one whole, so a rate upstream has
-    retired (a dropped long-context tier) goes with it. Alias rows are resolved
-    to their target's prices, after Headroom's own rows (DeepSeek off-peak
-    rates) are laid on, so aliases inherit those too. Returns how many rows
-    changed.
+    retired (a dropped long-context tier) goes with it; a model upstream no
+    longer lists keeps its current row. Aliases and registered prices are
+    LiteLLM's own to apply (:func:`~headroom.pricing.litellm_pricing.publish_price_table`).
+    Returns how many rows changed. Raises ``ValueError`` if LiteLLM refuses the
+    catalog.
 
-    The live table is never changed in place. A request thread may be
-    iterating it (litellm rebuilds its lowercase name index that way), and
-    growing the dict, even in one ``dict.update``, fails that iteration, so
-    the model reads as unmapped. The merged table is built aside and bound to
-    ``litellm.model_cost`` in one assignment; a reader already holding the old
-    table finishes on it. Headroom's own lookups match names against an index
-    published with the table (:func:`~headroom.pricing.litellm_pricing.catalog_key`),
-    so a stale copy of LiteLLM's lowercase index, which a lookup overlapping
-    the swap can leave behind, never hides a refreshed model from them.
+    The live table is never grown in place. A request thread may be iterating
+    it (litellm rebuilds its lowercase name index that way), and growing the
+    dict, even in one ``dict.update``, fails that iteration, so the model reads
+    as unmapped. A reader already holding the old table finishes on it.
+    Headroom's own lookups match names against an index published with the
+    table (:func:`~headroom.pricing.litellm_pricing.catalog_key`), so a stale
+    copy of LiteLLM's lowercase index, which a lookup overlapping the swap can
+    leave behind, never hides a refreshed model from them.
     """
     from headroom.pricing.litellm_pricing import (
-        deepseek_rows,
         invalidate_litellm_lookup_caches,
         litellm,
-        mirrored_rows,
+        mirrored_aliases,
         publish_price_table,
+        release_mirrored_rows,
     )
 
     if litellm is None:
         return 0
     current = litellm.model_cost
-    # Headroom's rows go on before aliases resolve, so an alias such as
-    # deepseek/deepseek-flash-latest takes the off-peak rate of its target,
-    # and again after, for any of them the fetched table does not list.
-    ours = {key: row for key, row in deepseek_rows(models).items() if key in models}
-    rows = _resolve_aliases({**models, **ours})
-    rows.update(deepseek_rows({**current, **rows}))
-    # A bare row Headroom copied from a prefixed one follows that row, unless
-    # the fetched table now lists the bare name itself.
-    rows.update({k: v for k, v in mirrored_rows(rows).items() if k not in models})
-    changed = {key: row for key, row in rows.items() if current.get(key) != row}
-    if not changed:
-        return 0
+    catalog = {**current, **models}
+    # A bare row Headroom copied from a prefixed one follows that row, until
+    # the fetched table lists the bare name itself.
+    catalog.update({k: v for k, v in mirrored_aliases(catalog).items() if k not in models})
     # Counted as an old-generation lookup until every cache below is cleared,
     # so no rate read in between is memoised under the new generation.
     with tracked_lookup():
         try:
-            publish_price_table({**current, **changed})
+            publish_price_table(catalog)
+            release_mirrored_rows(models)
+            changed = {k: v for k, v in litellm.model_cost.items() if current.get(k) != v}
             # litellm infers a bare model's provider from per-provider name sets
             # built at import, and caches a lowercase index of the keys; new
             # models need both, or `cost_per_token` cannot place them.
