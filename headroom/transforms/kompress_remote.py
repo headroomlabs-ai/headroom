@@ -23,12 +23,18 @@ the operator's own infrastructure expects, including none at all:
     HEADROOM_KOMPRESS_ENDPOINT          https://ml.internal.acme.com
     HEADROOM_KOMPRESS_ENDPOINT_PATH     /compress   (default; set empty to use
                                         the endpoint URL verbatim)
+    HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH  optional, e.g. /compress_batch
     HEADROOM_KOMPRESS_ENDPOINT_TOKEN    optional; sent as `Authorization: Bearer`
     HEADROOM_KOMPRESS_ENDPOINT_HEADERS  optional; `k=v,k2=v2`, applied last so it
                                         can replace the Authorization header for
                                         stacks that want `x-api-key` or similar
 
-Both new knobs default to today's behaviour: with only
+Set the batch path only on servers supporting POST {"contents": [str, ...],
+"target_ratio": float | null} -> {"results": [single_response, ...]} in input
+order. Parallel router misses within one request share a POST per ratio and
+worker wave. Inline calls and singletons retain the single-item contract.
+
+These knobs default to today's behaviour: with only
 ``HEADROOM_KOMPRESS_ENDPOINT`` set, the request is byte-identical to before —
 ``POST <endpoint>/compress`` with an optional Bearer token. Existing Modal
 deployments need no change.
@@ -58,7 +64,10 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -67,7 +76,7 @@ from .kompress_compressor import (
     KompressConfig,
     KompressResult,
     ccr_retrieval_marker,
-    payload_tokens,
+    payload_token_counts,
     store_kompress_in_ccr,
 )
 
@@ -123,6 +132,150 @@ _MIN_REMOTE_BUDGET_SECONDS = 0.05
 _CAPPED_CALL_WORKERS = 16
 
 
+@dataclass
+class _Group:
+    contents: list[str] = field(default_factory=list)
+    ready: threading.Event = field(default_factory=threading.Event)
+    results: concurrent.futures.Future[list[Any]] = field(default_factory=concurrent.futures.Future)
+    deadline: float | None = None
+
+
+class RemoteKompressBatch:
+    """One router apply's parallel workers. Only admitted calls rendezvous here."""
+
+    def __init__(
+        self,
+        workers: int,
+        tasks: int,
+        budget_left: Callable[[], float | None] | None = None,
+    ) -> None:
+        # The request's ML budget left after the time billed so far. Read under
+        # the lock, with stop_timer billing under it too, so a call that ends
+        # between a caller's budget snapshot and its submit still shortens it.
+        self._budget_left = budget_left
+        self._remaining = tasks
+        self._workers = min(workers, 1024)
+        self._lock = threading.Lock()
+        self._pending: dict[tuple[RemoteKompressCompressor, float | None], _Group] = {}
+        # ONNX servers can shed overlapping calls even when the client has spare workers.
+        self._inference = threading.Lock()
+        self._active = 0
+        self._unbilled_since = 0.0
+        # Seconds and tokens of the current busy period (calls overlapping in time).
+        self._busy_seconds = 0.0
+        self._busy_tokens = 0
+
+    def start_timer(self, tokens: int) -> None:
+        with self._lock:
+            if not self._active:
+                self._unbilled_since = time.monotonic()
+                self._busy_seconds = 0.0
+                self._busy_tokens = 0
+            self._active += 1
+            self._busy_tokens += max(0, tokens)
+
+    def stop_timer(
+        self, charge: Callable[[float, float], None] | None = None
+    ) -> tuple[float, float]:
+        """Charge the union of active intervals, excluding gaps between waves.
+
+        Returns ``(elapsed, seconds_per_token)``. The rate divides the busy
+        period's wall time by the tokens of every call in it, so four blocks
+        finishing together in one POST project the next block at their
+        combined throughput, not as if one block took the whole interval.
+        *charge* bills both to the caller's budget inside the lock, in the same
+        step that moves the unbilled interval's start.
+        """
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._unbilled_since
+            self._unbilled_since = now
+            self._active -= 1
+            self._busy_seconds += elapsed
+            rate = self._busy_seconds / self._busy_tokens if self._busy_tokens else 0.0
+            if charge is not None:
+                charge(elapsed, rate)
+            return elapsed, rate
+
+    def task_done(self) -> None:
+        """Release a partial wave once no more workers could join it."""
+        with self._lock:
+            self._remaining -= 1
+            if sum(len(g.contents) for g in self._pending.values()) >= self._remaining:
+                for group in self._pending.values():
+                    group.ready.set()
+
+    def submit(
+        self, client: RemoteKompressCompressor, content: str, ratio: float | None, cap: float | None
+    ) -> Any:
+        key = (client, ratio)
+        with self._lock:
+            # *cap* is what the router saw left after the time billed so far.
+            # Billing stops at the start of the current busy period's unbilled
+            # interval, so the budget ends cap after that, not after now.
+            start = self._unbilled_since if self._active else time.monotonic()
+            left = self._budget_left() if self._budget_left is not None else None
+            if left is not None:
+                # A call billed since the caller's snapshot has drawn *cap* down.
+                cap = left if cap is None else min(cap, left)
+            deadline = None if cap is None else start + cap
+            group = self._pending.setdefault(key, _Group())
+            index = len(group.contents)
+            group.contents.append(content)
+            if deadline is not None and (group.deadline is None or deadline < group.deadline):
+                group.deadline = deadline
+            if len(group.contents) >= min(self._workers, self._remaining):
+                del self._pending[key]
+                group.ready.set()
+
+        if index == 0:
+            # Other workers may take a lossless route or skip ML entirely.
+            # Never block the pool waiting for them, or submit nested pool work.
+            if cap is None or cap > _MIN_REMOTE_BUDGET_SECONDS + 0.005:
+                group.ready.wait(0.005)
+            with self._lock:
+                if self._pending.get(key) is group:
+                    del self._pending[key]
+            try:
+                group.results.set_result(self._send(client, group, ratio))
+            except BaseException as exc:
+                # OfflineEgressBlocked inherits BaseException. Wake every waiter
+                # via Future.result() and propagate directly on the leader.
+                group.results.set_exception(exc)
+                raise
+        left = None if deadline is None else max(0.0, deadline - time.monotonic())
+        return group.results.result(timeout=left)[index]
+
+    def _send(
+        self, client: RemoteKompressCompressor, group: _Group, ratio: float | None
+    ) -> list[Any]:
+        deadline = group.deadline
+        wait = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._inference.acquire(timeout=wait):
+            raise TimeoutError("remote Kompress budget exhausted waiting for previous batch")
+        try:
+            multi = len(group.contents) > 1
+            payload: dict[str, Any] = {"target_ratio": ratio}
+            if multi:
+                payload["contents"] = group.contents
+            else:
+                payload["content"] = group.contents[0]
+            guard_egress("remote Kompress inference", client._target(payload))
+            if deadline is None:
+                data = client._post(payload)
+            else:
+                left = deadline - time.monotonic()
+                if left <= _MIN_REMOTE_BUDGET_SECONDS:
+                    raise TimeoutError("remote Kompress budget exhausted assembling batch")
+                data = client._post_within(payload, left)
+            results = data["results"] if multi else [data]
+            if not isinstance(results, list) or len(results) != len(group.contents):
+                raise ValueError("remote Kompress batch response length mismatch")
+            return results
+        finally:
+            self._inference.release()
+
+
 class RemoteKompressCompressor:
     """Drop-in for KompressCompressor that POSTs to a hosted ``/compress`` endpoint.
 
@@ -147,6 +300,7 @@ class RemoteKompressCompressor:
         path: str | None = DEFAULT_ENDPOINT_PATH,
         headers: dict[str, str] | None = None,
         transport: httpx.BaseTransport | None = None,
+        batch_path: str | None = None,
     ) -> None:
         self.config = config or KompressConfig()
         # Default keeps the pre-existing behaviour exactly: <endpoint>/compress.
@@ -159,6 +313,15 @@ class RemoteKompressCompressor:
             self._url = endpoint.rstrip("/") + suffix
         else:
             self._url = endpoint
+        # An empty single-item path means endpoint names the prediction
+        # route itself. Resolve the batch route from that origin, excluding
+        # prediction-specific query parameters. Never accept a new authority.
+        self._batch_url: str | None = None
+        if batch_path:
+            parts = urlsplit(endpoint)
+            prefix = parts.path.rstrip("/") if path else ""
+            route = prefix + "/" + batch_path.lstrip("/")
+            self._batch_url = urlunsplit((parts.scheme, parts.netloc, route, "", ""))
         self._headers = {"content-type": "application/json"}
         if token:
             self._headers["authorization"] = f"Bearer {token}"
@@ -228,6 +391,7 @@ class RemoteKompressCompressor:
         ccr_original: str | None = None,
         record_toin: bool = True,
         _time_budget_cap_seconds: float | None = None,
+        _batch: RemoteKompressBatch | None = None,
     ) -> KompressResult:
         """Compress via the remote endpoint.
 
@@ -289,7 +453,9 @@ class RemoteKompressCompressor:
             return self._passthrough(content, n_words)
 
         try:
-            if _time_budget_cap_seconds is None:
+            if _batch is not None and self._batch_url:
+                data = _batch.submit(self, content, target_ratio, _time_budget_cap_seconds)
+            elif _time_budget_cap_seconds is None:
                 data = self._post(payload)
             else:
                 data = self._post_within(payload, _time_budget_cap_seconds)
@@ -341,8 +507,7 @@ class RemoteKompressCompressor:
                 )
                 # Whole original against whole marked candidate, one unit,
                 # and the accounting reports that measurement.
-                original_tokens = payload_tokens(content)
-                compressed_tokens = payload_tokens(marked)
+                original_tokens, compressed_tokens = payload_token_counts(content, marked)
                 if compressed_tokens >= original_tokens:
                     return self._passthrough(content, n_words)
                 result.cache_key = cache_key
@@ -352,14 +517,21 @@ class RemoteKompressCompressor:
                 result.compression_ratio = (
                     compressed_tokens / original_tokens if original_tokens else 1.0
                 )
+            else:  # the store refused it: no marker, so nothing may be cut
+                return self._passthrough(content, n_words)
 
         return result
+
+    def _target(self, payload: dict[str, Any]) -> str:
+        return self._batch_url if self._batch_url and "contents" in payload else self._url
 
     def _post(self, payload: dict[str, Any], timeout: float | None = None) -> Any:
         # No ``timeout`` kwarg on the default path: the client's own (20s)
         # applies, and the call is exactly what it was before the cap existed.
         extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
-        resp = self._client.post(self._url, headers=self._headers, json=payload, **extra)
+        resp = self._client.post(
+            self._target(payload), headers=self._headers, json=payload, **extra
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -415,7 +587,7 @@ class RemoteKompressCompressor:
                 raise TimeoutError("request ML budget spent before the request started")
             with self._client.stream(
                 "POST",
-                self._url,
+                self._target(payload),
                 headers=self._headers,
                 json=payload,
                 timeout=min(left, self._timeout),

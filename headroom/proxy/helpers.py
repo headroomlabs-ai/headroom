@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -127,6 +128,18 @@ logger = logging.getLogger("headroom.proxy")
 
 _CODEX_WIRE_DEBUG_ENV = "HEADROOM_CODEX_WIRE_DEBUG"
 _CODEX_WIRE_DEBUG_DIR_ENV = "HEADROOM_CODEX_WIRE_DEBUG_DIR"
+
+
+GATEWAY_KOMPRESS_ENV = "HEADROOM_GATEWAY_KOMPRESS"
+
+
+def gateway_kompress_setting() -> bool | None:
+    """``HEADROOM_GATEWAY_KOMPRESS`` as on (True), off (False) or unset (None)."""
+
+    raw = os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
 
 
 def codex_wire_debug_enabled() -> bool:
@@ -312,6 +325,53 @@ def extract_tags(headers: Any) -> dict[str, str]:
         for k, v in headers.items()
         if k.lower().startswith("x-headroom-") and not is_credential_header(k)
     }
+
+
+MODEL_CONTEXT_HEADER = "x-headroom-model-context"
+
+# Bounds for a client-declared input budget. Below the floor a typo would make
+# every request look many times over budget and compress it as hard as
+# possible; above the ceiling the value is not a real model window.
+_MIN_CLIENT_CONTEXT_LIMIT = 1024
+_MAX_CLIENT_CONTEXT_LIMIT = 100_000_000
+
+
+def client_context_limit(headers: Any) -> int | None:
+    """Return the input budget the client declared for this request's model, or None.
+
+    Gateway aliases such as OpenCode's ``*-free`` models are unknown to the
+    built-in tables and to LiteLLM, which can also answer wrongly for them, so
+    the proxy would fall back to a 128K default for a 1M window. The client
+    already knows the window: the OpenCode plugin sends it as
+    ``x-headroom-model-context``. A value that is not a plain decimal integer
+    inside the bounds above is ignored, and the registry lookup is used.
+    """
+    if headers is None:
+        return None
+    raw = headers.get(MODEL_CONTEXT_HEADER)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value.isascii() or not value.isdigit():
+        return None
+    # Bound the length before int(): Python refuses to convert a decimal
+    # string past its digit limit (4,300 by default) and the ValueError would
+    # fail the request instead of ignoring the header.
+    significant = value.lstrip("0")
+    if len(significant) > len(str(_MAX_CLIENT_CONTEXT_LIMIT)):
+        return None
+    limit = int(significant or "0")
+    if not _MIN_CLIENT_CONTEXT_LIMIT <= limit <= _MAX_CLIENT_CONTEXT_LIMIT:
+        return None
+    return limit
+
+
+def resolve_context_limit(provider: Any, model: str, headers: Any) -> int:
+    """The model's input budget: the client-declared one when valid, else the provider's."""
+    declared = client_context_limit(headers)
+    if declared is not None:
+        return declared
+    return int(provider.get_context_limit(model))
 
 
 def refuse_if_over_budget(cost_tracker: Any) -> None:
@@ -1452,6 +1512,17 @@ def get_body_too_large_status() -> int:
     )
 
 
+def upstream_text_for_log(text: str) -> str:
+    """Upstream error text for a log line, or only its size when it may not be logged.
+
+    Below ``HEADROOM_STATE=full`` an upstream error body can echo request
+    content, so logs carry its length instead (see ``paths.logs_content``).
+    """
+    from headroom.paths import logs_content
+
+    return text if logs_content() else f"<{len(text)} chars withheld>"
+
+
 def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
     """Decode bytes to a string for **log/diagnostic display only**.
 
@@ -2215,8 +2286,8 @@ def _strip_internal_headers(headers: dict[str, str]) -> dict[str, str]:
     """
     mode = get_strip_internal_headers_mode()
     if mode == "disabled":
-        # Always return a copy so callers can mutate without surprise.
-        return dict(headers)
+        # A copy without the Headroom credentials (NEVER_FORWARDED_HEADERS).
+        return strip_internal_headers(headers, mode=mode)
     from headroom.proxy.tenant_key import (
         DEFAULT_TENANT_KEY_HEADER,
         TENANT_KEY_HEADER_ENV_VAR,
@@ -2272,6 +2343,51 @@ def merge_extra_headers(
     merged = {k: v for k, v in headers.items() if k.lower() not in lowered}
     merged.update(extra)
     return merged
+
+
+@functools.cache
+def _warn_openai_api_key_unset_once() -> None:
+    logger.warning(
+        "OpenAI request has no Authorization or api-key header and OPENAI_API_KEY is "
+        "not set; the upstream will likely reject it with 401. Send a key from the "
+        "client or set OPENAI_API_KEY in the proxy environment."
+    )
+
+
+def apply_openai_api_key_fallback(
+    headers: dict[str, str],
+    *,
+    upstream_url: str | None,
+    config: Any = None,
+    request_id: str | None = None,
+) -> dict[str, str]:
+    """Add the process OpenAI key only for a configured HTTPS OpenAI upstream.
+
+    The WebSocket OpenAI handshake has always used ``OPENAI_API_KEY`` as a
+    fallback. Keep the HTTP behavior aligned, but only send the process key to
+    the configured OpenAI target. A request-controlled custom base URL must not
+    redirect that credential to another provider or a plaintext HTTP endpoint.
+    """
+    if any(key.lower() in {"authorization", "api-key"} for key in headers):
+        return headers
+
+    from headroom.proxy.upstream_trust import is_trusted_openai_upstream
+
+    if not is_trusted_openai_upstream(upstream_url, config):
+        return headers
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        _warn_openai_api_key_unset_once()
+        return headers
+
+    authenticated = dict(headers)
+    authenticated["Authorization"] = f"Bearer {api_key}"
+    logger.debug(
+        "[%s] applied OPENAI_API_KEY fallback for trusted HTTP upstream",
+        request_id or "",
+    )
+    return authenticated
 
 
 def log_outbound_headers(
@@ -4465,6 +4581,30 @@ def _tool_search_reference_names(content: Any) -> list[str]:
             name = _tool_entry_name(entry)
             if name:
                 names.append(name)
+    return names
+
+
+def referenced_tool_names(messages: Any) -> set[str]:
+    """Return the tool names a ``tool_reference`` anywhere in ``messages`` loads.
+
+    A deferred (``defer_loading``) tool is billed only once a reference to it
+    is in the history. Both carriers count: Anthropic's server-side
+    ``tool_search_tool_result`` block and a client-side search's plain
+    ``tool_result`` (VS Code Copilot Chat). Never raises on odd shapes.
+    """
+    names: set[str] = set()
+    if not isinstance(messages, list):
+        return names
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in (
+                _TOOL_SEARCH_RESULT_TYPE,
+                "tool_result",
+            ):
+                names.update(_tool_search_reference_names(block.get("content")))
     return names
 
 
