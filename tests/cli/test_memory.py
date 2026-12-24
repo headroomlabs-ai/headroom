@@ -151,6 +151,75 @@ def _seed_old_prefix_memories(db_path: str, fillers: int) -> SQLiteMemoryStore:
     return store
 
 
+class TestMissingDatabaseFolder:
+    """Headroom's folder does not exist until something creates it."""
+
+    @pytest.fixture
+    def fresh_home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """Point the default database at a home directory without ``.headroom``."""
+        monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        # Its background thread creates the folder too, once the network answers.
+        monkeypatch.setenv("HEADROOM_UPDATE_CHECK", "off")
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("args", "output"),
+        [
+            (["list"], "No memories found."),
+            (["stats"], "Total Memories"),
+            (["export"], "[]"),
+            (["prune", "--older-than", "30d", "--force"], "No memories match"),
+            (["purge", "--confirm"], "No memories to delete."),
+            (["reindex"], "Re-indexed 0/0"),
+        ],
+    )
+    def test_default_folder_is_created(
+        self, runner: CliRunner, fresh_home: Path, args: list[str], output: str
+    ) -> None:
+        result = runner.invoke(main, ["memory", *args])
+
+        assert result.exit_code == 0, result.output
+        assert output in result.output
+        assert (fresh_home / ".headroom" / "memory.db").is_file()
+
+    def test_import_restores_backup_on_a_new_machine(
+        self, runner: CliRunner, fresh_home: Path, populated_db: str
+    ) -> None:
+        backup = str(fresh_home / "backup.json")
+        runner.invoke(main, ["memory", "export", "--db-path", populated_db, "--output", backup])
+
+        result = runner.invoke(main, ["memory", "import", backup, "--force"])
+        listed = runner.invoke(main, ["memory", "list"])
+
+        assert "Imported 6 memory(ies)" in result.output
+        assert "User prefers TypeScript" in listed.output
+
+    def test_missing_custom_folder_is_reported_not_created(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        """A mistyped --db-path must not become a new, empty database."""
+        folder = tmp_path / "typo"
+
+        result = runner.invoke(main, ["memory", "list", "--db-path", str(folder / "memory.db")])
+
+        assert result.exit_code == 1
+        assert "Error: Cannot open the memory database" in result.output
+        assert not folder.exists()
+
+    def test_default_folder_that_cannot_be_created_is_reported(
+        self, runner: CliRunner, fresh_home: Path
+    ) -> None:
+        (fresh_home / ".headroom").write_text("a file, not a folder")
+
+        result = runner.invoke(main, ["memory", "list"])
+
+        assert result.exit_code == 1
+        assert "Error: Cannot open the memory database" in result.output
+
+
 class TestMemoryList:
     """Tests for 'headroom memory list' command."""
 
