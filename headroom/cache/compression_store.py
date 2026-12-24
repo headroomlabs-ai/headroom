@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any
 from ..exceptions import StorageError
 from ..log_safety import describe_exception, safe_id
 from .backends.memory import entry_bytes
-from .memory_budget import budget_bytes
+from .memory_budget import budget_bytes, count_limit
 
 if TYPE_CHECKING:
     from ..memory.tracker import ComponentStats
@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CCR_TTL_SECONDS = 1800  # session-scale; override via HEADROOM_CCR_TTL_SECONDS
 CCR_TTL_SECONDS_ENV = "HEADROOM_CCR_TTL_SECONDS"
+DEFAULT_CCR_MAX_ENTRIES = 1000  # global store cap; override via HEADROOM_CCR_MAX_ENTRIES
+CCR_MAX_ENTRIES_ENV = "HEADROOM_CCR_MAX_ENTRIES"
 # Byte budget for an in-process backend: original + compressed text held.
 CCR_MEMORY_MAX_MB_ENV = "HEADROOM_CCR_MEMORY_MAX_MB"
 DEFAULT_CCR_MEMORY_MAX_MB = 256
@@ -243,7 +245,7 @@ class CompressionStore:
 
     def __init__(
         self,
-        max_entries: int = 1000,
+        max_entries: int = DEFAULT_CCR_MAX_ENTRIES,
         default_ttl: int = DEFAULT_CCR_TTL_SECONDS,
         enable_feedback: bool = True,
         backend: CompressionStoreBackend | None = None,
@@ -1709,7 +1711,7 @@ def _create_default_ccr_backend() -> CompressionStoreBackend | None:
 
 
 def get_compression_store(
-    max_entries: int = 1000,
+    max_entries: int | None = None,
     default_ttl: int | None = None,
     backend: CompressionStoreBackend | None = None,
 ) -> CompressionStore:
@@ -1721,6 +1723,7 @@ def get_compression_store(
 
     Args:
         max_entries: Maximum entries (only used on first call for global store).
+            When omitted, HEADROOM_CCR_MAX_ENTRIES overrides the 1000-entry default.
         default_ttl: Default TTL (only used on first call for global store).
             When omitted, HEADROOM_CCR_TTL_SECONDS overrides the 1800-second default.
         backend: Custom storage backend (only used on first call for global store).
@@ -1742,8 +1745,13 @@ def get_compression_store(
                 effective_default_ttl = (
                     default_ttl if default_ttl is not None else _get_env_default_ttl_seconds()
                 )
+                effective_max_entries = (
+                    max_entries
+                    if max_entries is not None
+                    else count_limit(CCR_MAX_ENTRIES_ENV, DEFAULT_CCR_MAX_ENTRIES)
+                )
                 _compression_store = CompressionStore(
-                    max_entries=max_entries,
+                    max_entries=effective_max_entries,
                     default_ttl=effective_default_ttl,
                     backend=backend,
                 )

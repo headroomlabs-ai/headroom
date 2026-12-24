@@ -29,7 +29,9 @@ import pytest
 from headroom.cache.backends.memory import InMemoryBackend
 from headroom.cache.backends.sqlite import SQLiteBackend
 from headroom.cache.compression_store import (
+    CCR_MAX_ENTRIES_ENV,
     CCR_TTL_SECONDS_ENV,
+    DEFAULT_CCR_MAX_ENTRIES,
     DEFAULT_CCR_TTL_SECONDS,
     CompressionEntry,
     CompressionStore,
@@ -141,6 +143,51 @@ def test_explicit_global_store_ttl_overrides_env(monkeypatch: pytest.MonkeyPatch
     assert entry is not None
     assert entry.ttl == 60
     assert store.get_stats()["default_ttl_seconds"] == 60
+
+
+def test_global_store_uses_env_max_entries(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CCR_MAX_ENTRIES_ENV, "5000")
+
+    store = get_compression_store()
+
+    assert store._max_entries == 5000
+    assert store.get_stats()["max_entries"] == 5000
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "abc", "1.5"])
+def test_global_store_invalid_env_max_entries_falls_back(monkeypatch: pytest.MonkeyPatch, raw: str):
+    monkeypatch.setenv(CCR_MAX_ENTRIES_ENV, raw)
+
+    store = get_compression_store()
+
+    assert store._max_entries == DEFAULT_CCR_MAX_ENTRIES
+    assert store.get_stats()["max_entries"] == DEFAULT_CCR_MAX_ENTRIES
+
+
+def test_global_store_blank_env_max_entries_uses_default(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CCR_MAX_ENTRIES_ENV, "   ")
+
+    store = get_compression_store()
+
+    assert store._max_entries == DEFAULT_CCR_MAX_ENTRIES
+
+
+def test_explicit_global_store_max_entries_overrides_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CCR_MAX_ENTRIES_ENV, "5000")
+
+    store = get_compression_store(max_entries=250)
+
+    assert store._max_entries == 250
+    assert store.get_stats()["max_entries"] == 250
+
+
+def test_env_max_entries_governs_eviction(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CCR_MAX_ENTRIES_ENV, "2")
+    store = get_compression_store()
+    hashes = [store.store(original=f"payload-{i}", compressed=f"p{i}") for i in range(3)]
+
+    assert store.get_stats()["entry_count"] == 2
+    assert sum(store.retrieve(hash_key) is not None for hash_key in hashes) == 2
 
 
 def test_entry_status_reports_expiration_metadata():
