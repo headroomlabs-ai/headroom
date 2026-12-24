@@ -1,0 +1,37 @@
+{
+  "config": {
+    "ccr_ttl": 300,
+    "compress_comments": true,
+    "docstring_mode": "first_line",
+    "enable_ccr": false,
+    "fallback_to_kompress": false,
+    "language_hint": null,
+    "max_body_lines": 5,
+    "min_tokens_for_compression": 100,
+    "preserve_decorators": true,
+    "preserve_imports": true,
+    "preserve_signatures": true,
+    "preserve_type_annotations": true,
+    "semantic_analysis": true,
+    "target_compression_rate": 0.2
+  },
+  "input": "#!/usr/bin/env python3\n\"\"\"Entry point for recording Rust-vs-Python parity fixtures.\n\nUsage:\n    python scripts/record_fixtures.py\n\nThis driver:\n  1. Monkey-patches the Phase-1 transform classes via\n     `tests.parity.recorder.record_all()`.\n  2. Runs a small deterministic synthetic workload (no network, no real LLM\n     calls) that hits each transform at least 20 times with varied inputs.\n  3. Prints a summary and exits non-zero if any transform was blocked.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport logging\nimport sys\nfrom pathlib import Path\n\n# Make `tests/parity/recorder.py` importable without installing it.\n_REPO_ROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(_REPO_ROOT))\n\nfrom tests.parity.recorder import record_all, run_default_workload  # noqa: E402\n\n\ndef main() -> int:\n    logging.basicConfig(level=logging.INFO, format=\"%(levelname)s %(name)s: %(message)s\")\n    log = logging.getLogger(\"record_fixtures\")\n\n    statuses = record_all()\n    log.info(\"patch status:\")\n    blocked = []\n    for name, status in statuses.items():\n        log.info(\"  %-16s %s\", name, status)\n        if status.startswith(\"blocked:\"):\n            blocked.append((name, status))\n\n    counts = run_default_workload()\n    log.info(\"fixture counts:\")\n    shortfall = []\n    for name, n in counts.items():\n        log.info(\"  %-16s %d\", name, n)\n        if n < 20:\n            shortfall.append((name, n))\n\n    if blocked:\n        log.error(\"blocked transforms: %s\", blocked)\n    if shortfall:\n        log.error(\"transforms with <20 fixtures: %s\", shortfall)\n\n    # Exit non-zero if anything was wholly blocked; short recordings are\n    # a soft warning.\n    return 1 if blocked else 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+  "input_sha256": "473f411eb885e04dcd4f44ab098a5d4d1fb458e2896a36cc65b6d160bb02706c",
+  "output": {
+    "cache_key": null,
+    "compressed": "#!/usr/bin/env python3\n\"\"\"Entry point for recording Rust-vs-Python parity fixtures.\n\nUsage:\n    python scripts/record_fixtures.py\n\nThis driver:\n  1. Monkey-patches the Phase-1 transform classes via\n     `tests.parity.recorder.record_all()`.\n  2. Runs a small deterministic synthetic workload (no network, no real LLM\n     calls) that hits each transform at least 20 times with varied inputs.\n  3. Prints a summary and exits non-zero if any transform was blocked.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport logging\nimport sys\nfrom pathlib import Path\n\n# Make `tests/parity/recorder.py` importable without installing it.\n_REPO_ROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(_REPO_ROOT))\n\nfrom tests.parity.recorder import record_all, run_default_workload  # noqa: E402\n\n\ndef main() -> int:\n    logging.basicConfig(level=logging.INFO, format=\"%(levelname)s %(name)s: %(message)s\")\n    log = logging.getLogger(\"record_fixtures\")\n\n    statuses = record_all()\n    log.info(\"patch status:\")\n    blocked = []\n    for name, status in statuses.items():\n        log.info(\"  %-16s %s\", name, status)\n        if status.startswith(\"blocked:\"):\n            blocked.append((name, status))\n\n    counts = run_default_workload()\n    log.info(\"fixture counts:\")\n    shortfall = []\n    for name, n in counts.items():\n        log.info(\"  %-16s %d\", name, n)\n        if n < 20:\n            shortfall.append((name, n))\n\n    if blocked:\n        log.error(\"blocked transforms: %s\", blocked)\n    if shortfall:\n        log.error(\"transforms with <20 fixtures: %s\", shortfall)\n\n    # Exit non-zero if anything was wholly blocked; short recordings are\n    # a soft warning.\n    return 1 if blocked else 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+    "compressed_bodies": 0,
+    "compressed_tokens": 440,
+    "compression_ratio": 1.0,
+    "language": "python",
+    "language_confidence": 1.0,
+    "original": "#!/usr/bin/env python3\n\"\"\"Entry point for recording Rust-vs-Python parity fixtures.\n\nUsage:\n    python scripts/record_fixtures.py\n\nThis driver:\n  1. Monkey-patches the Phase-1 transform classes via\n     `tests.parity.recorder.record_all()`.\n  2. Runs a small deterministic synthetic workload (no network, no real LLM\n     calls) that hits each transform at least 20 times with varied inputs.\n  3. Prints a summary and exits non-zero if any transform was blocked.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport logging\nimport sys\nfrom pathlib import Path\n\n# Make `tests/parity/recorder.py` importable without installing it.\n_REPO_ROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(_REPO_ROOT))\n\nfrom tests.parity.recorder import record_all, run_default_workload  # noqa: E402\n\n\ndef main() -> int:\n    logging.basicConfig(level=logging.INFO, format=\"%(levelname)s %(name)s: %(message)s\")\n    log = logging.getLogger(\"record_fixtures\")\n\n    statuses = record_all()\n    log.info(\"patch status:\")\n    blocked = []\n    for name, status in statuses.items():\n        log.info(\"  %-16s %s\", name, status)\n        if status.startswith(\"blocked:\"):\n            blocked.append((name, status))\n\n    counts = run_default_workload()\n    log.info(\"fixture counts:\")\n    shortfall = []\n    for name, n in counts.items():\n        log.info(\"  %-16s %d\", name, n)\n        if n < 20:\n            shortfall.append((name, n))\n\n    if blocked:\n        log.error(\"blocked transforms: %s\", blocked)\n    if shortfall:\n        log.error(\"transforms with <20 fixtures: %s\", shortfall)\n\n    # Exit non-zero if anything was wholly blocked; short recordings are\n    # a soft warning.\n    return 1 if blocked else 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+    "original_tokens": 440,
+    "preserved_imports": 4,
+    "preserved_signatures": 1,
+    "symbol_scores": {},
+    "syntax_valid": true
+  },
+  "recorded_at": "2026-11-30T22:12:01.545274+00:00",
+  "transform": "code_aware_compressor"
+}

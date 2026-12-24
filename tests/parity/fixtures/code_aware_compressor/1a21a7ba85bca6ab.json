@@ -1,0 +1,40 @@
+{
+  "config": {
+    "ccr_ttl": 300,
+    "compress_comments": true,
+    "docstring_mode": "first_line",
+    "enable_ccr": false,
+    "fallback_to_kompress": false,
+    "language_hint": null,
+    "max_body_lines": 5,
+    "min_tokens_for_compression": 100,
+    "preserve_decorators": true,
+    "preserve_imports": true,
+    "preserve_signatures": true,
+    "preserve_type_annotations": true,
+    "semantic_analysis": true,
+    "target_compression_rate": 0.2
+  },
+  "input": "//! Synthetic: headroom's own Rust has no multi-line `impl` header whose\n//! opening brace shares a line with the header's tail (#4623).\nuse std::fmt::Debug;\n\npub struct Wrapper<T> {\n    inner: Vec<T>,\n}\n\nimpl<T> Wrapper<T>\nwhere T: Debug + Clone {\n    pub fn describe(&self) -> String {\n        let mut out = String::new();\n        for item in &self.inner {\n            out.push_str(&format!(\"{item:?}\"));\n            out.push(',');\n        }\n        if out.ends_with(',') {\n            out.pop();\n        }\n        let count = self.inner.len();\n        let label = if count == 1 { \"item\" } else { \"items\" };\n        format!(\"{count} {label}: [{out}]\")\n    }\n\n    pub fn first(&self) -> Option<T> {\n        self.inner.first().cloned()\n    }\n}\n",
+  "input_sha256": "1a21a7ba85bca6ab67de3db5cc7de5d19f48684c8164ec31b0242d1430a4b9b3",
+  "output": {
+    "cache_key": null,
+    "compressed": "//! Synthetic: headroom's own Rust has no multi-line `impl` header whose\n//! opening brace shares a line with the header's tail (#4623).\nuse std::fmt::Debug;\n\npub struct Wrapper<T> {\n    inner: Vec<T>,\n}\n\nimpl<T> Wrapper<T>\nwhere T: Debug + Clone {\n    pub fn describe(&self) -> String {\n        let mut out = String::new();\n        // [10 lines omitted]\n    }\n    pub fn first(&self) -> Option<T> {\n        self.inner.first().cloned()\n    }\n}",
+    "compressed_bodies": 0,
+    "compressed_tokens": 110,
+    "compression_ratio": 0.5913978494623656,
+    "language": "rust",
+    "language_confidence": 1.0,
+    "original": "//! Synthetic: headroom's own Rust has no multi-line `impl` header whose\n//! opening brace shares a line with the header's tail (#4623).\nuse std::fmt::Debug;\n\npub struct Wrapper<T> {\n    inner: Vec<T>,\n}\n\nimpl<T> Wrapper<T>\nwhere T: Debug + Clone {\n    pub fn describe(&self) -> String {\n        let mut out = String::new();\n        for item in &self.inner {\n            out.push_str(&format!(\"{item:?}\"));\n            out.push(',');\n        }\n        if out.ends_with(',') {\n            out.pop();\n        }\n        let count = self.inner.len();\n        let label = if count == 1 { \"item\" } else { \"items\" };\n        format!(\"{count} {label}: [{out}]\")\n    }\n\n    pub fn first(&self) -> Option<T> {\n        self.inner.first().cloned()\n    }\n}\n",
+    "original_tokens": 186,
+    "preserved_imports": 1,
+    "preserved_signatures": 0,
+    "symbol_scores": {
+      "describe": 0.5,
+      "first": 0.5
+    },
+    "syntax_valid": true
+  },
+  "recorded_at": "2026-11-30T22:12:01.562726+00:00",
+  "transform": "code_aware_compressor"
+}
