@@ -7614,26 +7614,41 @@ class OpenAIHandlerMixin:
         # Waste-signal detection for the Responses path (#820). The transform
         # pipeline never runs here (compression goes through CompressionUnits),
         # so parse a telemetry-only message conversion directly, behind the
-        # same >100 saved-token gate as TransformPipeline.apply.
+        # same >100 saved-token gate as TransformPipeline.apply and the same
+        # 100k-token limit, plus a body-byte cap: this text is untrusted and
+        # the parse must stay bounded however large the request is.
         #
-        # Off the event loop: parse_messages tokenizes, regex-scans and hashes
-        # the whole re-sent conversation (~40 ms/MB), and Codex re-sends
-        # multi-MB inputs every turn. Inline, that stalled every other
-        # in-flight request on the process for the duration of a statistic.
+        # Off the event loop: parse_messages tokenizes, scans and hashes the
+        # whole re-sent conversation (~40 ms/MB), and Codex re-sends multi-MB
+        # inputs every turn. Inline, that stalled every other in-flight
+        # request on the process for the duration of a statistic.
         waste_signals_dict: dict[str, int] | None = None
         if tokens_saved > 100:
             try:
-                from headroom.parser import parse_messages
+                from headroom.parser import MAX_WASTE_SIGNAL_BODY_BYTES, parse_messages
+                from headroom.transforms.pipeline import MAX_WASTE_SIGNAL_DETECTION_TOKENS
 
-                _, _, _waste = await asyncio.to_thread(
-                    parse_messages,
-                    _responses_input_to_waste_messages(instructions, input_data),
-                    tokenizer,
+                if len(original_body_bytes) <= MAX_WASTE_SIGNAL_BODY_BYTES:
+
+                    def _responses_waste_signals() -> dict[str, int] | None:
+                        waste_messages = _responses_input_to_waste_messages(
+                            instructions, input_data
+                        )
+                        if (
+                            tokenizer.count_messages(waste_messages)
+                            > MAX_WASTE_SIGNAL_DETECTION_TOKENS
+                        ):
+                            return None
+                        _, _, _waste = parse_messages(waste_messages, tokenizer)
+                        return _waste.to_dict() if _waste.total() > 0 else None
+
+                    waste_signals_dict = await asyncio.to_thread(_responses_waste_signals)
+            except Exception as exc:
+                logger.debug(
+                    "[%s] /v1/responses waste-signal detection skipped: %s",
+                    request_id,
+                    describe_exception(exc),
                 )
-                if _waste.total() > 0:
-                    waste_signals_dict = _waste.to_dict()
-            except Exception:
-                pass
 
         # CCR: a stream:true request whose tool list carries headroom_retrieve
         # can't be intercepted mid-SSE-stream without full event-level

@@ -15,11 +15,14 @@ if TYPE_CHECKING:
 
 
 # Patterns for detecting waste signals
-HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
-HTML_COMMENT_PATTERN = re.compile(r"<!--[\s\S]*?-->")
 BASE64_PATTERN = re.compile(r"[A-Za-z0-9+/]{50,}={0,2}")
 WHITESPACE_PATTERN = re.compile(r"[ \t]{4,}|\n{3,}")
-JSON_BLOCK_PATTERN = re.compile(r"\{[\s\S]{500,}\}")
+
+# Waste detection is telemetry only and scans untrusted message/tool text.
+# Cap each message (and the whole Responses payload) so a crafted multi-MB
+# input cannot turn even linear scanners and token counting into a stall.
+MAX_WASTE_SIGNAL_BYTES = 256 * 1024
+MAX_WASTE_SIGNAL_BODY_BYTES = 2 * 1024 * 1024
 
 # Tool results below this size legitimately repeat ("ok", empty diffs,
 # exit codes) and are not evidence of a re-read.
@@ -28,7 +31,9 @@ REREAD_MIN_TOKENS = 50
 # Canonical CCR retrieval-marker shapes. Mirrors the alternation in
 # transforms/compression_units._CCR_MARKER_RE; kept local because the parser
 # is a base module and importing from transforms would create a cycle.
-CCR_RETRIEVAL_MARKER_RE = re.compile(r"Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>")
+CCR_RETRIEVAL_MARKER_RE = re.compile(
+    r"Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^<>\n]{1,200}>>"
+)
 
 # Repeats this close (in message positions) to the previous serve are
 # polling, not re-reads. Consecutive tool turns sit 2 apart (the
@@ -148,6 +153,107 @@ def _extract_tool_result_text(payload: dict[str, Any]) -> str:
     return str(inner)
 
 
+def _cap_waste_text(text: str) -> str:
+    """Return at most ``MAX_WASTE_SIGNAL_BYTES`` UTF-8 bytes from the start."""
+    max_bytes = MAX_WASTE_SIGNAL_BYTES
+    if len(text) * 4 <= max_bytes or (len(text) <= max_bytes and text.isascii()):
+        return text
+    prefix = text[:max_bytes] if len(text) > max_bytes else text
+    if prefix.isascii():
+        return prefix
+    data = prefix.encode("utf-8", "ignore")
+    if len(data) <= max_bytes:
+        return prefix
+    return data[:max_bytes].decode("utf-8", "ignore")
+
+
+def _spans_text_capped(sources: list[tuple[str, list[tuple[int, int]]]]) -> str:
+    """Join matched slices from ``sources``, capped to the per-message budget."""
+    limit = MAX_WASTE_SIGNAL_BYTES
+    pieces: list[str] = []
+    total = 0
+    for source, spans in sources:
+        for start, end in spans:
+            if total >= limit:
+                break
+            take = min(end - start, limit - total)
+            if take > 0:
+                pieces.append(source[start : start + take])
+                total += take
+        if total >= limit:
+            break
+    if not pieces:
+        return ""
+    return _cap_waste_text("".join(pieces))
+
+
+def _extract_html_comments(text: str) -> tuple[list[tuple[int, int]], str]:
+    """Split out ``<!--...-->`` comment spans and the text left without them.
+
+    Linear replacement for the old lazy regex ``<!--[\\s\\S]*?-->``: each
+    comment runs from an opening ``<!--`` to the first following ``-->``; an
+    unterminated opener is not a comment.
+    """
+    spans: list[tuple[int, int]] = []
+    pieces: list[str] = []
+    pos = 0
+    length = len(text)
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            if pos < length:
+                pieces.append(text[pos:])
+            break
+        end = text.find("-->", start + 4)
+        if end == -1:
+            if pos < length:
+                pieces.append(text[pos:])
+            break
+        if start > pos:
+            pieces.append(text[pos:start])
+        spans.append((start, end + 3))
+        pos = end + 3
+    if not spans:
+        return spans, text
+    return spans, "".join(pieces)
+
+
+def _find_html_tag_spans(text: str) -> list[tuple[int, int]]:
+    """Return spans of ``<...>`` tags, linearly (equivalent to ``<[^>]+>``)."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    length = len(text)
+    while True:
+        start = text.find("<", pos)
+        if start == -1 or start + 1 >= length:
+            break
+        if text[start + 1] == ">":
+            pos = start + 1
+            continue
+        end = text.find(">", start + 2)
+        if end == -1:
+            break
+        spans.append((start, end + 1))
+        pos = end + 1
+    return spans
+
+
+def _find_json_block_spans(text: str) -> list[tuple[int, int]]:
+    """Return the large ``{...}`` block span(s), linearly.
+
+    Equivalent to the old greedy ``\\{[\\s\\S]{500,}\\}`` findall: the
+    match starts at the leftmost ``{`` with at least 500 characters before the
+    last ``}`` and runs through that last ``}``; no other match can follow.
+    """
+    start = text.find("{")
+    if start == -1:
+        return []
+    close = text.rfind("}")
+    if close != -1 and close - start - 1 >= 500:
+        return [(start, close + 1)]
+    return []
+
+
 def detect_waste_signals(text: str, tokenizer: Tokenizer) -> WasteSignals:
     """
     Detect waste signals in text.
@@ -164,25 +270,29 @@ def detect_waste_signals(text: str, tokenizer: Tokenizer) -> WasteSignals:
     if not text:
         return signals
 
+    scan_text = _cap_waste_text(text)
+
     # HTML tags and comments. Comments are removed before tag matching so a
     # comment is counted once (and tags inside comments are not counted).
-    comment_matches = HTML_COMMENT_PATTERN.findall(text)
-    html_matches = HTML_TAG_PATTERN.findall(HTML_COMMENT_PATTERN.sub("", text)) + comment_matches
-    if html_matches:
-        html_text = "".join(html_matches)
+    # Spans are found on the whole message so a large trailing closer is not
+    # lost; only the matched text passed to the tokenizer is capped.
+    comment_spans, text_without_comments = _extract_html_comments(text)
+    tag_spans = _find_html_tag_spans(text_without_comments)
+    if tag_spans or comment_spans:
+        html_text = _spans_text_capped([(text_without_comments, tag_spans), (text, comment_spans)])
         signals.html_noise_tokens = tokenizer.count_text(html_text)
 
     # Base64 blobs
-    base64_matches = BASE64_PATTERN.findall(text)
+    base64_matches = BASE64_PATTERN.findall(scan_text)
     if base64_matches:
-        base64_text = "".join(base64_matches)
+        base64_text = _cap_waste_text("".join(base64_matches))
         signals.base64_tokens = tokenizer.count_text(base64_text)
 
     # Excessive whitespace
-    ws_matches = WHITESPACE_PATTERN.findall(text)
+    ws_matches = WHITESPACE_PATTERN.findall(scan_text)
     if ws_matches:
         # Count tokens that could be saved by normalizing whitespace to single spaces
-        ws_text = "".join(ws_matches)
+        ws_text = _cap_waste_text("".join(ws_matches))
         # Each matched run (4+ spaces/tabs or 3+ newlines) collapses to a
         # single space, so the normalized form is one space per run.
         normalized_text = " " * len(ws_matches)
@@ -191,12 +301,10 @@ def detect_waste_signals(text: str, tokenizer: Tokenizer) -> WasteSignals:
         )
 
     # Large JSON blocks
-    json_matches = JSON_BLOCK_PATTERN.findall(text)
-    if json_matches:
-        for match in json_matches:
-            tokens = tokenizer.count_text(match)
-            if tokens > 500:
-                signals.json_bloat_tokens += tokens
+    for span in _find_json_block_spans(text):
+        tokens = tokenizer.count_text(_spans_text_capped([(text, [span])]))
+        if tokens > 500:
+            signals.json_bloat_tokens += tokens
 
     return signals
 

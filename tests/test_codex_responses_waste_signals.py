@@ -157,6 +157,103 @@ class TestResponsesWasteParsing:
         assert waste.reread_tokens > 0
 
 
+def _post_responses_with_waste_capture(monkeypatch, payload):
+    """POST one payload to /v1/responses with fake upstream and compressor.
+
+    Returns ``(response, loop_threads, parse_threads, outcomes)``.
+    """
+    import threading
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import headroom.parser as parser_module
+    from headroom.proxy.loopback_guard import require_loopback
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    app = create_app(
+        ProxyConfig(
+            optimize=True,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+        )
+    )
+    app.dependency_overrides[require_loopback] = lambda: None
+    server = app.state.proxy
+
+    loop_threads: list[int] = []
+    parse_threads: list[int] = []
+    real_parse = parser_module.parse_messages
+
+    def _recording_parse(*args, **kwargs):
+        parse_threads.append(threading.get_ident())
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(parser_module, "parse_messages", _recording_parse)
+
+    async def _fake_retry(method, url, headers, body, stream=False, **kwargs):
+        loop_threads.append(threading.get_ident())
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "output": [],
+                "usage": {"input_tokens": 12, "output_tokens": 3},
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    server._retry_request = _fake_retry
+
+    async def _fake_compress(payload, **kwargs):
+        # Clear the >100 saved-token gate so the waste parse can run.
+        return (
+            dict(payload),
+            True,
+            5_000,
+            ["openai:responses:trim"],
+            None,
+            20_000,
+            15_000,
+            5_000,
+            {},
+        )
+
+    server._compress_openai_responses_payload_in_executor = _fake_compress
+
+    outcomes = []
+
+    async def _capture_outcome(outcome):
+        outcomes.append(outcome)
+
+    server._record_request_outcome = _capture_outcome
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/responses",
+            headers={"Authorization": "Bearer sk-test", "Content-Type": "application/json"},
+            json=payload,
+        )
+    return resp, loop_threads, parse_threads, outcomes
+
+
+def _waste_payload() -> dict:
+    return {
+        "model": "gpt-5-codex",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "go"}],
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            _fco(_big_output()),
+        ],
+    }
+
+
 class TestResponsesWasteParsingOffLoop:
     """The handler's waste-signal parse must not run on the event loop.
 
@@ -168,93 +265,9 @@ class TestResponsesWasteParsingOffLoop:
     """
 
     def test_parse_runs_off_loop_and_still_reports(self, monkeypatch):
-        import threading
-
-        import httpx
-        from fastapi.testclient import TestClient
-
-        import headroom.parser as parser_module
-        from headroom.proxy.loopback_guard import require_loopback
-        from headroom.proxy.server import ProxyConfig, create_app
-
-        app = create_app(
-            ProxyConfig(
-                optimize=True,
-                cache_enabled=False,
-                rate_limit_enabled=False,
-                cost_tracking_enabled=False,
-            )
+        resp, loop_threads, parse_threads, outcomes = _post_responses_with_waste_capture(
+            monkeypatch, _waste_payload()
         )
-        app.dependency_overrides[require_loopback] = lambda: None
-        server = app.state.proxy
-
-        loop_threads: list[int] = []
-        parse_threads: list[int] = []
-        real_parse = parser_module.parse_messages
-
-        def _recording_parse(*args, **kwargs):
-            parse_threads.append(threading.get_ident())
-            return real_parse(*args, **kwargs)
-
-        monkeypatch.setattr(parser_module, "parse_messages", _recording_parse)
-
-        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):
-            loop_threads.append(threading.get_ident())
-            return httpx.Response(
-                200,
-                json={
-                    "id": "resp_test",
-                    "object": "response",
-                    "output": [],
-                    "usage": {"input_tokens": 12, "output_tokens": 3},
-                },
-                request=httpx.Request("POST", url),
-            )
-
-        server._retry_request = _fake_retry
-
-        async def _fake_compress(payload, **kwargs):
-            # Clear the >100 saved-token gate so the waste parse runs.
-            return (
-                dict(payload),
-                True,
-                5_000,
-                ["openai:responses:trim"],
-                None,
-                20_000,
-                15_000,
-                5_000,
-                {},
-            )
-
-        server._compress_openai_responses_payload_in_executor = _fake_compress
-
-        outcomes = []
-
-        async def _capture_outcome(outcome):
-            outcomes.append(outcome)
-
-        server._record_request_outcome = _capture_outcome
-
-        payload = {
-            "model": "gpt-5-codex",
-            "input": [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "go"}],
-                },
-                {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
-                _fco(_big_output()),
-            ],
-        }
-
-        with TestClient(app) as client:
-            resp = client.post(
-                "/v1/responses",
-                headers={"Authorization": "Bearer sk-test", "Content-Type": "application/json"},
-                json=payload,
-            )
 
         assert resp.status_code == 200
         assert loop_threads, "upstream call never ran"
@@ -263,3 +276,34 @@ class TestResponsesWasteParsingOffLoop:
         assert outcomes, "no RequestOutcome recorded"
         assert outcomes[0].waste_signals
         assert outcomes[0].waste_signals["json_bloat"] > 0
+
+
+class TestResponsesWasteBounds:
+    """A10-1: the Responses waste path has the pipeline token gate and a
+    payload byte cap so crafted input cannot drive an unbounded parse."""
+
+    def test_token_limit_skips_waste_parse(self, monkeypatch):
+        import headroom.transforms.pipeline as pipeline_module
+
+        monkeypatch.setattr(pipeline_module, "MAX_WASTE_SIGNAL_DETECTION_TOKENS", 1)
+        resp, _, parse_threads, outcomes = _post_responses_with_waste_capture(
+            monkeypatch, _waste_payload()
+        )
+
+        assert resp.status_code == 200
+        assert parse_threads == []
+        assert outcomes
+        assert outcomes[0].waste_signals is None
+
+    def test_body_byte_cap_skips_waste_parse(self, monkeypatch):
+        import headroom.parser as parser_module
+
+        monkeypatch.setattr(parser_module, "MAX_WASTE_SIGNAL_BODY_BYTES", 10)
+        resp, _, parse_threads, outcomes = _post_responses_with_waste_capture(
+            monkeypatch, _waste_payload()
+        )
+
+        assert resp.status_code == 200
+        assert parse_threads == []
+        assert outcomes
+        assert outcomes[0].waste_signals is None
