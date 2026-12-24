@@ -230,6 +230,12 @@ class CompressorRegistry:
         point's name is recorded as an alias for its registered descriptor name,
         so :meth:`select` accepts either name.
 
+        A selected name that matches neither a registered compressor nor any
+        installed entry-point name is logged with a migration diagnostic listing
+        the available ``headroom.compressor`` entry-point names — third-party
+        compressors are selected by their entry-point name, not their descriptor
+        name, because descriptor names are only known after loading.
+
         Args:
             names: Selected entry-point names, or ``"*"`` for all.
             replace: Passed through to :meth:`register` for name collisions.
@@ -248,6 +254,18 @@ class CompressorRegistry:
             return discovered
 
         if "*" not in requested:
+            entry_names = {entry.name for entry in entries}
+            unmatched = sorted(requested - entry_names - set(self._compressors))
+            if unmatched:
+                log.warning(
+                    "compressor selection %s matches no registered compressor and no %s "
+                    "entry point; third-party compressors are selected by their %s "
+                    "entry-point name (available entry points: %s).",
+                    ", ".join(unmatched),
+                    ENTRY_POINT_GROUP,
+                    ENTRY_POINT_GROUP,
+                    ", ".join(sorted(entry_names)) or "<none>",
+                )
             entries = [entry for entry in entries if entry.name in requested]
 
         for entry in entries:
@@ -292,9 +310,10 @@ class CompressorRegistry:
           * Otherwise only names that are both requested and registered are
             active; requested-but-unregistered names are logged and skipped.
 
-        A requested name may be either the registered descriptor name or the
-        entry-point name the compressor was discovered through; both resolve to
-        the same registered compressor.
+        A requested name is resolved through the entry-point namespace first
+        when it is a known discovered entry-point alias, then falls back to the
+        registered descriptor names; this keeps both entry points active when
+        one plugin's descriptor name collides with another's entry-point name.
 
         Discovery is never triggered here and ``compress`` is never invoked;
         this only decides which already-registered compressors are active.
@@ -317,12 +336,12 @@ class CompressorRegistry:
         active: set[str] = set()
         missing: set[str] = set()
         for name in requested:
-            if name in registered:
-                active.add(name)
-                continue
             alias = self._aliases.get(name)
             if alias is not None and alias in registered:
                 active.add(alias)
+                continue
+            if name in registered:
+                active.add(name)
                 continue
             missing.add(name)
         if missing:

@@ -382,3 +382,54 @@ def test_discover_records_entry_point_alias_for_selection(monkeypatch) -> None:
     assert reg.select({"plugin_alias"}) == {"plugin_descriptor"}
     assert [c.descriptor.name for c in reg.active({"plugin_alias"})] == ["plugin_descriptor"]
     assert reg.select({"plugin_descriptor"}) == {"plugin_descriptor"}
+
+
+def test_discover_warns_when_selected_name_is_descriptor_not_entry_point(
+    monkeypatch, caplog
+) -> None:
+    """Selecting a plugin's descriptor name is diagnosed, not silently dropped."""
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [FakeEntryPoint("plugin_alias", FakeCompressor("plugin_descriptor"), loads)]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    with caplog.at_level(logging.WARNING, logger=compressor_registry.log.name):
+        discovered = reg.discover({"plugin_descriptor"})
+
+    assert discovered == []
+    assert reg.names() == []
+    assert loads == []
+    assert "compressor selection plugin_descriptor" in caplog.text
+    assert "selected by their headroom.compressor entry-point name" in caplog.text
+    assert "available entry points: plugin_alias" in caplog.text
+
+
+def test_select_resolves_entry_point_aliases_before_descriptor_names(monkeypatch) -> None:
+    """An entry point named like another plugin's descriptor still activates both."""
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [
+                FakeEntryPoint("first", FakeCompressor("alpha"), loads),
+                FakeEntryPoint("second", FakeCompressor("first"), loads),
+            ]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover({"first", "second"}) == ["alpha", "first"]
+    assert reg.select({"first", "second"}) == {"alpha", "first"}
+    assert [c.descriptor.name for c in reg.active({"first", "second"})] == ["alpha", "first"]
+    # Entry-point namespace takes precedence over a colliding descriptor name.
+    assert reg.select({"first"}) == {"alpha"}

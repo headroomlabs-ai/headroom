@@ -406,6 +406,50 @@ def test_router_activates_external_selected_by_entry_point_name(
     assert [c.descriptor.name for c in router._active_external_compressors] == ["plugin_descriptor"]
 
 
+def test_router_warns_when_external_selected_by_descriptor_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Selecting a plugin descriptor name instead of entry-point name is diagnosed."""
+    loads: list[str] = []
+
+    class _External:
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="plugin_descriptor",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+    class _FakeEntry:
+        name = "plugin_alias"
+
+        def load(self) -> object:
+            loads.append(self.name)
+            return _External
+
+    def _fake_entry_points(*, group: str) -> list[_FakeEntry]:
+        assert group == cr_module.ENTRY_POINT_GROUP
+        return [_FakeEntry()]
+
+    monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
+
+    with caplog.at_level(logging.WARNING, logger=cr_module.log.name):
+        router = ContentRouter(
+            ContentRouterConfig(
+                enable_kompress=False, active_external_compressors=["plugin_descriptor"]
+            )
+        )
+
+    assert loads == []
+    assert router._active_external_compressors == []
+    assert "plugin_descriptor" in caplog.text
+    assert "selected by their headroom.compressor entry-point name" in caplog.text
+    assert "available entry points: plugin_alias" in caplog.text
+
+
 def test_router_construction_is_unchanged_by_default_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
