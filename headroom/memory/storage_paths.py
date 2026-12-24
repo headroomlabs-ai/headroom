@@ -43,7 +43,10 @@ def guard_memory_db_path(
     """
     raw = Path(db_path)
     base = Path(os.path.abspath(cwd or Path.cwd()))
-    target_abs = Path(os.path.abspath(raw if raw.is_absolute() else base / raw))
+    # Keep the caller's spelling (with any symlink + '..' segments) for
+    # validation; only use the lexically normalized form to locate the root.
+    raw_path = raw if raw.is_absolute() else base / raw
+    target_abs = Path(os.path.abspath(raw_path))
     # Prefer the trusted project root (cwd or the caller's cwd) when the target
     # is lexically inside it: checking every component below that root catches
     # a repository symlink used as an intermediate path segment.
@@ -64,11 +67,11 @@ def guard_memory_db_path(
             fsutil.check_write_path(root)
     if root is None:
         return raw
-    candidates = (target_abs, graph_db_path(target_abs))
+    candidates = (raw_path, graph_db_path(raw_path))
     for candidate in candidates:
         fsutil.check_write_path(candidate, root=root)
     if create_parent:
         fsutil.makedirs_confined(target_abs.parent, root=root)
         for candidate in candidates:
             fsutil.check_write_path(candidate, root=root)
-    return fsutil.confined_path(target_abs, root=root)
+    return fsutil.confined_path(raw_path, root=root)

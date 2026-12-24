@@ -242,3 +242,19 @@ def test_proxy_qdrant_memory_unaffected_by_symlinked_headroom(
         data = client.get("/readyz").json()
     assert data["checks"]["memory"]["backend"] == "qdrant-neo4j"
     assert list(outside.iterdir()) == []
+
+
+def test_guard_refuses_symlink_dotdot_escape_before_normalizing(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    store = tmp_path / "store"
+    active = store / "active"
+    active.mkdir(parents=True)
+    _symlink_or_skip(active, project / "link", target_is_directory=True)
+    db_path = project / "link" / ".." / ".headroom" / "memory.db"
+
+    with pytest.raises(OSError, match="symlink"):
+        guard_memory_db_path(db_path, create_parent=True, cwd=project)
+
+    assert not (project / ".headroom").exists()
+    assert not (store / ".headroom").exists()
