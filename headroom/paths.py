@@ -169,7 +169,11 @@ def state_level(environ: Mapping[str, str] | None = None) -> str:
                 f"HEADROOM_STATE={raw_state!r} is not a state level; "
                 f"use one of {', '.join(STATE_LEVELS)}."
             )
-        if raw_stateless and "HEADROOM_STATELESS" not in preset_set:
+        if (
+            raw_stateless
+            and "HEADROOM_STATELESS" not in preset_set
+            and (env.get("_HEADROOM_CLI_STATELESS") or "").strip() != "1"
+        ):
             legacy_stateless = stateless_env_enabled(raw_stateless)
             canonical_stateless = raw_state != "full"
             if legacy_stateless != canonical_stateless:
@@ -251,10 +255,15 @@ def process_is_stateless() -> bool:
 
 
 def environ_is_stateless(environ: Mapping[str, str]) -> bool:
-    """Whether *environ* turns stateless mode on: any ``HEADROOM_STATE`` other
-    than ``full``, or the deprecated ``HEADROOM_STATELESS`` alias when
-    ``HEADROOM_STATE`` is unset. Lets a preset check judge settings before they
-    are exported, as startup will."""
+    """Whether *environ* turns stateless mode on: the explicit ``--stateless``
+    CLI flag (``_HEADROOM_CLI_STATELESS=1`` with ``HEADROOM_STATELESS=1``),
+    any ``HEADROOM_STATE`` other than ``full``, or the deprecated
+    ``HEADROOM_STATELESS`` alias when ``HEADROOM_STATE`` is unset. Lets a
+    preset check judge settings before they are exported, as startup will."""
+    if (environ.get("_HEADROOM_CLI_STATELESS") or "").strip() == "1" and stateless_env_enabled(
+        environ.get("HEADROOM_STATELESS")
+    ):
+        return True
     raw_state = environ.get("HEADROOM_STATE", "").strip().lower()
     if raw_state:
         return raw_state != "full"

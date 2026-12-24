@@ -47,10 +47,13 @@ def env_logs():
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for var in (
+    import os
+
+    env_vars = (
         "HEADROOM_STATE",
         "HEADROOM_STATELESS",
         "_HEADROOM_CLI_STATELESS",
+        "HEADROOM_TOIN_BACKEND",
         "HEADROOM_BEACON",
         "HEADROOM_TELEMETRY",
         "HEADROOM_OFFLINE",
@@ -59,10 +62,13 @@ def _clean_env(monkeypatch):
         "_HEADROOM_PRESET_SET",
         "HEADROOM_CACHE_TTL_LEARN",
         "HEADROOM_CACHE_TTL_OBS_PATH",
-    ):
+    )
+    for var in env_vars:
         monkeypatch.delenv(var, raising=False)
     paths.set_process_stateless(False)
     yield
+    for var in env_vars:
+        os.environ.pop(var, None)
     paths.set_process_stateless(False)
 
 
@@ -201,6 +207,74 @@ def test_explicit_stateless_env_with_log_messages_still_fails_guard(monkeypatch)
     assert result.exit_code != 0
     assert isinstance(result.exception, ConfigurationError)
     assert "HEADROOM_STATE=no_content" in str(result.exception)
+
+
+def test_cli_stateless_flag_with_state_full_propagates_to_child_process(monkeypatch):
+    """With HEADROOM_STATE=full and HEADROOM_STATELESS unset, `headroom proxy --stateless`
+    must keep full retention for in-memory logging while propagating statelessness to
+    fresh child processes so workspace writes stay blocked."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("click")
+    import json
+    import os
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+    from headroom.proxy.server import _check_state_level, create_app
+
+    monkeypatch.setenv("HEADROOM_STATE", "full")
+    monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+
+    captured: dict[str, object] = {}
+
+    def fake_run_server(config, **kwargs):
+        state = paths.state_level()
+        if state != "full":
+            _check_state_level(config, state)
+        app = create_app(config)
+        captured["state"] = state
+        captured["config"] = config
+        captured["proxy"] = app.state.proxy
+        captured["child_env"] = dict(os.environ)
+
+    with patch("headroom.proxy.server.run_server", side_effect=fake_run_server):
+        result = CliRunner().invoke(main, ["proxy", "--stateless", "--log-messages"])
+
+    assert result.exit_code == 0, result.output
+    assert captured["state"] == "full"
+    assert captured["config"].stateless is True
+    assert captured["config"].log_full_messages is True
+    assert captured["proxy"].logger is not None
+    assert captured["proxy"].logger.log_file is None
+    assert captured["proxy"].logger.log_full_messages is True
+
+    child_code = (
+        "import json; from headroom import paths; "
+        "print(json.dumps({"
+        "'process_is_stateless': paths.process_is_stateless(), "
+        "'persistence_allowed': paths.persistence_allowed('child_workspace_write'), "
+        "'state_level': paths.state_level(), "
+        "'logs_content': paths.logs_content()"
+        "}))"
+    )
+    child_proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        env=captured["child_env"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    child_result = json.loads(child_proc.stdout.strip())
+    assert child_result == {
+        "process_is_stateless": True,
+        "persistence_allowed": False,
+        "state_level": "full",
+        "logs_content": True,
+    }
 
 
 def test_ttl_observations_honor_state_full_override_and_stateless_no_write(tmp_path, monkeypatch):
