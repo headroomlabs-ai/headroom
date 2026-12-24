@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from markdown_it import MarkdownIt
 
+from headroom import fsutil
 from headroom.learn.models import ProjectInfo, Recommendation, RecommendationTarget
 from headroom.learn.writer import (
     _MARKER_END,
@@ -2361,13 +2362,11 @@ class TestClaudeLocalMdStaysOutOfGit:
 class TestNewlineContract:
     """Regression guard for #3594 / #3698 — every learn-writer write pins LF.
 
-    This asserts the *call*, not the artifact, on purpose. ``Path.write_text``
-    with ``newline=None`` translates ``\n`` through ``TextIOWrapper``, whose
-    translation target is chosen at C-compile time (``#ifdef MS_WINDOWS``), not
-    read from ``os.linesep`` at runtime. So on POSIX no fixture can make the
-    unpinned call emit CRLF, and every artifact-level assertion here passes
-    with the fix reverted. Spying on the kwarg fails the moment a pin is
-    dropped, on any platform — which is the property #3698 asked for.
+    This asserts the *call*, not the artifact, on purpose. The writers route
+    through :func:`fsutil.write_text`, which writes with ``newline=""`` so
+    ``\n`` is never translated to ``\\r\\n`` on Windows. Spying on the route
+    fails the moment a writer bypasses it, on any platform — which is the
+    property #3698 asked for.
     """
 
     def test_every_learn_writer_write_pins_lf(self, tmp_path, monkeypatch):
@@ -2382,14 +2381,14 @@ class TestNewlineContract:
             _legacy_block("Build Commands", "- cargo check"), encoding="utf-8"
         )
 
-        calls: list[tuple[Path, str | None]] = []
-        original = Path.write_text
+        calls: list[Path] = []
+        original = fsutil.write_text
 
-        def spy(self, data, encoding=None, errors=None, newline=None):
-            calls.append((self, newline))
-            return original(self, data, encoding=encoding, errors=errors, newline=newline)
+        def spy(path, data, **kwargs):
+            calls.append(Path(path))
+            return original(path, data, **kwargs)
 
-        monkeypatch.setattr(Path, "write_text", spy)
+        monkeypatch.setattr(fsutil, "write_text", spy)
 
         ClaudeCodeWriter().write([context_rec, memory_rec], proj, dry_run=False)
         CodexWriter().write([context_rec, memory_rec], proj, dry_run=False)
@@ -2397,13 +2396,11 @@ class TestNewlineContract:
         GrokWriter().write([context_rec], proj, dry_run=False)
 
         assert calls, "no writes captured — this test no longer drives the writers"
-        unpinned = sorted(str(path) for path, newline in calls if newline != "\n")
-        assert not unpinned, f"learn writers wrote without newline='\\n': {unpinned}"
-
-        # All seven write sites in headroom/learn/writer.py are reached above;
-        # if a writer grows a new target, this set fails loudly rather than
-        # letting an unguarded write site slip in.
-        assert {path.name for path, _ in calls} == {
+        # All seven write sites in headroom/learn/writer.py are reached above and
+        # go through fsutil.write_text (which pins newline=""); if a writer grows
+        # a new target, this set fails loudly rather than letting an unguarded
+        # write site slip in.
+        assert {path.name for path in calls} == {
             "CLAUDE.local.md",  # ClaudeCodeWriter context target
             "CLAUDE.md",  # legacy-migration rewrite
             "MEMORY.md",  # ClaudeCodeWriter memory target
@@ -2412,3 +2409,116 @@ class TestNewlineContract:
             "GEMINI.md",  # GeminiWriter
             "GROK.md",  # GrokWriter
         }
+
+
+def _symlink_or_skip(target: Path, link: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+
+class TestProjectSymlinkSafety:
+    """Repository-committed symlinks must not redirect learn writes outside the project."""
+
+    def test_claude_writer_refuses_symlinked_context_file(self, tmp_path):
+        proj = _project(tmp_path)
+        outside = tmp_path / "outside.md"
+        outside.write_text("keep\n")
+        _symlink_or_skip(outside, proj.project_path / "CLAUDE.local.md")
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+
+        with pytest.raises(OSError, match="symlink"):
+            ClaudeCodeWriter().write(recs, proj, dry_run=False)
+
+        assert outside.read_text() == "keep\n"
+
+    def test_claude_writer_skips_symlinked_legacy_claude_md(self, tmp_path):
+        proj = _project(tmp_path)
+        outside = tmp_path / "outside.md"
+        outside.write_text(_legacy_block("Build Commands", "- cargo check"))
+        outside_before = outside.read_text()
+        _symlink_or_skip(outside, proj.project_path / "CLAUDE.md")
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+
+        result = ClaudeCodeWriter().write(recs, proj, dry_run=False)
+
+        assert outside.read_text() == outside_before
+        local = proj.project_path / "CLAUDE.local.md"
+        assert "Use uv" in local.read_text()
+        assert "Build Commands" not in local.read_text()
+        assert not result.warnings
+
+    @pytest.mark.parametrize(
+        ("writer_cls", "filename"),
+        [
+            (CodexWriter, "AGENTS.md"),
+            (GeminiWriter, "GEMINI.md"),
+            (GrokWriter, "GROK.md"),
+        ],
+    )
+    def test_context_writers_refuse_symlinked_target(self, tmp_path, writer_cls, filename):
+        proj = _project(tmp_path)
+        outside = tmp_path / "outside.md"
+        outside.write_text("keep\n")
+        _symlink_or_skip(outside, proj.project_path / filename)
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+
+        with pytest.raises(OSError, match="symlink"):
+            writer_cls().write(recs, proj, dry_run=False)
+
+        assert outside.read_text() == "keep\n"
+
+    def test_writer_refuses_symlinked_parent_directory(self, tmp_path):
+        proj = _project(tmp_path)
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        _symlink_or_skip(outside_dir, proj.project_path / "docs", target_is_directory=True)
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+
+        with pytest.raises(OSError, match="symlink"):
+            ClaudeCodeWriter(context_target="docs/LEARNINGS.md").write(recs, proj, dry_run=False)
+
+        assert list(outside_dir.iterdir()) == []
+
+    def test_writer_refuses_relative_target_escaping_project(self, tmp_path):
+        proj = _project(tmp_path)
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+
+        with pytest.raises(OSError, match="outside"):
+            ClaudeCodeWriter(context_target="../outside/NOTES.md").write(recs, proj, dry_run=False)
+
+        assert not (tmp_path / "outside" / "NOTES.md").exists()
+
+    def test_git_exclude_symlink_is_not_followed(self, tmp_path):
+        proj = _git_project(tmp_path)
+        outside = tmp_path / "outside-exclude"
+        outside.write_text("keep-exclude\n")
+        exclude = proj.project_path / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        if exclude.exists() or exclude.is_symlink():
+            exclude.unlink()
+        _symlink_or_skip(outside, exclude)
+        recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+
+        assert outside.read_text() == "keep-exclude\n"
+        assert (proj.project_path / "CLAUDE.local.md").exists()
+
+
+def test_home_dotfile_claude_md_symlink_is_followed(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    real = tmp_path / "dotfiles-global-CLAUDE.md"
+    real.write_text("# Global memory\n")
+    global_md = fake_home / ".claude" / "CLAUDE.md"
+    _symlink_or_skip(real, global_md)
+
+    proj = ProjectInfo(name="home", project_path=fake_home, data_path=tmp_path / "data")
+    recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
+    ClaudeCodeWriter().write(recs, proj, dry_run=False)
+
+    assert global_md.is_symlink()
+    assert "Use uv" in real.read_text()

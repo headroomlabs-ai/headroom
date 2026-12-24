@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from headroom import fsutil
 from headroom.memory.sync import (
     _build_sync_backend,
     _save_sync_state,
@@ -706,6 +707,76 @@ class TestCodexAdapter:
         mems = await adapter.read_memories()
         assert mems == []
 
+    @pytest.mark.asyncio
+    async def test_write_refuses_symlinked_agents_md(self, tmp_path):
+        outside = tmp_path / "outside.md"
+        outside.write_text("keep\n")
+        agents_md = tmp_path / "AGENTS.md"
+        try:
+            agents_md.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+        adapter = CodexAdapter(agents_md)
+        with pytest.raises(OSError, match="symlink"):
+            await adapter.write_memories([{"content": "injected fact"}])
+
+        assert outside.read_text() == "keep\n"
+
+    @pytest.mark.asyncio
+    async def test_read_and_fingerprint_refuse_symlinked_agents_md(self, tmp_path):
+        outside = tmp_path / "outside.md"
+        outside.write_text(
+            "<!-- headroom:memory:start -->\n"
+            "## Headroom Shared Memory\n\n"
+            "- leaked secret\n"
+            "<!-- headroom:memory:end -->\n"
+        )
+        agents_md = tmp_path / "AGENTS.md"
+        try:
+            agents_md.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+        adapter = CodexAdapter(agents_md)
+        assert await adapter.read_memories() == []
+        assert adapter.fingerprint() == "error"
+
+    @pytest.mark.asyncio
+    async def test_write_refuses_symlinked_parent(self, tmp_path):
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        link_dir = tmp_path / "docs"
+        try:
+            link_dir.symlink_to(outside_dir, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+        adapter = CodexAdapter(link_dir / "AGENTS.md")
+        with pytest.raises(OSError, match="symlink"):
+            await adapter.write_memories([{"content": "injected fact"}])
+
+        assert list(outside_dir.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_home_dotfile_symlink_is_followed(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        real = tmp_path / "dotfiles-AGENTS.md"
+        real.write_text("# Instructions\n")
+        agents_md = home / "AGENTS.md"
+        try:
+            agents_md.symlink_to(real)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+        adapter = CodexAdapter(agents_md)
+        assert await adapter.write_memories([{"content": "home fact"}]) == 1
+
+        assert agents_md.is_symlink()
+        assert "home fact" in real.read_text()
+
 
 # ---------------------------------------------------------------------------
 # Cross-agent integration tests
@@ -838,12 +909,18 @@ class TestSyncNewlineContract:
 
         calls: list[tuple[Path, str | None]] = []
         original = Path.write_text
+        original_fs = fsutil.write_text
 
         def spy(self, data, encoding=None, errors=None, newline=None):
             calls.append((self, newline))
             return original(self, data, encoding=encoding, errors=errors, newline=newline)
 
+        def fs_spy(path, data, **kwargs):
+            calls.append((Path(path), "\n"))  # fsutil.write_text pins newline=""
+            return original_fs(path, data, **kwargs)
+
         monkeypatch.setattr(Path, "write_text", spy)
+        monkeypatch.setattr(fsutil, "write_text", fs_spy)
 
         await ClaudeCodeAdapter(claude_dir).write_memories(
             [{"content": "Port 8787 is default", "id": "mem_0001"}]

@@ -1935,3 +1935,176 @@ def test_ensure_profile_running_logs_a_recovery_that_never_becomes_ready(
         "headroom: could not start persistent proxy 'task-profile': it did not become ready "
         "within 45s. Check it with `headroom install status --profile task-profile`."
     ]
+
+
+def _symlink_or_skip(target: Path, link: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+
+def test_init_claude_local_refuses_symlinked_settings(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    outside = tmp_path / "outside-settings.json"
+    outside.write_text(json.dumps({"keep": 1}), encoding="utf-8")
+    before = outside.read_text(encoding="utf-8")
+    _symlink_or_skip(outside, repo / ".claude" / "settings.local.json")
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._ensure_claude_hooks(Path(".claude/settings.local.json"), "profile", 8787)
+
+    assert outside.read_text(encoding="utf-8") == before
+
+
+def test_init_claude_local_refuses_symlinked_claude_dir(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside_dir = tmp_path / "outside-claude"
+    outside_dir.mkdir()
+    _symlink_or_skip(outside_dir, repo / ".claude", target_is_directory=True)
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._ensure_claude_hooks(Path(".claude/settings.local.json"), "profile", 8787)
+
+    assert list(outside_dir.iterdir()) == []
+
+
+def test_init_codex_local_refuses_symlinked_config(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".codex").mkdir(parents=True)
+    outside = tmp_path / "outside.toml"
+    outside.write_text('model = "keep"\n', encoding="utf-8")
+    before = outside.read_text(encoding="utf-8")
+    _symlink_or_skip(outside, repo / ".codex" / "config.toml")
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._ensure_codex_provider(Path(".codex/config.toml"), 8787)
+
+    assert outside.read_text(encoding="utf-8") == before
+
+
+def test_init_codex_local_refuses_symlinked_hooks(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".codex").mkdir(parents=True)
+    outside = tmp_path / "outside-hooks.json"
+    outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
+    before = outside.read_text(encoding="utf-8")
+    _symlink_or_skip(outside, repo / ".codex" / "hooks.json")
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._ensure_codex_hooks(Path(".codex/hooks.json"), "profile")
+
+    assert outside.read_text(encoding="utf-8") == before
+
+
+def test_init_codex_local_writes_normal_config(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+
+    init_cli._ensure_codex_provider(Path(".codex/config.toml"), 8787)
+
+    content = (repo / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert 'base_url = "http://127.0.0.1:8787/v1"' in content
+
+
+def test_init_claude_global_config_dir_symlink_is_followed(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    global_dir = tmp_path / "claude-global"
+    global_dir.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(global_dir))
+    real = tmp_path / "dotfiles-claude-settings.json"
+    real.write_text(json.dumps({"KEEP": "1"}), encoding="utf-8")
+    settings = global_dir / "settings.json"
+    _symlink_or_skip(real, settings)
+
+    init_cli._ensure_claude_hooks(settings, "profile", 8787)
+
+    assert settings.is_symlink()
+    payload = json.loads(real.read_text(encoding="utf-8"))
+    assert payload["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    assert payload["KEEP"] == "1"
+
+
+def test_init_codex_home_symlink_is_followed(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    codex_home = tmp_path / "codex-global"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    real = tmp_path / "dotfiles-codex-config.toml"
+    real.write_text('model = "keep"\n', encoding="utf-8")
+    config = codex_home / "config.toml"
+    _symlink_or_skip(real, config)
+
+    init_cli._ensure_codex_provider(config, 8787)
+    init_cli._ensure_codex_feature_flag(config)
+
+    assert config.is_symlink()
+    content = real.read_text(encoding="utf-8")
+    assert 'base_url = "http://127.0.0.1:8787/v1"' in content
+
+
+def test_init_local_home_dotfile_settings_symlink_is_followed(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    real = tmp_path / "dotfiles-settings.local.json"
+    real.write_text(json.dumps({"KEEP": "1"}), encoding="utf-8")
+    settings = home / ".claude" / "settings.local.json"
+    _symlink_or_skip(real, settings)
+    monkeypatch.chdir(home)
+
+    init_cli._ensure_claude_hooks(settings, "profile", 8787)
+
+    assert settings.is_symlink()
+    payload = json.loads(real.read_text(encoding="utf-8"))
+    assert payload["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+
+
+def test_init_explicit_global_scope_follows_dotfile_symlink(monkeypatch, tmp_path: Path) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    real = tmp_path / "dotfiles-settings.json"
+    real.write_text(json.dumps({"KEEP": "1"}), encoding="utf-8")
+    settings = tmp_path / "global-config" / "settings.json"
+    settings.parent.mkdir()
+    _symlink_or_skip(real, settings)
+
+    init_cli._ensure_claude_hooks(settings, "profile", 8787, project_root=None)
+
+    assert settings.is_symlink()
+    payload = json.loads(real.read_text(encoding="utf-8"))
+    assert payload["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+
+
+def test_init_codex_refused_hooks_leaves_existing_routing_untouched(
+    monkeypatch, tmp_path: Path
+) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".codex").mkdir(parents=True)
+    config = repo / ".codex" / "config.toml"
+    original = 'model_provider = "keep"\nopenai_base_url = "https://keep.example/v1"\n'
+    config.write_text(original, encoding="utf-8")
+    outside = tmp_path / "outside-hooks.json"
+    outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
+    before_outside = outside.read_text(encoding="utf-8")
+    _symlink_or_skip(outside, repo / ".codex" / "hooks.json")
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._init_codex(global_scope=False, profile="profile", port=9000)
+
+    assert config.read_text(encoding="utf-8") == original
+    assert outside.read_text(encoding="utf-8") == before_outside

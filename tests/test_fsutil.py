@@ -117,3 +117,203 @@ def test_append_text_preserves_endings(tmp_path):
     fsutil.write_text(p, "line1\n")
     fsutil.append_text(p, "line2\n")
     assert p.read_bytes() == b"line1\nline2\n"
+
+
+def _symlink_or_skip(target, link, *, target_is_directory: bool = False):
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+
+def test_write_text_without_follow_refuses_symlink_target(tmp_path):
+    real = tmp_path / "real.json"
+    real.write_text("keep\n")
+    link = tmp_path / "settings.json"
+    _symlink_or_skip(real, link)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.write_text(link, '{"env": {}}\n', follow_symlinks=False)
+
+    assert real.read_text() == "keep\n"
+
+
+def test_write_text_without_follow_writes_normal_file(tmp_path):
+    p = tmp_path / "AGENTS.md"
+    fsutil.write_text(p, "hello\n", follow_symlinks=False)
+    assert p.read_text() == "hello\n"
+
+
+def test_write_text_root_refuses_symlinked_parent(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "docs", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.write_text(project / "docs" / "LEARNINGS.md", "x\n", root=project)
+
+    assert list(outside.iterdir()) == []
+
+
+def test_write_text_root_refuses_target_outside_root(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside.txt"
+
+    with pytest.raises(OSError, match="outside"):
+        fsutil.write_text(outside, "x\n", root=project)
+
+    assert not outside.exists()
+
+
+def test_write_text_root_refuses_symlink_inside_root(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    real = project / "real.md"
+    real.write_text("keep\n")
+    link = project / "AGENTS.md"
+    _symlink_or_skip(real, link)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.write_text(link, "x\n", root=project)
+
+    assert real.read_text() == "keep\n"
+
+
+def test_write_text_root_writes_normal_project_file(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "CLAUDE.local.md"
+    fsutil.write_text(target, "line1\n", follow_symlinks=False, root=project)
+    fsutil.append_text(target, "line2\n", follow_symlinks=False, root=project)
+    assert target.read_text() == "line1\nline2\n"
+
+
+def test_append_text_without_follow_refuses_symlink_target(tmp_path):
+    real = tmp_path / "real.md"
+    real.write_text("keep\n")
+    link = tmp_path / "AGENTS.md"
+    _symlink_or_skip(real, link)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.append_text(link, "more\n", follow_symlinks=False)
+
+    assert real.read_text() == "keep\n"
+
+
+def test_append_text_root_refuses_symlinked_parent(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "docs", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.append_text(project / "docs" / "AGENTS.md", "x\n", root=project)
+
+    assert list(outside.iterdir()) == []
+
+
+def test_write_text_root_allows_symlinked_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    _symlink_or_skip(real, link, target_is_directory=True)
+
+    fsutil.write_text(link / "AGENTS.md", "x\n", root=link)
+
+    assert (real / "AGENTS.md").read_text() == "x\n"
+
+
+def test_write_text_refuses_link_dotdot_escape(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "link", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink|outside"):
+        fsutil.write_text(project / "link" / ".." / "AGENTS.md", "x\n", root=project)
+
+    assert not (outside / "AGENTS.md").exists()
+    assert not (tmp_path / "AGENTS.md").exists()
+
+
+def test_append_text_refuses_link_dotdot_escape(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "link", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink|outside"):
+        fsutil.append_text(project / "link" / ".." / "AGENTS.md", "x\n", root=project)
+
+    assert not (outside / "AGENTS.md").exists()
+    assert not (tmp_path / "AGENTS.md").exists()
+
+
+def test_nearest_existing_dir_resolves_top_level_platform_link(tmp_path):
+    path = "/tmp/headroom-missing-dir-for-test"
+    if os.name != "posix" or not os.path.exists("/tmp"):
+        pytest.skip("POSIX /tmp only")
+    result = fsutil.nearest_existing_dir(path)
+    assert result.is_dir()
+
+
+def test_nearest_existing_dir_refuses_symlinked_ancestor(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "link", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.nearest_existing_dir(project / "link" / "missing")
+
+
+def test_makedirs_confined_refuses_symlinked_dir(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "docs", target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.makedirs_confined(project / "docs" / "nested", root=project)
+
+    assert list(outside.iterdir()) == []
+
+
+def test_makedirs_confined_creates_normal_nested_dir(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    created = fsutil.makedirs_confined(project / ".headroom" / "nested", root=project)
+
+    assert created.is_dir()
+    assert (project / ".headroom" / "nested").is_dir()
+
+
+def test_write_text_non_dirfd_fallback_is_symlink_safe(tmp_path, monkeypatch):
+    monkeypatch.setattr(fsutil, "_dirfd_supported", lambda: False)
+    project = tmp_path / "project"
+    project.mkdir()
+    fsutil.write_text(project / "AGENTS.md", "ok\n", follow_symlinks=False, root=project)
+    assert (project / "AGENTS.md").read_text() == "ok\n"
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("keep\n")
+    _symlink_or_skip(outside, project / "CLAUDE.local.md")
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.write_text(project / "CLAUDE.local.md", "x\n", root=project)
+    assert outside.read_text() == "keep\n"
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    _symlink_or_skip(outside_dir, project / "docs", target_is_directory=True)
+    with pytest.raises(OSError, match="symlink"):
+        fsutil.write_text(project / "docs" / "LEARNINGS.md", "x\n", root=project)
+    assert list(outside_dir.iterdir()) == []

@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
+from headroom.memory.storage_paths import graph_db_path, guard_memory_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -437,17 +438,20 @@ class BackendRouter:
 
     def _get_or_create_backend(self, db_path: Path) -> LocalBackend:
         with self._lock:
+            # A project's .headroom store is repository-controlled: create its
+            # directories without following symlinks and refuse symlinked DBs.
+            db_path = guard_memory_db_path(db_path, create_parent=True)
             existing = self._backends.get(db_path)
             if existing is not None:
                 self._backends.move_to_end(db_path)
                 return existing
 
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+            graph_path = graph_db_path(db_path)
 
             template = self._config.backend_config_template
             cfg = LocalBackendConfig(
                 db_path=str(db_path),
-                graph_db_path=str(db_path.with_name(f"{db_path.stem}_graph{db_path.suffix}")),
+                graph_db_path=str(graph_path),
                 embedder_backend=template.embedder_backend,
                 embedder_model=template.embedder_model,
                 vector_dimension=template.vector_dimension,

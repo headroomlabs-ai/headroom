@@ -70,6 +70,7 @@ except ImportError:
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from headroom import fsutil
 from headroom._version import __version__
 from headroom.agent_savings import DEFAULT_PROFILE, proxy_pipeline_kwargs
 from headroom.cache.compression_feedback import get_compression_feedback
@@ -1793,89 +1794,110 @@ class HeadroomProxy(
                 "Run without --stateless to enable persistent memory."
             )
         elif config.memory_enabled:
-            # Resolve memory DB path: empty → project-scoped default
-            _mem_db_path = config.memory_db_path
-            if not _mem_db_path:
-                _mem_dir = Path.cwd() / ".headroom"
-                _mem_dir.mkdir(parents=True, exist_ok=True)
-                _mem_db_path = str(_mem_dir / "memory.db")
+            # Resolve memory DB path: empty → project-scoped default. Only the
+            # SQLite local backend touches .headroom; a symlinked project store
+            # is refused with a warning (memory disabled for this launch) so the
+            # proxy still serves model traffic, and remote Qdrant stores are
+            # never gated on a local filesystem path.
+            _mem_db_path = config.memory_db_path or str(Path.cwd() / ".headroom" / "memory.db")
+            _refused_local_memory = False
+            if config.memory_backend == "local":
+                from headroom.memory.storage_paths import guard_memory_db_path
+
+                try:
+                    if fsutil.is_home_path(Path.cwd()) and not config.memory_db_path:
+                        # Project mode in $HOME behaves like user-global state.
+                        Path(_mem_db_path).parent.mkdir(parents=True, exist_ok=True)
+                    else:
+                        _mem_db_path = str(
+                            guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
+                        )
+                except PermissionError as exc:
+                    logger.warning(
+                        "Memory: refusing local memory store %s (%s); continuing "
+                        "without memory for this launch",
+                        _mem_db_path,
+                        exc,
+                    )
+                    _refused_local_memory = True
+            if not _refused_local_memory:
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
-            # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
-            # into the typed ``MemoryMode`` enum. Unknown values raise
-            # loudly per the no-silent-fallback policy.
-            from headroom.proxy.memory_handler import MemoryMode
+                # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
+                # into the typed ``MemoryMode`` enum. Unknown values raise
+                # loudly per the no-silent-fallback policy.
+                from headroom.proxy.memory_handler import MemoryMode
 
-            try:
-                _memory_mode = MemoryMode(config.memory_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_mode={config.memory_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryMode]}"
-                ) from exc
+                try:
+                    _memory_mode = MemoryMode(config.memory_mode)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid memory_mode={config.memory_mode!r}; "
+                        f"expected one of {[m.value for m in MemoryMode]}"
+                    ) from exc
 
-            from headroom.memory.storage_router import MemoryStorageMode
+                from headroom.memory.storage_router import MemoryStorageMode
 
-            try:
-                _storage_mode = MemoryStorageMode(config.memory_storage_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryStorageMode]}"
-                ) from exc
+                try:
+                    _storage_mode = MemoryStorageMode(config.memory_storage_mode)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
+                        f"expected one of {[m.value for m in MemoryStorageMode]}"
+                    ) from exc
 
-            memory_config = MemoryConfig(
-                enabled=True,
-                backend=config.memory_backend,
-                db_path=_mem_db_path,
-                inject_tools=config.memory_inject_tools,
-                use_native_tool=config.memory_use_native_tool,
-                inject_context=config.memory_inject_context,
-                top_k=config.memory_top_k,
-                min_similarity=config.memory_min_similarity,
-                mode=_memory_mode,
-                storage_mode=_storage_mode,
-                project_root_override=config.memory_project_root_override,
-                qdrant_url=config.memory_qdrant_url,
-                qdrant_host=config.memory_qdrant_host,
-                qdrant_port=config.memory_qdrant_port,
-                qdrant_api_key=config.memory_qdrant_api_key,
-                neo4j_uri=config.memory_neo4j_uri,
-                neo4j_user=config.memory_neo4j_user,
-                neo4j_password=config.memory_neo4j_password,
-                bridge_enabled=config.memory_bridge_enabled,
-                bridge_md_paths=config.memory_bridge_md_paths,
-                bridge_md_format=config.memory_bridge_md_format,
-                bridge_auto_import=config.memory_bridge_auto_import,
-                bridge_export_path=config.memory_bridge_export_path,
-            )
-            self.memory_handler = MemoryHandler(
-                memory_config,
-                agent_type=config.traffic_learning_agent_type,
-            )
-
-            # Migration UX (GH #462). When the user is on the new
-            # project-scoped default but a legacy single-file DB exists
-            # with prior memories, surface that clearly so it doesn't
-            # look like an upgrade ate their data.
-            if _storage_mode is MemoryStorageMode.PROJECT:
-                _legacy_path = Path(_mem_db_path)
-                if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
-                    logger.info(
-                        "event=memory_storage_legacy_detected path=%s mode=project "
-                        "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
-                        _legacy_path,
-                    )
-
-            # The Memory Bridge binds to the single legacy backend at
-            # init time; it doesn't (yet) follow per-project routing.
-            # Warn so users running bridge + project mode aren't
-            # surprised that only the legacy DB syncs with markdown.
-            if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
-                logger.warning(
-                    "event=memory_bridge_global_only mode=project "
-                    "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                memory_config = MemoryConfig(
+                    enabled=True,
+                    backend=config.memory_backend,
+                    db_path=_mem_db_path,
+                    inject_tools=config.memory_inject_tools,
+                    use_native_tool=config.memory_use_native_tool,
+                    inject_context=config.memory_inject_context,
+                    top_k=config.memory_top_k,
+                    min_similarity=config.memory_min_similarity,
+                    mode=_memory_mode,
+                    storage_mode=_storage_mode,
+                    project_root_override=config.memory_project_root_override,
+                    qdrant_url=config.memory_qdrant_url,
+                    qdrant_host=config.memory_qdrant_host,
+                    qdrant_port=config.memory_qdrant_port,
+                    qdrant_api_key=config.memory_qdrant_api_key,
+                    neo4j_uri=config.memory_neo4j_uri,
+                    neo4j_user=config.memory_neo4j_user,
+                    neo4j_password=config.memory_neo4j_password,
+                    bridge_enabled=config.memory_bridge_enabled,
+                    bridge_md_paths=config.memory_bridge_md_paths,
+                    bridge_md_format=config.memory_bridge_md_format,
+                    bridge_auto_import=config.memory_bridge_auto_import,
+                    bridge_export_path=config.memory_bridge_export_path,
                 )
+                self.memory_handler = MemoryHandler(
+                    memory_config,
+                    agent_type=config.traffic_learning_agent_type,
+                )
+
+                # Migration UX (GH #462). When the user is on the new
+                # project-scoped default but a legacy single-file DB exists
+                # with prior memories, surface that clearly so it doesn't
+                # look like an upgrade ate their data.
+                if _storage_mode is MemoryStorageMode.PROJECT:
+                    _legacy_path = Path(_mem_db_path)
+                    if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
+                        logger.info(
+                            "event=memory_storage_legacy_detected path=%s mode=project "
+                            "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
+                            _legacy_path,
+                        )
+
+                # The Memory Bridge binds to the single legacy backend at
+                # init time; it doesn't (yet) follow per-project routing.
+                # Warn so users running bridge + project mode aren't
+                # surprised that only the legacy DB syncs with markdown.
+                if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
+                    logger.warning(
+                        "event=memory_bridge_global_only mode=project "
+                        "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                    )
 
         # Usage Reporter (licence validation + phone-home for managed deployments).
         # Explicit opt-in only: a licence being present must not start outbound

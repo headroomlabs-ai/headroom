@@ -281,9 +281,53 @@ def _read_text(path: Path) -> str:
     return fsutil.read_text(path)
 
 
-def _write_text(path: Path, content: str) -> None:
-    """Write a text file as UTF-8 without translating line endings (preserves CRLF)."""
-    fsutil.write_text(path, content)
+def _project_state_root(path: Path) -> Path | None:
+    """Project root for a project-local state path (``<root>/.claude/<file>``).
+
+    Returns ``None`` when the root is the user's home directory, matching the
+    shared policy that home/global state keeps dotfile-symlink support.
+    """
+    parent = path.parent
+    root = parent.parent if parent.name == ".claude" else parent
+    if fsutil.is_home_path(root):
+        return None
+    return root
+
+
+def _prepare_project_memory_db(*, cwd: Path | None = None) -> Path:
+    """Create ``<cwd>/.headroom`` safely and validate the memory DB targets.
+
+    The repository can commit ``.headroom`` or the SQLite files as symlinks;
+    create the directory through descriptor-anchored, no-follow operations and
+    refuse symlinked/escaping DB and graph-DB paths before anything uses them.
+    """
+    root = Path(os.path.abspath(cwd or Path.cwd()))
+    db_path = root / ".headroom" / "memory.db"
+    if fsutil.is_home_path(root):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        return db_path
+    from headroom.memory.storage_paths import guard_memory_db_path
+
+    return guard_memory_db_path(db_path, create_parent=True, cwd=root)
+
+
+_AUTO_SCOPE = object()
+
+
+def _write_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
+    """Write a text file as UTF-8 without translating line endings (preserves CRLF).
+
+    *root* selects the scope: omitted means infer from cwd (project writes are
+    confined and never follow symlinks); ``None`` is an explicit user/global
+    scope (custom ``CODEX_HOME`` etc. keep dotfile-symlink behavior); a Path is
+    that project root, written without following symlinks.
+    """
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
+        fsutil.write_text(path, content)
+    else:
+        assert isinstance(effective, Path)
+        fsutil.write_text(path, content, follow_symlinks=False, root=effective)
 
 
 def _read_settings_for_write(path: Path) -> dict[str, Any]:
@@ -446,9 +490,30 @@ def _claude_bedrock_bypass_reason(
     return None
 
 
-def _append_text(path: Path, content: str) -> None:
-    """Append to a text file as UTF-8 without translating line endings."""
-    fsutil.append_text(path, content)
+def _instruction_write_root(file_path: Path) -> Path | None:
+    """Nearest existing ancestor directory to confine a project instruction write.
+
+    Refuses a symlinked/non-directory ancestor so a missing nested path cannot
+    be created through a repository-committed symlink. Returns ``None`` when
+    that ancestor is ``$HOME`` (user-global state keeps dotfile symlinks).
+    """
+    root = fsutil.nearest_existing_dir(file_path.parent)
+    if fsutil.is_home_path(root):
+        return None
+    return root
+
+
+def _append_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
+    """Append to a text file as UTF-8 without translating line endings.
+
+    *root* selects the scope exactly like :func:`_write_text`.
+    """
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
+        fsutil.append_text(path, content)
+    else:
+        assert isinstance(effective, Path)
+        fsutil.append_text(path, content, follow_symlinks=False, root=effective)
 
 
 _WRAP_PROXY_TIMEOUT_ENV = "HEADROOM_WRAP_PROXY_TIMEOUT"
@@ -1423,6 +1488,12 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
     """
 
     path = settings_path or (Path.home() / ".claude" / "settings.json")
+    root = _project_state_root(path) if settings_path is not None else None
+    if root is not None:
+        try:
+            fsutil.check_write_path(path, root=root)
+        except OSError:
+            return False
     if not path.exists():
         return False
 
@@ -1495,7 +1566,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
     if not changed:
         return False
 
-    _write_text(path, json.dumps(payload, indent=2) + "\n")
+    _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
     return True
 
 
@@ -1589,6 +1660,41 @@ def _wrap_owners_path(settings_path: Path) -> Path:
     return settings_path.parent / ".headroom_wrap_owners.json"
 
 
+def _wrap_settings_lock_path(settings_path: Path) -> Path:
+    return settings_path.parent / ".headroom_wrap_settings.lock"
+
+
+def _validate_project_wrap_state(settings_path: Path) -> None:
+    """Refuse symlinked/escaping project wrap state before reading or writing.
+
+    Raises ``PermissionError`` (an ``OSError``) on the first unsafe path among
+    the settings file, marker, owners and lock — all of which a repository can
+    commit as symlinks. Home/global state (``$HOME``) is exempt so dotfile
+    symlinks keep working.
+    """
+    root = _project_state_root(settings_path)
+    if root is None:
+        return
+    for state in (
+        settings_path,
+        _wrap_marker_path(settings_path),
+        _wrap_owners_path(settings_path),
+        _wrap_settings_lock_path(settings_path),
+    ):
+        fsutil.check_write_path(state, root=root)
+
+
+def _read_previous_env_value(settings_path: Path, key: str) -> str | None:
+    """Read *key*'s current value from safe settings without modifying the file."""
+    try:
+        payload = _read_settings_for_write(settings_path)
+    except (OSError, click.ClickException):
+        return None
+    env_map = payload.get("env")
+    value = env_map.get(key) if isinstance(env_map, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def _wrap_settings_lock(settings_path: Path) -> Any:
     """Serialize settings read-modify-write across concurrent wrap sessions.
 
@@ -1599,10 +1705,31 @@ def _wrap_settings_lock(settings_path: Path) -> Any:
     """
     from contextlib import nullcontext
 
-    lock_path = settings_path.parent / ".headroom_wrap_settings.lock"
+    lock_path = _wrap_settings_lock_path(settings_path)
+    root = _project_state_root(settings_path)
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = open(lock_path, "a+b")  # noqa: SIM115
+        if root is not None:
+            fsutil.check_write_path(lock_path, root=root)
+            fsutil.makedirs_confined(lock_path.parent, root=root)
+        else:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"refusing to open {lock_path}: symlink not allowed") from exc
+            raise
+        lock_file = os.fdopen(fd, "a+b")  # noqa: SIM115
+    except PermissionError:
+        # A symlink or escaping path is a security refusal, not degraded state.
+        raise
     except OSError:
         # Matches _proxy_start_lock: a workspace that cannot hold lock state is
         # degraded, not unusable.
@@ -1654,8 +1781,12 @@ def _locked_file(lock_file: Any) -> Any:
 
 
 def _read_wrap_owners(settings_path: Path) -> dict[str, Any]:
+    target = _wrap_owners_path(settings_path)
+    root = _project_state_root(settings_path)
     try:
-        rec = json.loads(_read_text(_wrap_owners_path(settings_path)))
+        if root is not None:
+            fsutil.check_write_path(target, root=root)
+        rec = json.loads(_read_text(target))
     except (OSError, ValueError):
         return {}
     return rec if isinstance(rec, dict) else {}
@@ -1663,11 +1794,14 @@ def _read_wrap_owners(settings_path: Path) -> dict[str, Any]:
 
 def _write_wrap_owners(settings_path: Path, owners: dict[str, Any]) -> None:
     target = _wrap_owners_path(settings_path)
+    root = _project_state_root(settings_path)
     try:
         if not owners:
             target.unlink(missing_ok=True)
             return
-        _write_text(target, json.dumps(owners, indent=2) + "\n")
+        _write_text(target, json.dumps(owners, indent=2) + "\n", root=root)
+    except PermissionError as exc:
+        click.echo(f"  Warning: refusing to update wrap owners: {exc}", err=True)
     except OSError:
         pass
 
@@ -1824,7 +1958,13 @@ def _write_wrap_marker(settings_path: Path, *, port: int, key: str, previous: st
             "key": key,
             "previous": previous,
         }
-        _write_text(_wrap_marker_path(settings_path), json.dumps(payload))
+        _write_text(
+            _wrap_marker_path(settings_path),
+            json.dumps(payload),
+            root=_project_state_root(settings_path),
+        )
+    except PermissionError as exc:
+        click.echo(f"  Warning: refusing to update wrap marker: {exc}", err=True)
     except OSError:
         pass
 
@@ -1849,6 +1989,7 @@ def _rehome_wrap_marker(
     already accurate.
     """
     marker_path = _wrap_marker_path(settings_path)
+    root = _project_state_root(settings_path)
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key or marker.get("pid") != os.getpid():
         return
@@ -1871,14 +2012,20 @@ def _rehome_wrap_marker(
                     "previous": original,
                 }
             ),
+            root=root,
         )
+    except PermissionError as exc:
+        click.echo(f"  Warning: refusing to update wrap marker: {exc}", err=True)
     except OSError:
         pass
 
 
 def _read_wrap_marker(settings_path: Path) -> dict[str, Any] | None:
     marker = _wrap_marker_path(settings_path)
+    root = _project_state_root(settings_path)
     try:
+        if root is not None:
+            fsutil.check_write_path(marker, root=root)
         rec = json.loads(_read_text(marker))
     except (OSError, ValueError):
         return None
@@ -1932,6 +2079,10 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
     Called before writing a fresh base_url entry so a crashed wrap session's
     leftover doesn't get treated as this session's own state to restore later.
     """
+    try:
+        _validate_project_wrap_state(settings_path)
+    except OSError:
+        return None
     # Preserve the default no-marker path without creating lock artifacts.
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key or not _wrap_marker_is_stale(marker):
@@ -1985,6 +2136,10 @@ def _check_and_clear_dead_wrap_marker(settings_path: Path, *, key: str) -> str |
     is never cleared. Returns the restored prior value, or None when there was
     nothing dead to clean up.
     """
+    try:
+        _validate_project_wrap_state(settings_path)
+    except OSError:
+        return None
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key:
         return None
@@ -2099,6 +2254,13 @@ def _ensure_claude_wrap_selfheal_hook(settings_path: Path) -> None:
     Idempotent — an existing entry carrying the marker is not duplicated; if its
     command drifted (hand edit, moved headroom binary) it is rewritten in place.
     """
+    root = _project_state_root(settings_path)
+    if root is not None:
+        try:
+            fsutil.check_write_path(settings_path, root=root)
+        except OSError as exc:
+            click.echo(f"  Warning: refusing to update {settings_path}: {exc}", err=True)
+            return
     payload = _read_settings_for_write(settings_path)
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
     entries = (
@@ -2126,8 +2288,11 @@ def _ensure_claude_wrap_selfheal_hook(settings_path: Path) -> None:
         )
     hooks["SessionStart"] = entries
     payload["hooks"] = hooks
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+    if root is not None:
+        fsutil.makedirs_confined(settings_path.parent, root=root)
+    else:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text(settings_path, json.dumps(payload, indent=2) + "\n", root=root)
 
 
 def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
@@ -2137,6 +2302,12 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     marker in the project-local settings.local.json. Returns True if anything
     was removed. Unrelated hooks and user-authored entries are left untouched.
     """
+    root = _project_state_root(settings_path)
+    if root is not None:
+        try:
+            fsutil.check_write_path(settings_path, root=root)
+        except OSError:
+            return False
     if not settings_path.exists():
         return False
     try:
@@ -2181,7 +2352,7 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     else:
         payload.pop("hooks", None)
     if payload:
-        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _write_text(settings_path, json.dumps(payload, indent=2) + "\n", root=root)
     else:
         settings_path.unlink(missing_ok=True)
     return True
@@ -2212,7 +2383,20 @@ def _write_claude_wrap_base_url(
     """
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
     key = _claude_wrap_base_url_env_key(foundry_mode=foundry_mode, vertex_mode=vertex_mode)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    root = _project_state_root(path)
+    try:
+        _validate_project_wrap_state(path)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to write project wrap state: {exc}", err=True)
+        try:
+            fsutil.check_write_path(path, root=root)
+        except OSError:
+            return None
+        return _read_previous_env_value(path, key)
+    if root is not None:
+        fsutil.makedirs_confined(path.parent, root=root)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with _wrap_settings_lock(path):
         payload = _read_settings_for_write(path)
         env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
@@ -2223,7 +2407,7 @@ def _write_claude_wrap_base_url(
         _claim_wrap_key(path, key, previous, port=port)
         env_map[key] = proxy_url
         payload["env"] = env_map
-        _write_text(path, json.dumps(payload, indent=2) + "\n")
+        _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
         if port is not None:
             _write_wrap_marker(path, port=port, key=key, previous=previous)
     return previous
@@ -2238,7 +2422,20 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
     process, and is restored transactionally when the wrap session exits.
     """
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    root = _project_state_root(path)
+    try:
+        _validate_project_wrap_state(path)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to write project wrap state: {exc}", err=True)
+        try:
+            fsutil.check_write_path(path, root=root)
+        except OSError:
+            return None
+        return _read_previous_env_value(path, _TOOL_SEARCH_ENV)
+    if root is not None:
+        fsutil.makedirs_confined(path.parent, root=root)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with _wrap_settings_lock(path):
         payload = _read_settings_for_write(path)
         env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
@@ -2246,7 +2443,7 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
         _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous)
         env_map[_TOOL_SEARCH_ENV] = value
         payload["env"] = env_map
-        _write_text(path, json.dumps(payload, indent=2) + "\n")
+        _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
     return previous
 
 
@@ -2292,6 +2489,10 @@ def _restore_claude_wrap_base_url(
     key = _key_override or _claude_wrap_base_url_env_key(
         foundry_mode=foundry_mode, vertex_mode=vertex_mode
     )
+    try:
+        _validate_project_wrap_state(path)
+    except OSError:
+        return
     with nullcontext() if _lock_held else _wrap_settings_lock(path):
         # Another live wrap session in this project may still be using the key.
         # Restoring underneath it silently unroutes a running session -- traffic
@@ -2334,7 +2535,7 @@ def _restore_claude_wrap_base_url(
             env_map[key] = restore_to
             payload["env"] = env_map
         if payload:
-            _write_text(path, json.dumps(payload, indent=2) + "\n")
+            _write_text(path, json.dumps(payload, indent=2) + "\n", root=_project_state_root(path))
         else:
             path.unlink(missing_ok=True)
         _clear_wrap_marker(path, key=key)
@@ -2618,16 +2819,30 @@ def _inject_serena_instructions(file_path: Path, verbose: bool = False) -> bool:
     """
     if not _serena_instructions_opt_in():
         return False
-    if file_path.exists():
-        existing = _read_text(file_path)
-        if _SERENA_MARKER in existing:
-            if verbose:
-                click.echo(f"  Serena instructions already in {file_path.name}")
-            return True
-        _append_text(file_path, "\n\n" + SERENA_INSTRUCTIONS_BLOCK)
-    else:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(file_path, SERENA_INSTRUCTIONS_BLOCK)
+    try:
+        root = _instruction_write_root(file_path)
+        if root is not None:
+            fsutil.check_write_path(file_path, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
+    try:
+        if file_path.exists():
+            existing = _read_text(file_path)
+            if _SERENA_MARKER in existing:
+                if verbose:
+                    click.echo(f"  Serena instructions already in {file_path.name}")
+                return True
+            _append_text(file_path, "\n\n" + SERENA_INSTRUCTIONS_BLOCK, root=root)
+        else:
+            if root is not None:
+                fsutil.makedirs_confined(file_path.parent, root=root)
+            else:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text(file_path, SERENA_INSTRUCTIONS_BLOCK, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
 
     click.echo(f"  Serena instructions injected into {file_path}")
     return True
@@ -4027,7 +4242,7 @@ def _inject_codex_provider_config(port: int) -> str | None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Codex config: injected Headroom provider (WS + HTTP) into {config_file}")
         if custom_upstream_base_url:
             click.echo(
@@ -4092,7 +4307,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 backup_file.unlink()
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             # Init's helper may predate wrap but its only reference was just
             # removed. Cleanup checks all retained providers before deleting it.
             cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
@@ -4144,7 +4359,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 if helper_was_referenced is True:
                     cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             if helper_was_referenced is True:
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
             return "cleaned", config_file
@@ -4324,7 +4539,7 @@ def _inject_memory_mcp_config(user_id: str) -> None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Memory MCP: registered in {config_file}")
     except Exception as e:
         click.echo(f"  Warning: could not register memory MCP: {e}")
@@ -4347,14 +4562,28 @@ def _inject_memory_agents_md(file_path: Path) -> bool:
         "Memory is your first source of truth for anything not visible in the current conversation.\n"
     )
 
-    if file_path.exists():
-        existing = _read_text(file_path)
-        if _MEMORY_AGENTS_MARKER in existing:
-            return True  # Already injected
-        _append_text(file_path, "\n\n" + memory_block)
-    else:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(file_path, memory_block)
+    try:
+        root = _instruction_write_root(file_path)
+        if root is not None:
+            fsutil.check_write_path(file_path, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
+    try:
+        if file_path.exists():
+            existing = _read_text(file_path)
+            if _MEMORY_AGENTS_MARKER in existing:
+                return True  # Already injected
+            _append_text(file_path, "\n\n" + memory_block, root=root)
+        else:
+            if root is not None:
+                fsutil.makedirs_confined(file_path.parent, root=root)
+            else:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text(file_path, memory_block, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
 
     click.echo(f"  Memory guidance injected into {file_path.name}")
     return True
@@ -6662,9 +6891,7 @@ def claude(
     # Memory sync BEFORE proxy startup — sync headroom DB ↔ Claude's files
     if memory:
         try:
-            mem_dir = Path.cwd() / ".headroom"
-            mem_dir.mkdir(parents=True, exist_ok=True)
-            _sync_db = str(mem_dir / "memory.db")
+            _sync_db = str(_prepare_project_memory_db())
             _sync_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
 
             click.echo(f"  Syncing memory (user={_sync_user})...")
@@ -7852,45 +8079,49 @@ def _prepare_codex_wrap_state(
     )
 
     # Setup memory MCP server for Codex (native tool integration)
+    memory_storage_ready = False
     if memory:
         click.echo("  Setting up memory for Codex...")
-        mem_dir = Path.cwd() / ".headroom"
-        mem_dir.mkdir(parents=True, exist_ok=True)
-        db_path = str(mem_dir / "memory.db")
-        mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
-
-        # Register MCP server in Codex config
-        _inject_memory_mcp_config(mem_user)
-
-        # Inject memory guidance into project AGENTS.md
-        agents_md = Path.cwd() / "AGENTS.md"
-        _inject_memory_agents_md(agents_md)
-
-        # Sync Claude's memories → DB so MCP search finds them
         try:
-            import asyncio
+            db_path = str(_prepare_project_memory_db())
+        except OSError as exc:
+            click.echo(f"  Warning: refusing project memory store: {exc}")
+        else:
+            memory_storage_ready = True
+            mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
 
-            from headroom.memory.sync import _build_sync_backend, sync_import
-            from headroom.memory.sync_adapters.claude_code import (
-                ClaudeCodeAdapter,
-                get_claude_memory_dir,
-            )
+            # Register MCP server in Codex config
+            _inject_memory_mcp_config(mem_user)
 
-            claude_memory_dir = get_claude_memory_dir()
+            # Inject memory guidance into project AGENTS.md
+            agents_md = Path.cwd() / "AGENTS.md"
+            _inject_memory_agents_md(agents_md)
 
-            async def _import_claude_memories() -> int:
-                backend = _build_sync_backend(db_path)
-                await backend._ensure_initialized()
-                adapter = ClaudeCodeAdapter(claude_memory_dir)
-                count = await sync_import(backend, adapter, mem_user)
-                await backend.close()
-                return count
+            # Sync Claude's memories → DB so MCP search finds them
+            try:
+                import asyncio
 
-            imported = asyncio.run(_import_claude_memories())
-            if imported:
-                click.echo(f"  Memory: imported {imported} memories from Claude")
-        except Exception as e:
-            click.echo(f"  Warning: Claude memory import failed: {e}")
+                from headroom.memory.sync import _build_sync_backend, sync_import
+                from headroom.memory.sync_adapters.claude_code import (
+                    ClaudeCodeAdapter,
+                    get_claude_memory_dir,
+                )
+
+                claude_memory_dir = get_claude_memory_dir()
+
+                async def _import_claude_memories() -> int:
+                    backend = _build_sync_backend(db_path)
+                    await backend._ensure_initialized()
+                    adapter = ClaudeCodeAdapter(claude_memory_dir)
+                    count = await sync_import(backend, adapter, mem_user)
+                    await backend.close()
+                    return count
+
+                imported = asyncio.run(_import_claude_memories())
+                if imported:
+                    click.echo(f"  Memory: imported {imported} memories from Claude")
+            except Exception as e:
+                click.echo(f"  Warning: Claude memory import failed: {e}")
 
     # Inject Headroom provider into Codex config so WebSocket traffic also
     # routes through the proxy.  Codex ignores OPENAI_BASE_URL for its WS
@@ -7899,7 +8130,7 @@ def _prepare_codex_wrap_state(
     # the config file.  Re-inject MCP config after if memory is enabled.
     if persistent_routing:
         _inject_codex_provider_config(port)
-        if memory:
+        if memory and memory_storage_ready:
             _inject_memory_mcp_config(os.environ.get("USER", os.environ.get("USERNAME", "default")))
 
 
@@ -9321,8 +9552,11 @@ def opencode(
     # Launch-time memory setup must follow the temporary provider check.
     def setup_opencode_memory() -> None:
         click.echo("  Setting up memory for OpenCode...")
-        mem_dir = Path.cwd() / ".headroom"
-        mem_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _prepare_project_memory_db()
+        except OSError as exc:
+            click.echo(f"  Warning: refusing project memory store: {exc}")
+            return
         mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
         _inject_memory_mcp_config(mem_user)
         agents_md = Path.cwd() / "AGENTS.md"
@@ -9533,7 +9767,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
             click.echo(f"  Nothing to undo: {config_file} is not valid JSON.")
             status = "noop"
         elif remove_managed_opencode_provider(data, managed_state):
-            _write_text(config_file, json.dumps(data, indent=2) + "\n")
+            _write_text(config_file, json.dumps(data, indent=2) + "\n", root=None)
             click.echo(
                 f"  Removed Headroom's provider entry from {config_file}; other content preserved."
             )
@@ -9549,7 +9783,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
         if _PROVIDER_MARKER_START in content or _MCP_MARKER_START in content:
             cleaned = strip_opencode_headroom_blocks(content)
             if cleaned.strip():
-                _write_text(config_file, cleaned + "\n")
+                _write_text(config_file, cleaned + "\n", root=None)
                 click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
                 status = "cleaned"
             else:
