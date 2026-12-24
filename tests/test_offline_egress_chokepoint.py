@@ -196,7 +196,11 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     # the original, delenv then clears it) so teardown puts it back...
     import headroom.offline
 
-    for pin in (headroom.offline._litellm_cost_map_pin, headroom.offline._crewai_telemetry_pin):
+    for pin in (
+        headroom.offline._litellm_cost_map_pin,
+        headroom.offline._crewai_telemetry_pin,
+        headroom.offline._hf_telemetry_pin,
+    ):
         monkeypatch.setenv(pin.name, "")
         monkeypatch.delenv(pin.name)
         # ...and the pin's memory of the value it replaced, which would
@@ -831,6 +835,104 @@ class TestHuggingFaceDownloadOffline:
 
         monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
         return seen
+
+    @pytest.mark.parametrize("operator_value, at_load", [(None, "NO"), ("YES", "YES")])
+    def test_model_load_disables_hub_kernels_unless_the_operator_chose(
+        self, monkeypatch: pytest.MonkeyPatch, operator_value: str | None, at_load: str
+    ) -> None:
+        from headroom.onnx_runtime import hf_from_pretrained_local_first
+
+        monkeypatch.setenv("USE_HUB_KERNELS", operator_value or "")
+        if operator_value is None:
+            monkeypatch.delenv("USE_HUB_KERNELS")
+
+        def loader(name: str, **kwargs: object) -> str | None:
+            return os.environ.get("USE_HUB_KERNELS")
+
+        assert hf_from_pretrained_local_first(loader, "acme/model", purpose="test") == at_load
+
+    def test_offline_overrides_an_operator_hub_kernels_opt_in(
+        self, offline: None, no_sockets: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from headroom.onnx_runtime import hf_from_pretrained_local_first
+
+        monkeypatch.setenv("USE_HUB_KERNELS", "YES")
+
+        def loader(name: str, **kwargs: object) -> str | None:
+            return os.environ.get("USE_HUB_KERNELS")
+
+        assert hf_from_pretrained_local_first(loader, "acme/model", purpose="test") == "NO"
+
+    @staticmethod
+    def _seeded_hub_with_sockets_recorded(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> list[object]:
+        """A real Hub with one cached file, no agent registry, and a socket log."""
+        from huggingface_hub import constants
+        from huggingface_hub.utils import _detect_agent
+
+        repo = tmp_path / "models--acme--model"
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text("a" * 40)
+        (repo / "snapshots" / ("a" * 40)).mkdir(parents=True)
+        (repo / "snapshots" / ("a" * 40) / "config.json").write_text('{"model_type": "bert"}')
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+        monkeypatch.setattr(constants, "HF_HUB_DISABLE_TELEMETRY", False)
+        # No agent registry on disk or in memory: the Hub would go and fetch one.
+        monkeypatch.setattr(constants, "AGENT_HARNESSES_PATH", str(tmp_path / "harnesses.json"))
+        monkeypatch.setattr(_detect_agent, "_registry", None)
+        events: list[object] = []
+
+        def refuse(*args: object, **kwargs: object) -> None:
+            events.append(args)
+            raise OSError("network blocked")
+
+        monkeypatch.setattr(socket, "getaddrinfo", refuse)
+        monkeypatch.setattr(socket.socket, "connect", refuse)
+        return events
+
+    @staticmethod
+    def _load_cached_config(name: str, *, local_files_only: bool, **kwargs: object) -> str:
+        from huggingface_hub import hf_hub_download
+
+        return str(hf_hub_download(name, "config.json", local_files_only=local_files_only))
+
+    def test_a_cache_hit_opens_no_socket_from_an_already_imported_hub(
+        self, offline: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from huggingface_hub import constants
+
+        from headroom.onnx_runtime import (
+            hf_from_pretrained_local_first,
+            hf_hub_download_local_first,
+        )
+
+        events = self._seeded_hub_with_sockets_recorded(monkeypatch, tmp_path)
+        assert hf_hub_download_local_first("acme/model", "config.json").endswith("config.json")
+        monkeypatch.setattr(constants, "HF_HUB_DISABLE_TELEMETRY", False)
+        hf_from_pretrained_local_first(self._load_cached_config, "acme/model", purpose="test")
+        assert events == []
+
+    def test_a_cache_only_lookup_opens_no_socket_while_online(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from huggingface_hub import constants
+
+        from headroom.onnx_runtime import (
+            hf_from_pretrained_local_first,
+            hf_hub_download_local_first,
+        )
+
+        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+        events = self._seeded_hub_with_sockets_recorded(monkeypatch, tmp_path)
+        path = hf_hub_download_local_first("acme/model", "config.json", allow_network=False)
+        assert path.endswith("config.json")
+        hf_from_pretrained_local_first(
+            self._load_cached_config, "acme/model", purpose="test", allow_network=False
+        )
+        assert events == []
+        assert constants.HF_HUB_DISABLE_TELEMETRY is False
 
     def test_a_cold_cache_is_refused(
         self, offline: None, no_sockets: None, monkeypatch: pytest.MonkeyPatch

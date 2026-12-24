@@ -340,7 +340,7 @@ def _load_tokenizer(tokenizer_name: str):
     # different snapshot, and loading it would defeat the pin.
     revision = _revision_for(tokenizer_name)
 
-    from headroom.offline import apply_offline_env, guard_egress, is_offline
+    from headroom.offline import apply_offline_env, guard_egress, hf_cache_only, is_offline
 
     offline = is_offline()
     if offline:
@@ -354,12 +354,13 @@ def _load_tokenizer(tokenizer_name: str):
         # publishes inside the proxy. Every tokenizer we map is a plain vocabulary
         # that loads fine without it; a repo that genuinely needs custom code is a
         # repo we are not willing to execute.
-        return AutoTokenizer.from_pretrained(
-            tokenizer_name,
-            revision=revision,
-            trust_remote_code=False,
-            local_files_only=True,
-        )
+        with hf_cache_only():
+            return AutoTokenizer.from_pretrained(
+                tokenizer_name,
+                revision=revision,
+                trust_remote_code=False,
+                local_files_only=True,
+            )
     except Exception:
         pass  # Not in the local cache — try the network below, bounded.
 
@@ -674,7 +675,7 @@ class HuggingFaceTokenizer(BaseTokenizer):
             # 3-token reply overhead), against a true 1,003 tokens. That is a
             # ~99.8% undercount on every HF-routed family whose resolved
             # tokenizer carries a chat template — llama, qwen, deepseek, phi,
-            # yi, falcon, starcoder. pyproject pins transformers>=5.5.0,<6.0,
+            # yi, falcon, starcoder. pyproject pins transformers>=5.25.0,<6.0,
             # so the affected version is the only installable one.
             formatted = self.tokenizer.apply_chat_template(
                 messages,
