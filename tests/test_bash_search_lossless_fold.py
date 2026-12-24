@@ -771,6 +771,8 @@ _LISTING_COMMANDS = [
     "cd repo && find src tests -newer setup.py",
     "bash -lc 'find . -type f'",
     "cd . && find . -name '*.py'",
+    "cd . && find . -type f",
+    "cd ${REPO} 2>/dev/null; find .",  # only a plain redirect in the "cd" prefix
     "cd a; cd b &&\nfind .",  # a line break after "&&" continues the command
     "find . -name 'a&b'",  # a quoted "&" ends no command
     "find . -name '*.py' 2>&1 | sort",  # nor does one in a redirect
@@ -791,8 +793,7 @@ _LISTING_COMMANDS = [
     "rg --files-with-matches x",
     "rg --files-without-match x",
     "rg.exe --files",
-    ".\\rg.exe --files tests",
-    "C:\\tools\\rg.exe -l x",
+    "/bin/rg --files",
     "rg --regexp pat -l src",
     "rg --glob=*.py -l x",
     "rg 'a # b' -l src",  # a quoted # starts no comment
@@ -948,6 +949,15 @@ _OTHER_COMMANDS = [
     "POSIXLY_CORRECT=1 grep -h step -l steps.sh",
     "./find .",
     "tools/rg --files",
+    "/home/me/repo/find .",
+    "/usr/bin/../../home/me/repo/find .",
+    "timeout 5 /home/me/repo/find .",
+    "/home/me/repo/bash -c 'find .'",
+    "bash -c '/home/me/repo/find .'",
+    ".\\rg.exe --files tests",
+    "C:\\repo\\rg.exe -l x",
+    "python3 -m find",
+    "uv run find .",
     ".\\find .",
     # grep takes a shortened option name, so "-l" is the pattern.
     "grep --reg -l steps.sh",
@@ -1022,6 +1032,10 @@ _OTHER_COMMANDS = [
     "cd .\ncat steps.sh && find . -name '*.py'",
     "cd\ncat steps.sh && find . -name '*.py'",
     "cd . && cd sub\ncat steps.sh; find . -name '*.py'",
+    "cd . > >(cat steps.sh) && find . -name absent",  # Bash runs what is in ">(...)"
+    "cd . && cd . 2> >(cat steps.sh); find . -name absent",
+    "cd <(cat steps.sh >&2); find . -name absent",
+    "cd (./show.sh) ; find . -name absent",  # PowerShell runs it
     # A single "&" ends the command and runs it in the background.
     "find . -name '*.py' 2>&1 & cat steps.sh",
     "find . -type f > inventory.txt & cat steps.sh",
@@ -1135,7 +1149,7 @@ def test_ignores_commands_that_do_not_list_files(command) -> None:
         "rg --files crates",
         "rg -l HashMap crates",
         "fd -e rs | sort",
-        ".\\rg.exe --files crates",
+        "rg.exe --files crates",
         "Resolve-Path -Relative .\\crates\\*\\src\\*\\*.rs",
         "rg --files .\\crates\\",
         "bash -c 'rg --files crates |\n sort'",
@@ -1222,6 +1236,10 @@ def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, token
         "grep -h -m $[100 -LINENO] '^\\./' steps.sh",
         "rg --files | sort -t *",
         "cd .\ncat steps.sh && find . -name '*.py'",
+        "cd . > >(cat steps.sh) && find . -name absent",
+        "./find .",
+        "/home/me/repo/find .",
+        "python3 -m find",
         "find . -name '*.py' 2>&1 & cat steps.sh",
     ):
         out, transforms = send(command, rows, tokenizer)
@@ -1231,6 +1249,8 @@ def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, token
         f"find {root} -type f",
         f"find {root} -name '*.sh'",
         f"rg --files {root}",
+        f"cd . && find {root} -type f",
+        f"/usr/bin/find {root} -type f",
         f"cd . && find {root} -name '*.sh' 2>&1",
         f"find {root} -not -name 'a&b'",
     ):

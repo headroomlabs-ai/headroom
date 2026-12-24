@@ -290,6 +290,10 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
                 "cat steps.sh",
                 "find . -name steps.sh -exec cat {} +",
                 "rg --no-filename prepare steps.sh",
+                "./find .",
+                "/home/me/repo/find .",
+                "python3 -m find",
+                "cd . > >(cat steps.sh) && find . -name absent",
             ] {
                 let (out, _) = run_command(command, &steps);
                 assert_eq!(out.as_deref().unwrap_or(&steps), steps, "{command}");
@@ -299,6 +303,7 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
             for command in [
                 format!("find {root} -name '*.sh'"),
                 format!("rg --files {root}"),
+                format!("cd . && /usr/bin/find {root} -type f"),
             ] {
                 let (out, action) = run_command(&command, &steps);
                 assert!(

@@ -1419,7 +1419,7 @@ _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;<>\n]")
 # A redirect that is no part of the command's words and reads no file, spelled as every
 # shell reads it.
 _PLAIN_REDIRECT_RE = re.compile(
-    r"(?<!\S)(?:\d?>\s*(?:&\d|/dev/null|\$null)|<\s*/dev/null)(?=[\s|]|$)"
+    r"(?<!\S)(?:\d?>\s*(?:&\d|/dev/null|\$null)|<\s*/dev/null)(?=[\s|;&]|$)"
 )
 # What else in a masked command splits its words or starts another command: a background
 # `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`), Bash's brace list
@@ -1451,8 +1451,9 @@ _PLAIN_PREFIX_RE = re.compile(
     r"(?:/(?:usr/)?bin/)?(?:rtk|sudo|env|time|nice|ionice|nohup|stdbuf|command|timeout)"
     r"|-(?!\w*S|-s)[\w=-]+|[\d.]+|(?:LC_\w+|LANG)=[\w.@-]*"
 )
-# A program in the project, which may be a script of that name: `./find`, `.\find`.
-_LOCAL_PROGRAM_RE = re.compile(r"(?![~/]|[a-z]:).*(?:/|\\(?!.*\.exe$))", re.I)
+# A program found on PATH or in a system folder. Any other path may name a script in the
+# project: `./find`, `/home/me/repo/find`, `.\rg.exe`.
+_SYSTEM_PROGRAM_RE = re.compile(r"(?:/(?:usr/)?bin/)?[^/\\]+")
 # Stands for an unquoted `*`, `?` or `[` in _shell_words. The shell may put file names
 # there, and one of them may be named like an option. PowerShell drops the "./" of `./*`.
 _GLOB = "\1"
@@ -1529,7 +1530,12 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         return False
     if len({re.sub("[^|&;]", "_", text) for text in both}) > 1:
         return False
-    segments = _command_segments(_strip_cd_prefix(command))
+    listing = _strip_cd_prefix(command)
+    # A file or a script in the `cd` prefix: `cd . > >(cat steps.sh) && find .` prints it.
+    prefix_end = command.rindex(listing)
+    if any(re.search("[<>(]", _PLAIN_REDIRECT_RE.sub("", text[:prefix_end])) for text in both):
+        return False
+    segments = _command_segments(listing)
     if len(segments) != 1:
         return False
     masked = _mask_pipeline(segments[0])
@@ -1558,11 +1564,11 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         return False
     words = stages[0].split()
     *prefix, path = words[: len(words) - len(rest)]
-    if not all(map(_PLAIN_PREFIX_RE.fullmatch, prefix)) or _LOCAL_PROGRAM_RE.match(path):
+    if not all(map(_PLAIN_PREFIX_RE.fullmatch, prefix)) or not _SYSTEM_PROGRAM_RE.fullmatch(path):
         return False
     # The arguments as written: rejoining the words would drop the line breaks.
     written = stages[0].split(None, len(prefix) + 1)[-1] if rest else ""
-    prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
+    prog = prog.removesuffix(".exe")  # rg.exe -> rg
     # PowerShell's own commands take a list as one value (`-Exclude @('a', 'b')`).
     cmdlet = prog in {"get-childitem", "gci", "resolve-path"}
     if _POWERSHELL_SPLITS_RE.search(as_character[ends[0] if cmdlet else 0 :]):

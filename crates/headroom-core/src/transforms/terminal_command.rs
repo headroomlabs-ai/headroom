@@ -105,14 +105,17 @@ pub fn command_lists_files(command: &str) -> bool {
 }
 
 /// False when the words up to the program of `stage` set a variable, which
-/// can change what runs (`PATH=. find .`), or name a program in the project,
-/// which may be a script (`./find .`).
+/// can change what runs (`PATH=. find .`), run it from the project
+/// (`python3 -m find`, `uv run find`), or name a program outside `/bin` and
+/// `/usr/bin`, which may be a script in the project (`./find .`,
+/// `/home/me/repo/find .`).
 fn plain_start(stage: &str) -> bool {
     let words: Vec<&str> = stage.split_whitespace().collect();
     let args = program(&words).map_or(0, |(_, args)| args.len());
-    words[..words.len() - args]
-        .iter()
-        .all(|w| !is_assignment(w) && (w.starts_with('/') || !w.contains('/')))
+    words[..words.len() - args].iter().all(|w| {
+        let name = w.strip_prefix("/bin/").or(w.strip_prefix("/usr/bin/"));
+        !is_assignment(w) && !["-m", "run"].contains(w) && !name.unwrap_or(w).contains('/')
+    })
 }
 
 fn lists_files(program: &str, args: &[&str]) -> bool {
@@ -472,6 +475,7 @@ mod tests {
             "find .",
             "find . -type f -name '*.py' -not -path \"./.git/*\"",
             "cd repo && find .. -maxdepth 2 | sort | head -n 50",
+            "cd . && find . -type f",
             "timeout 5 find src tests -newer a.txt 2>/dev/null | tail -20",
             "find . -name 'a&b' 2>&1",
             "rg --files",
@@ -501,6 +505,12 @@ mod tests {
             "PATH=. find .",
             "./find .",
             "timeout 5 tools/rg --files",
+            "/home/me/repo/find .",
+            "/usr/bin/../../home/me/repo/find .",
+            "timeout 5 /home/me/repo/find .",
+            "python3 -m find",
+            "timeout 5 /usr/bin/python3 -m find",
+            "uv run find .",
             "grep --reg -l steps.sh",
             "find . -ex* cat steps.sh ';'",
             "find . | sort -t *",
@@ -511,6 +521,7 @@ mod tests {
             "find . ; cat steps.sh",
             "find .\ncat steps.sh",
             "cd .\ncat steps.sh && find . -name '*.py'",
+            "cd . > >(cat steps.sh) && find . -name absent",
             "find . -name '*.py' 2>&1 & cat steps.sh",
             "find .&cat steps.sh",
             "find . # don't\ncat steps.sh # don't",
