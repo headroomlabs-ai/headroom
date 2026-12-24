@@ -467,8 +467,46 @@ async fn authenticated_remote_caller_is_relayed_with_the_proof_not_the_token() {
 }
 
 #[tokio::test]
+async fn local_caller_with_the_token_is_relayed_with_the_proof_and_no_remote_marker() {
+    // A client inside a front's container is local to the front, but the
+    // Python proxy on the host sees the bridge gateway: the proof is all it
+    // has to go by once the token is stripped.
+    let expected = ProxyToken::new(TOKEN).unwrap().relay_proof();
+    for credential in [
+        ("x-headroom-proxy-token", TOKEN.to_owned()),
+        ("authorization", format!("Bearer {TOKEN}")),
+    ] {
+        let up = upstream().await;
+        let headers = [(credential.0, credential.1.as_str())];
+        let status = send_to(
+            &up,
+            true,
+            Some(TOKEN),
+            Some(LOCAL),
+            "GET",
+            "/v1/models",
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = up.received_requests().await.unwrap();
+        assert_eq!(
+            seen[0].headers.get(RELAY_PROOF_HEADER).unwrap(),
+            expected.as_str()
+        );
+        assert!(seen[0].headers.get(FRONT_REMOTE_HEADER).is_none());
+        assert!(seen[0].headers.get(credential.0).is_none());
+    }
+    // A wrong token proves nothing, and a local caller still passes without one.
+    assert_eq!(
+        upstream_proof(Some(TOKEN), LOCAL, &[("x-headroom-proxy-token", "wrong")]).await,
+        None
+    );
+}
+
+#[tokio::test]
 async fn proof_is_never_relayed_for_a_caller_the_token_did_not_authenticate() {
-    // A local caller, and a remote one on a token-less (acknowledged open)
+    // A local caller without the token, and a remote one on a token-less (acknowledged open)
     // bind: neither proved anything, and a forged proof is dropped.
     assert_eq!(
         upstream_proof(Some(TOKEN), LOCAL, &[(RELAY_PROOF_HEADER, "forged")]).await,

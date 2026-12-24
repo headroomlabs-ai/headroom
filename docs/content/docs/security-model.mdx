@@ -302,7 +302,7 @@ WebSocket handshake the front relays for a remote caller carries
 `X-Headroom-Front-Remote: 1`; a request carrying it is never treated as local here, whatever
 its `Host`. The proof is accepted from any peer, as the token is (a containerised
 front on Linux arrives from the bridge gateway), and on WebSocket handshakes as on HTTP. Requests the Rust front (`crates/headroom-proxy`) relays for a
-caller it authenticated carry `X-Headroom-Front-Proof`, derived from
+caller that presented the token there, local or remote, carry `X-Headroom-Front-Proof`, derived from
 `HEADROOM_PROXY_TOKEN`; with the same token configured here that proof stands in for the
 token the front strips. With a token configured, the front's `Host:
 headroom-remote.invalid` alone proves nothing and is refused; with no token configured
