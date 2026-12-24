@@ -159,15 +159,17 @@ class Mem0Config:
         qdrant_https: Force HTTPS on/off. ``None`` lets the Qdrant client decide.
         qdrant_prefer_grpc: Use gRPC transport instead of HTTP.
         qdrant_grpc_port: gRPC port (only used when ``qdrant_prefer_grpc`` is True).
-        llm_model: Extraction LLM for the unreachable-fallback Mem0 client
-            (default reads ``HEADROOM_MEM0_LLM_MODEL``).
         embedder_model: Embedding model for vector search (default reads
             ``HEADROOM_MEM0_EMBEDDER_MODEL``).
-        embedding_dims: Expected embedding dimension for the Qdrant collection
-            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``).
         collection_name: Name of the collection in Qdrant.
         enable_graph: Whether to enable graph storage (Neo4j).
         async_writes: If True, save_memory returns immediately and processes in background.
+        llm_model: Extraction LLM for the unreachable-fallback Mem0 client
+            (default reads ``HEADROOM_MEM0_LLM_MODEL``).
+        embedding_dims: Expected embedding dimension for the Qdrant collection
+            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``). Appended after the
+            pre-existing positional fields so older positional construction
+            keeps working.
     """
 
     mode: str = "local"
@@ -186,10 +188,8 @@ class Mem0Config:
     qdrant_prefer_grpc: bool = field(default_factory=qdrant_env.qdrant_env_prefer_grpc)
     qdrant_grpc_port: int = field(default_factory=qdrant_env.qdrant_env_grpc_port)
 
-    # Model / embedding settings (defaults resolve from HEADROOM_MEM0_* env vars)
-    llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    # Existing fields keep their original positions for positional compatibility.
     embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
-    embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
 
     # Collection settings
     collection_name: str = "headroom_memories"
@@ -198,12 +198,22 @@ class Mem0Config:
     enable_graph: bool = True
     async_writes: bool = False  # If True, saves return immediately
 
+    # Appended after all pre-existing fields to preserve old positional signatures
+    llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    embedding_dims: int | None = field(default_factory=mem0_env.mem0_env_embedding_dims_or_none)
+
+    def __post_init__(self) -> None:
+        self.embedding_dims = mem0_env.resolve_mem0_embedding_dims(self.embedding_dims)
+
 
 def _build_direct_mem0_config(config: Mem0Config) -> dict[str, Any]:
     """Build the Mem0 ``from_config`` mapping for DirectMem0Adapter's fallback client."""
+    embedding_dims = mem0_env.resolve_mem0_embedding_dims(config.embedding_dims)
     qdrant_provider_cfg: dict[str, Any] = {
-        "collection_name": config.collection_name,
-        "embedding_model_dims": config.embedding_dims,
+        "collection_name": mem0_env.mem0_collection_name(
+            config.collection_name, config.embedder_model, embedding_dims
+        ),
+        "embedding_model_dims": embedding_dims,
     }
     if config.qdrant_url:
         qdrant_provider_cfg["url"] = config.qdrant_url
@@ -363,6 +373,13 @@ class DirectMem0Adapter:
         hash_input = f"{user_id}:{content}:{_utcnow().isoformat()}"
         return hashlib.sha256(hash_input.encode()).hexdigest()[:32]
 
+    def _effective_collection_name(self) -> str:
+        """Qdrant collection bound to the configured embedding-model identity."""
+        embedding_dims = mem0_env.resolve_mem0_embedding_dims(self._config.embedding_dims)
+        return mem0_env.mem0_collection_name(
+            self._config.collection_name, self._config.embedder_model, embedding_dims
+        )
+
     async def _write_facts_to_qdrant(
         self,
         facts: list[str],
@@ -416,11 +433,11 @@ class DirectMem0Adapter:
                 )
             )
 
-        # Batch upsert to Qdrant
+        # Batch upsert to Qdrant (same model-bound collection as the Mem0 client)
         if points:
             await asyncio.to_thread(
                 self._qdrant_client.upsert,
-                collection_name=self._config.collection_name,
+                collection_name=self._effective_collection_name(),
                 points=points,
             )
             logger.info(f"Wrote {len(points)} facts directly to Qdrant")

@@ -203,7 +203,9 @@ class MemoryConfig:
     # Mem0 model settings (defaults resolve from HEADROOM_MEM0_* env vars)
     mem0_llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
     mem0_embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
-    mem0_embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
+    mem0_embedding_dims: int | None = field(
+        default_factory=mem0_env.mem0_env_embedding_dims_or_none
+    )
     neo4j_uri: str = "neo4j://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = field(default_factory=lambda: os.environ.get("NEO4J_PASSWORD", ""))
@@ -213,6 +215,16 @@ class MemoryConfig:
     bridge_md_format: str = "auto"
     bridge_auto_import: bool = False
     bridge_export_path: str = ""
+
+    def __post_init__(self) -> None:
+        # Resolve and validate Mem0 embedding dimensions only when the
+        # Qdrant/Mem0 backend is enabled. Disabled and local (SQLite) memory
+        # configurations never read HEADROOM_MEM0_EMBEDDING_DIMS, and an
+        # explicit override wins without consulting the environment.
+        if self.enabled and self.backend == "qdrant-neo4j":
+            self.mem0_embedding_dims = mem0_env.resolve_mem0_embedding_dims(
+                self.mem0_embedding_dims
+            )
 
 
 class MemoryHandler:

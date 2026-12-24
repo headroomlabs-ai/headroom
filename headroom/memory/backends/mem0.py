@@ -65,9 +65,12 @@ class Mem0Config:
             ``HEADROOM_MEM0_LLM_MODEL``).
         embedder_model: Embedding model for vector search (default reads
             ``HEADROOM_MEM0_EMBEDDER_MODEL``).
-        embedding_dims: Expected embedding dimension for the vector store
-            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``).
         collection_name: Name of the collection/namespace in Mem0.
+        embedding_dims: Expected embedding dimension for the vector store
+            (default reads ``HEADROOM_MEM0_EMBEDDING_DIMS``). Appended after the
+            pre-existing positional fields so older positional construction
+            keeps working. Validated only for local mode; cloud mode uses only
+            ``api_key``.
     """
 
     mode: str = "local"  # "local" or "cloud"
@@ -88,21 +91,35 @@ class Mem0Config:
     qdrant_prefer_grpc: bool = field(default_factory=qdrant_env.qdrant_env_prefer_grpc)
     qdrant_grpc_port: int = field(default_factory=qdrant_env.qdrant_env_grpc_port)
 
-    # Common settings
+    # Common settings (order preserved for positional compatibility)
     llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)  # For entity extraction
     embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
-    embedding_dims: int = field(default_factory=mem0_env.mem0_env_embedding_dims)
     enable_graph: bool = True  # Set to False to disable graph storage (vector-only)
 
     # Collection settings
     collection_name: str = "headroom_memories"
 
+    # Appended after all pre-existing fields to preserve old positional signatures
+    embedding_dims: int | None = field(default_factory=mem0_env.mem0_env_embedding_dims_or_none)
+
+    def __post_init__(self) -> None:
+        # Cloud mode only uses the API key; leave dims unset there so an
+        # invalid HEADROOM_MEM0_EMBEDDING_DIMS cannot break cloud construction.
+        if self.mode == "cloud":
+            if self.embedding_dims is not None:
+                self.embedding_dims = mem0_env.resolve_mem0_embedding_dims(self.embedding_dims)
+            return
+        self.embedding_dims = mem0_env.resolve_mem0_embedding_dims(self.embedding_dims)
+
 
 def _build_local_mem0_config(config: Mem0Config) -> dict[str, Any]:
     """Build the Mem0 ``from_config`` mapping for local Qdrant + Neo4j mode."""
+    embedding_dims = mem0_env.resolve_mem0_embedding_dims(config.embedding_dims)
     qdrant_provider_cfg: dict[str, Any] = {
-        "collection_name": config.collection_name,
-        "embedding_model_dims": config.embedding_dims,
+        "collection_name": mem0_env.mem0_collection_name(
+            config.collection_name, config.embedder_model, embedding_dims
+        ),
+        "embedding_model_dims": embedding_dims,
     }
     if config.qdrant_url:
         qdrant_provider_cfg["url"] = config.qdrant_url
