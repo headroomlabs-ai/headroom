@@ -1919,3 +1919,824 @@ describe("Vercel tool-result output kinds survive the round trip", () => {
     expect(openAIToVercel(converted)[1].content[0].output).toEqual({ type: "text", value: "[rows: 4 items, 1-4]" });
   });
 });
+
+describe("Gemini parts the converter does not translate survive the round trip", () => {
+  // The Part reference lists kinds the OpenAI shape has no slot for — executableCode and
+  // codeExecutionResult (code execution), toolCall / toolResponse (server-side tools) — and
+  // per-part metadata beyond `thought` / `thoughtSignature`. All of it must come back as sent.
+  it("keeps a code-execution model turn exactly, including a signature on a code part", () => {
+    const contents = [
+      { role: "user", parts: [{ text: "What is the 50th prime?" }] },
+      {
+        role: "model",
+        parts: [
+          { text: "I'll compute it." },
+          {
+            executableCode: { language: "PYTHON", code: "print(primes[49])" },
+            thoughtSignature: "sig-code-1",
+          },
+          { codeExecutionResult: { outcome: "OUTCOME_OK", output: "229\n" } },
+          { text: "The 50th prime is 229." },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps a multimodal functionResponse with its parts, willContinue and scheduling", () => {
+    const contents = [
+      {
+        role: "model",
+        parts: [{ functionCall: { id: "call_1", name: "render_chart", args: { series: "cpu" } } }],
+      },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "call_1",
+              name: "render_chart",
+              response: { status: "ok" },
+              parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "chart.png" } }],
+              willContinue: true,
+              scheduling: "WHEN_IDLE",
+            },
+          },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps video metadata, media processing and display names on media parts", () => {
+    const contents = [
+      {
+        role: "user",
+        parts: [
+          { text: "What happens at the start?" },
+          {
+            fileData: { mimeType: "video/mp4", fileUri: "https://example.com/clip.mp4", displayName: "clip.mp4" },
+            videoMetadata: { startOffset: "0s", endOffset: "15s", fps: 2 },
+            mediaProcessing: "AGENTIC",
+          },
+          { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "frame.png" } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps a server-side toolCall / toolResponse pair and part metadata", () => {
+    const contents = [
+      {
+        role: "model",
+        parts: [{ toolCall: { name: "google_search", args: { query: "headroom" } }, thoughtSignature: "sig-tool-1" }],
+      },
+      {
+        role: "user",
+        parts: [
+          { toolResponse: { name: "google_search", response: { results: [] } } },
+          { text: "Summarise.", partMetadata: { source: "ui" } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("carries a media part it cannot translate instead of dropping it", () => {
+    // Guard: an inlineData without data (or fileData without fileUri) is the caller's to fix;
+    // the SDK hands the conversation back as built rather than silently editing it.
+    const contents = [{ role: "user", parts: [{ text: "See attached." }, { inlineData: { mimeType: "image/png" } }] }];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("adds no message for an untranslated part: it rides in the private key of the turn's message", () => {
+    // Wire-shape guard: the turn's own message is the string it always was and nothing is
+    // sent beside it, so the proxy reads the conversation exactly as before. The part rides
+    // in the private key with its index among the turn's content parts.
+    const openai = geminiToOpenAI([
+      { role: "model", parts: [{ text: "Running." }, { executableCode: { language: "PYTHON", code: "1+1" } }] },
+    ]);
+    expect(openai).toEqual([
+      {
+        role: "assistant",
+        content: "Running.",
+        _headroomGemini: {
+          untranslated: [{ index: 1, part: { executableCode: { language: "PYTHON", code: "1+1" } } }],
+        },
+      },
+    ]);
+  });
+
+  it("sends a user turn that holds only untranslated parts as a carrier, so the turn is not lost", () => {
+    // main sends nothing for such a turn. There is no message of the turn's own to carry the
+    // parts, so they are the blocks of a carrier: a tool message, never a user message.
+    const contents = [
+      { role: "model", parts: [{ text: "Searching." }] },
+      { role: "user", parts: [{ toolResponse: { name: "google_search", response: { results: [] } } }] },
+      { role: "model", parts: [{ text: "Done." }] },
+    ];
+    const openai = geminiToOpenAI(contents);
+    expect(openai).toEqual([
+      { role: "assistant", content: "Searching." },
+      {
+        role: "tool",
+        content: [{ type: "gemini_part", part: { toolResponse: { name: "google_search", response: { results: [] } } } }],
+        tool_call_id: "gemini_carried_1",
+        _headroomGemini: { carrier: [0] },
+      },
+      { role: "assistant", content: "Done." },
+    ]);
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+  });
+});
+
+describe("Gemini turns keep their part order through the round trip", () => {
+  // OpenAI splits one Gemini turn by part kind: content blocks, a separate tool_calls list,
+  // one tool message per functionResponse. The round trip has to put the turn back together
+  // as one turn, with every part where it was.
+  it("returns a functionResponse followed by a toolResponse in that order", () => {
+    const contents = [
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { name: "a", response: {} } },
+          { toolResponse: { name: "b", response: {} } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps a user turn that interleaves text, function responses and a carried part", () => {
+    const contents = [
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "call_a", name: "get_metrics", args: { region: "eu" } } },
+          { functionCall: { id: "call_c", name: "get_status", args: {} } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { text: "Results:" },
+          { functionResponse: { id: "call_a", name: "get_metrics", response: { p99: 310 } } },
+          { toolResponse: { name: "google_search", response: { results: [] } } },
+          { functionResponse: { id: "call_c", name: "get_status", response: { ok: true } } },
+          { text: "Go on." },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps parallel function responses in the one turn that answers the calls", () => {
+    // The answer to parallel calls is one turn holding every functionResponse, in the order
+    // of the calls (Vertex AI thought-signature guide). One turn per response is a
+    // different request.
+    const contents = [
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "call_1", name: "read", args: { p: "a" } } },
+          { functionCall: { id: "call_2", name: "read", args: { p: "b" } } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "call_1", name: "read", response: { a: 1 } } },
+          { functionResponse: { id: "call_2", name: "read", response: { b: 2 } } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("returns a functionCall followed by a server-side toolCall in that order", () => {
+    const contents = [
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "call_1", name: "get_metrics", args: {} }, thoughtSignature: "sig-call-1" },
+          { toolCall: { name: "google_search", args: { query: "headroom" } } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("keeps a functionCall between two text parts where it was", () => {
+    const contents = [
+      {
+        role: "model",
+        parts: [
+          { text: "Checking the EU region." },
+          { functionCall: { id: "call_1", name: "get_metrics", args: { region: "eu" } } },
+          { text: "And the US one." },
+          { functionCall: { id: "call_2", name: "get_metrics", args: { region: "us" } } },
+          { executableCode: { language: "PYTHON", code: "print(1)" } },
+        ],
+      },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+
+  it("sends a user turn's untranslated part in the private key of the turn's first message", () => {
+    // Wire-shape guard: the functionResponse is the tool message it always was, carrying
+    // where it sat (`position`). The toolResponse, which main drops, rides in that message's
+    // private key, so the proxy is sent the one message main sends.
+    const openai = geminiToOpenAI([
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { name: "a", response: {} } },
+          { toolResponse: { name: "b", response: {} } },
+        ],
+      },
+    ]);
+    expect(openai).toEqual([
+      {
+        role: "tool",
+        content: "{}",
+        tool_call_id: "gemini_a",
+        _headroomGemini: {
+          call: { name: "a" },
+          position: 0,
+          untranslated: [{ index: 0, part: { toolResponse: { name: "b", response: {} } } }],
+        },
+      },
+    ]);
+  });
+
+  it("leaves a model turn whose calls trail its text exactly as it was on the wire", () => {
+    // Guard: the common shape needs no position, so nothing is added to it.
+    const openai = geminiToOpenAI([
+      { role: "model", parts: [{ text: "Checking." }, { functionCall: { name: "f", args: {} } }] },
+    ]);
+    expect(openai).toEqual([
+      {
+        role: "assistant",
+        content: "Checking.",
+        tool_calls: [{ id: "gemini_f", type: "function", function: { name: "f", arguments: "{}" } }],
+      },
+    ]);
+  });
+
+  it("keeps two consecutive user turns apart", () => {
+    // Guard: only messages that came from one turn are rejoined.
+    const contents = [
+      { role: "user", parts: [{ text: "first" }] },
+      { role: "user", parts: [{ functionResponse: { name: "a", response: {} } }] },
+      { role: "user", parts: [{ text: "second" }] },
+    ];
+    expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
+  });
+});
+
+describe("Gemini text parts stay apart in a turn that function responses split", () => {
+  // A user turn holding a functionResponse goes out as several OpenAI messages. The text
+  // parts of such a turn must come back as the parts they were, not joined by a newline.
+  it("keeps two text parts ahead of a functionResponse and a file apart", () => {
+    const contents = [
+      { role: "model", parts: [{ functionCall: { name: "render", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "Chart" },
+          { text: "CPU utilization" },
+          { functionResponse: { name: "render", response: { ok: true } } },
+          { fileData: { mimeType: "image/png", fileUri: "https://example.com/chart.png" } },
+        ],
+      },
+    ];
+    // Through JSON, as the proxy round trip does.
+    expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(contents))))).toEqual(contents);
+  });
+
+  it("keeps adjacent text parts apart with no media in the turn, before and after the response", () => {
+    const contents = [
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: "render", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "Chart" },
+          { text: "CPU utilization" },
+          { functionResponse: { id: "call_1", name: "render", response: { ok: true } } },
+          { text: "Compare it" },
+          { text: "with last week." },
+        ],
+      },
+    ];
+    expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(contents))))).toEqual(contents);
+  });
+
+  it("sends a turn with media as one user message of separate blocks, then the tool message", () => {
+    // Wire-shape guard: exactly the messages main sends for this turn (text and media blocks
+    // in one user message, then the tool message), plus the private key on the tool message.
+    const openai = geminiToOpenAI([
+      {
+        role: "user",
+        parts: [
+          { text: "Chart" },
+          { text: "CPU utilization" },
+          { functionResponse: { name: "render", response: { ok: true } } },
+          { fileData: { mimeType: "image/png", fileUri: "https://example.com/chart.png" } },
+        ],
+      },
+    ]);
+    expect(openai).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Chart" },
+          { type: "text", text: "CPU utilization" },
+          { type: "image_url", image_url: { url: "https://example.com/chart.png", mime_type: "image/png" } },
+        ],
+      },
+      {
+        role: "tool",
+        content: '{"ok":true}',
+        tool_call_id: "gemini_render",
+        _headroomGemini: { call: { name: "render" }, position: 2, sameTurn: true },
+      },
+    ]);
+  });
+
+  it("still joins a text-block array that did not come from a split Gemini turn", () => {
+    // Guard: an unmarked OpenAI user message keeps the long-standing conversion.
+    expect(
+      openAIToGemini([{ role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }]),
+    ).toEqual([{ role: "user", parts: [{ text: "a\nb" }] }]);
+  });
+});
+
+describe("Gemini round trip returns generated conversations as sent", () => {
+  // Each test above is one mix of part kinds. This walks 2,000 seeded mixes of all of them, so
+  // a new way of splitting, joining or reordering a turn fails here first. The one rewrite an
+  // exact round trip still makes is the long-standing join of a turn that is nothing but plain
+  // text parts.
+  let state = 20261123;
+  const rnd = () => {
+    // mulberry32: seeded, so a failing conversation can be replayed by its index.
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const chance = (p: number) => rnd() < p;
+  const pick = <T,>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)];
+  let serial = 0;
+  const signed = (part: any) => (chance(0.25) ? { ...part, thoughtSignature: `sig-${serial++}` } : part);
+  const words = ["Chart", "CPU utilization", "ok", ""];
+  const text = () => signed(chance(0.15) ? { text: pick(words), thought: true } : { text: pick(words) });
+  const media = () => {
+    // Media without its data cannot be addressed by an image_url; it is carried as it is.
+    if (chance(0.1)) return { inlineData: { mimeType: "image/png" } };
+    const part: any = chance(0.5)
+      ? { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }
+      : { fileData: { mimeType: pick(["image/png", "video/mp4"]), fileUri: `https://example.com/f${serial++}` } };
+    if (chance(0.4)) (part.inlineData ?? part.fileData).displayName = "file.bin";
+    if (chance(0.3)) part.videoMetadata = { startOffset: "0s", fps: 2 };
+    return part;
+  };
+  const carried = (role: string) =>
+    role === "user"
+      ? { toolResponse: { name: "google_search", response: { results: [] } } }
+      : pick([
+          signed({ executableCode: { language: "PYTHON", code: "print(1)" } }),
+          { codeExecutionResult: { outcome: "OUTCOME_OK", output: "1\n" } },
+          { toolCall: { name: "google_search", args: { query: "q" } } },
+        ]);
+  const conversation = () => {
+    const pending: any[] = [];
+    return Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => {
+      const role = chance(0.5) ? "user" : "model";
+      const parts = Array.from({ length: 1 + Math.floor(rnd() * 5) }, () => {
+        const roll = rnd();
+        if (roll < 0.4) return text();
+        if (roll < 0.55) return media();
+        if (roll > 0.85) return carried(role);
+        if (role === "model") {
+          // Now and then a name or an id that a carrier of the conversation would get too.
+          const call: any = { name: pick(["render", "read", "carried_1", "carried_2"]), args: { n: serial } };
+          if (chance(0.6)) call.id = chance(0.15) ? `gemini_carried_${pick([1, 2, 3])}` : `call_${serial++}`;
+          pending.push(call);
+          return signed({ functionCall: call });
+        }
+        const call = pending.length > 0 && chance(0.8) ? pending.shift() : { name: pick(["render", "read"]) };
+        const answer: any = { name: call.name, response: { ok: true, n: serial++ } };
+        if (call.id !== undefined && chance(0.8)) answer.id = call.id;
+        if (chance(0.3)) answer.parts = [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }];
+        return { functionResponse: answer };
+      });
+      return { role, parts };
+    });
+  };
+  const plain = (p: any) => Object.keys(p).length === 1 && p.text !== undefined;
+  const expected = (turns: any[]) =>
+    turns.map((turn) =>
+      turn.parts.length > 1 && turn.parts.every(plain)
+        ? { role: turn.role, parts: [{ text: turn.parts.map((p: any) => p.text).join("\n") }] }
+        : turn,
+    );
+
+  it("puts every part of 2,000 seeded conversations back where it was", () => {
+    let carriers = 0;
+    for (let i = 0; i < 2000; i++) {
+      const contents = conversation();
+      const openai: any[] = geminiToOpenAI(contents);
+      const back = openAIToGemini(JSON.parse(JSON.stringify(openai)));
+      expect(back, `conversation ${i}: ${JSON.stringify(contents)}`).toEqual(expected(contents));
+      // What the proxy knows a carrier by: it answers no call made before it.
+      const made = new Set<string>();
+      for (const message of openai) {
+        for (const call of message.tool_calls ?? []) made.add(call.id);
+        if (!message._headroomGemini?.carrier) continue;
+        carriers++;
+        expect(made.has(message.tool_call_id), `conversation ${i}: ${JSON.stringify(contents)}`).toBe(false);
+      }
+    }
+    expect(carriers).toBeGreaterThan(100);
+  });
+
+  it("converts every prefix of a conversation to a prefix of its conversion", () => {
+    // compress() relies on this to restate `frozenMessageCount` and `protectRecent`: the
+    // proxy messages of the first N caller messages are the conversion of those N alone.
+    for (let i = 0; i < 500; i++) {
+      const contents = conversation();
+      const whole = geminiToOpenAI(contents);
+      for (let n = 0; n <= contents.length; n++) {
+        const prefix = geminiToOpenAI(contents.slice(0, n));
+        expect(prefix, `conversation ${i}, first ${n}: ${JSON.stringify(contents)}`).toEqual(whole.slice(0, prefix.length));
+      }
+    }
+    const prompt = [
+      { role: "system", content: "Be brief." },
+      { role: "user", content: [{ type: "text", text: "Check both." }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "Two calls." },
+          { type: "tool-call", toolCallId: "c1", toolName: "f", input: {} },
+          { type: "tool-call", toolCallId: "c2", toolName: "f", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "c1", toolName: "f", output: { type: "text", value: "a" } },
+          { type: "tool-result", toolCallId: "c2", toolName: "f", output: { type: "error-text", value: "b" } },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "Done." }] },
+    ];
+    const whole = vercelToOpenAI(prompt);
+    for (let n = 0; n <= prompt.length; n++) {
+      const prefix = vercelToOpenAI(prompt.slice(0, n));
+      expect(prefix).toEqual(whole.slice(0, prefix.length));
+    }
+  });
+});
+
+describe("Gemini functionResponse attachments travel where the proxy can price them", () => {
+  // `functionResponse.parts` holds a tool's image or file output. Carried in the private bag
+  // it is invisible to the proxy's token estimate. Put into the tool message it would turn
+  // that message into a block list, which the proxy routes past its tool-name and recent-code
+  // protections. So the tool message stays the string it always was, and the attachments
+  // travel as the blocks of a carrier message, priced as media like any other image. The
+  // carrier is sent ahead of the turn's own messages, which so keep their distance from the
+  // end of the conversation: the proxy's recent window covers them as it does on main.
+  const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "chart.png" } };
+  const turn = (answer: any) => [
+    { role: "model", parts: [{ functionCall: { id: "call_1", name: "render_chart", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "call_1", name: "render_chart", ...answer } }] },
+  ];
+
+  it("leaves the tool message a string and sends each attachment as a block of a carrier", () => {
+    const openai = geminiToOpenAI(turn({ response: { ok: true }, parts: [png], willContinue: false }));
+    expect(openai.slice(1)).toEqual([
+      {
+        role: "tool",
+        content: [
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+            _headroomGemini: { media: { displayName: "chart.png" } },
+          },
+        ],
+        tool_call_id: "gemini_carried_1",
+        _headroomGemini: { carrier: [{ response: 0 }] },
+      },
+      {
+        role: "tool",
+        content: '{"ok":true}',
+        tool_call_id: "call_1",
+        _headroomGemini: { call: { id: "call_1", name: "render_chart", willContinue: false }, sameTurn: true },
+      },
+    ]);
+  });
+
+  it("sends the same tool message for a response with attachments as for one without", () => {
+    // The proxy protects a tool's output by the name and shape of its tool message (a
+    // protected tool's string is left alone; a block list is not) and by how far it is from
+    // the end (recent code is left alone). An attachment must not change any of the three:
+    // the response is the last message with and without one.
+    const strip = ({ _headroomGemini, ...message }: any) => message;
+    const bare = geminiToOpenAI(turn({ response: { content: "def f(): pass" } }));
+    const attached = geminiToOpenAI(turn({ response: { content: "def f(): pass" }, parts: [png] }));
+    expect(strip(attached.at(-1))).toEqual(strip(bare.at(-1)));
+    expect(typeof attached.at(-1)!.content).toBe("string");
+    expect(attached).toHaveLength(bare.length + 1);
+  });
+
+  it("leaves a functionResponse without attachments as the string it always was", () => {
+    // Guard: the common shape does not change.
+    const openai = geminiToOpenAI(turn({ response: { ok: true } }));
+    expect(openai[1]).toEqual({
+      role: "tool",
+      content: '{"ok":true}',
+      tool_call_id: "call_1",
+      _headroomGemini: { call: { id: "call_1", name: "render_chart" } },
+    });
+  });
+
+  it("restores the attachments after the proxy rewrote the response body", () => {
+    const contents = turn({ response: { rows: [1, 2, 3, 4] }, parts: [png, { fileData: { mimeType: "application/pdf", fileUri: "https://example.com/report.pdf" } }] });
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    openai.at(-1).content = '{"rows":"[4]{n:int}"}';
+    const back = openAIToGemini(openai);
+    expect(back[1].parts[0].functionResponse).toEqual({
+      id: "call_1",
+      name: "render_chart",
+      response: { rows: "[4]{n:int}" },
+      parts: contents[1].parts[0].functionResponse.parts,
+    });
+  });
+
+  it("carries an attachment that is not media as it is, never as text the proxy could rewrite", () => {
+    // The proxy compresses the text blocks of a tool message. A carrier holds none: it is
+    // there to be priced and takes no part in what the proxy decides.
+    const captioned = turn({ response: { ok: true }, parts: [{ text: "caption ".repeat(400) }, png] });
+    const openai = geminiToOpenAI(captioned);
+    expect((openai[1].content as any[]).map((b) => b.type)).toEqual(["gemini_part", "image_url"]);
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(captioned);
+  });
+
+  it("keeps an attachment of a kind it cannot translate, and an empty attachment list", () => {
+    const odd = turn({ response: { ok: true }, parts: [png, { futurePart: { uri: "x" } }, { inlineData: { mimeType: "image/png" } }] });
+    expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(odd))))).toEqual(odd);
+    const empty = turn({ response: { ok: true }, parts: [] });
+    expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(empty))))).toEqual(empty);
+  });
+
+  it("gives a carrier an id that no call made before it has, generated or explicit", () => {
+    // The proxy knows a carrier as a tool message that answers no call. A call without an id
+    // is sent as `gemini_<name>`, so a function named `carried_4` takes the id turn 4's carrier
+    // would have, and a call can state that id outright.
+    const sourceThenChart = (...calls: any[]) => [
+      { role: "user", parts: [{ text: "Chart the handler latency." }] },
+      { role: "model", parts: [{ functionCall: { name: "fetch_source", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name: "fetch_source", response: { source: "def f(): pass" } } }] },
+      { role: "model", parts: calls.map((call) => ({ functionCall: { ...call, args: {} } })) },
+      { role: "user", parts: calls.map((call, k) => ({ functionResponse: { ...call, response: { ok: true }, ...(k === 0 ? { parts: [png] } : {}) } })) },
+      { role: "model", parts: [{ text: "Here is the chart." }] },
+    ];
+    const carrierId = (contents: any[]) => {
+      const openai = geminiToOpenAI(contents);
+      const carrier: any = openai.find((m: any) => m._headroomGemini?.carrier);
+      const callIds = openai.flatMap((m: any) => (m.tool_calls ?? []).map((tc: any) => tc.id));
+      expect(callIds).toContain("gemini_carried_4");
+      expect(callIds).not.toContain(carrier.tool_call_id);
+      expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+      return carrier.tool_call_id;
+    };
+
+    expect(carrierId(sourceThenChart({ name: "carried_4" }))).toBe("gemini_carried_4_1");
+    expect(carrierId(sourceThenChart({ id: "gemini_carried_4", name: "render" }))).toBe("gemini_carried_4_1");
+    expect(carrierId(sourceThenChart({ name: "carried_4" }, { id: "gemini_carried_4_1", name: "render" }))).toBe("gemini_carried_4_2");
+  });
+
+  it("keeps a carrier's id when a later call takes it, so a prefix still converts to a prefix", () => {
+    // Turn 1's carrier is sent before the model makes the call of turn 2, so its id cannot
+    // depend on that call. The proxy lets a call claim only the tool messages after it.
+    const contents = [
+      ...turn({ response: { ok: true }, parts: [png] }),
+      { role: "model", parts: [{ functionCall: { name: "carried_1", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name: "carried_1", response: { ok: true } } }] },
+    ];
+    const whole = geminiToOpenAI(contents);
+    expect(whole.map((m: any) => m.tool_call_id ?? m.tool_calls?.[0].id)).toEqual([
+      "call_1", "gemini_carried_1", "call_1", "gemini_carried_1", "gemini_carried_1",
+    ]);
+    for (let n = 0; n <= contents.length; n++) {
+      const prefix = geminiToOpenAI(contents.slice(0, n));
+      expect(prefix).toEqual(whole.slice(0, prefix.length));
+    }
+    expect(openAIToGemini(JSON.parse(JSON.stringify(whole)))).toEqual(contents);
+  });
+});
+
+describe("Gemini turns reach the proxy in the shape it has always seen", () => {
+  // The proxy reads the conversation by message: it scans the latest user message for
+  // analysis intent, counts messages for its frozen prefix and recent window, and prices
+  // each one. So a turn main can already express has to arrive exactly as main sends it,
+  // and everything this converter adds rides in the private key.
+  const strip = (value: any): any =>
+    Array.isArray(value)
+      ? value.map(strip)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.entries(value).filter(([k]) => k !== "_headroomGemini").map(([k, v]) => [k, strip(v)]))
+        : value;
+
+  it("keeps every text of a split user turn in the one user message the proxy scans", () => {
+    const contents = [
+      { role: "model", parts: [{ functionCall: { name: "read_file", args: { path: "a.py" } } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "Review this code." },
+          { functionResponse: { name: "read_file", response: { source: "def f(): pass" } } },
+          { text: "Thanks." },
+        ],
+      },
+    ];
+    const openai = geminiToOpenAI(contents);
+    const users = openai.filter((m) => m.role === "user");
+    expect(users).toHaveLength(1);
+    expect(users[0].content).toBe("Review this code.\nThanks.");
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+  });
+
+  it("sends turns main can express exactly as main does, apart from the private key", () => {
+    const call = (name: string) => ({ functionCall: { name, args: {} } });
+    const answer = (name: string) => ({ functionResponse: { name, response: { ok: true } } });
+    const openai = geminiToOpenAI([
+      { role: "model", parts: [{ text: "Checking both." }, call("a"), { text: "One moment." }, call("b")] },
+      { role: "user", parts: [answer("a"), { text: "first" }, answer("b"), { text: "second" }] },
+    ]);
+    expect(strip(openai)).toEqual([
+      {
+        role: "assistant",
+        content: "Checking both.\nOne moment.",
+        tool_calls: [
+          { id: "gemini_a", type: "function", function: { name: "a", arguments: "{}" } },
+          { id: "gemini_b", type: "function", function: { name: "b", arguments: "{}" } },
+        ],
+      },
+      { role: "user", content: "first\nsecond" },
+      { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_a" },
+      { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_b" },
+    ]);
+  });
+
+  it("keeps the text of a part that has other fields in the string the proxy scans", () => {
+    // main ignores `partMetadata` and a false `thought` and sends the text as a string. The
+    // fields ride in the message's private key, not on a block that would make it a list.
+    for (const fields of [{ partMetadata: { source: "ui" } }, { thought: false }]) {
+      const contents = [
+        { role: "model", parts: [{ functionCall: { name: "read_file", args: {} } }] },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "read_file", response: { source: "def f(): pass" } } },
+            { text: "Review this code.", ...fields },
+          ],
+        },
+      ];
+      const openai = geminiToOpenAI(contents);
+      expect(openai.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["Review this code."]);
+      expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+    }
+  });
+
+  it("sends the same messages with a server toolResponse in the turn as without it", () => {
+    // The proxy looks for analysis intent in the latest user message, and only when its
+    // content is a string. A part the converter does not translate must not turn that
+    // message into a block list, nor add a message: the proxy is sent what main sends.
+    const turns = (extra: any[]) => [
+      { role: "model", parts: [{ functionCall: { name: "read_file", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "Review this code." },
+          ...extra,
+          { functionResponse: { name: "read_file", response: { source: "def f(): pass" } } },
+        ],
+      },
+    ];
+    const contents = turns([{ toolResponse: { name: "google_search", response: { results: [] } } }]);
+    const openai = geminiToOpenAI(contents);
+    expect(openai.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["Review this code."]);
+    expect(strip(openai)).toEqual(strip(geminiToOpenAI(turns([]))));
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+  });
+
+  it("never changes a message main sends: without the carrier and the private key it is main's", () => {
+    // Everything this converter adds is the private key and, for a response's attachments,
+    // one carrier message ahead of the turn. Take both away and what is left are the messages
+    // main sends for the same turns, where it drops the code execution parts, the
+    // toolResponse and the attachment.
+    const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "chart.png" } };
+    const openai = geminiToOpenAI([
+      {
+        role: "model",
+        parts: [
+          { text: "I'll compute it." },
+          { executableCode: { language: "PYTHON", code: "print(1)" } },
+          { codeExecutionResult: { outcome: "OUTCOME_OK", output: "1\n" } },
+          { text: "Now the chart.", partMetadata: { step: 2 } },
+          { functionCall: { name: "render", args: {} } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { name: "render", response: { ok: true }, parts: [png] } },
+          { text: "Review this chart." },
+          { toolResponse: { name: "google_search", response: { results: [] } } },
+          png,
+        ],
+      },
+    ]);
+    const own = openai.filter((m: any) => !m._headroomGemini?.carrier);
+    expect(openai.map((m: any) => (m._headroomGemini?.carrier ? "carrier" : m.role))).toEqual([
+      "assistant",
+      "carrier",
+      "user",
+      "tool",
+    ]);
+    expect(strip(own)).toEqual([
+      {
+        role: "assistant",
+        content: "I'll compute it.\nNow the chart.",
+        tool_calls: [{ id: "gemini_render", type: "function", function: { name: "render", arguments: "{}" } }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Review this chart." },
+          { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
+        ],
+      },
+      { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_render" },
+    ]);
+  });
+
+  it("returns an empty text part that has other fields", () => {
+    // The joined string is empty, and an OpenAI message with empty content has no text. Only
+    // the recorded length says a part was there.
+    const contents = [{ role: "model", parts: [{ text: "", partMetadata: { id: 1 } }] }];
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    expect(openai).toEqual([
+      { role: "assistant", content: "", _headroomGemini: { texts: [{ length: 0, part: { partMetadata: { id: 1 } } }] } },
+    ]);
+    expect(openAIToGemini(openai)).toEqual(contents);
+  });
+
+  it("returns an empty text part on its own and beside a call or a part of another kind", () => {
+    for (const others of [[], [{ functionCall: { name: "f", args: {} } }], [{ executableCode: { language: "PYTHON", code: "1" } }]]) {
+      const contents = [{ role: "model", parts: [{ text: "" }, ...others] }];
+      const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+      expect(openai[0].content).toBe("");
+      expect(openAIToGemini(openai), JSON.stringify(contents)).toEqual(contents);
+    }
+  });
+
+  it("returns an empty text part beside media the converter cannot address", () => {
+    // Such a turn goes out as a block list holding the one empty text block.
+    const contents = [{ role: "model", parts: [{ inlineData: { mimeType: "image/png" } }, { text: "" }] }];
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    expect(openai[0].content).toEqual([{ type: "text", text: "" }]);
+    expect(openAIToGemini(openai)).toEqual(contents);
+  });
+
+  it("still adds no text part for an assistant message whose empty content is not from a Gemini turn", () => {
+    // Guard: an OpenAI assistant message that only calls a tool often has content "".
+    const back = openAIToGemini([
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+    ]);
+    expect(back).toEqual([{ role: "model", parts: [{ functionCall: { name: "f", args: {} } }] }]);
+  });
+
+  it("returns a joined text as one part when the proxy rewrote it", () => {
+    // The lengths in the private key only fit the string that was sent. A compressed user
+    // text comes back whole, with the function response after it, as it does on main.
+    const contents = [
+      {
+        role: "user",
+        parts: [{ text: "first" }, { functionResponse: { name: "f", response: { ok: true } } }, { text: "second" }],
+      },
+    ];
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    openai[0].content = "first and second, shortened";
+    expect(openAIToGemini(openai)).toEqual([
+      {
+        role: "user",
+        parts: [{ text: "first and second, shortened" }, { functionResponse: { name: "f", response: { ok: true } } }],
+      },
+    ]);
+  });
+});

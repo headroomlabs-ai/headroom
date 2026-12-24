@@ -21,11 +21,15 @@ export interface CompressRequestConfig {
   targetRatio?: number;
   /** Also compress user-role messages (default false). -> compress_user_messages */
   compressUserMessages?: boolean;
-  /** Number of most-recent messages to protect from compression. -> protect_recent */
+  /** Number of most-recent messages to protect from compression, counted in the messages
+   *  you pass: compress() restates it for a conversation it converts (Gemini, Vercel).
+   *  -> protect_recent */
   protectRecent?: number;
   /** Protect analysis/reasoning context from compression. -> protect_analysis_context */
   protectAnalysisContext?: boolean;
-  /** Freeze the first N messages (prefix) from compression. -> frozen_message_count */
+  /** Freeze the first N messages (prefix) from compression, counted in the messages you
+   *  pass: compress() restates it for a conversation it converts (Gemini, Vercel).
+   *  -> frozen_message_count */
   frozenMessageCount?: number;
   /** Session id for session-aware compression. -> session_id */
   sessionId?: string;

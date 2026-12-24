@@ -5,9 +5,54 @@
 
 import { HeadroomClient } from "./client.js";
 import type { CompressResult, CompressOptions } from "./types.js";
-import { detectFormat, toOpenAI, fromOpenAI } from "./utils/format.js";
+import type { CompressRequestConfig } from "./types/config.js";
+import { detectFormat, toOpenAI, fromOpenAI, type MessageFormat } from "./utils/format.js";
 import type { CompressionHooks, CompressContext, CompressEvent } from "./hooks.js";
 import { extractUserQuery, countTurns, extractToolCalls } from "./hooks.js";
+
+/**
+ * `frozenMessageCount` and `protectRecent` count the caller's messages, and the proxy counts
+ * the messages it is sent. A converted conversation is a different number of messages (one
+ * Gemini turn or one Vercel tool message can become several), so each count is restated as
+ * the number of proxy messages the same leading or trailing caller messages became.
+ * Converting a prefix of a conversation yields a prefix of its conversion, so converting the
+ * prefix again gives that number exactly. The recent window leaves out attachment carriers,
+ * as the proxy does when it counts from the end. `effective` is the per-call config over the
+ * client's own; a count the proxy would reject is left for it to reject.
+ */
+function withProxyMessageCounts(
+  config: CompressRequestConfig | undefined,
+  effective: CompressRequestConfig,
+  messages: any[],
+  proxyMessages: any[],
+  format: MessageFormat,
+): CompressRequestConfig | undefined {
+  const isCount = (n: unknown): n is number => Number.isInteger(n) && (n as number) > 0;
+  const convertedBefore = (end: number) => toOpenAI(messages.slice(0, Math.max(0, end)), format).length;
+  const restated: CompressRequestConfig = {};
+  if (isCount(effective.frozenMessageCount)) {
+    restated.frozenMessageCount = convertedBefore(effective.frozenMessageCount);
+  }
+  if (isCount(effective.protectRecent)) {
+    // The proxy counts the recent window in turns of the conversation. A carrier takes no
+    // place in it: a tool message that answers no call made before it and holds blocks, none
+    // of them text.
+    const made = new Set<string>();
+    const isTurn = proxyMessages.map((m) => {
+      for (const tc of m.tool_calls ?? []) made.add(tc.id);
+      return !(
+        m.role === "tool" &&
+        Array.isArray(m.content) &&
+        m.content.length > 0 &&
+        !made.has(m.tool_call_id) &&
+        !m.content.some((block: any) => block?.type === "text")
+      );
+    });
+    const recent = isTurn.slice(convertedBefore(messages.length - effective.protectRecent));
+    restated.protectRecent = recent.filter(Boolean).length;
+  }
+  return Object.keys(restated).length > 0 ? { ...config, ...restated } : config;
+}
 
 /**
  * Compress an array of messages using the Headroom proxy.
@@ -79,9 +124,22 @@ export async function compress(
     biases = await hooks.computeBiases(proxyMessages, ctx);
   }
 
-  // 5. Compress via proxy
+  // 5. Compress via proxy. The config's message counts are in the caller's messages; restate
+  //    them when the proxy is sent converted ones. The client's own config is read off the
+  //    object, not through `instanceof`: the package's CommonJS and ES-module builds each have
+  //    their own HeadroomClient class, and a client made by one can reach the other's compress().
   const client = providedClient ?? new HeadroomClient(clientOptions);
-  const result = await client.compress(proxyMessages, { model, tokenBudget, config });
+  const converted = !native && inputFormat !== "openai";
+  const proxyConfig = converted
+    ? withProxyMessageCounts(
+        config,
+        { ...(client as { config?: CompressRequestConfig }).config, ...config },
+        processedMessages,
+        proxyMessages,
+        inputFormat,
+      )
+    : config;
+  const result = await client.compress(proxyMessages, { model, tokenBudget, config: proxyConfig });
 
   // 6. Convert compressed messages back to original format
   const outputMessages = native ? result.messages : fromOpenAI(result.messages, inputFormat);

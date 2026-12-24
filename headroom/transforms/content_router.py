@@ -701,6 +701,40 @@ def _malformed_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
     return ids
 
 
+def _attachment_carriers_after(messages: list[dict[str, Any]]) -> tuple[list[int], int]:
+    """For each message, the number of attachment carriers that come after it, and the total.
+
+    A client that cannot put a tool result's media into the result itself sends it
+    in a carrier: a tool message that answers no call made before it and holds
+    content blocks, none of them text. It is there to be priced. It is not a turn of
+    the conversation, so it takes no place when a position is counted from the end.
+    A call made after it cannot claim it: a client that sends a conversation as it
+    grows cannot know the ids still to come. An id that is no string answers no call.
+    """
+    made: set[str] = set()
+    is_carrier = [False] * len(messages)
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str):
+                    made.add(tc["id"])
+        elif msg.get("role") == "tool":
+            content = msg.get("content")
+            tool_call_id = msg.get("tool_call_id")
+            is_carrier[i] = (
+                isinstance(content, list)
+                and bool(content)
+                and not (isinstance(tool_call_id, str) and tool_call_id in made)
+                and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+            )
+    after = [0] * len(messages)
+    carriers = 0
+    for i in range(len(messages) - 1, -1, -1):
+        after[i] = carriers
+        carriers += is_carrier[i]
+    return after, carriers
+
+
 def _tool_call_args_text(raw: Any) -> str:
     """Compact, query-usable text from a tool call's args.
 
@@ -7585,6 +7619,9 @@ class ContentRouter(Transform):
 
         # --- Adaptive parameters based on context pressure ---
         num_messages = len(messages)
+        # A position counted from the end is counted in turns of the conversation: an
+        # attachment carrier takes no place (see _attachment_carriers_after).
+        carriers_after, carrier_count = _attachment_carriers_after(messages)
         # The opening prompt: every user message before the first assistant
         # turn. See `protect_prompt_text` in _process_content_blocks.
         first_assistant_index = next(
@@ -7609,9 +7646,10 @@ class ContentRouter(Transform):
         if self.config.protect_recent_reads_fraction > 0:
             # Scale: at 10 msgs protect 5, at 50 msgs protect 25, at 200 msgs protect 100
             # But cap at a reasonable floor so very short convos still protect everything
+            # A message's age leaves carriers out, so the fraction is taken without them too.
             read_protection_window = max(
                 4,  # always protect at least last 4 messages
-                int(num_messages * self.config.protect_recent_reads_fraction),
+                int((num_messages - carrier_count) * self.config.protect_recent_reads_fraction),
             )
         else:
             read_protection_window = num_messages  # 0.0 = protect all (old behavior)
@@ -7868,7 +7906,7 @@ class ContentRouter(Transform):
                 route_counts["hook_protected"] = route_counts.get("hook_protected", 0) + 1
                 continue
 
-            messages_from_end = num_messages - i
+            messages_from_end = num_messages - i - carriers_after[i]
             # The caller's own words stay verbatim on a replaying path even
             # when user messages are compressible for their tool observations:
             # the opening prompt (a task statement with test ids and paths)
@@ -8169,7 +8207,6 @@ class ContentRouter(Transform):
             is_code = detection.content_type == ContentType.SOURCE_CODE
 
             # Protection 2: Don't compress recent CODE
-            messages_from_end = num_messages - i
             if protect_recent > 0 and messages_from_end <= protect_recent and is_code:
                 result_slots[i] = message
                 transforms_applied.append("router:protected:recent_code")
