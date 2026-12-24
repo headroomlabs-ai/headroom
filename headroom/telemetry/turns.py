@@ -568,7 +568,7 @@ def _history_rewritten(
     """
     if not observation.history or not state.tails or observation.assistant_index is None:
         return False  # nothing to compare, so not known to have changed
-    if any(_extends(observation, tail) for _, tail in state.tails):
+    if any(at <= arrived and _extends(observation, tail) for at, tail in state.tails):
         return False
     return None if state.tails[-1][0] > arrived else True
 

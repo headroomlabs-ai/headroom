@@ -1007,6 +1007,27 @@ def test_an_overlapped_turn_whose_history_was_since_replaced_is_not_called_a_rew
     assert stats.gap_ratio[2] == before[1]
 
 
+def test_a_history_only_a_later_refresh_carried_does_not_make_a_miss_an_early_eviction():
+    """X carried (11, 22). B rewrote it to (77, 88) at 10110. A, the same
+    request sent again, arrived at 10105 and completes last: only B's refresh,
+    after it arrived, carried its history, so nothing shows it unchanged."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    timing = {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}
+    stats = _sequence(
+        _fold(10_020.0, timing, history=(11, 22), **same),
+        _fold(10_120.0, timing, history=(77, 88), **same),
+        _fold(
+            10_200.0,
+            {"total_latency_ms": 95_000.0, "ttfb_ms": 10_000.0},
+            history=(77, 88),
+            **same,
+        ),
+    )
+
+    assert stats.cold[T.COLD_EVENTS.index("history_rewritten")] == 1, "only B's is known"
+    assert stats.gap_ratio[2] == [0] * 6
+
+
 def test_a_turn_older_than_every_refresh_kept_has_no_gap_and_no_event():
     """The refreshes kept are bounded. Past that, what came before a long
     request is unknown, which is not to say nothing did."""
