@@ -346,7 +346,12 @@ class CompressorRegistry:
             missing.add(name)
         if missing:
             available = sorted(
-                registered | {alias for alias in self._aliases.values() if alias in registered}
+                registered
+                | {
+                    entry_name
+                    for entry_name, registered_name in self._aliases.items()
+                    if registered_name in registered
+                }
             )
             log.warning(
                 "compressors requested but not registered: %s (available: %s)",

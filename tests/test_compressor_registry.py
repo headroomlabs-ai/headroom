@@ -411,6 +411,28 @@ def test_discover_warns_when_selected_name_is_descriptor_not_entry_point(
     assert "available entry points: plugin_alias" in caplog.text
 
 
+def test_select_warning_lists_entry_point_aliases_as_available(monkeypatch, caplog) -> None:
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [FakeEntryPoint("plugin_alias", FakeCompressor("plugin_descriptor"), loads)]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover({"plugin_alias"}) == ["plugin_descriptor"]
+
+    with caplog.at_level(logging.WARNING, logger=compressor_registry.log.name):
+        assert reg.select({"missing"}) == set()
+
+    assert "compressors requested but not registered: missing" in caplog.text
+    assert "available: plugin_alias,plugin_descriptor" in caplog.text
+
+
 def test_select_resolves_entry_point_aliases_before_descriptor_names(monkeypatch) -> None:
     """An entry point named like another plugin's descriptor still activates both."""
     loads: list[str] = []
