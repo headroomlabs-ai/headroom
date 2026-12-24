@@ -118,7 +118,7 @@ from headroom.proxy.tool_injection_logging import (
 )
 from headroom.proxy.tool_injection_tracker import SessionToolTracker as _SessionToolTracker
 from headroom.proxy.tool_name_policy import extract_tool_name
-from headroom.proxy.turn_hooks import registered_turn_hooks
+from headroom.proxy.turn_hooks import forced_tool_names, registered_turn_hooks
 
 if TYPE_CHECKING:
     import httpx
@@ -4451,6 +4451,7 @@ def inject_tool_search_deferral(
     core_tools: frozenset[str] | None = None,
     search_type: str = _TOOL_SEARCH_DEFAULT_TYPE,
     search_name: str = _TOOL_SEARCH_DEFAULT_NAME,
+    tool_choice: Any = None,
 ) -> Any:
     """Return a new ``tools`` list with non-core tools deferred + a search tool
     injected, or the original list unchanged when injection doesn't apply.
@@ -4459,7 +4460,8 @@ def inject_tool_search_deferral(
     tool is already present (client already defers), or nothing would be deferred.
 
     Invariants enforced (else Anthropic 400s): the search tool is never deferred;
-    at least one tool stays non-deferred; a deferred tool never carries
+    at least one tool stays non-deferred; tools explicitly forced by
+    ``tool_choice`` stay resident; a deferred tool never carries
     ``cache_control`` — if the client's tools cache breakpoint sat on a now-deferred
     tool, it is moved to the last non-deferred real tool so the (smaller) tools
     prefix still caches.
@@ -4480,6 +4482,7 @@ def inject_tool_search_deferral(
     dropped_cache_control = False
     dropped_marker: dict[str, Any] | None = None
     last_resident_real: dict[str, Any] | None = None
+    last_resident_idx: int | None = None
     resident_has_cache_control = False
 
     # Clients disagree on casing and leading namespace markers for the same tool:
@@ -4487,18 +4490,21 @@ def inject_tool_search_deferral(
     # ``_bash``. Normalize both the configured names and each candidate so the
     # exemption applies consistently across clients.
     core_keys = {_tool_search_resident_key(name) for name in core_tools}
+    forced_names = forced_tool_names(tool_choice)
 
     for tool in tools:
         if (
             not isinstance(tool, dict)
             or tool.get("type")
             or _tool_search_resident_key(tool.get("name")) in core_keys
+            or tool.get("name") in forced_names
         ):
-            # Non-dict, server/typed tools (web_search, computer, …), and core
-            # tools stay resident and unchanged.
+            # Non-dict, server/typed tools (web_search, computer, …), core tools,
+            # and tools explicitly forced by tool_choice stay resident and unchanged.
             out.append(tool)
             if isinstance(tool, dict) and not tool.get("type"):
                 last_resident_real = tool
+                last_resident_idx = len(out) - 1
                 resident_has_cache_control = resident_has_cache_control or bool(
                     tool.get("cache_control")
                 )
@@ -4520,10 +4526,17 @@ def inject_tool_search_deferral(
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
-    if dropped_cache_control and not resident_has_cache_control and last_resident_real is not None:
-        last_resident_real["cache_control"] = (
-            dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
-        )
+    # Copy-on-write so the caller's original tools list is never mutated in place.
+    if (
+        dropped_cache_control
+        and not resident_has_cache_control
+        and last_resident_real is not None
+        and last_resident_idx is not None
+    ):
+        out[last_resident_idx] = {
+            **last_resident_real,
+            "cache_control": dict(dropped_marker) if dropped_marker else {"type": "ephemeral"},
+        }
     return out
 
 
@@ -5028,6 +5041,7 @@ def inject_tool_search_deferral_openai(
     *,
     client: str | None = None,
     core_tools: frozenset[str] | None = None,
+    tool_choice: Any = None,
 ) -> Any:
     """Return a new Responses ``tools`` list with non-core function/MCP tools
     deferred + a ``{"type": "tool_search"}`` tool injected, or the original list
@@ -5073,6 +5087,7 @@ def inject_tool_search_deferral_openai(
     # override drops it too. Unioning it in at this point would pin ``terminal``
     # resident even when the operator set the core set to something without it.
     resident_keys = {_tool_search_resident_key(name) for name in core_tools}
+    forced_names = forced_tool_names(tool_choice)
     for tool in tools:
         if not isinstance(tool, dict):
             out.append(tool)
@@ -5080,9 +5095,11 @@ def inject_tool_search_deferral_openai(
         ttype = tool.get("type")
         # Deferrable: a non-core function, or an MCP server (OpenAI models are
         # trained to search namespaces / MCP servers). Everything else — core
-        # coding tools and other hosted tools — stays resident.
+        # coding tools, forced tools, and other hosted tools — stays resident.
         deferrable = (
-            ttype == "function" and _tool_search_resident_key(tool.get("name")) not in resident_keys
+            ttype == "function"
+            and _tool_search_resident_key(tool.get("name")) not in resident_keys
+            and tool.get("name") not in forced_names
         ) or ttype == "mcp"
         if deferrable and not tool.get("defer_loading"):
             new_tool = dict(tool)

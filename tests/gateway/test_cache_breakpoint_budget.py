@@ -176,3 +176,97 @@ def test_openai_chat_budget_drops_stale_tool_marker_keeps_systems() -> None:
 def test_count_includes_tool_calls_markers() -> None:
     msg = {"role": "assistant", "tool_calls": [{"id": "a", "cache_control": CC}]}
     assert count_cache_breakpoints(None, [msg], None)["total"] == 1
+
+
+def _ttl_lanes(body: dict[str, Any]) -> list[str]:
+    from headroom.proxy.helpers import cache_control_ttl_lane, walk_cache_control
+
+    lanes: list[str] = []
+
+    def _visit(_section: str, marker: dict[str, Any]) -> None:
+        lanes.append(cache_control_ttl_lane(marker))
+        return None
+
+    walk_cache_control(body.get("system"), body.get("messages"), body.get("tools"), _visit)
+    return lanes
+
+
+def test_gateway_ccr_redrive_preserves_cache_ttl_order_after_native_deferral(
+    make_gateway, fake_provider
+) -> None:
+    """Both initial and CCR re-drive provider calls preserve valid Anthropic cache TTL order."""
+    import json
+
+    from headroom.proxy.helpers import CACHE_TTL_1H, CACHE_TTL_5M
+    from tests.gateway.deferral_hook import register as register_deferral_hook
+    from tests.gateway.fake_provider import (
+        anthropic_text_response,
+        anthropic_tool_use_response,
+    )
+    from tests.test_ccr_history_retrieval import LOGS, MARKER
+
+    register_deferral_hook()
+
+    def _tool(name: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "name": name,
+            "description": f"Tool {name} " + ("x " * 20),
+            "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+            **extra,
+        }
+
+    # Unmarked Read, typed server tool with 1h marker, and a non-core tool with 5m marker:
+    # native deferral relocates the 5m marker onto Read ahead of web_search (1h).
+    # Both the initial call and a CCR headroom_retrieve follow-up must send [1h, 1h].
+    tools: list[dict[str, Any]] = [
+        _tool("Read"),
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        },
+        _tool("export", cache_control={"type": "ephemeral"}),
+        *[_tool(f"mcp__srv__tool_{i:02d}") for i in range(10)],
+    ]
+    body = {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 128,
+        "messages": [
+            {"role": "user", "content": "why did job 9999 fail?"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": LOGS}],
+            },
+            {"role": "assistant", "content": "Looking."},
+            {"role": "user", "content": "show me the full log line for job 9999"},
+        ],
+        "tools": tools,
+    }
+
+    def retrieve(call: Any) -> dict[str, Any]:
+        match = MARKER.search(json.dumps(call.messages))
+        assert match is not None, f"expected CCR marker in {call.messages}"
+        return anthropic_tool_use_response(
+            "headroom_retrieve", {"hash": match.group(1)}, tool_use_id="toolu_r"
+        )
+
+    fake_provider.script([retrieve, anthropic_text_response("Retrieved successfully.")])
+    result = make_gateway(compress_mode="ccr", can_redrive=True, can_relay_response=True).turn(
+        body, "ttl-ccr-redrive"
+    )
+
+    assert result.final_status == 200, result.fail_open_reason
+    assert len(fake_provider.calls) == 2
+
+    for idx, call in enumerate(fake_provider.calls):
+        by_name = {t["name"]: t for t in (call.tools or []) if isinstance(t, dict) and "name" in t}
+        assert by_name["Read"].get("cache_control") == {"type": "ephemeral", "ttl": "1h"}, idx
+        assert by_name["web_search"].get("cache_control") == {"type": "ephemeral", "ttl": "1h"}, idx
+        lanes = _ttl_lanes(call.body)
+        assert CACHE_TTL_1H in lanes, idx
+        last_1h = max(i for i, lane in enumerate(lanes) if lane == CACHE_TTL_1H)
+        assert all(lane != CACHE_TTL_5M for lane in lanes[:last_1h]), (idx, lanes)
