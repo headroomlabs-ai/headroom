@@ -1176,6 +1176,18 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
         "cost of slower learning. Default: 5. (env: HEADROOM_MIN_EVIDENCE)"
     ),
 )
+@click.option(
+    "--preference-trigger",
+    "preference_triggers",
+    multiple=True,
+    metavar="PHRASE",
+    help=(
+        "Additional phrase that starts a user preference when learning traffic, "
+        "for messages not phrased with the built-in English triggers (for example "
+        "--preference-trigger 'nie używaj'). Matched as exact whole tokens, "
+        "case-insensitively; repeat the option for each phrase. Requires --learn."
+    ),
+)
 # Backend configuration
 @click.option(
     "--backend",
@@ -1401,6 +1413,7 @@ def proxy(
     learn: bool,
     no_learn: bool,
     min_evidence: int | None,
+    preference_triggers: tuple[str, ...],
     backend: str,
     anyllm_provider: str,
     anthropic_api_url: str | None,
@@ -1815,6 +1828,7 @@ def proxy(
         traffic_learning_enabled=False if is_stateless else (learn and not no_learn),
         traffic_learning_agent_type=os.environ.get("HEADROOM_AGENT_TYPE", "unknown"),
         traffic_learning_min_evidence=min_evidence if min_evidence is not None else 5,
+        traffic_learning_extra_preference_triggers=list(preference_triggers),
         # Backend (Anthropic direct, Bedrock, LiteLLM, or any-llm)
         backend=backend,
         bedrock_region=bedrock_region or region,

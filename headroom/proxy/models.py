@@ -487,6 +487,9 @@ class ProxyConfig:
     # Minimum evidence count before a learned pattern is persisted to memory.
     # Higher values reduce one-shot noise at the cost of slower learning.
     traffic_learning_min_evidence: int = 5
+    # Extra whole-token correction phrases (non-English or domain-specific)
+    # that start a user preference, alongside the built-in English triggers.
+    traffic_learning_extra_preference_triggers: list[str] = field(default_factory=list)
     memory_use_native_tool: bool = False
     memory_inject_context: bool = True
     memory_top_k: int = 10

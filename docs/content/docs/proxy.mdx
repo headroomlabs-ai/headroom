@@ -142,12 +142,14 @@ HEADROOM_SAVINGS_PROFILE=agent-90 headroom proxy --port 8787
 | `--learn` | `false` | Enable live traffic learning; implies `--memory` |
 | `--no-learn` | `false` | Explicitly disable traffic learning |
 | `--min-evidence` | `5` | Minimum observations before a learned pattern is persisted; `1` saves the first sighting |
+| `--preference-trigger PHRASE` | none | Additional correction phrase that starts a user preference (for example `--preference-trigger 'nie używaj'`). Matched as exact whole tokens, case-insensitively; repeat the option for each phrase. Requires `--learn`. |
 | `--codex-wire-debug` | `false` | Write local Codex wire snapshots and matching proxy log traces |
 | `HEADROOM_COMPRESS_PASSTHROUGH` | `0` | Also compress custom proxy paths that fall through to the catch-all handler (OpenAI Responses-shaped bodies, path ends in `/responses`). No `--compress-passthrough` flag on `headroom proxy`; the direct module entry point (`python -m headroom.proxy.server`) does accept one |
 
 ```bash
 headroom proxy --memory
 headroom proxy --learn --min-evidence 3
+headroom proxy --learn --preference-trigger 'nie używaj' --preference-trigger 'przestań'
 headroom proxy --codex-wire-debug
 HEADROOM_COMPRESS_PASSTHROUGH=1 headroom proxy
 ```

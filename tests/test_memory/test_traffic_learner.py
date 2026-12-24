@@ -3465,3 +3465,175 @@ def test_oversized_path_basename_skips_the_quadratic_edit_distance(monkeypatch):
     assert not tl._paths_related_as_typo(f"/a/{name}.rs", f"/a/{name}x.rs")
     assert tl._paths_related_as_typo("/a/staet.rs", "/a/state.rs")
     assert oversized == []
+
+
+# =============================================================================
+# Configurable preference triggers (#4225)
+# =============================================================================
+
+
+class TestExtraPreferenceTriggers:
+    def test_extra_trigger_extracts_non_english_preference(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        patterns = learner._extract_preferences("Nie używaj pipa do instalacji, używaj uv.")
+
+        assert len(patterns) == 1
+        assert patterns[0].category == PatternCategory.PREFERENCE
+        assert patterns[0].content.startswith("User preference: ")
+        assert "pipa" in patterns[0].content
+
+    def test_extra_triggers_match_whole_tokens_only(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        # "używajmy" is a different token, not a prefix match.
+        assert learner._extract_preferences("Nie używajmy pipa w tym projekcie.") == []
+
+        both_forms = TrafficLearner(
+            backend=None,
+            extra_preference_triggers=["nie używaj", "nie używajmy"],
+        )
+        patterns = both_forms._extract_preferences("Nie używajmy pipa w tym projekcie.")
+        assert len(patterns) == 1
+        assert "pipa" in patterns[0].content
+
+    def test_extra_trigger_handles_case_and_boundary_punctuation(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["Przestań"])
+        patterns = learner._extract_preferences("PRZESTAŃ, używaj starego skryptu.")
+
+        assert len(patterns) == 1
+        assert patterns[0].content == "User preference: PRZESTAŃ, używaj starego skryptu"
+
+    def test_builtin_english_triggers_still_work_with_extras(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj"])
+        patterns = learner._extract_preferences("don't use git push, I'll push manually")
+        assert len(patterns) == 1
+        assert patterns[0].content == "User preference: use git push, I'll push manually"
+
+    def test_symbol_tokens_are_preserved_in_custom_trigger(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["prefer ->"])
+        patterns = learner._extract_preferences("I prefer -> the existing config file.")
+
+        assert len(patterns) == 1
+        assert patterns[0].content == "User preference: prefer -> the existing config file"
+        # The phrase needs its symbol token; plain "prefer" must not match.
+        assert learner._extract_preferences("I prefer the existing config file.") == []
+
+    def test_custom_trigger_preserves_opposing_directives_content_and_hash(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["nie używaj", "używaj"])
+        negative = learner._extract_preferences("Nie używaj globalnego cache'a.")
+        positive = learner._extract_preferences("Używaj globalnego cache'a.")
+
+        assert len(negative) == len(positive) == 1
+        assert negative[0].content == "User preference: Nie używaj globalnego cache'a"
+        assert positive[0].content == "User preference: Używaj globalnego cache'a"
+        assert negative[0].content_hash != positive[0].content_hash
+
+    @pytest.mark.parametrize(
+        ("triggers", "text"),
+        [
+            (["przestań"], "Przestań\nCzy testy już przeszły?"),
+            (["nie używaj"], "Nie. Używaj globalnego cache'a."),
+            (["przestań"], "Przestań! Czy testy już przeszły?"),
+            (["przestań"], "Przestań. Czy testy już przeszły?"),
+            (["nie używaj"], "Nie\nUżywaj globalnego cache'a."),
+            (["nie używaj"], "Nie używaj.\nGlobalnego cache'a nie ruszaj."),
+        ],
+    )
+    def test_custom_trigger_rejects_sentence_break_before_capture(
+        self, triggers: list[str], text: str
+    ) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=triggers)
+        assert learner._extract_preferences(text) == []
+
+    def test_custom_trigger_still_allows_comma_separated_correction(self) -> None:
+        learner = TrafficLearner(backend=None, extra_preference_triggers=["przestań"])
+        patterns = learner._extract_preferences("Przestań, używaj starego skryptu.")
+
+        assert len(patterns) == 1
+        assert patterns[0].content == "User preference: Przestań, używaj starego skryptu"
+
+    @pytest.mark.parametrize("bad", ["", "   ", "...", ",", "—", "->", "@#$"])
+    def test_empty_or_punctuation_only_trigger_rejected(self, bad: str) -> None:
+        with pytest.raises(ValueError, match="at least one word"):
+            TrafficLearner(backend=None, extra_preference_triggers=[bad])
+
+    def test_non_string_trigger_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must be a string"):
+            TrafficLearner(backend=None, extra_preference_triggers=[42])  # type: ignore[list-item]
+
+    @pytest.mark.asyncio
+    async def test_extra_trigger_flows_through_on_messages(self) -> None:
+        learner = TrafficLearner(
+            backend=None,
+            min_evidence=1,
+            extra_preference_triggers=["zamiast tego"],
+        )
+        await learner.on_messages(
+            [{"role": "user", "content": "Zamiast tego używaj lokalnego cache'a."}]
+        )
+        assert learner.get_stats()["patterns_extracted"] >= 1
+
+
+class _RecordingSaveBackend(_FakeBackend):
+    def __init__(self, db_path) -> None:
+        super().__init__(db_path)
+        self.saved: list[dict] = []
+
+    async def save_memory(self, **kwargs):
+        self.saved.append(kwargs)
+        return await super().save_memory(**kwargs)
+
+
+class TestExtraPreferenceTriggerEvidence:
+    @staticmethod
+    async def _drain(learner: TrafficLearner) -> None:
+        while not learner._save_queue.empty():
+            pattern = learner._save_queue.get_nowait()
+            await learner._save_pattern(pattern)
+
+    @pytest.mark.asyncio
+    async def test_opposing_directives_do_not_accumulate(self, tmp_path) -> None:
+        db = tmp_path / "memory.db"
+        _init_db(db)
+        backend = _RecordingSaveBackend(db)
+        learner = TrafficLearner(
+            backend=backend,
+            min_evidence=2,
+            extra_preference_triggers=["nie używaj", "używaj"],
+        )
+
+        await learner.on_messages([{"role": "user", "content": "Nie używaj globalnego cache'a."}])
+        await learner.on_messages([{"role": "user", "content": "Używaj globalnego cache'a."}])
+        await self._drain(learner)
+
+        assert learner._save_queue.empty()
+        assert backend.saved == []
+        assert _read_traffic_rows(db) == []
+        assert learner.get_stats()["pending_patterns"] == 2
+        assert sorted(count for _, count in learner._pattern_counts.values()) == [1, 1]
+        assert sorted(pattern.content for pattern, _ in learner._pattern_counts.values()) == [
+            "User preference: Nie używaj globalnego cache'a",
+            "User preference: Używaj globalnego cache'a",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_identical_custom_directives_still_meet_threshold(self, tmp_path) -> None:
+        db = tmp_path / "memory.db"
+        _init_db(db)
+        backend = _RecordingSaveBackend(db)
+        learner = TrafficLearner(
+            backend=backend,
+            min_evidence=2,
+            extra_preference_triggers=["nie używaj", "używaj"],
+        )
+
+        for _ in range(2):
+            await learner.on_messages(
+                [{"role": "user", "content": "Nie używaj globalnego cache'a."}]
+            )
+        await self._drain(learner)
+
+        assert len(backend.saved) == 1
+        saved = backend.saved[0]
+        assert saved["content"] == "User preference: Nie używaj globalnego cache'a"
+        assert saved["metadata"]["evidence_count"] == 2
+        assert len(_read_traffic_rows(db)) == 1
