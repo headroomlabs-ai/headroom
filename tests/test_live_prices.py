@@ -819,9 +819,13 @@ def test_requests_priced_while_a_refresh_is_installed_pay_the_registered_rate(
     fetched = {
         model: listed,
         alias: {"alias_of": model},
-        deepseek: {**litellm.model_cost[deepseek], "input_cost_per_token": 3e-07},
     }
-    fetched[deepseek].pop("off_peak_pricing", None)  # peak hours, whenever the test runs
+    for key in (deepseek, f"deepseek/{deepseek}"):
+        fetched[key] = {**litellm.model_cost[key], "input_cost_per_token": 3e-07}
+        fetched[key].pop("off_peak_pricing", None)  # peak hours, whenever the test runs
+        for name in litellm.model_cost[key].names:  # upstream lists its aliases with it
+            if name != key:
+                fetched[name] = {"alias_of": key}
     install_known_models = litellm.install_known_models
     booked: dict[str, float] = {}
 
