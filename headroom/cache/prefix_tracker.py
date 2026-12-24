@@ -1395,6 +1395,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        max_frozen_messages: int | None = None,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1407,6 +1408,10 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            max_frozen_messages: Optional upper bound on frozen leading
+                messages. Memory-injected turns pass the injected message's
+                index so a stripped memory suffix cannot freeze the live user
+                message and suppress re-injection on a repeated prompt.
         """
         self._last_activity = time.time()
         self._turn_number += 1
@@ -1435,6 +1440,8 @@ class PrefixCacheTracker:
                 frozen_count = i + 1
             else:
                 break
+        if max_frozen_messages is not None:
+            frozen_count = min(frozen_count, max(int(max_frozen_messages), 0))
 
         self._cached_token_count = total_cached
         self._cached_message_count = frozen_count
@@ -2069,6 +2076,7 @@ class SessionTrackerStore:
         messages: list[dict[str, Any]] | None = None,
         cache_affinity: str | None = None,
         cache_ttl_seconds: int | None = None,
+        partition: str | None = None,
     ) -> PrefixCacheTracker:
         """Resolve the tracker for THIS conversation within a session id (#2085).
 
@@ -2113,11 +2121,20 @@ class SessionTrackerStore:
             cache_ttl_seconds: Resolved provider cache lifetime for this
                 request. It extends this lineage's cleanup retention before
                 the periodic sweep.
+            partition: Optional per-request scope (e.g. a memory scope digest)
+                that the forwarded bytes depend on. Trackers and lineages are
+                namespaced by it so two scopes never share replay state; the
+                caller's session id stays untouched for session-sticky state.
 
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
         from headroom.paths import retains_content
+
+        if partition:
+            # NUL cannot appear in an HTTP header, so the synthetic namespace
+            # cannot collide with a client-supplied session id.
+            session_id = f"{session_id}\x00p:{partition}"
 
         if (
             not messages

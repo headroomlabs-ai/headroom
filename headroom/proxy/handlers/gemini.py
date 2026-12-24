@@ -38,6 +38,15 @@ from headroom.proxy.helpers import (
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory_for_snapshot,
+)
+from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.tenant_key import resolve_tenant_key
@@ -190,7 +199,9 @@ class GeminiHandlerMixin:
             confirmed_frozen_count=frozen_count,
         )
 
-    async def _gemini_resolve_prefix_tracker(self, request, model, messages):  # noqa: ANN001, ANN202
+    async def _gemini_resolve_prefix_tracker(
+        self, request, model, messages, partition: str | None = None
+    ):  # noqa: ANN001, ANN202
         """Session tracker + freeze floor for this Gemini conversation (#3394).
 
         Mirrors the Anthropic/OpenAI handlers: the tracker is fed from the
@@ -201,7 +212,7 @@ class GeminiHandlerMixin:
         session_id = self.session_tracker_store.compute_session_id(request, model, messages)
         await bind_http_file_session(self, request)
         tracker = self.session_tracker_store.resolve_tracker(
-            session_id, "gemini", messages=messages
+            session_id, "gemini", messages=messages, partition=partition
         )
         return tracker, tracker.get_frozen_message_count()
 
@@ -730,6 +741,13 @@ class GeminiHandlerMixin:
             mode_name=get_memory_injection_mode(),
         )
         memory_decision.apply_to_tags(tags)
+        memory_scope, tracker_partition = resolve_memory_scope(
+            decision=memory_decision,
+            memory_handler=self.memory_handler,
+            user_id=memory_user_id,
+            request_context=memory_request_ctx,
+            mode=getattr(getattr(self, "config", None), "mode", None),
+        )
 
         # Convert Gemini format to messages for optimization
         system_instruction = body.get("systemInstruction")
@@ -841,7 +859,7 @@ class GeminiHandlerMixin:
 
         # Prefix freeze floor + compressed-prefix replay (#3394).
         gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
-            request, model, messages
+            request, model, messages, partition=tracker_partition
         )
 
         # Token counting (offloaded off the event loop — GH #1701)
@@ -949,6 +967,7 @@ class GeminiHandlerMixin:
         # the memory handler is in ``MemoryMode.TOOL`` its
         # ``search_and_format_context`` returns ``None`` so nothing flows
         # in here.
+        memory_injected_text: InjectedMemory | str | None = None
         if memory_decision.inject:
             # Memory-handler is guaranteed present when inject=True.
             # Add a timeout wrapping (matches Anthropic + Responses) so
@@ -962,7 +981,23 @@ class GeminiHandlerMixin:
             # user_tail` only knows two surface shapes; openai matches
             # the post-conversion structure exactly.
             try:
-                if self.memory_handler.config.inject_context:
+                if self.memory_handler.config.inject_context and is_cache_mode(
+                    getattr(getattr(self, "config", None), "mode", None)
+                ):
+                    # Cache mode never injects context, so the next-turn prefix
+                    # bytes stay byte-equal to this turn's bytes. Skip the search
+                    # too: its result could only be discarded.
+                    from headroom.utils import extract_user_query
+
+                    log_memory_injection(
+                        request_id=request_id,
+                        session_id=None,
+                        decision="skipped_cache_mode",
+                        bytes_injected=0,
+                        query=extract_user_query(optimized_messages) or "",
+                        tags=tags,
+                    )
+                elif self.memory_handler.config.inject_context:
                     memory_context = await asyncio.wait_for(
                         self.memory_handler.search_and_format_context(
                             memory_user_id,
@@ -973,9 +1008,10 @@ class GeminiHandlerMixin:
                         timeout=(self.config.anthropic_pre_upstream_memory_context_timeout_seconds),
                     )
                     if memory_context:
+                        previous_messages = optimized_messages
                         new_messages, bytes_appended = (
                             self.memory_handler._append_to_latest_user_tail(
-                                optimized_messages,
+                                previous_messages,
                                 memory_context,
                                 provider="openai",
                             )
@@ -987,12 +1023,15 @@ class GeminiHandlerMixin:
                             contents,
                             preserved_indices,
                             preserved_contents,
-                            optimized_messages,
+                            previous_messages,
                             new_messages,
                         ):
                             bytes_appended = 0
                         if bytes_appended > 0:
                             optimized_messages = new_messages
+                            memory_injected_text = capture_injected_memory(
+                                previous_messages, new_messages, memory_context
+                            )
                             logger.info(
                                 f"[{request_id}] Memory: Injected {bytes_appended} chars "
                                 f"into latest user message tail for user {memory_user_id} (gemini)"
@@ -1139,6 +1178,7 @@ class GeminiHandlerMixin:
                     optimization_latency,
                     outcome_provider=provider_name,
                     prefix_tracker=gemini_prefix_tracker,
+                    injected_memory_text=memory_injected_text,
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
@@ -1288,12 +1328,23 @@ class GeminiHandlerMixin:
                 # clean 200 with a parsed body feeds the tracker: nothing was
                 # cached for an error or an unparseable response.
                 if response.status_code == 200 and isinstance(resp_json, dict):
-                    gemini_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=max(total_input_tokens - cache_read_tokens, 0),
-                        messages=optimized_messages,
-                        original_messages=messages,
+                    stripped_messages = strip_injected_memory_for_snapshot(
+                        optimized_messages, memory_injected_text
                     )
+                    if stripped_messages is not None:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            gemini_prefix_tracker, optimized_messages, memory_injected_text
+                        )
+                        gemini_prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=max(total_input_tokens - cache_read_tokens, 0),
+                            messages=stripped_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                memory_injected_text
+                            ),
+                        )
 
                 # optimized_tokens carries Gemini's own promptTokenCount, which is
                 # on the provider's tokenizer scale (it feeds billing/dashboard),
