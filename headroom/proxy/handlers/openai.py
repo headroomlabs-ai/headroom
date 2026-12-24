@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -64,6 +65,7 @@ from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
+from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.proxy.tool_schema_savings_policy import (
     TURN_HOOK_SYSTEM_SAVED_TAG,
     accumulate_tool_schema_tags,
@@ -76,6 +78,12 @@ from headroom.proxy.turn_hooks import (
     conversation_from,
     count_system_tokens,
     run_responses_create_hooks,
+)
+from headroom.proxy.turn_telemetry import (
+    begin_turn,
+    capturing_turn,
+    note_cache_attribution,
+    responses_conversation,
 )
 from headroom.proxy.upstream_guard import (
     guarded_pin,
@@ -4039,6 +4047,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(tags, dialect="openai_chat", inbound=original_body_bytes, model=model)
         client = classify_client(headers)
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
         # headers AFTER `_extract_tags` reads them. Inbound bypass gating
@@ -5896,17 +5905,19 @@ class OpenAIHandlerMixin:
                             record_cache_observation,
                         )
 
-                        # Only run the extra attribution when learning is enabled —
-                        # otherwise this path adds nothing over the base proxy.
-                        if observations_enabled() and hasattr(
+                        # Only run the extra attribution when something reads
+                        # it: the TTL learner, or this turn's telemetry.
+                        if (observations_enabled() or capturing_turn()) and hasattr(
                             openai_prefix_tracker, "classify_cache_miss"
                         ):
                             record_cache_observation(
                                 provider="openai",
                                 model=model,
-                                attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=optimized_messages,
+                                attribution=note_cache_attribution(
+                                    openai_prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cache_read_tokens,
+                                        current_forwarded_messages=optimized_messages,
+                                    )
                                 ),
                             )
                     except Exception as e:
@@ -6444,15 +6455,17 @@ class OpenAIHandlerMixin:
                         record_cache_observation,
                     )
 
-                    if observations_enabled() and hasattr(
+                    if (observations_enabled() or capturing_turn()) and hasattr(
                         openai_prefix_tracker, "classify_cache_miss"
                     ):
                         record_cache_observation(
                             provider="openai",
                             model=model,
-                            attribution=openai_prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=optimized_messages,
+                            attribution=note_cache_attribution(
+                                openai_prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cache_read_tokens,
+                                    current_forwarded_messages=optimized_messages,
+                                )
                             ),
                         )
                 except Exception as e:
@@ -6896,6 +6909,20 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(
+            tags,
+            dialect="openai_responses",
+            inbound=original_body_bytes,
+            model=model,
+            # The outcome carries a conversation key only for a turn whose
+            # savings are booked against one. Called by the read job on the
+            # client's bytes; the tenant is read now, from this request.
+            conversation=functools.partial(
+                responses_conversation,
+                session_id=_responses_session_header(request.headers),
+                tenant=get_current_tenant_key(),
+            ),
+        )
         client = classify_client(headers)
 
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound

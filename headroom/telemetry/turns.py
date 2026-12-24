@@ -413,7 +413,8 @@ class TurnObservation:
 @dataclass(frozen=True)
 class _Refresh:
     """One time the provider processed a request, and so refreshed its cache:
-    the request's arrival plus its time to first byte, not its completion."""
+    the request's arrival plus its time to first byte, or its completion when
+    no first byte was timed."""
 
     at: float
     # What the request was sent with, to tell what the next one changed.
@@ -829,6 +830,25 @@ class TurnStats:
         }
 
 
+def _provider_times(now: float, get: Callable[..., Any]) -> tuple[float, float]:
+    """When the provider looked its cache up and when it refreshed it.
+
+    `now` is when the response completed. The provider looked its cache up
+    when the request arrived, and refreshed it when it had processed the
+    request, about when the first byte came back: a long stream after that
+    is idle time for the cache. A buffered reply has no measured first byte
+    (`ttfb_ms` is 0): its completion is the nearest time known.
+    """
+    took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
+    first_byte = float(get("ttfb_ms", 0.0) or 0.0) / 1000.0
+    arrived = now - took
+    return arrived, arrived + first_byte if 0.0 < first_byte < took else now
+
+
+def _no_timings(name: str, default: Any = None) -> Any:
+    return default
+
+
 def skip_turn(
     stats: TurnStats,
     *,
@@ -836,6 +856,7 @@ def skip_turn(
     now: float,
     by_design: bool = False,
     kind: str = "",
+    get: Callable[..., Any] = _no_timings,
 ) -> None:
     """Account for a captured turn that produced no observation.
 
@@ -845,7 +866,9 @@ def skip_turn(
     short. Its idle clock moves too, and what the turn before was sent with
     stops being known, unless `kind` says the provider's cache was not
     touched: the proxy answered from its own response cache, or the provider
-    refused or failed the request.
+    refused or failed the request. The clock moves exactly as a described
+    turn's would: to when the provider refreshed the cache, read from the
+    outcome's timings through `get`, and only forward.
     """
     if by_design:
         stats.skipped += 1
@@ -854,7 +877,8 @@ def skip_turn(
     state = _conversation(conversation)
     state.turn += 1
     if kind != TURN_KINDS[0] and kind not in _FAILED_KINDS:
-        _remember_refresh(state, _Refresh(now))
+        _, refreshed = _provider_times(now, get)
+        _remember_refresh(state, _Refresh(refreshed))
 
 
 def fold_turn(
@@ -875,13 +899,7 @@ def fold_turn(
     """
     state = _conversation(conversation)
     turn = state.turn + 1
-    # `now` is when the response completed. The provider looked its cache up
-    # when the request arrived, and refreshed it when it had processed the
-    # request, about when the first byte came back: a long stream after that
-    # is idle time for the cache.
-    took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
-    waited = min(max(float(get("ttfb_ms", 0.0) or 0.0), 0.0) / 1000.0, took)
-    arrived = now - took
+    arrived, refreshed = _provider_times(now, get)
     # Requests overlap and complete out of order: a turn is timed from, and
     # compared with, what had reached the provider when it arrived, not what
     # was folded last.
@@ -894,11 +912,11 @@ def fold_turn(
     # leaves the clock and what the conversation was last sent with alone.
     shared = None
     if kind not in _FAILED_KINDS:
-        shared = _touch_segment(observation, arrived, arrived + waited)
+        shared = _touch_segment(observation, arrived, refreshed)
         _remember_refresh(
             state,
             _Refresh(
-                arrived + waited,
+                refreshed,
                 described=True,
                 model=observation.model,
                 endpoint=observation.endpoint,
@@ -906,7 +924,7 @@ def fold_turn(
                 tools_digest=observation.tools_digest,
             ),
         )
-        _remember_history(state, observation, arrived + waited)
+        _remember_history(state, observation, refreshed)
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):

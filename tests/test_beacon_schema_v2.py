@@ -156,6 +156,9 @@ class _Turn:
     def observation(self, transforms_applied: Any) -> TurnObservation | None:
         return self._observation
 
+    def conversation_or(self, key: str | None) -> str | None:
+        return self.conversation or key
+
 
 def turn_outcome(observation: TurnObservation | None, **fields: Any) -> Any:
     """An outcome whose request the proxy captured for the `turns` section.
@@ -775,9 +778,12 @@ def test_telemetry_show_prints_the_real_schema_not_a_mockup():
     assert report["schema_version"] == S.SCHEMA_VERSION
     assert V1_TOP <= set(report["session_event"])
     assert V2_TOP <= set(report["session_event"])
-    assert set(report["session_event"]) == set(emit(Outcome())), (
+    assert set(report["session_event"]) == set(emit(turn_outcome(TurnObservation()))), (
         "--show has drifted from the payload the beacon actually sends"
     )
+    # The sample has to exercise the per-turn section, not just name it.
+    turns = report["session_event"]["turns"]
+    assert turns["rows"]["data"] and turns["retrieval"]["by"] and turns["folds"]
 
 
 def test_telemetry_show_reports_the_beacon_state(monkeypatch):

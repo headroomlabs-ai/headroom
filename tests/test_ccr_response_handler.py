@@ -1041,3 +1041,24 @@ class TestExtractAssistantMessageEdgeCases:
         resp = {"choices": [{"message": {"content": "hi", "tool_calls": [{"id": "1"}]}}]}
         msg = handler._extract_assistant_message(resp, "openai")
         assert msg == {"role": "assistant", "content": "hi", "tool_calls": [{"id": "1"}]}
+
+
+def test_only_a_retrieval_that_found_its_content_is_reported_as_served(monkeypatch):
+    """Telemetry counts retrievals the proxy served. A hash that has expired
+    or was never stored was asked for, not served."""
+    from headroom.ccr import response_handler
+
+    reset_compression_store()
+    kept = get_compression_store().store(original="[1, 2, 3]", compressed="[1]")
+    served: list[str] = []
+    monkeypatch.setattr(
+        response_handler, "note_server_retrieval", lambda marker, calls=0: served.append(marker)
+    )
+
+    def call(hash_key: str) -> dict:
+        return {"type": "tool_use", "id": f"t{hash_key}", "name": CCR_TOOL_NAME, "input": {"hash": hash_key}}  # fmt: skip
+
+    CCRResponseHandler().serve_withheld_retrievals([call(kept), call("0" * 24)])
+    reset_compression_store()
+
+    assert served == [kept]

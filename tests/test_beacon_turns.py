@@ -694,6 +694,31 @@ def test_a_long_stream_completing_last_does_not_turn_the_cache_clocks_back():
     assert stats.shared_misses[in_60_to_120_s] == 1
 
 
+@pytest.mark.parametrize("described", [True, False], ids=["described", "dropped"])
+def test_a_long_stream_completing_last_moves_the_clock_alike_described_or_dropped(described):
+    """The overlap above with A's read dropped: A's clock is its refresh at
+    10010, older than B's at 10310, so the next request still sees 110 s."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "tools_digest": 2}
+    timings = {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}
+    long_a = (
+        _fold(10_400.0, timings, **same)
+        if described
+        else lambda stats: T.skip_turn(
+            stats,
+            conversation="c",
+            now=10_400.0,
+            get=lambda name, default=None: timings.get(name, default),
+        )
+    )
+    stats = _sequence(
+        _fold(10_320.0, {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}, **same),
+        long_a,
+        _fold(10_420.0, **same),
+    )
+
+    assert stats.gap_misses[T.TURN_GAP_EDGES_S.index(120.0)] == 1
+
+
 def test_a_long_stream_completing_last_does_not_replace_what_the_newer_refresh_was_sent_with():
     """B (model new) refreshes the cache at 10310; A (model old) refreshed it
     at 10010 and completes after B. C (model new) arrives at 10420 and reads
