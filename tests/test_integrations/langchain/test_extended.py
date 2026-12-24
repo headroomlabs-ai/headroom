@@ -107,6 +107,18 @@ class TestProviderDetection:
         provider = get_headroom_provider(mock_model)
         assert isinstance(provider, AnthropicProvider)
 
+    def test_get_headroom_provider_cohere(self):
+        """Get CohereProvider for cohere model."""
+        from headroom.integrations.langchain.providers import get_headroom_provider
+        from headroom.providers import CohereProvider
+
+        mock_model = MagicMock()
+        mock_model.__class__.__name__ = "ChatCohere"
+        mock_model.__class__.__module__ = "langchain_cohere"
+
+        provider = get_headroom_provider(mock_model)
+        assert isinstance(provider, CohereProvider)
+
     def test_get_model_name_from_langchain(self):
         """Extract model name from LangChain model."""
         from headroom.integrations.langchain.providers import get_model_name_from_langchain
