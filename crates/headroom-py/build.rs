@@ -24,11 +24,26 @@ fn main() {
     println!("cargo:rerun-if-changed=glibc_compat.c");
     println!("cargo:rerun-if-changed=build.rs");
 
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    // The root Cargo.toml turns off rustc's `strip` for this package, so
+    // strip at link time instead. On macOS rustc strips with `rust-objcopy`,
+    // which can leave the LINKEDIT string table 4-byte aligned; dyld rejects
+    // that. Apple ld's `-x` (drop local symbols) matches what
+    // `strip = "symbols"` did for a cdylib. On Linux, `--strip-all` is the
+    // exact flag rustc passed. On Windows (MSVC) rustc's strip was a no-op.
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        match target_os.as_str() {
+            "macos" => println!("cargo:rustc-cdylib-link-arg=-Wl,-x"),
+            "linux" => println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all"),
+            _ => {}
+        }
+    }
+
     // The shim is glibc-specific. Skip on every other target: macOS
     // uses Darwin libc, Windows has MSVCRT, musl handles strtoll
     // identically and never emits __isoc23_* / __libc_single_threaded.
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "linux" || target_env != "gnu" {
         return;
     }
