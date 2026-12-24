@@ -1,7 +1,8 @@
 """Tests for memory CLI index synchronization (issue #2856).
 
 Verifies that headroom memory delete/prune/purge/edit remove stale entries
-from the FTS5 and vector search indexes, not just from the primary store.
+from the FTS5 and vector search indexes, not just from the primary store, and
+that import adds the memories it restores to both.
 
 Vector index tests require sqlite-vec and are skipped when it is not installed.
 They exercise the real SQLiteVectorIndex schema (vec0 virtual table) so that
@@ -12,8 +13,10 @@ _clear_all_search_indexes is exercised rather than a plain-table stand-in.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +33,7 @@ from headroom.cli.memory import (
 from headroom.memory.adapters.fts5 import FTS5TextIndex
 from headroom.memory.adapters.sqlite import SQLiteMemoryStore
 from headroom.memory.models import Memory
+from headroom.memory.ports import VectorFilter
 
 # ---------------------------------------------------------------------------
 # sqlite-vec availability guard
@@ -312,6 +316,142 @@ def test_purge_command_clears_vector_index(tmp_path):
 
     assert _fts_count(db_path) == 0
     assert _vector_ids(db_path) == set()
+
+
+# ---------------------------------------------------------------------------
+# import command
+# ---------------------------------------------------------------------------
+
+
+def _embedded_memory(memory_id: str, content: str, *, dimension: int = 384, **fields) -> Memory:
+    embedding = np.random.default_rng(len(content)).standard_normal(dimension).astype(np.float32)
+    return Memory(id=memory_id, content=content, user_id="u", embedding=embedding, **fields)
+
+
+def _export_then_import(tmp_path: Path, db_path: Path, memories: list[Memory]):
+    """Back up *memories* with the real export command and restore them into *db_path*."""
+    source = tmp_path / "source.db"
+    backup = tmp_path / "backup.json"
+    asyncio.run(SQLiteMemoryStore(str(source)).save_batch(memories))
+    exported = CliRunner().invoke(
+        main, ["memory", "export", "--db-path", str(source), "--output", str(backup)]
+    )
+    assert exported.exit_code == 0, exported.output
+    return CliRunner().invoke(
+        main, ["memory", "import", str(backup), "--force", "--db-path", str(db_path)]
+    )
+
+
+def _vector_search(db_path: Path, memory: Memory) -> list[str]:
+    """Return the contents the proxy's vector index finds for *memory*'s own embedding."""
+    index = SQLiteVectorIndex(
+        dimension=len(memory.embedding), db_path=db_path.parent / f"{db_path.stem}_vectors.db"
+    )
+    found = asyncio.run(
+        index.search(VectorFilter(query_vector=memory.embedding, top_k=1, user_id="u"))
+    )
+    asyncio.run(index.close())
+    return [result.memory.content for result in found]
+
+
+@requires_sqlite_vec
+def test_import_command_makes_memories_searchable(tmp_path):
+    db_path = tmp_path / "memory.db"
+    memories = [_embedded_memory("m1", "uses pnpm"), _embedded_memory("m2", "staging on 5433")]
+
+    result = _export_then_import(tmp_path, db_path, memories)
+
+    assert result.exit_code == 0, result.output
+    assert _fts_ids(db_path) == {"m1", "m2"}
+    assert _vector_ids(db_path) == {"m1", "m2"}
+    assert _vector_search(db_path, memories[1]) == ["staging on 5433"]
+
+
+@requires_sqlite_vec
+def test_import_command_replaces_stale_index_entries(tmp_path):
+    """An overwritten memory serves its new content; a superseded one leaves both indexes."""
+    db_path = tmp_path / "memory.db"
+    index = SQLiteVectorIndex(dimension=384, db_path=tmp_path / "memory_vectors.db")
+    before = [_embedded_memory("m1", "uses npm"), _embedded_memory("m2", "old staging host")]
+    asyncio.run(index.index_batch(before))
+    asyncio.run(index.close())
+    _seed_fts(db_path, before)
+
+    changed = _embedded_memory("m1", "uses pnpm now")
+    superseded = _embedded_memory("m2", "old staging host", valid_until=datetime(2026, 1, 1))
+    result = _export_then_import(tmp_path, db_path, [changed, superseded])
+
+    assert result.exit_code == 0, result.output
+    assert {memory_id: row[0] for memory_id, row in _fts_rows(db_path).items()} == {
+        "m1": "uses pnpm now"
+    }
+    assert _vector_ids(db_path) == {"m1"}
+    assert _vector_search(db_path, changed) == ["uses pnpm now"]
+
+
+def test_import_command_reports_memories_without_embedding(tmp_path):
+    db_path = tmp_path / "memory.db"
+
+    result = _export_then_import(tmp_path, db_path, [_make_memory("m1", "never embedded")])
+
+    assert result.exit_code == 0, result.output
+    assert _fts_ids(db_path) == {"m1"}
+    assert "1 imported memory(ies) have no embedding" in result.output
+
+
+def test_import_command_does_not_create_index_for_another_embedding_size(tmp_path):
+    """An index of the wrong size would make every later memory save and search fail."""
+    db_path = tmp_path / "memory.db"
+
+    result = _export_then_import(
+        tmp_path, db_path, [_embedded_memory("m1", "openai vector", dimension=1536)]
+    )
+
+    assert result.exit_code == 1
+    assert "index sync incomplete" in result.output
+    assert not (tmp_path / "memory_vectors.db").exists()
+    assert asyncio.run(SQLiteMemoryStore(str(db_path)).get("m1")).content == "openai vector"
+
+
+@requires_sqlite_vec
+def test_import_command_reports_embeddings_of_mixed_sizes(tmp_path):
+    db_path = tmp_path / "memory.db"
+    memories = [_embedded_memory("m1", "fits"), _embedded_memory("m2", "other", dimension=768)]
+
+    result = _export_then_import(tmp_path, db_path, memories)
+
+    assert result.exit_code == 1
+    assert "1 embedding(s) have a different size" in result.output
+    assert _vector_ids(db_path) == {"m1"}
+
+
+@requires_sqlite_vec
+def test_import_command_indexes_last_record_of_repeated_id(tmp_path):
+    """The indexes must agree with the primary store, where the last record wins."""
+    db_path = tmp_path / "memory.db"
+    backup = tmp_path / "backup.json"
+    first, last = _embedded_memory("m1", "first"), _embedded_memory("m1", "last one")
+    backup.write_text(json.dumps([first.to_dict(), last.to_dict()]), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["memory", "import", str(backup), "--force", "--db-path", str(db_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert asyncio.run(SQLiteMemoryStore(str(db_path)).get("m1")).content == "last one"
+    assert _fts_rows(db_path)["m1"][0] == "last one"
+    assert _vector_search(db_path, last) == ["last one"]
+
+
+def test_import_command_exits_nonzero_when_index_sync_fails(tmp_path, monkeypatch):
+    db_path = tmp_path / "memory.db"
+    monkeypatch.setattr(memory_cli, "_remove_from_search_indexes", lambda *_args: False)
+
+    result = _export_then_import(tmp_path, db_path, [_make_memory("m1")])
+
+    assert result.exit_code == 1
+    assert "index sync incomplete" in result.output
+    assert asyncio.run(SQLiteMemoryStore(str(db_path)).get("m1")) is not None
 
 
 # ---------------------------------------------------------------------------

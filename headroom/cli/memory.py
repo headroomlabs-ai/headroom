@@ -211,6 +211,66 @@ def _clear_all_search_indexes(db_path: str) -> bool:
     return ok
 
 
+def _index_imported_memories(db_path: str, memories: list[Memory]) -> bool:
+    """Make imported memories searchable, replacing index entries they overwrote.
+
+    Like ``HierarchicalMemory``, only current memories are indexed: importing a
+    superseded one removes it from both indexes. Returns True on full success,
+    False on any partial failure (see :func:`_remove_from_search_indexes`).
+    """
+    from ..memory.adapters.fts5 import FTS5TextIndex
+    from ..memory.config import MemoryConfig
+
+    # A backup that repeats an ID keeps its last record, as the primary store does.
+    by_id = {memory.id: memory for memory in memories}
+    current = [memory for memory in by_id.values() if memory.is_current]
+    embedded = [memory for memory in current if memory.embedding is not None]
+
+    # The writes below replace entries in place, so only remove what they skip.
+    indexed_ids = {memory.id for memory in embedded}
+    ok = _remove_from_search_indexes(db_path, [i for i in by_id if i not in indexed_ids])
+
+    try:
+        asyncio.run(FTS5TextIndex(db_path=db_path).index_batch_memories(current))
+    except Exception as exc:
+        print_warning(f"FTS5 index update incomplete: {exc}")
+        ok = False
+
+    if len(embedded) < len(current):
+        print_warning(
+            f"{len(current) - len(embedded)} imported memory(ies) have no embedding, "
+            "so semantic search cannot find them."
+        )
+    if not embedded:
+        return ok
+
+    db = Path(db_path)
+    vector_db = db.parent / f"{db.stem}_vectors.db"
+    try:
+        dimension = len(embedded[0].embedding)
+        # The first write fixes the index's vector size. Creating it from another
+        # embedding model's backup would make every later save and search fail.
+        if not vector_db.exists() and dimension != MemoryConfig.vector_dimension:
+            raise ValueError(
+                f"the backup has {dimension}-dimension embeddings, "
+                f"but a new index uses {MemoryConfig.vector_dimension}"
+            )
+        from ..memory.adapters.sqlite_vector import SQLiteVectorIndex
+
+        index = SQLiteVectorIndex(dimension=dimension, db_path=vector_db)
+        try:
+            indexed = asyncio.run(index.index_batch(embedded))
+        finally:
+            asyncio.run(index.close())
+        if indexed < len(embedded):
+            raise ValueError(f"{len(embedded) - indexed} embedding(s) have a different size")
+    except Exception as exc:
+        print_warning(f"Vector index update incomplete: {exc}")
+        ok = False
+
+    return ok
+
+
 def _resolve_memory(store: SQLiteMemoryStore, memory_id: str) -> Memory:
     """Resolve an exact or unambiguous partial memory ID."""
     memory = asyncio.run(store.get(memory_id))
@@ -382,12 +442,12 @@ def _export_all(store: SQLiteMemoryStore) -> list[dict[str, Any]]:
     return [m.to_dict() for m in memories]
 
 
-def _import_memories(store: SQLiteMemoryStore, memories: list[Any]) -> int:
-    """Import memories from a list of dictionaries."""
+def _import_memories(store: SQLiteMemoryStore, memories: list[Any]) -> list[Memory]:
+    """Import memories from a list of dictionaries and return the stored ones."""
+    imported: list[Memory] = []
     if not memories:
-        return 0
+        return imported
 
-    imported_count = 0
     with store._get_conn() as conn:
         for mem_dict in memories:
             if not isinstance(mem_dict, dict):
@@ -421,14 +481,14 @@ def _import_memories(store: SQLiteMemoryStore, memories: list[Any]) -> int:
                     """,
                     row,
                 )
-                imported_count += 1
+                imported.append(memory)
             except (KeyError, ValueError, TypeError, OverflowError, IntegrityError):
                 # Skip malformed entries
                 continue
 
         conn.commit()
 
-    return imported_count
+    return imported
 
 
 @main.group()
@@ -1392,13 +1452,20 @@ def import_memories(ctx: click.Context, db_path: str, file: str, force: bool) ->
 
         store = get_store(db_path)
         imported = _import_memories(store, memories_data)
-        if imported:
-            print_success(f"Imported {imported} memory(ies).")
+        index_ok = _index_imported_memories(db_path, imported)
+        if imported and index_ok:
+            print_success(f"Imported {len(imported)} memory(ies).")
+        elif imported:
+            print_warning(
+                f"Imported {len(imported)} memory(ies), but search index sync incomplete. "
+                "Run the import again to retry."
+            )
 
-        if imported < count:
-            print_warning(f"Skipped {count - imported} malformed entries.")
+        if len(imported) < count:
+            print_warning(f"Skipped {count - len(imported)} malformed entries.")
         if not imported:
             print_error("No valid memories to import.")
+        if not imported or not index_ok:
             sys.exit(1)
 
     except json.JSONDecodeError as e:
