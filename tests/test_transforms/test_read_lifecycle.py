@@ -913,6 +913,49 @@ class TestSupersededRangeCoverage:
         assert result.messages[pad + 1]["content"][0]["content"] == LARGE_CONTENT
         assert result.messages[pad + 3]["content"][0]["content"] == result_text
 
+    @pytest.mark.parametrize("pad", [0, 15], ids=["pairwise", "sweep"])
+    @pytest.mark.parametrize("fmt", ["anthropic", "openai"])
+    def test_is_error_false_tool_use_error_prefix_content_still_supersedes(
+        self, pad: int, fmt: str
+    ):
+        prefix_content = "<tool_use_error>" + LARGE_CONTENT
+        if fmt == "anthropic":
+            messages = [
+                make_anthropic_read("r0", "/src/app.py", offset=10, limit=5),
+                make_anthropic_tool_result("r0", LARGE_CONTENT),
+                make_anthropic_read("r1", "/src/app.py"),
+            ]
+            reread_result = make_anthropic_tool_result("r1", prefix_content)
+            reread_result["content"][0]["is_error"] = False
+            messages.append(reread_result)
+        else:
+            messages = [
+                make_openai_read("r0", "/src/app.py", offset=10, limit=5),
+                make_openai_tool_result("r0", LARGE_CONTENT),
+                make_openai_read("r1", "/src/app.py"),
+                {**make_openai_tool_result("r1", prefix_content), "is_error": False},
+            ]
+        for i in range(pad):
+            if fmt == "anthropic":
+                messages.append(
+                    make_anthropic_read(f"p{i}", "/src/app.py", offset=100 + i, limit=1)
+                )
+            else:
+                messages.append(make_openai_read(f"p{i}", "/src/app.py", offset=100 + i, limit=1))
+
+        config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
+        result = ReadLifecycleManager(config).apply(messages)
+
+        def result_text(message: dict) -> str:
+            content = message["content"]
+            return content[0]["content"] if isinstance(content, list) else content
+
+        assert result.reads_total == pad + 2
+        assert result.reads_superseded == 1
+        assert result.reads_fresh == pad + 1
+        assert result_text(result.messages[1]).startswith("[Read content superseded: ")
+        assert result_text(result.messages[3]) == prefix_content
+
 
 class TestReadLifecycleScaling:
     """Adversarial conversation shapes must not make the transform quadratic."""

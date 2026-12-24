@@ -338,14 +338,12 @@ class ReadLifecycleManager:
 
     @staticmethod
     def _errored_tool_use_ids(messages: list[dict[str, Any]]) -> set[str]:
-        """Ids whose tool result is an error and therefore not Read coverage."""
+        """Ids whose tool result is flagged as an error (not Read coverage)."""
         errored: set[str] = set()
         for msg in messages:
             if msg.get("role") == "tool":
                 tool_call_id = msg.get("tool_call_id")
-                if isinstance(tool_call_id, str) and (
-                    msg.get("is_error") or _rejected_before_running(msg.get("content"))
-                ):
+                if isinstance(tool_call_id, str) and msg.get("is_error") is True:
                     errored.add(tool_call_id)
                 continue
             content = msg.get("content")
@@ -355,9 +353,7 @@ class ReadLifecycleManager:
                 if not isinstance(block, dict) or block.get("type") != "tool_result":
                     continue
                 tool_use_id = block.get("tool_use_id")
-                if isinstance(tool_use_id, str) and (
-                    block.get("is_error") or _rejected_before_running(block.get("content"))
-                ):
+                if isinstance(tool_use_id, str) and block.get("is_error") is True:
                     errored.add(tool_use_id)
         return errored
 
