@@ -5456,6 +5456,15 @@ class AnthropicHandlerMixin:
                                         request_id=request_id,
                                         source=ccr_outbound_source,
                                     )
+                                    from headroom.proxy.upstream_guard import (
+                                        refresh_lapsed_upstream_pin_async,
+                                    )
+
+                                    if not await refresh_lapsed_upstream_pin_async(url):
+                                        raise HTTPException(
+                                            status_code=400,
+                                            detail="Rejected unsafe upstream base URL",
+                                        )
                                     return await self.http_client.post(
                                         url,
                                         content=ccr_outbound_bytes,

@@ -1390,6 +1390,8 @@ class GeminiHandlerMixin:
             await self.metrics.record_failed(provider=provider_name)
             response_headers = sanitize_forwarded_response_headers(e.headers)
             return Response(content=e.content, status_code=e.status_code, headers=response_headers)
+        except HTTPException:
+            raise
         except Exception as e:
             await self.metrics.record_failed(provider=provider_name)
             log_request_failure(
@@ -1645,6 +1647,7 @@ class GeminiHandlerMixin:
         The request format is the same as generateContent:
             {"contents": [...], "systemInstruction": {...}}
         """
+        from fastapi import HTTPException
         from fastapi.responses import JSONResponse, Response
 
         from headroom.proxy.helpers import _read_request_json
@@ -1870,6 +1873,8 @@ class GeminiHandlerMixin:
                 status_code=response.status_code,
                 headers=response_headers,
             )
+        except HTTPException:
+            raise
         except Exception as e:
             await self.metrics.record_failed(provider=provider_name)
             log_request_failure(

@@ -160,6 +160,7 @@ from headroom.proxy.helpers import (
     MAX_COMPRESSION_CACHE_SESSIONS,
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
+    _path_for_log,
     _setup_file_logging,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
@@ -226,7 +227,11 @@ from headroom.proxy.ssl_context import (
 )
 from headroom.proxy.tcp_keepalive import install_tcp_keepalive
 from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
-from headroom.proxy.upstream_guard import bind_upstream_client, upstream_client_key
+from headroom.proxy.upstream_guard import (
+    bind_upstream_client,
+    refresh_lapsed_upstream_pin_async,
+    upstream_client_key,
+)
 from headroom.proxy.upstream_pinning import install_upstream_pinning
 from headroom.proxy.upstream_watchdog import (
     DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
@@ -3140,6 +3145,15 @@ class HeadroomProxy(
         prefers_h1 = prefers_http1_passthrough(url)
 
         for attempt in range(self.config.retry_max_attempts):
+            if not await refresh_lapsed_upstream_pin_async(url):
+                from fastapi import HTTPException
+
+                logger.warning(
+                    "[%s] rejecting guarded upstream %s that no longer passes the guard",
+                    request_id or "-",
+                    _path_for_log(path_for_log or url),
+                )
+                raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
             # Resolved per attempt: a watchdog expiry may have swapped the
             # clients, and the retry belongs on the fresh one.
             req_client = (

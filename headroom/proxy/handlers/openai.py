@@ -81,6 +81,7 @@ from headroom.proxy.upstream_guard import (
     guarded_pin,
     is_safe_upstream_url,
     is_safe_upstream_url_async,
+    refresh_lapsed_upstream_pin_async,
 )
 from headroom.proxy.ws_headers import WS_HOP_BY_HOP_HEADERS
 from headroom.proxy.ws_session_registry import (
@@ -4216,7 +4217,6 @@ class OpenAIHandlerMixin:
         # tags is populated downstream at L1229 — defer apply_to_tags
         # to where the tags dict exists. The decision is captured here
         # so the conditional is uniform with the other gates.
-        images_compressed = False
         if _image_decision.should_compress:
             from headroom.proxy.helpers import _get_image_compressor
 
@@ -4224,7 +4224,6 @@ class OpenAIHandlerMixin:
             try:
                 compressor = _get_image_compressor()
                 if compressor and compressor.has_images(messages):
-                    images_compressed = True
                     messages, image_result = await run_image_compression_isolated(
                         messages,
                         provider="openai",
@@ -4251,8 +4250,7 @@ class OpenAIHandlerMixin:
         # destination is not chosen again: if the host no longer passes, the
         # request is refused.
         if (
-            images_compressed
-            and custom_upstream_base_url is not None
+            custom_upstream_base_url is not None
             and _upstream_pin_lapsed(custom_upstream_base_url)
             and not await is_safe_upstream_url_async(custom_upstream_base_url)
         ):
@@ -6014,6 +6012,12 @@ class OpenAIHandlerMixin:
                 "(stream:false upstream, resynthesized as chat.completion.chunk)"
             )
 
+        if not await refresh_lapsed_upstream_pin_async(url):
+            logger.warning(
+                "[%s] rejecting guarded upstream that no longer passes the guard", request_id
+            )
+            raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
+
         try:
             if stream and not buffered_chat_ccr:
                 # Request usage stats for accurate token counting instead of
@@ -6700,6 +6704,8 @@ class OpenAIHandlerMixin:
                     await _buffered_call(scope, receive, send)
 
             return _BufferedCCRResponse(media_type="text/event-stream")
+        except HTTPException:
+            raise
         except Exception as e:
             await self.metrics.record_failed(provider=openai_chat_outcome_provider)
             # Error names the failure; text and traceback go to debug.
@@ -7701,6 +7707,12 @@ class OpenAIHandlerMixin:
                     describe_exception(exc),
                 )
 
+        if not await refresh_lapsed_upstream_pin_async(url):
+            logger.warning(
+                "[%s] rejecting guarded upstream that no longer passes the guard", request_id
+            )
+            raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
+
         try:
             if stream and not buffered_stream_ccr:
                 # Streaming for Responses API uses semantic events
@@ -8333,6 +8345,8 @@ class OpenAIHandlerMixin:
 
                 return _BufferedCCRResponse(media_type="text/event-stream")
             return await _buffered_ccr_operation()
+        except HTTPException:
+            raise
         except Exception as e:
             await self.metrics.record_failed(provider="openai")
             log_request_failure(request_id, "OpenAI responses request", e, model=model)
@@ -13500,6 +13514,14 @@ class OpenAIHandlerMixin:
         passthrough_client = self.http_client
         if _prefers_http1_passthrough(url):
             passthrough_client = self.http_client_h1 or self.http_client
+        if not await refresh_lapsed_upstream_pin_async(url):
+            from fastapi import HTTPException
+
+            logger.warning(
+                "rejecting guarded upstream %s that no longer passes the guard",
+                _path_for_log(url),
+            )
+            raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
         try:
             if _upstream_request is None:
                 # Retry once on a transient keep-alive close (httpx

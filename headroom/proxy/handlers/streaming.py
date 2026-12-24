@@ -52,6 +52,7 @@ from headroom.proxy.memory_tool_stream import (
     format_receipt,
 )
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.upstream_guard import refresh_lapsed_upstream_pin_async
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
@@ -743,6 +744,23 @@ class StreamingMixin:
             continuation_bytes = json.dumps({**base_body, "messages": messages}).encode("utf-8")
             assert self.http_client is not None
             continuation_client = self._select_streaming_client(url)
+            if not await refresh_lapsed_upstream_pin_async(url):
+                logger.warning(
+                    "[%s] rejecting guarded upstream on continuation that no longer passes the guard",
+                    request_id,
+                )
+                yield _upstream_error_frame(
+                    json.dumps(
+                        {
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Rejected unsafe upstream base URL",
+                            }
+                        }
+                    ).encode("utf-8"),
+                    request_id,
+                )
+                return
             continuation_request = continuation_client.build_request(
                 "POST", url, content=continuation_bytes, headers=headers
             )
@@ -1509,6 +1527,14 @@ class StreamingMixin:
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                if not await refresh_lapsed_upstream_pin_async(url):
+                    from fastapi import HTTPException
+
+                    logger.warning(
+                        "[%s] rejecting guarded upstream that no longer passes the guard",
+                        request_id,
+                    )
+                    raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
                 # Resolved per attempt: a watchdog expiry may have swapped the
                 # clients, and the retry belongs on the fresh one.
                 streaming_client = self._select_streaming_client(url)
