@@ -97,6 +97,7 @@ from .content_detector import (
     _try_detect_log,
     _try_detect_search,
     _try_detect_structured_config,
+    _try_detect_tabular,
 )
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
@@ -2230,6 +2231,104 @@ def _codex_exec_envelope_outputs(text: str) -> list[str] | None:
     return outputs if outputs and len(outputs) == len(envelopes) else None
 
 
+# A line as ``cat -n`` (and Claude Code's Read) prints it: the right-aligned line
+# number, a tab, then the file's line.
+_NUMBERED_LINE_RE = re.compile(r"[ ]*([0-9]{1,12})\t")
+
+# ``cat`` options that number lines (``-n``, ``-b``), alone or in a cluster such
+# as ``-An``, plus their long forms.
+_CAT_NUMBERING_OPTION_RE = re.compile(r"-[AbeEnstTuv]*[nb][AbeEnstTuv]*|--number(?:-nonblank)?")
+
+
+def _command_numbers_lines(command: str) -> bool:
+    """True when some stage of ``command`` prints a line-number column.
+
+    That is ``nl``, or ``cat`` with a numbering option anywhere in its arguments
+    (``cat a.py -n``). Commands are parsed the way :func:`_is_read_command` parses
+    them: chains, pipeline stages, wrappers (``sudo``, ``command``, ``xargs``) and
+    ``bash -lc`` scripts, including the argv form Codex flattens to
+    ``bash -lc cat -n a.py``. Without such a command, a leading number column
+    belongs to the file itself (``cat ids.tsv``).
+    """
+    if not command or not isinstance(command, str):
+        return False
+    for chained in _command_segments(_strip_cd_prefix(command)):
+        masked = _mask_quoted(chained)
+        bounds = [-1, *(m.start() for m in re.finditer(r"\|", masked)), len(chained)]
+        for begin, end in zip(bounds, bounds[1:], strict=False):
+            stage = _join_shell_line_continuations(chained[begin + 1 : end].lstrip("&")).strip()
+            prog, args = _bash_program(stage, preserve_quoted_args=True)
+            if not prog:
+                prog, args = _bash_program(stage)
+            if prog == "nl":
+                return True
+            if prog == "cat":
+                options = args[: args.index("--")] if "--" in args else args
+                if any(_CAT_NUMBERING_OPTION_RE.fullmatch(arg) for arg in options):
+                    return True
+            if prog in {"sh", "bash", "zsh", "dash"}:
+                for j, arg in enumerate(args[:-1]):
+                    if arg in {"-c", "-lc", "-lic", "-ic"}:
+                        script, argv = args[j + 1], " ".join(args[j + 1 :])
+                        if _command_numbers_lines(script) or _command_numbers_lines(argv):
+                            return True
+                        break
+    return False
+
+
+def _numbered_read_files(text: str) -> list[str] | None:
+    """The files of a ``cat -n`` style read without their line-number column.
+
+    Every non-blank line must start with a number and a tab, the numbers counting
+    up by one (a read may start mid-file). A restart at 1 begins the next file of
+    a batched read (``cat -n a.py; cat -n b.py``). Blank lines (``cat -b``) are
+    kept. ``None`` when the text is not numbered that way.
+    """
+    files: list[list[str]] = []
+    expected: int | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            if files:
+                files[-1].append("")
+            continue
+        match = _NUMBERED_LINE_RE.match(line)
+        if match is None:
+            return None
+        number = int(match[1])
+        if expected is None or (number != expected and number == 1):
+            files.append([])
+        elif number != expected:
+            return None
+        expected = number + 1
+        files[-1].append(line[match.end() :])
+    return ["\n".join(lines) for lines in files] if files else None
+
+
+def _numbered_file_is_data(text: str) -> bool:
+    """True when one file of a line-numbered read is releasable data throughout."""
+    try:
+        detection = _detect_content(text)
+    except Exception:
+        return False
+    if detection.metadata.get("format") == "fixed_width":
+        return False
+    if detection.content_type not in _RELEASABLE_READ_TYPES:
+        return False
+    if detection.content_type is not ContentType.TABULAR:
+        return True
+    # The tabular detector samples only the first rows and tolerates a few odd
+    # ones, so code after a table (``cat -n a.csv b.py`` numbers both files as
+    # one, with no restart to split on) would pass. Every row must fit the table.
+    table = _try_detect_tabular(text)
+    if table is None:
+        return False
+    delimiter = table.metadata.get("delimiter")
+    if delimiter is None:
+        return table.metadata.get("format") == "markdown"
+    cells = table.metadata["columns"] - 1
+    return all(row.count(delimiter) == cells for row in text.split("\n") if row.strip())
+
+
 def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """Finalize read-protection by CONTENT — protect by default, release only DATA.
 
@@ -2257,6 +2356,12 @@ def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     outputs = _codex_exec_envelope_outputs(text)
     if outputs is not None:
         return any(_read_output_should_be_protected(output, command=command) for output in outputs)
+    # `cat -n file.py` puts a number and a tab before every line, which the
+    # detector reads as a TSV column (#5245). Judge each file, not the column,
+    # and release the read only when every file in it is data.
+    files = _numbered_read_files(text) if _command_numbers_lines(command) else None
+    if files is not None:
+        return not all(_numbered_file_is_data(file) for file in files)
     try:
         detection = _detect_content(text)
     except Exception:
