@@ -9019,8 +9019,15 @@ class ContentRouter(Transform):
                 content = msg.get("content")
                 frozen = i < frozen_message_count
                 if isinstance(content, list):
+                    # A pointer names the whole message. Preserved text can
+                    # shadow a later tool result without being a fold target.
+                    preceding_text: list[str] = []
                     for bidx, block in enumerate(content):
-                        if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") != "tool_result":
+                            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                                preceding_text.append(block["text"])
                             continue
                         tc = block.get("content")
                         tool_use_id = block.get("tool_use_id")
@@ -9036,8 +9043,10 @@ class ContentRouter(Transform):
                                     text=tc,
                                     turn=i,
                                     protected=protected or _is_protected_read(tool_use_id, tc),
+                                    preceding_text=tuple(preceding_text),
                                 )
                             )
+                            preceding_text.clear()
                         elif isinstance(tc, list):
                             # Anthropic tool_result carries LIST content (a `text`
                             # sub-block holds the tool output). The string-only
@@ -9062,8 +9071,12 @@ class ContentRouter(Transform):
                                         turn=i,
                                         protected=protected
                                         or _is_protected_read(tool_use_id, sub["text"]),
+                                        preceding_text=tuple(preceding_text),
                                     )
                                 )
+                                preceding_text.clear()
+                            else:
+                                preceding_text.extend(sub["text"] for _, sub in text_subs)
                 elif isinstance(content, str) and content:
                     # Tool output as a STRING under any harness label: OpenAI/Kimi
                     # ``role:tool``, legacy ``role:function``, or a text-harness
