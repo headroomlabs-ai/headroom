@@ -105,6 +105,7 @@ from headroom.cache.prefix_replay import (
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -1638,6 +1639,37 @@ def _should_inject_openai_chat_ccr_tool(
     resident only to keep the tools array byte-stable.
     """
     return bool(ccr_inject_tool and (buffered_eligible or not stream))
+
+
+def _responses_result_without_unredeemable_markers(
+    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+) -> tuple[Any, ...]:
+    """A Responses compression result with marker-carrying input items restored.
+
+    The tokens saved it reports shrink by the share of the cut that was undone,
+    so savings are booked only for what went out shortened.
+    """
+    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
+    sent = compressed.get("input") if isinstance(compressed, dict) else None
+    if not isinstance(sent, list):
+        return result
+    restored = restore_unredeemable_markers(
+        sent, client_input, endpoint="/v1/responses", request_id=request_id
+    )
+    if restored is sent:
+        return result
+    compressed = {**compressed, "input": restored}
+    new_after = len(json.dumps(compressed).encode("utf-8"))
+    cut = bytes_before - bytes_after
+    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
+    return (
+        compressed,
+        result[1],
+        int(saved * min(kept_share, 1.0)),
+        *result[3:6],
+        new_after,
+        *result[7:],
+    )
 
 
 def _is_openai_chat_stream_ccr_eligible(
@@ -3783,8 +3815,15 @@ class OpenAIHandlerMixin:
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
         for output shaping, when the caller shapes this request again later.
-        ``token_counter``: see ``_compress_openai_responses_payload``."""
+        ``token_counter``: see ``_compress_openai_responses_payload``.
+
+        No Responses path adds ``headroom_retrieve`` itself, so unless the
+        client's own tools carry a retrieval tool its ``tool_choice`` lets the
+        model call, items that gained a CCR marker go out as the client sent
+        them (``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
+        client_input = payload.get("input")
+        client_input = list(client_input) if isinstance(client_input, list) else None
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
         # additional_tools; normalize to the classic top-level array before
@@ -3916,6 +3955,25 @@ class OpenAIHandlerMixin:
                     exc_info=True,
                 )
 
+        # Judged on the body that goes upstream: hooks may change its tools.
+        sent = result[0] if result and isinstance(result[0], dict) else {}
+        if (
+            client_input is not None
+            and not retrieval_tool_offered(sent.get("tools"), sent.get("tool_choice"))
+            # Only Codex's tool-carrier items: a resent earlier call also
+            # has a name, but declares nothing.
+            and not retrieval_tool_offered(
+                [
+                    item
+                    for item in sent.get("input") or []
+                    if isinstance(item, dict) and item.get("type") == "additional_tools"
+                ],
+                sent.get("tool_choice"),
+            )
+        ):
+            result = _responses_result_without_unredeemable_markers(
+                result, client_input, request_id=request_id
+            )
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -5091,6 +5149,13 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
+        if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+            optimized_messages = restore_unredeemable_markers(
+                optimized_messages,
+                original_client_messages,
+                endpoint="/v1/chat/completions",
+                request_id=request_id,
+            )
 
         from headroom.proxy.helpers import enforce_cache_breakpoint_budget
 

@@ -1149,6 +1149,11 @@ def normalize_message_cache_control(
             breakpoint_index = len(content) - 1
         if not isinstance(content[breakpoint_index], dict):
             return False
+        if "cache_control" in content[breakpoint_index]:
+            # A client checkpoint was already placed on this block this pass
+            # (markers were stripped above); a re-anchored breakpoint landing
+            # on it must not overwrite that checkpoint or its TTL.
+            return True
         content[breakpoint_index] = {**content[breakpoint_index], "cache_control": dict(marker)}
         out[target_idx] = {**msg, "content": content}
         return True

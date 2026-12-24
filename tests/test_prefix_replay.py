@@ -16,6 +16,7 @@ from headroom.cache.prefix_replay import (
     replay_compress,
     tail_spans,
 )
+from headroom.ccr import CCR_TOOL_NAME
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -420,6 +421,15 @@ def test_openai_chat_resends_previous_turn_bytes(replay_env, mode):
     assert second[: len(first)] == first
 
 
+# Only a request that offers the retrieval tool gets cuts with a retrieval
+# hash; without it the proxy sends the tool output verbatim (#5345).
+_RETRIEVE_TOOL = {
+    "name": CCR_TOOL_NAME,
+    "description": "Retrieve compressed content by hash.",
+    "parameters": {"type": "object", "properties": {"hash": {"type": "string"}}},
+}
+
+
 def _sre_log(tag):
     lines = [
         f"2026-12-17 10:{i // 60 % 60:02d}:{i % 60:02d} INFO {tag}-worker-{i % 7} "
@@ -460,7 +470,11 @@ def test_openai_chat_ccr_instructions_keep_the_system_message_stable(replay_env,
     ]
     sent = []
     for messages in (turn_a, turn_b):
-        body = {"model": "gpt-4o", "messages": copy.deepcopy(messages)}
+        body = {
+            "model": "gpt-4o",
+            "messages": copy.deepcopy(messages),
+            "tools": [{"type": "function", "function": _RETRIEVE_TOOL}],
+        }
         headers = {"authorization": "Bearer test-key"}
         out = _forward_once(
             "/v1/chat/completions",
@@ -509,6 +523,13 @@ def test_anthropic_ccr_instructions_keep_the_system_prompt_stable(replay_env):
             "max_tokens": 64,
             "system": "You are an SRE assistant.",
             "messages": copy.deepcopy(messages),
+            "tools": [
+                {
+                    "name": _RETRIEVE_TOOL["name"],
+                    "description": _RETRIEVE_TOOL["description"],
+                    "input_schema": _RETRIEVE_TOOL["parameters"],
+                }
+            ],
         }
         headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
         sent.append(

@@ -51,6 +51,7 @@ from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
 from headroom.log_safety import describe_exception, safe_id
@@ -215,6 +216,16 @@ def _build_outbound_anthropic_headers(
         config=config,
         provider="anthropic",
     )
+
+
+def _leading_system_count(messages: list[Any]) -> int:
+    """How many messages at the start are ``system`` messages Headroom added."""
+    count = 0
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "system"):
+            break
+        count += 1
+    return count
 
 
 def _normalize_omlx_upstream_path(path: str) -> str:
@@ -3741,6 +3752,42 @@ class AnthropicHandlerMixin:
             # deterministically to the exact bytes forwarded (and thus recorded as the
             # next prefix), so Anthropic always caches/matches the same stripped prefix.
             _strip_streaming_only_content_fields(optimized_messages)
+            if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+                restored = restore_unredeemable_markers(
+                    optimized_messages,
+                    original_client_messages,
+                    endpoint="/v1/messages",
+                    request_id=request_id,
+                    inserted=self._is_proactive_expansion_block,
+                )
+                if restored is not optimized_messages:
+                    # The restored items carry the client's markers, not the
+                    # breakpoint placed on the cut, so place them again.
+                    # CCR instructions may ride in a leading system message the
+                    # client never sent; align the client's messages and last
+                    # turn's forwarded ones past it, so every client checkpoint
+                    # keeps its own position and TTL and a rewritten tail is
+                    # compared with its own previous message.
+                    aligned_client = original_client_messages
+                    aligned_previous = previous_forwarded_messages
+                    extra = len(restored) - len(original_client_messages)
+                    if extra > 0 and all(m.get("role") == "system" for m in restored[:extra]):
+                        aligned_client = restored[:extra] + original_client_messages
+                        if aligned_previous:
+                            missing = extra - _leading_system_count(aligned_previous)
+                            if missing > 0:
+                                aligned_previous = restored[:missing] + aligned_previous
+                    optimized_messages = normalize_message_cache_control(
+                        restored,
+                        aligned_previous,
+                        client_messages=aligned_client,
+                    )
+                    # Off the event loop: the restored items are the client's
+                    # full outputs, too big for the tokenizer's memo.
+                    optimized_tokens = await asyncio.to_thread(
+                        tokenizer.count_messages, optimized_messages
+                    )
+                    tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body
             body["messages"] = optimized_messages
             if tools or _original_tools is not None:
