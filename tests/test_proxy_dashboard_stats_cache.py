@@ -353,7 +353,9 @@ async def test_concurrent_stats_requests_share_one_throughput_scan(
         )
     )
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
             responses = await asyncio.wait_for(
                 asyncio.gather(*(client.get("/stats") for _ in range(4))), timeout=3.5
             )

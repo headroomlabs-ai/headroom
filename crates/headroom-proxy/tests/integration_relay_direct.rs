@@ -56,25 +56,29 @@ async fn proof_bearing_requests_bypass_the_environment_proxy() {
         req
     };
 
-    // An authenticated remote caller: relayed with the proof, straight to
-    // the upstream.
-    let resp = app
-        .clone()
-        .oneshot(request("203.0.113.7:40000", Some(TOKEN)))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // An authenticated caller, remote or local: relayed with the proof,
+    // straight to the upstream.
+    for peer in ["203.0.113.7:40000", "127.0.0.1:40000"] {
+        let resp = app
+            .clone()
+            .oneshot(request(peer, Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
     let direct = upstream.received_requests().await.unwrap();
-    assert_eq!(direct.len(), 1);
-    assert!(direct[0].headers.get(RELAY_PROOF_HEADER).is_some());
+    assert_eq!(direct.len(), 2);
+    assert!(direct
+        .iter()
+        .all(|r| r.headers.get(RELAY_PROOF_HEADER).is_some()));
     assert!(outbound_proxy.received_requests().await.unwrap().is_empty());
 
-    // A local caller carries no proof, so the generic client and its
+    // A local caller without the token carries no proof, so the generic client and its
     // environment proxy are unchanged.
     let resp = app.oneshot(request("127.0.0.1:40000", None)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let proxied = outbound_proxy.received_requests().await.unwrap();
     assert_eq!(proxied.len(), 1);
     assert!(proxied[0].headers.get(RELAY_PROOF_HEADER).is_none());
-    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
 }

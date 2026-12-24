@@ -61,7 +61,7 @@ def publish(client, headers, **kwargs):
 
 @pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.5"])
 def test_gateway_authorization(gateway, ip):
-    with TestClient(app(), client=(ip, 5000)) as client:
+    with TestClient(app(), client=(ip, 5000), base_url="http://127.0.0.1") as client:
         for headers, status in [
             ({}, 401),
             (AUTH, 403),
@@ -343,7 +343,7 @@ def test_budget(gateway, monkeypatch):
 
 
 def test_usage_uses_authenticated_session_owner(gateway):
-    with TestClient(app(), client=("127.0.0.1", 5000)) as client:
+    with TestClient(app(), client=("127.0.0.1", 5000), base_url="http://127.0.0.1") as client:
         publish(client, ALICE, session_id="relay")
         body = {"session_id": "relay", "usage": {"cache_read_input_tokens": 100}}
         for headers, status in [({}, 401), (AUTH, 403), (BOB, 404), (ALICE, 200)]:
