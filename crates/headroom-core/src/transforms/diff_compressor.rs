@@ -778,8 +778,16 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
     let mut current_hunk: Option<DiffHunk> = None;
     let mut pre_diff_lines: Vec<String> = Vec::new();
     let warnings: Vec<String> = Vec::new();
+    // Old and new lines the current hunk's header still declares. `None`
+    // outside a hunk, in a combined hunk and under a header we can't read.
+    let mut body_left: Option<(usize, usize)> = None;
 
     for &line in lines {
+        // Inside the declared lines the first column alone says what a line
+        // is: a removed `-- note` prints as `--- note`, an added `++i;` as
+        // `+++i;`. Past them, `---` is a format-patch separator again.
+        let in_body = body_left.is_some_and(|left| left != (0, 0));
+
         // New file section. Includes regular `diff --git` AND merge-commit
         // `diff --combined <path>` / `diff --cc <path>` (bug-fix
         // 2026-04-25). Without these, merge diffs from `git log -p` got
@@ -794,6 +802,7 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
             if let Some(f) = current_file.take() {
                 files.push(f);
             }
+            body_left = None;
             current_file = Some(DiffFile {
                 header: line.to_string(),
                 old_file: String::new(),
@@ -849,20 +858,20 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
             }
         }
 
-        // `--- a/file` or `--- /dev/null`.
-        if old_file_regex().is_match(line) {
-            if let Some(f) = current_file.as_mut() {
-                f.old_file = line.to_string();
+        // `--- a/file` or `--- /dev/null`, and `+++ b/file` or `+++ /dev/null`.
+        if !in_body {
+            if old_file_regex().is_match(line) {
+                if let Some(f) = current_file.as_mut() {
+                    f.old_file = line.to_string();
+                }
+                continue;
             }
-            continue;
-        }
-
-        // `+++ b/file` or `+++ /dev/null`.
-        if new_file_regex().is_match(line) {
-            if let Some(f) = current_file.as_mut() {
-                f.new_file = line.to_string();
+            if new_file_regex().is_match(line) {
+                if let Some(f) = current_file.as_mut() {
+                    f.new_file = line.to_string();
+                }
+                continue;
             }
-            continue;
         }
 
         // Hunk header.
@@ -872,6 +881,7 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
                     f.hunks.push(h);
                 }
             }
+            body_left = parse_hunk_ranges(line, 1).map(|r| (r.old_len[0], r.new_len));
             current_hunk = Some(DiffHunk {
                 header: line.to_string(),
                 lines: Vec::new(),
@@ -896,10 +906,10 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
                     h.context_lines += 1;
                 }
                 h.lines.push(line.to_string());
-            } else if line.starts_with('+') && !line.starts_with("+++") {
+            } else if line.starts_with('+') && (in_body || !line.starts_with("+++")) {
                 h.additions += 1;
                 h.lines.push(line.to_string());
-            } else if line.starts_with('-') && !line.starts_with("---") {
+            } else if line.starts_with('-') && (in_body || !line.starts_with("---")) {
                 h.deletions += 1;
                 h.lines.push(line.to_string());
             } else if line.starts_with(' ') || line.is_empty() {
@@ -911,6 +921,17 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
                 // trim later decides whether it survives based on
                 // proximity to a `+`/`-` line.
                 h.lines.push(line.to_string());
+            }
+            if let Some((old, new)) = body_left.as_mut() {
+                match line.as_bytes().first() {
+                    Some(b'\\') => {}
+                    Some(b'+') => *new = new.saturating_sub(1),
+                    Some(b'-') => *old = old.saturating_sub(1),
+                    _ => {
+                        *old = old.saturating_sub(1);
+                        *new = new.saturating_sub(1);
+                    }
+                }
             }
         }
     }
@@ -2843,5 +2864,93 @@ similarity index 60%\nrename from proto/widget.pb.go\nrename to proto/widget_gen
         );
         let r = DiffCompressor::default().compress(&input, "");
         assert!(r.compressed.contains("[generated/lockfile diff collapsed:"));
+    }
+
+    /// `schema.sql` loses four `-- note` comments, which git prints as
+    /// `--- note`; `loop.c` gains the line `added`.
+    fn sql_comment_diff(added: &str) -> String {
+        let mut s = String::from(
+            "diff --git a/schema.sql b/schema.sql\n--- a/schema.sql\n+++ b/schema.sql\n@@ -1,6 +1,2 @@\n",
+        );
+        s.push_str(" CREATE TABLE t (id int);\n");
+        for i in 0..4 {
+            s.push_str(&format!("--- legacy note {i}\n"));
+        }
+        s.push_str(" SELECT 1;\n");
+        s.push_str(&format!(
+            "diff --git a/loop.c b/loop.c\n--- a/loop.c\n+++ b/loop.c\n@@ -1,2 +1,3 @@\n int i = 0;\n+{added}\n return i;\n"
+        ));
+        s
+    }
+
+    #[test]
+    fn dash_dash_and_plus_plus_lines_count_as_changes() {
+        let cfg = DiffCompressorConfig {
+            min_lines_for_ccr: 1,
+            ..Default::default()
+        };
+        let r = DiffCompressor::new(cfg).compress(&sql_comment_diff("++i;"), "");
+
+        assert_eq!((r.additions, r.deletions), (1, 4));
+        assert!(
+            r.compressed.contains("[2 files changed, +1 -4 lines]"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn file_cap_ranks_comment_only_deletions_as_changes() {
+        // One file drops 4 comment lines, the other adds one line. With room
+        // for a single file, the larger change must be the one kept.
+        let cfg = DiffCompressorConfig {
+            min_lines_for_ccr: 1,
+            max_files: 1,
+            ..Default::default()
+        };
+        let r = DiffCompressor::new(cfg).compress(&sql_comment_diff("i += 1;"), "");
+
+        assert!(
+            r.compressed.contains("--- legacy note 3"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed
+                .contains("[1 files omitted by max_files: loop.c]"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn removed_line_shaped_like_a_file_header_stays_in_its_hunk() {
+        // Removing the comment `-- a/legacy.sql` prints `--- a/legacy.sql`.
+        let input = "diff --git a/schema.sql b/schema.sql\n--- a/schema.sql\n+++ b/schema.sql\n\
+                     @@ -1,3 +1,3 @@\n CREATE TABLE t (id int);\n--- a/legacy.sql\n\
+                     +++ b/current.sql\n SELECT 1;\n";
+        let cfg = DiffCompressorConfig {
+            min_lines_for_ccr: 1,
+            ..Default::default()
+        };
+        let r = DiffCompressor::new(cfg).compress(input, "");
+
+        let expected = "diff --git a/schema.sql b/schema.sql\n--- a/schema.sql\n+++ b/schema.sql\n\
+                        @@ -1,3 +1,3 @@\n CREATE TABLE t (id int);\n--- a/legacy.sql\n\
+                        +++ b/current.sql\n SELECT 1;\n\n[1 files changed, +1 -1 lines]";
+        assert_eq!(r.compressed, expected);
+    }
+
+    #[test]
+    fn next_patch_separator_is_not_a_removed_line() {
+        // Without a signature, the `---` before the second patch's diffstat
+        // follows the first patch's last hunk directly.
+        let cfg = DiffCompressorConfig {
+            min_lines_for_ccr: 1,
+            ..Default::default()
+        };
+        let r = DiffCompressor::new(cfg).compress(&patch_series(false, "src/first.rs", 1, 1), "");
+
+        assert_eq!((r.additions, r.deletions), (2, 2));
     }
 }
