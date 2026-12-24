@@ -25,7 +25,7 @@ from typing import Any
 from headroom import paths as _paths
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
-from headroom.price_table_generation import generation_cached
+from headroom.price_table_generation import complete_prices, generation_cached
 from headroom.proxy import project_name_policy
 from headroom.proxy.persistent_metrics import (
     MAX_LABEL_LENGTH,
@@ -423,6 +423,7 @@ def _log_unpriced_model_once(model: str, field: str) -> None:
         )
 
 
+@complete_prices()
 def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
     """Estimate compression savings in USD from saved input tokens."""
     litellm = _get_litellm_module()
@@ -452,6 +453,7 @@ def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
 
 
+@complete_prices()
 def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
     """Estimate output-shaping savings in USD from saved *output* tokens.
 
@@ -496,6 +498,7 @@ def _estimate_output_cost_usd(model: str, output_tokens: int) -> float:
     return _estimate_output_savings_usd(model, output_tokens)
 
 
+@complete_prices()
 def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
     """Estimate cache-read savings in USD — the discount delta vs list price.
 
@@ -686,6 +689,7 @@ def estimate_request_savings_usd(
     }
 
 
+@complete_prices()
 def _estimate_input_cost_usd(
     model: str,
     input_tokens: int,

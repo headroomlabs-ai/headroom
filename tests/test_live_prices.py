@@ -15,6 +15,7 @@ import json
 import sys
 import threading
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 
 import pytest
@@ -33,7 +34,7 @@ from headroom.pricing.counterfactual import (  # noqa: E402
 from headroom.pricing.litellm_pricing import (  # noqa: E402
     _DEEPSEEK_V4_PRICING,
     litellm,
-    litellm_catalog_source,
+    litellm_catalog_install,
 )
 
 NEW_MODEL = "claude-headroom-test-future-9"
@@ -67,10 +68,10 @@ def isolated_catalog(monkeypatch):
 
 
 def _install_or_skip():
-    source = litellm_catalog_source()
-    if source is None:
+    install = litellm_catalog_install()
+    if install is None:
         pytest.skip("Headroom does not refresh prices on a litellm older than it requires")
-    return source.install_model_cost_map
+    return install
 
 
 def _serve(monkeypatch, table: dict) -> list[str]:
@@ -154,16 +155,24 @@ class _Overlap:
         self._resume.set()
 
     def refresh_during_read(self, models: dict) -> bool:
-        """Start the read, refresh once it pauses, then let it finish. False if it never paused."""
+        """Start the read, refresh once it pauses, then let it finish. False if it never paused.
+
+        A refresh waits for a reader paused while pricing, so the reader goes on
+        once the refresh has either finished or had time to start waiting.
+        """
+        refresh = threading.Thread(target=live_prices.merge_litellm_prices, args=(models,))
         self.reader.start()
         try:
             reached = self.paused.wait(5)
             if reached:
-                live_prices.merge_litellm_prices(models)
+                refresh.start()
+                refresh.join(1)
         finally:
             self.resume()
             self.reader.join(5)
-        assert not self.reader.is_alive()
+            if refresh.ident is not None:
+                refresh.join(5)
+        assert not self.reader.is_alive() and not refresh.is_alive()
         return reached
 
 
@@ -721,7 +730,7 @@ def test_a_litellm_that_cannot_keep_registered_prices_is_never_refreshed(monkeyp
 
     monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
     monkeypatch.setenv("HEADROOM_PRICE_REFRESH", "on")
-    monkeypatch.setattr(litellm_pricing, "litellm_catalog_source", lambda: None)
+    monkeypatch.setattr(litellm_pricing, "litellm_catalog_install", lambda: None)
     calls = _serve(monkeypatch, {})
 
     asyncio.run(live_prices.refresh_periodically())
@@ -809,18 +818,15 @@ def test_a_negotiated_price_covers_the_models_aliases_across_refreshes(
 def test_requests_priced_while_a_refresh_is_installed_pay_the_registered_rate(
     monkeypatch, isolated_catalog
 ):
-    """The budget books registered rates before, while and after LiteLLM binds the new table.
-
-    Covers a flat price and its alias, Headroom's DeepSeek rows, an alias that
-    upstream makes a model of its own in the same refresh, and a price
-    registered inside an all-day off-peak block.
-    """
+    """LiteLLM binds the new table before it replays registrations; the budget books neither early."""
     from headroom.proxy.cost import CostTracker
 
-    source = litellm_catalog_source()
-    model, alias = "claude-headroom-test-held", "claude-headroom-test-held-latest"
-    split, once_alias = "claude-headroom-test-split", "claude-headroom-test-split-latest"
-    off_peak = "claude-headroom-test-off-peak"
+    prefix = "claude-headroom-test-"
+    held, alias = f"{prefix}held", f"{prefix}held-latest"
+    split, once_alias = f"{prefix}split", f"{prefix}split-latest"
+    ordered, ordered_alias = f"{prefix}ordered", f"{prefix}ordered-latest"
+    off_peak, landed = f"{prefix}off-peak", f"{prefix}landed"
+    deepseek = "deepseek-flash"
 
     def listed(rate: float, **extra) -> dict:
         return {**NEW_ROW, "input_cost_per_token": rate, **extra}
@@ -831,64 +837,122 @@ def test_requests_priced_while_a_refresh_is_installed_pay_the_registered_rate(
     }
     live_prices.merge_litellm_prices(
         {
-            model: listed(4e-06),
-            alias: {"alias_of": model},
+            held: listed(4e-06),
+            alias: {"alias_of": held},
             split: listed(4e-06),
             once_alias: {"alias_of": split},
+            ordered: listed(4e-06),
+            ordered_alias: {"alias_of": ordered},
             off_peak: listed(4e-06, off_peak_pricing=all_day),
+            landed: listed(4e-06),
         }
     )
-    litellm.register_model(
-        {
-            model: {"input_cost_per_token": 9e-06},
-            split: {"input_cost_per_token": 1.5e-07},
-            off_peak: {"off_peak_pricing": {"input_cost_per_token": 1e-06}},
-        }
-    )
+    for name, price in (
+        (held, {"input_cost_per_token": 9e-06}),
+        (split, {"input_cost_per_token": 1.5e-07}),
+        (ordered_alias, {"input_cost_per_token": 2e-06}),
+        (ordered, {"input_cost_per_token": 3e-06}),  # the later registration wins
+        (off_peak, {"off_peak_pricing": {"input_cost_per_token": 1e-06}}),
+        # Lands on the bare row until upstream lists the prefixed name itself.
+        (f"anthropic/{landed}", {"input_cost_per_token": 9e-06, "litellm_provider": "anthropic"}),
+    ):
+        litellm.register_model({name: price})
     fetched = {
-        model: listed(5e-06),
-        alias: {"alias_of": model},
+        held: listed(5e-06),
+        alias: {"alias_of": held},
         split: listed(3e-07),
         once_alias: listed(6e-06),
+        ordered: listed(5e-06),
+        ordered_alias: {"alias_of": ordered},
         off_peak: listed(5e-06, off_peak_pricing=all_day),
+        landed: listed(4e-06),
+        f"anthropic/{landed}": listed(5e-06),
     }
-    deepseek = "deepseek-flash"
     for key in (deepseek, f"deepseek/{deepseek}"):
         fetched[key] = {**litellm.model_cost[key], "input_cost_per_token": 3e-07}
         fetched[key].pop("off_peak_pricing", None)  # peak hours, whenever the test runs
 
-    def booked() -> dict[str, float]:
-        costs = {}
-        for name in (model, alias, split, off_peak, deepseek):
+    expected = {
+        held: 9.0,
+        alias: 9.0,
+        split: 0.15,
+        ordered: 3.0,
+        ordered_alias: 3.0,
+        off_peak: 1.0,
+        f"anthropic/{landed}": 9.0,
+        deepseek: 0.15,
+    }
+    booked: dict[str, float] = {}
+
+    def book() -> None:
+        for name in expected:
             tracker = CostTracker()
             tracker.record_tokens(name, 0, 1_000_000, uncached_tokens=1_000_000)
-            costs[name] = sum(entry.cost_usd for entry in tracker._budget_costs)
-        return costs
+            booked[name] = tracker.get_period_cost()
 
-    during: list[dict[str, float]] = []
+    request = threading.Thread(target=book, daemon=True)
+    install_known_models = litellm.install_known_models
 
-    def booking_first(step):
-        def run(*args):
-            during.append(booked())
-            return step(*args)
-
-        return run
+    def request_arrives_then_install(table) -> None:
+        request.start()
+        request.join(0.5)  # it finishes here if nothing holds it off
+        install_known_models(table)
 
     with monkeypatch.context() as patched:
-        # Before the bind, just after it, and before LiteLLM's own replay.
-        for owner, name in (
-            (source, "_rows_with_rules_set"),
-            (litellm, "install_known_models"),
-            (litellm.utils, "reapply_runtime_model_cost_registrations"),
-        ):
-            patched.setattr(owner, name, booking_first(getattr(owner, name)))
+        patched.setattr(litellm, "install_known_models", request_arrives_then_install)
         live_prices.merge_litellm_prices(fetched)
+    request.join(10)
 
-    registered = {model: 9.0, alias: 9.0, split: 0.15, off_peak: 1.0, deepseek: 0.15}
-    assert len(during) == 3
-    for costs in (*during, booked()):
-        assert costs == pytest.approx(registered)
-    assert litellm.model_cost[once_alias]["input_cost_per_token"] == 6e-06
+    assert not request.is_alive()
+    assert booked == pytest.approx(expected)
+    # The row the registration landed on before is public again. (LiteLLM itself
+    # prices the bare name from the prefixed row, so its table is what shows it.)
+    assert litellm.model_cost[landed]["input_cost_per_token"] == 4e-06
+
+
+def test_a_late_import_time_fetch_does_not_replace_a_refreshed_table(monkeypatch, isolated_catalog):
+    """LiteLLM discards its own startup download once a newer table was installed."""
+    source = litellm.litellm_core_utils.get_model_cost_map
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    kept = "claude-headroom-test-kept"
+    litellm.model_cost[kept] = NEW_ROW  # bundled, and no longer listed upstream
+    upstream = {k: v for k, v in litellm.model_cost.items() if k != kept}
+    requested, release = threading.Event(), threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested.set()
+            release.wait(10)
+            body = json.dumps(upstream).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    before = set(threading.enumerate())
+    try:
+        source.load_model_cost_map_for_import(f"http://127.0.0.1:{server.server_port}/prices.json")
+        (startup_fetch,) = [
+            t
+            for t in set(threading.enumerate()) - before
+            if t.name.startswith("litellm-model-cost")
+        ]
+        assert requested.wait(10)
+        live_prices.merge_litellm_prices({**upstream, NEW_MODEL: NEW_ROW})
+        release.set()
+        startup_fetch.join(10)
+        assert not startup_fetch.is_alive()
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+    assert {kept, NEW_MODEL} <= litellm.model_cost.keys()
 
 
 def test_a_partial_off_peak_registration_takes_refreshed_public_windows(isolated_catalog):

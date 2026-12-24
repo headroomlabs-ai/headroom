@@ -64,7 +64,7 @@ from typing import Any
 from headroom.cache_economics import CACHE_ECONOMICS
 from headroom.log_safety import describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
-from headroom.price_table_generation import generation_cached
+from headroom.price_table_generation import complete_prices, generation_cached
 from headroom.pricing.cache_ttl import CACHE_WRITE_MULTIPLIERS
 
 logger = logging.getLogger(__name__)
@@ -673,6 +673,7 @@ def _fallback_cache_rates(model: str, provider: str | None, base: float) -> Cach
     return None if family is None else _ratio_rates(base, family, BASIS_FALLBACK_PROVIDER_RATIO)
 
 
+@complete_prices()
 def long_context_premium_avoided_usd(
     model: str,
     mix: CacheMix,
@@ -776,6 +777,7 @@ class PricedSavings:
         return self.usd / self.usd_list if self.usd_list else 1.0
 
 
+@complete_prices()
 def price_savings(
     tokens: int,
     *,

@@ -47,7 +47,7 @@ _MIN_MODELS = 1000
 
 def is_price_refresh_enabled() -> bool:
     from headroom.offline import is_offline
-    from headroom.pricing.litellm_pricing import LITELLM_AVAILABLE, litellm_catalog_source
+    from headroom.pricing.litellm_pricing import LITELLM_AVAILABLE, litellm_catalog_install
 
     if is_offline() or not LITELLM_AVAILABLE:
         return False
@@ -58,7 +58,7 @@ def is_price_refresh_enabled() -> bool:
         "yes",
     }:
         return False
-    if litellm_catalog_source() is None:
+    if litellm_catalog_install() is None:
         logger.warning(
             "event=price_table_refresh_unsupported; HEADROOM_PRICE_REFRESH is set, but this "
             "litellm would lose prices set with register_model. Install the litellm version "

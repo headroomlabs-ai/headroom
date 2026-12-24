@@ -71,6 +71,62 @@ def advance_price_table_generation() -> None:
     _generation += 1
 
 
+#: Guards the two counts below. LiteLLM binds an installed table a few
+#: milliseconds before it has replayed registered prices onto it, so pricing and
+#: installing exclude each other.
+_table_gate = threading.Condition()
+_pricing = 0
+_installing = False
+#: ``held`` is set in a thread that is already pricing, so nested lookups pass.
+_this_thread = threading.local()
+#: How long an install waits for running lookups, which take milliseconds.
+_INSTALL_WAIT_SECONDS = 10.0
+
+
+@contextmanager
+def complete_prices() -> Iterator[None]:
+    """Price against a complete table: wait out an install, and hold off the next one.
+
+    Use around everything that turns tokens into dollars, also as a decorator.
+    The wait is the install itself, well under a second and at most once a day.
+    """
+    global _pricing
+    if getattr(_this_thread, "held", False):
+        yield
+        return
+    with _table_gate:
+        _table_gate.wait_for(lambda: not _installing)
+        _pricing += 1
+    _this_thread.held = True
+    try:
+        yield
+    finally:
+        _this_thread.held = False
+        with _table_gate:
+            _pricing -= 1
+            _table_gate.notify_all()
+
+
+@contextmanager
+def installing_prices() -> Iterator[None]:
+    """Install a price table while nothing is priced. Raises ``TimeoutError`` if lookups never pause."""
+    global _installing
+    with _table_gate:
+        if not _table_gate.wait_for(
+            lambda: not _pricing and not _installing, timeout=_INSTALL_WAIT_SECONDS
+        ):
+            raise TimeoutError(
+                f"price lookups still running after {_INSTALL_WAIT_SECONDS:g}s; table not installed"
+            )
+        _installing = True
+    try:
+        yield
+    finally:
+        with _table_gate:
+            _installing = False
+            _table_gate.notify_all()
+
+
 class GenerationCached(Generic[P, R]):
     """``functools.lru_cache`` keyed on the price-table generation as well as the arguments."""
 
@@ -82,6 +138,7 @@ class GenerationCached(Generic[P, R]):
     def _call_at(self, generation: int, args: tuple[Any, ...], kwargs: tuple[Any, ...]) -> R:
         return self._fn(*args, **dict(kwargs))  # type: ignore[arg-type]
 
+    @complete_prices()
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         generation = _generation
         # While an older-generation lookup runs, LiteLLM may serve the rows it

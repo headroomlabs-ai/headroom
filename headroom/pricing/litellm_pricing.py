@@ -19,6 +19,8 @@ from typing import Any, TypeVar
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.price_table_generation import (
     advance_price_table_generation,
+    complete_prices,
+    installing_prices,
     price_table_generation,
     stale_lookups_in_flight,
     tracked_lookup,
@@ -157,16 +159,14 @@ def publish_price_table(catalog: dict[str, Any]) -> None:
     """Install ``catalog`` as LiteLLM's price table, and publish Headroom's index of it.
 
     ``catalog`` is a document as LiteLLM publishes it (``alias_of`` rows
-    included). LiteLLM builds the table from it, with a model and its aliases as
-    one row, and writes every ``register_model`` call (Headroom's DeepSeek rows,
-    an operator's negotiated prices) on top, so a registered price covers the
-    aliases too. Raises ``ValueError`` when LiteLLM cannot do that or refuses
-    the catalog; the current table then stands.
-
-    These are the steps of LiteLLM's own ``install_model_cost_map``, except that
-    the registrations are written before the table is bound as well as after.
-    LiteLLM binds first, so a request priced in between would be booked at the
-    public rate.
+    included) and goes in through LiteLLM's own install. That makes a model and
+    its aliases one row and replays every ``register_model`` call (Headroom's
+    DeepSeek rows, an operator's negotiated prices) on top, so a registered
+    price covers the aliases too. LiteLLM binds the table before that replay, so
+    the install excludes Headroom's pricing
+    (:func:`~headroom.price_table_generation.complete_prices`): no request is
+    booked at a public rate in between. Raises ``ValueError`` when LiteLLM has
+    no such install or refuses the catalog; the current table then stands.
 
     The generation advances after the table is bound, then LiteLLM's caches of
     the old one are dropped. The publication counts as a lookup of the old
@@ -178,65 +178,30 @@ def publish_price_table(catalog: dict[str, Any]) -> None:
     caches to clear after this holds :func:`tracked_lookup` across them too.
     """
     global _catalog_index
-    source = litellm_catalog_source()
-    if source is None:
+    install = litellm_catalog_install()
+    if install is None:
         raise ValueError("this litellm cannot install a price catalog and keep registered prices")
     document = json.dumps(catalog).encode()
-    with tracked_lookup():
-        installed = source.model_cost_inputs.install(document)
-        refused = getattr(installed, "reason", None)
+    with tracked_lookup(), installing_prices():
+        refused = getattr(install(document), "reason", None)
         if refused is not None:
             raise ValueError(f"litellm refused the price catalog: {refused}")
-        rows = source._rows_with_rules_set(installed)
-        _write_registrations(rows)
-        source.adopt_model_cost_map(rows)
         table = litellm.model_cost
         _catalog_index = (table, len(table), {key.lower(): key for key in table})
         advance_price_table_generation()
         invalidate_litellm_lookup_caches()
 
 
-def _write_registrations(rows: dict[str, dict[str, Any]]) -> None:
-    """Write every ``register_model`` call onto ``rows``, installed but not yet bound.
+def litellm_catalog_install() -> Callable[[bytes], Any] | None:
+    """LiteLLM's ``install_model_cost_map``, or None on a release without one.
 
-    LiteLLM's replay only accepts the bound table. What it does expose is each
-    row with its registration laid over it, so the fields that differ from the
-    listed row are the registered ones. They are collected first because the
-    names of one aliased model share a row. A registered block such as
-    ``off_peak_pricing`` is merged into the listed one, as the replay does.
-    """
-    registered = {
-        key: {f: v for f, v in effective.items() if rows[key].get(f) != v}
-        for key, effective in litellm.utils.catalog_with_runtime_registrations().items()
-        if key in rows
-    }
-    for key, fields in registered.items():
-        row = rows[key]
-        for field, value in fields.items():
-            listed = row.get(field)
-            if isinstance(listed, dict) and isinstance(value, dict):
-                value = {**listed, **value}
-            row[field] = value
-
-
-def litellm_catalog_source() -> Any | None:
-    """LiteLLM's cost-map module, or None on a release that cannot replay registrations.
-
-    Every LiteLLM Headroom's requirement allows (>= 1.114.2) can. An older one
-    forced in past the requirement keeps no record of registered prices, so a
-    refresh there would replace them. A release that renames these parts is
-    treated the same way: no refresh, rather than one that loses prices.
+    Every LiteLLM Headroom's requirement allows (>= 1.114.2) has it. An older
+    one forced in past the requirement keeps no record of registered prices, so
+    a refresh there would replace them.
     """
     core = getattr(litellm, "litellm_core_utils", None)
-    source = getattr(core, "get_model_cost_map", None)
-    inputs = getattr(source, "model_cost_inputs", None)
-    needed = (
-        getattr(inputs, "install", None),
-        getattr(getattr(litellm, "utils", None), "catalog_with_runtime_registrations", None),
-        getattr(source, "_rows_with_rules_set", None),
-        getattr(source, "adopt_model_cost_map", None),
-    )
-    return source if all(callable(part) for part in needed) else None
+    install = getattr(getattr(core, "get_model_cost_map", None), "install_model_cost_map", None)
+    return install if callable(install) else None
 
 
 def invalidate_litellm_lookup_caches() -> None:
@@ -251,6 +216,7 @@ def invalidate_litellm_lookup_caches() -> None:
 _T = TypeVar("_T")
 
 
+@complete_prices()
 def call_litellm(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     """Call a LiteLLM lookup, then drop LiteLLM's caches if a price refresh landed meanwhile.
 
@@ -431,6 +397,7 @@ def get_litellm_model_cost() -> dict[str, Any]:
     return litellm.model_cost  # type: ignore[no-any-return]
 
 
+@complete_prices()
 def get_model_pricing(model: str) -> LiteLLMModelPricing | None:
     """Get pricing for a model from LiteLLM's database.
 
@@ -531,6 +498,7 @@ def estimate_cost(
     return input_cost + output_cost
 
 
+@complete_prices()
 def estimate_cost_from_tokens(
     model: str,
     input_tokens: int = 0,
