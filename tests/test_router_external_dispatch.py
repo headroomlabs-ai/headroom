@@ -375,11 +375,15 @@ def test_default_config_has_no_external_selection():
         ({"", "  "}, None),
         ({"smart_crusher"}, None),  # built-in only → no external
         ({"smart_crusher", "kompress"}, None),
-        ({"my_ext"}, ["my_ext"]),
-        ({"kompress", "my_ext"}, ["my_ext"]),
-        ({"b_ext", "a_ext"}, ["a_ext", "b_ext"]),  # sorted
+        ({"my_ext"}, None),  # legacy bare external name → rejected, not loaded
+        ({"entrypoint:"}, None),  # empty entry-point name → rejected
+        ({"entrypoint:*"}, None),  # wildcard needs a concrete entry-point name
+        ({"entrypoint:my_ext"}, ["my_ext"]),
+        ({"kompress", "entrypoint:my_ext"}, ["my_ext"]),
+        ({"entrypoint:b_ext", "entrypoint:a_ext"}, ["a_ext", "b_ext"]),  # sorted
+        ({"entrypoint:log"}, ["log"]),  # entry-point name may collide with built-in
         ({"*"}, ["*"]),
-        ({"*", "my_ext"}, ["*"]),  # wildcard wins
+        ({"*", "entrypoint:my_ext"}, ["*"]),  # wildcard wins
     ],
 )
 def test_external_compressor_selection_helper(selection, expected):

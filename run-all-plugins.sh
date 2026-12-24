@@ -35,7 +35,7 @@ PY="$VENV/bin/python"
 # local editable one; headroom-license is their shared Ed25519 verifier.
 need_install=1
 if [ "${FORCE_INSTALL:-0}" != "1" ]; then
-  n=$("$PY" -c 'import opentelemetry; from headroom.proxy.extensions import discover; print(len(list(discover())))' 2>/dev/null || echo 0)
+  n=$("$PY" -c 'import opentelemetry; from headroom.proxy.extensions import available_names; print(len(available_names()))' 2>/dev/null || echo 0)
   [ "$n" = "5" ] && need_install=0
 fi
 if [ "$need_install" = "1" ]; then

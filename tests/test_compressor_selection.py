@@ -22,6 +22,7 @@ from headroom.proxy.models import ProxyConfig
 from headroom.proxy.server import (
     BUILTIN_COMPRESSOR_FLAGS,
     _apply_compressor_selection,
+    _external_compressor_selection,
 )
 from headroom.transforms import compressor_registry as cr_module
 from headroom.transforms.compressor_registry import (
@@ -52,6 +53,54 @@ _BUILTIN_NAMES = {
 
 def _enable_flags(config: ContentRouterConfig) -> dict[str, bool]:
     return {flag: getattr(config, flag) for flag in BUILTIN_COMPRESSOR_FLAGS.values()}
+
+
+class _FakeCompressorEntry:
+    """Entry-point double recording loads/instantiations and exposing a descriptor."""
+
+    def __init__(self, name: str, descriptor_name: str, loads: list[str], inits: list[str]) -> None:
+        self.name = name
+        self._descriptor_name = descriptor_name
+        self._loads = loads
+        self._inits = inits
+
+    def load(self) -> object:
+        self._loads.append(self.name)
+        descriptor_name = self._descriptor_name
+        inits = self._inits
+
+        class _External:
+            def __init__(self) -> None:
+                inits.append(descriptor_name)
+
+            @property
+            def descriptor(self) -> CompressorDescriptor:
+                return CompressorDescriptor(
+                    name=descriptor_name,
+                    content_types=["text/plain"],
+                    lossless=True,
+                    cost_tier="fast",
+                    recoverable=False,
+                )
+
+        return _External
+
+
+def _patch_compressor_entries(
+    monkeypatch: pytest.MonkeyPatch, entries: list[_FakeCompressorEntry]
+) -> None:
+    def _fake_entry_points(*, group: str) -> list[_FakeCompressorEntry]:
+        assert group == cr_module.ENTRY_POINT_GROUP
+        return entries
+
+    monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
+
+
+def _router_config_for_selection(compressors: set[str]) -> ContentRouterConfig:
+    router_config = ContentRouterConfig(enable_kompress=False)
+    _apply_compressor_selection(router_config, compressors)
+    router_config.active_external_compressors = _external_compressor_selection(compressors)
+    return router_config
 
 
 # ─────────────────────────── selection mapping ───────────────────────────────
@@ -287,12 +336,291 @@ def test_discovery_merges_external_compressor(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
 
-    registry = _build_compressor_registry()
+    registry = _build_compressor_registry(external_compressors={"fake_external"})
     assert "fake_external" in registry.names()
     assert set(registry.names()) >= _BUILTIN_NAMES
     # The external one is selectable/active; built-ins are inventory-only.
     active = registry.active({"fake_external"})
     assert [c.descriptor.name for c in active] == ["fake_external"]
+
+
+def test_router_construction_never_loads_unselected_compressor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only selected compressor names are imported and instantiated (A3-2)."""
+    loads: list[str] = []
+    inits: list[str] = []
+
+    class _SelectedExternal:
+        def __init__(self) -> None:
+            inits.append("selected_ext")
+
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="selected_ext",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+        def compress(self, inp: CompressInput) -> CompressOutput:
+            return CompressOutput(
+                content=inp.content,
+                tokens_before=1,
+                tokens_after=1,
+                lossless=True,
+            )
+
+    class _UnselectedExternal:
+        def __init__(self) -> None:
+            inits.append("unselected_ext")
+            raise AssertionError("unselected compressor must never be instantiated")
+
+    class _FakeEntry:
+        def __init__(self, name: str, value: object) -> None:
+            self.name = name
+            self._value = value
+
+        def load(self) -> object:
+            loads.append(self.name)
+            return self._value
+
+    entries = [
+        _FakeEntry("selected_ext", _SelectedExternal),
+        _FakeEntry("unselected_ext", _UnselectedExternal),
+    ]
+
+    def _fake_entry_points(*, group: str) -> list[_FakeEntry]:
+        assert group == cr_module.ENTRY_POINT_GROUP
+        return entries
+
+    monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
+
+    default_router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    assert loads == []
+    assert inits == []
+    assert set(default_router.compressor_registry.names()) == _BUILTIN_NAMES
+    assert default_router._active_external_compressors == []
+
+    selected_router = ContentRouter(
+        ContentRouterConfig(enable_kompress=False, active_external_compressors=["selected_ext"])
+    )
+    assert loads == ["selected_ext"]
+    assert inits == ["selected_ext"]
+    assert "selected_ext" in selected_router.compressor_registry.names()
+    assert [c.descriptor.name for c in selected_router._active_external_compressors] == [
+        "selected_ext"
+    ]
+
+
+def test_router_activates_external_selected_by_entry_point_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selection uses the entry-point name the CLI documents; descriptor.name may differ."""
+
+    class _RenamedExternal:
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="plugin_descriptor",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+    loads: list[str] = []
+
+    class _FakeEntry:
+        name = "plugin_alias"
+
+        def load(self) -> object:
+            loads.append(self.name)
+            return _RenamedExternal
+
+    def _fake_entry_points(*, group: str) -> list[_FakeEntry]:
+        assert group == cr_module.ENTRY_POINT_GROUP
+        return [_FakeEntry()]
+
+    monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
+
+    router = ContentRouter(
+        ContentRouterConfig(enable_kompress=False, active_external_compressors=["plugin_alias"])
+    )
+
+    assert loads == ["plugin_alias"]
+    assert "plugin_descriptor" in router.compressor_registry.names()
+    assert [c.descriptor.name for c in router._active_external_compressors] == ["plugin_descriptor"]
+
+
+def test_router_warns_when_external_selected_by_descriptor_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Selecting a plugin descriptor name instead of entry-point name is diagnosed."""
+    loads: list[str] = []
+
+    class _External:
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="plugin_descriptor",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+    class _FakeEntry:
+        name = "plugin_alias"
+
+        def load(self) -> object:
+            loads.append(self.name)
+            return _External
+
+    def _fake_entry_points(*, group: str) -> list[_FakeEntry]:
+        assert group == cr_module.ENTRY_POINT_GROUP
+        return [_FakeEntry()]
+
+    monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _fake_entry_points)
+
+    with caplog.at_level(logging.WARNING, logger=cr_module.log.name):
+        router = ContentRouter(
+            ContentRouterConfig(
+                enable_kompress=False, active_external_compressors=["plugin_descriptor"]
+            )
+        )
+
+    assert loads == []
+    assert router._active_external_compressors == []
+    assert "plugin_descriptor" in caplog.text
+    assert "selected by their headroom.compressor entry-point name" in caplog.text
+    assert "available entry points: plugin_alias" in caplog.text
+
+
+def test_legacy_bare_compressor_name_does_not_swap_in_same_named_entry_point(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Legacy descriptor value 'compact' must not load a different plugin B."""
+    loads: list[str] = []
+    inits: list[str] = []
+    _patch_compressor_entries(
+        monkeypatch,
+        [
+            _FakeCompressorEntry("acme_logs", "compact", loads, inits),  # plugin A
+            _FakeCompressorEntry("compact", "other_logs", loads, inits),  # plugin B
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        router = ContentRouter(_router_config_for_selection({"compact"}))
+
+    assert loads == []
+    assert inits == []
+    assert router._active_external_compressors == []
+    assert "compact" in caplog.text
+    assert "entrypoint:<entry-point-name>" in caplog.text
+    assert "available entry points: acme_logs, compact" in caplog.text
+
+
+def test_entrypoint_prefix_selects_explicit_plugin_without_swapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loads: list[str] = []
+    inits: list[str] = []
+    _patch_compressor_entries(
+        monkeypatch,
+        [
+            _FakeCompressorEntry("acme_logs", "compact", loads, inits),  # plugin A
+            _FakeCompressorEntry("compact", "other_logs", loads, inits),  # plugin B
+        ],
+    )
+
+    router_b = ContentRouter(_router_config_for_selection({"entrypoint:compact"}))
+    assert loads == ["compact"]
+    assert inits == ["other_logs"]
+    assert [c.descriptor.name for c in router_b._active_external_compressors] == ["other_logs"]
+    assert not any(_enable_flags(router_b.config).values())
+
+    loads.clear()
+    inits.clear()
+    router_a = ContentRouter(_router_config_for_selection({"entrypoint:acme_logs"}))
+    assert loads == ["acme_logs"]
+    assert inits == ["compact"]
+    assert [c.descriptor.name for c in router_a._active_external_compressors] == ["compact"]
+    assert not any(_enable_flags(router_a.config).values())
+
+
+def test_builtin_log_name_does_not_import_external_entry_point_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain 'log' selects only the built-in; entrypoint:log selects only the external."""
+    loads: list[str] = []
+    inits: list[str] = []
+    _patch_compressor_entries(
+        monkeypatch,
+        [_FakeCompressorEntry("log", "external_log_descriptor", loads, inits)],
+    )
+
+    builtin_config = _router_config_for_selection({"log"})
+    builtin_router = ContentRouter(builtin_config)
+
+    assert loads == []
+    assert inits == []
+    assert builtin_config.enable_log_compressor is True
+    enabled_builtins = {
+        name for name, flag in BUILTIN_COMPRESSOR_FLAGS.items() if getattr(builtin_config, flag)
+    }
+    assert enabled_builtins == {"log"}
+    assert builtin_router._active_external_compressors == []
+
+    loads.clear()
+    inits.clear()
+    external_config = _router_config_for_selection({"entrypoint:log"})
+    external_router = ContentRouter(external_config)
+
+    assert loads == ["log"]
+    assert inits == ["external_log_descriptor"]
+    assert not any(_enable_flags(external_config).values())
+    assert [c.descriptor.name for c in external_router._active_external_compressors] == [
+        "external_log_descriptor"
+    ]
+
+
+def test_entrypoint_wildcard_is_rejected_while_plain_wildcard_still_loads_all(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """entrypoint:* must not act as the all-plugins wildcard (Devin)."""
+    loads: list[str] = []
+    inits: list[str] = []
+    _patch_compressor_entries(
+        monkeypatch,
+        [
+            _FakeCompressorEntry("acme_logs", "compact", loads, inits),
+            _FakeCompressorEntry("compact", "other_logs", loads, inits),
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        rejected_router = ContentRouter(_router_config_for_selection({"entrypoint:*"}))
+
+    assert loads == []
+    assert inits == []
+    assert rejected_router._active_external_compressors == []
+    assert "entrypoint:*" in caplog.text
+    assert "'*' is the wildcard" in caplog.text
+    assert "requires a concrete entry-point name" in caplog.text
+
+    plain_config = _router_config_for_selection({"*"})
+    plain_router = ContentRouter(plain_config)
+    assert loads == ["acme_logs", "compact"]
+    assert inits == ["compact", "other_logs"]
+    assert all(_enable_flags(plain_config).values())
+    assert [c.descriptor.name for c in plain_router._active_external_compressors] == [
+        "compact",
+        "other_logs",
+    ]
 
 
 def test_router_construction_is_unchanged_by_default_registry(
@@ -304,6 +632,8 @@ def test_router_construction_is_unchanged_by_default_registry(
         raise RuntimeError("discovery blew up")
 
     monkeypatch.setattr(cr_module.importlib.metadata, "entry_points", _boom)
-    router = ContentRouter(ContentRouterConfig())
+    router = ContentRouter(
+        ContentRouterConfig(enable_kompress=False, active_external_compressors=["*"])
+    )
     # discover() itself is fail-open, so built-ins are still registered.
     assert set(router.compressor_registry.names()) >= _BUILTIN_NAMES

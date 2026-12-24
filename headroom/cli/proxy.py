@@ -683,7 +683,9 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
         "Repeat the flag or pass a comma-separated list; recognized names are "
         "smart_crusher, kompress, code_aware, search, log, tabular, config, "
         "html, image. Unselected built-ins are disabled; '*' selects all. "
-        "Omit to keep every compressor enabled (default). "
+        "Third-party compressors are selected by their headroom.compressor "
+        "entry-point name as 'entrypoint:<entry-point-name>' (bare external "
+        "names are not loaded). Omit to keep every compressor enabled (default). "
         "Env: HEADROOM_COMPRESSORS."
     ),
 )
@@ -1960,12 +1962,12 @@ Memory (Multi-Provider):
     # Discover proxy extensions (third-party packages registered via the
     # `headroom.proxy_extension` entry-point group). Surfaced in the banner
     # so operators can see what's available + what's currently opted-in.
-    # Discovery does NOT run extension code; only the explicitly-enabled
-    # set in config.proxy_extensions actually installs.
+    # Listing reads entry-point metadata only: no extension module is imported,
+    # and only the explicitly-enabled set in config.proxy_extensions installs.
     try:
-        from headroom.proxy.extensions import discover as _discover_extensions
+        from headroom.proxy.extensions import available_names
 
-        _ext_available = sorted(name for name, _ in _discover_extensions())
+        _ext_available = available_names()
     except Exception:  # noqa: BLE001 — banner must never crash startup
         _ext_available = []
     _ext_enabled = config.proxy_extensions or []

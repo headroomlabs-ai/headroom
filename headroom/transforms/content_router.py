@@ -49,7 +49,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
@@ -604,26 +604,33 @@ class _BuiltinCompressorEntry:
         )
 
 
-def _build_compressor_registry(router: ContentRouter | None = None) -> CompressorRegistry:
-    """Build the router's compressor registry: built-in adapters + discovery.
+def _build_compressor_registry(
+    router: ContentRouter | None = None,
+    external_compressors: Iterable[str] | None = None,
+) -> CompressorRegistry:
+    """Build the router's compressor registry: built-in adapters + opt-in discovery.
 
     Registers a delegating adapter for each built-in (bound to ``router`` so
     ``compress`` runs the built-in through the router's own getter), then runs
-    opt-in discovery of ``headroom.compressor`` entry points. Discovery never
-    invokes ``compress`` and is fail-open (a broken third-party package is logged
-    and skipped). Building the registry has no side effects: adapters instantiate
-    nothing until ``compress`` is called, and the router still dispatches built-
-    ins via its own if/elif, so constructing this registry cannot change request
-    handling. When ``router`` is ``None`` the adapters have nothing to delegate to
-    and ``compress`` is an inert passthrough.
+    opt-in discovery of ``headroom.compressor`` entry points, loading only the
+    names in ``external_compressors``. ``"*"`` loads every installed entry point;
+    ``None`` or empty loads none, so no third-party module is imported and its
+    compressor class is never instantiated. Discovery never invokes ``compress``
+    and is fail-open (a broken third-party package is logged and skipped).
+    Building the registry has no side effects of its own: built-in adapters
+    instantiate nothing until ``compress`` is called, and the router still
+    dispatches built-ins via its own if/elif, so constructing this registry
+    cannot change request handling. When ``router`` is ``None`` the adapters have
+    nothing to delegate to and ``compress`` is an inert passthrough.
     """
     registry = CompressorRegistry()
     for descriptor in _BUILTIN_COMPRESSOR_DESCRIPTORS:
         registry.register(_BuiltinCompressorEntry(descriptor, router))
     # External compressors register under distinct names; a name collision with
     # a built-in is skipped fail-open (replace=False) so a third-party package
-    # can never shadow a built-in's inventory entry.
-    registry.discover()
+    # can never shadow a built-in's inventory entry. Only selected entry points
+    # are loaded — unselected plugins are never imported or instantiated.
+    registry.discover(external_compressors)
     return registry
 
 
@@ -3231,16 +3238,19 @@ class ContentRouterConfig:
     # Tool exclusion (Read/Glob/...) and reversibility gates still apply.
     force_kompress_all: bool = False
 
-    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` names to
-    # route real traffic through. `None`/empty (the default) means the external-
-    # dispatch branch in `_apply_strategy_to_content` is inert and the request
-    # path is byte-identical to today. Built-in names are NOT put here — they are
-    # selected via the `enable_*` flags above (see the proxy's
-    # `_apply_compressor_selection`). `"*"` activates every discovered external
-    # compressor. The router resolves these names against `compressor_registry`
-    # and, when a block's detected content type matches an active external
-    # compressor's declared `content_types`, runs it via the registry contract
-    # instead of the built-in if/elif — fail-open back to the built-in path.
+    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` entry
+    # points to route real traffic through. Values are raw entry-point names:
+    # the proxy's `--compressor entrypoint:<entry-point-name>` syntax is parsed
+    # into these by `_external_compressor_selection`. `None`/empty (the default)
+    # means the external-dispatch branch in `_apply_strategy_to_content` is
+    # inert and the request path is byte-identical to today. Built-in names are
+    # NOT put here — they are selected via the `enable_*` flags above (see the
+    # proxy's `_apply_compressor_selection`). `"*"` activates every discovered
+    # external compressor. The router resolves these names against
+    # `compressor_registry` and, when a block's detected content type matches an
+    # active external compressor's declared `content_types`, runs it via the
+    # registry contract instead of the built-in if/elif — fail-open back to the
+    # built-in path.
     active_external_compressors: list[str] | None = None
 
     # No-CCR lossless mode. When True the router compresses LOG/SEARCH/DIFF
@@ -3648,13 +3658,17 @@ class ContentRouter(Transform):
         self._observer = observer
 
         # Name-addressable compressor inventory: built-in metadata + opt-in
-        # discovery of `headroom.compressor` entry points. Inventory only —
-        # built-ins are still constructed and dispatched by the if/elif below,
-        # so this changes no routing. Exposed for selection/routing wiring in a
-        # follow-up. Failure to build it must never break the router, so it is
-        # fail-open to an empty registry.
+        # discovery of `headroom.compressor` entry points selected by
+        # `config.active_external_compressors`. Inventory only — built-ins are
+        # still constructed and dispatched by the if/elif below, so this changes
+        # no routing. Exposed for selection/routing wiring in a follow-up. Only
+        # selected entry points are loaded; with no selection no third-party
+        # module is imported. Failure to build it must never break the router,
+        # so it is fail-open to an empty registry.
         try:
-            self.compressor_registry: CompressorRegistry = _build_compressor_registry(self)
+            self.compressor_registry: CompressorRegistry = _build_compressor_registry(
+                self, self.config.active_external_compressors
+            )
         except Exception as exc:  # noqa: BLE001 - inventory is non-critical
             logger.debug("compressor registry unavailable: %s", exc)
             self.compressor_registry = CompressorRegistry()
@@ -3662,10 +3676,11 @@ class ContentRouter(Transform):
         # Resolve the opt-in EXTERNAL compressor selection ONCE — the registry
         # and `config.active_external_compressors` are both fixed after
         # construction. Empty unless the operator selected a non-built-in
-        # compressor (via `--compressor`), so the external-dispatch branch in
-        # `_apply_strategy_to_content` is a single cheap guard and the default
-        # request path stays byte-identical. Built-in registry entries are
-        # filtered out here so they are only ever dispatched by the if/elif.
+        # compressor (via `--compressor entrypoint:<entry-point-name>`), so the
+        # external-dispatch branch in `_apply_strategy_to_content` is a single
+        # cheap guard and the default request path stays byte-identical.
+        # Built-in registry entries are filtered out here so they are only ever
+        # dispatched by the if/elif.
         self._active_external_compressors: list[Any] = self._resolve_active_external_compressors()
 
         # Lazy-loaded compressors
