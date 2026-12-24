@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 
 from headroom.telemetry import session as S
+from headroom.telemetry import turns as T
+from headroom.telemetry.turns import TurnObservation
 
 # ---------------------------------------------------------------------------
 # The v1 payload, spelled out. Changing anything in this literal is a schema
@@ -138,6 +140,82 @@ def emit(
     return rows[-1]
 
 
+class _Turn:
+    """Stands in for the proxy's capture of one request."""
+
+    def __init__(
+        self,
+        observation: TurnObservation | None,
+        skipped: bool = False,
+        conversation: str | None = None,
+    ) -> None:
+        self._observation = observation
+        self.skipped = skipped
+        self.conversation = conversation
+
+    def observation(self, transforms_applied: Any) -> TurnObservation | None:
+        return self._observation
+
+
+def turn_outcome(observation: TurnObservation | None, **fields: Any) -> Any:
+    """An outcome whose request the proxy captured for the `turns` section.
+
+    `observation` is what the proxy read from the request, or None for a
+    request it could not read, or (`skipped=True`) did not set out to.
+    """
+    capture = _Turn(observation, fields.pop("skipped", False), fields.pop("conversation", None))
+    tags = {**fields.pop("tags", {}), T.TURN_TAG: capture}
+    return type("TurnOutcome", (Outcome,), {"conversation_key": "c1", **fields, "tags": tags})()
+
+
+def busy_turn(index: int) -> TurnObservation:
+    """Turn `index` of a conversation, landing in every table `turns` has.
+
+    Folds one result of each class behind its own marker, retrieves the markers
+    of eight earlier turns (one per lag bucket) and one the conversation never
+    saw emitted.
+    """
+    return TurnObservation(
+        family=T.MODEL_FAMILIES[index % len(T.MODEL_FAMILIES)],
+        messages=900,
+        context=(900_000,) * len(T.CONTEXT_FIELDS),
+        assistant_index=index,
+        tool_calls=30,
+        tool_categories=(3,) * len(T.TOOL_CATEGORIES),
+        new_results=30,
+        folds=[
+            (900_000, 400_000, cls, [f"{index:012x}{n:012x}"])
+            for n, cls in enumerate(T.FOLD_CLASSES)
+        ],
+        retrievals=[
+            (f"{index - back:012x}{n:012x}", "unknown")
+            for n, back in enumerate((1, 2, 3, 5, 9, 17, 33, 40))
+        ],
+        server_retrievals=[("f" * 24, T.FOLD_CLASSES[index % len(T.FOLD_CLASSES)], index % 3)],
+        cache_miss=T.CACHE_MISS_REASONS[index % len(T.CACHE_MISS_REASONS)],
+        breakpoints=index % 5,
+        ttl=T.TTL_CLASSES[index % len(T.TTL_CLASSES)],
+        endpoint=T.ENDPOINTS[index % len(T.ENDPOINTS)],
+        expected_cached=900_000,
+        cache_ttl_s=300,
+        history=(index,),
+        model=f"model{index % 3}",
+        system_digest=1 + index % 2,
+        tools_digest=1 + index % 3,
+    )
+
+
+def nine_digits(value: Any) -> Any:
+    """`value` with every number in it at nine digits."""
+    if isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (int, float)):
+        return 987_654_321
+    if isinstance(value, list):
+        return [nine_digits(item) for item in value]
+    return {key: nine_digits(item) for key, item in value.items()}
+
+
 @pytest.fixture(autouse=True)
 def _clean_staging():
     """Staging is module state; a leak across tests would double-count."""
@@ -146,9 +224,11 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    T.reset_conversations()
     S._staged_credentials.clear()
     S._staged_images.clear()
     yield
+    T.reset_conversations()
     S._staged_strategies.clear()
     S._staged_stacks.clear()
     S._staged_shapes.clear()
@@ -590,7 +670,9 @@ def test_allowlist_covers_every_emitted_key():
     without_comments = re.sub(r"//[^\n]*", "", match.group(1))
     allowed = set(re.findall(r"'([a-z_]+)'", without_comments))
 
-    emitted = set(emit(Outcome()))
+    # `turns` is only sent by a session the proxy captured a request in.
+    emitted = set(emit(Outcome(), turn_outcome(TurnObservation())))
+    assert "turns" in emitted
     missing = emitted - allowed
     assert not missing, f"worker.js would silently discard: {sorted(missing)}"
     assert V1_TOP <= allowed, "a v1 key was removed from the allowlist"
@@ -602,7 +684,7 @@ def test_schema_version_was_bumped():
     assert emit(Outcome())["schema_version"] == 2
 
 
-def test_worst_case_payload_fits_the_receivers_body_limit():
+def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
     """The client must not be able to build a body the Worker will refuse.
 
     Not a formality. The cap is checked on what ARRIVES, so an uncompressed
@@ -636,12 +718,18 @@ def test_worst_case_payload_fits_the_receivers_body_limit():
                 f"O{index}",
                 (Outcome,),
                 {
-                    "status_code": 400 + (index % 99),
+                    # Half fail, to fill the status table; the rest reach the cache.
+                    "status_code": 200 if index % 2 else 400 + (index % 99),
                     "client": f"harness_{index % 70}",
                     "transforms_applied": (
                         f"output_shaper:stratum:m|kind{index % 40}|b{index % 9}|tools",
                     ),
-                    "tags": {"passthrough_reason": f"reason{index % 20}"},
+                    "tags": {
+                        "passthrough_reason": f"reason{index % 20}",
+                        T.TURN_TAG: _Turn(busy_turn(index)),
+                    },
+                    "conversation_key": "c1",
+                    "stop_reason": T.STOP_REASONS[index % len(T.STOP_REASONS)],
                     "waste_signals": dict.fromkeys(
                         (*S._WASTE_KEYS, "reread", "reread_compressed"), 9
                     ),
@@ -649,6 +737,13 @@ def test_worst_case_payload_fits_the_receivers_body_limit():
             )()
         )
     payload = emit(*outcomes)
+    turns = payload["turns"]
+    assert len(turns["rows"]["data"]) == T.MAX_ROWS
+    assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS
+    assert len(turns["folds"]) == len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
+    assert len(turns["ttl"]) == len(T.TTL_CLASSES) and len(turns["endpoint"]) == len(T.ENDPOINTS)
+    assert len(turns["cold"]) == 2 and turns["gap_ratio"]["hits"][0]
+    payload["turns"] = nine_digits(turns)
     body = json.dumps(
         S.build_otlp_logs(payload, S.resource_attributes()), separators=(",", ":")
     ).encode()
@@ -894,11 +989,14 @@ def test_the_client_budget_stays_under_every_deployed_receiver():
     )
 
 
-def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
+@pytest.mark.parametrize("every_section_full", [False, True])
+def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on, every_section_full):
     """The test above bounds what can be BUILT; this bounds what is SENT.
 
     `_fit_to_wire` is the thing standing between the two, and uncompressed v2
-    crosses 64KB well before the shape caps are reached.
+    crosses 64KB well before the shape caps are reached. The sections with no
+    rows to shed fill the budget by themselves once all are at their caps, and
+    then the turn aggregates give way too.
     """
     for index in range(S.MAX_SHAPE_ROWS + 20):
         S.record_content_shape(f"content{index}", f"strategy{index}", 9000, 3000)
@@ -911,12 +1009,19 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         type(
             f"O{index}",
             (Outcome,),
-            {"status_code": 400 + (index % 99), "client": f"harness_{index % 70}"},
+            {
+                # Half fail, to fill the status table; the rest reach the cache.
+                "status_code": 200 if index % 2 else 400 + (index % 99),
+                "client": f"harness_{index % 70}",
+                "tags": {T.TURN_TAG: _Turn(busy_turn(index))},
+                "conversation_key": "c1",
+                "stop_reason": T.STOP_REASONS[index % len(T.STOP_REASONS)],
+            },
         )()
         for index in range(600)
     ]
     payload = emit(*outcomes)
-    # The usage tables and versions cannot be shed, so fill them to their caps
+    # The usage tables cannot be shed, so fill them to their caps
     # with nine-digit counters: the body must still fit.
     big = dict.fromkeys(S._USAGE_FIELDS, 987_654_321)
     names = sorted(S._KNOWN_CLIENTS)
@@ -924,33 +1029,87 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
     payload["model_usage"] = [
         {"model": f"claude-opus-4-8-2026010{i}", **big} for i in range(S.MAX_USAGE_ROWS + 1)
     ]
-    payload["client_versions"] = [
-        {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
-        for i in range(S.MAX_CLIENT_VERSIONS)
-    ]
-    kinds = sorted(S._CREDENTIAL_KINDS)
-    payload["credentials"] = [
-        {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
-        for i in range(S.MAX_CREDENTIAL_ROWS)
-    ]
-    payload["launch"] = [
-        {"entrypoint": "claude-code-github-action", "workload": "other", **big}
-        for _ in range(S.MAX_LAUNCH_ROWS)
-    ]
-    # The images section cannot be shed either: every (media, source, origin)
-    # row of its closed vocabulary, and a full compression table.
-    images = S._ImageTally()
-    for media in ("png", "jpeg", "gif", "webp", "other"):
-        for source in ("base64", "url", "file", "other"):
-            for origin in ("message", "tool_result"):
-                images.kinds[(media, source, origin)] = [987_654_321, 987_654_321_987]
-    for index in range(S.MAX_STRATEGIES):
-        images.add_compression(f"technique_{index}", 987_654_321)
-    payload["images"] = images.payload()
+    # Nor can the turn aggregates. Their rows can, and go before any shape row.
+    payload["turns"] = nine_digits(payload["turns"])
+    if every_section_full:
+        payload["client_versions"] = [
+            {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
+            for i in range(S.MAX_CLIENT_VERSIONS)
+        ]
+        kinds = sorted(S._CREDENTIAL_KINDS)
+        payload["credentials"] = [
+            {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
+            for i in range(S.MAX_CREDENTIAL_ROWS)
+        ]
+        payload["launch"] = [
+            {"entrypoint": "claude-code-github-action", "workload": "other", **big}
+            for _ in range(S.MAX_LAUNCH_ROWS)
+        ]
+        # The images section cannot be shed either: every (media, source, origin)
+        # row of its closed vocabulary, and a full compression table.
+        images = S._ImageTally()
+        for media in ("png", "jpeg", "gif", "webp", "other"):
+            for source in ("base64", "url", "file", "other"):
+                for origin in ("message", "tool_result"):
+                    images.kinds[(media, source, origin)] = [987_654_321, 987_654_321_987]
+        for index in range(S.MAX_STRATEGIES):
+            images.add_compression(f"technique_{index}", 987_654_321)
+        payload["images"] = images.payload()
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
     assert len(sent) <= 64 * 1024, f"sent {len(sent):,} B, over the 64KB receiver cap"
     assert payload["tokens"]["saved"] == saved, "trimming cost a v1 counter"
+    if every_section_full:
+        assert "turns" not in payload and payload["images"] and payload["launch"]
+        return
+    turns = payload["turns"]
+    assert turns["n"] == 987_654_321 and len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
+    assert len(turns["rows"]["data"]) == S.MIN_TURN_ROWS_SENT, "the floor of turn rows is kept"
+    assert turns["rows"]["truncated"] is True
+    assert len(payload["shapes"]["by_content"]) >= S.MIN_SHAPE_ROWS_SENT
+    assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS, "retrieval rows are kept"
+    assert payload["shapes"]["by_content"], "the turn section crowded out every shape row"
+
+
+def test_shape_rows_kept_whole_are_not_marked_truncated(beacon_on, monkeypatch):
+    """Dropping the turn aggregates can free enough for every shape row."""
+    S.record_content_shape("content", "strategy", 9000, 3000)
+    payload = emit(turn_outcome(busy_turn(0)))
+    payload["turns"]["rows"].update(data=[], retrieval_data=[])
+    shapes = json.loads(json.dumps(payload["shapes"]))
+    without = {key: value for key, value in payload.items() if key != "turns"}
+    whole = len(S._fit_to_wire(without, S.resource_attributes(), compress=False))
+    monkeypatch.setattr(S, "_MAX_WIRE_BYTES", whole + 100)
+
+    sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+
+    assert len(sent) <= whole + 100 and "turns" not in payload
+    assert payload["shapes"] == shapes
+
+
+def test_a_body_just_over_the_budget_loses_only_the_turn_rows_it_must(beacon_on, monkeypatch):
+    """Rows are trimmed one at a time, evenly across the sorted sample, and
+    the retrieval rows and every shape row stay."""
+    S.record_content_shape("content", "strategy", 9000, 3000)
+    payload = emit(*(turn_outcome(busy_turn(index)) for index in range(60)))
+    rows = payload["turns"]["rows"]
+    data, retrievals = list(rows["data"]), list(rows["retrieval_data"])
+    assert len(data) == T.MAX_ROWS and retrievals and rows["truncated"] is False
+    whole = len(S._fit_to_wire(payload, S.resource_attributes(), compress=False))
+    budget = whole - 10 * len(json.dumps({"stringValue": data[0]}))
+    monkeypatch.setattr(S, "_MAX_WIRE_BYTES", budget)
+
+    sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+    kept = rows["data"]
+
+    assert len(sent) <= budget
+    assert 0 < len(kept) < len(data) and len(data) - len(kept) <= 12
+    assert kept == sorted(kept) and set(kept) <= set(data) and kept[0] == data[0]
+    assert rows["retrieval_data"] == retrievals and rows["truncated"] is True
+    assert payload["shapes"]["by_content"] and not payload["shapes"].get("truncated")
+
+    S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+    assert rows["data"] == kept, "a body that fits is not trimmed again"
 
 
 # ---------------------------------------------------------------------------

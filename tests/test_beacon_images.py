@@ -202,7 +202,7 @@ def test_session_payload_reports_facts_and_never_the_image():
     ]
     side = images["hist"]["long_side_px"]
     assert sum(side["counts"]) == 2
-    assert side["counts"][S._bucket(tuple(side["edges"]), 2000)] == 2
+    assert side["counts"][S.bucket(tuple(side["edges"]), 2000)] == 2
     assert images["compression"] == [{"technique": "resize", "n": 1}]
     assert png[:64] not in json.dumps(payload)
 
