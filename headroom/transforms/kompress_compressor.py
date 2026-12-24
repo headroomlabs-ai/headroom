@@ -56,8 +56,24 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # CLI flags, and CamelCase names carry semantic meaning that agents cannot
 # reconstruct from context — dropping them degrades reasoning correctness.
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
+_FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
+_FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
+_WINDOWS_FIELD_PATH = re.compile(
+    r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
+)
+_FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
+_FIELD_RE = re.compile(
+    # A group may span words. For a word with an opening bracket, a closing
+    # delimiter alone counts as a value only inside a complete wrapper.
+    rf"^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
+    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*)$"
+)
 _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038
+    # Require a digit in bare hex IDs so ordinary words such as "defaced" can drop.
+    r"|\b(?=[0-9a-fA-F]{7,64}\b)[a-fA-F]*[0-9][0-9a-fA-F]*\b"
+    r"|\b_?[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
+    rf"|{_FIELD_RE.pattern}"
     r"|(?<![\w.])\d+(?:\.\d+)?(?![\w.])"  # standalone numbers: 42, 3.14
     r"|[A-Z_]{2,}"  # ALLCAPS: SIGILL, HTTP, EOF, ERROR
     r"|[a-z_][a-z0-9_]*\.[a-z0-9_]+"  # dotted.paths: libsystem_kernel.dylib
@@ -132,17 +148,88 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
+def _close_field_group(
+    closers: list[tuple[str, bool]], end: str, *, attached: bool = False
+) -> bool:
+    # A lone delimiter value may have closed its group. Prefer a literal
+    # value unless a later delimiter needs to close an outer group.
+    for i in range(len(closers) - 1, -1, -1):
+        expected, may_be_closed = closers[i]
+        if end == expected:
+            # Across an ambiguous inner group, a suffix may belong to a
+            # filename. Let later standalone delimiters settle both groups.
+            if attached and i + 1 < len(closers):
+                closers[i] = (expected, True)
+            else:
+                del closers[i:]
+            return True
+        if not may_be_closed:
+            break
+    return False
+
+
 def _add_kompress_must_keep_words(
     kept_ids: set[int],
     chunk_words: list[str],
     chunk_start: int,
+    line_ids: list[int] | None = None,
 ) -> None:
     """Add semantically fragile words that should never be model-dropped."""
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
-    for word_idx, word in enumerate(chunk_words):
+    closers: list[tuple[str, bool]] = []
+    for i, word in enumerate(chunk_words):
+        if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
+            closers.clear()
+        token = word.rstrip(".,;:!?")
+        if (
+            closers
+            and token
+            and all(char in "])" and _close_field_group(closers, char) for char in token)
+        ):
+            kept_ids.add(i + chunk_start)
+            continue
         if _KOMPRESS_MUST_KEEP_RE.search(word):
-            kept_ids.add(word_idx + chunk_start)
+            kept_ids.add(i + chunk_start)
+        if not closers and not word.startswith(("[", "(")):
+            continue
+        # A retained URL can contain more equals signs in its query.
+        if not _FIELD_RE.fullmatch(word) and not (
+            closers and i + chunk_start in kept_ids and _FIELD_CONTINUATION.fullmatch(word)
+        ):
+            closers.clear()
+            continue
+        if word.startswith(("[", "(")):
+            closers.append(("]" if word[0] == "[" else ")", False))
+        value = word.partition("=")[2]
+        if closers and value == closers[-1][0]:
+            closers[-1] = (value, True)
+            continue
+        if value.startswith(("]", ")")):
+            value = value[1:]
+        windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
+        quote = ""
+        escaped = False
+        suffix_start = len(value.rstrip("]).,;:!?"))
+        for index, char in enumerate(value):
+            if escaped:
+                escaped = False
+            elif char == "\\" and (quote or not windows_path):
+                escaped = True
+            elif quote:
+                if char == quote:
+                    quote = ""
+            elif char in "\"'":
+                quote = char
+            elif char in "[(":
+                closers.append(("]" if char == "[" else ")", False))
+            elif char in "])":
+                if index >= suffix_start:
+                    _close_field_group(closers, char, attached=True)
+                elif closers and char == closers[-1][0]:
+                    closers.pop()
+                if not closers:
+                    break
 
 
 _TABULAR_ROW_SPLIT_RE = re.compile(r"\s{2,}")
@@ -2620,12 +2707,10 @@ class KompressCompressor(Transform):
                         if bool(mask_list[idx]):
                             kept_ids.add(wid + chunk_start)
 
-                # Hard override: always keep must-keep tokens regardless of model score.
-                # Numbers, error names, paths, and flags carry meaning agents cannot
-                # reconstruct from context. Disable via HEADROOM_KOMPRESS_MUST_KEEP=0.
-                _add_kompress_must_keep_words(kept_ids, chunk_words[:scored], chunk_start)
                 chunk_start += scored
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids:
                     kept_ids.add(i)
@@ -3074,10 +3159,6 @@ class KompressCompressor(Transform):
                             if score > self.config.score_threshold:
                                 kept_ids_per_text[text_idx].add(wid + chunk_start)
 
-                    _add_kompress_must_keep_words(
-                        kept_ids_per_text[text_idx], chunk_words, chunk_start
-                    )
-
             except Exception as e:
                 logger.warning(
                     "Kompress batch forward pass failed: %s — passthrough affected texts", e
@@ -3098,6 +3179,8 @@ class KompressCompressor(Transform):
             line_ids = line_id_lists[text_idx]
             n_words = len(words)
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids_list[text_idx]:
                     kept_ids.add(i)

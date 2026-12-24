@@ -45,6 +45,49 @@ def _install_fake_kompress(monkeypatch):
 
 
 class TestMustKeepRegex:
+    def test_identifiers_survive_low_scores(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        words = [
+            "ab3dff582d24",
+            "(a123def)",
+            "test_rejects_mismatch",
+            "cache_key",
+            "job=done",
+            "_resolve_revision",
+            "[status=active]",
+            "(status=active).",
+            "[status=active",
+            "reason=timeout]",
+            "[delimiter=]].",
+            "delimiter=]",
+            "expected=)",
+            "[delimiter=]]",
+            "(expected=))",
+            "(status=active)",
+            "➡️ab3dff582d24",
+            "➡️cache_key",
+        ]
+        kept: set[int] = set()
+        kc._add_kompress_must_keep_words(
+            kept,
+            words
+            + [
+                "defaced",
+                "a123de",
+                "plain",
+                "a==b",
+                "²ab3dff582d24",
+                "²cache_key",
+                "[a==b]",
+                "[status=]",
+                "(status=).",
+                "[a==b",
+                "(status=)",
+            ],
+            3,
+        )
+        assert kept == set(range(3, 3 + len(words)))
+
     def test_numbers(self):
         assert _KOMPRESS_MUST_KEEP_RE.search("42")
         assert _KOMPRESS_MUST_KEEP_RE.search("3.14")
@@ -153,6 +196,81 @@ class TestMustKeepEnvVar:
 
 
 class TestMustKeepCompression:
+    def test_field_group_values_preserve_closers(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        for group in [
+            "[status=active (region=west reason=timeout )]",
+            "(status=active [region=west reason=timeout ])",
+            "[status=active (region=west reason=timeout )];",
+            "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]",
+            "(status=active [region=west detail=] file=/tmp/report) state=ready ] )",
+            "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]",
+            "[status=active (region=west detail=) file=/tmp/report] ) ]",
+            "(status=active [region=west detail=] file=/tmp/report) ] )",
+            "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )",
+            "[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]",
+            "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
+            "(status=active [region=west detail=] file=/tmp/report)draft.log ] )",
+            "[status=active (region=west detail=) reason=timeout ]",
+            "[status=active (region=west detail=) reason=timeout ) ]",
+            "[status=active (region=west detail=) ) reason=timeout ]",
+            "(status=active [region=west detail=] reason=timeout )",
+            "[status=active (region=west detail=) ]",
+            "[status=active (region=west detail=) ) ]",
+            "(status=active [region=west detail=] )",
+            "(status=active [region=west detail=] ] )",
+            "[status=active delimiter=] ]",
+            "(status=active delimiter=) )",
+            r"[pattern=\] status=ready ]",
+            r"(pattern=\) status=ready )",
+            r"[path=\\server\share\[logs] status=ready ]",
+            r"[path=..\logs\[archive] status=ready ]",
+            r"[path=logs\[archive] status=ready ]",
+            r"[path=\[archive] status=ready ]",
+            r"[path=/tmp/report\] status=ready ]",
+            r"(file=./report\) status=ready )",
+            r"[path=C:logs\[archive] status=ready ]",
+            r"[path=\\server\[share] status=ready ]",
+            r"[pattern=logs\] status=ready ]",
+            r"[path=C:\logs\[archive] status=ready ]",
+            "[status=active url=/api?mode=full ]",
+            '[pattern="]" status=active ]',
+            '(pattern="[" status=active )',
+            "[pattern=']' status=active ]",
+            '[pattern="a\\"]" status=active ]',
+        ]:
+            kept = set()
+            words = group.split()
+            kc._add_kompress_must_keep_words(kept, words, 0)
+            assert kept == set(range(len(words))), group
+
+    def test_field_closers_stop_at_the_matching_delimiter(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        for field, closer in [("[status=active]/worker", "];"), ("(status=active)/worker", ")")]:
+            kept = set()
+            kc._add_kompress_must_keep_words(kept, [field, closer], 0)
+            assert kept == {0}
+
+        for token in ("))", "])", ");text", ";"):
+            kept = set()
+            kc._add_kompress_must_keep_words(kept, ["[status=active", "(region=west", token], 0)
+            assert kept == {0, 1}, token
+
+        kept = set()
+        kc._add_kompress_must_keep_words(kept, ["[status=items[0]", "];"], 0)
+        assert kept == {0, 1}
+
+    def test_field_closers_stay_on_their_source_line(self, monkeypatch):
+        _install_fake_kompress(monkeypatch)
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        compressor = KompressCompressor(KompressConfig(enable_ccr=False, min_input_words=10))
+        monkeypatch.setattr(compressor, "_should_batch_single_content", lambda *a, **k: False)
+        monkeypatch.setattr(compressor, "_should_use_sequential_fallback", lambda: False)
+        text = "alpha beta gamma [status=active reason=timeout ] (job=done ) [key=value\n] tail"
+        expected = "alpha [status=active reason=timeout ] (job=done ) [key=value"
+        assert compressor.compress(text).compressed == expected
+        assert compressor.compress_batch([text], batch_size=8)[0].compressed == expected
+
     def test_compress_keeps_must_keep_word_when_model_drops_it(self, monkeypatch):
         _install_fake_kompress(monkeypatch)
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
