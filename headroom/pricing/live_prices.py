@@ -108,6 +108,24 @@ def _clear_price_caches() -> None:
     _resolve_litellm_model.cache_clear()
 
 
+def _hold_registered_prices(catalog: dict[str, Any], current: dict[str, Any]) -> None:
+    """Lay prices registered on ``current`` rows onto the same rows of ``catalog``.
+
+    LiteLLM binds an installed table before it replays registrations, so a
+    request priced in between would otherwise take the public rate. Rows whose
+    alias group changed are left to the replay, which knows the name each price
+    was registered under.
+    """
+    for key, row in current.items():
+        fields = getattr(row, "registered_fields", None)
+        listed = catalog[key]
+        if not fields or "alias_of" in listed:
+            continue
+        others = (name for name in row.names if name != key)
+        if all(catalog.get(name, {}).get("alias_of") == key for name in others):
+            catalog[key] = {**listed, **{f: row[f] for f in fields if f in row}}
+
+
 def merge_litellm_prices(models: dict[str, Any]) -> int:
     """Merge ``models``, a catalog as LiteLLM publishes it, into LiteLLM's table.
 
@@ -142,6 +160,7 @@ def merge_litellm_prices(models: dict[str, Any]) -> int:
     # A bare row Headroom copied from a prefixed one follows that row, until
     # the fetched table lists the bare name itself.
     catalog.update({k: v for k, v in mirrored_aliases(catalog).items() if k not in models})
+    _hold_registered_prices(catalog, current)
     # Counted as an old-generation lookup until every cache below is cleared,
     # so no rate read in between is memoised under the new generation.
     with tracked_lookup():

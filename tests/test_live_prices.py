@@ -806,6 +806,32 @@ def test_a_negotiated_price_covers_the_models_aliases_across_refreshes(
             assert get_model_pricing(name).input_cost_per_1m == pytest.approx(9.0)
 
 
+def test_registered_prices_hold_while_a_refresh_is_being_installed(monkeypatch, isolated_catalog):
+    """LiteLLM binds the new table before replaying registrations; a request priced between sees ours."""
+    model, alias = "headroom-test-held-target", "headroom-test-held-latest"
+    deepseek, ours = next(iter(_DEEPSEEK_V4_PRICING.items()))
+    listed = {**NEW_ROW, "input_cost_per_token": 4e-06}
+    litellm.register_model({model: {**listed, "input_cost_per_token": 9e-06}})
+    peak = {**litellm.model_cost[deepseek], "input_cost_per_token": 1.0}
+    seen: list[dict[str, float]] = []
+    replay = litellm.utils.reapply_runtime_model_cost_registrations
+
+    def look_then_replay() -> None:
+        table = litellm.model_cost
+        seen.append(
+            {name: table[name]["input_cost_per_token"] for name in (model, alias, deepseek)}
+        )
+        replay()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(litellm.utils, "reapply_runtime_model_cost_registrations", look_then_replay)
+        live_prices.merge_litellm_prices(
+            {model: listed, alias: {"alias_of": model}, deepseek: peak, NEW_MODEL: NEW_ROW}
+        )
+
+    assert seen == [{model: 9e-06, alias: 9e-06, deepseek: ours["input_cost_per_token"]}]
+
+
 @pytest.mark.parametrize("order", ["refresh_then_reload", "reload_then_refresh", "refresh_twice"])
 def test_deepseek_and_minimax_ownership_in_any_reload_order(
     monkeypatch, minimax_prefixed_only, order
