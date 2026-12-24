@@ -87,10 +87,12 @@ those steps run on every invocation instead (:func:`_purge_invocation_scoped`).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -160,21 +162,23 @@ def purge_context_tool_artifacts() -> list[str]:
     project or a repointed ``CODEX_HOME`` / ``OPENCODE_HOME`` can still report
     something even after the global half is long since stamped done.
     """
-    marker = _purge_marker()
     home = Path.home()
     project = Path.cwd()
     report: list[str] = []
+
+    claude_dir = _claude_config_dir(home)
+    marker = _purge_marker(claude_dir, _claude_config_json(home))
 
     if not marker.exists():
         # Classify every hook script's provenance once, up front: both step 1
         # (is a settings.json entry pointing at *our* script?) and step 2 (is
         # the script itself ours?) need the same answer, and each file is
         # read once.
-        hooks_dir = home / ".claude" / "hooks"
+        hooks_dir = claude_dir / "hooks"
         hook_classification = _classify_hook_scripts(hooks_dir)
 
         # 1. Hook registrations (Claude Code's settings.json, Cursor's hooks.json).
-        for config in (home / ".claude" / "settings.json", home / ".cursor" / "hooks.json"):
+        for config in (claude_dir / "settings.json", home / ".cursor" / "hooks.json"):
             report += _purge_hook_config(config, hooks_dir, hook_classification)
 
         # 2. The generated hook scripts, their integrity digests and stale
@@ -206,7 +210,7 @@ def purge_context_tool_artifacts() -> list[str]:
 
         # 4. Claude Code's own MCP server registration (lean-ctx registers
         # itself during init). OpenCode's is invocation-scoped — see below.
-        report += _purge_mcp_entries(home / ".claude.json", "mcpServers")
+        report += _purge_mcp_entries(_claude_config_json(home), "mcpServers")
 
         # Only a global half that settled everything is the completed
         # migration. One that could not read a script or parse a config left
@@ -253,13 +257,26 @@ def _purge_invocation_scoped(home: Path, project: Path) -> list[str]:
     return report
 
 
-def _purge_marker() -> Path:
+def _purge_marker(claude_dir: Path | None = None, config_json: Path | None = None) -> Path:
     """Path of the "already migrated" stamp.
 
     Derived from :func:`paths.bin_dir` rather than ``workspace_dir`` so it
-    cannot escape a temporary tree through ``HEADROOM_WORKSPACE_DIR``.
+    cannot escape a temporary tree through ``HEADROOM_WORKSPACE_DIR``. The
+    default Claude directory and modern ``.claude.json`` keep the original
+    stamp name; a relocated pair gets its own stamp so a completed run for one
+    directory does not skip the first cleanup of another.
     """
-    return paths.bin_dir().parent / ".context-tools-purged"
+    base = paths.bin_dir().parent
+    home = Path.home()
+    default_dir = (home / ".claude").absolute()
+    default_json = (home / ".claude.json").absolute()
+    if (claude_dir is None or claude_dir == default_dir) and (
+        config_json is None or config_json == default_json
+    ):
+        return base / ".context-tools-purged"
+    identity = f"{claude_dir}\0{config_json}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return base / f".context-tools-purged-{digest}"
 
 
 def _instruction_files(home: Path, project: Path) -> list[Path]:
@@ -269,7 +286,7 @@ def _instruction_files(home: Path, project: Path) -> list[Path]:
     directory, and a file must not be reported twice.
     """
     candidates = (
-        home / ".claude" / "CLAUDE.md",
+        _claude_config_dir(home) / "CLAUDE.md",
         _codex_home(home) / "AGENTS.md",
         _opencode_home(home) / "AGENTS.md",
         project / "AGENTS.md",
@@ -281,6 +298,20 @@ def _instruction_files(home: Path, project: Path) -> list[Path]:
         project / ".cursorrules",
     )
     return list(dict.fromkeys(candidates))
+
+
+def _claude_config_dir(home: Path) -> Path:
+    """Claude Code's config directory, respecting ``CLAUDE_CONFIG_DIR``."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = Path(configured).expanduser() if configured else home / ".claude"
+    return base.absolute()
+
+
+def _claude_config_json(home: Path) -> Path:
+    """Claude Code's modern config file, relocated with ``CLAUDE_CONFIG_DIR``."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = Path(configured).expanduser() if configured else home
+    return base.absolute() / ".claude.json"
 
 
 def _codex_home(home: Path) -> Path:
@@ -448,6 +479,26 @@ def _references_context_tool(
     return _names_a_managed_script(command, hooks_dir, hook_classification)
 
 
+def _command_tokens(command: str) -> set[str]:
+    """Split a hook command into path candidates, keeping quoted paths whole."""
+    tokens: set[str] = set()
+    for haystack in (command, os.path.expanduser(command)):
+        # POSIX lexing strips backslashes; Windows paths need them intact.
+        for posix in (True, False):
+            try:
+                lexer = shlex.shlex(haystack, posix=posix, punctuation_chars=";&|()<>")
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                for token in lexer:
+                    tokens.add(token)
+                    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+                        tokens.add(token[1:-1])
+            except ValueError:
+                pass
+        tokens.update(token for token in _PATH_TOKEN_SPLIT.split(haystack) if token)
+    return tokens
+
+
 def _names_a_managed_script(
     command: str, hooks_dir: Path, hook_classification: dict[str, bool | None]
 ) -> bool:
@@ -470,17 +521,24 @@ def _names_a_managed_script(
     (e.g. ``$HOME/...``), are both simply not recognised — unprovable, so
     kept, per the guard's own rule.
     """
-    tokens = {
-        token
-        for haystack in (command, os.path.expanduser(command))
-        for token in _PATH_TOKEN_SPLIT.split(haystack)
-        if token
-    }
-    normalized_tokens = {posixpath.normpath(_norm_path_text(token)) for token in tokens}
-    return any(
-        verdict is True and _norm_path_text(str(hooks_dir / name)) in normalized_tokens
-        for name, verdict in hook_classification.items()
-    )
+    resolved_tokens: set[str] = set()
+    for token in _command_tokens(command):
+        if not token or not os.path.isabs(token):
+            continue
+        try:
+            resolved_tokens.add(_norm_path_text(os.path.realpath(token)))
+        except OSError:
+            continue
+    for name, verdict in hook_classification.items():
+        if verdict is not True:
+            continue
+        try:
+            resolved_script = _norm_path_text(os.path.realpath(hooks_dir / name))
+        except OSError:
+            continue
+        if resolved_script in resolved_tokens:
+            return True
+    return False
 
 
 def _prune_hooks(

@@ -198,6 +198,17 @@ class TestCodexMaturationSim:
 
 
 class TestCli:
+    def test_cli_default_honors_codex_home(self, codex_dir, monkeypatch):
+        from click.testing import CliRunner
+
+        from headroom.cli.main import main
+
+        monkeypatch.setenv("CODEX_HOME", str(codex_dir.parent))
+        monkeypatch.setattr("pathlib.Path.home", lambda: codex_dir.parent / "empty-home")
+        res = CliRunner().invoke(main, ["audit-reads", "--codex", "--format", "json"])
+        assert res.exit_code == 0, res.output
+        assert json.loads(res.output)["sessions"] == 1
+
     def test_cli_codex_mode(self, codex_dir):
         from click.testing import CliRunner
 
