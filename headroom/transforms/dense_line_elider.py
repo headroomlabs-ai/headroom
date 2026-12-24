@@ -19,6 +19,9 @@ top of (not instead of) what the router already removed.
 
 from __future__ import annotations
 
+import re
+from collections import Counter
+
 MIN_LINE_CHARS = 300
 MAX_SPACE_RATIO = 0.06
 # Chinese, Japanese and Thai prose puts no spaces between words, so a long
@@ -32,6 +35,59 @@ MAX_NON_ASCII_RATIO = 0.1
 MIN_DENSE_TOTAL_CHARS = 2000
 HEAD_CHARS = 160
 TAIL_CHARS = 80
+
+
+# Long filenames leave little space between columns in ls and grep output.
+# Require path punctuation so space-separated chunks of an encoding still qualify
+# for elision. A source reference can include a git ref and a line range.
+_PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
+
+
+def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
+    width = len(tokens[0])
+    last = tokens[-1]
+    if width not in (64, 76) or len(last) > width or len(last) % 4:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", last) or not all(
+        len(t) == width and re.fullmatch(r"[A-Za-z0-9+/]+", t) for t in tokens[:-1]
+    ):
+        return False
+    if last.endswith("=") or not all(t.startswith("/") for t in tokens):
+        return True
+
+    # A repeated directory followed by its parent also ends in a short
+    # prefix. A solid RGB or grayscale buffer repeats one Base64 quartet.
+    first = tokens[0]
+    if not first.startswith(last) or any(t != first for t in tokens[:-1]):
+        return False
+    return first == first[:4] * (width // 4)
+
+
+def _is_path_list(line: str) -> bool:
+    tokens = line.split()
+    if len(tokens) < 4 or _looks_like_wrapped_base64(tokens):
+        return False
+    names = 0
+    absolute: Counter[tuple[str, str]] = Counter()
+    for token in tokens:
+        name = token.strip("`'\"()[],;:")
+        if not _PATH_TOKEN.fullmatch(name):
+            continue
+        if "." in name or "\\" in name or ("/" in name and ("-" in name or "_" in name)):
+            names += 1
+        elif name.startswith("/"):
+            root, _, rest = name[1:].partition("/")
+            if root and rest:
+                absolute[root, rest] += 1
+
+    # Repeated Base64 chunks can look like one absolute path. Require two
+    # distinct paths sharing a root or suffix, then count every occurrence.
+    roots = Counter(root for root, _ in absolute)
+    suffixes = Counter(rest for _, rest in absolute)
+    names += sum(
+        count for (root, rest), count in absolute.items() if roots[root] > 1 or suffixes[rest] > 1
+    )
+    return names >= 0.8 * len(tokens)
 
 
 def is_dense_line(line: str) -> bool:
@@ -56,7 +112,7 @@ def is_dense_line(line: str) -> bool:
     from .recursive_json import scan_json_documents
 
     spans, complete = scan_json_documents(line)
-    return complete and not spans
+    return complete and not spans and not _is_path_list(stripped)
 
 
 def elide_dense_lines(text: str) -> tuple[str, int]:
