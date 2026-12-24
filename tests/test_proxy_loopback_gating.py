@@ -244,6 +244,59 @@ def test_cross_origin_post_rejected(path: str) -> None:
 
 
 @pytest.mark.parametrize("path", CSRF_GUARDED)
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:3000"])
+def test_cross_port_loopback_origin_post_rejected(path: str, origin: str) -> None:
+    resp = _loopback_client().post(
+        path,
+        headers={"Origin": origin, "Content-Type": "text/plain"},
+        content="{}",
+    )
+    assert resp.status_code == 403, resp.text
+
+
+def test_settings_post_from_another_loopback_port_rejected() -> None:
+    resp = _loopback_client().post(
+        "/settings",
+        json={"values": {}},
+        headers={"origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("path", ["/cache/clear", "/settings"])
+@pytest.mark.parametrize("env_name", ["HEADROOM_CORS_ORIGINS", "HEADROOM_WS_ORIGINS"])
+def test_origin_allowlists_do_not_authorize_mutating_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, env_name: str
+) -> None:
+    monkeypatch.setenv(env_name, "http://localhost:3000")
+    resp = _loopback_client().post(
+        path,
+        json={},
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost", "http://localhost:443"])
+def test_same_host_tls_reverse_proxy_with_loopback_host_allowed(base_url: str) -> None:
+    client = TestClient(_make_app(), base_url=base_url, client=("127.0.0.1", 12345))
+
+    allowed = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://localhost", "X-Forwarded-Proto": "https"},
+    )
+    refused = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://evil.example", "X-Forwarded-Proto": "https"},
+    )
+
+    assert allowed.status_code == 200, allowed.text
+    assert refused.status_code == 403, refused.text
+
+
+@pytest.mark.parametrize("path", CSRF_GUARDED)
 def test_sandboxed_null_origin_post_rejected(path: str) -> None:
     # A sandboxed iframe or file:// page sends the opaque literal "null".
     resp = _loopback_client().post(

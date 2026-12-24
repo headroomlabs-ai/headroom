@@ -260,18 +260,35 @@ A third gate, `require_same_origin`, sits on the mutating routes (`/admin/runtim
 attack: a plain CSRF, where a remote page's script posts a "simple" request straight at
 `http://127.0.0.1:<port>`. Both loopback gates pass in that case — the browser really is
 connecting to loopback and really does send a loopback `Host:` — but the `Origin:` header
-still names the attacker's page, and that is what this gate rejects. Requests with no
-`Origin` at all (CLI tools, curl) pass, which is the intended behaviour for a
-locally-driven surface.
+still names the attacker's page, and that is what this gate rejects: `Origin` must match
+the request's own effective scheme and `Host:` (host and port; `X-Forwarded-Proto` is
+honored from a loopback peer or a configured trusted gateway, with `ws`/`wss` mapped to
+`http`/`https`). A page on another loopback port is a
+different origin and is rejected; the `HEADROOM_WS_ORIGINS` / `HEADROOM_CORS_ORIGINS`
+allowlists are read/WebSocket grants and do not authorize these mutating routes. Requests
+with no `Origin` at all (CLI tools, curl) pass, which is the intended behaviour for a
+locally-driven surface. A same-host TLS reverse proxy (Caddy, nginx) that forwards a
+loopback `Host:` may send `X-Forwarded-Proto`; it is honored from a loopback peer for this
+check.
 
 The provider routes (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`, the
 passthrough) add operator credentials to what they forward, so every HTTP request goes
 through the same browser check in the security gate before routing: a request whose
-`Origin` is not a loopback page, an origin listed in `HEADROOM_WS_ORIGINS` /
+`Origin` is not the proxy's own origin, an origin listed in `HEADROOM_WS_ORIGINS` /
 `HEADROOM_CORS_ORIGINS`, or (for a non-loopback caller) the proxy's own address is
-refused with **403**. A cross-site subresource load, which carries no `Origin`, is
-refused by `Sec-Fetch-Site: cross-site` unless it is a top-level navigation. Requests
-with no `Origin` (SDKs, coding agents, curl) are unaffected.
+refused with **403**. A loopback peer — or the container host gateway — must also carry a
+loopback `Host:`, so a DNS-rebound page is refused even when its `Origin` matches that
+non-loopback `Host:`. A non-loopback caller's own-origin pass requires an IP-literal
+`Host:`; a remote dashboard addressed by hostname must list its origin in
+`HEADROOM_WS_ORIGINS` / `HEADROOM_CORS_ORIGINS`. A cross-site subresource load, which
+carries no `Origin`, is refused by `Sec-Fetch-Site: cross-site` unless it is a top-level
+navigation; a browser carrying a `Referer` or `Sec-Fetch-*` header under a `Host:` that is
+untrusted for its peer (non-loopback for a local peer, or non-IP-literal for a remote
+peer) is refused on every method, including GET, unless the request's own `Host:` origin is
+listed in `HEADROOM_WS_ORIGINS` / `HEADROOM_CORS_ORIGINS` or it is a cross-site/`none`
+top-level navigation. Requests with no browser provenance headers (SDKs, coding agents,
+curl) are unaffected. CORS allows no cross-origin reads by default; set
+`HEADROOM_CORS_ORIGINS` to let a page on another loopback port or host read responses.
 
 A reverse proxy on the same host that forwards a public hostname to `127.0.0.1` needs the
 page's origin (`https://name`) listed in `HEADROOM_WS_ORIGINS`: the proxy sees a loopback

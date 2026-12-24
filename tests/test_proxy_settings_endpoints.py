@@ -209,17 +209,34 @@ class TestSameOriginGuard:
         )
         assert resp.status_code == 403, resp.text
 
-    def test_loopback_origin_allowed(self, client, workspace):
+    def test_same_origin_allowed(self, client, workspace):
+        resp = client.post(
+            "/settings",
+            json={"values": {"target_ratio": 0.4}},
+            headers={"Origin": "http://127.0.0.1"},
+        )
+        assert resp.status_code == 200, resp.text
+
+    def test_other_loopback_port_origin_rejected(self, client, workspace):
         resp = client.post(
             "/settings",
             json={"values": {"target_ratio": 0.4}},
             headers={"Origin": "http://127.0.0.1:8787"},
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 403, resp.text
 
     def test_absent_origin_allowed(self, client, workspace):
         # No Origin header at all (CLI tools, curl, TestClient's default) must pass.
         resp = client.post("/settings", json={"values": {"target_ratio": 0.4}})
+        assert resp.status_code == 200, resp.text
+
+    def test_local_tls_save_with_unrelated_origin_allowlist(self, client, workspace, monkeypatch):
+        monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "https://other.example")
+        resp = client.post(
+            "/settings",
+            json={"values": {"target_ratio": 0.4}},
+            headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
+        )
         assert resp.status_code == 200, resp.text
 
 

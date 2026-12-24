@@ -1,5 +1,6 @@
 //! Configuration for the proxy: CLI flags + env vars.
 
+use crate::headers::TrustedGatewayCidrs;
 use crate::inbound_auth::ProxyToken;
 use clap::{Parser, ValueEnum};
 use headroom_core::rollout::{
@@ -333,6 +334,21 @@ pub struct CliArgs {
     /// Log level / filter (RUST_LOG-style). Default: info.
     #[arg(long, default_value = "info")]
     pub log_level: String,
+
+    /// Peer networks whose `X-Forwarded-Proto` is honored as the
+    /// browser-facing scheme (comma-separated IPv4/IPv6 CIDRs). Loopback
+    /// peers are always honored. Empty (default) trusts only loopback, so
+    /// an off-host TLS gateway needs its address here. Same env var and
+    /// parsing as the Python proxy.
+    ///
+    /// Source priority: CLI flag → `HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS`
+    /// env var → empty.
+    #[arg(
+        long = "trusted-gateway-cidrs",
+        env = "HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS",
+        default_value = ""
+    )]
+    pub trusted_gateway_cidrs: TrustedGatewayCidrs,
 
     /// The upstream is the Headroom Python proxy on this machine. Non-local
     /// callers are then relayed under `Host: headroom-remote.invalid` even
@@ -747,6 +763,8 @@ pub struct Config {
     pub rewrite_host: bool,
     /// Upstream is the Headroom Python proxy (`--python-upstream`).
     pub python_upstream: bool,
+    /// Peer networks whose `X-Forwarded-Proto` is trusted.
+    pub trusted_gateway_cidrs: TrustedGatewayCidrs,
     pub graceful_shutdown_timeout: Duration,
     /// Master switch for the LLM compression interceptor. When `false`,
     /// the proxy is pure streaming passthrough and never buffers a body.
@@ -868,6 +886,7 @@ impl Config {
             log_level: args.log_level,
             rewrite_host,
             python_upstream: args.python_upstream,
+            trusted_gateway_cidrs: args.trusted_gateway_cidrs,
             graceful_shutdown_timeout: args.graceful_shutdown_timeout,
             compression: args.compression,
             compression_max_body_bytes,
@@ -917,6 +936,7 @@ impl Config {
             log_level: "warn".into(),
             rewrite_host: true,
             python_upstream: false,
+            trusted_gateway_cidrs: TrustedGatewayCidrs::default(),
             graceful_shutdown_timeout: Duration::from_secs(5),
             compression: false,
             compression_max_body_bytes: 100 * 1024 * 1024,
@@ -1078,6 +1098,64 @@ mod rollout_input_tests {
             ])
             .enable_bedrock_native
         );
+    }
+
+    #[test]
+    fn trusted_gateway_cidrs_parse_from_cli_and_default_empty() {
+        let base = ["headroom-proxy", "--upstream", "http://127.0.0.1:9"];
+        let default_config = Config::from_cli(CliArgs::try_parse_from(base).unwrap());
+        assert!(default_config.trusted_gateway_cidrs.is_empty());
+
+        let configured = Config::from_cli(
+            CliArgs::try_parse_from([
+                "headroom-proxy",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--trusted-gateway-cidrs",
+                "10.0.0.0/8, fd00::/8",
+            ])
+            .unwrap(),
+        );
+        assert!(configured
+            .trusted_gateway_cidrs
+            .contains("10.1.2.3".parse().unwrap()));
+        assert!(configured
+            .trusted_gateway_cidrs
+            .contains("fd00::1".parse().unwrap()));
+        assert!(!configured
+            .trusted_gateway_cidrs
+            .contains("203.0.113.9".parse().unwrap()));
+
+        // Shared env accepts Python's dotted IPv4 netmasks and hostmasks.
+        let dotted = Config::from_cli(
+            CliArgs::try_parse_from([
+                "headroom-proxy",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--trusted-gateway-cidrs",
+                "192.0.2.5/255.255.255.0, 198.51.100.7/0.0.0.255",
+            ])
+            .unwrap(),
+        );
+        assert!(dotted
+            .trusted_gateway_cidrs
+            .contains("192.0.2.40".parse().unwrap()));
+        assert!(dotted
+            .trusted_gateway_cidrs
+            .contains("198.51.100.40".parse().unwrap()));
+        assert!(!dotted
+            .trusted_gateway_cidrs
+            .contains("192.0.3.40".parse().unwrap()));
+
+        let error = CliArgs::try_parse_from([
+            "headroom-proxy",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--trusted-gateway-cidrs",
+            "10.0.0.0/33",
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("10.0.0.0/33"));
     }
 
     #[test]

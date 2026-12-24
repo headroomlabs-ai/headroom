@@ -52,13 +52,30 @@ pub async fn ws_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    let non_local = req
+        .extensions()
+        .get::<crate::inbound_auth::NonLocalCaller>()
+        .is_some();
+    let forwarded_proto = crate::headers::forwarded_proto_for_peer(
+        req.headers(),
+        client_addr.ip(),
+        &state.config.trusted_gateway_cidrs,
+    );
+    // Local browser requests relayed to the Python proxy keep the authority
+    // the browser addressed so its same-origin WS check sees Origin == Host.
+    let browser_host = if !non_local && state.config.python_upstream {
+        req.headers().get(http::header::HOST).cloned()
+    } else {
+        None
+    };
+
     // PR-A5: same strip policy as the HTTP path — operators flip both
     // simultaneously via the single `Config::strip_internal_headers` knob.
     let strip_internal_ws = state.config.strip_internal_headers.is_enabled();
     let mut forward_headers = build_forward_request_headers(
         req.headers(),
         client_addr.ip(),
-        "http",
+        forwarded_proto,
         forwarded_host.as_deref(),
         &request_id,
         strip_internal_ws,
@@ -85,6 +102,7 @@ pub async fn ws_handler(
             client_ws,
             upstream_url,
             forward_headers,
+            browser_host,
             subprotocols,
             request_id,
             path,
@@ -121,6 +139,7 @@ async fn run_ws_pump(
     client_ws: WebSocket,
     upstream_url: url::Url,
     forward_headers: http::HeaderMap,
+    browser_host: Option<HeaderValue>,
     subprotocols: Option<String>,
     request_id: String,
     path: String,
@@ -150,6 +169,9 @@ async fn run_ws_pump(
                 continue;
             }
             h.append(name, value.clone());
+        }
+        if let Some(host) = browser_host {
+            h.insert(http::header::HOST, host);
         }
         if let Some(sp) = subprotocols {
             if let Ok(v) = HeaderValue::from_str(&sp) {

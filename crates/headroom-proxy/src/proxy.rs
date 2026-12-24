@@ -638,6 +638,20 @@ pub(crate) async fn forward_http(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    let non_local = req
+        .extensions()
+        .get::<crate::inbound_auth::NonLocalCaller>()
+        .is_some();
+    // A same-host TLS terminator connects over loopback and an off-host one
+    // from a configured trusted gateway CIDR; honor their X-Forwarded-Proto
+    // for the browser-facing scheme. Any other remote peer gets plaintext
+    // `http`, not a client-supplied header.
+    let forwarded_proto = crate::headers::forwarded_proto_for_peer(
+        req.headers(),
+        client_addr.ip(),
+        &state.config.trusted_gateway_cidrs,
+    );
+
     // Build the outgoing headers off the incoming ones, then optionally drop
     // Host (rewrite_host=true => let reqwest set its own Host for the upstream).
     // PR-A5 (P5-49): strip internal `x-headroom-*` from upstream-bound
@@ -651,7 +665,7 @@ pub(crate) async fn forward_http(
     let mut outgoing_headers = build_forward_request_headers(
         req.headers(),
         client_addr.ip(),
-        "http",
+        forwarded_proto,
         forwarded_host.as_deref(),
         &request_id,
         strip_internal,
@@ -675,7 +689,12 @@ pub(crate) async fn forward_http(
              internal x-headroom-* headers forwarded to upstream"
         );
     }
-    if !state.config.rewrite_host {
+    // A local browser request relayed to the Python proxy must keep the
+    // authority the browser addressed (the front port, not the backend port),
+    // or the Python same-origin gate sees Origin != Host. Local callers are
+    // loopback peer + loopback Host (or hostless HTTP/1.0), and the non-local
+    // override below still replaces any host it relays for a remote caller.
+    if !state.config.rewrite_host || (!non_local && state.config.python_upstream) {
         if let Some(h) = req.headers().get(http::header::HOST) {
             outgoing_headers.insert(http::header::HOST, h.clone());
         }
@@ -683,11 +702,7 @@ pub(crate) async fn forward_http(
     // The upstream (the Python proxy) sees this process as a loopback
     // peer; never also hand it a loopback Host for a caller that is not
     // local here, or its local-only routes would treat that caller as local.
-    if req
-        .extensions()
-        .get::<crate::inbound_auth::NonLocalCaller>()
-        .is_some()
-    {
+    if non_local {
         if let Some(host) = crate::inbound_auth::host_override_for_non_local(
             outgoing_headers.get(http::header::HOST),
             &state.config.upstream,
