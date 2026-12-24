@@ -207,6 +207,20 @@ class CompressorRegistry:
         """Return the descriptors of all registered compressors, sorted by name."""
         return [self._compressors[n].descriptor for n in sorted(self._compressors)]
 
+    @staticmethod
+    def available_names() -> list[str]:
+        """Names registered in ``headroom.compressor``, from metadata only.
+
+        Never calls ``entry.load()``, so no third-party module is imported;
+        used by selection diagnostics to list the available entry points.
+        """
+        try:
+            entries = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
+        except Exception as exc:  # noqa: BLE001 - importlib metadata varies by runtime
+            log.debug("compressor registry: entry-point enumeration failed: %s", exc)
+            return []
+        return sorted(entry.name for entry in entries)
+
     def discover(
         self,
         names: Iterable[str] | None = None,
@@ -233,8 +247,9 @@ class CompressorRegistry:
         A selected name that matches neither a registered compressor nor any
         installed entry-point name is logged with a migration diagnostic listing
         the available ``headroom.compressor`` entry-point names — third-party
-        compressors are selected by their entry-point name, not their descriptor
-        name, because descriptor names are only known after loading.
+        compressors are selected by their entry-point name (CLI:
+        ``entrypoint:<entry-point-name>``), not their descriptor name, because
+        descriptor names are only known after loading.
 
         Args:
             names: Selected entry-point names, or ``"*"`` for all.
@@ -260,7 +275,8 @@ class CompressorRegistry:
                 log.warning(
                     "compressor selection %s matches no registered compressor and no %s "
                     "entry point; third-party compressors are selected by their %s "
-                    "entry-point name (available entry points: %s).",
+                    "entry-point name (CLI: entrypoint:<entry-point-name>; available "
+                    "entry points: %s).",
                     ", ".join(unmatched),
                     ENTRY_POINT_GROUP,
                     ENTRY_POINT_GROUP,

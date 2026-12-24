@@ -683,7 +683,9 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
         "Repeat the flag or pass a comma-separated list; recognized names are "
         "smart_crusher, kompress, code_aware, search, log, tabular, config, "
         "html, image. Unselected built-ins are disabled; '*' selects all. "
-        "Omit to keep every compressor enabled (default). "
+        "Third-party compressors are selected by their headroom.compressor "
+        "entry-point name as 'entrypoint:<entry-point-name>' (bare external "
+        "names are not loaded). Omit to keep every compressor enabled (default). "
         "Env: HEADROOM_COMPRESSORS."
     ),
 )

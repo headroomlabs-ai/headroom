@@ -1160,12 +1160,20 @@ def _provider_httpx_client_options(
     return config.http2 and not config.http_proxy, client_kwargs
 
 
+#: Opt-in prefix for selecting a third-party ``headroom.compressor`` entry point
+#: in ``--compressor`` / ``HEADROOM_COMPRESSORS``. Bare non-built-in names are
+#: legacy descriptor-name selections: they are rejected with a migration warning
+#: because a descriptor name is only known after loading and could otherwise
+#: load a different plugin whose entry-point name collides.
+EXTERNAL_COMPRESSOR_PREFIX = "entrypoint:"
+
 # Recognized built-in compressor names → the `ContentRouterConfig` `enable_*`
-# flag that gates each one. This is the whole selection surface: a `--compressor`
-# selection is mapped onto these existing flags with ZERO new dispatch logic, so
-# the router's if/elif built-in dispatch stays byte-identical. Names outside this
-# map (e.g. a third-party `headroom.compressor` entry point) are intentionally
-# ignored here — they belong to the registry, not the built-in enable_* seam.
+# flag that gates each one. This is the whole built-in selection surface: a
+# `--compressor` token for a name in this map is mapped onto these existing flags
+# with ZERO new dispatch logic, so the router's if/elif built-in dispatch stays
+# byte-identical. Third-party `headroom.compressor` entry points are opted into
+# explicitly as `entrypoint:<entry-point-name>` (see
+# `_external_compressor_selection`); they belong to the registry, not this seam.
 BUILTIN_COMPRESSOR_FLAGS: dict[str, str] = {
     "smart_crusher": "enable_smart_crusher",
     "kompress": "enable_kompress",
@@ -1189,10 +1197,12 @@ def _apply_compressor_selection(
     keeps its dataclass default, so behavior is byte-identical to today. When a
     selection is given, each recognized built-in in :data:`BUILTIN_COMPRESSOR_FLAGS`
     is enabled iff it (or the wildcard ``"*"``) was selected, and disabled
-    otherwise. Unrecognized names select no flag (reserved for the compressor
-    registry) but are surfaced with a warning, because a typo'd selection is
-    otherwise indistinguishable from "compress nothing" (#2384). This maps a
-    selection onto the existing flags without adding any dispatch logic.
+    otherwise. ``entrypoint:<name>`` tokens select third-party compressors and
+    are ignored here (see :func:`_external_compressor_selection`); bare names
+    outside the built-in map are legacy/typo'd and surfaced with a warning,
+    because they are otherwise indistinguishable from "compress nothing"
+    (#2384). This maps a selection onto the existing flags without adding any
+    dispatch logic.
     """
     if compressors is None:
         return
@@ -1200,51 +1210,86 @@ def _apply_compressor_selection(
     if not selected:
         return
     select_all = "*" in selected
-    unmatched = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS) - {"*"})
+    builtin_names = set(BUILTIN_COMPRESSOR_FLAGS)
+    prefixed = {name for name in selected if name.startswith(EXTERNAL_COMPRESSOR_PREFIX)}
+    builtin_selected = selected & builtin_names
+    unmatched = sorted(selected - builtin_names - {"*"} - prefixed)
     if unmatched:
-        if select_all or selected & set(BUILTIN_COMPRESSOR_FLAGS):
+        if select_all or builtin_selected:
             logger.warning(
-                "compressor selection: %s match no built-in compressor "
-                "(assumed registry names); built-ins: %s",
+                "compressor selection: %s match no built-in compressor; "
+                "third-party compressors are selected as %s<entry-point-name>; "
+                "built-ins: %s",
                 ", ".join(unmatched),
+                EXTERNAL_COMPRESSOR_PREFIX,
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
             )
         else:
             logger.warning(
                 "compressor selection %s matches no built-in compressor — every "
                 "built-in compressor is now disabled. If this is a typo, valid "
-                "names are: %s (or '*' for all).",
+                "names are: %s (or '*' for all). Third-party compressors are "
+                "selected as %s<entry-point-name>.",
                 ", ".join(unmatched),
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
+                EXTERNAL_COMPRESSOR_PREFIX,
             )
     for name, flag in BUILTIN_COMPRESSOR_FLAGS.items():
         setattr(router_config, flag, select_all or name in selected)
 
 
 def _external_compressor_selection(compressors: set[str] | None) -> list[str] | None:
-    """Return the selected EXTERNAL (non-built-in) compressor names, or ``None``.
+    """Return selected EXTERNAL compressor entry-point names, or ``None``.
 
-    The built-in selection (:func:`_apply_compressor_selection`) consumes only
-    the names in :data:`BUILTIN_COMPRESSOR_FLAGS`; every OTHER selected name is a
-    third-party ``headroom.compressor`` entry point. This threads those to the
-    router (via ``ContentRouterConfig.active_external_compressors``) so it can
-    route matching blocks through them.
+    Third-party ``headroom.compressor`` entry points are opted in explicitly as
+    ``entrypoint:<entry-point-name>``. Bare names that are not recognized
+    built-ins are legacy descriptor-name selections: they are rejected with a
+    migration warning listing the available entry points and never passed to
+    discovery, because a descriptor name is only known after loading and could
+    otherwise load an unrelated plugin whose entry-point name collides. The
+    returned names are raw entry-point names for
+    ``ContentRouterConfig.active_external_compressors``.
 
     Returns ``None`` — the router's external-dispatch branch stays inert, so the
-    request path is byte-identical to today — when the selection is empty or
-    contains only recognized built-in names. ``"*"`` is preserved so the router
-    activates every discovered external compressor (mirroring the wildcard's
-    "select everything" meaning on the built-in side).
+    request path is byte-identical to today — when no external entry point is
+    selected. ``"*"`` is preserved so the router activates every discovered
+    external compressor (mirroring the wildcard's "select everything" meaning on
+    the built-in side).
     """
     if not compressors:
         return None
     selected = {name.strip() for name in compressors if name.strip()}
     if not selected:
         return None
+    external: set[str] = set()
+    rejected: set[str] = set()
+    for token in selected:
+        if token == "*":
+            continue
+        if token.startswith(EXTERNAL_COMPRESSOR_PREFIX):
+            entry_name = token[len(EXTERNAL_COMPRESSOR_PREFIX) :].strip()
+            if entry_name:
+                external.add(entry_name)
+            else:
+                rejected.add(token)
+        elif token not in BUILTIN_COMPRESSOR_FLAGS:
+            rejected.add(token)
+    if rejected:
+        from headroom.transforms.compressor_registry import CompressorRegistry
+
+        available = CompressorRegistry.available_names()
+        logger.warning(
+            "compressor selection %s is not a built-in compressor name and is "
+            "ignored (legacy bare descriptor names are not loaded); third-party "
+            "compressors must be selected as %s<entry-point-name> "
+            "(available entry points: %s).",
+            ", ".join(sorted(rejected)),
+            EXTERNAL_COMPRESSOR_PREFIX,
+            ", ".join(available) or "<none>",
+        )
     if "*" in selected:
         return ["*"]
-    external = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS))
-    return external or None
+    return sorted(external) or None
 
 
 class HeadroomProxy(
@@ -1371,10 +1416,12 @@ class HeadroomProxy(
         # budget for in a SQLite file instead of compressing them again
         # (headroom.cache.result_store; off in stateless mode).
         router_config.result_cache_disk = True
-        # External (non-built-in) `headroom.compressor` selections are ignored by
-        # `_apply_compressor_selection` (they have no enable_* flag). Thread them
-        # to the router here so it can route matching blocks through them; None
-        # (no external selected) keeps the external-dispatch branch inert.
+        # External (non-built-in) `headroom.compressor` entry points are opted
+        # into with `entrypoint:<entry-point-name>` and ignored by
+        # `_apply_compressor_selection` (they have no enable_* flag). Thread
+        # those entry-point names to the router here so it can route matching
+        # blocks through them; None (no external selected) keeps the
+        # external-dispatch branch inert.
         router_config.active_external_compressors = _external_compressor_selection(
             config.compressors
         )

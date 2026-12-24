@@ -3238,16 +3238,19 @@ class ContentRouterConfig:
     # Tool exclusion (Read/Glob/...) and reversibility gates still apply.
     force_kompress_all: bool = False
 
-    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` names to
-    # route real traffic through. `None`/empty (the default) means the external-
-    # dispatch branch in `_apply_strategy_to_content` is inert and the request
-    # path is byte-identical to today. Built-in names are NOT put here — they are
-    # selected via the `enable_*` flags above (see the proxy's
-    # `_apply_compressor_selection`). `"*"` activates every discovered external
-    # compressor. The router resolves these names against `compressor_registry`
-    # and, when a block's detected content type matches an active external
-    # compressor's declared `content_types`, runs it via the registry contract
-    # instead of the built-in if/elif — fail-open back to the built-in path.
+    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` entry
+    # points to route real traffic through. Values are raw entry-point names:
+    # the proxy's `--compressor entrypoint:<entry-point-name>` syntax is parsed
+    # into these by `_external_compressor_selection`. `None`/empty (the default)
+    # means the external-dispatch branch in `_apply_strategy_to_content` is
+    # inert and the request path is byte-identical to today. Built-in names are
+    # NOT put here — they are selected via the `enable_*` flags above (see the
+    # proxy's `_apply_compressor_selection`). `"*"` activates every discovered
+    # external compressor. The router resolves these names against
+    # `compressor_registry` and, when a block's detected content type matches an
+    # active external compressor's declared `content_types`, runs it via the
+    # registry contract instead of the built-in if/elif — fail-open back to the
+    # built-in path.
     active_external_compressors: list[str] | None = None
 
     # No-CCR lossless mode. When True the router compresses LOG/SEARCH/DIFF
@@ -3673,10 +3676,11 @@ class ContentRouter(Transform):
         # Resolve the opt-in EXTERNAL compressor selection ONCE — the registry
         # and `config.active_external_compressors` are both fixed after
         # construction. Empty unless the operator selected a non-built-in
-        # compressor (via `--compressor`), so the external-dispatch branch in
-        # `_apply_strategy_to_content` is a single cheap guard and the default
-        # request path stays byte-identical. Built-in registry entries are
-        # filtered out here so they are only ever dispatched by the if/elif.
+        # compressor (via `--compressor entrypoint:<entry-point-name>`), so the
+        # external-dispatch branch in `_apply_strategy_to_content` is a single
+        # cheap guard and the default request path stays byte-identical.
+        # Built-in registry entries are filtered out here so they are only ever
+        # dispatched by the if/elif.
         self._active_external_compressors: list[Any] = self._resolve_active_external_compressors()
 
         # Lazy-loaded compressors

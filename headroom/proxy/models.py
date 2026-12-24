@@ -395,10 +395,11 @@ class ProxyConfig:
     # identical to today. When a set is given, only the named recognized
     # built-ins {smart_crusher, kompress, code_aware, search, log, tabular,
     # config, html, image} stay enabled and the rest are disabled at the
-    # ContentRouterConfig `enable_*` seam; `"*"` enables all. Names that are
-    # not recognized built-ins are ignored here (reserved for the
-    # `headroom.compressor` registry). CLI: --compressor <name1,name2>
-    # (repeatable); env: HEADROOM_COMPRESSORS.
+    # ContentRouterConfig `enable_*` seam; `"*"` enables all. Third-party
+    # `headroom.compressor` entry points are opted in explicitly as
+    # `entrypoint:<entry-point-name>`; bare names that are not recognized
+    # built-ins are rejected with a migration warning and never loaded. CLI:
+    # --compressor <name1,name2> (repeatable); env: HEADROOM_COMPRESSORS.
     compressors: set[str] | None = None
 
     # Timeouts

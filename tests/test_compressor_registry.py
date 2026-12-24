@@ -408,7 +408,27 @@ def test_discover_warns_when_selected_name_is_descriptor_not_entry_point(
     assert loads == []
     assert "compressor selection plugin_descriptor" in caplog.text
     assert "selected by their headroom.compressor entry-point name" in caplog.text
+    assert "entrypoint:<entry-point-name>" in caplog.text
     assert "available entry points: plugin_alias" in caplog.text
+
+
+def test_available_names_reads_metadata_without_loading(monkeypatch) -> None:
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [
+                FakeEntryPoint("zeta", AssertionError("must not load"), loads),
+                FakeEntryPoint("alpha", AssertionError("must not load"), loads),
+            ]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    assert CompressorRegistry.available_names() == ["alpha", "zeta"]
+    assert loads == []
 
 
 def test_select_warning_lists_entry_point_aliases_as_available(monkeypatch, caplog) -> None:
