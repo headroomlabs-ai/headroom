@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...fileperms import connect_private_sqlite
-from ..models import Memory, ScopeLevel, normalize_entity_refs
+from ..models import Memory, MemoryVersionConflictError, ScopeLevel, normalize_entity_refs
 from ..ports import MemoryFilter
 
 if TYPE_CHECKING:
@@ -676,37 +676,34 @@ class SQLiteMemoryStore:
             The saved new memory with lineage fields populated.
 
         Raises:
-            ValueError: If the old memory is not found.
+            ValueError: If the old memory is missing.
+            MemoryVersionConflictError: If the old memory already has a successor.
         """
         if supersede_time is None:
             supersede_time = datetime.now(timezone.utc).replace(tzinfo=None)
 
-        # Get the old memory
-        old_memory = await self.get(old_memory_id)
-        if old_memory is None:
-            raise ValueError(f"Memory with ID {old_memory_id} not found")
-
-        # Update old memory's valid_until and superseded_by
-        old_memory.valid_until = supersede_time
-        old_memory.superseded_by = new_memory.id
-
-        # Set up new memory's lineage
-        new_memory.supersedes = old_memory_id
-        new_memory.valid_from = supersede_time
-
         # Save both in a transaction
         with self._get_conn() as conn:
-            # Update old memory
-            conn.execute(
+            # Claim the lineage edge in the same transaction as the new row.
+            # Another edit may have superseded this ID while embedding ran.
+            updated = conn.execute(
                 """
                 UPDATE memories
                 SET valid_until = ?, superseded_by = ?
-                WHERE id = ?
+                WHERE id = ? AND superseded_by IS NULL
                 """,
                 (supersede_time.isoformat(), new_memory.id, old_memory_id),
             )
+            if updated.rowcount == 0:
+                exists = conn.execute("SELECT 1 FROM memories WHERE id = ?", (old_memory_id,))
+                if exists.fetchone() is None:
+                    raise ValueError(f"Memory with ID {old_memory_id} not found")
+                raise MemoryVersionConflictError(
+                    f"Memory {old_memory_id} is already superseded; use its latest version"
+                )
 
-            # Insert new memory
+            new_memory.supersedes = old_memory_id
+            new_memory.valid_from = supersede_time
             row = self._memory_to_row(new_memory)
             conn.execute(
                 """

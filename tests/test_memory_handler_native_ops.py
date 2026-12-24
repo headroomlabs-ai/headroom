@@ -832,6 +832,17 @@ async def test_overlapping_native_rename_keeps_its_selected_backend(
 
 
 @pytest.mark.asyncio
+async def test_update_propagates_unrelated_value_error(handler: MemoryHandler) -> None:
+    class InvalidUpdate(FakeBackend):
+        async def update_memory(self, **kwargs: object) -> None:
+            raise ValueError("invalid update")
+
+    handler._backend = InvalidUpdate()
+    with pytest.raises(ValueError, match="invalid update"):
+        await handler._execute_update({"memory_id": "m1", "new_content": "edited"}, "u1")
+
+
+@pytest.mark.asyncio
 async def test_execute_search_update_delete_and_handler_status(
     handler: MemoryHandler, monkeypatch: pytest.MonkeyPatch
 ) -> None:
