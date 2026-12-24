@@ -506,9 +506,9 @@ class OpenAIProvider(Provider):
                     logger.warning(
                         "tiktoken unavailable for %s (%s); using estimation.", model, exc
                     )
-                    from ..tokenizers.estimator import EstimatingTokenCounter
+                    from ..tokenizers.estimator import FallbackTokenCounter
 
-                    self._token_counters[model] = EstimatingTokenCounter()
+                    self._token_counters[model] = FallbackTokenCounter()
         return self._token_counters[model]
 
     def get_context_limit(self, model: str) -> int:
