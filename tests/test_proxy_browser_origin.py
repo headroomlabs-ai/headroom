@@ -440,8 +440,20 @@ def test_a_caller_local_to_a_container_front_is_accepted_by_its_proof(
     assert len(transport.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("announced", "token"),
+    [
+        ("authorization,content-type", {"Authorization": "Bearer proxy-token"}),
+        # The dedicated header leaves Authorization to the provider's credential.
+        (
+            "authorization,content-type,x-headroom-proxy-token",
+            {"Authorization": "Bearer provider-key", "X-Headroom-Proxy-Token": "proxy-token"},
+        ),
+    ],
+    ids=["bearer", "dedicated-header"],
+)
 def test_an_allowed_pages_preflight_passes_the_token_gate_but_its_post_does_not(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, announced: str, token: dict[str, str]
 ) -> None:
     # A same-host reverse proxy keeps the public Host; the browser announces
     # the token header in a preflight, which can never carry it.
@@ -452,14 +464,17 @@ def test_an_allowed_pages_preflight_passes_the_token_gate_but_its_post_does_not(
     preflight = {
         "Origin": page,
         "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "authorization,content-type",
+        "Access-Control-Request-Headers": announced,
     }
     body = _ROUTES["/v1/messages"]
 
     allowed = client.options("/v1/messages", headers=preflight)
     foreign = client.options("/v1/messages", headers={**preflight, "Origin": FOREIGN_ORIGIN})
     plain_options = client.options("/v1/messages", headers={"Origin": page})
-    unauthenticated = client.post("/v1/messages", json=body, headers={"Origin": page})
+    without_token = {k: v for k, v in token.items() if "proxy-token" not in v}
+    unauthenticated = client.post(
+        "/v1/messages", json=body, headers={"Origin": page, **without_token}
+    )
 
     assert allowed.status_code == 200, allowed.text
     assert allowed.headers["access-control-allow-origin"] == page
@@ -471,10 +486,11 @@ def test_an_allowed_pages_preflight_passes_the_token_gate_but_its_post_does_not(
     authenticated = client.post(
         "/v1/messages",
         json=body,
-        headers={"Origin": page, "Authorization": "Bearer proxy-token"},
+        headers={"Origin": page, **token},
     )
     assert authenticated.status_code == 200, authenticated.text
-    assert len(transport.requests) == 1
+    (sent,) = transport.requests
+    assert "proxy-token" not in str(sent.headers.raw)
 
 
 def test_front_relay_proof_matches_the_rust_front() -> None:

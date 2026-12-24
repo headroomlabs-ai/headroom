@@ -4984,7 +4984,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         allow_origin_regex=_cors_allow_origin_regex,
         allow_credentials=False,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "Authorization"],
+        allow_headers=["Content-Type", "Authorization", "X-Headroom-Proxy-Token"],
     )
 
     # X-Headroom-Stack: SDK adapters (TS openai/anthropic/etc.) tag their
