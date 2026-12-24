@@ -121,9 +121,14 @@ async def create_memory_system(
     from headroom.memory.adapters.hnsw import HNSWVectorIndex
 
     if isinstance(vector_index, HNSWVectorIndex):
-        await vector_index.index_batch(
-            await store.query(MemoryFilter(limit=config.hnsw_max_entries))
-        )
+        # Newest first. The limit counts vectors, so memories the index cannot hold
+        # must not use it up.
+        fitting = [
+            memory
+            for memory in await store.query(MemoryFilter())
+            if memory.embedding is not None and len(memory.embedding) == config.vector_dimension
+        ]
+        await vector_index.index_batch(fitting[: config.hnsw_max_entries])
 
     # Create text index
     text_index = _create_text_index(config)

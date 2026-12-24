@@ -421,8 +421,10 @@ class TestCreateMemorySystem:
             hnsw_max_entries=max_entries,
         )
         store = _create_store(config)
-        for day, content in enumerate(["old", "new"], start=1):
-            embedding = np.full(4, day, dtype=np.float32)
+        query = np.ones(4, dtype=np.float32)
+        # The newest two cannot be indexed and must not count towards the limit.
+        saved = {"old": query, "new": query, "text only": None, "other size": np.ones(8)}
+        for day, (content, embedding) in enumerate(saved.items(), start=1):
             created = datetime(2026, 1, day)
             await store.save(
                 Memory(content=content, user_id="u", embedding=embedding, created_at=created)
@@ -430,7 +432,7 @@ class TestCreateMemorySystem:
 
         _store, vector, *_rest = await create_memory_system(config)
 
-        found = await vector.search(VectorFilter(query_vector=embedding, top_k=5, user_id="u"))
+        found = await vector.search(VectorFilter(query_vector=query, top_k=5, user_id="u"))
         assert {result.memory.content for result in found} == expected
 
     @pytest.mark.asyncio
