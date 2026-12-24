@@ -4,9 +4,9 @@ Detects how Headroom was installed and runs the matching upgrade command, or
 refuses with clear guidance when in-tool self-update isn't appropriate (git
 checkout, editable install, Docker image, system package manager).
 
-The upgrade always runs through ``sys.executable -m pip`` for the pip path so
-it can never touch a different interpreter than the one actually running
-Headroom.
+The upgrade always runs through ``sys.executable -P -m pip`` for the pip path
+so it can never touch a different interpreter than the one actually running
+Headroom, and the working directory is never on ``sys.path``.
 """
 
 from __future__ import annotations
@@ -18,11 +18,13 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import click
 
+from headroom._subprocess import python_child_env
 from headroom._subprocess import run as _subprocess_run
+from headroom.binaries import which_outside_cwd
 from headroom.update_check import (
     PACKAGE_NAME,
     fetch_latest_version,
@@ -142,7 +144,26 @@ def _build_windows_handoff_argv(argv: list[str]) -> list[str]:
         "import subprocess,sys,time; time.sleep(1); "
         "raise SystemExit(subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode)"
     )
-    return [sys.executable, "-c", helper, *argv[1:]]
+    return [sys.executable, "-P", "-c", helper, *argv[1:]]
+
+
+def _resolve_command_argv(argv: list[str]) -> list[str]:
+    """Make a bare ``argv[0]`` absolute outside the cwd; refuse a relative hit."""
+    if not argv:
+        return argv
+    first = argv[0]
+    if os.path.isabs(first) or PureWindowsPath(first).is_absolute():
+        return argv
+    if first == sys.executable and ("/" in first or "\\" in first):
+        return [os.path.abspath(first), *argv[1:]]
+    if "/" in first or "\\" in first:
+        if os.path.exists(first):
+            return [os.path.abspath(first), *argv[1:]]
+        raise FileNotFoundError(first)
+    found = which_outside_cwd(first)
+    if found is None:
+        raise FileNotFoundError(first)
+    return [str(found), *argv[1:]]
 
 
 def _is_externally_managed() -> bool:
@@ -213,13 +234,19 @@ def _restore_backup(pyd_path: Path, backup_path: Path) -> None:
 
 
 def _test_core_integrity() -> bool:
-    """Test if headroom._core can be imported successfully."""
+    """Test if headroom._core can be imported successfully.
+
+    ``-P`` and the filtered env keep the working directory and ``PYTHONPATH``
+    off ``sys.path``, so a repo-planted ``headroom/_core.py`` cannot stand in
+    for the installed extension module.
+    """
     try:
         result = _subprocess_run(
-            [sys.executable, "-c", "from headroom._core import hello"],
+            [sys.executable, "-P", "-c", "from headroom._core import hello"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=python_child_env(strict_pythonpath=True),
         )
         return result.returncode == 0
     except Exception:
@@ -242,14 +269,13 @@ def _installed_version_after_upgrade() -> str | None:
     Returns None when the version cannot be read.
     """
     probe = f"from importlib.metadata import version; print(version({PACKAGE_NAME!r}))"
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     try:
         result = _subprocess_run(
             [sys.executable, "-P", "-c", probe],
             capture_output=True,
             text=True,
             timeout=30,
-            env=env,
+            env=python_child_env(strict_pythonpath=True),
         )
     except Exception:
         return None
@@ -291,7 +317,7 @@ def safe_update(argv: list[str]) -> int:
                     raise click.ClickException(f"Could not back up {core_pyd}: {e}") from None
 
         # Executing the update
-        result = subprocess.run(argv)  # noqa: S603
+        result = subprocess.run(argv, env=python_child_env(strict_pythonpath=True))  # noqa: S603
 
         if result.returncode != 0:
             # Upgrade failed: restore backup if available
@@ -364,11 +390,11 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
       3. explicit HEADROOM_IN_DOCKER → refuse (official image opt-out)
       4. pipx                    → `pipx upgrade`
       5. uv tool                 → `uv tool upgrade`
-      6. venv / virtualenv / conda → `sys.executable -m pip install -U`
-      7. user-site (`pip --user`)  → `sys.executable -m pip install -U --user`
+      6. venv / virtualenv / conda → `sys.executable -P -m pip install -U`
+      7. user-site (`pip --user`)  → `sys.executable -P -m pip install -U --user`
       8. bare /.dockerenv (system interpreter) → refuse (pull a new image)
       9. externally-managed system Python (PEP 668) → refuse with guidance
-     10. writable global Python  → `sys.executable -m pip install -U` (last resort)
+     10. writable global Python  → `sys.executable -P -m pip install -U` (last resort)
     """
     if _is_source_checkout():
         return InstallMethod(
@@ -433,7 +459,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
         return InstallMethod(
             kind="pip",
             can_self_update=True,
-            argv=[sys.executable, "-m", "pip", "install", "-U", _spec(extras)],
+            argv=[sys.executable, "-P", "-m", "pip", "install", "-U", _spec(extras)],
         )
 
     location = _package_location()
@@ -441,7 +467,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
         return InstallMethod(
             kind="pip-user",
             can_self_update=True,
-            argv=[sys.executable, "-m", "pip", "install", "-U", "--user", _spec(extras)],
+            argv=[sys.executable, "-P", "-m", "pip", "install", "-U", "--user", _spec(extras)],
         )
 
     # Bare /.dockerenv with no venv / pipx / uv / user-site owner: the install
@@ -469,7 +495,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
     return InstallMethod(
         kind="pip",
         can_self_update=True,
-        argv=[sys.executable, "-m", "pip", "install", "-U", _spec(extras)],
+        argv=[sys.executable, "-P", "-m", "pip", "install", "-U", _spec(extras)],
     )
 
 
@@ -530,10 +556,18 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         return
 
     click.echo(f"Running: {cmd_str}")
+    try:
+        run_argv = _resolve_command_argv(method.argv)
+    except FileNotFoundError:
+        raise click.ClickException(
+            f"`{method.argv[0]}` was not found on PATH. Install it or upgrade manually: {cmd_str}"
+        ) from None
     if _windows_pip_update_needs_handoff(method):
-        handoff_argv = _build_windows_handoff_argv(method.argv)
+        handoff_argv = _build_windows_handoff_argv(run_argv)
         try:
-            subprocess.Popen(handoff_argv)  # noqa: S603 - fixed allowlist plus helper argv
+            subprocess.Popen(  # noqa: S603 - fixed allowlist plus helper argv
+                handoff_argv, env=python_child_env(strict_pythonpath=True)
+            )
         except FileNotFoundError:
             raise click.ClickException(
                 f"`{handoff_argv[0]}` was not found on PATH. Upgrade manually: {cmd_str}"
@@ -543,7 +577,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         return
 
     try:
-        returncode = safe_update(method.argv)
+        returncode = safe_update(run_argv)
     except FileNotFoundError:
         raise click.ClickException(
             f"`{method.argv[0]}` was not found on PATH. Install it or upgrade manually: {cmd_str}"

@@ -45,6 +45,29 @@ def _install_spec(monkeypatch: pytest.MonkeyPatch) -> ServerSpec:
     return build_headroom_spec()
 
 
+def test_default_claude_lookup_skips_cwd_and_relative_path(monkeypatch, tmp_path: Path) -> None:
+    import sys
+
+    if sys.platform.startswith("win"):
+        pytest.skip("POSIX execute bit")
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "claude"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "claude"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+
+    registrar = ClaudeRegistrar(home_dir=tmp_path / "home")
+
+    assert registrar._claude_cli == str(real)
+
+
 # ----------------------------------------------------------------------
 # detect()
 # ----------------------------------------------------------------------

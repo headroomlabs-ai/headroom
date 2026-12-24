@@ -9,6 +9,8 @@ no proxy starts and no Droid binary runs.
 from __future__ import annotations
 
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import click
@@ -20,6 +22,7 @@ from headroom.cli.main import main
 
 FACTORY = "https://api.factory.ai"
 OTHER_FACTORY = "https://eu.factory.example"
+_DROID_BIN = str(Path(sys.executable).parent / "droid")
 
 
 @pytest.fixture(autouse=True)
@@ -58,13 +61,13 @@ def _invoke(args: list[str], env: dict[str, str] | None = None):
 
 def test_launch_env_points_droid_at_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "/usr/bin/droid")
+    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: _DROID_BIN)
     monkeypatch.setattr(wrap_cli, "_launch_tool", lambda **kw: captured.update(kw))
 
     result = _invoke(["--port", "8787", "--", "exec", "hi"])
 
     assert result.exit_code == 0, result.output
-    assert captured["binary"] == "/usr/bin/droid"
+    assert captured["binary"] == _DROID_BIN
     assert captured["args"] == ("exec", "hi")
     assert captured["env"]["FACTORY_API_BASE_URL"] == "http://127.0.0.1:8787"
     assert captured["factory_api_url"] == FACTORY
@@ -85,7 +88,7 @@ def test_fallback_port_rewrites_child_env(monkeypatch: pytest.MonkeyPatch) -> No
         captured["env"] = env
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "/usr/bin/droid")
+    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: _DROID_BIN)
     monkeypatch.setattr(wrap_cli, "_ensure_proxy", _ensure)
     monkeypatch.setattr(wrap_cli, "_push_runtime_env", lambda *a, **kw: None)
     monkeypatch.setattr(wrap_cli.subprocess, "run", _run)
@@ -131,7 +134,7 @@ def test_upstream_precedence(args: list[str], env: dict[str, str], expected: str
 def test_rejected_upstreams_never_launch(
     monkeypatch: pytest.MonkeyPatch, args: list[str], env: dict[str, str]
 ) -> None:
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "/usr/bin/droid")
+    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: _DROID_BIN)
     monkeypatch.setattr(wrap_cli, "_launch_tool", _boom("must not launch"))
     monkeypatch.setattr(wrap_cli, "_ensure_proxy", _boom("must not start a proxy"))
 
@@ -297,7 +300,7 @@ def test_no_proxy_refuses_unverified_listener(monkeypatch: pytest.MonkeyPatch, c
 @pytest.mark.parametrize("case", sorted(_NO_PROXY_REFUSALS))
 def test_no_proxy_refusal_never_launches_droid(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     listening, payload = _NO_PROXY_REFUSALS[case]
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "/usr/bin/droid")
+    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: _DROID_BIN)
     monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: listening)
     monkeypatch.setattr(wrap_cli, "_query_proxy_health", lambda port: payload)
     monkeypatch.setattr(wrap_cli, "_query_proxy_config", lambda port: None)
@@ -316,7 +319,7 @@ def test_no_proxy_matching_factory_launches(monkeypatch: pytest.MonkeyPatch) -> 
         captured["env"] = env
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "/usr/bin/droid")
+    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: _DROID_BIN)
     monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: True)
     monkeypatch.setattr(
         wrap_cli, "_query_proxy_health", lambda port: _health({"factory_api_url": FACTORY})

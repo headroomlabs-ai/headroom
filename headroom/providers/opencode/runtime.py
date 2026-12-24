@@ -187,10 +187,12 @@ def build_opencode_config_content(
         }
     }
     if include_mcp:
+        from headroom.install.runtime import resolve_headroom_command
+
         proxy_url = f"http://127.0.0.1:{port}"
         mcp_entry: dict[str, object] = {
             "type": "local",
-            "command": ["headroom", "mcp", "serve"],
+            "command": [*resolve_headroom_command(), "mcp", "serve"],
             "enabled": True,
         }
         if proxy_url != DEFAULT_PROXY_URL:

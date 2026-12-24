@@ -12,6 +12,7 @@ import ssl
 import sys
 import tarfile
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -230,6 +231,111 @@ def test_status_does_not_report_a_cwd_tool_as_on_path(monkeypatch, tmp_path):
     assert row["path"] is None
 
 
+def test_which_accepts_explicit_absolute_path_inside_project_venv(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    venv_bin = project / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    tool = venv_bin / "aider"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(venv_bin))
+
+    found = binaries.which_outside_cwd("aider")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_which_accepts_explicit_absolute_path_from_root_cwd(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "system-bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "headroom-tool"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(Path("/"))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    found = binaries.which_outside_cwd("headroom-tool")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_which_rejects_absolute_path_entry_equal_to_cwd(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = project / "difft"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(project))
+
+    assert binaries.which_outside_cwd("difft") is None
+
+
+def test_which_skips_relative_path_entry_inside_cwd(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    bindir = project / "bin"
+    bindir.mkdir(parents=True)
+    tool = bindir / "difft"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", "bin")
+
+    assert binaries.which_outside_cwd("difft") is None
+
+
+def test_which_resolves_safe_relative_path_entry_outside_cwd(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    bindir = tmp_path / "tools"
+    bindir.mkdir()
+    tool = bindir / "difft"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.path.join("..", "tools"))
+
+    found = binaries.which_outside_cwd("difft")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_which_uses_defpath_when_path_unset_after_cwd_hit(monkeypatch, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "difft"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.setattr(binaries.os, "defpath", str(bindir))
+    monkeypatch.setattr(binaries.shutil, "which", lambda name: "./difft")
+
+    found = binaries.which_outside_cwd("difft")
+    assert found is not None
+    assert found.samefile(tool)
+
+
+def test_in_cwd_falls_back_to_path_comparison_on_samefile_error(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    (project / "bin").mkdir(parents=True)
+    inside = project / "bin" / "tool"
+    inside.write_text("")
+    other = tmp_path / "other"
+    other.mkdir()
+    outside = other / "tool"
+    outside.write_text("")
+    monkeypatch.chdir(project)
+
+    def _samefile_error(a, b):
+        raise OSError("transient stat failure")
+
+    monkeypatch.setattr(binaries.os.path, "samefile", _samefile_error)
+
+    assert binaries._in_cwd(str(inside)) is True
+    assert binaries._in_cwd(str(outside)) is False
+
+
 def test_which_skips_a_cwd_hit_and_finds_the_next_path_entry(monkeypatch, tmp_path):
     _plant_in_cwd(monkeypatch, tmp_path, "difft")
     bin_dir = tmp_path / "bin"
@@ -261,7 +367,7 @@ def test_which_skips_a_cwd_hit_with_windows_lookup_rules(monkeypatch, tmp_path):
     monkeypatch.setattr(
         binaries.shutil, "which", lambda name, path=None: os.path.join(".", f"{name}.exe")
     )
-    assert binaries._which_outside_cwd("difft") == installed
+    assert binaries.which_outside_cwd("difft") == installed
 
 
 def test_status_reports_a_tool_in_the_interpreter_scripts_dir(monkeypatch, tmp_path):
@@ -291,12 +397,14 @@ def test_status_ignores_a_non_executable_file_in_the_scripts_dir(monkeypatch, tm
 
 
 def test_which_keeps_a_tool_on_path_outside_the_current_directory(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     tool = bin_dir / "difft"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(project)
     monkeypatch.setenv("PATH", str(bin_dir))
     assert binaries.which("difft") == tool
 

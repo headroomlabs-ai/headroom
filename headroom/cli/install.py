@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -15,6 +14,7 @@ import click
 from click.core import ParameterSource
 
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 from headroom.install.health import probe_json, probe_ready
 from headroom.install.models import (
     ArtifactRecord,
@@ -164,7 +164,7 @@ def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool =
             return
 
     docker_owned = runtime_ownership(manifest) == "docker-supervisor"
-    if docker_owned and shutil.which("docker") is None:
+    if docker_owned and which_outside_cwd("docker") is None:
         raise click.ClickException(
             "Docker is required for this deployment but 'docker' was not found on PATH."
         )
@@ -474,13 +474,17 @@ def _reject_task_lifecycle(manifest: DeploymentManifest, action: str) -> None:
 
 
 def _command_available(command: str) -> bool:
-    return shutil.which(command) is not None
+    return which_outside_cwd(command) is not None
 
 
 def _probe_command(command: list[str]) -> subprocess.CompletedProcess[str] | None:
+    found = which_outside_cwd(command[0])
+    if found is None:
+        return None
+    argv = [str(found), *command[1:]]
     try:
         return run(
-            command,
+            argv,
             capture_output=True,
             check=False,
             text=True,

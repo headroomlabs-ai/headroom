@@ -51,6 +51,12 @@ def _default_workspace(monkeypatch):
     monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
 
 
+@pytest.fixture
+def fake_docker(monkeypatch):
+    """Pin docker lookup so tests pass on hosts without Docker installed."""
+    monkeypatch.setattr("headroom.install.runtime._docker_command", lambda: "docker")
+
+
 def _wait_stopped_manifest() -> DeploymentManifest:
     return DeploymentManifest(
         profile="default",
@@ -97,6 +103,7 @@ def test_build_runtime_command_for_docker_includes_deployment_env(
     monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime._docker_command", lambda: "docker")
     manifest = DeploymentManifest(
         profile="default",
         preset="persistent-docker",
@@ -137,6 +144,7 @@ def test_build_runtime_command_for_docker_includes_deployment_env(
     )
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_keeps_hf_cache_on_the_writable_mount(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -178,6 +186,7 @@ def test_build_runtime_command_keeps_hf_cache_on_the_writable_mount(
     assert f"{_mount_source(str(tmp_path), '.headroom')}:/tmp/headroom-home/.headroom" in command
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_lets_the_host_dashboard_read_its_data(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -223,6 +232,7 @@ def test_build_runtime_command_lets_the_host_dashboard_read_its_data(
     assert other_container.get("/stats-history").status_code == 404
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_preserves_non_ascii_ambient_token(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -274,6 +284,7 @@ def test_build_runtime_command_preserves_non_ascii_ambient_token(
     assert token not in captured["command"]
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_for_docker_includes_gpu_passthrough(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -300,6 +311,7 @@ def test_build_runtime_command_for_docker_includes_gpu_passthrough(
     assert command[command.index("--gpus") + 1] == "all"
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_docker_manifest_env_beats_host_passthrough(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -341,6 +353,7 @@ def test_build_runtime_command_docker_manifest_env_beats_host_passthrough(
     assert "HEADROOM_BACKEND" not in command
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_for_docker_matches_wrapper_parity(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -376,6 +389,7 @@ def test_build_runtime_command_for_docker_matches_wrapper_parity(
     assert "OPENAI_API_KEY" in joined
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_for_docker_does_not_duplicate_entrypoint(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -430,6 +444,58 @@ def test_resolve_headroom_command_falls_back_to_python_module(monkeypatch) -> No
     assert resolve_headroom_command() == ["/usr/bin/python", "-P", "-m", "headroom.cli"]
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX execute bit")
+def test_resolve_headroom_command_skips_cwd_and_relative_path(monkeypatch, tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "headroom"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "headroom"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+
+    assert resolve_headroom_command() == [str(real)]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX execute bit")
+def test_resolve_headroom_command_ignores_cwd_only_executable(monkeypatch, tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "headroom"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", str(project))
+    monkeypatch.setattr("headroom.install.runtime.sys.executable", "/usr/bin/python")
+
+    assert resolve_headroom_command() == ["/usr/bin/python", "-P", "-m", "headroom.cli"]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX execute bit")
+def test_docker_command_skips_cwd_and_relative_path(monkeypatch, tmp_path: Path) -> None:
+    from headroom.install.runtime import _docker_command
+
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "docker"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "docker"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+
+    assert _docker_command() == str(real)
+
+
 def test_runtime_env_and_mount_source(monkeypatch) -> None:
     manifest = DeploymentManifest(
         profile="default",
@@ -463,6 +529,7 @@ def test_runtime_env_and_mount_source(monkeypatch) -> None:
     assert _mount_source("/home/me", ".headroom") == "/home/me/.headroom"
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_build_runtime_command_python_and_docker_user(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("headroom.install.runtime.sys.executable", "/usr/bin/python")
     manifest = DeploymentManifest(
@@ -534,6 +601,7 @@ def test_build_runtime_command_podman_preserves_host_identity(
     monkeypatch.setattr("headroom.install.runtime.os.getuid", lambda: uid, raising=False)
     monkeypatch.setattr("headroom.install.runtime.os.getgid", lambda: gid, raising=False)
     monkeypatch.setenv("HEADROOM_CONTAINER_RUNTIME", "podman")
+    monkeypatch.setattr("headroom.install.runtime._docker_command", lambda: "docker")
     manifest = DeploymentManifest(
         profile="default",
         preset="persistent-docker",
@@ -1435,7 +1503,7 @@ def test_start_detached_agent_escapes_caller_systemd_cgroup(monkeypatch, tmp_pat
 
     monkeypatch.setenv("INVOCATION_ID", "abc123")
     monkeypatch.setattr(
-        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+        "headroom.install.runtime.which_outside_cwd", lambda name: "/usr/bin/systemd-run"
     )
     monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
     monkeypatch.setattr(
@@ -1458,14 +1526,14 @@ def test_start_detached_agent_escapes_caller_systemd_cgroup(monkeypatch, tmp_pat
     ]
 
     # No systemd-run binary: plain spawn (detached as before).
-    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: None)
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
     start_detached_agent("demo")
     assert commands[1] == ["headroom", "install", "agent", "run", "--profile", "demo"]
 
     # Not invoked by a systemd unit: nothing to escape.
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     monkeypatch.setattr(
-        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+        "headroom.install.runtime.which_outside_cwd", lambda name: "/usr/bin/systemd-run"
     )
     start_detached_agent("demo")
     assert commands[2] == ["headroom", "install", "agent", "run", "--profile", "demo"]
@@ -1487,7 +1555,7 @@ def test_start_detached_agent_skips_scope_when_no_manager_is_reachable(
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(
-        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+        "headroom.install.runtime.which_outside_cwd", lambda name: "/usr/bin/systemd-run"
     )
 
     commands: list[list[str]] = []
@@ -1720,7 +1788,7 @@ def test_start_detached_agent_really_runs_runner_through_scope_launcher(
     shim.chmod(0o755)
 
     monkeypatch.setenv("HR_OUT", str(out))
-    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: str(shim))
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: str(shim))
     monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
     monkeypatch.setattr(
         "headroom.install.runtime.resolve_headroom_command",
@@ -1783,6 +1851,7 @@ def test_start_detached_agent_closes_log_fd_when_popen_raises(monkeypatch, tmp_p
     assert captured["stdout"].closed is True
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path) -> None:
     calls: list[list[str]] = []
     monkeypatch.setattr(
@@ -1902,6 +1971,7 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
 
 def test_stop_runtime_for_docker_stops_and_removes_container(monkeypatch) -> None:
     calls: list[list[str]] = []
+    monkeypatch.setattr("headroom.install.runtime._docker_command", lambda: "docker")
     manifest = DeploymentManifest(
         profile="default",
         preset="persistent-docker",
@@ -2020,6 +2090,7 @@ def test_stop_runtime_keeps_pid_when_sigterm_does_not_stop_process(
     assert _read_pid("default") == 4321
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_stop_runtime_surfaces_docker_stop_failure(monkeypatch) -> None:
     manifest = DeploymentManifest(
         profile="default",
@@ -2046,6 +2117,7 @@ def test_stop_runtime_surfaces_docker_stop_failure(monkeypatch) -> None:
         stop_runtime(manifest)
 
 
+@pytest.mark.usefixtures("fake_docker")
 def test_runtime_status_reads_container_and_pid_state(monkeypatch, tmp_path: Path) -> None:
     docker_manifest = DeploymentManifest(
         profile="default",
@@ -2281,7 +2353,7 @@ def test_start_detached_agent_spawns_directly_when_the_manager_refuses_a_scope(
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
     monkeypatch.setenv("INVOCATION_ID", "abc123")
     monkeypatch.setattr(
-        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+        "headroom.install.runtime.which_outside_cwd", lambda name: "/usr/bin/systemd-run"
     )
     monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
     monkeypatch.setattr("headroom.install.runtime._system_bus_reachable", lambda: True)
@@ -2326,6 +2398,7 @@ def test_manager_can_create_scope_reports_the_probe_exit_status(monkeypatch) -> 
 
     assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is True
     assert calls[0][:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+    assert calls[0][-4:] == [sys.executable, "-P", "-c", ""]
 
     monkeypatch.setattr(
         "headroom.install.runtime.subprocess.run",
@@ -2338,3 +2411,69 @@ def test_manager_can_create_scope_reports_the_probe_exit_status(monkeypatch) -> 
 
     monkeypatch.setattr("headroom.install.runtime.subprocess.run", exploding_run)
     assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is False
+
+
+def _docker_only_manifest() -> DeploymentManifest:
+    return DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+        image="ghcr.io/headroomlabs-ai/headroom:latest",
+        proxy_args=["--host", "127.0.0.1", "--port", "8787"],
+    )
+
+
+def test_docker_command_missing_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
+    from headroom.install.runtime import _docker_command
+
+    with pytest.raises(FileNotFoundError, match="docker"):
+        _docker_command()
+
+
+def test_build_runtime_command_missing_docker_raises(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
+    with pytest.raises(FileNotFoundError, match="docker"):
+        build_runtime_command(_docker_only_manifest())
+
+
+def test_runtime_status_missing_docker_is_unknown(monkeypatch) -> None:
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
+    assert runtime_status(_docker_only_manifest()) == "unknown"
+
+
+def test_stop_runtime_missing_docker_raises(monkeypatch) -> None:
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
+    with pytest.raises(FileNotFoundError, match="docker"):
+        stop_runtime(_docker_only_manifest())
+
+
+def test_start_detached_agent_sanitizes_pythonpath(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([".", "relative", "/opt/worktree"]))
+    monkeypatch.setattr("headroom.install.runtime._escape_caller_cgroup", lambda command: command)
+    captured: dict[str, dict[str, str]] = {}
+
+    class FakeProc:
+        pid = 999
+
+    def fake_popen(command, **kwargs):
+        captured["env"] = kwargs["env"]
+        return FakeProc()
+
+    monkeypatch.setattr("headroom.install.runtime.subprocess.Popen", fake_popen)
+
+    start_detached_agent("demo")
+
+    assert captured["env"]["PYTHONPATH"] == "/opt/worktree"

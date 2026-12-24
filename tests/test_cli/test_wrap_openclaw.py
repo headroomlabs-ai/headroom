@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +12,14 @@ from click.testing import CliRunner
 
 from headroom.cli import wrap as wrap_cli
 from headroom.cli.main import main
+
+_BIN_DIR = Path(sys.executable).parent
+OPENCLAW_BIN = str(_BIN_DIR / "openclaw")
+NPM_BIN = str(_BIN_DIR / "npm")
+
+
+def _abs_which(name: str) -> str | None:
+    return {"openclaw": OPENCLAW_BIN, "npm": NPM_BIN}.get(name)
 
 
 @pytest.fixture
@@ -48,7 +57,7 @@ def test_wrap_openclaw_retries_deprecated_install_flag(
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             if "--force" not in cmd:
                 return MagicMock(
                     returncode=1,
@@ -73,13 +82,13 @@ def test_wrap_openclaw_retries_deprecated_install_flag(
     if source == "copy":
         args.append("--copy")
     with (
-        patch("headroom.cli.wrap.shutil.which", side_effect=lambda name: name),
+        patch("headroom.cli.wrap.shutil.which", side_effect=_abs_which),
         patch("headroom.cli.wrap.subprocess.run", side_effect=run),
     ):
         result = runner.invoke(main, args)
 
     assert result.exit_code == 0, result.output
-    installs = [c for c in calls if c["cmd"][:3] == ["openclaw", "plugins", "install"]]
+    installs = [c for c in calls if c["cmd"][:3] == [OPENCLAW_BIN, "plugins", "install"]]
     assert len(installs) == 2
     assert installs[1]["cmd"] == (
         installs[0]["cmd"][:3] + ["--force", "--accept-capabilities"] + installs[0]["cmd"][4:]
@@ -96,7 +105,7 @@ def test_wrap_openclaw_does_not_override_install_policy(
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             if after_migration and "--force" not in cmd:
                 return MagicMock(
                     returncode=1,
@@ -114,16 +123,16 @@ def test_wrap_openclaw_does_not_override_install_policy(
         return MagicMock(returncode=0, stdout="", stderr="")
 
     with (
-        patch("headroom.cli.wrap.shutil.which", side_effect=lambda name: name),
+        patch("headroom.cli.wrap.shutil.which", side_effect=_abs_which),
         patch("headroom.cli.wrap.subprocess.run", side_effect=run),
     ):
         result = runner.invoke(main, ["wrap", "openclaw"])
 
     assert result.exit_code != 0
     assert "Blocked by security.installPolicy" in result.output
-    installs = [c for c in calls if c["cmd"][:3] == ["openclaw", "plugins", "install"]]
+    installs = [c for c in calls if c["cmd"][:3] == [OPENCLAW_BIN, "plugins", "install"]]
     assert len(installs) == (2 if after_migration else 1)
-    assert not any(c["cmd"][:3] == ["openclaw", "config", "set"] for c in calls)
+    assert not any(c["cmd"][:3] == [OPENCLAW_BIN, "config", "set"] for c in calls)
 
 
 def test_wrap_openclaw_default_installs_from_npm_and_restarts(runner: CliRunner) -> None:
@@ -131,8 +140,8 @@ def test_wrap_openclaw_default_installs_from_npm_and_restarts(runner: CliRunner)
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
@@ -144,25 +153,25 @@ def test_wrap_openclaw_default_installs_from_npm_and_restarts(runner: CliRunner)
 
     cmds = [c["cmd"] for c in calls]
     assert [
-        "openclaw",
+        OPENCLAW_BIN,
         "plugins",
         "install",
         "--dangerously-force-unsafe-install",
         "headroom-openclaw",
     ] in cmds
-    assert ["openclaw", "config", "validate"] in cmds
-    assert ["openclaw", "gateway", "restart"] in cmds
-    assert ["openclaw", "plugins", "inspect", "headroom"] in cmds
+    assert [OPENCLAW_BIN, "config", "validate"] in cmds
+    assert [OPENCLAW_BIN, "gateway", "restart"] in cmds
+    assert [OPENCLAW_BIN, "plugins", "inspect", "headroom"] in cmds
 
     config_set_index = next(
         i
         for i, cmd in enumerate(cmds)
-        if cmd[:4] == ["openclaw", "config", "set", "plugins.entries.headroom"]
+        if cmd[:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"]
     )
     install_index = next(
         i
         for i, cmd in enumerate(cmds)
-        if cmd[:4] == ["openclaw", "plugins", "install", "--dangerously-force-unsafe-install"]
+        if cmd[:4] == [OPENCLAW_BIN, "plugins", "install", "--dangerously-force-unsafe-install"]
     )
     # Config must be written only after a successful install so a failed
     # install leaves no stale plugins.entries.headroom entry (issue #1969).
@@ -172,19 +181,20 @@ def test_wrap_openclaw_default_installs_from_npm_and_restarts(runner: CliRunner)
     install_call = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "plugins", "install", "--dangerously-force-unsafe-install"]
+        if c["cmd"][:4]
+        == [OPENCLAW_BIN, "plugins", "install", "--dangerously-force-unsafe-install"]
     )
     assert install_call["cwd"] is None
 
     # No local build in npm mode
-    assert ["npm", "install"] not in cmds
-    assert ["npm", "run", "build"] not in cmds
+    assert [NPM_BIN, "install"] not in cmds
+    assert [NPM_BIN, "run", "build"] not in cmds
 
     # Verify config payload includes enabled + expected defaults
     set_entry = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "config", "set", "plugins.entries.headroom"]
+        if c["cmd"][:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"]
     )
     payload = json.loads(set_entry["cmd"][4])
     assert payload["enabled"] is True
@@ -200,8 +210,8 @@ def test_wrap_openclaw_skip_build_and_no_restart(runner: CliRunner, plugin_dir: 
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
@@ -221,9 +231,9 @@ def test_wrap_openclaw_skip_build_and_no_restart(runner: CliRunner, plugin_dir: 
 
     assert result.exit_code == 0, result.output
     cmds = [c["cmd"] for c in calls]
-    assert ["npm", "install"] not in cmds
-    assert ["npm", "run", "build"] not in cmds
-    assert ["openclaw", "gateway", "restart"] not in cmds
+    assert [NPM_BIN, "install"] not in cmds
+    assert [NPM_BIN, "run", "build"] not in cmds
+    assert [OPENCLAW_BIN, "gateway", "restart"] not in cmds
 
 
 def test_wrap_openclaw_local_source_mode_builds_and_links(
@@ -233,8 +243,8 @@ def test_wrap_openclaw_local_source_mode_builds_and_links(
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
@@ -247,10 +257,10 @@ def test_wrap_openclaw_local_source_mode_builds_and_links(
 
     assert result.exit_code == 0, result.output
     cmds = [c["cmd"] for c in calls]
-    assert ["npm", "install"] in cmds
-    assert ["npm", "run", "build"] in cmds
+    assert [NPM_BIN, "install"] in cmds
+    assert [NPM_BIN, "run", "build"] in cmds
     assert [
-        "openclaw",
+        OPENCLAW_BIN,
         "plugins",
         "install",
         "--dangerously-force-unsafe-install",
@@ -261,7 +271,7 @@ def test_wrap_openclaw_local_source_mode_builds_and_links(
 
 def test_wrap_openclaw_fails_when_openclaw_missing(runner: CliRunner, plugin_dir: Path) -> None:
     def which(name: str) -> str | None:
-        return None if name == "openclaw" else "npm"
+        return None if name == "openclaw" else NPM_BIN
 
     with patch("headroom.cli.wrap.shutil.which", side_effect=which):
         result = runner.invoke(main, ["wrap", "openclaw", "--plugin-path", str(plugin_dir)])
@@ -273,7 +283,7 @@ def test_wrap_openclaw_fails_when_openclaw_missing(runner: CliRunner, plugin_dir
 def test_wrap_openclaw_fails_when_plugin_path_invalid(runner: CliRunner, tmp_path: Path) -> None:
     invalid = tmp_path / "missing-plugin"
 
-    with patch("headroom.cli.wrap.shutil.which", return_value="openclaw"):
+    with patch("headroom.cli.wrap.shutil.which", return_value=OPENCLAW_BIN):
         result = runner.invoke(main, ["wrap", "openclaw", "--plugin-path", str(invalid)])
 
     assert result.exit_code != 0
@@ -287,14 +297,14 @@ def test_wrap_openclaw_uses_extension_fallback_on_linked_install_bug(
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             return MagicMock(
                 returncode=1,
                 stdout="Also not a valid hook pack",
@@ -321,14 +331,14 @@ def test_wrap_openclaw_continues_when_plugin_already_exists(
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             return MagicMock(
                 returncode=1,
                 stdout="plugin already exists: C:\\Users\\test\\.openclaw\\extensions\\headroom",
@@ -342,8 +352,8 @@ def test_wrap_openclaw_continues_when_plugin_already_exists(
 
     assert result.exit_code == 0, result.output
     cmds = [c["cmd"] for c in calls]
-    assert ["openclaw", "config", "validate"] in cmds
-    assert ["openclaw", "plugins", "inspect", "headroom"] in cmds
+    assert [OPENCLAW_BIN, "config", "validate"] in cmds
+    assert [OPENCLAW_BIN, "plugins", "inspect", "headroom"] in cmds
 
 
 def test_wrap_openclaw_verbose_prints_install_restart_and_inspect_output(
@@ -351,17 +361,17 @@ def test_wrap_openclaw_verbose_prints_install_restart_and_inspect_output(
 ) -> None:
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             return MagicMock(returncode=0, stdout="install-ok", stderr="")
-        if cmd[:3] == ["openclaw", "gateway", "restart"]:
+        if cmd[:3] == [OPENCLAW_BIN, "gateway", "restart"]:
             return MagicMock(returncode=0, stdout="restart-ok", stderr="")
-        if cmd[:3] == ["openclaw", "plugins", "inspect"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "inspect"]:
             return MagicMock(returncode=0, stdout="inspect-ok", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -379,13 +389,13 @@ def test_wrap_openclaw_starts_gateway_when_restart_fails(runner: CliRunner) -> N
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw", "npm": "npm"}.get(name)
+        return {"openclaw": OPENCLAW_BIN, "npm": NPM_BIN}.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "gateway", "restart"]:
+        if cmd[:3] == [OPENCLAW_BIN, "gateway", "restart"]:
             return MagicMock(returncode=1, stdout="", stderr="gateway not running")
-        if cmd[:3] == ["openclaw", "gateway", "start"]:
+        if cmd[:3] == [OPENCLAW_BIN, "gateway", "start"]:
             return MagicMock(returncode=0, stdout="started-ok", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -395,8 +405,8 @@ def test_wrap_openclaw_starts_gateway_when_restart_fails(runner: CliRunner) -> N
 
     assert result.exit_code == 0, result.output
     cmds = [c["cmd"] for c in calls]
-    assert ["openclaw", "gateway", "restart"] in cmds
-    assert ["openclaw", "gateway", "start"] in cmds
+    assert [OPENCLAW_BIN, "gateway", "restart"] in cmds
+    assert [OPENCLAW_BIN, "gateway", "start"] in cmds
     assert "Gateway started." in result.output
     assert "started-ok" in result.output
 
@@ -405,7 +415,7 @@ def test_wrap_openclaw_accepts_repeatable_gateway_provider_ids(runner: CliRunner
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw", "npm": "npm"}.get(name)
+        return {"openclaw": OPENCLAW_BIN, "npm": NPM_BIN}.get(name)
 
     with patch("headroom.cli.wrap.shutil.which", side_effect=which):
         with patch("headroom.cli.wrap.subprocess.run", side_effect=_make_successful_run(calls)):
@@ -426,7 +436,7 @@ def test_wrap_openclaw_accepts_repeatable_gateway_provider_ids(runner: CliRunner
     set_entry = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "config", "set", "plugins.entries.headroom"]
+        if c["cmd"][:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"]
     )
     payload = json.loads(set_entry["cmd"][4])
     assert payload["config"]["gatewayProviderIds"] == ["openai-codex", "anthropic"]
@@ -493,7 +503,7 @@ def test_unwrap_openclaw_stops_proxy_by_default(runner: CliRunner) -> None:
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return "openclaw" if name == "openclaw" else None
+        return OPENCLAW_BIN if name == "openclaw" else None
 
     with patch("headroom.cli.wrap.shutil.which", side_effect=which):
         with patch("headroom.cli.wrap.subprocess.run", side_effect=_make_successful_run(calls)):
@@ -517,7 +527,7 @@ def test_wrap_openclaw_no_auto_start_does_not_default_python_path(
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw", "npm": "npm"}.get(name)
+        return {"openclaw": OPENCLAW_BIN, "npm": NPM_BIN}.get(name)
 
     with patch("headroom.cli.wrap.shutil.which", side_effect=which):
         with patch("headroom.cli.wrap.subprocess.run", side_effect=_make_successful_run(calls)):
@@ -538,7 +548,7 @@ def test_wrap_openclaw_no_auto_start_does_not_default_python_path(
     set_entry = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "config", "set", "plugins.entries.headroom"]
+        if c["cmd"][:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"]
     )
     payload = json.loads(set_entry["cmd"][4])
     assert payload["config"]["autoStart"] is False
@@ -550,13 +560,13 @@ def test_wrap_openclaw_fails_for_npm_mode_hook_pack_bug_without_local_fallback(
 ) -> None:
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             return MagicMock(
                 returncode=1,
                 stdout="Also not a valid hook pack",
@@ -588,11 +598,11 @@ def test_wrap_openclaw_failed_install_writes_no_config_entry(runner: CliRunner) 
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw", "npm": "npm"}.get(name)
+        return {"openclaw": OPENCLAW_BIN, "npm": NPM_BIN}.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:3] == ["openclaw", "plugins", "install"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "install"]:
             return MagicMock(returncode=1, stdout="", stderr="npm 404 not found")
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -606,7 +616,7 @@ def test_wrap_openclaw_failed_install_writes_no_config_entry(runner: CliRunner) 
     cmds = [c["cmd"] for c in calls]
     # No plugin config entry should be written when the install hard-fails.
     assert not any(
-        cmd[:4] == ["openclaw", "config", "set", "plugins.entries.headroom"] for cmd in cmds
+        cmd[:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"] for cmd in cmds
     )
 
 
@@ -615,8 +625,8 @@ def test_wrap_openclaw_copy_mode_uses_path_install(runner: CliRunner, plugin_dir
 
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
-            "npm": "npm",
+            "openclaw": OPENCLAW_BIN,
+            "npm": NPM_BIN,
         }
         return mapping.get(name)
 
@@ -638,7 +648,7 @@ def test_wrap_openclaw_copy_mode_uses_path_install(runner: CliRunner, plugin_dir
     assert result.exit_code == 0, result.output
     cmds = [c["cmd"] for c in calls]
     assert [
-        "openclaw",
+        OPENCLAW_BIN,
         "plugins",
         "install",
         "--dangerously-force-unsafe-install",
@@ -651,7 +661,7 @@ def test_wrap_openclaw_fails_when_npm_missing_for_local_build(
 ) -> None:
     def which(name: str) -> str | None:
         mapping = {
-            "openclaw": "openclaw",
+            "openclaw": OPENCLAW_BIN,
             "npm": None,
         }
         return mapping.get(name)
@@ -669,13 +679,13 @@ def test_wrap_openclaw_fails_when_local_path_missing_manifest_files(
     plugin = tmp_path / "plugins" / "openclaw"
     plugin.mkdir(parents=True)
 
-    with patch("headroom.cli.wrap.shutil.which", return_value="openclaw"):
+    with patch("headroom.cli.wrap.shutil.which", return_value=OPENCLAW_BIN):
         result = runner.invoke(main, ["wrap", "openclaw", "--plugin-path", str(plugin)])
     assert result.exit_code != 0
     assert "missing package.json" in result.output
 
     (plugin / "package.json").write_text("{}\n")
-    with patch("headroom.cli.wrap.shutil.which", return_value="openclaw"):
+    with patch("headroom.cli.wrap.shutil.which", return_value=OPENCLAW_BIN):
         result = runner.invoke(main, ["wrap", "openclaw", "--plugin-path", str(plugin)])
     assert result.exit_code != 0
     assert "missing openclaw.plugin.json" in result.output
@@ -765,11 +775,11 @@ def test_unwrap_openclaw_disables_plugin_and_restores_legacy_slot(runner: CliRun
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw"}.get(name)
+        return {"openclaw": OPENCLAW_BIN}.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
-        if cmd[:4] == ["openclaw", "config", "get", "plugins.entries.headroom"]:
+        if cmd[:4] == [OPENCLAW_BIN, "config", "get", "plugins.entries.headroom"]:
             return MagicMock(
                 returncode=0,
                 stdout=json.dumps(
@@ -794,7 +804,7 @@ def test_unwrap_openclaw_disables_plugin_and_restores_legacy_slot(runner: CliRun
     set_entry = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "config", "set", "plugins.entries.headroom"]
+        if c["cmd"][:4] == [OPENCLAW_BIN, "config", "set", "plugins.entries.headroom"]
     )
     payload = json.loads(set_entry["cmd"][4])
     assert payload == {"enabled": False, "config": {"customFlag": True}}
@@ -802,17 +812,17 @@ def test_unwrap_openclaw_disables_plugin_and_restores_legacy_slot(runner: CliRun
     set_slot = next(
         c
         for c in calls
-        if c["cmd"][:4] == ["openclaw", "config", "set", "plugins.slots.contextEngine"]
+        if c["cmd"][:4] == [OPENCLAW_BIN, "config", "set", "plugins.slots.contextEngine"]
     )
     assert json.loads(set_slot["cmd"][4]) == "legacy"
-    assert ["openclaw", "gateway", "restart"] in [c["cmd"] for c in calls]
+    assert [OPENCLAW_BIN, "gateway", "restart"] in [c["cmd"] for c in calls]
 
 
 def test_unwrap_openclaw_no_restart_skips_gateway_restart(runner: CliRunner) -> None:
     calls: list[dict] = []
 
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw"}.get(name)
+        return {"openclaw": OPENCLAW_BIN}.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
         calls.append({"cmd": list(cmd), **kwargs})
@@ -823,7 +833,7 @@ def test_unwrap_openclaw_no_restart_skips_gateway_restart(runner: CliRunner) -> 
             result = runner.invoke(main, ["unwrap", "openclaw", "--no-restart"])
 
     assert result.exit_code == 0, result.output
-    assert ["openclaw", "gateway", "restart"] not in [c["cmd"] for c in calls]
+    assert [OPENCLAW_BIN, "gateway", "restart"] not in [c["cmd"] for c in calls]
 
 
 def test_unwrap_openclaw_fails_when_openclaw_missing(runner: CliRunner) -> None:
@@ -836,18 +846,18 @@ def test_unwrap_openclaw_fails_when_openclaw_missing(runner: CliRunner) -> None:
 
 def test_unwrap_openclaw_verbose_prints_gateway_and_inspect_output(runner: CliRunner) -> None:
     def which(name: str) -> str | None:
-        return {"openclaw": "openclaw"}.get(name)
+        return {"openclaw": OPENCLAW_BIN}.get(name)
 
     def run(cmd, **kwargs):  # noqa: ANN001
-        if cmd[:4] == ["openclaw", "config", "get", "plugins.entries.headroom"]:
+        if cmd[:4] == [OPENCLAW_BIN, "config", "get", "plugins.entries.headroom"]:
             return MagicMock(
                 returncode=0,
                 stdout=json.dumps({"enabled": True, "config": {"proxyPort": 8787}}),
                 stderr="",
             )
-        if cmd[:3] == ["openclaw", "gateway", "restart"]:
+        if cmd[:3] == [OPENCLAW_BIN, "gateway", "restart"]:
             return MagicMock(returncode=0, stdout="gateway-restarted", stderr="")
-        if cmd[:3] == ["openclaw", "plugins", "inspect"]:
+        if cmd[:3] == [OPENCLAW_BIN, "plugins", "inspect"]:
             return MagicMock(returncode=0, stdout="inspect-disabled", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
 

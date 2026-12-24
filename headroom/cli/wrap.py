@@ -46,7 +46,8 @@ from typing import Any, NamedTuple, cast
 import tomllib
 
 from headroom._subprocess import identity_mismatch as _shared_identity_mismatch
-from headroom._subprocess import pid_alive, proc_identity, run
+from headroom._subprocess import pid_alive, proc_identity, python_child_env, run
+from headroom.binaries import which_outside_cwd
 
 # Fix Windows cp1252 encoding — box-drawing characters require UTF-8
 if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
@@ -901,6 +902,7 @@ def _start_proxy(
 
     cmd = [
         sys.executable,
+        "-P",
         "-m",
         "headroom.cli",
         "proxy",
@@ -970,7 +972,7 @@ def _start_proxy(
     stdio_log_file = open(stdio_log_path, "a", encoding="utf-8")  # noqa: SIM115
 
     # Ensure proxy subprocess uses UTF-8 (Windows defaults to cp1252)
-    proxy_env = os.environ.copy()
+    proxy_env = python_child_env()
     _scrub_copilot_proxy_seed_env(proxy_env)
     # A wrap-owned proxy must be a single authoritative process so its orphan
     # watchdog can observe all activity before deciding to self-terminate.
@@ -1386,11 +1388,15 @@ def _legacy_code_memory_options(command: Any) -> Any:
 
 
 def _require_binary(*names: str, install_hint: str) -> str:
-    """Return the first of ``names`` on PATH, or fail with how to install it."""
+    """Return the first of ``names`` on PATH, or fail with how to install it.
+
+    Uses :func:`which_outside_cwd` so a same-named file in the project being
+    worked on (or a relative PATH entry) is never launched as the agent CLI.
+    """
     for name in names:
-        found = shutil.which(name)
+        found = which_outside_cwd(name)
         if found:
-            return found
+            return str(found)
     shown = f"'{names[0]}'" + "".join(f" (or '{name}')" for name in names[1:])
     raise click.ClickException(f"{shown} not found in PATH.\n{install_hint}")
 
@@ -2829,7 +2835,8 @@ def _index_serena_project(*, verbose: bool = False) -> None:
     """
     global _SERENA_INDEX_PROC
 
-    if shutil.which("uvx") is None:
+    uvx_bin = which_outside_cwd("uvx")
+    if uvx_bin is None:
         if verbose:
             click.echo("  Serena: uvx not found — skipping pre-index")
         return
@@ -2850,7 +2857,7 @@ def _index_serena_project(*, verbose: bool = False) -> None:
     try:
         proc = subprocess.Popen(
             [
-                "uvx",
+                str(uvx_bin),
                 # PyPI (prebuilt wheels), not the git source that fails to build
                 # under proot-based filesystems (#2871).
                 "--from",
@@ -2923,7 +2930,7 @@ def _setup_serena_mcp(
             click.echo(f"  Serena MCP: {registrar.display_name} not detected — skipping")
         return
 
-    if shutil.which("uvx") is None:
+    if which_outside_cwd("uvx") is None:
         click.echo("  Serena MCP: uvx not found — install uv/uvx to enable Serena; skipping")
         return
 
@@ -4283,11 +4290,14 @@ def _inject_memory_mcp_config(user_id: str) -> None:
     # Use forward slashes in TOML paths (works on all platforms, avoids
     # backslash escaping issues on Windows)
     python_bin = sys.executable.replace("\\", "/")
+    # The generated config cannot filter the MCP client's inherited environment;
+    # -P keeps the session cwd off sys.path. -E is avoided because it would hide
+    # user-site installs.
     mcp_section = (
         f"\n{_MEMORY_MCP_MARKER}\n"
         f"[mcp_servers.headroom_memory]\n"
         f'command = "{python_bin}"\n'
-        f'args = ["-m", "headroom.memory.mcp_server", "--user", "{user_id}"]\n'
+        f'args = ["-P", "-m", "headroom.memory.mcp_server", "--user", "{user_id}"]\n'
         f"startup_timeout_sec = 30\n"
         f"tool_timeout_sec = 30\n"
         f"{_MEMORY_MCP_END}\n"
@@ -6671,6 +6681,7 @@ def claude(
             sync_result = run(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "headroom.memory.sync",
                     "--db",
@@ -6684,6 +6695,7 @@ def claude(
                 capture_output=True,
                 text=True,
                 timeout=30,
+                env=python_child_env(),
             )
             if sync_result.returncode == 0 and sync_result.stdout.strip():
                 import json as _json
@@ -8837,7 +8849,8 @@ def hermes(
     if prepare_only:
         return
 
-    hermes_bin = shutil.which("hermes")
+    hermes_found = which_outside_cwd("hermes")
+    hermes_bin = str(hermes_found) if hermes_found else None
     if not hermes_bin:
         click.echo("Error: 'hermes' not found in PATH.")
         click.echo("Install Hermes: https://hermes-agent.nousresearch.com/")
@@ -8967,7 +8980,8 @@ def openclaw(
         click.echo(json.dumps(entry, separators=(",", ":")))
         return
 
-    openclaw_bin = shutil.which("openclaw")
+    openclaw_found = which_outside_cwd("openclaw")
+    openclaw_bin = str(openclaw_found) if openclaw_found else None
     if not openclaw_bin:
         raise click.ClickException("'openclaw' not found in PATH. Install OpenClaw CLI first.")
 
@@ -8983,7 +8997,8 @@ def openclaw(
                 f"Invalid plugin path (missing openclaw.plugin.json): {plugin_dir}"
             )
 
-    npm_bin = shutil.which("npm")
+    npm_found = which_outside_cwd("npm")
+    npm_bin = str(npm_found) if npm_found else None
     if local_source_mode and not skip_build and not npm_bin:
         raise click.ClickException(
             "'npm' not found in PATH. Install Node/npm or rerun with --skip-build."
@@ -9625,7 +9640,8 @@ def unwrap_openclaw(
         )
         return
 
-    openclaw_bin = shutil.which("openclaw")
+    openclaw_found = which_outside_cwd("openclaw")
+    openclaw_bin = str(openclaw_found) if openclaw_found else None
     if not openclaw_bin:
         raise click.ClickException("'openclaw' not found in PATH. Install OpenClaw CLI first.")
 
@@ -9970,7 +9986,8 @@ def droid(
         click.echo(f"upstream={upstream}")
         return
 
-    droid_bin = shutil.which("droid")
+    droid_found = which_outside_cwd("droid")
+    droid_bin = str(droid_found) if droid_found else None
     if not droid_bin:
         click.echo("Error: 'droid' not found in PATH.")
         click.echo("Install Factory Droid: see https://docs.factory.ai")

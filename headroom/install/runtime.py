@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
@@ -16,7 +15,8 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote
 
-from headroom._subprocess import pid_alive, run
+from headroom._subprocess import pid_alive, python_child_env, run
+from headroom.binaries import which_outside_cwd
 
 from ..proxy.bind_policy import OPEN_BIND_ACK_ENV
 from .health import probe_ready
@@ -91,14 +91,23 @@ def _container_runtime_is_podman() -> bool:
     override = os.environ.get("HEADROOM_CONTAINER_RUNTIME", "").strip().lower()
     if override:
         return override == "podman"
-    resolved = shutil.which("docker")
-    if not resolved:
+    found = which_outside_cwd("docker")
+    if not found:
         return False
+    resolved = str(found)
     try:
         real = os.path.realpath(resolved)
     except OSError:
         real = resolved
     return "podman" in os.path.basename(real).lower()
+
+
+def _docker_command() -> str:
+    """Resolve the docker CLI outside the cwd; fail closed when absent."""
+    found = which_outside_cwd("docker")
+    if found is None:
+        raise FileNotFoundError("docker was not found on PATH outside the current directory")
+    return str(found)
 
 
 def _deployment_env(manifest: DeploymentManifest) -> dict[str, str]:
@@ -112,17 +121,22 @@ def _deployment_env(manifest: DeploymentManifest) -> dict[str, str]:
 
 
 def resolve_headroom_command() -> list[str]:
-    """Resolve the most reliable command to invoke headroom."""
+    """Resolve the most reliable command to invoke headroom.
 
-    headroom_bin = shutil.which("headroom")
+    Only an absolute PATH hit outside the caller's working directory is
+    trusted, so a repo-planted ``headroom`` executable can never be persisted
+    into hooks, MCP specs, or supervisor scripts.
+    """
+
+    headroom_bin = which_outside_cwd("headroom")
     if headroom_bin:
-        return [headroom_bin]
+        return [str(headroom_bin)]
     # -P: never import a `headroom/` folder from the caller's working directory.
     return [sys.executable, "-P", "-m", "headroom.cli"]
 
 
 def _runtime_env(manifest: DeploymentManifest) -> dict[str, str]:
-    env = os.environ.copy()
+    env = python_child_env()
     env.update(manifest.base_env)
     env.update(_deployment_env(manifest))
     return env
@@ -156,7 +170,7 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
     home = str(Path.home())
     container_home = "/tmp/headroom-home"
     command = [
-        "docker",
+        _docker_command(),
         "run",
         "--rm",
         "--name",
@@ -667,7 +681,7 @@ def _manager_can_create_scope(systemd_run: str, *, user: bool) -> bool:
     command = [systemd_run]
     if user:
         command.append("--user")
-    command += ["--scope", "--collect", "--quiet", "--", sys.executable, "-c", ""]
+    command += ["--scope", "--collect", "--quiet", "--", sys.executable, "-P", "-c", ""]
     try:
         probe = subprocess.run(
             command,
@@ -675,6 +689,7 @@ def _manager_can_create_scope(systemd_run: str, *, user: bool) -> bool:
             stderr=subprocess.DEVNULL,
             timeout=_SCOPE_PROBE_TIMEOUT_SECONDS,
             check=False,
+            env=python_child_env(),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
@@ -700,9 +715,10 @@ def _escape_caller_cgroup(command: list[str]) -> list[str]:
     """
     if _is_windows() or not os.environ.get("INVOCATION_ID"):
         return command
-    systemd_run = shutil.which("systemd-run")
-    if systemd_run is None:
+    found = which_outside_cwd("systemd-run")
+    if found is None:
         return command
+    systemd_run = str(found)
     if _user_bus_reachable() and _manager_can_create_scope(systemd_run, user=True):
         manager = [systemd_run, "--user"]
     elif _system_bus_reachable() and _manager_can_create_scope(systemd_run, user=False):
@@ -735,7 +751,7 @@ def start_detached_agent(profile: str) -> subprocess.Popen[str]:
     else:
         kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(command, **kwargs)
+        proc = subprocess.Popen(command, env=python_child_env(), **kwargs)
     finally:
         # The child has inherited the log file descriptor, so the parent's
         # copy is dead weight. Closing it (even when Popen raises) avoids
@@ -749,8 +765,9 @@ def start_persistent_docker(manifest: DeploymentManifest) -> None:
     """Start a persistent Docker container with restart policy."""
 
     command = build_runtime_command(manifest)
+    docker_bin = command[0]
     docker_cmd = [
-        "docker",
+        docker_bin,
         "run",
         "-d",
         "--restart",
@@ -760,7 +777,7 @@ def start_persistent_docker(manifest: DeploymentManifest) -> None:
         *command[5:],  # drop initial `docker run --rm --name ...`
     ]
     remove = run(
-        ["docker", "rm", "-f", manifest.container_name],
+        [docker_bin, "rm", "-f", manifest.container_name],
         capture_output=True,
         text=True,
     )
@@ -772,14 +789,15 @@ def stop_runtime(manifest: DeploymentManifest) -> None:
     """Stop the raw runtime for the deployment."""
 
     if runtime_ownership(manifest) == "docker-supervisor":
+        docker_bin = _docker_command()
         stop = run(
-            ["docker", "stop", manifest.container_name],
+            [docker_bin, "stop", manifest.container_name],
             capture_output=True,
             text=True,
         )
         _require_docker_success(stop, "docker stop")
         remove = run(
-            ["docker", "rm", "-f", manifest.container_name],
+            [docker_bin, "rm", "-f", manifest.container_name],
             capture_output=True,
             text=True,
         )
@@ -893,8 +911,12 @@ def runtime_status(manifest: DeploymentManifest) -> str:
     """Return a short status string for the deployment runtime."""
 
     if runtime_ownership(manifest) == "docker-supervisor":
+        try:
+            docker_bin = _docker_command()
+        except FileNotFoundError:
+            return "unknown"
         result = run(
-            ["docker", "ps", "--format", "{{.Names}}"],
+            [docker_bin, "ps", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
         )
@@ -963,7 +985,7 @@ def _spawn_detached_restart(profile: str) -> None:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     else:
         popen_kwargs["start_new_session"] = True
-    subprocess.Popen(command, **popen_kwargs)
+    subprocess.Popen(command, env=python_child_env(), **popen_kwargs)
 
 
 def restart_current_deployment() -> dict[str, Any]:

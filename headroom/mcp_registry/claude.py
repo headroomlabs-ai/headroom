@@ -30,12 +30,12 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 from pathlib import Path
 from typing import Any
 
 from headroom import fsutil
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 
 from .base import (
     MCPRegistrar,
@@ -80,7 +80,7 @@ class ClaudeRegistrar(MCPRegistrar):
     ) -> None:
         """Allow overrides for testing.
 
-        ``claude_cli`` defaults to :func:`shutil.which` lookup. Pass
+        ``claude_cli`` defaults to :func:`headroom.binaries.which_outside_cwd`. Pass
         ``None`` to force the file-based fallback path. Pass an explicit
         path to point at a specific binary. ``CLAUDE_CONFIG_DIR`` is honored
         for real user sessions; ``home_dir`` isolates file-based reads and
@@ -118,7 +118,8 @@ class ClaudeRegistrar(MCPRegistrar):
         self._settings = state_dir / "settings.json"
         self._installed_plugins = state_dir / "plugins" / "installed_plugins.json"
         if claude_cli is ...:
-            self._claude_cli = shutil.which("claude")
+            found = which_outside_cwd("claude")
+            self._claude_cli = str(found) if found else None
         else:
             # ``...`` sentinel preserves "not set"; explicit None disables CLI.
             self._claude_cli = claude_cli  # type: ignore[assignment]

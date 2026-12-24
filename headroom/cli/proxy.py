@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 import click
 
 from headroom import paths as _paths
+from headroom._subprocess import python_child_env
 from headroom.providers.registry import (
     BackendUnavailableError,
     preflight_backend,
@@ -173,8 +174,13 @@ def _reexec_with_malloc_tuning() -> None:
     if not missing:
         return
     os.environ.update(missing)
-    # -P keeps the working directory off sys.path in the replacement process.
-    os.execv(sys.executable, [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]])
+    # -P keeps the working directory off sys.path and the env filter drops
+    # relative PYTHONPATH entries; both could otherwise shadow the package.
+    os.execve(
+        sys.executable,
+        [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]],
+        python_child_env(),
+    )
 
 
 def _get_env_int_optional(name: str) -> int | None:

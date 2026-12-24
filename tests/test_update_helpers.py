@@ -165,10 +165,10 @@ def test_build_windows_handoff_argv_preserves_pip_argv(monkeypatch, operator):
 
     handoff_argv = up._build_windows_handoff_argv(pip_argv)
 
-    assert handoff_argv[:2] == [sys.executable, "-c"]
-    assert "subprocess.run" in handoff_argv[2]
+    assert handoff_argv[:3] == [sys.executable, "-P", "-c"]
+    assert "subprocess.run" in handoff_argv[3]
     assert "cmd.exe" not in handoff_argv
-    assert handoff_argv[3:] == pip_argv[1:]
+    assert handoff_argv[4:] == pip_argv[1:]
 
 
 def test_externally_managed_true(tmp_path, monkeypatch):
@@ -289,7 +289,7 @@ def test_venv_inside_bare_dockerenv_still_self_updates(monkeypatch):
     method = up.detect_install_method()
     assert method.kind == "pip"
     assert method.can_self_update is True
-    assert method.argv[:4] == [up.sys.executable, "-m", "pip", "install"]
+    assert method.argv[:5] == [up.sys.executable, "-P", "-m", "pip", "install"]
 
 
 def test_explicit_headroom_in_docker_still_refuses_over_venv(monkeypatch):

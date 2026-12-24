@@ -2060,7 +2060,7 @@ def test_wrap_codex_prepare_only_registers_serena_when_uvx_exists(
     assert result.exit_code == 0, result.output
     content = config_file.read_text(encoding="utf-8")
     assert "[mcp_servers.serena]" in content
-    assert 'command = "uvx"' in content
+    assert 'command = "/usr/local/bin/uvx"' in content
     assert '"--context", "codex"' in content
 
 

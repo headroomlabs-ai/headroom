@@ -659,13 +659,19 @@ def test_build_opencode_config_content_skips_plugin_when_unbuilt(
     assert config["provider"]["anthropic"]["options"]["baseURL"] == "http://127.0.0.1:8787/v1"
 
 
-def test_build_opencode_config_content_with_mcp_uses_local_stdio() -> None:
+def test_build_opencode_config_content_with_mcp_uses_local_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from headroom.providers.opencode.runtime import build_opencode_config_content
 
+    monkeypatch.setattr(
+        "headroom.install.runtime.resolve_headroom_command",
+        lambda: ["/opt/headroom/bin/headroom"],
+    )
     config = build_opencode_config_content(port=9000, include_mcp=True)
     assert config["mcp"]["headroom"] == {
         "type": "local",
-        "command": ["headroom", "mcp", "serve"],
+        "command": ["/opt/headroom/bin/headroom", "mcp", "serve"],
         "enabled": True,
         "environment": {"HEADROOM_PROXY_URL": "http://127.0.0.1:9000"},
     }
