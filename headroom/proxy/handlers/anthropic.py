@@ -75,6 +75,7 @@ from headroom.proxy.buffered_ccr_response import (
     buffered_ccr_asgi_call,
 )
 from headroom.proxy.compression_decision import CompressionDecision
+from headroom.proxy.conversation_savings import TurnLineage
 from headroom.proxy.handlers._debug_dump import (
     _debug_dump_mode,
     _redact_debug_value,
@@ -1034,6 +1035,23 @@ class AnthropicHandlerMixin:
     @staticmethod
     def _is_proactive_expansion_block(block: Any) -> bool:
         return isinstance(block, _ProxyExpansionBlock)
+
+    @classmethod
+    def _proactive_expansion_tokens(
+        cls,
+        messages: list[dict[str, Any]],
+        count_text: Callable[[str], int],
+    ) -> int:
+        """Tokens of proxy-injected CCR expansion text in an outbound snapshot."""
+        total = 0
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if cls._is_proactive_expansion_block(block):
+                    total += count_text(str(block.get("text", "")))
+        return total
 
     @classmethod
     def _append_proactive_expansion_after_cached_prefix(
@@ -2240,7 +2258,11 @@ class AnthropicHandlerMixin:
             # them eagerly (the tool-search downgrade below uses this same
             # predicate) and so does a translating backend; there a load does
             # change the provider's key, and the key here counts them.
-            from headroom.cache.prefix_tracker import cache_key_tools, segment_fingerprint
+            from headroom.cache.prefix_tracker import (
+                PrefixCacheTracker,
+                cache_key_tools,
+                segment_fingerprint,
+            )
             from headroom.proxy.helpers import anthropic_first_party_tool_search_supported
 
             _anthropic_target_base_url = upstream_base_url or self.ANTHROPIC_API_URL
@@ -2285,6 +2307,13 @@ class AnthropicHandlerMixin:
                 messages=session_messages,
                 cache_affinity=cache_affinity,
                 cache_ttl_seconds=_cc_ttl,
+            )
+            # Which turn this request is and which it extends, read here while the
+            # lineage resolution above is current. A shared tracker names none.
+            _savings_turn = (
+                prefix_tracker.savings_turn()
+                if isinstance(prefix_tracker, PrefixCacheTracker)  # not test stubs
+                else None
             )
             # Snapshot lineage state once.  Reusing the same pair for delta
             # extraction, byte-stable replay, and breakpoint placement keeps
@@ -3148,6 +3177,10 @@ class AnthropicHandlerMixin:
             # state (matured markers) rides on the prefix tracker — same
             # affinity and TTL cleanup as the freeze state. Advisory:
             # must never fail the request.
+            # Bound when maturation runs, so the final recount can name the
+            # matured Reads this request removes on the wire for the savings
+            # lineage (accounting only; `tokens_saved` is the plain diff).
+            _maturation_mgr = None
             # Not in replay mode: maturation decides from session state.
             if self.config.read_maturation and not _bypass and not prefix_replay_enabled():
                 try:
@@ -3170,6 +3203,7 @@ class AnthropicHandlerMixin:
                         if state is not None:
                             prefix_tracker.restored_maturation_state = None
                             maturation_mgr.restore_state(state)
+                    _maturation_mgr = maturation_mgr
                     # Never below the floor finalize_turn just replayed: the
                     # pipeline's freeze is clamped to what the local compression
                     # cache can byte-replay, which stops at the first tool_result
@@ -4283,6 +4317,10 @@ class AnthropicHandlerMixin:
             _conversation_key = (
                 f"anthropic:{_savings_key}" if isinstance(_savings_key, str) else None
             )
+            _conversation_lineage: TurnLineage | None = None
+            # (proactive expansion tokens, matured Read removals) for the
+            # lineage, set only when the recount below completes.
+            _lineage_inputs: tuple[int, tuple[tuple[str, int], ...]] | None = None
             try:
                 _orig_snapshot = original_client_messages  # noqa: F821 (bound at request start)
                 # Off the event loop (#2810): both passes are CPU-bound real BPE
@@ -4313,6 +4351,20 @@ class AnthropicHandlerMixin:
                     )
                 )
                 optimized_tokens += _retrieve_cost
+                # Matured Reads this request removes on the wire, for the
+                # savings lineage only: a Read already credited to a turn this
+                # one extends is priced as replay, not as new input again.
+                # `tokens_saved` below stays the plain wire diff.
+                _matured: tuple[tuple[str, int], ...] = ()
+                if _maturation_mgr is not None:
+                    try:
+                        _matured = _maturation_mgr.wire_removals(
+                            _orig_snapshot, optimized_messages, tokenizer.count_text
+                        )
+                    except Exception:
+                        # Advisory, like the maturation pass itself: a failure
+                        # here must not skip the recount around it.
+                        logger.debug("maturation wire removals skipped", exc_info=True)
                 # Signed, then clamped once: message text a hook added offsets
                 # the tool definitions it removed (booked on the tag above).
                 tokens_saved = net_hook_tool_saving(
@@ -4327,6 +4379,16 @@ class AnthropicHandlerMixin:
                 # merely normalized a cross-estimator scale difference.
                 if _pre_hook_tokens is not None and optimized_tokens < _pre_hook_tokens:
                     transforms_applied.append("turn_hook")
+                if _savings_turn is not None:
+                    # Proactive expansion text is sent this turn only and the
+                    # tracker strips it, so it is added back (before clamping):
+                    # a lower baseline would make the next turn count the same
+                    # removal as new again. The lineage itself is built after
+                    # the steering charge below.
+                    _lineage_inputs = (
+                        self._proactive_expansion_tokens(optimized_messages, tokenizer.count_text),
+                        _matured,
+                    )
             except Exception:
                 logger.debug("consistency token re-count skipped", exc_info=True)
 
@@ -4409,6 +4471,21 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] OutputShaper(L{_level}/{_src}): "
                                 f"{shape_result.labels}"
                             )
+
+            # The lineage total is the signed difference after the steering
+            # charge, the same net the request books, with proactive expansion
+            # added back before clamping. Measured before steering, a turn
+            # whose steering block grew or shrank against its parent's (a live
+            # verbosity change), or one that only recovers an offset at a fixed
+            # level, priced the steering difference as new input (#5069).
+            # Request totals above are unchanged.
+            if _lineage_inputs is not None and _savings_turn is not None:
+                _expansion_tokens, _lineage_matured = _lineage_inputs
+                _conversation_lineage = TurnLineage(
+                    *_savings_turn,
+                    total=max(0, original_tokens - optimized_tokens + _expansion_tokens),
+                    matured=_lineage_matured,
+                )
 
             # Params stage: the last chance to change what the model WRITES.
             # Emitted here, after every message mutation and after the built-in
@@ -4563,6 +4640,7 @@ class AnthropicHandlerMixin:
                             backend=request_backend,
                             conversation_key=_conversation_key,
                             conversation_tokens_saved=_conversation_saved,
+                            conversation_lineage=_conversation_lineage,
                         )
                     else:
                         async with stage_timer.measure("upstream_connect"):
@@ -4729,6 +4807,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=_conversation_key,
                                 conversation_tokens_saved=_conversation_saved,
+                                conversation_lineage=_conversation_lineage,
                                 attempted_input_tokens=attempted_input_tokens,
                                 provider_input_tokens=(
                                     uncached_input_tokens + cr_tokens + cw_tokens
@@ -4988,6 +5067,7 @@ class AnthropicHandlerMixin:
                     optimized_tokens = original_tokens
                     tokens_saved = 0
                     _conversation_saved = None
+                    _conversation_lineage = None
                     transforms_applied = []
 
                 log_cache_breakpoints(
@@ -5050,6 +5130,7 @@ class AnthropicHandlerMixin:
                         original_messages=original_client_messages,
                         conversation_key=_conversation_key,
                         conversation_tokens_saved=_conversation_saved,
+                        conversation_lineage=_conversation_lineage,
                         original_body_bytes=original_body_bytes,
                         body_mutated=body_mutation_tracker.mutated,
                         mutation_reasons=body_mutation_tracker.reasons,
@@ -6027,6 +6108,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=_conversation_key,
                                 conversation_tokens_saved=_conversation_saved,
+                                conversation_lineage=_conversation_lineage,
                                 attempted_input_tokens=optimized_tokens + tokens_saved,
                                 cache_read_tokens=cr_tokens,
                                 cache_write_tokens=cw_tokens,
