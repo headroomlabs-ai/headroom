@@ -244,6 +244,75 @@ def _chat_response() -> httpx.Response:
     )
 
 
+def test_openai_chat_compression_hooks_receive_user_query(
+    monkeypatch: pytest.MonkeyPatch, sample_messages_with_tools, sample_tool_output_large
+) -> None:
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+    query = "Which batch failed?"
+    messages = sample_messages_with_tools[:-1]
+    messages[-1]["content"] = sample_tool_output_large
+    messages.append({"role": "user", "content": query})
+    queries = []
+    forwarded = []
+
+    class RecordingHooks(CompressionHooks):
+        def pre_compress(self, messages, ctx):
+            queries.append(("pre", ctx.user_query))
+            return messages
+
+        def post_compress(self, event):
+            queries.append(("post", event.user_query))
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            forwarded.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            payload = _chat_response().content
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            app = create_app(
+                ProxyConfig(
+                    openai_api_url=f"http://127.0.0.1:{upstream.server_port}",
+                    hooks=RecordingHooks(),
+                    optimize=True,
+                    disable_kompress=True,
+                    cache_enabled=False,
+                    rate_limit_enabled=False,
+                    stateless=True,
+                )
+            )
+            with TestClient(app, client=("127.0.0.1", 12345)) as client:
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {CREDENTIAL}"},
+                    json={"model": "gpt-4o", "messages": messages},
+                )
+        finally:
+            upstream.shutdown()
+            thread.join()
+
+    assert response.status_code == 200, response.text
+    (request_body,) = forwarded
+    (result,) = (m for m in request_body["messages"] if m["role"] == "tool")
+    assert len(result["content"]) < len(sample_tool_output_large)
+    assert queries == [("pre", query), ("post", query)]
+
+
 def test_openai_chat_warns_for_each_failing_stage(capture) -> None:
     """Through the real handler: after a pre_compress failure, a later compute_biases
     failure of the same type still warns, under its own stage."""
