@@ -6,6 +6,7 @@ effective-value resolution order, and secret masking in the schema/GET views.
 """
 
 import json
+import logging
 import os
 from dataclasses import replace
 
@@ -393,6 +394,148 @@ class TestSecretMasking:
         settings_store.save({"openai_base_url": "https://custom.openai.example.com/v1"})
         stored = settings_store.load()
         assert stored.get("openai_base_url") == "https://custom.openai.example.com/v1"
+
+
+class TestUpstreamGuardKnobs:
+    """The SSRF guard's two operator knobs, reachable from the settings GUI.
+
+    Both are read by ``headroom.proxy.upstream_guard`` straight from the
+    environment, so a stored value only has to reach ``os.environ`` at startup.
+    """
+
+    def test_registry_fields_match_the_guard_env(self):
+        by_key = {f.key: f for f in settings_store.SETTINGS}
+        allowed = by_key["allowed_base_urls"]
+        assert allowed.env == "HEADROOM_ALLOWED_BASE_URLS"
+        assert (allowed.group, allowed.type, allowed.tier) == ("Endpoints", "host-list", "advanced")
+        timeout = by_key["upstream_resolve_timeout_s"]
+        assert timeout.env == "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"
+        assert (timeout.group, timeout.type, timeout.tier) == ("Endpoints", "float", "advanced")
+        assert timeout.minimum is not None and timeout.minimum > 0
+
+    def test_saved_values_reach_the_guard_env(self, workspace, monkeypatch):
+        _clear_env(monkeypatch)
+        settings_store.save(
+            {
+                "allowed_base_urls": " api.freepi.ai, https://gw.example.com ",
+                "upstream_resolve_timeout_s": 8,
+            }
+        )
+        settings_store.apply_to_environ(settings_store.load())
+        assert os.environ["HEADROOM_ALLOWED_BASE_URLS"] == "api.freepi.ai,https://gw.example.com"
+        assert os.environ["HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"] == "8.0"
+
+    def test_resolve_timeout_out_of_range_rejected(self, workspace):
+        with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+            settings_store.save({"upstream_resolve_timeout_s": 0})
+        assert "upstream_resolve_timeout_s" in excinfo.value.field_errors
+
+    def test_allowlist_rejects_entries_the_guard_would_drop(self, workspace):
+        # The guard drops what it cannot parse and still treats a set-but-empty
+        # list as an active allowlist, so a malformed entry saved here would deny
+        # every client-supplied upstream after the restart that applies it.
+        for bad in (
+            "https://gateway.example.com:844x",
+            "https://user:pass@gateway.example.com",
+            "ftp://gateway.example.com",
+            "https://gateway.example.com/api",
+            "gateway.example.com:notaport",
+        ):
+            with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+                settings_store.save({"allowed_base_urls": bad})
+            assert "allowed_base_urls" in excinfo.value.field_errors, bad
+        assert settings_store.load() == {}
+
+    def test_rejected_allowlist_keeps_the_last_valid_one(self, workspace):
+        settings_store.save({"allowed_base_urls": "https://gateway.example.org:8443"})
+        with pytest.raises(settings_store.SettingsValidationError):
+            settings_store.save({"allowed_base_urls": "https://gateway.example.org:844x"})
+        assert settings_store.load()["allowed_base_urls"] == "https://gateway.example.org:8443"
+
+    def test_allowlist_errors_do_not_echo_the_entry(self, workspace):
+        # The message reaches the 422 body, the dashboard, and the warning the
+        # loader logs for a value dropped on startup, so a credential-bearing
+        # entry must be reported by position alone.
+        with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+            settings_store.save(
+                {
+                    "allowed_base_urls": "https://gw.example.org, https://user:s3kr3t@gw.example.org:844x"
+                }
+            )
+        message = excinfo.value.field_errors["allowed_base_urls"]
+        assert "s3kr3t" not in message and "user:" not in message
+        assert message.startswith("entry 2: ")
+
+    def test_invalid_stored_allowlist_dropped_on_load_without_echoing_it(self, workspace, caplog):
+        # A hand-edited or older settings.json can still carry an entry that no
+        # longer parses; the loader drops it and logs why, without the entry.
+        settings_store.paths.ensure_workspace_dir()
+        settings_store.paths.settings_path().write_text(
+            '{"allowed_base_urls": "https://user:s3kr3t@gw.example.org:844x"}', encoding="utf-8"
+        )
+        with caplog.at_level(logging.WARNING):
+            assert settings_store.load() == {}
+        assert "s3kr3t" not in caplog.text
+
+    def test_allowlist_accepts_hosts_and_origins(self, workspace):
+        settings_store.save({"allowed_base_urls": " api.freepi.ai , https://gw.example.com:8443 "})
+        assert settings_store.load()["allowed_base_urls"] == (
+            "api.freepi.ai,https://gw.example.com:8443"
+        )
+
+    def test_seeded_provenance_survives_a_spawned_worker(self, workspace, monkeypatch):
+        # ``headroom proxy --workers N`` seeds the saved settings in the parent
+        # and uvicorn spawns workers that import this module fresh: the marker in
+        # the environment is the only thing that tells them the values are
+        # Headroom's own, not operator exports (which would lock every field).
+        _clear_env(monkeypatch)
+        settings_store.apply_to_environ({"allowed_base_urls": "api.freepi.ai"})
+        monkeypatch.setattr(settings_store, "_SEEDED_ENV", {})
+        field = next(
+            f for f in settings_store.to_schema()["fields"] if f["key"] == "allowed_base_urls"
+        )
+        assert field["env_override"] is False
+        assert field["value"] == "api.freepi.ai"
+
+    def test_pending_clear_is_reported_to_the_ui(self, workspace, monkeypatch):
+        # The file no longer holds the key, but the process still runs the value
+        # it seeded from the file. Without this flag the UI shows that value as
+        # if it were stored, so re-entering it matches the baseline and is never
+        # written -- the restart then applies the clear the operator undid.
+        _clear_env(monkeypatch)
+        settings_store.save({"upstream_resolve_timeout_s": 5})
+        settings_store.apply_to_environ(settings_store.load())
+        assert self._timeout_field()["pending_clear"] is False
+
+        settings_store.save({"upstream_resolve_timeout_s": None})
+        field = self._timeout_field()
+        assert field["stored"] is None
+        assert field["value"] == 5.0
+        assert field["pending_clear"] is True
+
+    def test_never_saved_knob_is_not_a_pending_clear(self, workspace, monkeypatch):
+        _clear_env(monkeypatch)
+        field = self._timeout_field()
+        assert field["stored"] is None
+        assert field["pending_clear"] is False
+
+    @staticmethod
+    def _timeout_field() -> dict:
+        return next(
+            f
+            for f in settings_store.to_schema()["fields"]
+            if f["key"] == "upstream_resolve_timeout_s"
+        )
+
+    def test_seed_marker_carries_digests_not_values(self, workspace, monkeypatch):
+        # The marker is inherited by every worker and by anything a wrapped
+        # process spawns, and seeded values can be credentials, so it must not
+        # be a plaintext copy of the settings.
+        _clear_env(monkeypatch)
+        settings_store.apply_to_environ({"anthropic_extra_headers": '{"Api-Key": "sk-secret"}'})
+        marker = os.environ[settings_store.SEEDED_ENV_MARKER]
+        assert "sk-secret" not in marker
+        assert "ANTHROPIC_TARGET_API_HEADERS" in marker
 
 
 class TestRegistryDriftAgainstClick:

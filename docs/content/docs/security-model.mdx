@@ -64,7 +64,15 @@ the gateway the client named. `HEADROOM_ALLOWED_BASE_URLS` (comma-separated host
 re-permits specific internal endpoints as an explicit operator choice: a bare host
 permits every safe scheme and port on that host, a full URL permits only its exact
 normalized origin. DNS resolution is bounded by `HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S`
-(3 seconds by default).
+(3 seconds by default) and fails closed, so a lookup that overruns it rejects the
+request. Both knobs are editable in the dashboard settings page
+(`/dashboard/settings`, Advanced → Endpoints) and take effect after a proxy restart.
+The stored allowlist is validated against the grammar the guard parses — a host, or an
+origin with a safe scheme and a valid port — so a malformed entry is a form error rather
+than a saved list that the guard empties, which would deny every client-supplied
+upstream. Entries carrying userinfo (`https://user:pass@host`) are refused outright: the
+guard matches host and port only, so the credentials would be stored unused in
+`settings.json`.
 
 **What may ride along with it.** The operator's own `*_extra_headers` secrets — the two
 credential-shaped maps in [the settings store](#the-settings-store) — travel only to a
