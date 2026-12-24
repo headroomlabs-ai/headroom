@@ -307,6 +307,22 @@ while True:
 
 Run this once per collection after upgrading. New saves already write `data` and do not need a second pass.
 
+### Mem0 model configuration
+
+The `qdrant-neo4j` backend uses an OpenAI-compatible client for embeddings and, when pre-extracted facts are absent, Mem0's fallback LLM extraction. To use a gateway or local endpoint that serves different model names or a different embedding dimension than the stock OpenAI defaults, set:
+
+```bash
+HEADROOM_MEM0_LLM_MODEL=my-gateway/extraction-model
+HEADROOM_MEM0_EMBEDDER_MODEL=my-gateway/embedding-model
+HEADROOM_MEM0_EMBEDDING_DIMS=768
+```
+
+The same values are available as `ProxyConfig.mem0_llm_model`, `ProxyConfig.mem0_embedder_model`, and `ProxyConfig.mem0_embedding_dims`, and as explicit constructor arguments on both Mem0 config dataclasses (`llm_model`, `embedder_model`, `embedding_dims`). Explicit arguments win over environment values.
+
+`HEADROOM_MEM0_EMBEDDING_DIMS` is resolved and validated only when the `qdrant-neo4j` memory backend is enabled (before Qdrant/Mem0 initialize). Disabled memory, the local SQLite backend, and cloud Mem0 configs never read it, so a typo cannot break unrelated startup; an explicit `embedding_dims` / `mem0_embedding_dims` override is used as-is instead. A non-integer or non-positive value (for example `768d`) raises `ValueError` on the Qdrant path.
+
+The Qdrant collection is bound to the embedding-model identity so a same-width model switch cannot mix incompatible vectors. With the stock `text-embedding-3-small` / `1536` configuration the name is the configured `collection_name` (default `headroom_memories`). Any other embedder model or dimension maps deterministically to a suffixed collection (`<collection_name>__<model-slug>_<dims>_<hash>`), and the direct Qdrant writes use the same model-bound name. Switching back reuses the original model's collection. Existing memories written under a different model stay in their old collection; to carry them over, either keep the old model or migrate/re-embed them into the new model's collection (set `collection_name` to the old base only after re-embedding with the new model).
+
 ## Provider Compatibility
 
 Memory works with any OpenAI-compatible client:

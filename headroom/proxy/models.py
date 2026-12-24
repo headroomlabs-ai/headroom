@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from headroom.config import resolve_omlx_target_api_url
-from headroom.memory import qdrant_env
+from headroom.memory import mem0_env, qdrant_env
 from headroom.providers.registry import ProviderApiOverrides
 from headroom.proxy.buffered_ccr_response import DEFAULT_BUFFERED_CCR_GRACE_SECONDS
 from headroom.proxy.model_router import ModelRouterConfig
@@ -41,6 +41,19 @@ def _qdrant_env_port_or_default() -> int:
             qdrant_env.DEFAULT_QDRANT_PORT,
         )
         return qdrant_env.DEFAULT_QDRANT_PORT
+
+
+def _mem0_env_dims_or_none() -> int | None:
+    """Resolve a valid ``HEADROOM_MEM0_EMBEDDING_DIMS``, else leave unset.
+
+    This runs on every ``ProxyConfig`` construction, even when memory is off,
+    so it must not crash unrelated startup on a typo. Returning ``None`` keeps
+    "explicit override" distinct from "unset/invalid env": the Qdrant/Mem0
+    path resolves and validates the environment value when that backend is
+    enabled (see ``MemoryConfig.__post_init__``), while disabled and local
+    memory configurations never read it.
+    """
+    return mem0_env.mem0_env_embedding_dims_or_none()
 
 
 def default_periodic_malloc_trim() -> bool:
@@ -502,6 +515,12 @@ class ProxyConfig:
     memory_qdrant_host: str = field(default_factory=qdrant_env.qdrant_env_host)
     memory_qdrant_port: int = field(default_factory=_qdrant_env_port_or_default)
     memory_qdrant_api_key: str | None = field(default_factory=qdrant_env.qdrant_env_api_key)
+    # Mem0 model settings for the qdrant-neo4j backend (defaults resolve from
+    # HEADROOM_MEM0_* env vars so OpenAI-compatible gateways can serve
+    # different model names or embedding dimensions).
+    mem0_llm_model: str = field(default_factory=mem0_env.mem0_env_llm_model)
+    mem0_embedder_model: str = field(default_factory=mem0_env.mem0_env_embedder_model)
+    mem0_embedding_dims: int | None = field(default_factory=_mem0_env_dims_or_none)
     memory_neo4j_uri: str = "neo4j://localhost:7687"
     memory_neo4j_user: str = "neo4j"
     memory_neo4j_password: str = ""
