@@ -1417,6 +1417,41 @@ class TestClassifyCacheMiss:
         assert result.ttl_exceeded is False
         assert result.reason == MISS_UNKNOWN
 
+    def test_tools_change_that_splits_the_lineage_is_a_miss_not_a_cold_start(self):
+        """A continuing conversation whose non-message cache key changed (#1309).
+
+        The store starts a new lineage for the new affinity; the provider
+        misses on the prefix the old lineage had cached. The fresh tracker
+        must report that miss against the predecessor instead of a cold start.
+        """
+        store = SessionTrackerStore()
+        history = [{"role": "user", "content": "x" * 4000}]
+        first_ctx = contextvars.Context()
+        first = first_ctx.run(
+            store.resolve_tracker, "sid", "anthropic", messages=history, cache_affinity="tools-v1"
+        )
+        first_ctx.run(
+            first.update_from_response,
+            cache_read_tokens=0,
+            cache_write_tokens=3200,
+            messages=history,
+        )
+
+        grown = history + [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "more"},
+        ]
+        second_ctx = contextvars.Context()
+        second = second_ctx.run(
+            store.resolve_tracker, "sid", "anthropic", messages=grown, cache_affinity="tools-v2"
+        )
+        assert second is not first
+
+        result = second_ctx.run(second.classify_cache_miss, 0, grown, 5.0)
+        assert result.is_miss is True
+        assert result.expected_cached_tokens == 3200
+        assert result.reason != MISS_COLD_START
+
     def test_resolved_ttl_falls_back_to_provider_default(self):
         assert PrefixCacheTracker("anthropic").resolved_cache_ttl_seconds() == 300
         assert (

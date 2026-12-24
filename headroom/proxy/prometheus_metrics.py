@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from collections.abc import Hashable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -50,6 +51,10 @@ _OTHER_PATH = "other"
 # never fold: the documented headline query selects ``source="tool_search"``.
 MAX_DISTINCT_SAVINGS_ROWS = 256
 _OTHER_SOURCE = "other"
+
+# Recent prompt-cache misses kept for /stats (one row per attributed miss, no
+# content). Enough to read a session's last few misses, small enough to embed.
+CACHE_MISS_RECENT_LIMIT = 50
 
 # Closed label set for headroom_requests_rate_limited_total{source}. Two 429s
 # mean opposite things to an operator: "headroom" is OUR limiter refusing the
@@ -405,6 +410,14 @@ class PrometheusMetrics:
         self.cache_miss_attribution_by_provider: dict[str, dict[str, int]] = defaultdict(
             lambda: defaultdict(int)
         )
+        # Whole-cache-key cause of each miss (headroom.cache.miss_forensics:
+        # model_changed, system_changed, tools_added, ...), per provider, and
+        # the last few misses with their diagnosis for /stats. Hashes and
+        # names only, never content.
+        self.cache_miss_cause_by_provider: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+        self.cache_miss_recent: deque[dict[str, Any]] = deque(maxlen=CACHE_MISS_RECENT_LIMIT)
 
         # Cumulative savings history (timestamp → cumulative tokens saved)
         self.savings_history: list[tuple[str, int]] = []
@@ -533,6 +546,8 @@ class PrometheusMetrics:
             self.cache_bust_count = 0
             self._net_tokens_negative = False
             self.cache_miss_attribution_by_provider.clear()
+            self.cache_miss_cause_by_provider.clear()
+            self.cache_miss_recent.clear()
             self.savings_history = []
 
         with self._stage_timing_lock:
@@ -1387,7 +1402,14 @@ class PrometheusMetrics:
             self._net_tokens_negative = False
         return None
 
-    async def record_cache_miss_attribution(self, provider: str, reason: str) -> None:
+    async def record_cache_miss_attribution(
+        self,
+        provider: str,
+        reason: str,
+        attribution: Any | None = None,
+        *,
+        model: str | None = None,
+    ) -> None:
         """Record why a turn that expected a prompt-cache hit missed instead.
 
         ``reason`` is one of the MISS_* literals produced by
@@ -1395,9 +1417,39 @@ class PrometheusMetrics:
         ``prefix_change``, ``unknown``). Cold starts and hits are not recorded
         — only actual misses against a previously-cached prefix reach here.
         Bucketed per provider so the dashboard can scope or aggregate.
+
+        ``attribution`` is the ``CacheMissAttribution`` itself (duck-typed).
+        When it carries a whole-cache-key ``cause``, that is counted under
+        ``headroom_cache_miss_cause_total`` and the miss is appended to the
+        bounded ``cache_miss_recent`` list with its cause, detail, idle gap and
+        rewrite cost; no request content is kept. A cause outside
+        ``MISS_CAUSES`` is counted as ``unknown``, and the client-supplied
+        model id and detail are length-capped with control characters replaced.
         """
+        cause = getattr(attribution, "cause", None)
+        recent: dict[str, Any] | None = None
+        if cause is not None:
+            from headroom.cache.miss_forensics import metric_cause, safe_label
+
+            # A closed label set: anything else is counted as ``unknown``.
+            cause = metric_cause(cause)
+            detail = getattr(attribution, "cause_detail", None)
+            recent = {
+                "ts": round(time.time(), 3),
+                "provider": provider,
+                "model": safe_label(model) if model is not None else None,
+                "reason": reason,
+                "cause": cause,
+                "detail": safe_label(detail) if detail else None,
+                "idle_s": round(float(getattr(attribution, "idle_seconds", 0.0) or 0.0), 1),
+                "rewrite_tokens": int(getattr(attribution, "rewrite_tokens", 0) or 0),
+                "rewrite_usd": round(float(getattr(attribution, "rewrite_usd", 0.0) or 0.0), 6),
+            }
         async with self._lock:
             self.cache_miss_attribution_by_provider[provider][reason] += 1
+            if cause is not None and recent is not None:
+                self.cache_miss_cause_by_provider[provider][cause] += 1
+                self.cache_miss_recent.append(recent)
         self.savings_tracker.record_lifetime_cache_miss(provider=provider, reason=reason)
 
     # ------------------------------------------------------------------
@@ -1778,6 +1830,24 @@ class PrometheusMetrics:
                         lines.append(
                             f'headroom_cache_miss_attribution_total{{provider="{_safe_provider}",'
                             f'reason="{_escape_label_value(str(_reason))}"}} {_count}'
+                        )
+                lines.append("")
+
+            if self.cache_miss_cause_by_provider:
+                lines.extend(
+                    [
+                        "# HELP headroom_cache_miss_cause_total Cache misses on an expected-cached "
+                        "prefix, bucketed by the first changed cache-key segment "
+                        "(model_changed|tools_added|system_changed|...|unknown)",
+                        "# TYPE headroom_cache_miss_cause_total counter",
+                    ]
+                )
+                for _provider, _causes in self.cache_miss_cause_by_provider.items():
+                    _safe_provider = _escape_label_value(str(_provider))
+                    for _cause, _count in _causes.items():
+                        lines.append(
+                            f'headroom_cache_miss_cause_total{{provider="{_safe_provider}",'
+                            f'cause="{_escape_label_value(str(_cause))}"}} {_count}'
                         )
                 lines.append("")
 

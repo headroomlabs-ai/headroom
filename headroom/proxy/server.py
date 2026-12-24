@@ -6514,6 +6514,15 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # _build_stats_payload bakes these in; strip for network callers.
             payload.pop("recent_requests", None)
             payload.pop("request_logs", None)
+            # Per-miss rows name the model and the changed tool, the same
+            # class of metadata as recent_requests.
+            prefix_cache = payload.get("prefix_cache")
+            if isinstance(prefix_cache, dict) and isinstance(
+                prefix_cache.get("miss_attribution"), dict
+            ):
+                miss_attribution = dict(prefix_cache["miss_attribution"])
+                miss_attribution.pop("recent", None)
+                payload["prefix_cache"] = {**prefix_cache, "miss_attribution": miss_attribution}
             # Same fields /stats-lifetime and /quota withhold from this caller.
             # Rebuild the nested dicts: the cached snapshot is shared.
             for tracker in get_quota_registry().trackers:

@@ -85,6 +85,27 @@ topk(5, rate(headroom_stage_timing_ms_sum[5m]) / rate(headroom_stage_timing_ms_c
 | `headroom_uncached_input_tokens_total{provider}` | Input tokens that missed cache entirely. |
 | `headroom_cache_bust_total` | Requests where compression broke a cached prefix. **Should stay near zero.** |
 | `headroom_cache_miss_attribution_total{provider,reason}` | Why a cached prefix missed — `ttl_expiry`, `prefix_change`, `unknown`. |
+| `headroom_cache_miss_cause_total{provider,cause}` | The same misses (Anthropic only) by the first cache-key segment that changed. Closed set: `model_changed`, `tools_added`, `tools_removed`, `tools_reordered`, `tool_defer_toggled`, `tool_schema_changed`, `speed_changed` (`speed: "fast"` switched on or off), `system_volatile` (only timestamps, UUIDs or hashes in the system prompt differ), `system_changed`, `tool_choice_changed`, `thinking_changed`, `output_config_changed` (an explicit effort equal to the model's default counts as omitted), `ttl_downgraded` (a `cache_control` checkpoint now asks for a shorter TTL), `history_shortened`, `message_rewritten`, `images_added` / `images_removed` (images appeared in or left the prompt, which re-keys the message cache), `unknown` (nothing the proxy can see changed, e.g. provider-side eviction). |
+
+`/stats` carries the same data under `prefix_cache.miss_attribution`: `totals` and
+`by_provider` per reason, `causes` and `causes_by_provider` per cause, and `recent`, the
+last 50 misses (timestamp, provider, model, reason, cause, `detail` such as `tool:WebSearch`
+or `system[1]`, idle seconds, `rewrite_tokens` and `rewrite_usd`, the cost of this turn's
+cache write). `recent` names models and tools, so network callers get it only with the
+proxy token or from a dashboard CIDR (see the security model). No prompt content is kept.
+
+A miss counts only when the previous turn left a cached prefix. Since cause attribution,
+that includes the first turn of a lineage the proxy split off because the cache key changed
+under a continuing conversation (tools, model, `tool_choice`, thinking, `output_config`,
+or the system prompt under one `x-headroom-session-id`). Those turns used to be uncounted
+cold starts, so miss totals and `prefix_change_pct` read higher than before for the same
+traffic. Without `x-headroom-session-id` the session id hashes the model and system prompt,
+so a model switch or system prompt change there still starts a new session and is a cold
+start, not a `model_changed` or `system_*` miss. A split turn is linked to its predecessor
+only when it extends the longest matching history of its session with a new assistant reply,
+so a fan-out worker or a side query that shares an opening but has its own system prompt stays
+a cold start. A side query that resends the whole conversation including the latest reply
+cannot be told apart from a real system change and counts as one.
 
 ```promql
 # Cache hit rate by provider

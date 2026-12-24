@@ -508,12 +508,29 @@ def build_prefix_cache_stats(
         round(_miss_totals["prefix_change"] / _attributed * 100, 1) if _attributed > 0 else 0.0
     )
 
+    # Whole-cache-key causes (model_changed, system_changed, tools_added, ...)
+    # and the last few misses with their diagnosis. The ``recent`` rows name
+    # models and tools, so /stats embeds them only for callers it already
+    # trusts with per-request metadata (see the ``recent_requests`` gate).
+    _cause_totals: dict[str, int] = {}
+    _cause_by_provider: dict[str, dict[str, int]] = {}
+    for _provider, _causes in metrics.cache_miss_cause_by_provider.items():
+        provider_causes = {cause: int(count) for cause, count in _causes.items() if count}
+        if not provider_causes:
+            continue
+        _cause_by_provider[_provider] = provider_causes
+        for cause, count in provider_causes.items():
+            _cause_totals[cause] = _cause_totals.get(cause, 0) + count
+
     return {
         "by_provider": by_provider,
         "totals": totals,
         "miss_attribution": {
             "totals": _miss_totals,
             "by_provider": _miss_by_provider,
+            "causes": _cause_totals,
+            "causes_by_provider": _cause_by_provider,
+            "recent": list(metrics.cache_miss_recent),
         },
         "prefix_freeze": {
             "busts_avoided": metrics.prefix_freeze_busts_avoided,

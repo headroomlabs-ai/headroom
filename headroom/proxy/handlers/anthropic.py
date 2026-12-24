@@ -2252,12 +2252,16 @@ class AnthropicHandlerMixin:
             )
             from headroom.proxy import runtime_env
 
-            if (
-                not _third_party_anthropic_upstream
-                and getattr(self, "anthropic_backend", None) is None
-                and runtime_env.getenv("HEADROOM_DEFERRED_TOOL_AFFINITY", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-            ):
+            # Where deferred tools reach the provider eagerly they key its
+            # cache; the miss diagnosis needs the same answer
+            # (RequestKeyFingerprint.deferred_tools_keyed).
+            _deferred_tools_keyed = (
+                _third_party_anthropic_upstream
+                or getattr(self, "anthropic_backend", None) is not None
+            )
+            if not _deferred_tools_keyed and runtime_env.getenv(
+                "HEADROOM_DEFERRED_TOOL_AFFINITY", "1"
+            ).strip().lower() not in ("0", "false", "no", "off"):
                 affinity_tools = cache_key_tools(affinity_tools)
             cache_affinity = segment_fingerprint(
                 {
@@ -4688,10 +4692,22 @@ class AnthropicHandlerMixin:
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
+                            from headroom.cache.miss_forensics import RequestKeyFingerprint
+
+                            # A translating backend sends deferred tools eagerly.
+                            key_fingerprint = RequestKeyFingerprint.from_request(
+                                body, deferred_tools_keyed=True
+                            )
                             miss = prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cr_tokens,
                                 current_forwarded_messages=tracker_forwarded,
+                                key_fingerprint=key_fingerprint,
+                                cache_write_tokens=cw_tokens,
+                                model=model,
+                                cache_write_5m_tokens=cw_5m_tokens,
+                                cache_write_1h_tokens=cw_1h_tokens,
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -4702,20 +4718,17 @@ class AnthropicHandlerMixin:
                             )
                             if miss.is_miss:
                                 logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
                                 )
                                 await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                    provider_name, miss.reason, miss, model=model
                                 )
                         prefix_tracker.update_from_response(
                             cache_read_tokens=cr_tokens,
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            key_fingerprint=key_fingerprint,
                         )
 
                         await self._record_request_outcome(
@@ -5060,6 +5073,7 @@ class AnthropicHandlerMixin:
                         client_beta=client_anthropic_beta or "",
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
                         declared_context_limit=declared_context_limit,
+                        deferred_tools_keyed=_deferred_tools_keyed,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5902,10 +5916,21 @@ class AnthropicHandlerMixin:
                         # `hasattr` guard: some tests inject a SimpleNamespace stub
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
+                        key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
+                            from headroom.cache.miss_forensics import RequestKeyFingerprint
+
+                            key_fingerprint = RequestKeyFingerprint.from_request(
+                                body, deferred_tools_keyed=_deferred_tools_keyed
+                            )
                             miss = prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cr_tokens,
                                 current_forwarded_messages=tracker_forwarded,
+                                key_fingerprint=key_fingerprint,
+                                cache_write_tokens=cw_tokens,
+                                model=model,
+                                cache_write_5m_tokens=cw_5m_tokens,
+                                cache_write_1h_tokens=cw_1h_tokens,
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -5916,14 +5941,10 @@ class AnthropicHandlerMixin:
                             )
                             if miss.is_miss:
                                 logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
                                 )
                                 await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                    provider_name, miss.reason, miss, model=model
                                 )
 
                         prefix_tracker.update_from_response(
@@ -5931,6 +5952,7 @@ class AnthropicHandlerMixin:
                             cache_write_tokens=cw_tokens,
                             messages=next_forwarded_messages,
                             original_messages=next_original_messages,
+                            key_fingerprint=key_fingerprint,
                         )
 
                         # Cache response under the SAME key it was looked up by:
