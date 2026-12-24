@@ -101,12 +101,32 @@ them apart by presence):
   a visible row instead of a silent gap.
 * ``client_versions`` — the harness's own release (``claude-code 2.1.311``).
   Harness releases change request shape far more often than Headroom does.
+* ``credentials`` — requests by harness and by kind of credential (``oauth``
+  for a subscription or ChatGPT login, ``api_key``, ``other``, ``none``). The
+  proxy's ``AuthMode`` cannot answer this: it reads every known coding harness
+  as ``subscription`` from the User-Agent, whatever key it carries.
 * ``install`` — how old this install id is, and whether it lives in a
   container or CI job. Separates a returning user from an id that is minted
   fresh on every run.
 * A session that is at least half a day old is closed by the first request on
   a later UTC day (``ended: "rollover"``), so an always-on proxy reports about
   one row per day instead of a single total that grows for weeks.
+
+* ``conversations`` — how many conversations the session carried and how its
+  turns and tokens divide between a harness's main conversation and the
+  helper (sub-agent) conversations it started, with how large each one was
+  when it opened and how many model calls it made. A helper re-reads its
+  opening context on every call, so this is the only way to see what that
+  fixed context costs. See :func:`_conversation` for how a request is
+  classified; whatever groups requests into a conversation stays in this
+  process and is never sent.
+
+* ``launch`` — the session's turns and tokens by how Claude Code says it was
+  started: interactively, headless (``claude -p``, the GitHub Action, the
+  Agent SDK) or by a scheduled task. Two short labels from the attribution
+  line Claude Code puts at the top of its ``system`` prompt; no other part of
+  that line, and nothing else from the prompt, is read. See
+  :func:`_launch_label`.
 
 Everything added is a counter, a ratio, or a slug from a vocabulary that is
 closed in code. Two things are still refused on principle: anything derived
@@ -132,11 +152,14 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
+from headroom.telemetry.images import ImageFact, scan_request
 from headroom.utils import remember_bounded
 
 logger = logging.getLogger(__name__)
@@ -394,6 +417,9 @@ _USAGE_FIELDS = (
 # these rows, so the cap is what bounds them.
 MAX_USAGE_ROWS = 8
 MAX_CLIENT_VERSIONS = 16
+MAX_CREDENTIAL_ROWS = 16
+# Mirrors the return values of `credential_kind` in headroom/proxy/auth_policy.py.
+_CREDENTIAL_KINDS = frozenset({"oauth", "api_key", "other", "none"})
 # Every harness name `client_usage` and `client_versions` may carry. The value
 # comes from `classify_client`, which returns the caller's own `X-Client`
 # header when one is sent, so a shape check alone would put whatever a caller
@@ -438,6 +464,67 @@ _VERSION_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){0,2}$")
 ROLLOVER_MIN_AGE_S = 12 * 3600.0
 _INSTALL_AGE_CAP_DAYS = 9999
 
+# ---------------------------------------------------------- conversations --
+# Who a conversation belongs to. `main` and `helper` are only ever claimed on a
+# harness's own statement (see `_conversation`); everything else is `unknown`.
+_ROLE_MAIN = "main"
+_ROLE_HELPER = "helper"
+_ROLE_UNKNOWN = "unknown"
+# Input-side size of a conversation's opening request. Finer than
+# `turn_tokens` below 64K because that is where the answers lie: a helper
+# limited to a few tools opens near 10K and a general-purpose one near 50K.
+_START_TOKEN_EDGES: tuple[float, ...] = (2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000)
+# Model calls in one conversation: 1, 2-5, 6-20, 21-50, 51-100, over 100.
+_CALL_EDGES: tuple[float, ...] = (2, 6, 21, 51, 101)
+# A request with more messages than this is not a conversation's opening. An
+# opening is one user message, or two when a system message rides with it
+# (OpenAI chat, and Claude Code's trailing system reminder); the second call
+# of any conversation already carries three.
+_OPENING_MAX_MESSAGES = 2
+# A conversation "started alongside" another when it opened within this long
+# of any other conversation's latest request.
+_ALONGSIDE_WINDOW_S = 60.0
+# Conversations followed per session. Each costs two short strings and three
+# integers in memory; past the cap further ones still land in the per-role
+# token totals and are counted in `untracked_turns`.
+MAX_TRACKED_CONVERSATIONS = 4096
+# Most extra model requests one turn is believed to have made. The streaming
+# handler stops at four (`_MEMORY_CONTINUATION_MAX_ROUNDS`); the value arrives
+# through `tags`, so it is clamped, not trusted.
+_MAX_CONTINUATION_ROUNDS = 8
+# The ids a harness sends are caller-controlled header values.
+_AGENT_ID_CHARS = 64
+# (session id, agent id) as the harness stated them on the current request, or
+# None. Set by the proxy's HTTP middleware and read when that request's
+# outcome is folded, the same route `set_current_project` takes. Used only to
+# group requests inside this process: neither id is ever emitted.
+_request_agent: ContextVar[tuple[str, str] | None] = ContextVar(
+    "headroom_beacon_request_agent", default=None
+)
+
+# ----------------------------------------------------------------- launch --
+# `cc_entrypoint` and `cc_workload` values that are sent as they are. The line
+# is text a caller controls, so a value is held to these lists and not to a
+# shape: a short identifier can still be a project or customer name. A value
+# Claude Code adds later counts as "other" until it is listed here and in the
+# Worker (LAUNCH_ENTRYPOINT / LAUNCH_WORKLOAD in deploy/beacon/worker.js).
+_LAUNCH_ENTRYPOINTS = frozenset(
+    {"cli", "sdk-cli", "sdk-ts", "sdk-py", "claude-vscode", "claude-code-github-action"}
+)
+_LAUNCH_WORKLOADS = frozenset({"cron"})
+# The request carried no such field: every client that is not Claude Code.
+_LAUNCH_NONE = "none"
+# Rows of `launch` before the rest pool into ("other", "other"). The lists
+# allow twice as many pairs; a session has two or three, and a full set of
+# rows would push the worst-case event past the oldest receiver's size limit.
+MAX_LAUNCH_ROWS = 12
+# (entrypoint, workload) as the current request's `system` stated them, or
+# None. Set by the Anthropic handler once the body is parsed and read when
+# that request's outcome is folded, which for a stream is after its last event.
+_request_launch: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
+    "headroom_beacon_request_launch", default=None
+)
+
 # Environment variables whose values may be reported, by name. An allowlist,
 # never a dump of the environment: a variable absent from this tuple cannot
 # reach the wire whatever it holds, and every value that does is put through
@@ -452,6 +539,7 @@ _CONFIG_ENV_KEYS = (
     "HEADROOM_MODE",
     "HEADROOM_SAVINGS_PROFILE",
     "HEADROOM_DEPLOYMENT_PROFILE",
+    "HEADROOM_PRESET",
     "HEADROOM_ROLLOUT_CHANNEL",
     "HEADROOM_CCR_BACKEND",
     "HEADROOM_MEMORY_INJECTION_MODE",
@@ -507,6 +595,99 @@ _staged_tool_shapes: dict[str, list[int]] = {}
 # the User-Agent, and it runs before any outcome exists. See
 # `record_client_version`.
 _staged_client_versions: dict[tuple[str, str], int] = {}
+# (harness, credential kind) -> requests. Staged for the same reason. See
+# `record_credential`.
+_staged_credentials: dict[tuple[str, str], int] = {}
+
+# Bucket edges for the two image size distributions: decoded bytes, and the
+# longer side in pixels. 1568 is where Anthropic starts downscaling.
+_IMAGE_BYTES_EDGES: tuple[float, ...] = (16_384, 65_536, 262_144, 1_048_576, 4_194_304)
+_IMAGE_SIDE_EDGES: tuple[float, ...] = (256, 512, 1024, 1568, 2048, 4096)
+
+
+@dataclass
+class _ImageTally:
+    """Running image counts. One is staged per process and one lives on each
+    session; the staged one is merged in when the next outcome folds.
+
+    Everything here describes the images a turn ADDED (see
+    headroom/telemetry/images.py), so a screenshot resent for forty turns is
+    counted once. `requests` is requests that added at least one.
+    """
+
+    requests: int = 0
+    new: int = 0
+    max_per_request: int = 0
+    # (media, source, origin) -> [images, decoded bytes]. Closed vocabulary:
+    # 5 media x 4 sources x 2 origins.
+    kinds: dict[tuple[str, str, str], list[int]] = field(default_factory=dict)
+    bytes_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_BYTES_EDGES) + 1))
+    side_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_SIDE_EDGES) + 1))
+    # technique slug -> requests compressed with it. Per request, not per
+    # image: the compressor reports one result per request.
+    compression: dict[str, int] = field(default_factory=dict)
+
+    def add_request(self, facts: tuple[ImageFact, ...]) -> None:
+        self.requests += 1
+        self.new += len(facts)
+        self.max_per_request = max(self.max_per_request, len(facts))
+        for fact in facts:
+            row = self.kinds.setdefault((fact.media, fact.source, fact.origin), [0, 0])
+            row[0] += 1
+            row[1] += fact.nbytes
+            if fact.nbytes > 0:
+                self.bytes_hist[_bucket(_IMAGE_BYTES_EDGES, fact.nbytes)] += 1
+            if fact.width > 0 and fact.height > 0:
+                self.side_hist[_bucket(_IMAGE_SIDE_EDGES, max(fact.width, fact.height))] += 1
+
+    def add_compression(self, technique: str, n: int = 1) -> None:
+        if technique not in self.compression and len(self.compression) >= MAX_STRATEGIES:
+            return
+        self.compression[technique] = self.compression.get(technique, 0) + n
+
+    def merge(self, other: _ImageTally) -> None:
+        self.requests += other.requests
+        self.new += other.new
+        self.max_per_request = max(self.max_per_request, other.max_per_request)
+        for key, (n, nbytes) in other.kinds.items():
+            row = self.kinds.setdefault(key, [0, 0])
+            row[0] += n
+            row[1] += nbytes
+        for mine, theirs in (
+            (self.bytes_hist, other.bytes_hist),
+            (self.side_hist, other.side_hist),
+        ):
+            for index, count in enumerate(theirs):
+                mine[index] += count
+        for technique, n in other.compression.items():
+            self.add_compression(technique, n)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "requests": self.requests,
+            "new": self.new,
+            "max_per_request": self.max_per_request,
+            "by_kind": [
+                {"media": media, "source": source, "origin": origin, "n": n, "bytes": nbytes}
+                for (media, source, origin), (n, nbytes) in sorted(self.kinds.items())
+            ],
+            "hist": {
+                "bytes": {"edges": list(_IMAGE_BYTES_EDGES), "counts": list(self.bytes_hist)},
+                "long_side_px": {"edges": list(_IMAGE_SIDE_EDGES), "counts": list(self.side_hist)},
+            },
+            "compression": [
+                {"technique": name, "n": n} for name, n in sorted(self.compression.items())
+            ],
+        }
+
+
+# Image counts from the request path, keyed by request id and claimed only by
+# that request's outcome. Not a single process-wide tally like the tables
+# above: a request the proxy rejects locally (rate limit, budget) never
+# produces an outcome, and its images must not land in whichever turn folds
+# next. Bounded because those orphans are never claimed; the oldest go first.
+MAX_PENDING_IMAGE_REQUESTS = 256
+_staged_images: dict[str, _ImageTally] = {}
 
 
 def _pct(numerator: float, denominator: float) -> float:
@@ -566,19 +747,6 @@ def _bump(counter: dict[str, int], key: str, *, cap: int = MAX_SHAPES) -> None:
     counter[key] = counter.get(key, 0) + 1
 
 
-def _tool_saved(tags: Any) -> int:
-    """Tool-schema tokens saved on one turn. These live only in tags — see the
-    same arithmetic in emit_request_outcome, which feeds the local dashboard."""
-    total = 0
-    if isinstance(tags, dict):
-        for tag in ("tool_search_deferred_tokens", "turn_hook_tools_saved_tokens"):
-            try:
-                total += int(tags.get(tag, 0) or 0)
-            except (TypeError, ValueError):
-                pass
-    return total
-
-
 def _add_usage(table: dict[str, list[int]], key: str, values: tuple[int, ...]) -> None:
     """Add one turn to a usage table. Past the cap, new keys pool into "other".
 
@@ -590,6 +758,61 @@ def _add_usage(table: dict[str, list[int]], key: str, values: tuple[int, ...]) -
     row = table.setdefault(key, [0] * len(values))
     for index, value in enumerate(values):
         row[index] += value
+
+
+def _launch_label(value: Any, known: frozenset[str]) -> str:
+    """One `launch` label: a *known* value, "none" when absent, else "other"."""
+    if value is None:
+        return _LAUNCH_NONE
+    text = value.lower() if isinstance(value, str) else ""
+    return text if text in known else "other"
+
+
+def _conversation(
+    agent: tuple[str, str] | None, conversation_key: Any
+) -> tuple[tuple[str, ...] | None, str]:
+    """The in-memory key of the conversation a request belongs to, and its role.
+
+    Claude Code states both facts in request headers: every request carries
+    `x-claude-code-session-id`, and a request made by a sub-agent also carries
+    `x-claude-code-agent-id`, one id per sub-agent (captured from Claude Code
+    2.1.353; the same requests say `cc_is_subagent=true` in their billing
+    line). So an agent id means `helper`, a session id alone means `main`, and
+    the pair is the conversation. The harness's own side requests (a title, a
+    summary) carry the session id and no agent id, and count toward `main`.
+
+    No other harness is known to state it, so their conversations are
+    `unknown`, grouped by the handler's savings-accounting key
+    (`RequestOutcome.conversation_key`). That key is absent on turns the
+    handler did not measure (uncompressed, or an incremental Responses body);
+    those are counted in `unkeyed_turns` and belong to no conversation. The key
+    also changes when the handler's cache tracker for a conversation expires
+    (ten idle minutes by default), so one long `unknown` conversation can
+    appear as several: each later piece is first seen mid-way and is counted
+    in `joined_midway`. Read `conversations - joined_midway` as the
+    conversations that started here. Nothing is inferred from timing, size or tool lists: a
+    guess here would be read downstream as a measurement.
+    """
+    if agent is not None:
+        session, agent_id = agent
+        return ("harness", session, agent_id), _ROLE_HELPER if agent_id else _ROLE_MAIN
+    if conversation_key:
+        return ("proxy", str(conversation_key)), _ROLE_UNKNOWN
+    return None, _ROLE_UNKNOWN
+
+
+def _input_side_tokens(get: Callable[..., Any]) -> int:
+    """What one request sent, as the provider counted it.
+
+    Uncached, cache-read and cache-written input together: the whole prompt
+    with its system text and tool definitions, which `original_tokens` (the
+    messages, on Headroom's tokenizer) leaves out. An inferred write is the
+    uncached tokens again (see `_USAGE_FIELDS`) and is not added twice. Falls
+    back to `original_tokens` where the provider reported nothing.
+    """
+    written = 0 if get("cache_inferred", False) else int(get("cache_write_tokens") or 0)
+    reported = int(get("uncached_input_tokens") or 0) + int(get("cache_read_tokens") or 0) + written
+    return reported or int(get("original_tokens") or 0)
 
 
 def _known_client(value: Any) -> str:
@@ -938,6 +1161,63 @@ class _Session:
     client_usage: dict[str, list[int]] = field(default_factory=dict)
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    images: _ImageTally = field(default_factory=_ImageTally)
+    credentials: dict[tuple[str, str], int] = field(default_factory=dict)
+    # (entrypoint, workload) -> one count per `_USAGE_FIELDS` column.
+    launch_usage: dict[tuple[str, str], list[int]] = field(default_factory=dict)
+    # role -> one count per `_USAGE_FIELDS` column.
+    role_usage: dict[str, list[int]] = field(default_factory=dict)
+    # conversation key -> [role, model calls, opening input-side tokens, still
+    # opening, first seen mid-way]. The
+    # keys hold ids and never leave the process: `_conversation_rows` reads
+    # the values only. Bounded by MAX_TRACKED_CONVERSATIONS.
+    conversations: dict[tuple[str, ...], list[Any]] = field(default_factory=dict)
+    started_alongside: dict[str, int] = field(default_factory=dict)
+    conversation_seen: float | None = None
+    untracked_turns: int = 0
+    unkeyed_turns: int = 0
+
+    def _conversation_rows(self) -> list[dict[str, Any]]:
+        """One row per role: its usage, and its conversations as two histograms.
+
+        Built from the per-conversation tallies at emit time, not counted as
+        requests arrive, because a conversation's call count and its opening
+        size both change after it is first seen and a histogram cannot move a
+        sample it has already placed.
+        """
+        tallies: dict[str, list[Any]] = {}
+        for role, calls, start, _opening, midway in self.conversations.values():
+            tally = tallies.setdefault(
+                role, [0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1), 0]
+            )
+            tally[4] += midway
+            tally[0] += 1
+            if start > 0:
+                tally[1][_bucket(_START_TOKEN_EDGES, start)] += 1
+                tally[2] += start
+            # A conversation answered only from Headroom's response cache made
+            # no model call and is in no bucket.
+            if calls > 0:
+                tally[3][_bucket(_CALL_EDGES, calls)] += 1
+        rows = []
+        for role in sorted(set(self.role_usage) | set(tallies)):
+            count, start_counts, start_sum, call_counts, midway_count = tallies.get(
+                role, (0, [0] * (len(_START_TOKEN_EDGES) + 1), 0, [0] * (len(_CALL_EDGES) + 1), 0)
+            )
+            usage = self.role_usage.get(role, [0] * len(_USAGE_FIELDS))
+            rows.append(
+                {
+                    "role": role,
+                    "conversations": count,
+                    "started_alongside": self.started_alongside.get(role, 0),
+                    "joined_midway": midway_count,
+                    **dict(zip(_USAGE_FIELDS, usage, strict=True)),
+                    "start_tokens": start_counts,
+                    "start_tokens_sum": start_sum,
+                    "calls": call_counts,
+                }
+            )
+        return rows
 
     def observe(self, name: str, value: float) -> None:
         """Record one sample into a named histogram."""
@@ -1369,7 +1649,64 @@ class _Session:
                 {"client": client, "version": version, "n": count}
                 for (client, version), count in sorted(self.client_versions.items())
             ],
+            # Requests by harness and credential kind: a subscription login or
+            # an API key. Counted at the HTTP layer like `client_versions`, so
+            # the same reading applies: requests, not turns.
+            "credentials": [
+                {"client": client, "kind": kind, "n": count}
+                for (client, kind), count in sorted(self.credentials.items())
+            ],
             "install": _install_facts(),
+            # The session divided by who was talking: a harness's `main`
+            # conversation, the `helper` (sub-agent) conversations it started,
+            # and `unknown` for everything no harness labelled. `n` and the
+            # token columns are the same per-turn quantities as `client_usage`
+            # and sum to the session the same way.
+            #
+            # `conversations` counts distinct conversations, `calls` is how
+            # many model calls each made and `start_tokens` how much input its
+            # opening request carried (`start_tokens_sum` over the same
+            # conversations, so a mean needs no bucket midpoints). A
+            # conversation first seen mid-way has no opening and is in
+            # `conversations`, `calls` and `joined_midway` only. `calls` counts
+            # requests that reached a model: a reply served from Headroom's
+            # response cache adds none, and a turn the proxy continued itself
+            # adds one per continuation. `started_alongside` counts the
+            # ones that opened within a minute of another conversation's
+            # request: the only concurrency signal for an `unknown` harness,
+            # and deliberately not called a helper count.
+            "conversations": {
+                "by_role": self._conversation_rows(),
+                "start_token_edges": list(_START_TOKEN_EDGES),
+                "call_edges": list(_CALL_EDGES),
+                # Turns of conversations past MAX_TRACKED_CONVERSATIONS. They
+                # are in the usage columns above and in no histogram.
+                "untracked_turns": self.untracked_turns,
+                # Turns that named no conversation at all. In the usage
+                # columns, in no conversation count and no histogram.
+                "unkeyed_turns": self.unkeyed_turns,
+                "truncated": self.untracked_turns > 0,
+            },
+            # The session divided by how Claude Code says it was started:
+            # `entrypoint` is `cli` for an interactive session and `sdk-cli`
+            # for a headless one, `workload` is `cron` on a turn a scheduled
+            # task started. Both are "none" for a request that did not say
+            # (every other client) and "other" for a value that is not a short
+            # identifier. `n` and the token columns are the per-turn quantities
+            # of `client_usage` and sum to the session the same way.
+            "launch": [
+                {
+                    "entrypoint": entrypoint,
+                    "workload": workload,
+                    **dict(zip(_USAGE_FIELDS, usage, strict=True)),
+                }
+                for (entrypoint, workload), usage in sorted(self.launch_usage.items())
+            ],
+            # Images each turn added, counted once however often the history
+            # resends them: their type, where they came from
+            # (a user upload or a tool result), their size and dimensions, and
+            # which image-compression technique ran. No pixels, hashes or URLs.
+            "images": self.images.payload(),
         }
 
 
@@ -1395,8 +1732,21 @@ class SessionAggregator:
         self._lock = threading.Lock()
         self._current: _Session | None = None
 
-    def record(self, outcome: Any, *, source: str = "proxy", now: float | None = None) -> None:
-        """Fold one request outcome into the live session. Never raises."""
+    def record(
+        self,
+        outcome: Any,
+        *,
+        source: str = "proxy",
+        now: float | None = None,
+        agent: tuple[str, str] | None = None,
+        launch: tuple[str | None, str | None] | None = None,
+    ) -> None:
+        """Fold one request outcome into the live session. Never raises.
+
+        ``agent`` is the (session id, agent id) pair the harness stated on
+        this request, if it stated one. See :func:`_conversation`. ``launch``
+        is the (entrypoint, workload) pair Claude Code stated on it, as sent.
+        """
         now = time.time() if now is None else now
         pending: list[dict[str, Any]] = []
         try:
@@ -1428,7 +1778,7 @@ class SessionAggregator:
                         last_emit=now,
                     )
                     self._current = live
-                _fold(live, outcome, now, source)
+                _fold(live, outcome, now, source, agent, launch)
                 # Heartbeat. Same session id, running totals — a later report
                 # supersedes an earlier one rather than adding to it.
                 if now - live.last_emit >= self._flush_s:
@@ -1471,7 +1821,14 @@ class SessionAggregator:
             logger.debug("telemetry: session emit failed", exc_info=True)
 
 
-def _fold(sess: _Session, outcome: Any, now: float, source: str = "proxy") -> None:
+def _fold(
+    sess: _Session,
+    outcome: Any,
+    now: float,
+    source: str = "proxy",
+    agent: tuple[str, str] | None = None,
+    launch: tuple[str | None, str | None] | None = None,
+) -> None:
     """Duck-typed against RequestOutcome so field moves don't break the beacon.
 
     Duck-typing is what lets the MCP path reuse this: ``_McpCompression`` sets
@@ -1542,9 +1899,12 @@ def _fold(sess: _Session, outcome: Any, now: float, source: str = "proxy") -> No
     # problem, not a compression problem, and the two are indistinguishable
     # from the token counts alone.
     tags = get("tags", None) or {}
-    tool_saved = _tool_saved(tags)
+    # Tool-schema savings live only in tags — see the same arithmetic in
+    # emit_request_outcome, which feeds the local dashboard. One sum feeds both
+    # the session total and the usage tables, so the tables add back up to it.
+    tool_saved = tool_schema_saved_from_tags(tags)
+    sess.tool_saved_tokens += tool_saved
     if isinstance(tags, dict):
-        sess.tool_saved_tokens += tool_saved
         for tag in _REASON_TAGS:
             if tag in tags:
                 key = f"{tag.removesuffix('_reason')}:{_safe_slug(tags[tag])}"
@@ -1569,7 +1929,7 @@ def _fold(sess: _Session, outcome: Any, now: float, source: str = "proxy") -> No
     # `_fold` before the caller's heartbeat check and costs a whole emission,
     # which is a v1 consequence for a v2 fault.
     try:
-        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved)
+        _fold_extra(sess, get, now, prev_seen, tags, status, source, tool_saved, agent, launch)
     except Exception:
         logger.debug("telemetry: v2 fold failed", exc_info=True)
 
@@ -1583,6 +1943,8 @@ def _fold_extra(
     status: int,
     source: str = "proxy",
     tool_saved: int = 0,
+    agent: tuple[str, str] | None = None,
+    launch: tuple[str | None, str | None] | None = None,
 ) -> None:
     """Fold the schema-v2 signals. Additive by construction.
 
@@ -1635,9 +1997,24 @@ def _fold_extra(
     # A model id no public registry vouches for can carry an org name (see
     # `_public_model`), so it is pooled, never sent.
     _add_usage(sess.model_usage, _public_model(str(get("model", "") or "")) or "other", turn)
+    _fold_conversation(sess, get, now, status, turn, agent)
+    entrypoint, workload = launch or (None, None)
+    launch_key = (
+        _launch_label(entrypoint, _LAUNCH_ENTRYPOINTS),
+        _launch_label(workload, _LAUNCH_WORKLOADS),
+    )
+    # Pooled past the cap, like `_add_usage`, so the rows still add up.
+    if launch_key not in sess.launch_usage and len(sess.launch_usage) >= MAX_LAUNCH_ROWS - 1:
+        launch_key = ("other", "other")
+    launch_row = sess.launch_usage.setdefault(launch_key, [0] * len(turn))
+    for index, value in enumerate(turn):
+        launch_row[index] += value
     for version_key, count in _drain_staged_client_versions().items():
         if version_key in sess.client_versions or len(sess.client_versions) < MAX_CLIENT_VERSIONS:
             sess.client_versions[version_key] = sess.client_versions.get(version_key, 0) + count
+    for credential_key, count in _drain_staged(_staged_credentials).items():
+        if credential_key in sess.credentials or len(sess.credentials) < MAX_CREDENTIAL_ROWS:
+            sess.credentials[credential_key] = sess.credentials.get(credential_key, 0) + count
 
     # -- distributions ------------------------------------------------------
     sess.observe("turn_tokens", original)
@@ -1760,6 +2137,63 @@ def _fold_extra(
             sess.tool_shapes[tool_key] = counts
         for i in range(3):
             counts[i] += staged[i]
+
+    # -- images -------------------------------------------------------------
+    for key in (get("request_id", None), get("perf_request_id", None)):
+        if key:
+            sess.images.merge(_claim_staged_images(str(key)))
+
+
+def _fold_conversation(
+    sess: _Session,
+    get: Callable[..., Any],
+    now: float,
+    status: int,
+    turn: tuple[int, ...],
+    agent: tuple[str, str] | None,
+) -> None:
+    """Attribute one turn to a role, and to its conversation when it has one."""
+    key, role = _conversation(agent, get("conversation_key", None))
+    _add_usage(sess.role_usage, role, turn)
+    if key is None:
+        sess.unkeyed_turns += 1
+        return
+    msgs = int(get("num_messages") or 0)
+    tags = get("tags", None)
+    try:
+        rounds = int(tags.get("continuation_rounds") or 0) if isinstance(tags, dict) else 0
+    except (TypeError, ValueError):
+        rounds = 0
+    rounds = min(max(rounds, 0), _MAX_CONTINUATION_ROUNDS)
+    entry = sess.conversations.get(key)
+    if entry is None:
+        if len(sess.conversations) >= MAX_TRACKED_CONVERSATIONS:
+            sess.untracked_turns += 1
+            return
+        # Opening-shaped or not decides everything a "start" means: a
+        # conversation first seen with its history already behind it (a new
+        # beacon session, an expired tracker) did not start here.
+        midway = msgs > _OPENING_MAX_MESSAGES
+        entry = sess.conversations[key] = [role, 0, 0, True, midway]
+        seen = sess.conversation_seen
+        if not midway and seen is not None and now - seen <= _ALONGSIDE_WINDOW_S:
+            sess.started_alongside[role] = sess.started_alongside.get(role, 0) + 1
+    sess.conversation_seen = now
+    # Requests that reached a model, not turns: none for a reply served from
+    # Headroom's response cache, one more for each request the proxy made
+    # itself to continue the turn.
+    entry[1] += (0 if get("from_response_cache", False) else 1) + rounds
+    # The largest opening-shaped request before the conversation's second
+    # call, not simply the first one seen: a harness can send a small side
+    # request (a title) under the same ids before the conversation proper
+    # begins. Once a longer request has been seen the opening is over, so a
+    # later side request or a restart after compaction cannot replace it. A
+    # refused request reports no usage, and a continued turn reports the sum
+    # of several requests, which is not the size of any one of them.
+    if msgs > _OPENING_MAX_MESSAGES:
+        entry[3] = False
+    elif entry[3] and status < 400 and msgs >= 1 and not rounds:
+        entry[2] = max(entry[2], _input_side_tokens(get))
 
 
 # --------------------------------------------------------------------------
@@ -2427,14 +2861,66 @@ def record_client_version(client: Any, version: Any) -> None:
             _staged_client_versions[key] = _staged_client_versions.get(key, 0) + 1
 
 
+def record_request_agent(session_id: Any, agent_id: Any) -> None:
+    """Note which harness conversation the current request says it belongs to.
+
+    Called from the proxy's HTTP middleware with the values of Claude Code's
+    `x-claude-code-session-id` and `x-claude-code-agent-id` headers (either
+    may be missing). Held for the life of the request and read when its
+    outcome is folded; see :func:`_conversation` for what is made of them.
+    Always sets the variable, so a request without the headers cannot inherit
+    another's.
+    """
+    session = str(session_id or "")[:_AGENT_ID_CHARS]
+    agent = str(agent_id or "")[:_AGENT_ID_CHARS]
+    _request_agent.set((session, agent) if session or agent else None)
+
+
+def record_request_launch(entrypoint: Any, workload: Any) -> None:
+    """Note how the current request's harness says it was started.
+
+    Called by the Anthropic handler with what
+    :func:`headroom.cache.prefix_tracker.claude_code_launch` read from the
+    request's `system`. The handler runs in a task of its own for each request
+    (the proxy's HTTP middleware is a Starlette `BaseHTTPMiddleware`), so the
+    value ends with the request and the next one starts from the default.
+    `_launch_label` decides what is sent.
+    """
+    _request_launch.set(
+        (entrypoint, workload) if entrypoint is not None or workload is not None else None
+    )
+
+
+def record_credential(client: Any, kind: str) -> None:
+    """Beacon entry point for one request's credential kind.
+
+    Called from the proxy's HTTP middleware beside `record_client_version`.
+    The harness pools into "other" unless it is a known name, and a kind
+    outside `_CREDENTIAL_KINDS` contributes nothing.
+    """
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled() or kind not in _CREDENTIAL_KINDS:
+        return
+    key = (_known_client(client), kind)
+    with _staged_lock:
+        if key in _staged_credentials or len(_staged_credentials) < MAX_CREDENTIAL_ROWS:
+            _staged_credentials[key] = _staged_credentials.get(key, 0) + 1
+
+
+def _drain_staged(staged: dict[tuple[str, str], int]) -> dict[tuple[str, str], int]:
+    """Take every request count from one staging table."""
+    with _staged_lock:
+        if not staged:
+            return {}
+        drained = dict(staged)
+        staged.clear()
+        return drained
+
+
 def _drain_staged_client_versions() -> dict[tuple[str, str], int]:
     """Take every staged (harness, version) request count."""
-    with _staged_lock:
-        if not _staged_client_versions:
-            return {}
-        drained = dict(_staged_client_versions)
-        _staged_client_versions.clear()
-        return drained
+    return _drain_staged(_staged_client_versions)
 
 
 def _drain_staged_strategies() -> dict[str, list[int]]:
@@ -2467,6 +2953,80 @@ def _drain_staged_tool_shapes() -> dict[str, list[int]]:
         return drained
 
 
+def record_images(items: Any, request_id: str) -> None:
+    """Beacon entry point for the images in one request.
+
+    `items` is the request's `messages`, `input` or `contents`, read before
+    anything rewrites it. Called whether or not image compression is enabled,
+    so the count covers every install, not just the ones that compress. Only
+    facts leave this function -- see headroom/telemetry/images.py.
+
+    `request_id` is the id the request's outcome will carry, as `request_id`
+    or (WebSocket turns, which get one per turn) `perf_request_id`. The facts
+    are counted only when that outcome folds.
+    """
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled():
+        return
+    try:
+        facts = scan_request(items)
+    except Exception:  # a hostile body must not break the request
+        logger.debug("telemetry: image scan failed", exc_info=True)
+        return
+    if not facts:
+        return
+    with _staged_lock:
+        _pending_images(request_id).add_request(facts)
+
+
+def record_image_compression(technique: Any, request_id: str) -> None:
+    """Beacon entry point for one request's image compression technique.
+
+    The technique only. The compressor's before/after token estimates are not
+    taken over the same images (the input is the first image, the output all
+    of them), so they would put a wrong yield on the wire.
+    """
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled():
+        return
+    with _staged_lock:
+        _pending_images(request_id).add_compression(_safe_slug(technique))
+
+
+def _pending_images(request_id: str) -> _ImageTally:
+    """The staged tally for one request, evicting the oldest past the cap.
+    Assumes the caller holds `_staged_lock`."""
+    tally = _staged_images.get(request_id)
+    if tally is None:
+        while len(_staged_images) >= MAX_PENDING_IMAGE_REQUESTS:
+            del _staged_images[next(iter(_staged_images))]
+        tally = _staged_images[request_id] = _ImageTally()
+    return tally
+
+
+def settle_image_turn(turn_key: str, request_id: str | None) -> None:
+    """End one WebSocket turn's staged images.
+
+    A Responses WebSocket stages each response.create under its own
+    `turn_key`, since its outcomes share the connection id. A completed turn
+    hands its facts to `request_id`, the id its outcome claims; a failed or
+    incomplete one (`request_id` None) records no outcome, so its facts are
+    dropped rather than left for the next turn.
+    """
+    with _staged_lock:
+        tally = _staged_images.pop(turn_key, None)
+        if tally is not None and request_id is not None:
+            _pending_images(request_id).merge(tally)
+
+
+def _claim_staged_images(request_id: str) -> _ImageTally:
+    """Take what was staged for one request; an empty tally if nothing was."""
+    with _staged_lock:
+        return _staged_images.pop(request_id, None) or _ImageTally()
+
+
 def record_outcome(outcome: Any) -> None:
     """Beacon entry point, called from the proxy's outcome funnel.
 
@@ -2478,4 +3038,6 @@ def record_outcome(outcome: Any) -> None:
 
     if not is_beacon_enabled():
         return
-    get_session_aggregator().record(outcome)
+    get_session_aggregator().record(
+        outcome, agent=_request_agent.get(), launch=_request_launch.get()
+    )

@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -366,6 +367,36 @@ class TestLLMResponseParser:
         assert recs[0].target == RecommendationTarget.MEMORY_FILE
         assert "curl" in recs[0].content
 
+    def test_a_heading_split_across_entries_is_written_once(self):
+        def rule(section: str, content: str, saved: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": saved}
+
+        raw = {
+            "context_file_rules": [
+                rule("Environment", "- Use `.venv/bin/python`", 900),
+                rule("Paths", "- Tests live in `tests/`", 300),
+                rule("Environment", "- No network: no `uv run`", 600),
+                # Spelled differently: its own section, as the writer matches exactly.
+                rule("environment", "- Python 3.12", 50),
+            ],
+            # The same heading in the other file is a different section.
+            "memory_file_rules": [rule("Environment", "- Prefers short answers", 100)],
+        }
+
+        recs = _parse_llm_response(raw)
+
+        assert [(r.target, r.section) for r in recs] == [
+            (RecommendationTarget.CONTEXT_FILE, "Environment"),
+            (RecommendationTarget.CONTEXT_FILE, "Paths"),
+            (RecommendationTarget.MEMORY_FILE, "Environment"),
+            (RecommendationTarget.CONTEXT_FILE, "environment"),
+        ]
+        # An empty HTML block keeps the two lists apart, as under two headings.
+        assert recs[0].content == (
+            "- Use `.venv/bin/python`\n\n<div></div>\n\n- No network: no `uv run`"
+        )
+        assert recs[0].estimated_tokens_saved == 1500
+
     def test_sorts_by_token_savings(self):
         raw = {
             "context_file_rules": [
@@ -612,13 +643,13 @@ class TestDetectDefaultModel:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_openai_key(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert _detect_default_model() == "gpt-4o"
+        assert _detect_default_model() == "gpt-5.5"
 
     def test_gemini_key(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -629,7 +660,12 @@ class TestDetectDefaultModel:
     def test_anthropic_preferred_over_openai(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
+
+    def test_the_users_model_wins_over_key_defaults(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("HEADROOM_LEARN_MODEL", "gpt-5.5")
+        assert _detect_default_model() == "gpt-5.5"
 
     def test_no_keys_no_cli_raises(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -699,7 +735,7 @@ class TestDetectDefaultModel:
             "headroom.learn.analyzer.shutil.which",
             lambda name: f"/usr/bin/{name}" if name == "claude" else None,
         )
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_env_var_selects_gemini(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -743,7 +779,7 @@ class TestDetectDefaultModel:
     def test_api_key_preferred_over_env_var(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.setenv("HEADROOM_LEARN_CLI", "gemini")
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_env_var_preferred_over_auto_detect(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -895,6 +931,128 @@ class TestCallCliLlm:
             "--settings",
             '{"disableAllHooks":true}',
         ]
+
+    _ENTERPRISE_REFUSAL = (
+        "You cannot use --strict-mcp-config when an enterprise MCP config is present\n"
+    )
+
+    def test_claude_cli_enterprise_mcp_refusal_fails_closed_without_the_opt_in(self, monkeypatch):
+        monkeypatch.delenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", raising=False)
+        popen = _fake_claude_popen(
+            stdout_lines=[], stderr_lines=[self._ENTERPRISE_REFUSAL], returncode=1
+        )
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            with pytest.raises(RuntimeError, match="HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP=1"):
+                _call_cli_llm("test digest", "claude-cli")
+        assert popen.call_count == 1
+
+    def test_claude_cli_retries_without_strict_mcp_config_and_with_mcp_denied_on_opt_in(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", "1")
+        refused = _fake_claude_popen(
+            stdout_lines=[], stderr_lines=[self._ENTERPRISE_REFUSAL], returncode=1
+        )
+        ok = _fake_claude_popen(
+            stdout_lines=[_result_event('{"context_file_rules": [], "memory_file_rules": []}')]
+        )
+        procs = iter([refused, ok])
+        popen = MagicMock(side_effect=lambda *a, **k: next(procs)(*a, **k))
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            result = _call_cli_llm("test digest", "claude-cli")
+        assert result == {"context_file_rules": [], "memory_file_rules": []}
+        assert "--strict-mcp-config" in popen.call_args_list[0][0][0]
+        retry = popen.call_args_list[1][0][0]
+        assert "--strict-mcp-config" not in retry
+        assert retry[retry.index("--tools") + 1] == ""
+        assert retry[retry.index("--disallowedTools") + 1] == "mcp__*"
+
+    def test_claude_cli_refusal_text_outside_stderr_does_not_trigger_the_retry(self, monkeypatch):
+        # Model output can echo session text, so only stderr counts.
+        monkeypatch.setenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", "1")
+        popen = _fake_claude_popen(
+            stdout_lines=[
+                _stream_event("assistant", message={"content": self._ENTERPRISE_REFUSAL}),
+                _result_event(self._ENTERPRISE_REFUSAL),
+            ],
+            returncode=1,
+        )
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            with pytest.raises(RuntimeError, match="failed.*exit 1"):
+                _call_cli_llm("test digest", "claude-cli")
+        assert popen.call_count == 1
+
+    # A real process standing in for `claude`: under --strict-mcp-config it prints
+    # the refusal and exits without reading stdin; otherwise it answers.
+    _REFUSING_CLAUDE = (
+        "import json, sys\n"
+        "if '--strict-mcp-config' in sys.argv:\n"
+        f"    sys.stderr.write({_ENTERPRISE_REFUSAL!r})\n"
+        "    sys.exit(1)\n"
+        "sys.stdin.read()\n"
+        "rules = json.dumps({'context_file_rules': [], 'memory_file_rules': []})\n"
+        "print(json.dumps({'type': 'result', 'result': rules}))\n"
+    )
+    # Larger than any pipe buffer (64 KB on Linux and macOS), so the stdin write
+    # itself always hits the closed pipe, whether the stub exits before or during it.
+    _LARGE_DIGEST = "x" * 180_000
+
+    def _refusing_claude_popen(self, tmp_path: Path) -> tuple[MagicMock, list[list[str]]]:
+        stub = tmp_path / "claude_stub.py"
+        stub.write_text(self._REFUSING_CLAUDE)
+        argvs: list[list[str]] = []
+        real_popen = subprocess.Popen
+
+        def _popen(cmd, **kwargs):
+            argvs.append(cmd)
+            return real_popen([sys.executable, str(stub), *cmd[1:]], **kwargs)
+
+        return MagicMock(side_effect=_popen), argvs
+
+    def test_claude_cli_refusal_before_stdin_is_read_fails_closed_without_the_opt_in(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.delenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", raising=False)
+        popen, argvs = self._refusing_claude_popen(tmp_path)
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            with pytest.raises(RuntimeError, match="HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP=1"):
+                _call_cli_llm(self._LARGE_DIGEST, "claude-cli")
+        assert len(argvs) == 1
+
+    def test_claude_cli_refusal_before_stdin_is_read_retries_once_with_mcp_denied_on_opt_in(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", "1")
+        popen, argvs = self._refusing_claude_popen(tmp_path)
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            result = _call_cli_llm(self._LARGE_DIGEST, "claude-cli")
+        assert result == {"context_file_rules": [], "memory_file_rules": []}
+        assert len(argvs) == 2
+        assert "--strict-mcp-config" in argvs[0]
+        assert "--strict-mcp-config" not in argvs[1]
+        assert argvs[1][argvs[1].index("--disallowedTools") + 1] == "mcp__*"
+
+    def test_claude_cli_success_without_reading_the_whole_digest_is_rejected(
+        self, monkeypatch, tmp_path
+    ):
+        # A real process that closes stdin unread, prints a valid result and exits 0:
+        # that result was not produced from the digest, so it must not count.
+        stub = tmp_path / "claude_stub.py"
+        stub.write_text(
+            "import json, os\n"
+            "os.close(0)\n"
+            "rules = json.dumps({'context_file_rules': [], 'memory_file_rules': []})\n"
+            "print(json.dumps({'type': 'result', 'result': rules}))\n"
+        )
+        monkeypatch.delenv("HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP", raising=False)
+        real_popen = subprocess.Popen
+        popen = MagicMock(
+            side_effect=lambda cmd, **kw: real_popen([sys.executable, str(stub), *cmd[1:]], **kw)
+        )
+        with patch("headroom.learn.analyzer.subprocess.Popen", popen):
+            with pytest.raises(RuntimeError, match="closed its input before reading the whole"):
+                _call_cli_llm(self._LARGE_DIGEST, "claude-cli")
+        assert popen.call_count == 1
 
     def test_claude_cli_progress_callback_is_throttled(self):
         stdout = [
@@ -1116,6 +1274,25 @@ class TestCallCliLlm:
         assert result == {"context_file_rules": [], "memory_file_rules": []}
         cmd = mock_run.call_args[0][0]
         assert cmd == ["codex", "exec", "--skip-git-repo-check"]
+
+    def test_claude_cli_runs_the_model_the_user_picked(self):
+        stdout = [_result_event('{"context_file_rules": [], "memory_file_rules": []}')]
+        with patch(
+            "headroom.learn.analyzer.subprocess.Popen", _fake_claude_popen(stdout_lines=stdout)
+        ) as popen:
+            _call_cli_llm("test digest", "claude-cli:claude-opus-5-5")
+        assert popen.call_args[0][0][:4] == ["claude", "--model", "claude-opus-5-5", "-p"]
+
+    @patch("headroom.learn.analyzer.subprocess.run")
+    def test_codex_cli_takes_the_model_on_its_exec_subcommand(self, mock_run: MagicMock):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout='{"context_file_rules": [], "memory_file_rules": []}',
+            stderr="",
+        )
+        _call_cli_llm("test digest", "codex-cli:gpt-5.5")
+        cmd = mock_run.call_args[0][0]
+        assert cmd == ["codex", "exec", "--model", "gpt-5.5", "--skip-git-repo-check"]
 
     @patch("headroom.learn.analyzer.subprocess.run")
     def test_gemini_cli_uses_p_flag(self, mock_run: MagicMock):
@@ -1502,3 +1679,66 @@ class TestCallLlmRouting:
         mock_cli.return_value = {}
         _call_llm("digest", "codex-cli")
         mock_cli.assert_called_once_with("digest", "codex-cli", on_progress=None)
+
+    @patch("headroom.learn.analyzer._call_cli_llm")
+    def test_routes_a_cli_with_a_chosen_model(self, mock_cli: MagicMock):
+        mock_cli.return_value = {}
+        _call_llm("digest", "claude-cli:claude-opus-5-5")
+        mock_cli.assert_called_once_with("digest", "claude-cli:claude-opus-5-5", on_progress=None)
+
+    @pytest.mark.parametrize(
+        ("model", "max_tokens"),
+        [
+            ("claude-sonnet-5-5", 16_000),  # listed, room to think
+            ("gpt-4-turbo", 4096),  # listed with a lower limit
+            ("azure/team-turbo", 4096),  # a deployment name LiteLLM cannot know
+            ("anthropic/claude-sonnet-5-5", 16_000),  # same provider's listed model
+            # A deployment alias that collides with another provider's model name
+            ("azure/chat-latest", 4096),
+            # Listed under a LiteLLM provider subtype of the prefix's provider
+            ("vertex_ai/gemini-2.5-pro", 16_000),
+            ("bedrock/us.anthropic.claude-sonnet-4-6", 16_000),
+        ],
+    )
+    def test_max_tokens_stays_within_the_models_output_limit(self, monkeypatch, model, max_tokens):
+        import litellm
+
+        sent = {}
+
+        def completion(**kwargs):
+            sent.update(kwargs)
+            raise litellm.NotFoundError(message="stop", model=model, llm_provider="openai")
+
+        # The table, not whichever LiteLLM release is installed, decides the limits.
+        table = {
+            "claude-sonnet-5-5": {"max_output_tokens": 64_000, "litellm_provider": "anthropic"},
+            "gpt-4-turbo": {"max_output_tokens": 4096, "litellm_provider": "openai"},
+            "chat-latest": {"max_output_tokens": 16_384, "litellm_provider": "openai"},
+            "gemini-2.5-pro": {
+                "max_output_tokens": 65_535,
+                "litellm_provider": "vertex_ai-language-models",
+            },
+            "us.anthropic.claude-sonnet-4-6": {
+                "max_output_tokens": 64_000,
+                "litellm_provider": "bedrock_converse",
+            },
+        }
+        monkeypatch.setattr(litellm, "model_cost", table)
+        monkeypatch.setattr(litellm, "completion", completion)
+        monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
+        with pytest.raises(RuntimeError):
+            _call_llm("digest", model)
+        assert sent["max_tokens"] == max_tokens
+
+    def test_a_retired_model_says_how_to_choose_another(self, monkeypatch):
+        import litellm
+
+        def retired(**_kwargs):
+            raise litellm.NotFoundError(
+                message="model not found", model="claude-sonnet-4-6", llm_provider="anthropic"
+            )
+
+        monkeypatch.setattr(litellm, "completion", retired)
+        monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
+        with pytest.raises(RuntimeError, match="retired, misspelled.*HEADROOM_LEARN_MODEL"):
+            _call_llm("digest", "claude-sonnet-4-6")
