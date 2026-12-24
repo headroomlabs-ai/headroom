@@ -4096,16 +4096,18 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 if proxy._background_compression_enabled:
                     await proxy._background_compressor.start()
 
-                # Elect the single owner worker (first worker wins the lock).
-                _beacon_is_owner[0] = _try_acquire_beacon_lock()
-
                 # Only the owner worker runs the reconciler. With uvicorn
                 # workers > 1 each worker runs this lifespan; without this guard
                 # every worker would watch + rewrite settings.json concurrently
                 # and each process would hold its own HeadroomProxy.ANTHROPIC_API_URL,
-                # so workers could disagree on the upstream.
-                if _cc_reconciler is not None and _beacon_is_owner[0]:
-                    await _cc_reconciler.start()
+                # so workers could disagree on the upstream. The lock is the
+                # election (first worker wins), and the reconciler is all it
+                # elects for: without one, taking it would only write a lock
+                # file to the workspace, even under --stateless (#5330).
+                if _cc_reconciler is not None:
+                    _beacon_is_owner[0] = _try_acquire_beacon_lock()
+                    if _beacon_is_owner[0]:
+                        await _cc_reconciler.start()
 
                 app.state.ready = True
                 yield
