@@ -1442,6 +1442,11 @@ def test_openai_responses_memory_still_reaches_trailing_user_item() -> None:
     assert sent["input"][:2] == input_items[:2]
     assert sent["input"][2]["content"][0]["text"] == "latest\n\nMEMCTX_RESP"
     proxy.memory_handler.search_and_format_context.assert_awaited_once()
+    # List input still yields a query: the latest user item plus the prior
+    # assistant turn, as on Chat Completions.
+    query = proxy.memory_handler.search_and_format_context.await_args.kwargs["query"]
+    assert query.user_text == "latest"
+    assert query.recent_assistant_turns == ("ok",)
 
 
 def test_openai_chat_memory_routes_to_user_tail_not_system() -> None:
@@ -2182,3 +2187,98 @@ def test_lone_surrogate_in_thinking_body_serializes_instead_of_raising():
     assert reparsed == mutated
     # The signed block round-trips to exactly the values the client sent.
     assert reparsed["messages"][0] == original["messages"][0]
+
+
+@pytest.mark.parametrize("bad_type", [[], {}])
+@pytest.mark.parametrize("inject_context", [True, False])
+def test_openai_responses_memory_forwards_malformed_content_part_type(
+    bad_type: object, inject_context: bool
+) -> None:
+    """A part whose `type` is a list or dict reaches the provider, which validates it."""
+    captured: dict[str, object] = {}
+    client, proxy = _responses_memory_client(captured)
+    proxy.memory_handler.config.inject_context = inject_context
+    input_items = [{"role": "user", "content": [{"type": bad_type, "text": "hi"}]}]
+    resp = client.post(
+        "/v1/responses",
+        headers={"authorization": "Bearer sk-test", "x-headroom-user-id": "u1"},
+        json={"model": "gpt-5.4", "input": input_items},
+    )
+    assert resp.status_code == 200, resp.text
+    sent = captured.get("body")
+    assert isinstance(sent, dict), captured
+    assert sent["input"] == input_items
+
+
+def test_openai_responses_memory_query_reads_whole_items() -> None:
+    """A two-block user prompt queries with both blocks, a multipart reply counts once."""
+    captured: dict[str, object] = {}
+    client, proxy = _responses_memory_client(captured)
+    input_items = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "part one"},
+                {"type": "output_text", "text": "part two"},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Which test checks the retry policy?"},
+                {"type": "input_text", "text": "Context: payments service"},
+            ],
+        },
+    ]
+    resp = client.post(
+        "/v1/responses",
+        headers={"authorization": "Bearer sk-test", "x-headroom-user-id": "u1"},
+        json={"model": "gpt-5.4", "input": input_items},
+    )
+    assert resp.status_code == 200, resp.text
+    query = proxy.memory_handler.search_and_format_context.await_args.kwargs["query"]
+    assert query.user_text == "Which test checks the retry policy?\nContext: payments service"
+    assert query.recent_assistant_turns == ("part one\npart two",)
+
+
+def test_openai_responses_memory_skips_tool_result_followed_by_additional_tools() -> None:
+    """Trailing additional_tools metadata does not hide a tool-result tail."""
+    captured: dict[str, object] = {}
+    client, proxy = _responses_memory_client(captured)
+    input_items = [
+        {"role": "user", "content": [{"type": "input_text", "text": "list the files"}]},
+        {"type": "function_call", "call_id": "call_1", "name": "ls", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "a.py"},
+        {"type": "additional_tools", "tools": []},
+    ]
+    resp = client.post(
+        "/v1/responses",
+        headers={"authorization": "Bearer sk-test", "x-headroom-user-id": "u1"},
+        json={"model": "gpt-5.4", "input": input_items},
+    )
+    assert resp.status_code == 200, resp.text
+    proxy.memory_handler.search_and_format_context.assert_not_awaited()
+
+
+def test_openai_responses_memory_reaches_user_item_before_additional_tools() -> None:
+    """The Codex opener shape (user item, then additional_tools) still gets recall."""
+    captured: dict[str, object] = {}
+    client, proxy = _responses_memory_client(captured)
+    tools_item = {"type": "additional_tools", "tools": []}
+    input_items = [
+        {"role": "user", "content": [{"type": "input_text", "text": "opening prompt"}]},
+        tools_item,
+    ]
+    resp = client.post(
+        "/v1/responses",
+        headers={"authorization": "Bearer sk-test", "x-headroom-user-id": "u1"},
+        json={"model": "gpt-5.4", "input": input_items},
+    )
+    assert resp.status_code == 200, resp.text
+    query = proxy.memory_handler.search_and_format_context.await_args.kwargs["query"]
+    assert query.user_text == "opening prompt"
+    sent = captured.get("body")
+    assert isinstance(sent, dict), captured
+    assert sent["input"][0]["content"][0]["text"] == "opening prompt\n\nMEMCTX_RESP"
+    assert sent["input"][1] == tools_item
