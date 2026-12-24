@@ -135,7 +135,8 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
     "claude-mythos-5-2": 1000000,
     "claude-mythos-5-1": 1000000,
     "claude-mythos-5": 1000000,
-    # Claude Opus 5.5 / Opus 5 - 1M context
+    # Claude Opus 5.6 / 5.5 / 5 - 1M context
+    "claude-opus-5-6": 1000000,
     "claude-opus-5-5": 1000000,
     "claude-opus-5": 1000000,
     # Claude Opus 4.8 - 1M context
@@ -146,7 +147,8 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
     "claude-opus-4-6": 1000000,
     # Claude 4.5 (Opus 4.5)
     "claude-opus-4-5-20251101": 200000,
-    # Claude Sonnet 5.5 / Sonnet 5 - 1M context
+    # Claude Sonnet 5.6 / 5.5 / 5 - 1M context
+    "claude-sonnet-5-6": 1000000,
     "claude-sonnet-5-5": 1000000,
     "claude-sonnet-5": 1000000,
     # Claude Sonnet 4.6 - 1M context window
@@ -193,7 +195,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
     "claude-mythos-5-2": {"input": 8.00, "output": 40.00, "cached_input": 0.20},
     "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cached_input": 0.25},
     "claude-mythos-5": {"input": 10.00, "output": 50.00, "cached_input": 1.00},
-    # Claude Opus 5.5: $4 in / $20 out, cache read $0.20 (0.05x input).
+    # Claude Opus 5.6 / 5.5: $4 in / $20 out, cache read $0.20 (0.05x input).
+    "claude-opus-5-6": {"input": 4.00, "output": 20.00, "cached_input": 0.20},
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cached_input": 0.20},
     # Claude Opus 5: $5 in / $25 out, cache read $0.50.
     "claude-opus-5": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
@@ -205,6 +208,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
     "claude-opus-4-6": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
     # Claude 4.5 (current Opus tier — same rates as 4.6–4.8)
     "claude-opus-4-5-20251101": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
+    # Claude Sonnet 5.6: $2 in / $10 out, cache read $0.10 (0.05x input).
+    "claude-sonnet-5-6": {"input": 2.00, "output": 10.00, "cached_input": 0.10},
     # Claude Sonnet 5.5 / 5: $2 in / $10 out, cache read $0.20. Sonnet 5's
     # launch rate became its standard price; the scheduled 2026-09-01 rise to
     # $3/$15 was cancelled.
