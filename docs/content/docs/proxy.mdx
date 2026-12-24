@@ -53,7 +53,7 @@ Disable it with `HEADROOM_BEACON=off`, `HEADROOM_TELEMETRY=off` (or `--no-teleme
 | `--max-keepalive` | `100` | Maximum upstream keep-alive connections |
 | `--http-proxy` | None | HTTP proxy URL for upstream provider requests only; HTTPS provider APIs use CONNECT |
 | `--mode` | `cache` | Optimization mode: `token` prioritizes compression, `cache` preserves provider prefix-cache stability. Default is `cache` (see [Savings profiles](#savings-profiles)) |
-| `--no-optimize` | `false` | Disable optimization (passthrough mode) |
+| `--no-optimize` | `false` | Disable optimization (passthrough mode). To pause compression without a restart, use the **Compression** button in `/dashboard` or `curl -X POST http://127.0.0.1:8787/compression -H "Content-Type: application/json" -d '{"enabled": false}'`. The pause applies to the running process only; a restart returns to the configured value. In `cache` mode, turns forwarded while paused stay uncompressed after you resume, so the provider prefix cache is kept; new turns and new conversations compress again. Not available with `--workers` above 1 |
 | `--no-cache` | `false` | Disable semantic caching |
 | `--no-rate-limit` | `false` | Disable rate limiting |
 | `--log-file` | None | Path to JSONL log file |

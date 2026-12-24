@@ -411,8 +411,21 @@ def _run_image_chat(monkeypatch: pytest.MonkeyPatch, *, expire_pins: bool) -> di
             seen["pin_at_send"].append(upstream_guard.guarded_pin("gateway.example"))
             return await super()._retry_request(method, url, headers, body, **kwargs)
 
+    # The image gate follows the global ``optimize`` switch, so it must be on for
+    # the image stage to run. Text compression is kept out of the way: this stub
+    # handler has no compression cache, and these tests are about the image pin.
+    from headroom.proxy.compression_decision import CompressionDecision
+
+    real_decide = CompressionDecision.decide
+
+    def _text_compression_off(**kwargs: Any) -> CompressionDecision:
+        return real_decide(**{**kwargs, "config": SimpleNamespace(optimize=False)})
+
+    monkeypatch.setattr(CompressionDecision, "decide", _text_compression_off)
+
     handler = _Handler()
     handler.config.image_optimize = True
+    handler.config.optimize = True
     request = _build_request(
         {
             "model": "gpt-4o",

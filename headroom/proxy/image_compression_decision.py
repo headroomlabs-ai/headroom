@@ -16,14 +16,15 @@ a value type still pays off:
 Precedence (highest first):
 
   1. ``bypass_header``           — user's explicit opt-out
-  2. ``image_optimize_disabled`` — operator ``config.image_optimize=False``
-  3. ``image_not_selected``      — a ``--compressor`` selection without ``image``
-  4. ``no_messages``             — empty / missing messages
-  5. otherwise → ``should_compress=True``
+  2. ``compression_disabled``    — proxy-wide ``config.optimize=False``
+                                   (``--no-optimize`` or a runtime pause)
+  3. ``image_optimize_disabled`` — operator ``config.image_optimize=False``
+  4. ``image_not_selected``      — a ``--compressor`` selection without ``image``
+  5. ``no_messages``             — empty / missing messages
+  6. otherwise → ``should_compress=True``
 
-Distinct from text :class:`CompressionDecision`'s
-``compression_disabled`` reason: operators can enable text + disable
-image (or vice versa) independently. Same shape, different gate.
+``image_optimize`` is independent of text compression: operators can keep
+text on and turn images off. The proxy-wide ``optimize`` switch stops both.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ class ImageCompressionDecision:
     # in ``RequestOutcome.tags["image_skip_reason"]`` so the dashboard
     # can slice image-skipped traffic by cause. One of:
     #   * "bypass_header"           — user set x-headroom-bypass/mode
+    #   * "compression_disabled"    — config.optimize off (paused proxy)
     #   * "image_optimize_disabled" — operator config off
     #   * "image_not_selected"      — compressor selection leaves out image
     #   * "no_messages"             — empty / missing messages
@@ -68,6 +70,7 @@ class ImageCompressionDecision:
     image_optimize_enabled: bool
     image_selected: bool
     has_messages: bool
+    config_optimize_enabled: bool = True
 
     @classmethod
     def decide(
@@ -86,8 +89,9 @@ class ImageCompressionDecision:
             ``.get(key)`` method (dict, starlette Headers, mapping).
             Bypass detected via ``_headroom_bypass_enabled``.
         config
-            ``HeadroomConfig``-shaped object; only ``image_optimize``
-            and ``compressors`` are read. The selection is read here rather
+            ``HeadroomConfig``-shaped object; only ``optimize``,
+            ``image_optimize`` and ``compressors`` are read. A config without
+            ``optimize`` counts as enabled. The selection is read here rather
             than folded into ``image_optimize`` so the operator's setting is
             never overwritten (#4613).
         messages
@@ -98,6 +102,7 @@ class ImageCompressionDecision:
             image_optimize_enabled=bool(getattr(config, "image_optimize", False)),
             has_messages=bool(messages),
             image_selected=image_compressor_selected(getattr(config, "compressors", None)),
+            config_optimize_enabled=bool(getattr(config, "optimize", True)),
         )
 
         return cls(
@@ -107,6 +112,7 @@ class ImageCompressionDecision:
             image_optimize_enabled=decision.image_optimize_enabled,
             image_selected=decision.image_selected,
             has_messages=decision.has_messages,
+            config_optimize_enabled=decision.config_optimize_enabled,
         )
 
     def apply_to_tags(self, tags: dict[str, str]) -> None:
