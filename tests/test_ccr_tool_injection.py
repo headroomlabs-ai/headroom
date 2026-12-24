@@ -851,3 +851,122 @@ class TestGenericMarkerPatternIsLinear:
         text = f"{diff}[412 lines compressed to 37. Retrieve full diff: hash={h}]"
         messages = [{"role": "user", "content": [{"type": "tool_result", "content": text}]}]
         assert CCRToolInjector().scan_for_markers(messages) == [h]
+
+
+class TestMarkerScanBounds:
+    """A4-2: marker scanning stays linear, deduplicated, capped and cached.
+
+    Untrusted tool output can carry ~100,000 marker-shaped strings; the old
+    list-membership dedupe made the scan quadratic and ownership lookups
+    uncapped.
+    """
+
+    def test_many_distinct_markers_are_capped_and_fast(self):
+        from headroom.ccr.tool_injection import MAX_MARKER_SCAN_CANDIDATES
+
+        text = "".join(f"Retrieve more: hash={i:024x}\n" for i in range(20_000))
+        injector = CCRToolInjector()
+        start = time.perf_counter()
+        hashes = injector.scan_for_markers([{"role": "tool", "content": text}])
+        elapsed = time.perf_counter() - start
+
+        assert len(hashes) == MAX_MARKER_SCAN_CANDIDATES
+        assert elapsed < 2.0
+
+    def test_marker_hashes_caps_candidates(self):
+        from headroom.ccr.tool_injection import MAX_MARKER_SCAN_CANDIDATES
+
+        text = "".join(f"Retrieve more: hash={i:024x}\n" for i in range(20_000))
+        hashes = CCRToolInjector().marker_hashes(text)
+
+        assert len(hashes) == MAX_MARKER_SCAN_CANDIDATES
+
+    def test_verify_ownership_caps_owned_and_lookup_counts(self):
+        from headroom.ccr.tool_injection import (
+            MAX_MARKER_CANDIDATES,
+            MAX_MARKER_SCAN_CANDIDATES,
+        )
+
+        class _CountingStore:
+            def __init__(self, own_all: bool) -> None:
+                self.calls = 0
+                self.own_all = own_all
+
+            def exists(self, hash_key: str, clean_expired: bool = False) -> bool:
+                self.calls += 1
+                return self.own_all
+
+        seeds = [f"{i:024x}" for i in range(MAX_MARKER_SCAN_CANDIDATES + 100)]
+
+        owned_store = _CountingStore(own_all=True)
+        owned_injector = CCRToolInjector(compression_store=owned_store)
+        owned_injector._detected_hashes = list(seeds)
+        kept = owned_injector.verify_ownership()
+        assert len(kept) == MAX_MARKER_CANDIDATES
+        assert owned_store.calls == MAX_MARKER_CANDIDATES
+
+        rejected_store = _CountingStore(own_all=False)
+        rejected_injector = CCRToolInjector(compression_store=rejected_store)
+        rejected_injector._detected_hashes = list(seeds)
+        assert rejected_injector.verify_ownership() == []
+        assert rejected_store.calls == MAX_MARKER_SCAN_CANDIDATES
+
+    def test_fake_markers_do_not_starve_genuine_markers(self):
+        from headroom.ccr.tool_injection import MAX_MARKER_CANDIDATES
+
+        real_bracket = "0123456789abcdef01234567"
+        real_ccr = "fedcba9876543210"
+        owned = {real_bracket, real_ccr}
+
+        class _OwnStore:
+            def exists(self, hash_key: str, clean_expired: bool = False) -> bool:
+                return hash_key in owned
+
+        fakes = "".join(f"<<ccr:{i:012x}>>" for i in range(MAX_MARKER_CANDIDATES))
+        genuine = (
+            f" [100 items compressed to 10. Retrieve more: hash={real_bracket}] <<ccr:{real_ccr}>>"
+        )
+
+        same_text = CCRToolInjector(compression_store=_OwnStore())
+        same_text.scan_for_markers([{"role": "tool", "content": fakes + genuine}])
+        assert set(same_text.verify_ownership()) == owned
+
+        earlier_message = CCRToolInjector(compression_store=_OwnStore())
+        earlier_message.scan_for_markers(
+            [
+                {"role": "user", "content": fakes},
+                {"role": "tool", "content": genuine},
+            ]
+        )
+        assert set(earlier_message.verify_ownership()) == owned
+
+    def test_large_text_scan_is_cached_across_injectors(self):
+        class _CountingPattern:
+            def __init__(self, pattern) -> None:  # noqa: ANN001
+                self.pattern = pattern.pattern
+                self.flags = pattern.flags
+                self.calls = 0
+                self._pattern = pattern
+
+            def finditer(self, text: str):  # noqa: ANN201
+                self.calls += 1
+                return self._pattern.finditer(text)
+
+        h = "0123456789abcdef01234567"
+        text = "x" * 5000 + f"\n[100 items compressed to 10. Retrieve more: hash={h}]"
+
+        first = CCRToolInjector()
+        counting = _CountingPattern(first._marker_patterns[0])
+        first._marker_patterns = [counting]
+        assert first.marker_hashes(text) == [h]
+        assert counting.calls == 1
+        assert first.marker_hashes(text) == [h]
+        assert counting.calls == 1
+
+        # A later turn parses an equal text into a new object; the content
+        # cache still avoids rescanning it.
+        second = CCRToolInjector()
+        second_counting = _CountingPattern(second._marker_patterns[0])
+        second._marker_patterns = [second_counting]
+        assert second.marker_hashes(text) == [h]
+        assert second_counting.calls == 0

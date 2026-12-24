@@ -278,3 +278,23 @@ class TestRunProbesAndReport:
 
         assert tally.lost == 2
         assert tally.to_dict() == {"total": 5, "retained": 2, "recoverable": 1, "lost": 2}
+
+
+def test_ccr_marker_regex_is_bounded_and_matches_marker_shapes():
+    import time
+
+    from headroom.evals.session_probes import _CCR_MARKER_RE
+
+    for marker in (
+        "Retrieve more: hash=0123456789abcdef01234567",
+        "Retrieve original: hash=0123456789abcdef01234567",
+        "<<ccr:0123456789abcdef>>",
+        "<<ccr:deadbeefdead,string,2.3KB>>",
+        "<<ccr:e21a26620105 988_rows_offloaded>>",
+    ):
+        assert _CCR_MARKER_RE.search(marker) is not None
+
+    attack = "<<ccr:" * 40_000
+    start = time.perf_counter()
+    assert _CCR_MARKER_RE.search(attack) is None
+    assert time.perf_counter() - start < 0.5
