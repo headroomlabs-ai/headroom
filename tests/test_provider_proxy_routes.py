@@ -1034,11 +1034,11 @@ def test_gemini_batch_embed_contents_passthrough_uses_gemini_target(monkeypatch)
 
 def test_v1_models_fetches_codex_registry_under_chatgpt_auth(monkeypatch) -> None:
     model_metadata = importlib.import_module("headroom.providers.codex.model_metadata")
-    debug_messages: list[tuple[str, tuple[object, ...]]] = []
+    info_messages: list[tuple[str, tuple[object, ...]]] = []
     monkeypatch.setattr(
         model_metadata.logger,
-        "debug",
-        lambda message, *args: debug_messages.append((message, args)),
+        "info",
+        lambda message, *args: info_messages.append((message, args)),
     )
 
     class FakeAsyncClient:
@@ -1111,10 +1111,12 @@ def test_v1_models_fetches_codex_registry_under_chatgpt_auth(monkeypatch) -> Non
     assert headers["originator"] == "Codex Desktop"
     assert headers["accept"] == "application/json"
     assert "Accept" not in headers
-    assert debug_messages == [
+    assert response.headers["x-headroom-codex-client-version"] == "0.135.0"
+    assert response.headers["x-headroom-codex-catalog-size"] == "2"
+    assert info_messages == [
         (
-            "Fetched Codex model IDs from upstream model registry: %s",
-            (["gpt-5.5", "gpt-5.3-codex-spark"],),
+            "Fetched %d Codex models from upstream model registry (client_version=%r, models=%s)",
+            (2, "0.135.0", ["gpt-5.5", "gpt-5.3-codex-spark"]),
         ),
     ]
 
