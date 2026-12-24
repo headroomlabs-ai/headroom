@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from .content_router import (
     CompressionStrategy,
@@ -113,8 +113,20 @@ class RoutedCompressionUnit:
     slot: object
 
 
+# Marker lines must carry a real hash (or a file hint path/URL), not just the
+# literal phrase. File hints are concrete: FileRetrieval emits
+# "Read full output: /<abs path>" and GatewayRetrieval emits
+# "Read full output: GET https?://<gateway>/v1/ccr/<handle> ...". The hash
+# accepts short legacy keys too (min 3 hex; production hashes are 12-24). The
+# suffix/path parts are bounded or fixed-prefix matches so matching stays
+# linear on attacker-controlled lines.
+_CCR_HASH = r"[0-9a-fA-F]{3,64}(?![0-9a-fA-F])"
 _CCR_MARKER_RE = re.compile(
-    r"(?m)^.*(?:Read full output: |Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>).*$"
+    rf"(?m)^.*(?:"
+    rf"Retrieve (?:more|original): hash={_CCR_HASH}"
+    rf"|<<ccr:{_CCR_HASH}[^<>\n]{{0,64}}>>"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    rf").*$"
 )
 
 _LOSSY_UNMARKED_STRATEGIES = {
@@ -212,11 +224,12 @@ def _compress_marker_free_text(
     router: ContentRouter,
     last_router_result: RouterCompressionResult | None,
 ) -> tuple[str, list[str], RouterCompressionResult | None]:
-    boundary = re.match(r"^(\s*)(.*?)(\s*)$", text, flags=re.DOTALL)
-    if boundary is None:
-        return text, [], last_router_result
-
-    leading, core, trailing = boundary.groups()
+    # Equivalent to the old `^(\s*)(.*?)(\s*)$` groups, but linear: `str` strip
+    # methods use the same Unicode whitespace class as `\s`.
+    stripped = text.lstrip()
+    leading = text[: len(text) - len(stripped)]
+    core = stripped.rstrip()
+    trailing = stripped[len(core) :]
     if len(core.encode("utf-8", errors="replace")) < unit.min_bytes:
         return text, [], last_router_result
 

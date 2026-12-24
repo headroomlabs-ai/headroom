@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from headroom.transforms.compression_units import (
     CompressionUnit,
     RoutedCompressionUnit,
@@ -316,3 +318,126 @@ def test_non_live_unit_with_retrieval_marker_preserves_prefix_cache() -> None:
     assert result.modified is False
     assert result.reason == "cache_zone_prefix"
     assert result.compressed == text
+
+
+def test_long_whitespace_run_before_real_marker_stays_linear() -> None:
+    marker = "[100 items compressed to 10. Retrieve more: hash=abcdef123456]"
+    text = "x" + " " * 100_000 + "x\n" + marker
+
+    started = time.perf_counter()
+    result = compress_unit_with_router(
+        CompressionUnit(
+            text=text,
+            provider="openai",
+            endpoint="responses",
+            role="tool",
+            item_type="function_call_output",
+            min_bytes=1,
+        ),
+        router=Router("short"),
+        tokenizer=TokenCounter(),
+    )
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0
+    assert result.modified is True
+    assert result.reason is None
+    assert result.strategy == "ccr_marker_preserving"
+    assert result.compressed == f"short\n{marker}"
+
+
+def test_literal_marker_phrases_without_hash_do_not_take_marker_path() -> None:
+    for phrase in (
+        "Read full output: x",
+        "Retrieve more: hash=",
+        "Retrieve original: hash=",
+        "<<ccr:...>>",
+    ):
+        text = f"alpha beta gamma delta epsilon\n{phrase}"
+        result = compress_unit_with_router(
+            CompressionUnit(
+                text=text,
+                provider="openai",
+                endpoint="responses",
+                role="tool",
+                item_type="function_call_output",
+                min_bytes=1,
+            ),
+            router=Router("short"),
+            tokenizer=TokenCounter(),
+        )
+
+        assert result.strategy != "ccr_marker_preserving", phrase
+        assert result.compressed == "short"
+
+
+def test_long_whitespace_run_with_literal_marker_phrase_stays_linear() -> None:
+    text = "x" + " " * 100_000 + "x\nRead full output: x"
+
+    started = time.perf_counter()
+    result = compress_unit_with_router(
+        CompressionUnit(
+            text=text,
+            provider="openai",
+            endpoint="responses",
+            role="tool",
+            item_type="function_call_output",
+            min_bytes=1,
+        ),
+        router=Router("short"),
+        tokenizer=TokenCounter(),
+    )
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0
+    assert result.strategy == CompressionStrategy.KOMPRESS.value
+    assert result.compressed == "short"
+
+
+def test_gateway_file_hint_is_preserved_as_marker() -> None:
+    handle = "a" * 64 + ".json"
+    hint = (
+        f"Read full output: GET https://gateway.example/v1/ccr/{handle} with gateway authentication"
+    )
+    text = f"alpha beta gamma delta epsilon\n{hint}\nzeta eta theta iota kappa"
+
+    result = compress_unit_with_router(
+        CompressionUnit(
+            text=text,
+            provider="openai",
+            endpoint="responses",
+            role="tool",
+            item_type="function_call_output",
+            min_bytes=1,
+        ),
+        router=Router("short"),
+        tokenizer=TokenCounter(),
+    )
+
+    assert result.strategy == "ccr_marker_preserving"
+    assert result.compressed == f"short\n{hint}\nshort"
+
+
+def test_marker_preserving_trims_unicode_whitespace() -> None:
+    marker = "[100 items compressed to 10. Retrieve more: hash=abcdef123456]"
+    text = (
+        "\u00a0\u2003alpha beta gamma delta epsilon\n"
+        + marker
+        + "\n\u3000zeta eta theta iota kappa\u202f"
+    )
+
+    result = compress_unit_with_router(
+        CompressionUnit(
+            text=text,
+            provider="openai",
+            endpoint="responses",
+            role="tool",
+            item_type="function_call_output",
+            min_bytes=1,
+        ),
+        router=Router("short"),
+        tokenizer=TokenCounter(),
+    )
+
+    assert result.strategy == "ccr_marker_preserving"
+    assert result.compressed == "\u00a0\u2003short\n" + marker + "\n\u3000short\u202f"

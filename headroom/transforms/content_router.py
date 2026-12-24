@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from ..cache.compression_store import admit_deferred, defer_writes, without_pins
 from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
@@ -147,11 +147,17 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # SmartCrusher's row-drop summary and read_lifecycle/read_maturation; the
 # `<<ccr:` form is emitted by the Rust opaque-blob and row-drop paths
 # (`<<ccr:HASH,KIND,SIZE>>`, `<<ccr:HASH N_rows_offloaded>>`, `<<ccr:HASH>>`).
-_ALREADY_COMPRESSED_MARKERS = (
-    "Retrieve more: hash=",
-    "Retrieve original: hash=",
-    "Read full output: ",
-    "<<ccr:",
+# File hints are `Read full output: /<abs path>` (FileRetrieval) or
+# `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
+# (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
+# arbitrary text mentioning `Read full output: x` is still compressed. Hashes
+# accept short legacy keys (min 3 hex; production hashes are 12-24).
+_ALREADY_COMPRESSED_MARKER_RE = re.compile(
+    r"(?:"
+    r"Retrieve (?:more|original): hash=[0-9a-fA-F]{3,64}(?![0-9a-fA-F])"
+    r"|<<ccr:[0-9a-fA-F]{3,64}(?![0-9a-fA-F])[^<>\n]{0,64}>>"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    r")"
 )
 
 _CCR_MARKER_HASH_RE = re.compile(
@@ -172,7 +178,7 @@ def _is_already_compressed(text: str) -> bool:
     ``<<ccr:`` was missing from this check, which is how opaque-blob markers
     (the base64/binary form) leaked back into the compressor.
     """
-    return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
+    return _ALREADY_COMPRESSED_MARKER_RE.search(text) is not None
 
 
 # The hash inside a retrieval marker, in every shape listed above. The lower

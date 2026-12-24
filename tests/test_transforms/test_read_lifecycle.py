@@ -12,6 +12,7 @@ Tests covering:
 """
 
 import json
+import time
 
 from headroom.config import ReadLifecycleConfig
 from headroom.transforms.read_lifecycle import (
@@ -23,7 +24,7 @@ from headroom.transforms.read_lifecycle import (
 # =============================================================================
 
 
-def make_openai_read(tool_call_id: str, file_path: str) -> dict:
+def make_openai_read(tool_call_id: str, file_path: str, **extra_args: object) -> dict:
     """Create an OpenAI-format assistant message with a Read tool call."""
     return {
         "role": "assistant",
@@ -34,7 +35,7 @@ def make_openai_read(tool_call_id: str, file_path: str) -> dict:
                 "type": "function",
                 "function": {
                     "name": "Read",
-                    "arguments": json.dumps({"file_path": file_path}),
+                    "arguments": json.dumps({"file_path": file_path, **extra_args}),
                 },
             }
         ],
@@ -804,3 +805,205 @@ class TestContentRouterIntegration:
         result = router.apply(_read_then_edit(large_content), tokenizer=tokenizer)
 
         assert result.messages[1]["content"][0]["content"] == large_content
+
+
+class TestSupersededRangeCoverage:
+    """Later reads supersede earlier ones only when their range is contained."""
+
+    def test_partial_read_does_not_supersede_full_read(self):
+        config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
+        messages = [
+            make_openai_read("r1", "/src/app.py"),
+            make_openai_read("r2", "/src/app.py", offset=0, limit=100),
+        ]
+
+        result = ReadLifecycleManager(config).apply(messages)
+
+        assert result.reads_fresh == 2
+        assert result.reads_superseded == 0
+
+    def test_large_partial_range_history_classification_is_exact(self):
+        messages = []
+
+        def add_read(call_id: str, file_path: str, **extra_args: object) -> None:
+            messages.append(make_openai_read(call_id, file_path, **extra_args))
+            messages.append(make_openai_tool_result(call_id, LARGE_CONTENT))
+
+        for i in range(17):
+            add_read(f"a{i}", "/a.py", offset=10 + i, limit=5)
+        add_read("a17", "/a.py", offset=0, limit=200)
+
+        for i in range(17):
+            add_read(f"b{i}", "/b.py", offset=10 + i, limit=5)
+        add_read("b17", "/b.py", offset=20, limit=5)
+
+        for i in range(17):
+            add_read(f"c{i}", "/c.py", offset=10 + i, limit=5)
+        add_read("c17", "/c.py")
+
+        same_message_reads = [
+            {
+                "id": f"d{i}",
+                "type": "function",
+                "function": {"name": "Read", "arguments": json.dumps({"file_path": "/d.py"})},
+            }
+            for i in range(18)
+        ]
+        messages.append({"role": "assistant", "content": None, "tool_calls": same_message_reads})
+        messages.extend(make_openai_tool_result(f"d{i}", LARGE_CONTENT) for i in range(18))
+
+        config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
+        result = ReadLifecycleManager(config).apply(messages)
+
+        # /a.py: the final wide partial read covers all 17 earlier reads.
+        # /b.py: only the earlier range offset=20, limit=5 is contained.
+        # /c.py: the final full read covers all 17 earlier partial reads.
+        # /d.py: reads in the same message do not supersede each other.
+        assert result.reads_total == 17 + 1 + 17 + 1 + 17 + 1 + 18
+        assert result.reads_superseded == 17 + 1 + 17
+
+        by_id = {
+            msg["tool_call_id"]: msg["content"]
+            for msg in result.messages
+            if msg.get("role") == "tool"
+        }
+        superseded_ids = {f"a{i}" for i in range(17)} | {"b10"} | {f"c{i}" for i in range(17)}
+        fresh_ids = (
+            {"a17", "b17", "c17"}
+            | {f"b{i}" for i in range(17) if i != 10}
+            | {f"d{i}" for i in range(18)}
+        )
+        assert superseded_ids | fresh_ids == set(by_id)
+        for call_id in superseded_ids:
+            assert by_id[call_id].startswith("[Read content superseded: "), call_id
+        for call_id in fresh_ids:
+            assert by_id[call_id] == LARGE_CONTENT, call_id
+
+    def test_non_integer_offsets_are_treated_as_full_reads(self):
+        messages = [
+            make_openai_read("r0", "/src/app.py", offset=10, limit=5),
+            make_openai_read("r1", "/src/app.py", offset="oops", limit="bad"),
+        ]
+        for i in range(2, 17):
+            messages.append(make_openai_read(f"r{i}", "/src/app.py", offset=100 + i, limit=1))
+
+        config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
+        result = ReadLifecycleManager(config).apply(messages)
+
+        # r1's invalid range is ignored, making it a full read that supersedes
+        # r0; later partial reads cannot supersede that full read.
+        assert result.reads_total == 17
+        assert result.reads_superseded == 1
+        assert result.reads_fresh == 16
+
+
+class TestReadLifecycleScaling:
+    """Adversarial conversation shapes must not make the transform quadratic."""
+
+    def test_many_reads_across_many_messages_stay_fast(self):
+        messages = []
+        call_id = 0
+        for _ in range(400):
+            tool_calls = []
+            for _ in range(25):
+                tool_calls.append(
+                    {
+                        "id": f"r{call_id}",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": json.dumps({"file_path": "/src/app.py"}),
+                        },
+                    }
+                )
+                call_id += 1
+            messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+
+        started = time.perf_counter()
+        result = ReadLifecycleManager(ReadLifecycleConfig(enabled=True)).apply(messages)
+        elapsed = time.perf_counter() - started
+
+        assert result.reads_total == 10_000
+        assert elapsed < 1.0
+
+    def test_many_reads_and_edits_stay_fast_and_classify_by_order(self):
+        def tool_calls(name: str, file_path: str, prefix: str) -> list[dict]:
+            return [
+                {
+                    "id": f"{prefix}{i}",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps({"file_path": file_path}),
+                    },
+                }
+                for i in range(3_000)
+            ]
+
+        messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_calls("Edit", "/before.py", "e"),
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_calls("Read", "/before.py", "r"),
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_calls("Read", "/after.py", "s"),
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_calls("Edit", "/after.py", "f"),
+            },
+        ]
+
+        started = time.perf_counter()
+        result = ReadLifecycleManager(ReadLifecycleConfig(enabled=True)).apply(messages)
+        elapsed = time.perf_counter() - started
+
+        # Reads before the file's edits stay fresh; reads followed by edits
+        # become stale. The edit scan must stay linear in reads + edits.
+        assert result.reads_total == 6_000
+        assert result.reads_stale == 3_000
+        assert result.reads_fresh == 3_000
+        assert elapsed < 1.0
+
+    def test_superseded_classification_scales_on_adversarial_partial_reads(self):
+        messages = []
+        call_id = 0
+        for _ in range(200):
+            tool_calls = []
+            for _ in range(20):
+                tool_calls.append(
+                    {
+                        "id": f"r{call_id}",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": json.dumps(
+                                {
+                                    "file_path": "/src/app.py",
+                                    "offset": call_id,
+                                    "limit": 1,
+                                }
+                            ),
+                        },
+                    }
+                )
+                call_id += 1
+            messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+
+        config = ReadLifecycleConfig(enabled=True, compress_stale=False, compress_superseded=True)
+        started = time.perf_counter()
+        result = ReadLifecycleManager(config).apply(messages)
+        elapsed = time.perf_counter() - started
+
+        assert result.reads_total == 4_000
+        assert result.reads_superseded == 0
+        assert elapsed < 1.0

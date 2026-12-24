@@ -191,6 +191,33 @@ class _MarkerMovingRouter:
         )
 
 
+def test_batch_preserves_gateway_file_hint():
+    handle = "a" * 64 + ".json"
+    hint = (
+        f"Read full output: GET https://gateway.example/v1/ccr/{handle} with gateway authentication"
+    )
+    original = f"{'word ' * 30}\n{hint}\n"
+    entries = [_entry(index, original) for index in range(4)]
+    batches, _ = build_compression_batches(entries, min_batch_bytes=512)
+
+    class _StrippingRouter:
+        def compress(self, content: str, **_kwargs) -> RouterCompressionResult:
+            return RouterCompressionResult(
+                compressed=content.replace("word " * 30, "x").replace(hint, ""),
+                original=content,
+                strategy_used=CompressionStrategy.KOMPRESS,
+            )
+
+    results = compress_batch_with_router(
+        batches[0],
+        router=_StrippingRouter(),
+        tokenizer=_CharacterCounter(),
+    )
+
+    assert all(result.modified for _, result in results)
+    assert all(hint in result.compressed for _, result in results)
+
+
 def test_batch_rejects_ccr_marker_moved_to_another_entry():
     marker = "[100 items compressed to 10. Retrieve more: hash=abc123]"
     original = f"{'word ' * 30}\n{marker}\n"
