@@ -26,14 +26,17 @@ compressor invoked over the same shapes) without carrying Python objects.
 
 Discovery vs. selection (opt-in)
 --------------------------------
-Discovery (:meth:`CompressorRegistry.discover`) enumerates and *loads* every
-registered entry point — it may import a module and construct the compressor
-object — but it never invokes ``compress``. Selection
-(:meth:`CompressorRegistry.select` / :meth:`CompressorRegistry.active`) is
-opt-in: with no names (or an empty set) nothing is active; the literal ``"*"``
+Selection (:meth:`CompressorRegistry.select` / :meth:`CompressorRegistry.active`)
+is opt-in: with no names (or an empty set) nothing is active; the literal ``"*"``
 selects everything registered; otherwise only the named-and-registered
-compressors are active. This mirrors the opt-in model used for proxy extensions
-so that merely installing a third-party package cannot silently change behavior.
+compressors are active. Discovery (:meth:`CompressorRegistry.discover`) is
+opt-in too: it is given the selected names and calls ``entry.load()`` only on
+entry points whose ``name`` matches, so a merely-installed package's module is
+never imported and its compressor object is never constructed. Calling
+``discover()`` with no names loads nothing; ``"*"`` loads every registered entry
+point. Discovery only loads and registers — it never invokes ``compress``. This
+mirrors the opt-in model used for proxy extensions so that merely installing a
+third-party package cannot silently change behavior or execute code.
 
 External packages register a compressor like this::
 
@@ -41,13 +44,14 @@ External packages register a compressor like this::
     my_compressor = "my_pkg.compressor:MyCompressor"
 
 The value may be a :class:`Compressor` instance or a zero-arg class implementing
-the protocol; a class is instantiated during discovery.
+the protocol; a class is instantiated during opt-in discovery.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -158,11 +162,15 @@ class CompressorRegistry:
     """Registry of compressors addressable by :attr:`CompressorDescriptor.name`.
 
     Starts empty. Built-in compressors are added via :meth:`register`; external
-    compressors are added via :meth:`discover`. Selection is opt-in.
+    compressors are added via :meth:`discover`. Selection and discovery are opt-in.
     """
 
     def __init__(self) -> None:
         self._compressors: dict[str, Compressor] = {}
+        # entry-point name -> registered descriptor name, recorded by discover()
+        # so selection accepts the CLI-documented entry-point name even when a
+        # plugin's descriptor.name differs, as well as the descriptor name.
+        self._aliases: dict[str, str] = {}
 
     def register(self, compressor: Compressor, *, replace: bool = False) -> str:
         """Register ``compressor`` under its ``descriptor.name``.
@@ -199,27 +207,48 @@ class CompressorRegistry:
         """Return the descriptors of all registered compressors, sorted by name."""
         return [self._compressors[n].descriptor for n in sorted(self._compressors)]
 
-    def discover(self, *, replace: bool = False) -> list[str]:
-        """Load and register compressors from the ``headroom.compressor`` group.
+    def discover(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        replace: bool = False,
+    ) -> list[str]:
+        """Load and register selected compressors from ``headroom.compressor``.
+
+        **Opt-in.** ``names`` is the operator's selection: ``None`` or an empty
+        set loads nothing (no entry point is enumerated or imported), ``"*"``
+        loads every registered entry point, and otherwise only entry points
+        whose ``name`` is in ``names`` are loaded. Unselected entry points are
+        filtered by ``name`` before ``entry.load()``, so their modules are never
+        imported and their compressor classes are never instantiated.
 
         Mirrors the pipeline extension discovery helper: entry points are
-        enumerated fail-open, each is loaded fail-open, and a class value is
-        instantiated fail-open. A broken third-party package is logged and
-        skipped rather than aborting discovery. ``compress`` is never invoked
-        here — discovery only loads and registers.
+        enumerated fail-open, each selected entry point is loaded fail-open, and
+        a class value is instantiated fail-open. A broken third-party package is
+        logged and skipped rather than aborting discovery. ``compress`` is never
+        invoked here — discovery only loads and registers. Each loaded entry
+        point's name is recorded as an alias for its registered descriptor name,
+        so :meth:`select` accepts either name.
 
         Args:
+            names: Selected entry-point names, or ``"*"`` for all.
             replace: Passed through to :meth:`register` for name collisions.
 
         Returns:
             The list of newly registered compressor names.
         """
         discovered: list[str] = []
+        requested = self._resolve_selection(names)
+        if not requested:
+            return discovered
         try:
-            entries = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
+            entries = list(importlib.metadata.entry_points(group=ENTRY_POINT_GROUP))
         except Exception as exc:  # noqa: BLE001 - importlib metadata varies by runtime
             log.debug("compressor registry: entry-point enumeration failed: %s", exc)
             return discovered
+
+        if "*" not in requested:
+            entries = [entry for entry in entries if entry.name in requested]
 
         for entry in entries:
             try:
@@ -241,12 +270,13 @@ class CompressorRegistry:
                 log.warning("compressor %r failed to register: %s", entry.name, exc)
                 continue
 
+            self._aliases[entry.name] = name
             discovered.append(name)
 
         return discovered
 
     @staticmethod
-    def _resolve_selection(names: set[str] | None) -> set[str]:
+    def _resolve_selection(names: Iterable[str] | None) -> set[str]:
         """Normalize a requested selection: strip whitespace, drop empties."""
         if not names:
             return set()
@@ -261,6 +291,10 @@ class CompressorRegistry:
           * ``"*"`` selects every registered compressor.
           * Otherwise only names that are both requested and registered are
             active; requested-but-unregistered names are logged and skipped.
+
+        A requested name may be either the registered descriptor name or the
+        entry-point name the compressor was discovered through; both resolve to
+        the same registered compressor.
 
         Discovery is never triggered here and ``compress`` is never invoked;
         this only decides which already-registered compressors are active.
@@ -280,13 +314,25 @@ class CompressorRegistry:
         if "*" in requested:
             return registered
 
-        active = requested & registered
-        missing = requested - registered
+        active: set[str] = set()
+        missing: set[str] = set()
+        for name in requested:
+            if name in registered:
+                active.add(name)
+                continue
+            alias = self._aliases.get(name)
+            if alias is not None and alias in registered:
+                active.add(alias)
+                continue
+            missing.add(name)
         if missing:
+            available = sorted(
+                registered | {alias for alias in self._aliases.values() if alias in registered}
+            )
             log.warning(
                 "compressors requested but not registered: %s (available: %s)",
                 ",".join(sorted(missing)),
-                ",".join(sorted(registered)) or "<none>",
+                ",".join(available) or "<none>",
             )
         return active
 

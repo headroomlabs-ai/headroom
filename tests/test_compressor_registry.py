@@ -65,8 +65,11 @@ class FakeEntryPoint:
 
     name: str
     value: object
+    loads: list[str] | None = None
 
     def load(self) -> object:
+        if self.loads is not None:
+            self.loads.append(self.name)
         if isinstance(self.value, Exception):
             raise self.value
         return self.value
@@ -217,7 +220,7 @@ def test_discovery_registers_selects_but_does_not_run_compress(monkeypatch, capl
 
     reg = CompressorRegistry()
     with caplog.at_level(logging.WARNING, logger=compressor_registry.log.name):
-        discovered = reg.discover()
+        discovered = reg.discover({"*"})
 
     # Only the loadable/constructible compressors are registered.
     assert sorted(discovered) == ["fake", "guarded"]
@@ -241,5 +244,141 @@ def test_discovery_handles_enumeration_failure(monkeypatch) -> None:
         lambda group=None: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     reg = CompressorRegistry()
-    assert reg.discover() == []
+    assert reg.discover({"*"}) == []
     assert reg.names() == []
+
+
+def test_discover_without_selection_never_loads_or_instantiates(monkeypatch) -> None:
+    """Discovery is opt-in: no selection must not import or construct anything (A3-2)."""
+    loads: list[str] = []
+    inits: list[str] = []
+
+    class Unselected:
+        def __init__(self) -> None:
+            inits.append("unselected")
+            raise AssertionError("unselected compressor must not be instantiated")
+
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [FakeEntryPoint("unselected", Unselected, loads)] if group == ENTRY_POINT_GROUP else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover() == []
+    assert reg.discover(set()) == []
+    assert loads == []
+    assert inits == []
+    assert reg.names() == []
+
+
+def test_discover_filters_by_entry_name_before_load(monkeypatch) -> None:
+    loads: list[str] = []
+    inits: list[str] = []
+
+    class Selected:
+        def __init__(self) -> None:
+            inits.append("selected")
+
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="selected",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+    class Unselected:
+        def __init__(self) -> None:
+            inits.append("unselected")
+            raise AssertionError("unselected compressor must not be instantiated")
+
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [
+                FakeEntryPoint("selected", Selected, loads),
+                FakeEntryPoint("unselected", Unselected, loads),
+            ]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover({"selected"}) == ["selected"]
+    assert reg.names() == ["selected"]
+    assert loads == ["selected"]
+    assert inits == ["selected"]
+
+
+def test_discover_missing_selection_loads_nothing(monkeypatch) -> None:
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [FakeEntryPoint("other", AssertionError("must not load"), loads)]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover({"missing"}) == []
+    assert loads == []
+
+
+def test_discover_wildcard_loads_all_entry_points(monkeypatch) -> None:
+    loads: list[str] = []
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [
+                FakeEntryPoint("one", FakeCompressor("one"), loads),
+                FakeEntryPoint("two", FakeCompressor("two"), loads),
+            ]
+            if group == ENTRY_POINT_GROUP
+            else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert sorted(reg.discover(["*"])) == ["one", "two"]
+    assert loads == ["one", "two"]
+
+
+def test_discover_records_entry_point_alias_for_selection(monkeypatch) -> None:
+    """Selection accepts the entry-point name even when descriptor.name differs."""
+
+    class Renamed:
+        @property
+        def descriptor(self) -> CompressorDescriptor:
+            return CompressorDescriptor(
+                name="plugin_descriptor",
+                content_types=["text/plain"],
+                lossless=True,
+                cost_tier="fast",
+                recoverable=False,
+            )
+
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: (
+            [FakeEntryPoint("plugin_alias", Renamed)] if group == ENTRY_POINT_GROUP else []
+        ),
+    )
+
+    reg = CompressorRegistry()
+    assert reg.discover({"plugin_alias"}) == ["plugin_descriptor"]
+    assert reg.names() == ["plugin_descriptor"]
+    assert reg.select({"plugin_alias"}) == {"plugin_descriptor"}
+    assert [c.descriptor.name for c in reg.active({"plugin_alias"})] == ["plugin_descriptor"]
+    assert reg.select({"plugin_descriptor"}) == {"plugin_descriptor"}

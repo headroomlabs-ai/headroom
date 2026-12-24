@@ -101,8 +101,10 @@ Both are bounded (32 sources, 16 stages), never raise, and never change a
 response — telemetry from a plugin must not be able to break the request it is
 describing.
 
-**Extensions are opt-in.** Discovery enumerates every registered extension,
-but ``install_all`` only invokes those explicitly enabled by the operator.
+**Extensions are opt-in.** Discovery enumerates registered extensions from
+entry-point metadata, but only those explicitly enabled by the operator are
+loaded and invoked. A disabled extension's module is never imported, so
+merely installing a package that declares an extension cannot run its code.
 This protects users from silent behavior changes when a package they didn't
 audit gets installed in the same environment (e.g., as a transitive dep).
 
@@ -150,8 +152,57 @@ def _is_fail_closed(install: ProxyExtension) -> bool:
     return bool(getattr(install, FAIL_CLOSED_ATTR, False))
 
 
-def discover() -> Iterator[tuple[str, ProxyExtension]]:
-    """Yield ``(name, install_callable)`` pairs for every registered extension.
+def _entry_points() -> list[importlib.metadata.EntryPoint] | None:
+    """Enumerate registered extension entry points without importing them.
+
+    Returns ``None`` when enumeration fails (logged). Reading entry-point
+    metadata never executes third-party code.
+    """
+    try:
+        return list(importlib.metadata.entry_points(group=ENTRY_POINT_GROUP))
+    except Exception as exc:  # noqa: BLE001 — importlib.metadata can raise varied types
+        log.warning(
+            "proxy extensions: entry-point enumeration failed (%s), so no proxy "
+            "extensions will be installed",
+            describe_exception(exc),
+        )
+        return None
+
+
+def available_names() -> list[str]:
+    """Names of registered extensions, read from entry-point metadata only.
+
+    Never calls ``entry.load()``, so no extension module is imported. Safe for
+    inventory/listing paths such as the startup banner.
+    """
+    entries = _entry_points()
+    if entries is None:
+        return []
+    return sorted(entry.name for entry in entries)
+
+
+def _log_disabled(available: Iterable[str]) -> None:
+    """Log the metadata-only inventory when extensions are installed but not enabled."""
+    names = sorted(available)
+    if names:
+        log.info(
+            "proxy extensions discovered but disabled (opt-in): %s. "
+            "Enable with --proxy-extension <name> or %s=<name1,name2>.",
+            ",".join(names),
+            ENV_VAR,
+        )
+
+
+def discover(
+    enabled: Iterable[str] | None = None,
+) -> Iterator[tuple[str, ProxyExtension]]:
+    """Yield ``(name, install_callable)`` pairs for the *enabled* extensions.
+
+    **Opt-in.** ``enabled`` (or ``HEADROOM_PROXY_EXTENSIONS`` when ``None``)
+    names the extensions to load; the literal ``"*"`` loads every registered
+    entry point. An empty set loads nothing, and only entry points whose
+    ``name`` is in the enabled set have ``entry.load()`` called — a disabled
+    extension's module is never imported.
 
     Entry-point load failures are logged and skipped — a broken third-party
     package must not prevent the proxy from starting. An extension that fails
@@ -159,15 +210,15 @@ def discover() -> Iterator[tuple[str, ProxyExtension]]:
     and skips it, so it is disabled rather than aborting startup — unless the
     extension marks itself ``fail_closed`` (see the module docstring).
     """
-    try:
-        entries = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
-    except Exception as exc:  # noqa: BLE001 — importlib.metadata can raise varied types
-        log.warning(
-            "proxy extensions: entry-point enumeration failed (%s), so no proxy "
-            "extensions will be installed",
-            describe_exception(exc),
-        )
+    enabled_set = _resolve_enabled(enabled)
+    entries = _entry_points()
+    if entries is None:
         return
+    if not enabled_set:
+        _log_disabled(entry.name for entry in entries)
+        return
+    if "*" not in enabled_set:
+        entries = [entry for entry in entries if entry.name in enabled_set]
     for entry in entries:
         try:
             install = entry.load()
@@ -204,10 +255,11 @@ def install_all(
 ) -> list[str]:
     """Run only the explicitly-enabled extensions' ``install(app, config)``.
 
-    Discovery still runs so we can log the universe of available extensions,
-    but only those whose entry-point ``name`` is in ``enabled`` are invoked.
-    The literal ``"*"`` in ``enabled`` is a wildcard that enables every
-    discovered extension.
+    The enabled set is read first: when it is empty this returns without
+    importing any extension. Otherwise only entry points whose ``name`` is in
+    ``enabled`` are loaded by :func:`discover`; inventory logging reads
+    entry-point metadata only. The literal ``"*"`` in ``enabled`` is a wildcard
+    that enables every discovered extension.
 
     Returns the names of successfully installed extensions. If an extension
     raises inside ``install()`` it is logged, skipped, and recorded as failed —
@@ -224,18 +276,12 @@ def install_all(
     )
 
     enabled_set = _resolve_enabled(enabled)
-    discovered = list(discover())
-    discovered_names = [n for n, _ in discovered]
-
     if not enabled_set:
-        if discovered_names:
-            log.info(
-                "proxy extensions discovered but disabled (opt-in): %s. "
-                "Enable with --proxy-extension <name> or %s=<name1,name2>.",
-                ",".join(discovered_names),
-                ENV_VAR,
-            )
+        _log_disabled(available_names())
         return []
+
+    discovered = list(discover(enabled_set))
+    discovered_names = [n for n, _ in discovered]
 
     wildcard = "*" in enabled_set
     installed: list[str] = []
@@ -248,8 +294,6 @@ def install_all(
     middleware_list = getattr(app, "user_middleware", None)
     added_middleware: list[Any] = []
     for name, install in discovered:
-        if not wildcard and name not in enabled_set:
-            continue
         before = len(middleware_list) if isinstance(middleware_list, list) else 0
         registry_before = steering_registry_snapshot()
         try:
@@ -301,13 +345,23 @@ def install_all(
             file=sys.stderr,
         )
 
-    # Warn about names the user asked for that weren't found.
+    # Warn about names the user asked for that aren't installed, and separately
+    # about installed extensions that are present in metadata but failed to load.
     if not wildcard:
-        missing = enabled_set - set(discovered_names)
+        available = available_names()
+        available_set = set(available)
+        loaded = set(discovered_names)
+        missing = (enabled_set - available_set) - loaded
         if missing:
             log.warning(
                 "proxy extensions requested but not found: %s (available: %s)",
                 ",".join(sorted(missing)),
-                ",".join(discovered_names) or "<none>",
+                ",".join(available) or "<none>",
+            )
+        failed_to_load = (enabled_set & available_set) - loaded
+        if failed_to_load:
+            log.warning(
+                "proxy extensions requested but failed to load: %s",
+                ",".join(sorted(failed_to_load)),
             )
     return installed
