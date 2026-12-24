@@ -659,6 +659,9 @@ def test_bash_native_installer_supports_persistent_docker_lifecycle(tmp_path: Pa
         assert "does not support provider/user/system mutation flags" in rejected.stderr
 
         _run([str(wrapper), "install", "restart", "--profile", "smoke"], env=env)
+        assert ["pull", "fake/headroom:test"] not in _read_fake_docker_log(env)
+        _run([str(wrapper), "install", "restart", "--profile", "smoke", "--pull"], env=env)
+        assert ["pull", "fake/headroom:test"] in _read_fake_docker_log(env)
         _run([str(wrapper), "install", "remove", "--profile", "smoke"], env=env)
         assert not manifest_path.parent.exists()
     finally:
