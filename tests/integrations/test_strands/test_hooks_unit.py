@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from copy import deepcopy
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -157,8 +158,8 @@ class TestTokenEstimation:
         assert hook._estimate_tokens("a" * 20) == 5
 
 
-class TestExtractTextContent:
-    """Tests for _extract_text_content helper method."""
+class TestExtractTextBlocks:
+    """Tests for _extract_text_blocks helper method."""
 
     def test_extract_from_text_content(self):
         """Extract text from content with text field."""
@@ -167,8 +168,8 @@ class TestExtractTextContent:
         hook = HeadroomHookProvider()
         result = {"content": [{"text": "Hello world"}]}
 
-        extracted = hook._extract_text_content(result)
-        assert extracted == "Hello world"
+        extracted = hook._extract_text_blocks(result)
+        assert extracted == [(0, "Hello world")]
 
     def test_extract_from_json_content(self):
         """Extract and serialize JSON content."""
@@ -177,28 +178,28 @@ class TestExtractTextContent:
         hook = HeadroomHookProvider()
         result = {"content": [{"json": {"key": "value"}}]}
 
-        extracted = hook._extract_text_content(result)
-        assert extracted == '{"key": "value"}'
+        extracted = hook._extract_text_blocks(result)
+        assert extracted == [(0, '{"key": "value"}')]
 
     def test_extract_empty_content(self):
-        """Return empty string for empty content."""
+        """Return no text blocks for empty content."""
         from headroom.integrations.strands import HeadroomHookProvider
 
         hook = HeadroomHookProvider()
         result = {"content": []}
 
-        extracted = hook._extract_text_content(result)
-        assert extracted == ""
+        extracted = hook._extract_text_blocks(result)
+        assert extracted == []
 
     def test_extract_missing_content(self):
-        """Return empty string for missing content key."""
+        """Return no text blocks for missing content."""
         from headroom.integrations.strands import HeadroomHookProvider
 
         hook = HeadroomHookProvider()
         result = {}
 
-        extracted = hook._extract_text_content(result)
-        assert extracted == ""
+        extracted = hook._extract_text_blocks(result)
+        assert extracted == []
 
 
 class TestShouldSkipCompression:
@@ -307,6 +308,62 @@ class TestCompressToolResult:
         assert metrics.tool_name == "get_items"
         assert metrics.tool_use_id == "tool-123"
         assert metrics.tokens_before > 0
+
+    @pytest.mark.parametrize("with_captions", [False, True])
+    def test_agent_tool_preserves_attachments_when_compressing_json(self, with_captions):
+        """Strands records compressed JSON beside the original attachments."""
+        from strands import Agent, tool
+        from strands.models.model import Model
+
+        from headroom.integrations.strands import HeadroomHookProvider
+
+        records = [
+            {"id": index, "status": "passed", "message": "Rollout health check passed."}
+            for index in range(120)
+        ]
+        image = {"image": {"format": "png", "source": {"bytes": b"local image bytes"}}}
+        document = {
+            "document": {
+                "format": "txt",
+                "name": "rollout-summary",
+                "source": {"bytes": b"All rollout checks passed."},
+            }
+        }
+        content = [image, {"json": records}, document]
+        if with_captions:
+            content = [
+                {"text": "Rollout screenshot:"},
+                *content,
+                {"text": "See the source document for the summary."},
+            ]
+
+        @tool
+        def get_rollout_report():
+            """Return the deployment checks with the screenshot and source summary."""
+            return {
+                "toolUseId": "rollout-report",
+                "status": "success",
+                "content": deepcopy(content),
+            }
+
+        model = MagicMock(spec=Model)
+        model.stateful = False
+        hook = HeadroomHookProvider()
+        agent = Agent(model=model, tools=[get_rollout_report], hooks=[hook], callback_handler=None)
+
+        result = agent.tool.get_rollout_report()
+        actual = result["content"]
+        assert result == agent.messages[-2]["content"][0]["toolResult"]
+        assert result["toolUseId"] == hook.metrics_history[-1].tool_use_id
+        assert result["status"] == "success"
+        assert [list(block) for block in actual] == [list(block) for block in content]
+        assert [block for block in actual if "json" not in block] == [
+            block for block in content if "json" not in block
+        ]
+        compressed_json = next(block["json"] for block in actual if "json" in block)
+        assert len(json.dumps(compressed_json)) < len(json.dumps(records))
+        assert hook.metrics_history[-1].was_compressed
+        assert hook.total_tokens_saved > 0
 
     def test_skip_compression_below_threshold(self):
         """Does not compress output below token threshold."""
@@ -566,41 +623,31 @@ class TestThreadSafety:
         assert hook.total_tokens_saved == 50 * 50  # 50 metrics * 50 tokens each
 
 
-class TestUpdateResultContent:
-    """Tests for _update_result_content helper method."""
+class TestFormatCompressedBlock:
+    """Tests for formatting compressed text and JSON blocks."""
 
-    def test_update_preserves_json_structure(self):
-        """Updates preserve JSON structure when possible."""
+    def test_preserves_json_structure(self):
+        """Valid JSON stays in a JSON block."""
         from headroom.integrations.strands import HeadroomHookProvider
 
         hook = HeadroomHookProvider()
-        result = {"content": [{"json": {"original": "data"}}]}
+        block = hook._format_compressed_block(
+            {"json": {"original": "data"}}, '{"compressed": "data"}'
+        )
+        assert block == {"json": {"compressed": "data"}}
 
-        compressed = '{"compressed": "data"}'
-        hook._update_result_content(result, compressed)
-
-        # Should update with parsed JSON
-        assert result["content"] == [{"json": {"compressed": "data"}}]
-
-    def test_update_uses_text_for_non_json(self):
-        """Updates use text format for non-JSON content."""
+    def test_preserves_text_structure(self):
+        """Text blocks stay text, even when their contents are valid JSON."""
         from headroom.integrations.strands import HeadroomHookProvider
 
         hook = HeadroomHookProvider()
-        result = {"content": [{"text": "original text"}]}
+        block = hook._format_compressed_block({"text": "original"}, '{"compressed": "data"}')
+        assert block == {"text": '{"compressed": "data"}'}
 
-        compressed = "compressed text"
-        hook._update_result_content(result, compressed)
-
-        assert result["content"] == [{"text": "compressed text"}]
-
-    def test_update_creates_content_if_empty(self):
-        """Creates content list if missing."""
+    def test_falls_back_to_text_when_compressed_json_is_invalid(self):
+        """Non-JSON output is returned in a text block."""
         from headroom.integrations.strands import HeadroomHookProvider
 
         hook = HeadroomHookProvider()
-        result = {"content": []}
-
-        hook._update_result_content(result, "new content")
-
-        assert result["content"] == [{"text": "new content"}]
+        block = hook._format_compressed_block({"json": {"original": "data"}}, "compressed text")
+        assert block == {"text": "compressed text"}
