@@ -5345,13 +5345,20 @@ class ContentRouter(Transform):
             # lossy result needs the same margin over the fold as
             # Kompress-after-fold, since it gives up reversibility.
             # Except a search fold of rows with clocks (git blame, Java logs,
-            # `ts=14:10:10`): it is what keeps those records out of the search
-            # and log compressors, which drop them, so it ships however weak
-            # it is (#5041). And except a block admitted below the lossy
-            # min_chars floor only for its fold: the floor keeps the lossy
-            # compressor off it.
+            # `ts=14:10:10`): it is what keeps those records out of the search,
+            # log and tabular compressors, which drop them, so it ships however
+            # weak it is (#5041). Tabular is here because the Python detector
+            # takes the comma of a `Nov 24, 2026 10:00:10 AM` log for a CSV
+            # delimiter. And except a block admitted below the lossy min_chars
+            # floor only for its fold: the floor keeps the lossy compressor
+            # off it.
             clock_rows = (
-                strategy in (CompressionStrategy.SEARCH, CompressionStrategy.LOG)
+                strategy
+                in (
+                    CompressionStrategy.SEARCH,
+                    CompressionStrategy.LOG,
+                    CompressionStrategy.TABULAR,
+                )
                 and _ll_label == "lossless_search"
                 and has_clock(content)
             )
