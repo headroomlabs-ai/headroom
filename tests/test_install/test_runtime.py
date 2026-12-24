@@ -28,6 +28,7 @@ from headroom.install.runtime import (
     build_runtime_command,
     resolve_headroom_command,
     run_foreground,
+    runtime_alive,
     runtime_ownership,
     runtime_status,
     start_detached_agent,
@@ -1898,6 +1899,43 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     monkeypatch.setattr("headroom.install.runtime.pid_alive", lambda pid: False)
     assert runtime_status(python_manifest) == "stopped"
     assert _read_pid("default") is None
+
+
+@pytest.mark.parametrize(
+    ("listed", "restarting", "alive"),
+    [
+        ("headroom-default\n", "", True),
+        ("headroom-default\n", "headroom-default\n", False),
+        ("headroom-default\n", "headroom-default-2\n", True),
+        ("", "", False),
+    ],
+    ids=["up", "crash-loop", "other-container-crash-loop", "stopped"],
+)
+def test_runtime_alive_rejects_a_container_that_keeps_restarting(
+    monkeypatch, listed, restarting, alive
+) -> None:
+    """`docker ps` lists a crash-looping container next to the healthy ones."""
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+    )
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.run",
+        lambda command, **kwargs: types.SimpleNamespace(
+            stdout=restarting if "status=restarting" in command else listed
+        ),
+    )
+
+    assert runtime_alive(manifest) is alive
 
 
 def test_stop_runtime_for_docker_stops_and_removes_container(monkeypatch) -> None:
