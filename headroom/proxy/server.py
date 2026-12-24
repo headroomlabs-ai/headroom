@@ -4097,7 +4097,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     await proxy._background_compressor.start()
 
                 # Elect the single owner worker (first worker wins the lock).
-                _beacon_is_owner[0] = _try_acquire_beacon_lock()
+                # The reconciler is the only owner-only task, so take the lock
+                # file only when it runs; otherwise every proxy, stateless ones
+                # included, would write .beacon_lock_<port> for nothing (#5330).
+                if _cc_reconciler is not None:
+                    _beacon_is_owner[0] = _try_acquire_beacon_lock()
 
                 # Only the owner worker runs the reconciler. With uvicorn
                 # workers > 1 each worker runs this lifespan; without this guard

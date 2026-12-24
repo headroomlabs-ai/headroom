@@ -168,6 +168,54 @@ def test_stateful_turn_does_write_the_ccr_store(workspace):
     assert (workspace / "ccr_store.db").exists()
 
 
+def _beacon_locks_while_running(*, stateless: bool) -> list[str]:
+    """Names of .beacon_lock_* files in the workspace while the proxy is up.
+
+    The lock is unlinked at shutdown, so it has to be read inside the lifespan.
+    """
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    app = create_app(ProxyConfig(stateless=stateless, cache_enabled=False))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)):
+        return sorted(p.name for p in paths.workspace_dir().glob(".beacon_lock_*"))
+
+
+@pytest.mark.parametrize("stateless", [True, False])
+def test_proxy_without_reconciler_writes_no_beacon_lock(workspace, stateless):
+    """#5330: with no owner-only task to elect, no lock file is created."""
+    assert _beacon_locks_while_running(stateless=stateless) == []
+
+
+@pytest.mark.parametrize("has_fcntl", [True, False])
+def test_reconciler_still_elects_its_owner(workspace, monkeypatch, tmp_path, has_fcntl):
+    """Control: the cc-switch reconciler still elects its owner and starts.
+
+    With fcntl the election goes through the lock file. Without it (Windows),
+    _try_acquire_beacon_lock() makes the worker the owner without opening one.
+    """
+    from headroom.proxy import server
+    from headroom.proxy.cc_switch_reconciler import CCSwitchReconciler
+
+    if has_fcntl and not server.HAS_FCNTL:
+        pytest.skip("fcntl is not available on this platform")
+    monkeypatch.setattr(server, "HAS_FCNTL", has_fcntl)
+
+    started: list[bool] = []
+    original_start = CCSwitchReconciler.start
+
+    async def _recording_start(self: CCSwitchReconciler) -> None:
+        started.append(True)
+        await original_start(self)
+
+    monkeypatch.setattr(CCSwitchReconciler, "start", _recording_start)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("HEADROOM_CC_SWITCH_RECONCILE", "1")
+
+    expected = [".beacon_lock_8787"] if has_fcntl else []
+    assert _beacon_locks_while_running(stateless=False) == expected
+    assert started == [True]
+
+
 def _ccr_db_state(workspace: Path) -> tuple[int, dict[str, bytes]]:
     """Row count plus the exact bytes of ccr_store.db and its WAL/SHM files."""
     import sqlite3
