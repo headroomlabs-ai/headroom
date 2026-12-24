@@ -65,7 +65,9 @@
 //!   membership check is logarithmic.
 //! - **Lines longer than 64 KiB are dropped.** `MAX_SEARCH_LINE_BYTES` keeps
 //!   per-line marker scanning and index tables bounded; oversized lines are
-//!   counted in [`SearchCompressorStats::lines_unparsed`] rather than parsed.
+//!   counted in [`SearchCompressorStats::lines_oversized`] (separate from
+//!   malformed [`SearchCompressorStats::lines_unparsed`]) and still count
+//!   toward CCR retrieval eligibility.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -258,6 +260,10 @@ impl SearchCompressionResult {
 pub struct SearchCompressorStats {
     pub lines_scanned: usize,
     pub lines_unparsed: usize,
+    /// Lines skipped because they exceeded `MAX_SEARCH_LINE_BYTES`. Tracked
+    /// apart from malformed lines so bounded cuts still count toward CCR
+    /// retrieval eligibility.
+    pub lines_oversized: usize,
     pub files_dropped: usize,
     pub matches_dropped_by_per_file_cap: usize,
     pub matches_dropped_by_global_cap: usize,
@@ -339,7 +345,7 @@ impl SearchCompressor {
         let mut stats = SearchCompressorStats::default();
         let parsed = self.parse_search_results(content, &mut stats);
 
-        if parsed.is_empty() {
+        if parsed.is_empty() && stats.lines_oversized == 0 {
             return (
                 SearchCompressionResult {
                     compressed: content.to_string(),
@@ -355,7 +361,9 @@ impl SearchCompressor {
             );
         }
 
-        let original_count: usize = parsed.values().map(|fm| fm.matches.len()).sum();
+        let parsed_empty = parsed.is_empty();
+        let parsed_count: usize = parsed.values().map(|fm| fm.matches.len()).sum();
+        let original_count = parsed_count.saturating_add(stats.lines_oversized);
 
         let mut scored = parsed;
         self.score_matches(&mut scored, context);
@@ -390,6 +398,25 @@ impl SearchCompressor {
             stats.ccr_skip_reason = Some("ccr disabled in config");
         }
 
+        if parsed_empty && cache_key.is_none() {
+            // All matches were oversized and no retrieval marker could be
+            // emitted; leave the input untouched instead of returning an
+            // empty body.
+            return (
+                SearchCompressionResult {
+                    compressed: content.to_string(),
+                    original: content.to_string(),
+                    original_match_count: original_count,
+                    compressed_match_count: 0,
+                    files_affected: 0,
+                    compression_ratio: 1.0,
+                    cache_key: None,
+                    summaries: BTreeMap::new(),
+                },
+                stats,
+            );
+        }
+
         let result = SearchCompressionResult {
             compressed,
             original: content.to_string(),
@@ -422,7 +449,7 @@ impl SearchCompressor {
             }
             stats.lines_scanned += 1;
             if line.len() > MAX_SEARCH_LINE_BYTES {
-                stats.lines_unparsed += 1;
+                stats.lines_oversized += 1;
                 continue;
             }
             let rest = line.trim_start();
@@ -1381,7 +1408,35 @@ mod tests {
         let parsed = compressor.parse_search_results(&line, &mut stats);
         assert!(parsed.is_empty());
         assert_eq!(stats.lines_scanned, 1);
-        assert_eq!(stats.lines_unparsed, 1);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
+    }
+
+    #[test]
+    fn oversized_row_counts_toward_ccr_eligibility() {
+        let prefix = "src/a.py:10:";
+        let body = "x".repeat(MAX_SEARCH_LINE_BYTES + 1 - prefix.len());
+        let mut content = String::new();
+        for i in 1..=9 {
+            content.push_str(&format!("src/a.py:{i}:line {i}\n"));
+        }
+        content.push_str(&format!("{prefix}{body}\n"));
+
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = compressor.compress_with_store(&content, "", 1.0, Some(&store));
+        assert_eq!(stats.lines_scanned, 10);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
+        assert_eq!(result.original_match_count, 10);
+        assert!(stats.ccr_emitted);
+        let key = result
+            .cache_key
+            .as_ref()
+            .expect("bounded cut must carry a marker");
+        assert!(result.compressed != content);
+        assert!(result.compressed.contains("Retrieve more: hash="));
+        assert!(store.get(key).is_some());
     }
 
     #[test]
@@ -1408,7 +1463,8 @@ mod tests {
         let mut stats = SearchCompressorStats::default();
         let parsed = compressor.parse_search_results(&content, &mut stats);
         assert_eq!(stats.lines_scanned, 3);
-        assert_eq!(stats.lines_unparsed, 1);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed["src/a.py"].matches.len(), 1);
         assert_eq!(parsed["src/b.py"].matches.len(), 1);

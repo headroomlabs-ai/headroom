@@ -75,15 +75,29 @@ pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<
         return n.min(effective_max);
     }
 
+    let sampled = items.len() > MAX_CLUSTER_ITEMS;
     let sample = sample_items(items);
     let bounded = bounded_items(&sample);
-    let fingerprints: Vec<u64> = bounded.iter().map(|s| simhash(s)).collect();
+    let fingerprints: Vec<u64> = bounded.items.iter().map(|s| simhash(s)).collect();
 
     // Near-total redundancy: stop counting once a 4th cluster appears.
     let capped_unique = count_clusters(&fingerprints, 3, Some(3));
     if capped_unique <= 3 {
-        let k = min_k.max(capped_unique);
-        return k.min(effective_max);
+        let trusted_unique = if sampled {
+            None
+        } else if bounded.truncated {
+            // Prefix agreement alone can hide distinct bodies past the cap;
+            // verify full equality within the bounded clusters.
+            verified_cluster_count(items, &fingerprints, 3)
+        } else {
+            Some(capped_unique)
+        };
+        return match trusted_unique {
+            Some(unique) => min_k.max(unique).min(effective_max),
+            // Uncertain (truncated or sampled): keep conservatively up to
+            // the caller's cap instead of collapsing to minimum retention.
+            None => min_k.max(n).min(effective_max),
+        };
     }
 
     // Exact cluster count over the bounded sample drives the diversity ratio.
@@ -91,8 +105,8 @@ pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<
 
     // Tier 2: Kneedle on bigram-coverage curve, using the same byte-capped
     // item view so large items cannot blow up bigram allocation.
-    let curve = compute_unique_bigram_curve(&bounded);
-    let mut knee = find_knee(&curve).map(|k| scale_sample_knee(k, n, bounded.len()));
+    let curve = compute_unique_bigram_curve(&bounded.items);
+    let mut knee = find_knee(&curve).map(|k| scale_sample_knee(k, n, bounded.items.len()));
 
     // Diversity ratio: fraction of sampled items that are genuinely unique.
     debug_assert!(!fingerprints.is_empty());
@@ -120,11 +134,11 @@ pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<
     let mut k = min_k.max((knee as f64 * bias) as usize);
     k = k.min(effective_max);
 
-    // Tier 3: zlib-ratio validation. Skip once the full item text exceeds
-    // the byte budget: joining and compressing untrusted multi-megabyte items
-    // is its own amplification path, and the ratio heuristic is not needed at
-    // that size.
-    if total_bytes(items) <= MAX_CLUSTER_BYTES {
+    // Tier 3: zlib-ratio validation. Skip once the joined full item text
+    // (including the `\n` separators) exceeds the byte budget: joining and
+    // compressing untrusted multi-megabyte items is its own amplification
+    // path, and the ratio heuristic is not needed at that size.
+    if should_validate_with_zlib(items) {
         k = validate_with_zlib(items, k, effective_max, 0.15);
     }
 
@@ -352,40 +366,97 @@ fn total_bytes(items: &[&str]) -> usize {
         .fold(0usize, |acc, s| acc.saturating_add(s.len()))
 }
 
+/// Bytes `validate_with_zlib` would join and compress: item text plus the
+/// `\n` separators `join("\n")` inserts between them.
+fn zlib_join_bytes(items: &[&str]) -> usize {
+    total_bytes(items).saturating_add(items.len().saturating_sub(1))
+}
+
+fn should_validate_with_zlib(items: &[&str]) -> bool {
+    zlib_join_bytes(items) <= MAX_CLUSTER_BYTES
+}
+
+/// Largest shared byte cap whose `sum(min(len_i, cap))` fits the byte budget.
+fn shared_byte_cap(lengths: &[usize]) -> usize {
+    let mut lo = 0usize;
+    let mut hi = MAX_SIMHASH_ITEM_BYTES;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let total = lengths
+            .iter()
+            .fold(0usize, |acc, &len| acc.saturating_add(len.min(mid)));
+        if total <= MAX_CLUSTER_BYTES {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Byte-capped view of the sampled items used by simhash clustering and the
 /// bigram curve. Within the caps (`<= MAX_SIMHASH_ITEM_BYTES` per item and
 /// `<= MAX_CLUSTER_BYTES` total) items are never truncated below the per-item
-/// cap. Only when the capped total exceeds the budget does the budget split
-/// fairly across the remaining sample, so every item still contributes a
-/// bounded prefix.
-fn bounded_items<'a>(sample: &[&'a str]) -> Vec<&'a str> {
-    let capped_total = sample.iter().fold(0usize, |acc, s| {
-        acc.saturating_add(s.len().min(MAX_SIMHASH_ITEM_BYTES))
+/// cap. Over budget, one shared cap is applied uniformly so identical strings
+/// always get identical views; `truncated` records whether any item lost
+/// bytes.
+struct BoundedItems<'a> {
+    items: Vec<&'a str>,
+    truncated: bool,
+}
+
+fn bounded_items<'a>(sample: &[&'a str]) -> BoundedItems<'a> {
+    let lengths: Vec<usize> = sample.iter().map(|s| s.len()).collect();
+    let capped_total = lengths.iter().fold(0usize, |acc, &len| {
+        acc.saturating_add(len.min(MAX_SIMHASH_ITEM_BYTES))
     });
-    let over_budget = capped_total > MAX_CLUSTER_BYTES;
-    let mut budget = MAX_CLUSTER_BYTES;
-    let mut out = Vec::with_capacity(sample.len());
-    for (idx, &item) in sample.iter().enumerate() {
-        let remaining = sample.len() - idx;
-        let cap = if over_budget {
-            debug_assert!(budget >= remaining);
-            (budget / remaining).clamp(1, MAX_SIMHASH_ITEM_BYTES)
-        } else {
-            MAX_SIMHASH_ITEM_BYTES
-        };
-        let capped = truncate_utf8(item, cap);
-        if over_budget {
-            budget -= capped.len();
-        }
-        out.push(capped);
-    }
-    debug_assert_eq!(out.len(), sample.len());
-    out
+    let cap = if capped_total <= MAX_CLUSTER_BYTES {
+        MAX_SIMHASH_ITEM_BYTES
+    } else {
+        shared_byte_cap(&lengths)
+    };
+    let items: Vec<&'a str> = sample.iter().map(|&s| truncate_utf8(s, cap)).collect();
+    let truncated = sample
+        .iter()
+        .zip(items.iter())
+        .any(|(orig, view)| view.len() < orig.len());
+    BoundedItems { items, truncated }
 }
 
 /// Fingerprints for the sampled items (bounded by [`bounded_items`]).
 fn sample_fingerprints(sample: &[&str]) -> Vec<u64> {
-    bounded_items(sample).iter().map(|s| simhash(s)).collect()
+    bounded_items(sample)
+        .items
+        .iter()
+        .map(|s| simhash(s))
+        .collect()
+}
+
+/// Verify that bounded-view clusters really are duplicate full items.
+///
+/// Returns the proven cluster count, or `None` when full items differ beyond
+/// the retained prefix or more than three clusters appear.
+fn verified_cluster_count(full: &[&str], fingerprints: &[u64], threshold: u32) -> Option<usize> {
+    debug_assert_eq!(full.len(), fingerprints.len());
+    let mut reps: Vec<u64> = Vec::new();
+    let mut rep_full: Vec<&str> = Vec::new();
+    for (&fp, &item) in fingerprints.iter().zip(full) {
+        if let Some(ci) = reps
+            .iter()
+            .position(|&rep| hamming_distance(fp, rep) <= threshold)
+        {
+            if item != rep_full[ci] {
+                return None;
+            }
+        } else {
+            if reps.len() == 3 {
+                return None;
+            }
+            reps.push(fp);
+            rep_full.push(item);
+        }
+    }
+    Some(reps.len())
 }
 
 /// Map a 1-indexed knee position in the evenly spaced sample back onto the
@@ -767,7 +838,9 @@ mod tests {
         }
         let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
         let expected: Vec<u64> = refs.iter().map(|s| simhash(s)).collect();
-        assert_eq!(bounded_items(&refs), refs);
+        let bounded = bounded_items(&refs);
+        assert!(!bounded.truncated);
+        assert_eq!(bounded.items, refs);
         assert_eq!(sample_fingerprints(&refs), expected);
         assert_eq!(
             count_unique_simhash(&refs, 3),
@@ -780,9 +853,47 @@ mod tests {
         let long = pseudo_random_ascii(MAX_SIMHASH_ITEM_BYTES * 4, 7);
         let sample = vec![long.as_str(); MAX_CLUSTER_ITEMS];
         let bounded = bounded_items(&sample);
-        let total: usize = bounded.iter().map(|s| s.len()).sum();
+        let total: usize = bounded.items.iter().map(|s| s.len()).sum();
+        assert!(bounded.truncated);
         assert!(total <= MAX_CLUSTER_BYTES);
-        assert!(bounded.iter().all(|s| !s.is_empty()));
+        assert!(bounded.items.iter().all(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn shared_long_header_does_not_collapse_distinct_docs() {
+        let header = "H".repeat(10 * 1024);
+        let items: Vec<String> = (0..12)
+            .map(|i| format!("{header}\nunique body document {i} payload {:x}", i * 7919))
+            .collect();
+        let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
+        assert!(total_bytes(&refs) <= MAX_CLUSTER_BYTES);
+        let bounded = bounded_items(&refs);
+        assert!(bounded.truncated);
+        // Prefix agreement alone sees one cluster; compute_optimal_k must not
+        // collapse the distinct bodies to minimum retention.
+        assert_eq!(count_clusters(&sample_fingerprints(&refs), 3, None), 1);
+        let k = compute_optimal_k(&refs, 1.0, 3, None);
+        assert!(k > 3, "distinct docs collapsed to {k}");
+        assert_eq!(k, 12);
+        assert_eq!(compute_optimal_k(&refs, 1.0, 3, Some(5)), 5);
+    }
+
+    #[test]
+    fn repeated_long_records_share_uniform_cap() {
+        let status = format!("status {}", "x".repeat(3072 - "status ".len()));
+        assert_eq!(status.len(), 3072);
+        let items: Vec<&str> = (0..200).flat_map(|_| [status.as_str(), "done"]).collect();
+        let bounded = bounded_items(&items);
+        assert!(bounded.truncated);
+        let total: usize = bounded.items.iter().map(|s| s.len()).sum();
+        assert!(total <= MAX_CLUSTER_BYTES);
+        for i in 0..200 {
+            assert_eq!(bounded.items[2 * i], bounded.items[0]);
+            assert_eq!(bounded.items[2 * i + 1], bounded.items[1]);
+        }
+        // Full-content equality confirms the two real groups, so repeated
+        // records still collapse instead of inflating the keep budget.
+        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), 3);
     }
 
     #[test]
@@ -803,11 +914,32 @@ mod tests {
         let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
         assert!(total_bytes(&refs) > MAX_CLUSTER_BYTES);
         let bounded = bounded_items(&sample_items(&refs));
-        let bounded_total: usize = bounded.iter().map(|s| s.len()).sum();
-        assert!(bounded.iter().all(|s| s.len() <= MAX_SIMHASH_ITEM_BYTES));
+        assert!(bounded.truncated);
+        let bounded_total: usize = bounded.items.iter().map(|s| s.len()).sum();
+        assert!(bounded
+            .items
+            .iter()
+            .all(|s| s.len() <= MAX_SIMHASH_ITEM_BYTES));
         assert!(bounded_total <= MAX_CLUSTER_BYTES);
         let k = compute_optimal_k(&refs, 1.0, 3, Some(5));
         assert!((3..=5).contains(&k), "k={k} out of range");
+    }
+
+    #[test]
+    fn zlib_budget_counts_join_newlines() {
+        let a = "a".repeat(MAX_CLUSTER_BYTES / 2);
+        let b_len = MAX_CLUSTER_BYTES - a.len() - 1;
+        let b = "b".repeat(b_len);
+        let within = [a.as_str(), b.as_str()];
+        assert_eq!(total_bytes(&within), MAX_CLUSTER_BYTES - 1);
+        assert_eq!(zlib_join_bytes(&within), MAX_CLUSTER_BYTES);
+        assert!(should_validate_with_zlib(&within));
+
+        let b_over = "b".repeat(b_len + 1);
+        let over = [a.as_str(), b_over.as_str()];
+        assert_eq!(total_bytes(&over), MAX_CLUSTER_BYTES);
+        assert_eq!(zlib_join_bytes(&over), MAX_CLUSTER_BYTES + 1);
+        assert!(!should_validate_with_zlib(&over));
     }
 
     // ---------- compute_unique_bigram_curve ----------
