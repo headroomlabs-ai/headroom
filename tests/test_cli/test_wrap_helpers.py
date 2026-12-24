@@ -558,7 +558,7 @@ class TestApplyProjectHeaderEnv:
         project_dir.mkdir()
         monkeypatch.chdir(project_dir)
 
-        result = wrap_mod._project_name_from_cwd()
+        result = wrap_mod._project_header_value(wrap_mod._project_name_from_cwd())
         assert result is not None
         # Must be pure ASCII so it's safe in an HTTP header value.
         result.encode("ascii")

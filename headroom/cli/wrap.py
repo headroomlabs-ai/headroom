@@ -3385,8 +3385,10 @@ def _codex_session_launch_settings(
             f"{_codex_toml_value(_UPSTREAM_BASE_URL_ENV_VAR)}"
         )
 
-    if project and "HEADROOM_PROJECT" not in env:
-        env["HEADROOM_PROJECT"] = project
+    # Codex copies this variable verbatim into the X-Headroom-Project header.
+    header_value = _project_header_value(project)
+    if header_value and "HEADROOM_PROJECT" not in env:
+        env["HEADROOM_PROJECT"] = header_value
     # Routing is passed as ``--config`` so it stays scoped to this process, and
     # Codex runs any session with command-line overrides in embedded mode,
     # without its shared background server (#3888). Say so up front, and point
@@ -3667,16 +3669,21 @@ _PROJECT_CWD_HEADER_NAME = "X-Headroom-Cwd"
 
 
 def _project_name_from_cwd() -> str | None:
-    """Project label for X-Headroom-Project: basename of the launch directory.
+    """Raw project label: basename of the launch directory.
 
-    Non-ASCII characters are percent-encoded (RFC 3986) so the header value
-    stays within the visible-ASCII range required by RFC 7230.  The proxy
-    decodes the value in sanitize_project_name before storing it.
+    Never encoded here. ``with_project_prefix`` caps and quotes it for a URL;
+    :func:`_project_header_value` quotes it for a header.
     """
-    name = Path.cwd().name.strip()
-    if not name:
-        return None
-    return urllib.parse.quote(name, safe="-_.() ")
+    return Path.cwd().name.strip() or None
+
+
+def _project_header_value(project: str | None) -> str | None:
+    """Percent-encode a raw project label for the X-Headroom-Project header.
+
+    Keeps the value within the visible-ASCII range required by RFC 7230. The
+    proxy decodes it once, in ``classify_project``.
+    """
+    return urllib.parse.quote(project, safe="-_.() ") if project else None
 
 
 def _project_cwd_from_cwd() -> str | None:
@@ -3716,7 +3723,7 @@ def _apply_project_header_env(env: dict[str, str]) -> None:
 
     generated: list[str] = []
     if _PROJECT_HEADER_NAME.lower() not in existing_names:
-        generated.append(f"{_PROJECT_HEADER_NAME}: {project}")
+        generated.append(f"{_PROJECT_HEADER_NAME}: {_project_header_value(project)}")
     if cwd and _PROJECT_CWD_HEADER_NAME.lower() not in existing_names:
         generated.append(f"{_PROJECT_CWD_HEADER_NAME}: {cwd}")
     if not generated:
@@ -9390,7 +9397,8 @@ def opencode(
         env, env_vars_display = _build_opencode_launch_env(
             actual_port,
             launch_environ,
-            project=_project_name_from_cwd(),
+            # Only exported as HEADROOM_PROJECT, which is a header value.
+            project=_project_header_value(_project_name_from_cwd()),
             include_mcp=not no_mcp and not file_retrieval_requested(),
             extra_models=extra_models,
             session_token=_session_token,
