@@ -37,7 +37,8 @@
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use md5::{Digest, Md5};
-use std::collections::HashSet;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 /// Compute the optimal number of items to keep via information saturation.
@@ -157,6 +158,21 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
+#[inline]
+fn record_bigram(seen: &mut HashMap<String, HashSet<String>>, total: &mut usize, a: &str, b: &str) {
+    if let Some(seconds) = seen.get_mut(a) {
+        if !seconds.contains(b) {
+            seconds.insert(b.to_string());
+            *total += 1;
+        }
+    } else {
+        let mut seconds = HashSet::new();
+        seconds.insert(b.to_string());
+        seen.insert(a.to_string(), seconds);
+        *total += 1;
+    }
+}
+
 /// Cumulative unique-bigram coverage curve.
 ///
 /// Direct port of `compute_unique_bigram_curve` (Python
@@ -167,34 +183,86 @@ fn is_cjk_char(c: char) -> bool {
 /// curve at index `k` is the running count of unique bigrams after seeing
 /// `items[0..=k]`.
 pub fn compute_unique_bigram_curve(items: &[&str]) -> Vec<usize> {
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    // Nested map avoids allocating Strings for bigrams already in the set.
+    let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut total: usize = 0;
     let mut curve: Vec<usize> = Vec::with_capacity(items.len());
+    let mut lower_buf = String::new();
+    let mut char_buf_a = [0u8; 4];
+    let mut char_buf_b = [0u8; 4];
 
     for item in items {
-        let lower = item.to_lowercase();
-        let words: Vec<&str> = lower.split_whitespace().collect();
-        if words.len() >= 2 {
-            for j in 0..words.len() - 1 {
-                seen.insert((words[j].to_string(), words[j + 1].to_string()));
-            }
-        } else if let Some(w) = words.first() {
-            let chars: Vec<char> = w.chars().collect();
-            if chars.len() >= 2 && chars.iter().any(|&c| is_cjk_char(c)) {
-                // Spaceless CJK item: synthesize character bigrams.
-                for j in 0..chars.len() - 1 {
-                    seen.insert((chars[j].to_string(), chars[j + 1].to_string()));
-                }
-            } else {
-                seen.insert((w.to_string(), String::new()));
-            }
+        let lower: &str = if item.is_ascii() {
+            lower_buf.clear();
+            lower_buf.push_str(item);
+            lower_buf.make_ascii_lowercase();
+            lower_buf.as_str()
         } else {
-            // Empty item.
-            seen.insert((String::new(), String::new()));
+            lower_buf = item.to_lowercase();
+            lower_buf.as_str()
+        };
+
+        let mut words = lower.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some(first), Some(second)) => {
+                record_bigram(&mut seen, &mut total, first, second);
+                let mut prev = second;
+                for next in words {
+                    record_bigram(&mut seen, &mut total, prev, next);
+                    prev = next;
+                }
+            }
+            (Some(w), None) => {
+                let mut chars = w.chars();
+                if let (Some(c0), Some(c1)) = (chars.next(), chars.next()) {
+                    if !w.is_ascii() && w.chars().any(is_cjk_char) {
+                        // Spaceless CJK item: synthesize character bigrams.
+                        let mut prev = c0;
+                        record_bigram(
+                            &mut seen,
+                            &mut total,
+                            prev.encode_utf8(&mut char_buf_a),
+                            c1.encode_utf8(&mut char_buf_b),
+                        );
+                        prev = c1;
+                        for next in chars {
+                            record_bigram(
+                                &mut seen,
+                                &mut total,
+                                prev.encode_utf8(&mut char_buf_a),
+                                next.encode_utf8(&mut char_buf_b),
+                            );
+                            prev = next;
+                        }
+                    } else {
+                        record_bigram(&mut seen, &mut total, w, "");
+                    }
+                } else {
+                    record_bigram(&mut seen, &mut total, w, "");
+                }
+            }
+            (None, _) => {
+                // Empty item.
+                record_bigram(&mut seen, &mut total, "", "");
+            }
         }
-        curve.push(seen.len());
+        curve.push(total);
     }
 
     curve
+}
+
+#[inline]
+fn accumulate_simhash_gram(gram: &[u8], ones: &mut [u32; 64]) {
+    let digest = Md5::digest(gram);
+    // First 8 bytes of the 16-byte digest, big-endian → u64.
+    // Mirrors Python's `int(hex[:16], 16)` exactly.
+    let h = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    for (j, count) in ones.iter_mut().enumerate() {
+        *count += ((h >> j) & 1) as u32;
+    }
 }
 
 /// 64-bit SimHash fingerprint of a text string.
@@ -210,41 +278,44 @@ pub fn compute_unique_bigram_curve(items: &[&str]) -> Vec<usize> {
 ///    bit is set, decrement when clear.
 /// 4. Final fingerprint: bit `j` is set iff `votes[j] > 0` (strict).
 pub fn simhash(text: &str) -> u64 {
-    let lower = text.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    let n = chars.len();
+    let mut ones: [u32; 64] = [0; 64];
+    let iter_count: usize;
 
-    // Python: `range(max(1, len(text_lower) - 3))`. For n<=3, this is
-    // `range(1)` (single iteration on the whole string). For n>=4 it's
-    // `range(n-3)`.
-    let iter_count = if n <= 3 { 1 } else { n - 3 };
-
-    let mut votes: [i32; 64] = [0; 64];
-
-    for i in 0..iter_count {
-        // 4-character window starting at char index i. For short input,
-        // this is just the whole string padded by being shorter than 4.
-        let gram: String = chars.iter().skip(i).take(4).collect();
-
-        let digest = Md5::digest(gram.as_bytes());
-        // First 8 bytes of the 16-byte digest, big-endian → u64.
-        // Mirrors Python's `int(hex[:16], 16)` exactly.
-        let h = u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
-
-        for (j, vote) in votes.iter_mut().enumerate() {
-            if (h >> j) & 1 == 1 {
-                *vote += 1;
-            } else {
-                *vote -= 1;
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        // Python: `range(max(1, len(text_lower) - 3))`. For n<=3, this is
+        // `range(1)` (single iteration on the whole string). For n>=4 it's
+        // `range(n-3)`.
+        iter_count = if n <= 3 { 1 } else { n - 3 };
+        let mut buf = [0u8; 4];
+        for i in 0..iter_count {
+            let end = (i + 4).min(n);
+            let len = end - i;
+            for k in 0..len {
+                buf[k] = bytes[i + k].to_ascii_lowercase();
             }
+            accumulate_simhash_gram(&buf[..len], &mut ones);
+        }
+    } else {
+        let lower = text.to_lowercase();
+        let mut boundaries: Vec<usize> = lower.char_indices().map(|(idx, _)| idx).collect();
+        boundaries.push(lower.len());
+        let n = boundaries.len() - 1;
+        iter_count = if n <= 3 { 1 } else { n - 3 };
+        let lower_bytes = lower.as_bytes();
+        for i in 0..iter_count {
+            let start = boundaries[i];
+            let end = boundaries[(i + 4).min(n)];
+            accumulate_simhash_gram(&lower_bytes[start..end], &mut ones);
         }
     }
 
+    // Strict majority: votes[j] = ones - (iter_count - ones) = 2*ones - iter_count > 0.
     let mut fingerprint: u64 = 0;
-    for (j, &v) in votes.iter().enumerate() {
-        if v > 0 {
+    let total = iter_count as u64;
+    for (j, &c) in ones.iter().enumerate() {
+        if (c as u64) * 2 > total {
             fingerprint |= 1 << j;
         }
     }
@@ -257,33 +328,103 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
+/// Count distinct 64-bit fingerprints under greedy Hamming clustering.
+///
+/// Uses pigeonhole multi-index banding for `1 <= threshold < 16` on larger
+/// inputs: partitioning the 64 bits into `threshold + 1` disjoint slices
+/// guarantees any two fingerprints within `threshold` bits share at least one
+/// identical slice. Because cluster membership only tests existence
+/// (`∃ rep ∈ clusters: hamming(fp, rep) <= threshold`), the chosen cluster
+/// representatives and final count are mathematically identical to the O(n·k)
+/// linear scan for every input and threshold.
+fn count_unique_fingerprints(fingerprints: &[u64], threshold: u32) -> usize {
+    if fingerprints.is_empty() {
+        return 0;
+    }
+    if threshold >= 64 {
+        return 1;
+    }
+    if threshold == 0 {
+        let mut seen: HashSet<u64> = HashSet::with_capacity(fingerprints.len());
+        for &fp in fingerprints {
+            seen.insert(fp);
+        }
+        return seen.len();
+    }
+
+    // For tiny inputs or very large thresholds (bands <= 4 bits wide), linear
+    // scan avoids HashMap allocation overhead.
+    if fingerprints.len() <= 32 || threshold >= 16 {
+        let mut clusters: Vec<u64> = Vec::new();
+        for &fp in fingerprints {
+            if !clusters
+                .iter()
+                .any(|&rep| hamming_distance(fp, rep) <= threshold)
+            {
+                clusters.push(fp);
+            }
+        }
+        return clusters.len();
+    }
+
+    let bands = (threshold + 1) as usize;
+    let mut band_specs: Vec<(u32, u64)> = Vec::with_capacity(bands);
+    for b in 0..bands {
+        let start = (b * 64) / bands;
+        let end = ((b + 1) * 64) / bands;
+        let width = end - start;
+        let mask = (1u64 << width) - 1;
+        band_specs.push((start as u32, mask));
+    }
+
+    let mut band_index: Vec<HashMap<u32, Vec<u64>>> = (0..bands).map(|_| HashMap::new()).collect();
+    let mut unique_count: usize = 0;
+
+    for &fp in fingerprints {
+        let mut matched = false;
+        for (b, &(shift, mask)) in band_specs.iter().enumerate() {
+            let key = ((fp >> shift) & mask) as u32;
+            if let Some(bucket) = band_index[b].get(&key) {
+                if bucket
+                    .iter()
+                    .any(|&rep| hamming_distance(fp, rep) <= threshold)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            unique_count += 1;
+            for (b, &(shift, mask)) in band_specs.iter().enumerate() {
+                let key = ((fp >> shift) & mask) as u32;
+                band_index[b].entry(key).or_default().push(fp);
+            }
+        }
+    }
+
+    unique_count
+}
+
 /// Count items with distinct content via SimHash + greedy clustering.
 ///
-/// Direct port of `count_unique_simhash` (Python `adaptive_sizer.py:222-252`).
+/// Direct port of `count_unique_simhash` (Python `adaptive_sizer.py:248-305`).
 /// Two items cluster together when their fingerprints are within
 /// `threshold` Hamming distance.
 pub fn count_unique_simhash(items: &[&str], threshold: u32) -> usize {
     if items.is_empty() {
         return 0;
     }
-
-    let fingerprints: Vec<u64> = items.iter().map(|s| simhash(s)).collect();
-    let mut clusters: Vec<u64> = Vec::new();
-
-    for &fp in &fingerprints {
-        let mut matched = false;
-        for &rep in &clusters {
-            if hamming_distance(fp, rep) <= threshold {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            clusters.push(fp);
-        }
+    if threshold >= 64 {
+        return 1;
     }
 
-    clusters.len()
+    let fingerprints: Vec<u64> = if items.len() >= 128 {
+        items.par_iter().map(|s| simhash(s)).collect()
+    } else {
+        items.iter().map(|s| simhash(s)).collect()
+    };
+    count_unique_fingerprints(&fingerprints, threshold)
 }
 
 /// zlib-based compression-ratio validation of the chosen `k`.
@@ -642,5 +783,119 @@ mod tests {
             k_mid,
             k_high
         );
+    }
+
+    // ---------- banded count_unique_fingerprints & simhash equivalence ----------
+
+    fn count_unique_fingerprints_linear(fingerprints: &[u64], threshold: u32) -> usize {
+        let mut clusters: Vec<u64> = Vec::new();
+        for &fp in fingerprints {
+            if !clusters
+                .iter()
+                .any(|&rep| hamming_distance(fp, rep) <= threshold)
+            {
+                clusters.push(fp);
+            }
+        }
+        clusters.len()
+    }
+
+    fn simhash_reference(text: &str) -> u64 {
+        let lower = text.to_lowercase();
+        let chars: Vec<char> = lower.chars().collect();
+        let n = chars.len();
+        let iter_count = if n <= 3 { 1 } else { n - 3 };
+        let mut votes: [i32; 64] = [0; 64];
+        for i in 0..iter_count {
+            let gram: String = chars.iter().skip(i).take(4).collect();
+            let digest = Md5::digest(gram.as_bytes());
+            let h = u64::from_be_bytes([
+                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                digest[7],
+            ]);
+            for (j, vote) in votes.iter_mut().enumerate() {
+                if (h >> j) & 1 == 1 {
+                    *vote += 1;
+                } else {
+                    *vote -= 1;
+                }
+            }
+        }
+        let mut fingerprint: u64 = 0;
+        for (j, &v) in votes.iter().enumerate() {
+            if v > 0 {
+                fingerprint |= 1 << j;
+            }
+        }
+        fingerprint
+    }
+
+    #[test]
+    fn banded_matches_linear_on_adversarial_band_boundary_flips() {
+        // Construct >32 fingerprints with bit flips positioned right across
+        // band boundaries for both power-of-two (4 bands) and non-divisor
+        // band counts (3, 5, 6, 7 bands), plus near-duplicate chains where
+        // greedy clustering depends on exact representative insertion order.
+        let base: u64 = 0xA5A5_5A5A_F00F_0FF0;
+        let mut fps: Vec<u64> = Vec::new();
+        for i in 0..64u32 {
+            fps.push(base ^ (1u64 << i));
+            fps.push(base ^ (1u64 << i) ^ (1u64 << ((i + 16) % 64)));
+            fps.push(base ^ (1u64 << i) ^ (1u64 << ((i + 1) % 64)) ^ (1u64 << ((i + 32) % 64)));
+        }
+        // Append deterministic pseudorandom fingerprints to mix dense and sparse clusters.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            fps.push(state);
+        }
+
+        for threshold in [0u32, 1, 2, 3, 4, 5, 6, 7, 15, 16, 31, 63, 64] {
+            assert_eq!(
+                count_unique_fingerprints(&fps, threshold),
+                count_unique_fingerprints_linear(&fps, threshold),
+                "mismatch at threshold={threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn count_unique_simhash_parallel_path_matches_linear() {
+        // Exercises the >=128 rayon parallel simhash path + banded dedup.
+        let owned: Vec<String> = (0..256)
+            .map(|i| {
+                if i % 4 == 0 {
+                    format!("INFO request_id={} status=200 latency=12ms", i / 16)
+                } else {
+                    format!("ITEM-{i}: unique payload alpha={} beta={}", i * 31, i * 17)
+                }
+            })
+            .collect();
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        let fps: Vec<u64> = refs.iter().map(|s| simhash_reference(s)).collect();
+        assert_eq!(
+            count_unique_simhash(&refs, 3),
+            count_unique_fingerprints_linear(&fps, 3)
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_banded_matches_linear_exact(
+            fps in proptest::collection::vec(proptest::num::u64::ANY, 0..120),
+            threshold in 0u32..=64u32,
+        ) {
+            proptest::prop_assert_eq!(
+                count_unique_fingerprints(&fps, threshold),
+                count_unique_fingerprints_linear(&fps, threshold)
+            );
+        }
+
+        #[test]
+        fn proptest_simhash_matches_reference(s in "\\PC{0,80}") {
+            proptest::prop_assert_eq!(simhash(&s), simhash_reference(&s));
+        }
     }
 }
