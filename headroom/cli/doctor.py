@@ -48,7 +48,12 @@ from headroom.providers.claude import (
 
 from .main import get_version, main
 from .port_discovery import find_live_proxy_elsewhere, is_headroom_livez, loopback_port
-from .wrap import _read_wrap_marker, _wrap_marker_is_stale
+from .wrap import (
+    _read_wrap_marker,
+    _wrap_marker_is_stale,
+    _wrap_marker_is_trusted,
+    _wrap_state_unsafe_path,
+)
 
 PASS = "pass"
 WARN = "warn"
@@ -606,9 +611,25 @@ def check_wrap_marker_staleness(settings_path: Path) -> CheckResult:
     ``~/.claude/settings.json`` :func:`check_claude_routing` inspects.
     """
     name = "wrap_marker"
+    unsafe = _wrap_state_unsafe_path(settings_path)
+    if unsafe is not None:
+        return CheckResult(
+            name=name,
+            status=WARN,
+            summary=f"wrap state path {unsafe} is a symlink; refusing to follow it",
+        )
     marker = _read_wrap_marker(settings_path)
     if marker is None:
         return CheckResult(name=name, status=SKIP, summary="no wrap marker found")
+    if not _wrap_marker_is_trusted(settings_path, marker):
+        return CheckResult(
+            name=name,
+            status=WARN,
+            summary=(
+                "untrusted wrap marker (missing or invalid signature) — ignoring it; "
+                "run `headroom unwrap claude` to clean it up"
+            ),
+        )
     if not _wrap_marker_is_stale(marker):
         return CheckResult(
             name=name, status=PASS, summary=f"live wrap session (pid {marker.get('pid')})"

@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import atexit
 import errno
+import hashlib
+import hmac
 import importlib.util
 import io
 import ipaddress
@@ -33,8 +35,10 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, MutableMapping
@@ -61,7 +65,7 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - exercised only on Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
-from headroom import fsutil
+from headroom import fileperms, fsutil
 from headroom._version import __version__ as _HEADROOM_VERSION
 from headroom._version import normalize_release_version as _normalize_release_version
 from headroom.agent_savings import (
@@ -516,6 +520,140 @@ def _apply_1m_to_claude_args(args: tuple[str, ...]) -> tuple[tuple[str, ...], st
             out[i] = f"--model={rewritten}"
             return tuple(out), rewritten
     return tuple(out), None
+
+
+def _write_claude_session_settings_file(payload: dict[str, Any]) -> Path:
+    """Write merged pass-through settings to an owner-only temporary file.
+
+    A file-backed ``--settings`` must stay a path on the command line: inlining
+    its JSON would publish any API keys or tokens it holds in process arguments.
+    """
+    fd, name = tempfile.mkstemp(prefix="headroom-claude-settings-", suffix=".json")
+    path = Path(name)
+    handle: Any = None
+    try:
+        os.chmod(path, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with handle:
+            json.dump(payload, handle)
+    except BaseException:
+        if handle is not None:
+            handle.close()
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _merge_route_into_claude_settings_value(
+    value: str, *, route_key: str, route_url: str, temp_files: list[Path]
+) -> str:
+    """Merge *route_key* into a pass-through ``--settings`` value.
+
+    Inline JSON stays inline. A settings file is copied to an owner-only temp
+    file with the route merged in, so file-held credentials never become
+    process arguments.
+    """
+    raw = value.strip()
+    text: str | None = raw if raw.startswith("{") else None
+    file_backed = False
+    if text is None:
+        try:
+            path = Path(raw).expanduser()
+            if path.is_file():
+                text = _read_text(path)
+                file_backed = True
+        except OSError as exc:
+            raise click.ClickException(
+                f"could not read pass-through --settings {value!r} ({exc}); fix or remove it "
+                "so wrap can route this session."
+            ) from exc
+    if text is None:
+        raise click.ClickException(
+            f"could not merge Headroom's session route into pass-through --settings {value!r}; "
+            "pass a JSON object or a readable settings file, or fix project-local settings "
+            "persistence."
+        )
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(
+            f"pass-through --settings {value!r} is not valid JSON ({exc}); fix it so wrap can "
+            "merge the session route."
+        ) from exc
+    if not isinstance(payload, dict):
+        raise click.ClickException(
+            f"pass-through --settings {value!r} must be a JSON object so wrap can merge the "
+            "session route."
+        )
+    env = payload.get("env")
+    env_map = dict(env) if isinstance(env, dict) else {}
+    env_map[route_key] = route_url
+    payload["env"] = env_map
+    if file_backed:
+        temp_path = _write_claude_session_settings_file(payload)
+        temp_files.append(temp_path)
+        return str(temp_path)
+    return json.dumps(payload)
+
+
+def _claude_session_route_args(
+    claude_args: tuple[str, ...],
+    *,
+    route_key: str,
+    route_url: str,
+    managed_env: Mapping[str, object],
+    managed_source: str,
+    temp_files: list[Path],
+) -> tuple[str, ...]:
+    """Session-scoped ``--settings`` override routing Claude Code through Headroom.
+
+    Used when project-local settings could not be persisted: shell env alone is
+    outranked by Claude's settings files. Managed settings outrank ``--settings``,
+    so a conflicting managed route is an actionable error; a pass-through
+    ``--settings`` value is merged with instead of duplicated. Arguments after
+    Claude's own ``--`` separator are literal prompts, not options.
+    """
+    if route_key in managed_env and str(managed_env.get(route_key) or "").strip() != route_url:
+        raise click.ClickException(
+            f"{route_key} is set in {managed_source}, which outranks the session "
+            f"--settings override wrap needs because project-local settings could not be "
+            f"persisted; ask your admin to remove it or set it to {route_url}."
+        )
+    args = list(claude_args)
+    replaced = False
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--settings":
+            if index + 1 >= len(args):
+                raise click.ClickException(
+                    "your pass-through --settings is missing its value; fix or remove it so "
+                    "wrap can route this session."
+                )
+            args[index + 1] = _merge_route_into_claude_settings_value(
+                args[index + 1], route_key=route_key, route_url=route_url, temp_files=temp_files
+            )
+            replaced = True
+        elif arg.startswith("--settings="):
+            args[index] = "--settings=" + _merge_route_into_claude_settings_value(
+                arg.split("=", 1)[1],
+                route_key=route_key,
+                route_url=route_url,
+                temp_files=temp_files,
+            )
+            replaced = True
+    if replaced:
+        return tuple(args)
+    return ("--settings", json.dumps({"env": {route_key: route_url}}), *claude_args)
 
 
 def _normalize_tool_search_mode(value: str) -> str:
@@ -1412,27 +1550,10 @@ _HEADROOM_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ENABLE_TOOL_SEARCH")
 _WRAP_SELFHEAL_HOOK_MARKER = "headroom-wrap-selfheal"
 
 
-def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
-    """Remove Headroom-managed entries from Claude settings.json.
-
-    Reverses what ``headroom init claude`` adds:
-      * PreToolUse / SessionStart hooks whose command contains a Headroom marker
-        (``headroom-init-claude``), and
-      * the ``ANTHROPIC_BASE_URL`` proxy-routing env var.
-    Unrelated settings and user-authored hooks are left untouched.
-    """
-
-    path = settings_path or (Path.home() / ".claude" / "settings.json")
-    if not path.exists():
-        return False
-
-    try:
-        payload = json.loads(_read_text(path))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-
+def _strip_claude_managed_payload(
+    payload: dict[str, Any], *, env_keys: tuple[str, ...] = _HEADROOM_ENV_KEYS
+) -> bool:
+    """Remove Headroom-managed hooks and *env_keys* from a Claude settings payload."""
     changed = False
 
     hooks = payload.get("hooks")
@@ -1479,24 +1600,192 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
         else:
             payload.pop("hooks", None)
 
-    # Remove the proxy-routing env that init/wrap injected (ANTHROPIC_BASE_URL and
-    # ENABLE_TOOL_SEARCH), even when no hooks remain (the early-return bug skipped
-    # this). List-comp, not any(), so every key is popped (no short-circuit).
+    # Remove the proxy-routing env that init/wrap injected, even when no hooks
+    # remain (the early-return bug skipped this). List-comp, not any(), so every
+    # key is popped (no short-circuit).
     env = payload.get("env")
     if isinstance(env, dict):
-        removed_keys = [k for k in _HEADROOM_ENV_KEYS if env.pop(k, None) is not None]
+        removed_keys = [k for k in env_keys if env.pop(k, None) is not None]
         if removed_keys:
             changed = True
             if env:
                 payload["env"] = env
             else:
                 payload.pop("env", None)
+    return changed
 
-    if not changed:
+
+def _payload_has_claude_init_hook(payload: Mapping[str, Any]) -> bool:
+    hooks = payload.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            items = entry.get("hooks")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and any(
+                    marker in str(item.get("command", "")).lower()
+                    for marker in _HEADROOM_HOOK_MARKERS
+                ):
+                    return True
+    return False
+
+
+def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
+    """Remove Headroom-managed entries from Claude settings.json.
+
+    Reverses what ``headroom init claude`` adds:
+      * PreToolUse / SessionStart hooks whose command contains a Headroom marker
+        (``headroom-init-claude``), and
+      * the ``ANTHROPIC_BASE_URL`` proxy-routing env var.
+    Unrelated settings and user-authored hooks are left untouched.
+    """
+
+    path = settings_path or (Path.home() / ".claude" / "settings.json")
+    if not path.exists():
+        return False
+
+    try:
+        payload = json.loads(_read_text(path))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+
+    if not _strip_claude_managed_payload(payload):
         return False
 
     _write_text(path, json.dumps(payload, indent=2) + "\n")
     return True
+
+
+def _manifest_owns_claude_settings(manifest: Any, settings_path: Path) -> bool:
+    """Whether *manifest* is evidenced as owning *settings_path*'s Claude route.
+
+    Port and Claude target alone are not ownership: another project's same-port
+    deployment must not justify deleting this project's route. Accept a
+    deployment whose local-init profile hashes this project root, or one whose
+    recorded mutations include this exact settings file.
+    """
+    if not _manifest_targets_claude(manifest):
+        return False
+    try:
+        resolved_settings = settings_path.resolve()
+    except OSError:
+        resolved_settings = settings_path
+    mutations = getattr(manifest, "mutations", None)
+    if isinstance(mutations, list):
+        for mutation in mutations:
+            raw_path = getattr(mutation, "path", None)
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            try:
+                if Path(raw_path).expanduser().resolve() == resolved_settings:
+                    return True
+            except (OSError, RuntimeError):
+                continue
+    root = settings_path.parent.parent if settings_path.parent.name == ".claude" else Path.cwd()
+    try:
+        from headroom.cli.init import _local_profile
+
+        local_profile = _local_profile(root)
+    except Exception:  # noqa: BLE001 - odd cwd names must not crash unwrap
+        return False
+    return getattr(manifest, "profile", None) == local_profile
+
+
+def _claude_project_managed_route(settings_path: Path, port: int) -> str | None:
+    """Expected base URL when project settings are managed for ``port``.
+
+    Recognizes ``headroom init --port N claude`` (local scope) and a matching
+    Claude-targeted deployment manifest linked to this project or settings
+    file. The current URL must still equal the expected route for that port;
+    an arbitrary user-configured loopback gateway is never treated as managed
+    merely because its port matches the CLI arg.
+    """
+    if _wrap_state_unsafe_path(settings_path) is not None or not settings_path.exists():
+        return None
+    try:
+        payload = json.loads(_read_text(settings_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    env = payload.get("env")
+    if not isinstance(env, dict):
+        return None
+    expected = f"http://127.0.0.1:{port}"
+    if env.get("ANTHROPIC_BASE_URL") != expected:
+        return None
+    if _payload_has_claude_init_hook(payload):
+        return expected
+    manifest = _find_persistent_manifest(port)
+    if manifest is not None and _manifest_owns_claude_settings(manifest, settings_path):
+        return expected
+    return None
+
+
+def _claude_managed_env_keys(settings_path: Path, env: Mapping[str, Any]) -> tuple[str, ...]:
+    """Env keys Headroom may remove from *settings_path*'s project settings.
+
+    ANTHROPIC_BASE_URL is init's route. ENABLE_TOOL_SEARCH is removed only when
+    init recorded inserting it and the current value still matches that record;
+    a pre-existing or later user preference is preserved.
+    """
+    from headroom.cli.init import _read_claude_init_owned_env
+
+    keys = ["ANTHROPIC_BASE_URL"]
+    current = env.get(_TOOL_SEARCH_ENV)
+    if (
+        isinstance(current, str)
+        and _read_claude_init_owned_env(settings_path).get(_TOOL_SEARCH_ENV) == current
+    ):
+        keys.append(_TOOL_SEARCH_ENV)
+    return tuple(keys)
+
+
+def _clear_claude_init_state(settings_path: Path) -> None:
+    from headroom.cli.init import _write_claude_init_owned_env
+
+    _write_claude_init_owned_env(settings_path, {})
+
+
+def _remove_claude_project_init_config(settings_path: Path, expected_base_url: str) -> bool:
+    """Remove local-scope init hooks/env only while the route still matches."""
+    if not _guard_wrap_state(settings_path):
+        return False
+    with _wrap_settings_lock(settings_path):
+        if _wrap_state_unsafe_path(settings_path) is not None:
+            return False
+        if not settings_path.exists():
+            return False
+        try:
+            payload = json.loads(_read_text(settings_path))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        env = payload.get("env")
+        env_map = env if isinstance(env, dict) else {}
+        current_url = env_map.get("ANTHROPIC_BASE_URL")
+        if current_url is None:
+            if not _payload_has_claude_init_hook(payload):
+                return False
+        elif current_url != expected_base_url:
+            return False
+        if not _strip_claude_managed_payload(
+            payload, env_keys=_claude_managed_env_keys(settings_path, env_map)
+        ):
+            return False
+        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _clear_claude_init_state(settings_path)
+        return True
 
 
 def _foundry_upstream_url(resource: str) -> str:
@@ -1589,6 +1878,319 @@ def _wrap_owners_path(settings_path: Path) -> Path:
     return settings_path.parent / ".headroom_wrap_owners.json"
 
 
+def _wrap_settings_lock_path(settings_path: Path) -> Path:
+    return settings_path.parent / ".headroom_wrap_settings.lock"
+
+
+def _is_symlink_no_follow(path: Path) -> bool:
+    """True if *path* itself is a symlink, checked with lstat and never followed."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _wrap_state_unsafe_path(settings_path: Path) -> Path | None:
+    """Return the first symlinked component of project-local wrap state, if any.
+
+    ``.claude/`` lives in a repository, so any of wrap's project-local files
+    being a symlink is repo-controlled provenance or a way to redirect a
+    settings rewrite outside the project (G2-1). Refuse every one of them, plus
+    a symlinked ``.claude`` directory itself, before reading or writing.
+    """
+    from headroom.cli.init import _claude_init_state_path
+
+    candidates = (
+        settings_path.parent,
+        settings_path,
+        _wrap_marker_path(settings_path),
+        _wrap_owners_path(settings_path),
+        _wrap_settings_lock_path(settings_path),
+        _claude_init_state_path(settings_path),
+    )
+    for candidate in candidates:
+        if _is_symlink_no_follow(candidate):
+            return candidate
+    return None
+
+
+def _warn_unsafe_wrap_state(offending: Path) -> None:
+    click.echo(
+        f"headroom: skipping project Claude settings: {offending} is a symlink; "
+        "refusing to follow symlinks for project wrap state.",
+        err=True,
+    )
+
+
+def _guard_wrap_state(settings_path: Path) -> bool:
+    """Warn and return False when any project-local wrap state path is a symlink."""
+    unsafe = _wrap_state_unsafe_path(settings_path)
+    if unsafe is not None:
+        _warn_unsafe_wrap_state(unsafe)
+        return False
+    return True
+
+
+_WRAP_STATE_KEY_FILE = "wrap_state.key"
+_WRAP_STATE_KEY_HEX_LEN = 64
+_CLAUDE_WRAP_URL_KEYS = frozenset(
+    {"ANTHROPIC_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL"}
+)
+
+
+def _wrap_state_key_path() -> Path:
+    from headroom.paths import workspace_dir
+
+    return workspace_dir() / _WRAP_STATE_KEY_FILE
+
+
+_WRAP_STATE_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _wrap_state_key_stat_trusted(st: os.stat_result, path: Path) -> bool:
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name == "posix" and fileperms.OWNER_ONLY_SUPPORTED:
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            return False
+        return True
+    return fileperms.verify_owner_only(path)
+
+
+def _read_wrap_state_key_file() -> bytes | None:
+    path = _wrap_state_key_path()
+    try:
+        if not _wrap_state_key_stat_trusted(os.lstat(path), path):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not _wrap_state_key_stat_trusted(os.fstat(fd), path):
+            return None
+        raw = os.read(fd, _WRAP_STATE_KEY_HEX_LEN + 2)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if len(text) != _WRAP_STATE_KEY_HEX_LEN or not all(char in "0123456789abcdef" for char in text):
+        return None
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        return None
+
+
+def _wrap_state_key_replaceable(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name == "posix" and st.st_uid != os.getuid():
+        return False
+    return True
+
+
+def _write_wrap_state_key_temp(path: Path, token: bytes) -> Path | None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    fd = -1
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
+        if not fileperms.restrict_fd_to_owner(fd):
+            raise OSError("could not restrict signing key to the current user")
+        data = token.hex().encode("ascii")
+        view = memoryview(data)
+        while view:
+            count = os.write(fd, view)
+            view = view[count:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        if not fileperms.verify_owner_only(tmp_path):
+            tmp_path.unlink(missing_ok=True)
+            return None
+        return tmp_path
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _wrap_state_key(*, create: bool) -> bytes | None:
+    """Owner-only secret authenticating wrap's project-state sidecars.
+
+    Stored under ``workspace_dir()`` (never in the repository) and created
+    atomically as a 0600 file. A marker or owners file committed by a repository
+    cannot contain a valid signature without this user-local key.
+    """
+    key = _read_wrap_state_key_file()
+    if key is not None:
+        return key
+    if not create:
+        return None
+    path = _wrap_state_key_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    token = secrets.token_bytes(32)
+    tmp_path = _write_wrap_state_key_temp(path, token)
+    if tmp_path is None:
+        return None
+    try:
+        try:
+            os.link(tmp_path, path)
+            return token
+        except FileExistsError:
+            pass
+        except OSError:
+            # Hard links are unavailable on some volumes; fall through to an
+            # atomic replace only after checking the existing path is ours.
+            pass
+        key = _read_wrap_state_key_file()
+        if key is not None:
+            return key
+        if not _wrap_state_key_replaceable(path):
+            return None
+        try:
+            os.replace(tmp_path, path)
+        except OSError:
+            return None
+        return _read_wrap_state_key_file()
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _wrap_state_scope(settings_path: Path) -> str:
+    try:
+        scope = os.path.realpath(os.fspath(settings_path))
+    except OSError:
+        scope = os.fspath(settings_path)
+    return os.path.normcase(scope)
+
+
+def _wrap_state_signature(settings_path: Path, body: Any, *, create: bool) -> str | None:
+    key = _wrap_state_key(create=create)
+    if key is None:
+        return None
+    try:
+        canonical = json.dumps(
+            {"scope": _wrap_state_scope(settings_path), "body": body},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def _sign_wrap_marker(settings_path: Path, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    signature = _wrap_state_signature(settings_path, payload, create=True)
+    if signature is None:
+        return None
+    return {**payload, "sig": signature}
+
+
+def _verify_wrap_state_signature(settings_path: Path, body: Any, signature: Any) -> bool:
+    """Validate a sidecar signature strictly; malformed input fails closed."""
+    if not isinstance(signature, str) or _WRAP_STATE_SIG_RE.fullmatch(signature) is None:
+        return False
+    expected = _wrap_state_signature(settings_path, body, create=False)
+    if expected is None:
+        return False
+    return hmac.compare_digest(signature.encode("ascii"), expected.encode("ascii"))
+
+
+def _wrap_marker_is_trusted(settings_path: Path, marker: Mapping[str, Any]) -> bool:
+    try:
+        body = {key: value for key, value in marker.items() if key != "sig"}
+        return _verify_wrap_state_signature(settings_path, body, marker.get("sig"))
+    except (TypeError, ValueError, UnicodeError):
+        return False
+
+
+def _expected_wrap_proxy_url(port: int, key: str) -> str:
+    url = f"http://127.0.0.1:{port}"
+    if key == "ANTHROPIC_FOUNDRY_BASE_URL":
+        url = _foundry_proxy_url(url)
+    return url
+
+
+_HEADROOM_DEFAULT_PROXY_URLS = frozenset(
+    {
+        "http://127.0.0.1:8787",
+        "http://127.0.0.1:8787/",
+        "http://127.0.0.1:8787/anthropic",
+        "http://127.0.0.1:8787/anthropic/",
+    }
+)
+
+
+def _is_headroom_proxy_url(value: Any) -> bool:
+    """True when *value* is an HTTP 127.0.0.1 proxy URL Headroom itself writes."""
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    if parsed.path not in ("", "/", "/anthropic", "/anthropic/"):
+        return False
+    if port is None:
+        return False
+    return (parsed.hostname or "").lower() == "127.0.0.1"
+
+
+def _is_owned_restore_value(
+    current: Any,
+    *,
+    key: str,
+    expected_marker: Mapping[str, Any] | None,
+    allowed_route_url: str | None = None,
+) -> bool:
+    if not isinstance(current, str):
+        return False
+    if allowed_route_url is not None and current == allowed_route_url:
+        return True
+    if expected_marker is not None:
+        port = expected_marker.get("port")
+        if isinstance(port, int) and not isinstance(port, bool):
+            if current == _expected_wrap_proxy_url(port, key):
+                return True
+    return current in _HEADROOM_DEFAULT_PROXY_URLS
+
+
 def _wrap_settings_lock(settings_path: Path) -> Any:
     """Serialize settings read-modify-write across concurrent wrap sessions.
 
@@ -1599,10 +2201,13 @@ def _wrap_settings_lock(settings_path: Path) -> Any:
     """
     from contextlib import nullcontext
 
-    lock_path = settings_path.parent / ".headroom_wrap_settings.lock"
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return nullcontext()
+    lock_path = _wrap_settings_lock_path(settings_path)
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = open(lock_path, "a+b")  # noqa: SIM115
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        lock_file = os.fdopen(os.open(lock_path, flags, 0o600), "a+b")  # noqa: SIM115
     except OSError:
         # Matches _proxy_start_lock: a workspace that cannot hold lock state is
         # degraded, not unusable.
@@ -1654,22 +2259,42 @@ def _locked_file(lock_file: Any) -> Any:
 
 
 def _read_wrap_owners(settings_path: Path) -> dict[str, Any]:
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return {}
     try:
         rec = json.loads(_read_text(_wrap_owners_path(settings_path)))
     except (OSError, ValueError):
         return {}
-    return rec if isinstance(rec, dict) else {}
+    if not isinstance(rec, dict) or rec.get("version") != 1:
+        return {}
+    owners = rec.get("owners")
+    signature = rec.get("sig")
+    if not isinstance(owners, dict) or not isinstance(signature, str):
+        return {}
+    try:
+        if not _verify_wrap_state_signature(settings_path, {"owners": owners}, signature):
+            return {}
+    except (TypeError, ValueError, UnicodeError):
+        return {}
+    return owners
 
 
-def _write_wrap_owners(settings_path: Path, owners: dict[str, Any]) -> None:
+def _write_wrap_owners(settings_path: Path, owners: dict[str, Any]) -> bool:
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
     target = _wrap_owners_path(settings_path)
     try:
         if not owners:
             target.unlink(missing_ok=True)
-            return
-        _write_text(target, json.dumps(owners, indent=2) + "\n")
+            return True
+        signature = _wrap_state_signature(settings_path, {"owners": owners}, create=True)
+        if signature is None:
+            return False
+        payload = {"version": 1, "owners": owners, "sig": signature}
+        _write_text(target, json.dumps(payload, indent=2) + "\n")
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _live_holders(entry: Any, *, dead_ports: frozenset[int] = frozenset()) -> list[dict[str, Any]]:
@@ -1723,7 +2348,8 @@ def _claim_wrap_key(
     current_value: str | None,
     *,
     port: int | None = None,
-) -> None:
+    applied: str | None = None,
+) -> bool:
     """Register this process as an owner of *key*, recording the true original.
 
     The first live owner records ``original``; later owners inherit it and are
@@ -1741,8 +2367,13 @@ def _claim_wrap_key(
     me["inherited"] = inherited
     live = [h for h in live if h.get("pid") != me["pid"]]
     live.append(me)
-    owners[key] = {"original": original, "holders": live}
-    _write_wrap_owners(settings_path, owners)
+    new_entry: dict[str, Any] = {"original": original, "holders": live}
+    if applied is not None:
+        # The value this wrap wrote, so a later unwrap can tell its own crashed
+        # override apart from a value the user changed by hand.
+        new_entry["applied"] = applied
+    owners[key] = new_entry
+    return _write_wrap_owners(settings_path, owners)
 
 
 class _KeyRelease(NamedTuple):
@@ -1752,6 +2383,7 @@ class _KeyRelease(NamedTuple):
     original: str | None
     trust_caller: bool
     survivor: dict[str, Any] | None
+    owner_record: bool = False
 
 
 def _release_wrap_key(
@@ -1784,7 +2416,7 @@ def _release_wrap_key(
     owners = _read_wrap_owners(settings_path)
     entry = owners.get(key)
     if not isinstance(entry, dict):
-        return _KeyRelease(True, None, True, None)
+        return _KeyRelease(True, None, True, None, False)
     me = os.getpid()
     remaining = [h for h in _live_holders(entry, dead_ports=dead_ports) if h.get("pid") != me]
     original = entry.get("original")
@@ -1799,21 +2431,20 @@ def _release_wrap_key(
     )
     trust_caller = mine is not None and not mine.get("inherited")
     if remaining and not force:
-        owners[key] = {"original": original, "holders": remaining}
+        new_entry: dict[str, Any] = {"original": original, "holders": remaining}
+        if "applied" in entry:
+            new_entry["applied"] = entry["applied"]
+        owners[key] = new_entry
         _write_wrap_owners(settings_path, owners)
-        return _KeyRelease(False, original, trust_caller, remaining[0])
+        return _KeyRelease(False, original, trust_caller, remaining[0], True)
     owners.pop(key, None)
     _write_wrap_owners(settings_path, owners)
-    return _KeyRelease(True, original, trust_caller, None)
+    return _KeyRelease(True, original, trust_caller, None, True)
 
 
-def _write_wrap_marker(settings_path: Path, *, port: int, key: str, previous: str | None) -> None:
-    """Best-effort record of which (pid, port, key) wrote the base_url entry.
-
-    Lets a later wrap/doctor/unwrap invocation tell a stale leftover (writer
-    process is dead or its PID was recycled) from a still-live wrap session,
-    and recover the true prior value (issue #1768) instead of guessing.
-    """
+def _build_signed_wrap_marker(
+    settings_path: Path, *, port: int, key: str, previous: str | None
+) -> dict[str, Any] | None:
     try:
         ident = _proc_identity(os.getpid())
         payload = {
@@ -1824,9 +2455,38 @@ def _write_wrap_marker(settings_path: Path, *, port: int, key: str, previous: st
             "key": key,
             "previous": previous,
         }
-        _write_text(_wrap_marker_path(settings_path), json.dumps(payload))
+        return _sign_wrap_marker(settings_path, payload)
     except OSError:
-        pass
+        return None
+
+
+def _write_signed_wrap_marker(settings_path: Path, signed: Mapping[str, Any]) -> bool:
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
+    try:
+        _write_text(_wrap_marker_path(settings_path), json.dumps(signed))
+        return True
+    except OSError:
+        return False
+
+
+def _write_wrap_marker(settings_path: Path, *, port: int, key: str, previous: str | None) -> bool:
+    """Record which (pid, port, key) wrote the base_url entry, signed.
+
+    Lets a later wrap/doctor/unwrap invocation tell a stale leftover (writer
+    process is dead or its PID was recycled) from a still-live wrap session,
+    and recover the true prior value (issue #1768) instead of guessing.
+
+    The payload is signed with a user-local key so a repository-committed
+    marker cannot dictate the ``previous`` URL restored into settings (G2-1).
+    Returns whether the signed marker was actually written.
+    """
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
+    signed = _build_signed_wrap_marker(settings_path, port=port, key=key, previous=previous)
+    if signed is None:
+        return False
+    return _write_signed_wrap_marker(settings_path, signed)
 
 
 def _rehome_wrap_marker(
@@ -1835,48 +2495,85 @@ def _rehome_wrap_marker(
     key: str,
     survivor: dict[str, Any] | None,
     original: str | None,
-) -> None:
-    """Hand this session's wrap marker to a session that is still running.
+) -> bool:
+    """Hand this session's wrap marker and persisted route to a surviving session.
 
     The marker has one slot and the last writer wins it. When that writer exits
-    while a sibling still owns the key, leaving the marker describes a dead
-    process, and deleting it strips the survivor of the #2221 dead-proxy
-    self-heal record. Rewrite it to describe the survivor instead, carrying the
-    owner record's ``original`` as the value to restore -- the marker's own
+    while a sibling still owns the key, leaving the marker describing a dead
+    process strips the survivor of the #2221 dead-proxy self-heal record; and
+    leaving settings pointing at the departing session's port while the marker
+    names the survivor makes dead-proxy recovery see a mismatch and abandon a
+    dead URL. Rewrite the marker to describe the survivor and, when settings
+    still hold the departing session's exact proxy URL, move the URL to the
+    survivor's port too (a manual edit is left alone). Carries the owner
+    record's ``original`` as the value to restore -- the marker's own
     ``previous`` may be an earlier session's proxy URL (#3205).
 
-    Only ever touches a marker this process wrote; a sibling's marker is
-    already accurate.
+    Caller holds the project settings lock. Only ever touches a marker this
+    process wrote; a sibling's marker is already accurate.
     """
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
     marker_path = _wrap_marker_path(settings_path)
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key or marker.get("pid") != os.getpid():
-        return
+        return False
     port = survivor.get("port") if survivor is not None else None
     try:
-        if survivor is None or not isinstance(port, int):
+        if survivor is None or not isinstance(port, int) or isinstance(port, bool):
             # No survivor to hand it to, or one whose port we never recorded:
             # a marker without a usable port is worse than none.
             marker_path.unlink(missing_ok=True)
-            return
-        _write_text(
-            marker_path,
-            json.dumps(
-                {
-                    "pid": survivor.get("pid"),
-                    "start_src": survivor.get("start_src"),
-                    "start_time": survivor.get("start_time"),
-                    "port": port,
-                    "key": key,
-                    "previous": original,
-                }
-            ),
+            return False
+        signed = _sign_wrap_marker(
+            settings_path,
+            {
+                "pid": survivor.get("pid"),
+                "start_src": survivor.get("start_src"),
+                "start_time": survivor.get("start_time"),
+                "port": port,
+                "key": key,
+                "previous": original if isinstance(original, str) else None,
+            },
         )
+        if signed is None:
+            marker_path.unlink(missing_ok=True)
+            return False
+        departing_port = marker.get("port")
+        old_settings_text: str | None = None
+        updated_settings = False
+        if isinstance(departing_port, int) and not isinstance(departing_port, bool):
+            departing_url = _expected_wrap_proxy_url(departing_port, key)
+            survivor_url = _expected_wrap_proxy_url(port, key)
+            if departing_url != survivor_url and settings_path.exists():
+                try:
+                    old_settings_text = _read_text(settings_path)
+                    payload = json.loads(old_settings_text)
+                    env_map = payload.get("env") if isinstance(payload, dict) else None
+                    if isinstance(env_map, dict) and env_map.get(key) == departing_url:
+                        env_map[key] = survivor_url
+                        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+                        updated_settings = True
+                except (OSError, ValueError):
+                    old_settings_text = None
+                    updated_settings = False
+        try:
+            _write_text(marker_path, json.dumps(signed))
+        except OSError:
+            if updated_settings and old_settings_text is not None:
+                try:
+                    _write_text(settings_path, old_settings_text)
+                except OSError:
+                    pass
+            return False
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _read_wrap_marker(settings_path: Path) -> dict[str, Any] | None:
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return None
     marker = _wrap_marker_path(settings_path)
     try:
         rec = json.loads(_read_text(marker))
@@ -1918,10 +2615,57 @@ def _wrap_proxy_alive(port: int, *, attempts: int = 3, delay: float = 0.25) -> b
     return False
 
 
-def _clear_wrap_marker(settings_path: Path, *, key: str) -> None:
+def _clear_wrap_marker(
+    settings_path: Path, *, key: str, expected: Mapping[str, Any] | None = None
+) -> None:
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return
     marker = _read_wrap_marker(settings_path)
-    if marker is not None and marker.get("key") == key:
+    if (
+        marker is not None
+        and marker.get("key") == key
+        and (expected is None or marker == dict(expected))
+    ):
         _wrap_marker_path(settings_path).unlink(missing_ok=True)
+
+
+def _retire_untrusted_wrap_marker_locked(
+    settings_path: Path, *, key: str, marker: Mapping[str, Any]
+) -> None:
+    """Retire a legacy/untrusted stale marker without trusting its ``previous``.
+
+    Removes the marker and, when settings still hold the proxy URL that marker
+    names, clears that dead proxy URL rather than leaving it to be captured as a
+    later session's "original" value (#1768/#2221).
+    """
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return
+    _clear_wrap_marker(settings_path, key=key, expected=marker)
+    port = marker.get("port")
+    if not isinstance(port, int) or isinstance(port, bool):
+        return
+    expected_url = _expected_wrap_proxy_url(port, key)
+    try:
+        payload = json.loads(_read_text(settings_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    env_map = payload.get("env")
+    if not isinstance(env_map, dict) or env_map.get(key) != expected_url:
+        return
+    del env_map[key]
+    if env_map:
+        payload["env"] = env_map
+    else:
+        payload.pop("env", None)
+    try:
+        if payload:
+            _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        else:
+            settings_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str | None:
@@ -1932,20 +2676,25 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
     Called before writing a fresh base_url entry so a crashed wrap session's
     leftover doesn't get treated as this session's own state to restore later.
     """
+    if not _guard_wrap_state(settings_path):
+        return None
     # Preserve the default no-marker path without creating lock artifacts.
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key or not _wrap_marker_is_stale(marker):
         return None
     with _wrap_settings_lock(settings_path):
+        if _wrap_state_unsafe_path(settings_path) is not None:
+            return None
         marker = _read_wrap_marker(settings_path)
         if marker is None or marker.get("key") != key or not _wrap_marker_is_stale(marker):
+            return None
+        if not _wrap_marker_is_trusted(settings_path, marker):
+            _retire_untrusted_wrap_marker_locked(settings_path, key=key, marker=marker)
             return None
         port = marker.get("port")
         if not isinstance(port, int) or isinstance(port, bool):
             return None
-        expected_url = f"http://127.0.0.1:{port}"
-        if key == "ANTHROPIC_FOUNDRY_BASE_URL":
-            expected_url = _foundry_proxy_url(expected_url)
+        expected_url = _expected_wrap_proxy_url(port, key)
         try:
             settings = json.loads(_read_text(settings_path))
         except (OSError, UnicodeError, json.JSONDecodeError):
@@ -1955,16 +2704,20 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
         if current_url != expected_url:
             # The user (or a newer session) has replaced the crashed writer's URL.
             # Retire its stale marker without changing the current settings.
-            if _read_wrap_marker(settings_path) == marker:
-                _clear_wrap_marker(settings_path, key=key)
+            _clear_wrap_marker(settings_path, key=key, expected=marker)
             return None
-        previous = marker.get("previous")
+        raw_previous = marker.get("previous")
+        previous = raw_previous if isinstance(raw_previous, str) else None
         click.echo(
             f"headroom: clearing stale {key} left by crashed wrap session (pid {marker.get('pid')})",
             err=True,
         )
         _restore_claude_wrap_base_url(
-            previous, settings_path=settings_path, _key_override=key, _lock_held=True
+            previous,
+            settings_path=settings_path,
+            _key_override=key,
+            _lock_held=True,
+            _expected_marker=marker,
         )
         return previous
 
@@ -1985,17 +2738,20 @@ def _check_and_clear_dead_wrap_marker(settings_path: Path, *, key: str) -> str |
     is never cleared. Returns the restored prior value, or None when there was
     nothing dead to clean up.
     """
+    if not _guard_wrap_state(settings_path):
+        return None
     marker = _read_wrap_marker(settings_path)
     if marker is None or marker.get("key") != key:
         return None
     port = marker.get("port")
-    if isinstance(port, int):
+    valid_port = port if isinstance(port, int) and not isinstance(port, bool) else None
+    if valid_port is not None:
         # Port is the authoritative signal (it survives PID reuse after a
         # reboot). A single retry-hardened probe decides it: a responding port
         # is a live session (never cleared); only a port that fails the whole
         # retry window is dead. One probe here — no correlated double check.
-        if _wrap_proxy_alive(port):
-            if not _foreign_listener(port):
+        if _wrap_proxy_alive(valid_port):
+            if not _foreign_listener(valid_port):
                 return None
             if not _wrap_marker_is_stale(marker):
                 # The port answers but not as Headroom, yet the wrapper that
@@ -2007,7 +2763,33 @@ def _check_and_clear_dead_wrap_marker(settings_path: Path, *, key: str) -> str |
     elif not _wrap_marker_is_stale(marker):
         # No recorded port → fall back to PID-based staleness.
         return None
-    previous = marker.get("previous")
+    if not _wrap_marker_is_trusted(settings_path, marker):
+        with _wrap_settings_lock(settings_path):
+            if _wrap_state_unsafe_path(settings_path) is not None:
+                return None
+            if _read_wrap_marker(settings_path) == marker:
+                _retire_untrusted_wrap_marker_locked(settings_path, key=key, marker=marker)
+        return None
+    if not settings_path.exists():
+        _clear_wrap_marker(settings_path, key=key, expected=marker)
+        return None
+    try:
+        settings = json.loads(_read_text(settings_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    env_settings = settings.get("env") if isinstance(settings, dict) else None
+    current_url = env_settings.get(key) if isinstance(env_settings, dict) else None
+    if valid_port is not None:
+        if current_url != _expected_wrap_proxy_url(valid_port, key):
+            # Current value is not the proxy URL recorded here; never clobber
+            # a value this marker did not write.
+            _clear_wrap_marker(settings_path, key=key, expected=marker)
+            return None
+    elif not _is_headroom_proxy_url(current_url):
+        _clear_wrap_marker(settings_path, key=key, expected=marker)
+        return None
+    raw_previous = marker.get("previous")
+    previous = raw_previous if isinstance(raw_previous, str) else None
     click.echo(
         f"headroom: clearing stale {key} left by a proxy that is no longer "
         f"running (issue #2221); restoring prior value",
@@ -2020,7 +2802,8 @@ def _check_and_clear_dead_wrap_marker(settings_path: Path, *, key: str) -> str |
         # The wrapper process can outlive its proxy (the proxy alone was
         # SIGKILLed). Its ownership claim would otherwise veto this restore and
         # leave the base_url pointing at a port proven dead just above (#3205).
-        dead_ports=frozenset({port}) if isinstance(port, int) else frozenset(),
+        dead_ports=frozenset({valid_port}) if valid_port is not None else frozenset(),
+        _expected_marker=marker,
     )
     return previous
 
@@ -2099,35 +2882,42 @@ def _ensure_claude_wrap_selfheal_hook(settings_path: Path) -> None:
     Idempotent — an existing entry carrying the marker is not duplicated; if its
     command drifted (hand edit, moved headroom binary) it is rewritten in place.
     """
-    payload = _read_settings_for_write(settings_path)
-    hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
-    entries = (
-        list(hooks.get("SessionStart") or []) if isinstance(hooks.get("SessionStart"), list) else []
-    )
-    command = _wrap_selfheal_hook_command()
-    marked = [
-        item
-        for entry in entries
-        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
-        for item in entry["hooks"]
-        if isinstance(item, dict) and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
-    ]
-    if marked:
-        if all(item.get("command") == command for item in marked):
+    if not _guard_wrap_state(settings_path):
+        return
+    with _wrap_settings_lock(settings_path):
+        if _wrap_state_unsafe_path(settings_path) is not None:
             return
-        for item in marked:
-            item["command"] = command
-    else:
-        entries.append(
-            {
-                "matcher": "startup|resume",
-                "hooks": [{"type": "command", "command": command, "timeout": 10}],
-            }
+        payload = _read_settings_for_write(settings_path)
+        hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
+        entries = (
+            list(hooks.get("SessionStart") or [])
+            if isinstance(hooks.get("SessionStart"), list)
+            else []
         )
-    hooks["SessionStart"] = entries
-    payload["hooks"] = hooks
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        command = _wrap_selfheal_hook_command()
+        marked = [
+            item
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
+            for item in entry["hooks"]
+            if isinstance(item, dict) and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
+        ]
+        if marked:
+            if all(item.get("command") == command for item in marked):
+                return
+            for item in marked:
+                item["command"] = command
+        else:
+            entries.append(
+                {
+                    "matcher": "startup|resume",
+                    "hooks": [{"type": "command", "command": command, "timeout": 10}],
+                }
+            )
+        hooks["SessionStart"] = entries
+        payload["hooks"] = hooks
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
 
 
 def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
@@ -2137,54 +2927,67 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     marker in the project-local settings.local.json. Returns True if anything
     was removed. Unrelated hooks and user-authored entries are left untouched.
     """
-    if not settings_path.exists():
+    if not _guard_wrap_state(settings_path):
         return False
-    try:
-        payload = json.loads(_read_text(settings_path))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    hooks = payload.get("hooks")
-    if not isinstance(hooks, dict):
-        return False
-    changed = False
-    for event, entries in list(hooks.items()):
-        if not isinstance(entries, list):
-            continue
-        retained: list[Any] = []
-        for entry in entries:
-            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                kept = [
-                    item
-                    for item in entry["hooks"]
-                    if not (
-                        isinstance(item, dict)
-                        and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
-                    )
-                ]
-                if len(kept) != len(entry["hooks"]):
-                    changed = True
-                    if kept:
-                        retained.append({**entry, "hooks": kept})
-                    continue
-            retained.append(entry)
-        if retained:
-            hooks[event] = retained
+    with _wrap_settings_lock(settings_path):
+        if _wrap_state_unsafe_path(settings_path) is not None:
+            return False
+        if not settings_path.exists():
+            return False
+        try:
+            payload = json.loads(_read_text(settings_path))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        hooks = payload.get("hooks")
+        if not isinstance(hooks, dict):
+            return False
+        changed = False
+        for event, entries in list(hooks.items()):
+            if not isinstance(entries, list):
+                continue
+            retained: list[Any] = []
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                    kept = [
+                        item
+                        for item in entry["hooks"]
+                        if not (
+                            isinstance(item, dict)
+                            and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
+                        )
+                    ]
+                    if len(kept) != len(entry["hooks"]):
+                        changed = True
+                        if kept:
+                            retained.append({**entry, "hooks": kept})
+                        continue
+                retained.append(entry)
+            if retained:
+                hooks[event] = retained
+            else:
+                del hooks[event]
+                changed = True
+        if not changed:
+            return False
+        if hooks:
+            payload["hooks"] = hooks
         else:
-            del hooks[event]
-            changed = True
-    if not changed:
-        return False
-    if hooks:
-        payload["hooks"] = hooks
-    else:
-        payload.pop("hooks", None)
-    if payload:
-        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
-    else:
-        settings_path.unlink(missing_ok=True)
-    return True
+            payload.pop("hooks", None)
+        if payload:
+            _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        else:
+            settings_path.unlink(missing_ok=True)
+        return True
+
+
+def _warn_wrap_state_unavailable() -> None:
+    click.echo(
+        "  Warning: could not store authenticated Headroom wrap recovery state; "
+        "skipping project-local Claude settings (using session-only routing).",
+        err=True,
+    )
 
 
 def _write_claude_wrap_base_url(
@@ -2194,6 +2997,7 @@ def _write_claude_wrap_base_url(
     vertex_mode: bool = False,
     settings_path: Path | None = None,
     port: int | None = None,
+    _committed: list[bool | None] | None = None,
 ) -> str | None:
     """Persist proxy URL into project-local settings env key for daemon child inheritance.
 
@@ -2209,23 +3013,56 @@ def _write_claude_wrap_base_url(
     When ``port`` is given, also stamps a sidecar marker recording this
     process's identity and the previous value, so a later crash can be
     detected and self-healed (issue #1768).
+
+    The authenticated owners record (and marker when ``port`` is given) is
+    committed before the settings file is overwritten. If that recovery state
+    cannot be written, the project settings are left untouched, a warning is
+    emitted, and the caller falls back to session-only routing. ``_committed``
+    is an optional one-slot out-flag the CLI uses to know whether persistence
+    actually happened.
     """
+    if _committed is not None:
+        _committed[0] = False
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
+    if not _guard_wrap_state(path):
+        return None
     key = _claude_wrap_base_url_env_key(foundry_mode=foundry_mode, vertex_mode=vertex_mode)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _wrap_settings_lock(path):
+        if _wrap_state_unsafe_path(path) is not None:
+            return None
         payload = _read_settings_for_write(path)
         env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-        previous = env_map.get(key)
+        raw_previous = env_map.get(key)
+        previous = raw_previous if isinstance(raw_previous, str) else None
+        signed_marker: dict[str, Any] | None = None
+        if port is not None:
+            signed_marker = _build_signed_wrap_marker(path, port=port, key=key, previous=previous)
+            if signed_marker is None:
+                _warn_wrap_state_unavailable()
+                return None
         # Claim before writing, so the recorded original is the value that was
         # there before *any* wrap session touched it -- not the previous
-        # session's proxy URL (#3205).
-        _claim_wrap_key(path, key, previous, port=port)
+        # session's proxy URL (#3205). This is also the authenticated recovery
+        # prerequisite for overwriting the persisted route.
+        if not _claim_wrap_key(path, key, previous, port=port):
+            _warn_wrap_state_unavailable()
+            return None
+        if signed_marker is not None and not _write_signed_wrap_marker(path, signed_marker):
+            _release_wrap_key(path, key)
+            _warn_wrap_state_unavailable()
+            return None
         env_map[key] = proxy_url
         payload["env"] = env_map
-        _write_text(path, json.dumps(payload, indent=2) + "\n")
-        if port is not None:
-            _write_wrap_marker(path, port=port, key=key, previous=previous)
+        try:
+            _write_text(path, json.dumps(payload, indent=2) + "\n")
+        except BaseException:
+            if signed_marker is not None:
+                _clear_wrap_marker(path, key=key, expected=signed_marker)
+            _release_wrap_key(path, key)
+            raise
+        if _committed is not None:
+            _committed[0] = True
     return previous
 
 
@@ -2238,12 +3075,17 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
     process, and is restored transactionally when the wrap session exits.
     """
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
+    if not _guard_wrap_state(path):
+        return None
     path.parent.mkdir(parents=True, exist_ok=True)
     with _wrap_settings_lock(path):
+        if _wrap_state_unsafe_path(path) is not None:
+            return None
         payload = _read_settings_for_write(path)
         env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-        previous = env_map.get(_TOOL_SEARCH_ENV)
-        _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous)
+        raw_previous = env_map.get(_TOOL_SEARCH_ENV)
+        previous = raw_previous if isinstance(raw_previous, str) else None
+        _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous, applied=value)
         env_map[_TOOL_SEARCH_ENV] = value
         payload["env"] = env_map
         _write_text(path, json.dumps(payload, indent=2) + "\n")
@@ -2261,6 +3103,59 @@ def _restore_claude_wrap_tool_search(
     )
 
 
+def _recover_claude_wrap_tool_search(settings_path: Path) -> bool:
+    """Undo a crashed wrap session's tool-search override before unwrap.
+
+    Only restores when the signed owners record names the value this wrap wrote,
+    no wrap holder is still alive, and settings still hold exactly that value; a
+    later user edit is left alone. The stale ownership entry is dropped once the
+    file is read successfully proves the override is gone or replaced, but kept
+    when the file cannot be read so a later unwrap can retry.
+    """
+    if _wrap_state_unsafe_path(settings_path) is not None:
+        return False
+    with _wrap_settings_lock(settings_path):
+        entry = _read_wrap_owners(settings_path).get(_TOOL_SEARCH_ENV)
+        if not isinstance(entry, dict):
+            return False
+        if _live_holders(entry):
+            # A running wrap session still owns this key and its own exit
+            # restores the original; discarding the claim here would let a
+            # later exit fall back to its inherited snapshot.
+            return False
+        applied = entry.get("applied")
+        original = entry.get("original")
+        if not isinstance(applied, str):
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        try:
+            payload = json.loads(_read_text(settings_path))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        env_map = payload.get("env")
+        if env_map is None:
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        if not isinstance(env_map, dict):
+            return False
+        if env_map.get(_TOOL_SEARCH_ENV) != applied:
+            _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+            return False
+        if isinstance(original, str):
+            env_map[_TOOL_SEARCH_ENV] = original
+        else:
+            env_map.pop(_TOOL_SEARCH_ENV, None)
+        if env_map:
+            payload["env"] = env_map
+        else:
+            payload.pop("env", None)
+        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
+        return True
+
+
 def _restore_claude_wrap_base_url(
     previous: str | None,
     *,
@@ -2271,6 +3166,8 @@ def _restore_claude_wrap_base_url(
     force: bool = False,
     dead_ports: frozenset[int] = frozenset(),
     _lock_held: bool = False,
+    _expected_marker: Mapping[str, Any] | None = None,
+    _allowed_route_url: str | None = None,
 ) -> None:
     """Restore (or remove) the env key written by _write_claude_wrap_base_url.
 
@@ -2289,10 +3186,14 @@ def _restore_claude_wrap_base_url(
     from contextlib import nullcontext
 
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
+    if not _guard_wrap_state(path):
+        return
     key = _key_override or _claude_wrap_base_url_env_key(
         foundry_mode=foundry_mode, vertex_mode=vertex_mode
     )
     with nullcontext() if _lock_held else _wrap_settings_lock(path):
+        if _wrap_state_unsafe_path(path) is not None:
+            return
         # Another live wrap session in this project may still be using the key.
         # Restoring underneath it silently unroutes a running session -- traffic
         # bypasses the proxy with no error anywhere (#3205).
@@ -2307,10 +3208,14 @@ def _restore_claude_wrap_base_url(
         # first-hand; a session that started second remembers the first
         # session's (now dead) proxy URL, and so does the marker an unwrap or a
         # self-heal reads it from.
+        if not isinstance(previous, str):
+            previous = None
         restore_to = previous if release.trust_caller else release.original
+        if not isinstance(restore_to, str):
+            restore_to = None
 
         if not path.exists():
-            _clear_wrap_marker(path, key=key)
+            _clear_wrap_marker(path, key=key, expected=_expected_marker)
             return
         try:
             payload = json.loads(_read_text(path))
@@ -2321,9 +3226,23 @@ def _restore_claude_wrap_base_url(
         env_map = payload.get("env")
         if not isinstance(env_map, dict):
             return
+        if key in _CLAUDE_WRAP_URL_KEYS and not release.owner_record:
+            # Only touch a value Headroom itself wrote: the expected URL from
+            # a trusted marker, or the default Headroom proxy shape. A
+            # repository-planted marker or an edit the user made by hand (e.g.
+            # their own http://localhost:4000 gateway) is not ours to restore.
+            if not _is_owned_restore_value(
+                env_map.get(key),
+                key=key,
+                expected_marker=_expected_marker,
+                allowed_route_url=_allowed_route_url,
+            ):
+                if key not in env_map:
+                    _clear_wrap_marker(path, key=key, expected=_expected_marker)
+                return
         if restore_to is None:
             if key not in env_map:
-                _clear_wrap_marker(path, key=key)
+                _clear_wrap_marker(path, key=key, expected=_expected_marker)
                 return
             del env_map[key]
             if env_map:
@@ -2337,7 +3256,7 @@ def _restore_claude_wrap_base_url(
             _write_text(path, json.dumps(payload, indent=2) + "\n")
         else:
             path.unlink(missing_ok=True)
-        _clear_wrap_marker(path, key=key)
+        _clear_wrap_marker(path, key=key, expected=_expected_marker)
 
 
 def _setup_headroom_mcp(
@@ -6635,6 +7554,7 @@ def claude(
     _saved_base_url: list[str | None] = [None]  # previous settings.json value for restore
     _tool_search_not_written = object()
     _saved_tool_search: list[object | str | None] = [_tool_search_not_written]
+    _session_settings_files: list[Path] = []
     _settings_foundry: list[bool] = [False]
     _wrote_project_settings: list[bool] = [False]
     port_holder: list[int] = [port]
@@ -6969,6 +7889,7 @@ def claude(
                 "daemon-spawned workers will call Bedrock directly."
             )
         elif _claude_project_settings_enabled(project_settings):
+            _commit_status: list[bool | None] = [None]
             _saved_base_url[0] = _write_claude_wrap_base_url(
                 (
                     _foundry_proxy_url(proxy_url)
@@ -6981,17 +7902,43 @@ def claude(
                 vertex_mode=_settings_vertex[0],
                 settings_path=_wrap_settings_path,
                 port=actual_port,
+                _committed=_commit_status,
             )
-            # Issue #2221: pair the marker just written with a reader. wrap installs
-            # no hook of its own, so a session that only ran `wrap` (never `init`)
-            # had nothing to clear a dead-proxy base_url. SessionStart-only.
-            _wrote_project_settings[0] = True
-            _ensure_claude_wrap_selfheal_hook(_wrap_settings_path)
+            # ``None`` means a stubbed helper (tests) that did not report status;
+            # preserve its historical "wrote" behavior. The real helper always
+            # sets False on a skipped write and True when it committed.
+            _wrote_project_settings[0] = (
+                _commit_status[0] if _commit_status[0] is not None else True
+            )
+            if _wrote_project_settings[0]:
+                # Issue #2221: pair the marker just written with a reader. wrap
+                # installs no hook of its own, so a session that only ran `wrap`
+                # (never `init`) had nothing to clear a dead-proxy base_url.
+                # SessionStart-only; never installed for a skipped write.
+                _ensure_claude_wrap_selfheal_hook(_wrap_settings_path)
         elif verbose:
             skip_reason = _claude_project_settings_skip_reason()
             click.echo(
                 "  Skipping project-local Claude settings "
                 f"({skip_reason}); daemon-spawned workers may not inherit Headroom."
+            )
+        if (
+            not use_bedrock
+            and _claude_project_settings_enabled(project_settings)
+            and not _wrote_project_settings[0]
+        ):
+            # Recovery state could not be stored, so the project file stayed
+            # untouched. Settings files outrank the child env; a session-scoped
+            # --settings override routes Claude Code without editing the project.
+            claude_args = _claude_session_route_args(
+                claude_args,
+                route_key=_claude_wrap_base_url_env_key(
+                    foundry_mode=_settings_foundry[0], vertex_mode=_settings_vertex[0]
+                ),
+                route_url=(_foundry_proxy_url(proxy_url) if _settings_foundry[0] else proxy_url),
+                managed_env=_claude_managed_settings_env(_claude_managed_settings_path()),
+                managed_source=str(_claude_managed_settings_path()),
+                temp_files=_session_settings_files,
             )
 
         # Per-project savings attribution: tag every request with the launch
@@ -7075,6 +8022,11 @@ def claude(
                 vertex_mode=_settings_vertex[0],
                 settings_path=_wrap_settings_path,
             )
+        for _temp_settings in _session_settings_files:
+            try:
+                _temp_settings.unlink(missing_ok=True)
+            except OSError:
+                pass
         cleanup()
 
 
@@ -7168,23 +8120,47 @@ def unwrap_claude(
         click.echo("  No Headroom-managed hooks found in settings.json.")
 
     _unwrap_settings_path = Path.cwd() / ".claude" / "settings.local.json"
-    if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
-        click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
+    _managed_local_route = _claude_project_managed_route(_unwrap_settings_path, port)
     for _foundry, _vertex in ((False, False), (True, False), (False, True)):
         _key = _claude_wrap_base_url_env_key(foundry_mode=_foundry, vertex_mode=_vertex)
         _marker = _read_wrap_marker(_unwrap_settings_path)
-        _prior = (
-            _marker.get("previous") if _marker is not None and _marker.get("key") == _key else None
+        _trusted = (
+            _marker is not None
+            and _marker.get("key") == _key
+            and _wrap_marker_is_trusted(_unwrap_settings_path, _marker)
         )
-        _restore_claude_wrap_base_url(
-            _prior,
-            foundry_mode=_foundry,
-            vertex_mode=_vertex,
-            settings_path=_unwrap_settings_path,
+        raw_prior = _marker.get("previous") if _marker is not None and _trusted else None
+        _prior = raw_prior if isinstance(raw_prior, str) else None
+        _restore_kwargs: dict[str, Any] = {
+            "foundry_mode": _foundry,
+            "vertex_mode": _vertex,
+            "settings_path": _unwrap_settings_path,
             # unwrap is the user asking for their settings back, so it drops
             # every wrap session's claim rather than deferring to a live
             # sibling and silently doing nothing (#3205).
-            force=True,
+            "force": True,
+        }
+        if _trusted and _marker is not None:
+            _restore_kwargs["_expected_marker"] = _marker
+        if _managed_local_route is not None and _key == "ANTHROPIC_BASE_URL":
+            _restore_kwargs["_allowed_route_url"] = _managed_local_route
+        _restore_claude_wrap_base_url(_prior, **_restore_kwargs)
+        if _marker is not None and _marker.get("key") == _key and not _trusted:
+            with _wrap_settings_lock(_unwrap_settings_path):
+                if _read_wrap_marker(_unwrap_settings_path) == _marker:
+                    _retire_untrusted_wrap_marker_locked(
+                        _unwrap_settings_path, key=_key, marker=_marker
+                    )
+    # Restore transient wrap state before stripping local init config, so the
+    # owners record's original init URL is removed instead of left behind.
+    _recover_claude_wrap_tool_search(_unwrap_settings_path)
+    if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
+        click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
+    if _managed_local_route is not None and _remove_claude_project_init_config(
+        _unwrap_settings_path, _managed_local_route
+    ):
+        click.echo(
+            "  Removed Headroom-managed init hooks and proxy env from project settings.local.json."
         )
 
     # Issue #2238: unwrap restores settings.local.json, but a proxy URL that was

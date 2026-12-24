@@ -91,13 +91,18 @@ def _manifest_ports(manifests: Iterable[Any] | None) -> list[int]:
 
 
 def _wrap_marker_ports(cwd: Path | None) -> list[int]:
-    """Ports recorded by ``wrap claude``'s project marker (read-only, no import of wrap)."""
-    marker = (cwd or Path.cwd()) / ".claude" / ".headroom_wrap_marker.json"
-    try:
-        payload = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    """Ports recorded by ``wrap claude``'s signed project marker.
+
+    Imported lazily because ``wrap`` imports this module at startup. Symlinked
+    paths and unsigned/invalid markers are ignored.
+    """
+    from headroom.cli.wrap import _read_wrap_marker, _wrap_marker_is_trusted
+
+    settings_path = (cwd or Path.cwd()) / ".claude" / "settings.local.json"
+    payload = _read_wrap_marker(settings_path)
+    if payload is None or not _wrap_marker_is_trusted(settings_path, payload):
         return []
-    port = _valid_port(payload.get("port")) if isinstance(payload, dict) else None
+    port = _valid_port(payload.get("port"))
     return [port] if port is not None else []
 
 
