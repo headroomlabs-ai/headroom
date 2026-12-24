@@ -21,6 +21,7 @@ from headroom.proxy.helpers import (
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
     _path_for_log,
+    apply_openai_api_key_fallback,
     jitter_delay_ms,
     overload_retry_is_futile,
     parse_sse_events_from_byte_buffer,
@@ -520,6 +521,7 @@ class StreamingMixin:
         stream_state: dict[str, Any],
         request_id: str,
         serve_retrieval: bool = False,
+        history: Any = None,
     ) -> AsyncIterator[bytes]:
         """Execute withheld proxy tool calls and stream continuation rounds.
 
@@ -537,6 +539,8 @@ class StreamingMixin:
         round that retrieved alongside a client tool is continued without the
         unrun client calls, for the model to re-issue with the content in
         hand. That is what the buffered path does with the same round.
+        ``history`` is the client's original messages, which retrieval
+        falls back to when the store misses.
         """
         from headroom.ccr.tool_injection import CCR_TOOL_NAME
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
@@ -665,8 +669,11 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(
+                # Off the event loop: a store miss hashes the request's history.
+                retrieval_results = await asyncio.to_thread(
+                    ccr_handler.serve_withheld_retrievals,
                     retrieval_calls,
+                    history=history,
                     client_calls=sum(1 for block in content if is_client_call(block)),
                 )
                 tool_results = [*tool_results, *retrieval_results]
@@ -745,6 +752,7 @@ class StreamingMixin:
             )
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
+            stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
@@ -996,6 +1004,11 @@ class StreamingMixin:
 
         outcome_tags = dict(tags or {})
         outcome_tags["output_tokens_source"] = output_tokens_source
+        # Extra model requests the proxy made inside this turn. Their usage is
+        # already summed into the turn's (see _add_round_usage), so a reader
+        # that wants one request's size or a call count needs to know.
+        if stream_state.get("continuation_rounds"):
+            outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
@@ -1210,6 +1223,7 @@ class StreamingMixin:
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1260,6 +1274,7 @@ class StreamingMixin:
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
                 output_arm_key=output_arm_key,
+                declared_context_limit=declared_context_limit,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1297,6 +1312,7 @@ class StreamingMixin:
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1321,6 +1337,13 @@ class StreamingMixin:
         # Before the guard: its learned-limit lookup is keyed on the credential
         # actually sent, the same one the 400 learning below keys on.
         headers = await apply_copilot_api_auth(headers, url=url)
+        if provider == "openai":
+            headers = apply_openai_api_key_fallback(
+                headers,
+                upstream_url=url,
+                config=self.config,
+                request_id=request_id,
+            )
 
         # Context-limit guard (see headroom/proxy/context_guard.py): rewrites
         # only the client-bound message_start bytes when the forwarded request
@@ -1340,7 +1363,14 @@ class StreamingMixin:
 
             try:
                 if context_guard_enabled():
-                    _guard_model_limit = self.anthropic_provider.get_context_limit(model)
+                    # The window the client declared for this model
+                    # (x-headroom-model-context) is the one compression used,
+                    # so the gauge must follow it too, not the registry's.
+                    _guard_model_limit = (
+                        declared_context_limit
+                        if declared_context_limit is not None
+                        else self.anthropic_provider.get_context_limit(model)
+                    )
                     _guard_beta = headers.get("anthropic-beta")
                     _guard_scope = credential_scope_from_headers(headers)
                     context_guard = StreamUsageGuard(
@@ -2008,6 +2038,7 @@ class StreamingMixin:
                             stream_state=stream_state,
                             request_id=request_id,
                             serve_retrieval=serve_ccr_retrieval,
+                            history=original_messages,
                         ):
                             guarded_frame = _client_frame(frame)
                             if guarded_frame:
@@ -2032,6 +2063,7 @@ class StreamingMixin:
                         stream_state=stream_state,
                         request_id=request_id,
                         serve_retrieval=serve_ccr_retrieval,
+                        history=original_messages,
                     ):
                         guarded_frame = _client_frame(frame)
                         if guarded_frame:
@@ -2503,6 +2535,11 @@ class StreamingMixin:
                     cache_write_tokens=stream_state["cache_creation_input_tokens"],
                     cache_write_5m_tokens=stream_state["cache_creation_ephemeral_5m_input_tokens"],
                     cache_write_1h_tokens=stream_state["cache_creation_ephemeral_1h_input_tokens"],
+                    # The reported tail completes the cache mix, so a crossing
+                    # is judged on the whole billed prompt, not its cached part.
+                    uncached_input_tokens=(
+                        max(_bedrock_input, 0) if isinstance(_bedrock_input, int) else 0
+                    ),
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,

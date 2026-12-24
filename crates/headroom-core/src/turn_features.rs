@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -198,6 +199,9 @@ pub struct NewToolResult {
     /// none. Pairs a result with its forwarded copy whatever order the two
     /// bodies list them in. In-memory matching only; never export.
     pub call: u64,
+    /// Another new result of the same body, sampled or not, names the same
+    /// call, so the call does not identify this one.
+    pub shared_call: bool,
 }
 
 /// How long the request asks the provider to keep its prompt cache.
@@ -249,7 +253,8 @@ pub struct TurnFeatures {
     pub retrievals: Vec<String>,
     /// Tool results that arrived after the last assistant turn.
     pub new_results: u32,
-    /// The first [`MAX_NEW_RESULTS`] of them.
+    /// The first [`MAX_NEW_RESULTS`] of them, and, when read with
+    /// [`extract_forwarded`], the counterparts of the client's sample.
     pub new_tool_results: Vec<NewToolResult>,
 }
 
@@ -335,10 +340,10 @@ impl<'de> Visitor<'de> for RunningDigests {
         let mut hasher = std::hash::DefaultHasher::new();
         let mut digests = Vec::new();
         while digests.len() < MAX_HISTORY_DIGESTS {
-            let message = HashJson(&mut hasher, Unhashed::OnBlock, None);
-            if seq.next_element_seed(message)?.is_none() {
+            let Some(message) = seq.next_element::<&RawValue>()? else {
                 return Ok(digests);
-            }
+            };
+            hash_json(message.get(), &mut hasher, Unhashed::OnBlock, None);
             digests.push(hasher.clone().finish());
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
@@ -346,7 +351,7 @@ impl<'de> Visitor<'de> for RunningDigests {
     }
 }
 
-/// Where [`HashJson`] leaves a `cache_control` member out of the digest:
+/// Where [`hash_json`] leaves a `cache_control` member out of the digest:
 /// only where the APIs define one. Anywhere else it is content, such as a
 /// tool argument that happens to have that name.
 #[derive(Clone, Copy, PartialEq)]
@@ -361,102 +366,232 @@ enum Unhashed {
     Nowhere,
 }
 
-/// Feeds a JSON value to a hasher as it is read, allocating nothing. The
-/// digest does not depend on whitespace or on the order of an object's
-/// members, and leaves cache breakpoints out as [`Unhashed`] says. The flag,
-/// when given, is set once a breakpoint has been left out. Every kind of
-/// value is hashed under its own tag, so `null`, `false`, `0` and `""` differ.
-struct HashJson<'h>(
-    &'h mut std::hash::DefaultHasher,
-    Unhashed,
-    Option<&'h Cell<bool>>,
-);
+/// A list or object [`hash_json`] is inside of.
+enum Frame {
+    /// How the elements of the list are read.
+    List(Unhashed),
+    Object {
+        /// How the object itself is read.
+        how: Unhashed,
+        /// The sum of the digests of its members so far.
+        members: u64,
+        /// Whether a member's value is being read, and whether it counts.
+        member: Option<bool>,
+    },
+}
 
-impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
+/// Feed the JSON value `text` to `hasher`, leaving cache breakpoints out as
+/// `how` says and setting `seen`, when given, once one was left out.
+///
+/// The digest is of the value, not of its spelling: it does not depend on
+/// whitespace, on the order of an object's members, on how a string is
+/// escaped, or on how a number is written (`1e2`, `1E+2` and `100.0` are one
+/// number; `100`, an integer, is another, as `serde_json::Value` has it).
+/// Every kind of value is hashed under its own tag, so `null`, `false`, `0`
+/// and `""` differ. The walk keeps its own stack, so no depth of nesting
+/// stops it. `text` must be valid JSON, as a [`RawValue`] is; other text is
+/// still hashed, to no particular digest, and never panics.
+fn hash_json(
+    text: &str,
+    hasher: &mut std::hash::DefaultHasher,
+    how: Unhashed,
+    seen: Option<&Cell<bool>>,
+) {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let mut stack: Vec<Frame> = Vec::new();
+    // One per member being read: its key and value are hashed on their own
+    // and the digests added up, so member order does not matter.
+    let mut members: Vec<std::hash::DefaultHasher> = Vec::new();
+    let mut next = how;
+    'value: loop {
+        at = skip_space(bytes, at);
+        let target = members.last_mut().unwrap_or(&mut *hasher);
+        match bytes.get(at) {
+            None => return,
+            Some(b'[') => {
+                b'['.hash(target);
+                at += 1;
+                let inside = match next {
+                    Unhashed::OnBlocks => Unhashed::OnBlock,
+                    _ => Unhashed::Nowhere,
+                };
+                stack.push(Frame::List(inside));
+                at = skip_space(bytes, at);
+                if bytes.get(at) != Some(&b']') {
+                    next = inside;
+                    continue 'value;
+                }
+            }
+            Some(b'{') => {
+                at += 1;
+                stack.push(Frame::Object {
+                    how: next,
+                    members: 0,
+                    member: None,
+                });
+            }
+            Some(b'"') => {
+                let end = string_end(bytes, at);
+                (b's', &*decode_string(text.get(at..end).unwrap_or_default())).hash(target);
+                at = end;
+            }
+            Some(b't') => {
+                (b'b', true).hash(target);
+                at += 4;
+            }
+            Some(b'f') => {
+                (b'b', false).hash(target);
+                at += 5;
+            }
+            Some(b'n') => {
+                b'n'.hash(target);
+                at += 4;
+            }
+            Some(_) => {
+                let start = at;
+                at += 1;
+                while matches!(
+                    bytes.get(at),
+                    Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                ) {
+                    at += 1;
+                }
+                hash_number(text.get(start..at).unwrap_or_default(), target);
+            }
+        }
+        // Close what that value completes, up to where the next one starts.
+        loop {
+            at = skip_space(bytes, at);
+            match stack.last_mut() {
+                None => return,
+                Some(Frame::List(inside)) => {
+                    let inside = *inside;
+                    at += 1;
+                    if bytes.get(at - 1) == Some(&b',') {
+                        next = inside;
+                        continue 'value;
+                    }
+                    stack.pop();
+                    b']'.hash(members.last_mut().unwrap_or(&mut *hasher));
+                }
+                Some(Frame::Object {
+                    how,
+                    members: sum,
+                    member,
+                }) => {
+                    let opened = member.is_none();
+                    if let Some(counts) = member.take() {
+                        let digest = members.pop().map_or(0, |member| member.finish());
+                        if counts {
+                            *sum = sum.wrapping_add(digest);
+                        }
+                    }
+                    let more = if opened {
+                        bytes.get(at) != Some(&b'}')
+                    } else {
+                        at += 1;
+                        bytes.get(at - 1) == Some(&b',')
+                    };
+                    if !more {
+                        if opened {
+                            at += 1;
+                        }
+                        let sum = *sum;
+                        stack.pop();
+                        let target = members.last_mut().unwrap_or(&mut *hasher);
+                        b'{'.hash(target);
+                        sum.hash(target);
+                        continue;
+                    }
+                    at = skip_space(bytes, at);
+                    let end = string_end(bytes, at);
+                    let key = decode_string(text.get(at..end).unwrap_or_default());
+                    at = skip_space(bytes, end) + 1; // the `:`
+                    let mut digest = std::hash::DefaultHasher::new();
+                    if matches!(*how, Unhashed::OnDefinition | Unhashed::OnBlock)
+                        && key == "cache_control"
+                    {
+                        if let Some(seen) = seen {
+                            seen.set(true);
+                        }
+                        *member = Some(false);
+                    } else {
+                        key.hash(&mut digest);
+                        *member = Some(true);
+                    }
+                    next = match (*how, &*key) {
+                        (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
+                        _ => Unhashed::Nowhere,
+                    };
+                    members.push(digest);
+                    continue 'value;
+                }
+            }
+        }
     }
 }
 
-impl<'de> Visitor<'de> for HashJson<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("any JSON value")
+fn skip_space(bytes: &[u8], mut at: usize) -> usize {
+    while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        at += 1;
     }
+    at
+}
 
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        (b'b', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        (b'i', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        (b'u', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        (b'f', value.to_bits()).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<(), E> {
-        (b's', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<(), E> {
-        b'n'.hash(self.0);
-        Ok(())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let inside = match self.1 {
-            Unhashed::OnBlocks => Unhashed::OnBlock,
-            _ => Unhashed::Nowhere,
-        };
-        b'['.hash(self.0);
-        while seq
-            .next_element_seed(HashJson(self.0, inside, self.2))?
-            .is_some()
-        {}
-        b']'.hash(self.0);
-        Ok(())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let breakpoint_here = matches!(self.1, Unhashed::OnDefinition | Unhashed::OnBlock);
-        // Each member is hashed on its own and the digests added up, so the
-        // order the members were written in does not matter. Keys arrive
-        // decoded, so an escaped spelling of one is the same key.
-        let mut members = 0u64;
-        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
-            if breakpoint_here && key == "cache_control" {
-                map.next_value::<IgnoredAny>()?;
-                if let Some(seen) = self.2 {
-                    seen.set(true);
-                }
-                continue;
-            }
-            let inside = match (self.1, &*key) {
-                (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
-                _ => Unhashed::Nowhere,
-            };
-            let mut member = std::hash::DefaultHasher::new();
-            key.hash(&mut member);
-            map.next_value_seed(HashJson(&mut member, inside, self.2))?;
-            members = members.wrapping_add(member.finish());
+/// Where the JSON string starting at the quote at `at` ends, past its
+/// closing quote.
+fn string_end(bytes: &[u8], at: usize) -> usize {
+    let mut index = at + 1;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'\\' => index += 2,
+            b'"' => return index + 1,
+            _ => index += 1,
         }
-        b'{'.hash(self.0);
-        members.hash(self.0);
-        Ok(())
+    }
+    bytes.len()
+}
+
+/// The text a JSON string literal, quotes included, stands for.
+fn decode_string(literal: &str) -> Cow<'_, str> {
+    if !literal.contains('\\') {
+        let inner = literal.strip_prefix('"').unwrap_or(literal);
+        return Cow::Borrowed(inner.strip_suffix('"').unwrap_or(inner));
+    }
+    serde_json::from_str::<String>(literal).map_or(Cow::Borrowed(literal), Cow::Owned)
+}
+
+/// Hash a JSON number by its exact value, never through a float: an integer as
+/// its digits, any other number (`-0` too, as `serde_json` reads it) as its
+/// sign, its significant digits and the power of ten that scales them. The two
+/// kinds have their own tags, so `100` and `100.0` differ at any size.
+fn hash_number(text: &str, hasher: &mut std::hash::DefaultHasher) {
+    if text != "-0" && !text.contains(['.', 'e', 'E']) {
+        return (b'i', text).hash(hasher);
+    }
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, power) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    let dropped = digits.len() - significant.len();
+    let significant = significant.trim_start_matches('0');
+    if significant.is_empty() {
+        return (b'f', negative, "", 0i128).hash(hasher);
+    }
+    let scale = power.parse::<i128>().ok().and_then(|power| {
+        power
+            .checked_sub(fraction.len() as i128)?
+            .checked_add(dropped as i128)
+    });
+    match scale {
+        Some(scale) => (b'f', negative, significant, scale).hash(hasher),
+        // An exponent past 128 bits: the spelling is all there is to go by.
+        None => (b'x', text).hash(hasher),
     }
 }
 
@@ -465,7 +600,9 @@ impl<'de> Visitor<'de> for HashJson<'_> {
 /// A result that names a call no other result in its request names is paired
 /// with the forwarded one that answers the same call, so the order the two
 /// bodies list them in does not matter. The rest, which name no call or share
-/// one, are paired by position among themselves.
+/// one, are paired by position among themselves. Read `outbound` with
+/// [`extract_forwarded`], so the counterpart of every sampled client result is
+/// kept wherever the forwarded body lists it.
 ///
 /// `None` when the two requests do not carry the same number of new results,
 /// or do not answer the same calls: there is no honest pairing then and the
@@ -475,31 +612,25 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
         return None;
     }
     let (before, after) = (&inbound.new_tool_results, &outbound.new_tool_results);
-    let known = |results: &[NewToolResult]| {
-        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        for one in results {
-            *seen.entry(one.call).or_default() += 1;
+    let known = known_calls(before);
+    let mut by_call: HashMap<u64, &NewToolResult> = HashMap::new();
+    let mut unknown = Vec::new();
+    for one in after {
+        if !known.contains(&one.call) {
+            unknown.push(one);
+        } else if one.shared_call {
+            // Answered twice in the forwarded body: no single counterpart.
+            return None;
+        } else {
+            by_call.insert(one.call, one);
         }
-        seen.into_iter()
-            .filter(|&(call, count)| call != 0 && count == 1)
-            .map(|(call, _)| call)
-            .collect::<std::collections::HashSet<u64>>()
-    };
-    let known_calls = known(before);
-    if known_calls != known(after) {
-        return None;
     }
-    let by_call: std::collections::HashMap<u64, &NewToolResult> = after
-        .iter()
-        .filter(|one| known_calls.contains(&one.call))
-        .map(|one| (one.call, one))
-        .collect();
-    let mut unknown = after.iter().filter(|one| !known_calls.contains(&one.call));
+    let mut unknown = unknown.into_iter();
     let forwarded: Vec<&NewToolResult> = before
         .iter()
         .map(|one| match by_call.get(&one.call) {
             Some(&same_call) => Some(same_call),
-            None => unknown.next(),
+            None => unknown.next().filter(|other| other.call == one.call),
         })
         .collect::<Option<_>>()?;
     let outcomes = before
@@ -530,8 +661,41 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
     Some(outcomes)
 }
 
+/// The calls of `results` that exactly one new result of their body names,
+/// counting the results past the sample too.
+fn known_calls(results: &[NewToolResult]) -> HashSet<u64> {
+    results
+        .iter()
+        .filter(|one| one.call != 0 && !one.shared_call)
+        .map(|one| one.call)
+        .collect()
+}
+
 /// Read the features of one request body.
 pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeaturesError> {
+    read(body, dialect, HashSet::new())
+}
+
+/// Read the features of the body forwarded for `client`, to pair with it in
+/// [`fold_outcomes`]. Beside the first [`MAX_NEW_RESULTS`] new tool results,
+/// it keeps the one answering each call `client` sampled, wherever it sits:
+/// a forwarded body may list its results in another order, and the plain
+/// sample would then miss some counterparts.
+pub fn extract_forwarded(
+    body: &[u8],
+    dialect: Dialect,
+    client: &TurnFeatures,
+) -> Result<TurnFeatures, TurnFeaturesError> {
+    read(body, dialect, known_calls(&client.new_tool_results))
+}
+
+/// Read one body, keeping the new tool result that answers each call of
+/// `wanted` beside the first [`MAX_NEW_RESULTS`] others.
+fn read(
+    body: &[u8],
+    dialect: Dialect,
+    wanted: HashSet<u64>,
+) -> Result<TurnFeatures, TurnFeaturesError> {
     NODES_LEFT.set(MAX_NODES);
     let body: Body<'_> = serde_json::from_slice(body)?;
     let mut walk = Walk {
@@ -539,6 +703,9 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         features: TurnFeatures::default(),
         system: None,
         system_open: true,
+        wanted,
+        others: 0,
+        calls: HashMap::new(),
     };
     walk.features.model = body.model.as_deref().unwrap_or_default().to_string();
     if let Some(tools) = body.tools.map(RawValue::get) {
@@ -574,6 +741,9 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
     }
     if let Some(hasher) = walk.system.take() {
         walk.features.system_digest = hasher.finish().max(1);
+    }
+    for one in &mut walk.features.new_tool_results {
+        one.shared_call = walk.calls.get(&one.call).is_some_and(|&count| count > 1);
     }
     Ok(walk.features)
 }
@@ -940,11 +1110,19 @@ struct Walk {
     /// system messages that lead the conversation are its system prompt: a
     /// reminder injected later is history, and must not read as a new prompt.
     system_open: bool,
+    /// Calls whose new result is kept beyond the sample; each is dropped
+    /// once its result is seen.
+    wanted: HashSet<u64>,
+    /// New results kept that answer no call of `wanted`.
+    others: usize,
+    /// How many new results name each call, over the whole body.
+    calls: HashMap<u64, u32>,
 }
 
 /// Digest of the tool definitions, or 0 for none, and whether any of them
-/// carries a cache breakpoint. The digest is the same wherever a breakpoint
-/// sits on a definition and however the JSON is laid out.
+/// may carry a cache breakpoint: one was seen, or the definitions are not a
+/// list. The digest is the same however the JSON is laid out, and, for a list,
+/// wherever a breakpoint sits on a definition.
 fn tools_digest(tools: &str) -> (u64, bool) {
     struct Definitions<'m>(&'m Cell<bool>);
 
@@ -958,10 +1136,13 @@ fn tools_digest(tools: &str) -> (u64, bool) {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
             let mut hasher = std::hash::DefaultHasher::new();
             let mut any = false;
-            while seq
-                .next_element_seed(HashJson(&mut hasher, Unhashed::OnDefinition, Some(self.0)))?
-                .is_some()
-            {
+            while let Some(definition) = seq.next_element::<&RawValue>()? {
+                hash_json(
+                    definition.get(),
+                    &mut hasher,
+                    Unhashed::OnDefinition,
+                    Some(self.0),
+                );
                 any = true;
             }
             Ok(if any { hasher.finish().max(1) } else { 0 })
@@ -973,9 +1154,11 @@ fn tools_digest(tools: &str) -> (u64, bool) {
     let digest = reader
         .deserialize_seq(Definitions(&marked))
         .unwrap_or_else(|_| {
-            // Not a list: hashed as the text it is.
+            // Not a list: hashed as the value it is, and its breakpoints
+            // are left to the full read.
+            marked.set(true);
             let mut hasher = std::hash::DefaultHasher::new();
-            tools.trim().hash(&mut hasher);
+            hash_json(tools, &mut hasher, Unhashed::Nowhere, None);
             hasher.finish().max(1)
         });
     (digest, marked.get())
@@ -1077,8 +1260,19 @@ impl Walk {
             return;
         }
         self.features.new_results += 1;
-        if self.features.new_tool_results.len() >= MAX_NEW_RESULTS {
-            return;
+        let call = call.as_deref().map_or(0, |id| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            id.hash(&mut hasher);
+            hasher.finish().max(1)
+        });
+        if call != 0 {
+            *self.calls.entry(call).or_default() += 1;
+        }
+        if !self.wanted.remove(&call) {
+            if self.others >= MAX_NEW_RESULTS {
+                return;
+            }
+            self.others += 1;
         }
         let mut hasher = std::hash::DefaultHasher::new();
         let mut markers = Vec::new();
@@ -1099,11 +1293,8 @@ impl Walk {
             tokens,
             digest: hasher.finish(),
             markers,
-            call: call.as_deref().map_or(0, |id| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                id.hash(&mut hasher);
-                hasher.finish().max(1)
-            }),
+            call,
+            shared_call: false,
         });
     }
 
@@ -1468,6 +1659,193 @@ mod tests {
         );
 
         assert_eq!(fold_outcomes(&inbound, &outbound), None);
+    }
+
+    #[test]
+    fn fold_outcomes_pair_every_sampled_result_when_the_forwarded_order_differs() {
+        let calls = MAX_NEW_RESULTS + 1;
+        let mut input = vec![json!({"role": "user", "content": "run them"})];
+        input.extend((0..calls).map(|i| {
+            json!({"type": "function_call", "name": "shell", "call_id": format!("c{i}"), "arguments": "{}"})
+        }));
+        let outputs: Vec<serde_json::Value> = (0..calls)
+            .map(|i| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")}))
+            .collect();
+        let mut moved = outputs.clone();
+        moved.rotate_right(1);
+        let body = |outputs: Vec<serde_json::Value>| {
+            let mut items = input.clone();
+            items.extend(outputs);
+            serde_json::to_vec(&json!({ "input": items })).unwrap()
+        };
+        let dialect = Dialect::OpenAiResponses;
+        let inbound = extract(&body(outputs), dialect).unwrap();
+        let outbound = extract_forwarded(&body(moved), dialect, &inbound).unwrap();
+
+        let outcomes = fold_outcomes(&inbound, &outbound).expect("every sampled call is answered");
+
+        assert_eq!(outcomes.len(), MAX_NEW_RESULTS);
+        assert!(outcomes.iter().all(|fold| fold.kind == FoldKind::Unchanged));
+    }
+
+    #[test]
+    fn a_call_answered_again_past_the_sample_pairs_the_same_whether_read_once_or_twice() {
+        let output = |i: usize| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")});
+        let mut outputs: Vec<serde_json::Value> = (0..MAX_NEW_RESULTS).map(output).collect();
+        outputs.push(output(0));
+        let body = serde_json::to_vec(&json!({"previous_response_id": "resp_1", "input": outputs}))
+            .unwrap();
+        let dialect = Dialect::OpenAiResponses;
+        let client = extract(&body, dialect).unwrap();
+        let forwarded = extract_forwarded(&body, dialect, &client).unwrap();
+
+        let read_once = fold_outcomes(&client, &client);
+        let read_twice = fold_outcomes(&client, &forwarded);
+
+        assert_eq!(read_once, read_twice, "identical bytes give one answer");
+        assert_eq!(read_once.map(|folds| folds.len()), Some(MAX_NEW_RESULTS));
+    }
+
+    #[test]
+    fn a_forwarded_body_answering_a_sampled_call_twice_past_the_sample_has_no_folds() {
+        let output = |i: usize| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")});
+        let mut outputs: Vec<serde_json::Value> = (0..MAX_NEW_RESULTS + 1).map(output).collect();
+        let body = |outputs: &[serde_json::Value]| {
+            serde_json::to_vec(&json!({"previous_response_id": "resp_1", "input": outputs}))
+                .unwrap()
+        };
+        let dialect = Dialect::OpenAiResponses;
+        let client = extract(&body(&outputs), dialect).unwrap();
+        outputs[MAX_NEW_RESULTS] = output(0);
+        let forwarded = extract_forwarded(&body(&outputs), dialect, &client).unwrap();
+
+        assert_eq!(fold_outcomes(&client, &forwarded), None);
+    }
+
+    #[test]
+    fn a_breakpoint_after_a_tool_schema_past_the_depth_limit_is_counted() {
+        let mut schema = json!({"type": "string"});
+        for _ in 0..140 {
+            schema = json!({"type": "array", "items": schema});
+        }
+        let body = json!({
+            "tools": [
+                {"name": "deep", "input_schema": schema},
+                {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            ],
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let read = |text: Vec<u8>| extract(&text, Dialect::AnthropicMessages).unwrap();
+        let compact = read(serde_json::to_vec(&body).unwrap());
+        let pretty = read(serde_json::to_vec_pretty(&body).unwrap());
+
+        assert_eq!(
+            (compact.breakpoints, compact.cache_ttl),
+            (1, CacheTtl::OneHour)
+        );
+        assert_eq!(
+            compact.tools_digest, pretty.tools_digest,
+            "layout is not content"
+        );
+    }
+
+    #[test]
+    fn digests_are_of_the_json_value_at_any_depth() {
+        // Each spelling of the same object, nested in a tool schema and in a
+        // tool call's input, under none, some and more lists than the parser
+        // allows by default.
+        const SAME: [&str; 8] = [
+            r#"{"a":"x","b":1,"c":100.0}"#,
+            r#"{"b":1,"a":"x","c":100.0}"#,
+            r#"{"a":"\u0078","b":1,"c":100.0}"#,
+            r#"{"\u0061":"x","b":1,"c":100.0}"#,
+            r#"{"a":"x","b":1,"c":1e2}"#,
+            r#"{"a":"x","b":1,"c":1E+2}"#,
+            "{ \"c\" : 10.0e1 ,\n\t\"b\" : 1 , \"a\" : \"\\u0078\" }",
+            r#"[{"a":"x","b":1,"c":100.0}]"#,
+        ];
+        const OTHER: [&str; 4] = [
+            r#"{"a":"y","b":1,"c":100.0}"#,
+            r#"{"a":"x","b":1.0,"c":100.0}"#,
+            r#"{"a":"x","b":1}"#,
+            r#"{"a":"x","b":1,"c":100.0,"d":null}"#,
+        ];
+        let digests = |object: &str, depth: usize| {
+            let nested = format!("{}{object}{}", "[".repeat(depth), "]".repeat(depth));
+            let tools = format!(
+                r#"[{{"name":"deep","input_schema":{{"type":"object","properties":{{"p":{nested}}}}}}}]"#
+            );
+            let messages = format!(
+                r#"[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"v":{nested}}}}}]}}]"#
+            );
+            let body = format!(r#"{{"tools":{tools},"messages":{messages}}}"#);
+            let tools = extract(body.as_bytes(), Dialect::AnthropicMessages)
+                .unwrap()
+                .tools_digest;
+            (tools, history_digests(body.as_bytes()))
+        };
+        for depth in [0, 70, 200] {
+            // The first entry nests its object in one list fewer.
+            let original = digests(SAME[0], depth + 1);
+            assert_eq!(original.1.len(), 2);
+            for (index, spelling) in SAME.iter().enumerate().skip(1) {
+                let depth = if index == SAME.len() - 1 {
+                    depth
+                } else {
+                    depth + 1
+                };
+                assert_eq!(digests(spelling, depth), original, "{spelling} at {depth}");
+            }
+            for changed in OTHER {
+                let other = digests(changed, depth + 1);
+                assert_ne!(other.0, original.0, "{changed} at {depth}");
+                assert_ne!(other.1[1], original.1[1], "{changed} at {depth}");
+                assert_eq!(other.1[0], original.1[0], "{changed} at {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn digests_are_of_the_exact_number() {
+        // The number as a tool schema's default and as a tool call's argument.
+        let digests = |number: &str| {
+            let body = format!(
+                r#"{{"tools":[{{"name":"f","input_schema":{{"default":{number}}}}}],"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"v":{number}}}}}]}}]}}"#
+            );
+            let tools = extract(body.as_bytes(), Dialect::AnthropicMessages)
+                .unwrap()
+                .tools_digest;
+            let history = history_digests(body.as_bytes());
+            assert_eq!(history.len(), 2);
+            (tools, history[1])
+        };
+        for (one, other) in [
+            ("18446744073709551616", "18446744073709551617"),
+            ("-9223372036854775809", "-9223372036854775810"),
+            ("18446744073709551616", "18446744073709551616.0"),
+            ("100", "100.0"),
+            ("0.123456789012345678901", "0.123456789012345678902"),
+            ("90071992547409.90", "90071992547409.91"),
+            ("1e-400", "0.0"),
+            ("1e400", "2e400"),
+            ("1e400", "1e401"),
+            ("1.5", "-1.5"),
+        ] {
+            let (one_tools, one_history) = digests(one);
+            let (other_tools, other_history) = digests(other);
+            assert_ne!(one_tools, other_tools, "tools: {one} and {other}");
+            assert_ne!(one_history, other_history, "history: {one} and {other}");
+        }
+        for same in [
+            &["100.0", "1e2", "1E+2", "10.0e1", "1000e-1", "0.1e03"][..],
+            &["18446744073709551616.0", "1.8446744073709551616e19"],
+            &["0.0", "0e5", "0.000"],
+            &["1e400", "10e399", "0.01e402"],
+        ] {
+            for spelling in same {
+                assert_eq!(digests(spelling), digests(same[0]), "{spelling}");
+            }
+        }
     }
 
     #[test]
@@ -2156,6 +2534,9 @@ mod tests {
             features: TurnFeatures::default(),
             system: None,
             system_open: true,
+            wanted: HashSet::new(),
+            others: 0,
+            calls: HashMap::new(),
         };
 
         for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {
