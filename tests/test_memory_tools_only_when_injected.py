@@ -13,7 +13,7 @@ import json
 import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -254,7 +254,9 @@ _PATHS: dict[str, dict[str, Any]] = {
 }
 
 
-async def _post(app: Any, kind: str, tools: list[dict[str, Any]], call: str) -> tuple:
+async def _post(
+    app: Any, kind: str, tools: list[dict[str, Any]], call: str, *, continuation_error=None
+) -> tuple:
     spec = _PATHS[kind]
     upstream_bodies: list[dict[str, Any]] = []
 
@@ -265,7 +267,13 @@ async def _post(app: Any, kind: str, tools: list[dict[str, Any]], call: str) -> 
             return httpx.Response(
                 200, content=_anthropic_sse(call), headers={"content-type": "text/event-stream"}
             )
-        return httpx.Response(200, json=spec["turn"](call if first else None))
+        if not first and continuation_error is not None:
+            return continuation_error
+        return httpx.Response(
+            200,
+            json=spec["turn"](call if first else None),
+            headers={"x-upstream-turn": str(len(upstream_bodies))},
+        )
 
     mock = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     app.state.proxy.http_client = mock
@@ -308,17 +316,42 @@ async def test_memory_call_the_proxy_injected_still_runs(tmp_path, monkeypatch, 
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     app, backend = _make_app(tmp_path, inject_tools=True)
 
+    capture = app.state.proxy._record_request_outcome = AsyncMock()
     response, upstream_bodies = await _post(app, kind, [_PATHS[kind]["tool"]], "memory_list")
 
     assert response.status_code == 200
     assert backend.calls == ["list"]
     assert len(upstream_bodies) == 2
+    if kind in {"chat", "responses"}:
+        assert response.headers["x-upstream-turn"] == "2"
+        capture.assert_awaited_once()
+        outcome = capture.await_args.args[0]
+        assert (outcome.provider_input_tokens, outcome.output_tokens) == (2, 2)
+        assert len(outcome.billed_calls) == 2
     # The call stays hidden: the client gets no tool call it could itself run.
     # On the Anthropic path the proxy now appends a receipt naming what it ran
     # (GH #4888), so assert the serialised call and its id are absent rather
     # than the bare name.
     assert '"name": "memory_list"' not in response.text
     assert ("toolu_1" if kind.startswith("anthropic") else "call_1") not in response.text
+
+
+async def test_responses_memory_continuation_forwards_upstream_error(tmp_path):
+    app, backend = _make_app(tmp_path, inject_tools=True)
+    error = {"error": {"message": "unavailable"}}
+    response, upstream_bodies = await _post(
+        app,
+        "responses",
+        [_PATHS["responses"]["tool"]],
+        "memory_delete",
+        continuation_error=httpx.Response(503, json=error, headers={"retry-after": "15"}),
+    )
+
+    assert backend.calls == ["delete"]
+    assert len(upstream_bodies) == 1 + app.state.proxy.config.retry_max_attempts
+    assert response.status_code == 503
+    assert response.json() == error
+    assert response.headers["retry-after"] == "15"
 
 
 # --- Responses over WebSocket ---------------------------------------------

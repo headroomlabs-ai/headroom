@@ -1059,7 +1059,13 @@ def test_vertex_stream_passthrough_records_outcome_when_stream_ends_mid_characte
 
     asyncio.run(emit_request_outcome(SimpleNamespace(metrics=_Metrics()), outcomes[0]))
     assert failed == [outcomes[0].provider]
-    assert requested == []
+    # Provider-reported usage was observed before the cut, so it is booked
+    # as a failed request with no savings, not dropped or counted a success.
+    assert len(requested) == 1
+    assert requested[0]["failed"] is True
+    assert requested[0]["input_tokens"] == 13
+    assert requested[0]["output_tokens"] == 5
+    assert requested[0]["tokens_saved"] == 0
 
 
 def test_stream_finalizer_records_vertex_provider_for_dashboard() -> None:

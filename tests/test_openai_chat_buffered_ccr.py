@@ -25,7 +25,7 @@ from headroom.cache.compression_store import (  # noqa: E402
     get_compression_store,
     reset_compression_store,
 )
-from headroom.ccr.response_handler import CCRResponseHandler, StreamingCCRHandler  # noqa: E402
+from headroom.ccr.response_handler import StreamingCCRHandler  # noqa: E402
 from headroom.ccr.tool_injection import CCR_TOOL_NAME  # noqa: E402
 from headroom.proxy.handlers.openai import (  # noqa: E402
     _buffered_chat_reply_as_sse,
@@ -512,22 +512,14 @@ def test_retrieval_next_to_a_client_tool_lets_the_model_decide_again():
     assert [call["function"]["name"] for call in replayed["tool_calls"]] == [CCR_TOOL_NAME]
 
 
-def test_mixed_turn_goes_back_whole_when_its_continuation_fails():
-    """The model made no newer decision, so the client gets the turn it did make."""
+def test_mixed_turn_hides_retrieval_when_its_continuation_fails():
     hash_key = _stored_hash()
     upstream = [_mixed_reply(hash_key), (500, {"error": {"message": "nope"}})]
     with _Proxy(upstream) as proxy:
         resp = proxy.post(_request(hash_key))
 
-    assert resp.status_code == 200, resp.text
-    choices = [chunk["choices"][0] for chunk in _chunks(resp.text) if chunk["choices"]]
-    names = [
-        choice["delta"]["tool_calls"][0]["function"]["name"]
-        for choice in choices
-        if "tool_calls" in choice["delta"]
-    ]
-    assert names == [CCR_TOOL_NAME, "Read"]
-    assert choices[-1]["finish_reason"] == "tool_calls"
+    assert resp.status_code == 500, resp.text
+    assert CCR_TOOL_NAME not in resp.text
 
 
 def test_continuation_replays_what_the_provider_put_on_the_assistant_message():
@@ -598,9 +590,7 @@ def test_a_200_with_no_usable_choice_is_not_replayed_as_an_empty_stream(payload)
 def _as_sse(payload: Any) -> Response:
     return _buffered_chat_reply_as_sse(
         Response(json.dumps(payload).encode(), status_code=200),
-        ccr_response_handler=CCRResponseHandler(),
         include_usage=False,
-        continuation_status=None,
         request_id="test",
     )
 

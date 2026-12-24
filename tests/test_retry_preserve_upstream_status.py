@@ -49,7 +49,7 @@ def _resp(status, body=b'{"type":"error"}'):
     return httpx.Response(status_code=status, request=req, content=body)
 
 
-def _call(proxy):
+def _call(proxy, **kwargs):
     return asyncio.run(
         proxy._retry_request(
             "POST",
@@ -57,6 +57,7 @@ def _call(proxy):
             {},
             {},
             stream=False,
+            **kwargs,
         )
     )
 
@@ -111,3 +112,13 @@ def test_success_passes_through():
     out = _call(_make_proxy(client))
     assert out.status_code == 200
     assert client.calls == 1
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retry_observes_only_discarded_responses(status):
+    reply = _resp(status, body=b'{"usage":{"prompt_tokens":120000}}')
+    client = _FakeClient(response=reply)
+    seen = []
+    assert _call(_make_proxy(client), on_discarded_response=seen.append) is reply
+    assert seen == [reply, reply]
+    assert client.calls == 3

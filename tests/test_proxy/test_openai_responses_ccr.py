@@ -120,12 +120,12 @@ def _install_two_call_retry(app, hash_key: str = "abc123def456abc123def456"):
     return calls
 
 
-def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved():
+def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved(ccr_marker):
     """A headroom_retrieve function_call in a non-streaming reply is resolved server-side."""
     app = _make_app()
     with TestClient(app) as client:
         server = app.state.proxy
-        calls = _install_two_call_retry(app)
+        calls = _install_two_call_retry(app, ccr_marker[1])
 
         recording_handler = MagicMock()
         recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
@@ -149,8 +149,7 @@ def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved():
             "/v1/responses",
             json={
                 "model": "gpt-5-codex",
-                "input": "please look this up",
-                "tools": [_RETRIEVE_TOOL],
+                "input": ccr_marker[0],
                 "stream": False,
             },
             headers={"Authorization": "Bearer sk-test"},
@@ -169,12 +168,12 @@ def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved():
     assert not any(item.get("type") == "function_call" for item in body["output"])
 
 
-def test_ccr_intercept_exception_is_reraised_not_swallowed():
+def test_ccr_intercept_exception_is_reraised_not_swallowed(ccr_marker):
     """CCR resolution failure -> 502, NOT a silent fallback to the unresolved tool_call body."""
     app = _make_app()
     with TestClient(app) as client:
         server = app.state.proxy
-        _install_two_call_retry(app)
+        _install_two_call_retry(app, ccr_marker[1])
 
         failing_handler = MagicMock()
         failing_handler.has_ccr_tool_calls = MagicMock(return_value=True)
@@ -185,8 +184,7 @@ def test_ccr_intercept_exception_is_reraised_not_swallowed():
             "/v1/responses",
             json={
                 "model": "gpt-5-codex",
-                "input": "please look this up",
-                "tools": [_RETRIEVE_TOOL],
+                "input": ccr_marker[0],
                 "stream": False,
             },
             headers={"Authorization": "Bearer sk-test"},
@@ -198,12 +196,12 @@ def test_ccr_intercept_exception_is_reraised_not_swallowed():
     assert "function_call" not in json.dumps(body)
 
 
-def test_streaming_request_with_retrieve_tool_buffers_upstream_and_streams_final_result():
+def test_streaming_request_with_retrieve_tool_buffers_upstream_and_streams_final_result(ccr_marker):
     """stream:true + headroom_retrieve in tools -> forced buffered stream:false upstream."""
     app = _make_app()
     with TestClient(app) as client:
         server = app.state.proxy
-        calls = _install_two_call_retry(app)
+        calls = _install_two_call_retry(app, ccr_marker[1])
 
         async def _unexpected_stream_response(*args, **kwargs):
             raise AssertionError(
@@ -217,8 +215,7 @@ def test_streaming_request_with_retrieve_tool_buffers_upstream_and_streams_final
             "/v1/responses",
             json={
                 "model": "gpt-5-codex",
-                "input": "please look this up",
-                "tools": [_RETRIEVE_TOOL],
+                "input": ccr_marker[0],
                 "stream": True,
             },
             headers={"Authorization": "Bearer sk-test"},
@@ -269,13 +266,12 @@ def test_streaming_request_without_retrieve_tool_uses_normal_stream_path():
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_withholds_output_until_upstream_resolves():
+async def test_buffered_responses_ccr_withholds_output_until_upstream_resolves(ccr_marker):
     """Nothing is sent — no status, no body — until the buffered result exists."""
     app = _make_app()
     body = {
         "model": "gpt-5-codex",
-        "input": "please wait",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
     started = asyncio.Event()
@@ -340,12 +336,11 @@ async def test_buffered_responses_ccr_withholds_output_until_upstream_resolves()
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_preserves_early_failure_status_and_headers():
+async def test_buffered_responses_ccr_preserves_early_failure_status_and_headers(ccr_marker):
     app = _make_app()
     body = {
         "model": "gpt-5-codex",
-        "input": "fail early",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
 
@@ -396,7 +391,7 @@ async def test_buffered_responses_ccr_preserves_early_failure_status_and_headers
     )
 
 
-def test_buffered_responses_ccr_rejects_malformed_success_as_502():
+def test_buffered_responses_ccr_rejects_malformed_success_as_502(ccr_marker):
     """A malformed upstream 200 must not become a successful streamed turn."""
     app = _make_app()
     with TestClient(app) as client:
@@ -414,9 +409,8 @@ def test_buffered_responses_ccr_rejects_malformed_success_as_502():
             headers={"authorization": "Bearer sk-test"},
             json={
                 "model": "gpt-5-codex",
-                "input": "fail safely",
+                "input": ccr_marker[0],
                 "stream": True,
-                "tools": [_RETRIEVE_TOOL],
             },
         )
 
@@ -426,12 +420,11 @@ def test_buffered_responses_ccr_rejects_malformed_success_as_502():
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_late_failure_emits_sanitized_error_event():
+async def test_buffered_responses_ccr_late_failure_emits_sanitized_error_event(ccr_marker):
     app = _make_app()
     body = {
         "model": "gpt-5-codex",
-        "input": "please wait",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
     started = asyncio.Event()
@@ -499,12 +492,11 @@ async def test_buffered_responses_ccr_late_failure_emits_sanitized_error_event()
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_pre_keepalive_exception_returns_json_error():
+async def test_buffered_responses_ccr_pre_keepalive_exception_returns_json_error(ccr_marker):
     app = _make_app()
     body = {
         "model": "gpt-5-codex",
-        "input": "fail before keepalive",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
 
@@ -552,7 +544,7 @@ async def test_buffered_responses_ccr_pre_keepalive_exception_returns_json_error
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_post_commit_error_is_a_valid_response_error_event():
+async def test_buffered_responses_ccr_post_commit_error_is_a_valid_response_error_event(ccr_marker):
     """Past the grace window, a late 429 must arrive as a valid error event.
 
     The commit already spent the HTTP status, so the failure has to survive as
@@ -564,8 +556,7 @@ async def test_buffered_responses_ccr_post_commit_error_is_a_valid_response_erro
     app = _make_app(buffered_ccr_grace_seconds=0.01)
     body = {
         "model": "gpt-5-codex",
-        "input": "please wait",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
 
@@ -634,7 +625,7 @@ async def test_buffered_responses_ccr_post_commit_error_is_a_valid_response_erro
 
 
 @pytest.mark.asyncio
-async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
+async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed(ccr_marker):
     """A retrieve call the handler could not resolve must fail closed.
 
     Same rule as the Chat twin: before the commit the real 502 and a JSON
@@ -646,8 +637,7 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
     url = "https://api.openai.com/v1/responses"
     body = {
         "model": "gpt-5-codex",
-        "input": "unresolvable",
-        "tools": [_RETRIEVE_TOOL],
+        "input": ccr_marker[0],
         "stream": True,
     }
 
@@ -679,10 +669,10 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
 
     with TestClient(app):
         server = app.state.proxy
-        server._retry_request = AsyncMock(return_value=_tool_call_response(url))
+        server._retry_request = AsyncMock(return_value=_tool_call_response(url, ccr_marker[1]))
         # Leave the retrieve call unresolved, which is what trips the guard.
         server.ccr_response_handler.handle_response = AsyncMock(
-            return_value=_tool_call_response(url).json()
+            return_value=_tool_call_response(url, ccr_marker[1]).json()
         )
 
         response = await server.handle_openai_responses(Request(scope, receive))
@@ -701,3 +691,100 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
     assert payload["error"]["type"] == "server_error"
     assert payload["error"]["code"] == "proxy_error"
     assert payload["error"]["message"] == "Unable to safely complete streamed CCR retrieval."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [200, 429, 503])
+@pytest.mark.parametrize("duplicate_id", [False, True])
+def test_responses_bills_hook_and_ccr_continuations(stream, status, duplicate_id, ccr_marker):
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            ctx.tools.append({**_RETRIEVE_TOOL, "name": "restored"})
+            reply = await call_model([{"role": "user", "content": "hook result"}])
+            return {**reply, "metadata": {"rewritten": True}}
+
+    hook = Hook()
+    app = _make_app()
+    sent = []
+
+    async def upstream(method, url, headers, body, **kwargs):
+        sent.append(body)
+        if len(sent) == 2:
+            payload = _tool_call_response(url, ccr_marker[1]).json()
+        elif len(sent) == 3 and status != 200:
+            payload = {"error": {"message": "private error"}}
+        else:
+            payload = _final_response(url).json()
+        if len(sent) < 3:
+            if duplicate_id:
+                payload["id"] = "same"
+            else:
+                payload.pop("id", None)
+        payload["usage"] = {
+            "input_tokens": (100_000, 110_000, 210_000)[len(sent) - 1],
+            "output_tokens": len(sent),
+        }
+        return httpx.Response(status if len(sent) == 3 else 200, json=payload)
+
+    register_turn_hook(hook)
+    try:
+        with TestClient(app) as client:
+            proxy = app.state.proxy
+            proxy._retry_request = upstream
+            capture = proxy._record_request_outcome = AsyncMock()
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "gpt-4o",
+                    "input": ccr_marker[0],
+                    "stream": stream,
+                },
+                headers={"Authorization": "Bearer sk-test"},
+            )
+    finally:
+        clear_turn_hooks()
+
+    assert response.status_code == status, response.text
+    assert CCR_TOOL_NAME not in response.text
+    assert "private error" not in response.text
+    assert sent[2]["input"][0]["content"] == "hook result"
+    assert sent[2]["tools"][-1]["name"] == "restored"
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    assert outcome.status_code == status
+    assert outcome.provider_input_tokens == 420_000
+    assert outcome.output_tokens == 6
+    assert [call.billed_tokens for call in outcome.billed_calls] == [100_000, 110_000, 210_000]
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+@pytest.mark.parametrize("inject", [False, True])
+def test_responses_client_owned_retrieval_and_in_place_hook(rewrite, inject, ccr_marker):
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            response["output"] = _final_response("https://example.com").json()["output"]
+
+    app = _make_app(ccr_inject_tool=inject)
+    proxy = app.state.proxy
+    reply = _tool_call_response("https://example.com")
+    proxy._retry_request = AsyncMock(return_value=reply)
+    if rewrite:
+        register_turn_hook(Hook())
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/responses",
+                json={"model": "gpt-4o", "input": ccr_marker[0], "tools": [_RETRIEVE_TOOL]},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+    finally:
+        clear_turn_hooks()
+
+    assert response.status_code == 200, response.text
+    expected = _final_response("https://example.com") if rewrite else reply
+    assert response.json()["output"] == expected.json()["output"]
+    proxy._retry_request.assert_awaited_once()
