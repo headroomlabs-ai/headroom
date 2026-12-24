@@ -25,6 +25,7 @@ from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
+    tail_spans,
 )
 from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.log_safety import safe_id
@@ -54,6 +55,58 @@ def _usage_int(value: Any, default: int = 0) -> int:
     if value is None:
         return default
     return int(value)
+
+
+def _gemini_attempted_input_tokens(
+    tokenizer: Any,
+    original_messages: list[dict[str, Any]],
+    forwarded_messages: list[dict[str, Any]],
+    frozen_count: int,
+    original_tokens: int,
+    *,
+    replay: bool = False,
+    breaks: frozenset[int] = frozenset(),
+) -> int:
+    """Tokens this turn was allowed to compress (``attempted_input_tokens``).
+
+    Mirrors the live-zone denominator the other providers report: messages
+    inside the frozen prefix that were forwarded byte-identically this turn are
+    not eligible. In track mode the live zone starts at the tracker's frozen
+    floor. In replay mode it starts at the final span from
+    ``headroom.cache.prefix_replay.tail_spans`` (the same span/break boundary
+    ``replay_apply`` uses), so unchanged model replies that sit beyond the
+    tracker's floor are not counted as eligible.
+
+    Earlier messages whose forwarded form differs from the client's original
+    are eligible too: on a replayed or recompressed prefix their original
+    tokens contribute to ``tokens_saved``, so they belong in the denominator.
+
+    An empty eligible set is zero without invoking the tokenizer (whose empty
+    list count can carry priming overhead). A tokenizer error, or a non-positive
+    count for a non-empty set, falls back to ``original_tokens`` so the
+    denominator fails closed.
+    """
+    try:
+        if replay:
+            spans = tail_spans(original_messages, breaks)
+            live_start = len(original_messages)
+            if spans and spans[-1][1] == len(original_messages):
+                live_start = spans[-1][0]
+        else:
+            live_start = max(0, min(int(frozen_count or 0), len(original_messages)))
+        live = original_messages[live_start:]
+        changed_earlier = [
+            original
+            for index, original in enumerate(original_messages[:live_start])
+            if index >= len(forwarded_messages) or forwarded_messages[index] != original
+        ]
+        eligible = [*changed_earlier, *live]
+        if not eligible:
+            return 0
+        counted = int(tokenizer.count_messages(eligible))
+        return counted if counted > 0 else original_tokens
+    except Exception:
+        return original_tokens
 
 
 class _GeminiContinuationError(Exception):
@@ -1114,6 +1167,21 @@ class GeminiHandlerMixin:
         if "key" in query_params and not upstream_base_url:
             url += f"?key={query_params['key']}"
 
+        # Live-zone denominator shared by the buffered and streaming branches.
+        # Compute it from the final forwarded messages so compression in earlier
+        # replay spans (or a replayed compressed prefix) is included.
+        attempted_input_tokens = _gemini_attempted_input_tokens(
+            tokenizer,
+            messages,
+            optimized_messages,
+            gemini_frozen_count,
+            original_tokens,
+            replay=prefix_replay_enabled(),
+            breaks=self._model_turn_breaks(
+                messages, contents if isinstance(contents, list) else []
+            ),
+        )
+
         try:
             if is_streaming:
                 # For streaming, use streamGenerateContent endpoint
@@ -1142,6 +1210,7 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    attempted_input_tokens=attempted_input_tokens,
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
@@ -1313,20 +1382,27 @@ class GeminiHandlerMixin:
                     else original_tokens
                 )
 
-                # Eligible-tracking is TODO for Gemini; pass the full
-                # pre-compression request size as the fallback denominator.
-                # This makes Gemini's contribution to the aggregate
-                # active_savings_percent equal its whole-request ratio —
-                # not ideal but coherent until per-part live-zone
-                # tracking exists for this provider.
+                # Eligible denominator: live-zone messages (plus any frozen
+                # message replayed in a different compressed form), not the
+                # whole pre-compression request. Falls back to original_tokens
+                # when the messages cannot be counted, and is clamped to the
+                # lifted baseline so the active-savings ratio never exceeds
+                # 100% when the provider reports more tokens than our estimate.
                 #
                 # Gemini reports read-side context-cache only via
                 # ``cachedContentTokenCount``. There is no write counter
                 # in the Gemini response; cache writes happen out-of-band
                 # via the explicit Cache API. cache_write_* fields on the
-                # outcome stay at their 0 defaults — the dataclass
+                # outcome stay at their 0 defaults - the dataclass
                 # handles "this provider doesn't have this concept"
                 # without per-handler conditionals.
+                attempted_input_tokens = max(
+                    0,
+                    min(
+                        max(attempted_input_tokens, tokens_saved),
+                        effective_original_tokens,
+                    ),
+                )
                 outcome = RequestOutcome(
                     request_id=request_id,
                     provider=provider_name,
@@ -1340,7 +1416,7 @@ class GeminiHandlerMixin:
                     tokens_saved=tokens_saved,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
-                    attempted_input_tokens=total_input_tokens + tokens_saved,
+                    attempted_input_tokens=attempted_input_tokens,
                     cache_read_tokens=cache_read_tokens,
                     uncached_input_tokens=uncached_input_tokens,
                     total_latency_ms=total_latency,
@@ -1615,6 +1691,17 @@ class GeminiHandlerMixin:
             conversation_key=self._gemini_conversation_key(gemini_prefix_tracker),
             # None on a bypassed turn: its 0 is not the running total.
             conversation_tokens_saved=(max(0, tokens_saved) if _decision.should_compress else None),
+            attempted_input_tokens=_gemini_attempted_input_tokens(
+                tokenizer,
+                messages,
+                optimized_messages,
+                gemini_frozen_count,
+                original_tokens,
+                replay=prefix_replay_enabled(),
+                breaks=self._model_turn_breaks(
+                    messages, contents if isinstance(contents, list) else []
+                ),
+            ),
         )
 
     async def handle_gemini_stream_generate_content(
