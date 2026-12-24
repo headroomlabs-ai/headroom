@@ -7519,7 +7519,10 @@ def create_app_from_env() -> FastAPI:
     # A uvicorn worker inherits the parent's preset; a factory launched
     # directly (uvicorn --factory) applies HEADROOM_PRESET here.
     presets.apply_preset()
-    presets.log_active_preset()
+    if _MULTI_WORKER_CONFIG_ENV not in os.environ:
+        # A worker started by `headroom proxy --workers N` would repeat the
+        # line its parent already logged, once per worker.
+        presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
     # HEADROOM_STATELESS (or a stateless preset) must also stop file logging.
