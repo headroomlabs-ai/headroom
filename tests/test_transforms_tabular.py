@@ -1216,3 +1216,301 @@ def test_parse_fixed_width_cost_follows_input_length():
     assert headers == ["KEY", "FLAG", "VALUE"]
     assert rows[-1][2] == "z" * 20000
     assert elapsed < 0.05, f"parse took {elapsed:.3f}s for {len(text)} chars"
+
+
+def test_psql_pipe_table_with_footer_and_constant_columns():
+    psql = "\n".join(
+        [
+            " id | username | email | role | status ",
+            "----+----------+-------+------+--------",
+            *[
+                f" {i}  | user_{i:02d}  | user_{i:02d}@acme.io | member | active"
+                for i in range(1, 21)
+            ],
+            "(20 rows)",
+        ]
+    )
+    res = TabularCompressor().compress(psql)
+    assert res.was_modified
+    assert res.rows == 20
+    assert res.strategy == "tabular_const_hoist"
+    assert '"role":"member"' in res.compressed
+    assert '"status":"active"' in res.compressed
+    assert len(res.compressed) < len(psql) * 0.7
+
+
+def test_hoist_constant_columns_round_trips_delimiters_newlines_and_order():
+    from headroom.transforms.tabular_ingest import _decode_hoisted_table, _hoist_constant_columns
+
+    headers = ["plan", "id", "region", "note"]
+    rows = [["team, region=us", str(i), "eu", "line1\nline2"] for i in range(1, 6)]
+    encoded = _hoist_constant_columns(headers, rows)
+    assert encoded is not None
+    assert _decode_hoisted_table(encoded) == (headers, rows)
+
+
+def test_ordinary_pipe_csv_preserves_quoted_newlines_and_edge_spaces():
+    csv_text = (
+        "id|label|notes\n"
+        '1|"  long repeated label  "|"before\n(2 rows)\n----+----\nafter"\n'
+        '2|"  long repeated label  "|"row 2"\n'
+        '3|"  long repeated label  "|"row 3"\n'
+        '4|"  long repeated label  "|"row 4"\n'
+    )
+    headers, rows = parse_csv(csv_text, delimiter="|")
+    assert headers == ["id", "label", "notes"]
+    assert rows[0][1] == "  long repeated label  "
+    assert "(2 rows)" in rows[0][2]
+    assert "----+----" in rows[0][2]
+
+
+def test_hoist_with_embedded_cr_does_not_abort_compression():
+    csv_text = (
+        "notes,kind\n"
+        '"foo\rbar",analytics\n'
+        '"second row",analytics\n'
+        '"third row",analytics\n'
+        '"fourth row",analytics\n'
+    )
+    res = TabularCompressor().compress(csv_text)
+    assert isinstance(res.compressed, str)
+
+
+def _psql_continuation_table(role: str, footer: str | None) -> str:
+    # psql marks a value that continues on the next line with ``+`` in the
+    # column-separator slot; the next line carries the rest with empty key cells.
+    lines = [
+        " id | name   |  role  ",
+        "----+--------+--------",
+        f"  1 | first +| {role}",
+        "    | second | ",
+        *[f"{i:3} | sample | {role}" for i in range(2, 21)],
+    ]
+    if footer is not None:
+        lines.append(footer)
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("role", "footer"),
+    [("member", "(20 rows)"), ("", None), ("member", None)],
+    ids=["with-footer", "empty-role-no-footer", "no-footer"],
+)
+def test_psql_continuation_lines_pass_through(role, footer):
+    text = _psql_continuation_table(role, footer)
+    assert parse_tabular(text) is None
+    res = TabularCompressor().compress(text)
+    assert not res.was_modified
+    assert res.compressed == text
+
+
+def test_psql_footer_count_mismatch_passes_through():
+    text = "\n".join(
+        [
+            " id | name   |  role  ",
+            "----+--------+--------",
+            *[f"{i:3} | sample | member" for i in range(1, 21)],
+            "(19 rows)",
+        ]
+    )
+    assert parse_tabular(text) is None
+    res = TabularCompressor().compress(text)
+    assert not res.was_modified
+    assert res.compressed == text
+
+
+def test_psql_footer_count_match_still_parses():
+    text = "\n".join(
+        [
+            " id | name   |  role  ",
+            "----+--------+--------",
+            *[f"{i:3} | sample | member" for i in range(1, 21)],
+            "(20 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert len(parsed[1]) == 20
+    assert parsed[1][0] == ["1", "sample", "member"]
+
+
+def test_separator_inside_quoted_pipe_csv_header_is_not_psql():
+    text = "\n".join(
+        [
+            'id|role|"notes',
+            "----+----+----",
+            '1|long_repeated_group|extra"',
+            *[f'{i}|long_repeated_group|"  note {i}  "' for i in range(2, 22)],
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert parsed[:2] == parse_csv(text, "|")
+    assert len(parsed[1]) == 20
+    assert parsed[1][0][0] == "2"
+    assert parsed[1][0][2] == "  note 2  "
+
+
+def test_psql_literal_trailing_plus_with_matching_footer_parses():
+    text = "\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | C++" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert len(parsed[1]) == 40
+    assert parsed[1][0] == ["1", "C++"]
+
+
+def test_psql_last_column_keeps_trailing_spaces():
+    text = "\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | {'C++ ' if i % 2 else 'C++'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["C++ ", "C++"]
+    res = TabularCompressor().compress(text)
+    assert '"language":"C++"' not in res.compressed
+
+
+def test_psql_crlf_line_endings_do_not_leak_into_values():
+    text = "\r\n".join(
+        [
+            " id | language ",
+            "----+----------",
+            *[f"{i:3} | {'C++ ' if i % 2 else 'member'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["C++ ", "member"]
+    assert not any("\r" in cell for row in parsed[1] for cell in row)
+
+
+def _psql_language_table(values: list[str]) -> str:
+    return "\n".join(
+        [
+            " id |  role  | language",
+            "----+--------+----------",
+            *[f"{i:3} | member | {value}" for i, value in enumerate(values, start=1)],
+            f"({len(values)} rows)",
+        ]
+    )
+
+
+def test_psql_text_column_keeps_leading_spaces_after_the_pad():
+    # psql left-aligns text after exactly one pad space, so a value that
+    # starts with a space keeps it; a right-aligned numeric column loses its
+    # alignment padding.
+    values = [" C++" if i % 2 else "C++" for i in range(1, 41)]
+    headers, rows, _ = parse_tabular(_psql_language_table(values))
+    assert headers == ["id", "role", "language"]
+    assert [row[-1] for row in rows[:2]] == [" C++", "C++"]
+    assert [row[0] for row in rows[:2]] == ["1", "2"]
+    res = TabularCompressor().compress(_psql_language_table(values))
+    assert '"language":"C++"' not in res.compressed
+
+
+def test_psql_hoist_keeps_trailing_space_in_the_final_varying_cell():
+    values = ["C++" if i % 2 else "C++ " for i in range(1, 41)]
+    res = TabularCompressor().compress(_psql_language_table(values))
+    assert res.strategy == "tabular_const_hoist"
+    assert '"role":"member"' in res.compressed
+    assert res.compressed.endswith("C++ ")
+
+
+def test_psql_right_aligned_money_drops_alignment_padding():
+    # psql right-aligns money; ` $1.00` under `$10.00` is alignment, not data.
+    text = "\n".join(
+        [
+            " id | amount ",
+            "----+--------",
+            *[f"{i:3} | {'$10.00' if i % 2 else ' $1.00'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    parsed = parse_tabular(text)
+    assert parsed is not None
+    assert [row[1] for row in parsed[1][:2]] == ["$10.00", "$1.00"]
+
+
+def test_psql_leading_space_in_a_column_wider_than_its_values_is_data():
+    # Right alignment fills the display width (``----`` minus the two pad
+    # spaces); values narrower than it are left-aligned, so a leading space
+    # is data in an interior column and in the final one.
+    money = ["$10.00" if i % 2 else " $1.00" for i in range(1, 41)]
+    final = "\n".join(
+        [
+            " id |  role  | category_label",
+            "----+--------+----------------",
+            *[f"{i:3} | member | {value}" for i, value in enumerate(money, start=1)],
+            "(40 rows)",
+        ]
+    )
+    interior = "\n".join(
+        [
+            " id | category_label | role",
+            "----+----------------+--------",
+            *[f"{i:3} | {value:14} | member" for i, value in enumerate(money, start=1)],
+            "(40 rows)",
+        ]
+    )
+    for text, col in [(final, -1), (interior, 1)]:
+        headers, rows, _ = parse_tabular(text)
+        assert [row[col] for row in rows[:2]] == ["$10.00", " $1.00"]
+        assert [row[0] for row in rows[:2]] == ["1", "2"]
+        res = TabularCompressor().compress(text)
+        assert res.compressed == text or " $1.00" in res.compressed
+
+
+def test_psql_padding_removal_keeps_nonbreaking_spaces():
+    # psql pads with ASCII spaces only; a trailing U+00A0 is data.
+    labels = [" paid" if i % 2 else " paid\u00a0" for i in range(1, 41)]
+    text = "\n".join(
+        [
+            " id | category_label | role",
+            "----+----------------+--------",
+            *[f"{i:3} | {label:14} | member" for i, label in enumerate(labels, start=1)],
+            "(40 rows)",
+        ]
+    )
+    headers, rows, _ = parse_tabular(text)
+    assert [row[1] for row in rows[:2]] == [" paid", " paid\u00a0"]
+    res = TabularCompressor().compress(text)
+    assert '"category_label":" paid"' not in res.compressed
+
+
+def test_psql_right_aligned_column_of_unknown_format_passes_through():
+    # Equal-width cells with leading spaces could be alignment or data; psql's
+    # display cannot tell, so the table is left as is.
+    text = "\n".join(
+        [
+            " id | code ",
+            "----+------",
+            *[f"{i:3} | {'ab-1' if i % 2 else '  x1'}" for i in range(1, 41)],
+            "(40 rows)",
+        ]
+    )
+    res = TabularCompressor().compress(text)
+    assert res.compressed == text
+
+
+def test_psql_wrapped_last_column_without_footer_passes_through():
+    # Wrapped mode starts a continuation with ``.`` in place of the pad space
+    # after ``|``; with no footer there is no row count to catch the extra line.
+    rows = []
+    for i in range(1, 21):
+        rows.append(f"{i:3} | member | the first part.")
+        rows.append("    |        |. continued")
+    text = "\n".join([" id |  role  | note", "----+--------+------", *rows])
+    assert TabularCompressor().compress(text).compressed == text

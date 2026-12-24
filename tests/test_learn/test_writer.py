@@ -15,6 +15,7 @@ from headroom.learn.writer import (
     CodexWriter,
     GeminiWriter,
     GrokWriter,
+    _after_paragraph,
     _close_open_fence,
     _find_managed_block,
     _HiddenBlockError,
@@ -306,6 +307,307 @@ class TestClaudeCodeWriter:
         # Learnings land in the personal CLAUDE.local.md instead.
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
+
+    def _write_parsed(
+        self,
+        proj,
+        saved: str,
+        rules: list[tuple[str, str] | dict],
+        before: str = "",
+        after: str = "",
+    ) -> str:
+        from headroom.learn.analyzer import _parse_llm_response
+
+        local = proj.project_path / "CLAUDE.local.md"
+        local.write_text(
+            f"{before}{_MARKER_START}\n## Headroom Learned Patterns\n\n{saved}{_MARKER_END}\n{after}"
+        )
+        recs = _parse_llm_response(
+            {
+                "context_file_rules": [
+                    r if isinstance(r, dict) else {"section": r[0], "content": r[1]} for r in rules
+                ]
+            }
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        return local.read_text()
+
+    def test_case_variant_headings_leave_a_saved_section_alone(self, tmp_path):
+        """The model may never have seen the saved section: only an exact heading replaces it."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "### Environment\n- OLD\n\n",
+            [("environment", "- NEW1"), ("ENVIRONMENT", "- NEW2")],
+        )
+
+        assert "- OLD" in content and "- NEW1" in content and "- NEW2" in content
+
+    def test_an_exact_heading_replaces_only_its_own_saved_section(self, tmp_path):
+        content = self._write_parsed(
+            _project(tmp_path),
+            "### Environment\n- OLD0\n\n### ENVIRONMENT\n- OLD1\n\n",
+            [("environment", "- NEW1"), ("Environment", "- NEW2"), ("Environment", "- NEW3")],
+        )
+
+        assert "OLD0" not in content and "- OLD1" in content
+        assert content.count("### Environment\n") == 1
+        assert "- NEW2" in content and "- NEW3" in content and "- NEW1" in content
+
+    @pytest.mark.parametrize(
+        ("first", "headings"),
+        [
+            ("<div>CI notes</div>", 1),  # an HTML block that a blank line ends
+            ("```sh\nmake test", 1),  # an unclosed fence: closed before the next body
+            ("<pre>\nCI notes", 2),  # raw HTML no blank line ends: kept apart
+        ],
+    )
+    def test_bodies_merged_under_one_heading_render_independently(self, tmp_path, first, headings):
+        content = self._write_parsed(
+            _project(tmp_path), "", [("Testing", first), ("Testing", "- Run smoke tests")]
+        )
+
+        assert content.count("### Testing\n") == headings
+        assert "<li>Run smoke tests</li>" in MarkdownIt("commonmark").render(content)
+
+    def test_savings_line_keeps_a_merged_numbered_item_and_its_fence(self, tmp_path):
+        """A savings line added by the merge must not turn a ``2.`` item into paragraph text."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Testing", "2. ```sh\n   make test\n   ```"),
+                {
+                    "section": "Testing",
+                    "content": "- Validate the template",
+                    "estimated_tokens_saved": 100,
+                },
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert content.count("### Testing\n") == 1
+        assert '<ol start="2">' in html
+        assert '<code class="language-sh">make test\n</code>' in html
+        assert "<li>Validate the template</li>" in html
+
+    def test_list_separator_leaves_the_files_own_link_references_alone(self, tmp_path):
+        """The line keeping two merged lists apart must not define a reference label."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [("Recovery", "2. Restart the worker"), ("Recovery", "7. Verify replication")],
+            before="Use [the runbook][//] for recovery.\n\n",
+            after="\n[//]: docs/recovery.md\n",
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert content.count("### Recovery\n") == 1
+        assert '<a href="docs/recovery.md">the runbook</a>' in html
+        assert '<ol start="2">' in html and '<ol start="7">' in html
+
+    def test_a_link_defined_by_the_other_rule_keeps_both_links_resolved(self, tmp_path):
+        """A rule that defines a link reference is never merged; its link still resolves."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Recovery", "Use [the runbook] for worker recovery."),
+                (
+                    "Recovery",
+                    "Verify replication after recovery.\n\n[the runbook]: docs/recovery.md",
+                ),
+            ],
+        )
+
+        assert content.count("### Recovery\n") == 2
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/recovery.md">the runbook</a>' in html
+
+    def test_a_rejected_rule_keeps_its_place_when_another_merge_succeeds(self, tmp_path):
+        """Savings ties keep first-seen order, so a rule left unmerged must stay where it was."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                rule("Recovery", "Review [runbook] before restoring", 30),
+                rule("Recovery", "Verify replication\n\n[runbook]: docs/recovery.md", 50),
+                rule("Deployment", "Deploy using [runbook]\n\n[runbook]: docs/deploy.md", 50),
+                rule("Recovery", "Check backups", 30),
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/recovery.md">runbook</a> before restoring' in html
+        assert 'Deploy using <a href="docs/recovery.md">runbook</a>' in html
+        assert "docs/deploy.md" not in html
+
+    def test_raw_html_left_open_never_hides_a_later_heading(self, tmp_path):
+        """A later body's closing tag can end an earlier body's open ``<pre>`` with the
+        end marker visible; the heading between them must still be a heading."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        proj = _project(tmp_path)
+        self._write_parsed(
+            proj,
+            "",
+            [
+                rule("Recovery", "Use [runbook]\n\n[runbook]: docs/recovery.md", 100),
+                rule("Recovery", "Raw notes\n\n<pre>\nleft open", 50),
+                rule("Deployment", "Example:\n\n<pre>\nmake deploy\n</pre>", 50),
+            ],
+        )
+        local = proj.project_path / "CLAUDE.local.md"
+        sections = [r.section for r in _parse_prior_recommendations(local.read_text())]
+        assert sections == ["Recovery", "Recovery", "Deployment"]
+
+        from headroom.learn.analyzer import _parse_llm_response
+
+        recs = _parse_llm_response(
+            {"context_file_rules": [{"section": "Recovery", "content": "- New"}]}
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        assert "make deploy" in local.read_text()
+
+    def test_html_repair_keeps_a_literal_heading_inside_the_rule(self, tmp_path):
+        """A literal "### Deployment" line inside Recovery's open <pre> stays Recovery's
+        text: updating Deployment must not take Recovery's example with it."""
+        proj = _project(tmp_path)
+        local = proj.project_path / "CLAUDE.local.md"
+        legacy = "Keep the legacy procedure for comparison."
+        recovery = f"Old notes:\n\n<pre>\n### Deployment\n{legacy}"
+        self._write_parsed(
+            proj,
+            "",
+            [
+                {"section": "Recovery", "content": recovery, "estimated_tokens_saved": 50},
+                {
+                    "section": "Deployment",
+                    "content": "Example:\n\n<pre>\nmake deploy\n</pre>",
+                    "estimated_tokens_saved": 50,
+                },
+            ],
+        )
+        prior = _parse_prior_recommendations(local.read_text())
+        assert [r.section for r in prior] == ["Recovery", "Deployment"]
+
+        from headroom.learn.analyzer import _parse_llm_response
+
+        recs = _parse_llm_response(
+            {"context_file_rules": [{"section": "Deployment", "content": "- Use make ship"}]}
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        text = local.read_text()
+        assert legacy in text
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Deployment", "Recovery"]
+        assert legacy in prior[1].content
+        html = MarkdownIt("commonmark").render(text)
+        assert "<h3>Deployment</h3>" in html
+        assert "<h3>Recovery</h3>" in html
+
+    def test_a_saved_definition_only_rule_still_defines_its_link(self, tmp_path):
+        """The savings line is paragraph text; a definition below it must not join it."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Guides", "Read [guide] first."),
+                {
+                    "section": "Guides",
+                    "content": "[guide]: docs/guide.md",
+                    "estimated_tokens_saved": 40,
+                },
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/guide.md">guide</a>' in html
+        assert "[guide]:" not in html
+
+    def test_a_merge_does_not_redirect_another_sections_link(self, tmp_path):
+        """Merged savings reorder sections; the first definition of a label must not change."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                rule("Deployment", "Deploy using [runbook]\n\n[runbook]: docs/deploy.md", 100),
+                rule("Recovery", "Review [runbook] before restoring", 60),
+                rule("Recovery", "Verify replication\n\n[runbook]: docs/recovery.md", 60),
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert 'Deploy using <a href="docs/deploy.md">runbook</a>' in html
+
+    def test_an_escaped_comment_does_not_split_a_merged_heading(self, tmp_path):
+        """The writer escapes comment delimiters, so an open comment hides nothing."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [("Templates", "<!-- Add a note here"), ("Templates", "- Validate the template")],
+        )
+
+        assert content.count("### Templates\n") == 1
+        assert "<li>Validate the template</li>" in MarkdownIt("commonmark").render(content)
+
+    @pytest.mark.parametrize("saved", [0, 100])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("2. Restart the worker", "7. Verify the replication state"),
+            ("1. Stop the worker", "1. Start the worker"),
+            ("1. Stop the worker", "2. Start the worker"),
+            ("1) Stop the worker", "2) Start the worker"),
+            ("1. Stop the worker\nand drain it", "2. Start the worker"),  # lazy continuation
+            ("- Use uv", "- No network"),
+            ("- Use uv", "* No network"),
+            ("- Use uv\nfor everything", "- No network"),
+            ("- Use uv\n\n  in every repo", "  No network"),  # would join the item
+            ("```sh\nmake test", "1. Run smoke tests"),
+            ("Setup\n-----", "- Use uv"),
+            ("    make test", "    make lint"),  # indented code
+            ("| a |\n|---|\n| 1 |", "| b |\n|---|\n| 2 |"),
+            ("<!-- note", "- Use uv"),
+            ("<div>CI</div>", "3. Run smoke tests"),
+            ("See [the guide]", "[the guide]: docs/guide.md"),  # definitions are global
+            ("[the guide]: docs/guide.md", "See [the guide]"),
+            ("<pre>\nCI notes", "- Use uv"),  # kept apart
+        ],
+    )
+    def test_merged_bodies_render_as_under_two_headings(self, tmp_path, first, second, saved):
+        """Merging two rules under one heading renders each body as two headings did.
+
+        Two rules for one section used to be written under a heading each, in one
+        document, so a link reference definition reaches the other body either way.
+        """
+
+        def html(rules: list[dict], name: str) -> str:
+            (tmp_path / name).mkdir()
+            out = MarkdownIt("commonmark").render(
+                self._write_parsed(_project(tmp_path / name), "", rules)
+            )
+            # headings aside, only the empty separator block may differ: it shows nothing
+            for hidden in ("<h3>Recovery</h3>\n", "<h3>Recovery 2</h3>\n", "<div></div>\n"):
+                out = out.replace(hidden, "")
+            return out
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        merged = html([rule("Recovery", first, saved), rule("Recovery", second, 0)], "merged")
+        apart = html([rule("Recovery", first, saved), rule("Recovery 2", second, 0)], "apart")
+        # the second body adds no savings, so the merged savings line is the first one's
+        assert merged == apart
 
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
@@ -841,7 +1143,10 @@ class TestClaudeCodeWriter:
             body, closing = _markdown_body(random.Random(seed), saved > 0, unclosed=True)
             closed = f"{body}\n{closing}"
             assert _open_fence_at_end(body, saved > 0), (seed, body)
-            assert _close_open_fence(body, saved > 0) == closed, (seed, body)
+            assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed, (
+                seed,
+                body,
+            )
             assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
             if seed % 4:
                 continue
@@ -872,7 +1177,7 @@ class TestClaudeCodeWriter:
     ):
         """It sits outside the list, so the unindented command is inside it and gets closed."""
         closed = f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _close_open_fence(closed, saved > 0) == closed
         assert _open_fence_at_end(body, saved > 0)
         context_file = tmp_path / "CLAUDE.local.md"
@@ -934,7 +1239,7 @@ class TestClaudeCodeWriter:
         keeps one block.
         """
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -956,13 +1261,13 @@ class TestClaudeCodeWriter:
             ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 0, None),
             ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 0, None),
             ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 0, None),
-            # after the savings line a bare "-" is a setext underline and a bare "1." or "+"
-            # is paragraph text (an empty item cannot interrupt a paragraph): no list holds
-            # the fence, so it runs to the end and gets closed
-            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+            # right below the savings line a bare "-" would be a setext underline and a bare
+            # "1." or "+" paragraph text, so the writer leaves a blank line after it and the
+            # empty item still holds the fence
+            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 7, None),
             ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 7, None),
-            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 7, "   ```"),
-            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 7, None),
+            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 7, None),
         ],
     )
     def test_an_empty_list_item_gets_no_stray_fence(self, tmp_path, body, saved, closing):
@@ -973,7 +1278,7 @@ class TestClaudeCodeWriter:
         next recommendation into code.
         """
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
             _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
@@ -1003,7 +1308,7 @@ class TestClaudeCodeWriter:
     ):
         """An empty item cannot start with a blank line, so what follows is outside the list."""
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -1032,7 +1337,7 @@ class TestClaudeCodeWriter:
         self, tmp_path, body, closing, saved
     ):
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -1175,11 +1480,12 @@ class TestClaudeCodeWriter:
         context_file = tmp_path / "CLAUDE.local.md"
         for seed in range(200):
             body = _soup_body(random.Random(seed))
-            closed = _close_open_fence(body, saved > 0)
-            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            after = _after_paragraph(body, saved > 0)  # no blank line below the savings line
+            closed = _close_open_fence(body, after)
+            assert _close_open_fence(closed, after) == closed, (seed, body)
             assert closed == body or closed.startswith(f"{body}\n"), (seed, body)
             assert closed == body or closed.count("\n") == body.count("\n") + 1, (seed, body)
-            assert closed == body or _open_fence_at_end(body, saved > 0), (seed, body)
+            assert closed == body or _open_fence_at_end(body, after), (seed, body)
             recommendations = [
                 _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
                 _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
@@ -1662,8 +1968,9 @@ def test_migration_with_an_html_body_that_hides_a_fence_keeps_every_learning(tmp
     assert "Testing" not in claude_md.read_text(encoding="utf-8")
 
 
-def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
-    """The fence the <pre> held is closed inside its own body; the next heading stays out."""
+def test_html_repair_closes_the_block_inside_its_own_body(tmp_path):
+    """The open <pre> is closed at the end of its body; the fence it held stays text and
+    the next heading stays out."""
     context_file = tmp_path / "CLAUDE.local.md"
     recommendations = [
         _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test"),
@@ -1676,11 +1983,53 @@ def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
         assert text.count(_MARKER_START) == 1
         assert text.count(_MARKER_END) == 1
         assert _find_managed_block(text) == (0, len(text) - 1)
-        assert "### Output\n&lt;pre>\n```sh\nmake test\n```\n" in text
+        assert "### Output\n<pre>\n```sh\nmake test\n</pre>\n" in text
         headings = [t.content for t in md.parse(text) if t.type == "inline" and t.level == 1]
         assert "Testing" in headings
         prior = _parse_prior_recommendations(text)
         assert [r.section for r in prior] == ["Output", "Testing"]
+
+
+def test_html_repair_escapes_an_opener_an_html_reader_could_not_close(tmp_path):
+    """An unfinished attribute quote would swallow an appended </pre> and every later
+    rule in an HTML preview, so that opener is escaped instead."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output", '<pre class="sample\nSample output'),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert '### Output\n&lt;pre class="sample\nSample output\n' in text
+        assert "</pre>" not in text
+        assert [r.section for r in _parse_prior_recommendations(text)] == ["Output", "Testing"]
+
+
+def test_an_escaped_html_opener_keeps_literal_headings_in_its_rule(tmp_path):
+    """Escaping an opener that cannot be closed must not turn a literal "### " line it
+    held into a separate rule, or updating that heading deletes this rule's text."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    legacy = "Keep the legacy procedure for comparison."
+    _apply(
+        context_file,
+        [
+            _rec(
+                RecommendationTarget.CONTEXT_FILE,
+                "Recovery",
+                f'<pre class="sample\n### Deployment\n{legacy}',
+            ),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Deployment", "<pre>\nmake deploy\n</pre>"),
+        ],
+    )
+    for _ in range(2):
+        text = _apply(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Deployment", "- make ship")]
+        )
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Deployment", "Recovery"]
+        assert legacy in prior[1].content
+        assert "\\### Deployment" in prior[1].content
 
 
 def test_a_multiline_title_becomes_one_heading_line(tmp_path):
@@ -1716,8 +2065,8 @@ def test_titles_that_differ_only_in_inner_spaces_stay_separate(tmp_path):
 @pytest.mark.parametrize(
     "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
 )
-def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, command):
-    """A carried-forward "<" in code must stay literal: "&lt;" is not unescaped in code."""
+def test_html_repair_leaves_carried_commands_alone(tmp_path, command):
+    """A carried-forward "<" in code must stay literal: the repair touches no other rule."""
     context_file = tmp_path / "CLAUDE.local.md"
     _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Commands", command)])
     output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\nSample output")
@@ -1725,8 +2074,8 @@ def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, comm
     for _ in range(3):
         text = _apply(context_file, [output])
         assert f"### Commands\n{command}\n" in text
-        assert text.count("&lt;") == 1
-        assert "### Output\n&lt;pre>\nSample output\n" in text
+        assert "&lt;" not in text
+        assert "### Output\n<pre>\nSample output\n</pre>\n" in text
         assert text.count(_MARKER_START) == 1
         assert _find_managed_block(text) == (0, len(text) - 1)
 
