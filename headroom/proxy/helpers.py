@@ -206,6 +206,8 @@ def capture_codex_wire_debug(
 
     if not codex_wire_debug_enabled():
         return None
+    if not _paths.persistence_allowed("Codex wire debug captures"):
+        return None
 
     try:
         out_dir = _codex_wire_debug_dir()
