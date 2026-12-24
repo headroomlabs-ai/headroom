@@ -3931,7 +3931,15 @@ _CLIENT_SIDE_SEARCH_FLOOR = frozenset({"toolsearch"})
 # Claude Code's ``Workflow`` is only exempt on the Anthropic path; OpenAI
 # Responses does not expose Claude Code's client-side ToolSearch registry.
 _ANTHROPIC_TOOL_SEARCH_FLOOR = frozenset({"toolsearch", "workflow"})
-_ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES = frozenset({"workflow"})
+_ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES = frozenset(
+    {
+        "askuserquestion",
+        "exitplanmode",
+        "sendmessage",
+        "taskstop",
+        "workflow",
+    }
+)
 
 # Core coding tools kept non-deferred so routine edit/read/run loops never pay a
 # search round-trip. Everything else (Slack/Linear/Sentry/Notion/Snowflake/…) is
@@ -3941,23 +3949,19 @@ _TOOL_SEARCH_CORE_TOOLS = frozenset(
     {
         "agent",
         "apply_patch",
-        "askuserquestion",
         "bash",
         "bash_background",
         "bash_background_kill",
         "bash_background_output",
         "bash_background_wait",
         "edit",
-        "exitplanmode",
         "glob",
         "grep",
         "multiedit",
         "question",
         "read",
-        "sendmessage",
         "skill",
         "task",
-        "taskstop",
         "todoread",
         "todowrite",
         # A client's own tool-search/schema-fetch tool (Claude Code's ``ToolSearch``).

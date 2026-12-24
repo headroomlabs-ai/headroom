@@ -441,6 +441,33 @@ def test_openai_responses_defers_workflow_under_override(
     assert by_name["custom_tool_0"].get("defer_loading") is True
 
 
+def test_openai_responses_defers_anthropic_interactive_tools_under_default_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.proxy.helpers import inject_tool_search_deferral_openai
+
+    monkeypatch.delenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", raising=False)
+    monkeypatch.delenv("HEADROOM_TOOL_SEARCH_CORE", raising=False)
+    tools = [
+        {"type": "function", "name": "AskUserQuestion", "parameters": {}},
+        {"type": "function", "name": "SendMessage", "parameters": {}},
+        {"type": "function", "name": "TaskStop", "parameters": {}},
+        {"type": "function", "name": "ExitPlanMode", "parameters": {}},
+        {"type": "function", "name": "Bash", "parameters": {}},
+        *[
+            {"type": "function", "name": f"custom_tool_{i}", "parameters": {}}
+            for i in range(7)
+        ],
+    ]
+    out = inject_tool_search_deferral_openai(tools, model="gpt-5.4")
+    by_name = {t.get("name"): t for t in out if isinstance(t, dict) and "name" in t}
+
+    assert any(t.get("type") == "tool_search" for t in out if isinstance(t, dict))
+    assert by_name["Bash"].get("defer_loading") is None
+    for name in ("AskUserQuestion", "SendMessage", "TaskStop", "ExitPlanMode", "custom_tool_0"):
+        assert by_name[name].get("defer_loading") is True
+
+
 def test_renamed_subagent_tool_stays_resident_issue_4992() -> None:
     # The subagent tool the default set keeps resident as ``task`` is now named
     # ``Agent``; deferring it costs a search round trip on every delegation.
