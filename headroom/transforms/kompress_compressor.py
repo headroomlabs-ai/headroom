@@ -41,6 +41,7 @@ from ..onnx_runtime import (
     hf_entry_known_absent,
     hf_from_pretrained_local_first,
     hf_hub_download_local_first,
+    shrink_cpu_arena_after_each_run,
     trim_process_heap,
 )
 from ..tokenizer import Tokenizer
@@ -1218,6 +1219,7 @@ def _create_onnx_session(
                 )
             with _timed_stage(stage_ms, "smoke_run"):
                 _smoke_run(session)
+            shrink_cpu_arena_after_each_run(session)
             return session
         except Exception as exc:
             last_err = exc

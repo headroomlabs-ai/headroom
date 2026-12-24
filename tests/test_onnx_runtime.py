@@ -1,13 +1,18 @@
+import base64
 import os
 import sys
 
+import pytest
+
 from headroom.onnx_runtime import (
     ONNX_ALLOW_SPINNING_ENV,
+    ONNX_ARENA_SHRINK_ENV,
     ONNX_CPU_ARENA_ENV,
     cpu_arena_enabled,
     create_cpu_session_options,
     hf_entry_known_absent,
     onnx_thread_spinning_enabled,
+    shrink_cpu_arena_after_each_run,
 )
 
 
@@ -215,3 +220,104 @@ def test_hf_entry_known_absent_false_when_repo_not_cached_at_all(tmp_path, monke
     monkeypatch.delenv("HEADROOM_HF_PIN", raising=False)
 
     assert hf_entry_known_absent("nobody/nothing", "merged.pt") is False
+
+
+# An opset-13 Identity model, x -> y, float[1].
+_IDENTITY_ONNX = base64.b64decode(
+    "CAg6NwoQCgF4EgF5IghJZGVudGl0eRIBZ1oPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCBAoAEA0="
+)
+
+
+def _recording_session(ort, *, arena):
+    """A real session whose ``run`` records the arena-shrink entry it is given."""
+    options = ort.SessionOptions()
+    options.enable_cpu_mem_arena = arena
+    session = ort.InferenceSession(_IDENTITY_ONNX, options, providers=["CPUExecutionProvider"])
+    seen = []
+    real_run = session.run
+
+    def run(names, feed, run_options=None):
+        try:
+            entry = run_options and run_options.get_run_config_entry(
+                "memory.enable_memory_arena_shrinkage"
+            )
+        except RuntimeError:  # a RunOptions without the key
+            entry = ""
+        seen.append(entry)
+        return real_run(names, feed, run_options)
+
+    session.run = run
+    return session, seen
+
+
+@pytest.mark.parametrize(
+    ("platform", "large_cache", "override", "shrinks"),
+    [
+        ("win32", None, None, True),
+        ("darwin", "0", None, True),
+        ("darwin", None, None, False),
+        ("linux", "0", None, False),
+        ("win32", None, "0", False),
+        ("linux", None, "1", True),
+    ],
+)
+def test_shrink_cpu_arena_after_each_run_platforms(
+    monkeypatch, platform, large_cache, override, shrinks
+):
+    ort = pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    monkeypatch.setattr(sys, "platform", platform)
+    if override is None:
+        monkeypatch.delenv(ONNX_ARENA_SHRINK_ENV, raising=False)
+    else:
+        monkeypatch.setenv(ONNX_ARENA_SHRINK_ENV, override)
+    if large_cache is None:
+        monkeypatch.delenv("MallocLargeCache", raising=False)
+    else:
+        monkeypatch.setenv("MallocLargeCache", large_cache)
+    session, seen = _recording_session(ort, arena=True)
+    shrink_cpu_arena_after_each_run(session)
+    feed = {"x": np.array([2.0], dtype=np.float32)}
+
+    assert session.run(None, feed)[0][0] == 2.0
+    assert session.run(None, feed, ort.RunOptions())[0][0] == 2.0  # the caller's options win
+    assert seen == (["cpu:0", ""] if shrinks else [None, ""])
+
+
+def test_shrink_cpu_arena_after_each_run_skips_an_arena_off_session(monkeypatch):
+    # ORT fails every run of an arena-off session that asks to shrink the arena.
+    ort = pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv(ONNX_ARENA_SHRINK_ENV, raising=False)
+    session, seen = _recording_session(ort, arena=False)
+    shrink_cpu_arena_after_each_run(session)
+
+    assert session.run(None, {"x": np.array([2.0], dtype=np.float32)})[0][0] == 2.0
+    assert seen == [None]
+
+
+def test_shrink_cpu_arena_after_each_run_does_not_keep_a_dropped_session_alive(monkeypatch):
+    # With cyclic GC off, a session must die when its last owner drops it.
+    import gc
+    import weakref
+
+    ort = pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv(ONNX_ARENA_SHRINK_ENV, raising=False)
+    options = ort.SessionOptions()
+    session = ort.InferenceSession(_IDENTITY_ONNX, options, providers=["CPUExecutionProvider"])
+    shrink_cpu_arena_after_each_run(session)
+    assert "run" in vars(session)  # the wrapper is installed
+    assert session.run(None, {"x": np.array([2.0], dtype=np.float32)})[0][0] == 2.0
+    ref = weakref.ref(session)
+    gc.disable()
+    try:
+        del session
+        assert ref() is None
+    finally:
+        gc.enable()
