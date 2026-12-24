@@ -30,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -37,7 +38,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Mapping, MutableMapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -2137,6 +2138,108 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     marker in the project-local settings.local.json. Returns True if anything
     was removed. Unrelated hooks and user-authored entries are left untouched.
     """
+    return _remove_marked_hooks(
+        settings_path, lambda command: _WRAP_SELFHEAL_HOOK_MARKER in command
+    )
+
+
+def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
+    """Remove the hooks ``headroom init codex`` added to Codex's hooks.json.
+
+    Matches only init's own ``init hook ensure ... --marker headroom-init-codex``
+    command under the events init installs, so user-authored hooks survive even
+    when their command mentions the marker. The file is deleted when nothing
+    else is left in it. Returns True if anything was removed.
+    """
+    return _remove_marked_hooks(
+        hooks_path, _is_codex_init_hook_command, events=("SessionStart", "PreToolUse")
+    )
+
+
+def _is_codex_init_hook_command(command: str) -> bool:
+    """True for the hook command ``headroom init codex`` writes.
+
+    The whole command must be that invocation: a Headroom launcher followed by
+    exactly init's arguments. A user command that quotes, prints or chains it
+    does not match.
+    """
+    from headroom.cli.init import _CODEX_HOOK_MARKER
+
+    # init quotes with shlex.join on POSIX and list2cmdline on Windows, where
+    # backslashes and apostrophes are ordinary characters.
+    splits = [[quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]]
+    try:
+        splits.append(shlex.split(command))
+    except ValueError:
+        pass  # unbalanced quotes: not a POSIX command line
+    for words in splits:
+        if not words:
+            continue
+        program = re.split(r"[\\/]", words[0])[-1].lower()
+        args = words[1:]
+        if not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
+            # Real interpreter names only (version, GUI `w`, free-threaded `t`,
+            # debug `d`/`_d`), so a user's own `python_audit` wrapper does not
+            # match. An interpreter with any other name must be the one running.
+            if not re.fullmatch(
+                r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program
+            ) and words[0].replace("\\", "/") != sys.executable.replace("\\", "/"):
+                continue
+            if args[:1] == ["-P"]:
+                args = args[1:]
+            if args[:2] != ["-m", "headroom.cli"]:
+                continue
+            args = args[2:]
+        if args[:3] != ["init", "hook", "ensure"]:
+            continue
+        args = args[3:]
+        if args[:1] == ["--profile"]:
+            args = args[2:]
+        if args == ["--marker", _CODEX_HOOK_MARKER]:
+            return True
+    return False
+
+
+def _hooks_file_has_hooks(hooks_path: Path) -> bool:
+    """True when a Claude/Codex-style hooks JSON file still defines any hook."""
+    if not hooks_path.exists():
+        return False
+    try:
+        payload = json.loads(_read_text(hooks_path))
+    except (OSError, json.JSONDecodeError):
+        # Unreadable: assume the user still relies on it.
+        return True
+    if not isinstance(payload, dict):
+        return True
+    hooks = payload.get("hooks")
+    return isinstance(hooks, dict) and any(hooks.values())
+
+
+def _codex_config_defines_hooks(content: str) -> bool:
+    """True when a Codex config.toml defines hooks of its own (``[[hooks.Stop]]``)."""
+    try:
+        hooks = loads_codex_config(content).get("hooks")
+    except ValueError:
+        # Unreadable: assume the user still relies on it.
+        return True
+    # Event names map to arrays; other keys, such as `hooks.state`, are not hooks.
+    return isinstance(hooks, dict) and any(
+        isinstance(entries, list) and entries for entries in hooks.values()
+    )
+
+
+def _remove_marked_hooks(
+    settings_path: Path,
+    is_managed: Callable[[str], bool],
+    *,
+    events: Collection[str] | None = None,
+) -> bool:
+    """Drop hook commands ``is_managed`` accepts from a hooks JSON file.
+
+    Only ``events`` are searched when given. Entries, events and the file itself
+    are removed once removing a command leaves them empty. Returns True if anything was
+    removed.
+    """
     if not settings_path.exists():
         return False
     try:
@@ -2150,7 +2253,7 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
         return False
     changed = False
     for event, entries in list(hooks.items()):
-        if not isinstance(entries, list):
+        if not isinstance(entries, list) or (events is not None and event not in events):
             continue
         retained: list[Any] = []
         for entry in entries:
@@ -2158,10 +2261,7 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
                 kept = [
                     item
                     for item in entry["hooks"]
-                    if not (
-                        isinstance(item, dict)
-                        and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
-                    )
+                    if not (isinstance(item, dict) and is_managed(str(item.get("command", ""))))
                 ]
                 if len(kept) != len(entry["hooks"]):
                     changed = True
@@ -2171,9 +2271,8 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
             retained.append(entry)
         if retained:
             hooks[event] = retained
-        else:
+        elif entries:
             del hooks[event]
-            changed = True
     if not changed:
         return False
     if hooks:
@@ -4045,9 +4144,13 @@ def _inject_codex_provider_config(port: int) -> str | None:
     return custom_upstream_base_url
 
 
-def _restore_codex_provider_config() -> tuple[str, Path]:
+def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[str, Path]:
     """Undo ``_inject_codex_provider_config`` (and ``headroom init codex``
-    routing) for the active Codex config file.
+    routing and its ``[features].hooks`` flag) for the active Codex config file.
+
+    ``keep_feature_flag`` keeps init's hooks flag, for when hooks other than
+    Headroom's are still configured. It is also kept when the config itself
+    defines hooks.
 
     Returns a tuple of ``(status, config_file)`` where status is one of:
 
@@ -4060,10 +4163,34 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     * ``"noop"``     — nothing to undo; no Headroom marker and no backup.
     """
     from headroom.cli.init import (
+        _CODEX_FEATURE_MARKER_START,
         _CODEX_PROVIDER_MARKER_START,
         _codex_init_provider_snapshot,
+        _drop_empty_codex_features_table,
         _strip_codex_init_block,
+        _strip_codex_init_feature_block,
     )
+
+    def _has_feature_block(text: str) -> bool:
+        """True when ``text`` carries init's hooks flag and nothing still needs it."""
+        return (
+            not keep_feature_flag
+            and _CODEX_FEATURE_MARKER_START in text
+            and not _codex_config_defines_hooks(text)
+        )
+
+    def _strip_init(text: str, *, restore_provider: bool = True) -> str:
+        # The routing strippers treat any root loopback `/v1` URL as Headroom's,
+        # so they only run when init's provider block shows init routed this
+        # file. A features block left by an older unwrap goes on its own, and
+        # a user's own local `openai_base_url` survives.
+        if _CODEX_PROVIDER_MARKER_START in text:
+            return _strip_codex_init_block(
+                text,
+                restore_provider=restore_provider,
+                keep_feature_flag=not _has_feature_block(text),
+            )
+        return _strip_codex_init_feature_block(text) if _has_feature_block(text) else text
 
     config_file, backup_file = _codex_config_paths()
     helper_auth_path = config_file.parent / "auth.json"
@@ -4085,8 +4212,8 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
         snapshot = _read_text(backup_file)
-        if _CODEX_PROVIDER_MARKER_START in snapshot:
-            cleaned = _strip_codex_init_block(snapshot)
+        if _CODEX_PROVIDER_MARKER_START in snapshot or _has_feature_block(snapshot):
+            cleaned = _strip_init(snapshot)
             if not cleaned.strip():
                 config_file.unlink(missing_ok=True)
                 backup_file.unlink()
@@ -4106,8 +4233,9 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
         original = _read_text(config_file)
-        has_init_block = _CODEX_PROVIDER_MARKER_START in original
-        if has_init_block or _codex_config_has_headroom_markers(original):
+        has_provider_block = _CODEX_PROVIDER_MARKER_START in original
+        has_wrap_markers = _codex_config_has_headroom_markers(original)
+        if has_provider_block or has_wrap_markers or _has_feature_block(original):
             helper_was_referenced = codex_auth_helper_is_referenced(
                 original, str(helper_path.resolve())
             )
@@ -4124,17 +4252,23 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
             )
             # `headroom init codex` writes its own routing block, and nothing else
             # removes it (#3749). Strip it first so its markers go with its keys.
-            provider_snapshot = _codex_init_provider_snapshot(original) if has_init_block else None
-            content = (
-                _strip_codex_init_block(original, restore_provider=False)
-                if has_init_block
-                else original
+            provider_snapshot = (
+                _codex_init_provider_snapshot(original) if has_provider_block else None
             )
-            cleaned = _strip_codex_headroom_blocks(
-                content,
-                remove_mcp=True,
-                remove_named_mcp=remove_named_mcp,
+            content = _strip_init(original, restore_provider=False)
+            cleaned = (
+                _strip_codex_headroom_blocks(
+                    content,
+                    remove_mcp=True,
+                    remove_named_mcp=remove_named_mcp,
+                )
+                if has_provider_block or has_wrap_markers
+                else content
             )
+            if _has_feature_block(original):
+                # init's MCP block can follow the [features] header it added,
+                # hiding that the header is empty until the block is gone.
+                cleaned = _drop_empty_codex_features_table(cleaned)
             if provider_snapshot is not None:
                 cleaned = cleaned.rstrip() + "\n\n" + provider_snapshot
             if not cleaned.strip():
@@ -9748,18 +9882,34 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     click.echo("  ╚═══════════════════════════════════════════════╝")
     click.echo()
 
+    from headroom.cli.init import _codex_hooks_path
+
+    # `headroom init codex` also adds hooks that start the proxy on every Codex
+    # session. Remove them first: whether other hooks remain decides if init's
+    # `[features].hooks` flag can go with the routing.
+    hooks_file = _codex_hooks_path(True)
     try:
-        status, config_file = _restore_codex_provider_config()
+        hooks_removed = _remove_codex_managed_hooks(hooks_file)
+    except OSError as e:
+        # Still undo the routing; the flag stays while these hooks remain.
+        hooks_removed = False
+        click.echo(f"  Warning: could not remove Headroom init hooks from {hooks_file}: {e}")
+    try:
+        status, config_file = _restore_codex_provider_config(
+            keep_feature_flag=_hooks_file_has_hooks(hooks_file)
+        )
     except Exception as e:  # pragma: no cover - filesystem-level errors
         raise click.ClickException(f"could not unwrap Codex config: {e}") from e
 
+    if hooks_removed:
+        click.echo(f"  Removed Headroom init hooks from {hooks_file}.")
     if status == "restored":
         click.echo(f"  Restored prior {config_file} from pre-wrap backup.")
     elif status == "cleaned":
         click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
     elif status == "removed":
         click.echo(f"  Removed {config_file} (contained only Headroom-written config).")
-    else:
+    elif not hooks_removed:
         if not os.environ.get("CODEX_HOME"):
             click.echo(
                 "  Warning: found no Headroom wrap markers in the default Codex config. "

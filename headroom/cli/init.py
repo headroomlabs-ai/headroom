@@ -62,6 +62,7 @@ from headroom.providers.codex.config_toml import (
     loads_codex_config,
     root_assignment_lines,
     split_toml_lines,
+    top_level_lines,
 )
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
@@ -363,11 +364,84 @@ def _codex_init_provider_snapshot(content: str) -> str | None:
     return snapshot
 
 
-def _strip_codex_init_block(content: str, *, restore_provider: bool = True) -> str:
-    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string."""
+def _drop_empty_codex_features_table(content: str) -> str:
+    """Drop a ``[features]`` header with nothing under it.
+
+    init adds a bare header when the user had none, so it must go once init's
+    block was its only content. A header followed by comments is kept, and so is
+    the same text inside a multi-line string.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = [(index, line) for index, line in top_level_lines(content) if line.strip()]
+    # Only blank lines can sit between a header and the next top-level line.
+    following = [*top_level[1:], (len(lines), "[")]
+    for (start, line), (end, next_line) in reversed(list(zip(top_level, following))):
+        if line.rstrip() == "[features]" and next_line.startswith("["):
+            del lines[start:end]
+    return "".join(lines)
+
+
+_CODEX_INIT_FEATURE_FLAG_RE = re.compile(
+    r"^[ \t]*(?:features\.)?(?:codex_)?hooks[ \t]*=[ \t]*true[ \t]*(?:#.*)?$"
+)
+
+
+def _strip_codex_init_feature_block(content: str) -> str:
+    """Remove init's ``[features].hooks`` block, and the header if it was all init added.
+
+    Touches nothing else, so a config that only carries this block keeps the
+    user's own routing keys. Codex's TOML writer keeps a trailing comment at the
+    end of the file, so settings it adds later can sit between the markers: only
+    the marker lines and init's own flag are removed.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = dict(top_level_lines(content))
+    start = next(
+        (i for i, line in top_level.items() if line.strip() == _CODEX_FEATURE_MARKER_START), None
+    )
+    if start is None:
+        return content
+    end = next(
+        (
+            i
+            for i, line in top_level.items()
+            if i > start and line.strip() == _CODEX_FEATURE_MARKER_END
+        ),
+        None,
+    )
+    if end is None:
+        return content
+    kept: list[str] = []
+    in_later_table = False
+    for index in range(start + 1, end):
+        line = lines[index]
+        if index in top_level and not in_later_table:
+            in_later_table = line.lstrip(" \t").startswith("[")
+            if _CODEX_INIT_FEATURE_FLAG_RE.match(line.rstrip()):
+                continue
+        kept.append(line)
+    parts = (
+        "".join(lines[:start]).rstrip(),
+        "".join(kept).strip(),
+        "".join(lines[end + 1 :]).strip(),
+    )
+    return _drop_empty_codex_features_table("\n\n".join(part for part in parts if part) + "\n")
+
+
+def _strip_codex_init_block(
+    content: str, *, restore_provider: bool = True, keep_feature_flag: bool = False
+) -> str:
+    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string.
+
+    ``keep_feature_flag`` leaves init's ``[features].hooks`` block in place, for
+    when hooks other than Headroom's still rely on it.
+    """
     import re
 
     provider_snapshot = _codex_init_provider_snapshot(content)
+
+    if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
+        content = _strip_codex_init_feature_block(content)
 
     # Remove any provider marker → end marker span, possibly repeated.
     while _CODEX_PROVIDER_MARKER_START in content and _CODEX_PROVIDER_MARKER_END in content:

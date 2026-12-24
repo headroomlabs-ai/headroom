@@ -997,9 +997,10 @@ headroom init -g codex  # ~/.codex/config.toml, for every project
 That routing is persistent: it applies to every Codex session in that scope
 until you remove it. `headroom unwrap codex` removes the `-g` routing; for a
 project, delete the `# --- Headroom init provider ---` block from
-`.codex/config.toml`. Unwrap removes only the routing: the Headroom
-`SessionStart` hook that `init` adds to Codex's `hooks.json` stays, and still
-starts a proxy when a Codex session begins until you delete it. On Windows,
+`.codex/config.toml`. Unwrap also removes the hooks that `init` adds to
+Codex's `hooks.json`, and the `[features].hooks` flag that enables them unless
+you have hooks of your own. For a project, delete the Headroom entries from
+`.codex/hooks.json` by hand too. On Windows,
 nothing starts the proxy for this routing, so Codex cannot connect while the
 proxy is down; use `headroom install apply` if you need a supervised proxy.
 
