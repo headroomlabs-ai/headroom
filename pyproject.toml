@@ -62,12 +62,16 @@ dependencies = [
     "tiktoken>=0.5.0",            # Tokenizer for all compressors
     "pydantic>=2.0.0",            # Config and data models
     # Model registry, pricing and non-core providers; all lazily imported and
-    # ImportError-guarded. 1.96.2 is the first litellm with prebuilt wheels for
-    # Python 3.11-3.14 on Linux, macOS and Windows: older releases either reject
-    # Python 3.14 (GH #956) or fall back to a Rust source build.
-    "litellm>=1.96.2,<2.0",
+    # ImportError-guarded. 1.114.2 includes the December 2026 LiteLLM proxy
+    # security fixes (GHSA-6g5v-v6mm-qqfv and related advisories, fixed in
+    # 1.114.1); Headroom never runs the LiteLLM proxy, but the code ships in
+    # every install and dependency scanners flag older versions.
+    "litellm>=1.114.2,<2.0",
     "click>=8.5.0",               # CLI framework; PYSEC-2026-2132 fix (command injection in click.edit())
     "rich>=13.0.0",               # Rich terminal output
+    # CommonMark block parser for `headroom learn` managed-block boundaries. Already
+    # installed through rich, whose own floor is the same (rich 15 metadata).
+    "markdown-it-py>=2.2.0",
     # >=1.45.2: CVE-2026-114603 tracestate parsing; CVE-2026-126360 traceparent ReDoS.
     # <1.46: 1.46.0 (2026-12-04) changed get_logger(), and fastapi 0.165.1's own
     # telemetry still calls it the old way, so the proxy answered every request,
@@ -95,11 +99,9 @@ dependencies = [
     # own hf-xet requirement, so it never installs where hf-xet would not.
     "hf-xet>=1.6.0; platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'",
     # Not imported directly: litellm, huggingface-hub and torch use it.
-    # CVE-2026-112907/112913/112940 are fixed in 4.2.1, but litellm 1.106 caps
-    # filelock <4, so without this floor pip picks that litellm and 3.32.7;
-    # with it pip takes litellm 1.103.7 (uv.lock has 1.101.0). Declared here so
-    # the floor reaches pip installs.
-    "filelock>=4.2.1",
+    # CVE-2026-112907/112913/112940 are fixed in 4.2.1. Declared here so the
+    # floor reaches pip installs.
+    "filelock>=4.3.0",
 ]
 
 [project.optional-dependencies]
@@ -107,9 +109,6 @@ dependencies = [
 proxy = [
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0,<1.0",
-    # LiteLLM provider backends (e.g. openrouter) expect orjson at runtime but
-    # litellm only declares it under its own [proxy] extra (GH #2056).
-    "orjson>=3.9.14; platform_python_implementation != 'PyPy'",
     "httpx[http2]>=0.24.0",
     "openai>=2.14.0",             # OpenAI API format support
     # SDK 2 constructor-callback API (GH #2658). 2.2.0 fixes CVE-2026-59951
@@ -354,7 +353,7 @@ dev = [
     "pre-commit>=3.0.0",
     "openai>=1.0.0",
     "anthropic>=0.18.0",
-    "litellm>=1.96.2,<2.0",       # see core deps note
+    "litellm>=1.114.2,<2.0",      # see core deps note
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0,<1.0",
     # socks: test_upstream_guard proves a guarded upstream is refused on EVERY
@@ -472,9 +471,9 @@ constraint-dependencies = [
     "transformers>=5.5.0",
     # GHSA-xmj3-9gf7-h52w — Windows wheel namespace path traversal.
     "setuptools>=84.1.0",
-    # CVE-2026-112940/112913/112907. The patched series requires Python 3.11;
+    # CVE-2026-112940/112913/112907 (4.2.1), CVE-2026-144349/144350/144351 (4.3.0). The patched series requires Python 3.11;
     # Python 3.10 retains the legacy locked version; it is not remediated by this marker.
-    "filelock>=4.2.1; python_version >= '3.11'",
+    "filelock>=4.3.0; python_version >= '3.11'",
     # PYSEC-2026-3545/3546/3547 — transitive HTTP/WebSocket parser fixes;
     # CVE-2026-111063/111064, GHSA-2g87-pp6c-29x5; fix at 3.14.4
     "aiohttp>=3.14.4",

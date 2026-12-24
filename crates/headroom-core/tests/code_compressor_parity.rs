@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use headroom_core::transforms::code_compressor::{
-    CodeAwareCompressor, CodeCompressorConfig, DocstringMode,
+    expected_parity_output, CodeAwareCompressor, CodeCompressorConfig, DocstringMode,
 };
 use serde_json::Value;
 
@@ -98,13 +98,16 @@ fn code_compressor_matches_python_fixtures_byte_for_byte() {
         .collect();
     paths.sort();
 
+    // The process-wide syntax breaker would make results depend on fixture
+    // order; the recorder runs with it off too.
+    std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
     let mut checked = 0usize;
     let mut nontrivial = 0usize;
     for path in &paths {
         let fx: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let content = fx["input"].as_str().expect("fixture.input string");
-        let expected = &fx["output"];
+        let expected = &expected_parity_output(&fx["output"]);
 
         let cfg = config_from_fixture(&fx["config"]);
         let result = CodeAwareCompressor::new(cfg).compress(content);

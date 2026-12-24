@@ -33,6 +33,7 @@ Implementation notes:
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -113,16 +114,79 @@ def set_process_stateless(value: bool) -> None:
     _PROCESS_STATELESS = bool(value)
 
 
+# Ordered from most to least retained; the strictest level is last.
+STATE_LEVELS = ("full", "no_content", "none")
+
+
+def state_level() -> str:
+    """How much customer content the process may keep: ``HEADROOM_STATE``.
+
+    ``full`` (default) keeps session and cache memory between requests.
+    ``no_content`` keeps content only in short-lived process memory (session
+    trackers, compression caches, CCR): never on disk, in shared stores or in
+    logs, and implies stateless.
+    ``none`` keeps no prompt, compressed text or response beyond the request
+    that carried it, and implies stateless (no workspace writes).
+    """
+
+    from headroom.exceptions import ConfigurationError
+
+    level = _env("HEADROOM_STATE").lower() or "full"
+    if level not in STATE_LEVELS:
+        raise ConfigurationError(
+            f"HEADROOM_STATE={level!r} is not a state level; use one of {', '.join(STATE_LEVELS)}."
+        )
+    return level
+
+
+def retains_content() -> bool:
+    """Whether customer content may outlive the request that carried it.
+
+    Every in-memory or shared store that keeps prompt text, compressed text or
+    responses across requests in process memory consults this; ``False`` only in
+    ``HEADROOM_STATE=none``. Disk is governed by :func:`process_is_stateless`.
+    """
+
+    # Never raises on the hot path: an unknown value keeps nothing, so a typo
+    # fails closed. ``state_level()`` reports bad values at startup.
+    return _env("HEADROOM_STATE").lower() in ("", "full", "no_content")
+
+
+def logs_content() -> bool:
+    """Whether upstream text (error bodies) may appear in logs.
+
+    Only at ``HEADROOM_STATE=full``; an unknown value fails closed.
+    """
+
+    return _env("HEADROOM_STATE").lower() in ("", "full")
+
+
 def process_is_stateless() -> bool:
     """True when the process must not write to the workspace.
 
-    True if ``set_process_stateless(True)`` was called OR the ``HEADROOM_STATELESS``
-    environment variable is set, so non-proxy entrypoints honor it too.
+    True if ``set_process_stateless(True)`` was called, the ``HEADROOM_STATELESS``
+    environment variable is set, or ``HEADROOM_STATE`` is anything but ``full``,
+    so non-proxy entrypoints honor it too.
     """
 
-    if _PROCESS_STATELESS:
+    return _PROCESS_STATELESS or environ_is_stateless(os.environ)
+
+
+def environ_is_stateless(environ: Mapping[str, str]) -> bool:
+    """Whether *environ* turns stateless mode on: ``HEADROOM_STATELESS``, or any
+    ``HEADROOM_STATE`` but ``full``. Lets a preset check judge settings before
+    they are exported, as startup will."""
+    if environ.get("HEADROOM_STATE", "").strip().lower() not in ("", "full"):
         return True
-    return _env("HEADROOM_STATELESS").lower() in ("1", "true", "yes", "on")
+    return stateless_env_enabled(environ.get("HEADROOM_STATELESS"))
+
+
+def stateless_env_enabled(value: str | None) -> bool:
+    """Whether a ``HEADROOM_STATELESS`` value turns stateless mode on.
+
+    The one parser for that variable, so the CLI, presets and persisters agree.
+    """
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 # Purposes for which a "skipped because stateless" notice has already been

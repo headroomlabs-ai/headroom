@@ -30,7 +30,7 @@ Separately, an **anonymous usage beacon is on by default** (opt-out). Once a ses
 
 **Why it exists.** Compression quality is the product. The beacon tells us when a release changes it — a ratio that regresses, a content type that starts getting skipped, a provider path that begins failing — across real workloads rather than only our own test corpus. That is the whole purpose; there is no other use.
 
-**What it sends.** Counters and identifiers, never free text. The collector applies an allowlist server-side and drops everything else before storage ([`deploy/beacon/worker.js`](https://github.com/headroomlabs-ai/headroom/blob/main/deploy/beacon/worker.js)): token totals, compression ratios and rates, skip reasons, source and provider names, model ids, failure counts and status codes, and a routing summary. Alongside those, seven resource attributes: service name and version, install id, install mode, stack, OS type and CPU architecture. A typical event is about 2KB.
+**What it sends.** Counters and identifiers, never free text. The collector applies an allowlist server-side and drops everything else before storage ([`deploy/beacon/worker.js`](https://github.com/headroomlabs-ai/headroom/blob/main/deploy/beacon/worker.js)): token totals, compression ratios and rates, skip reasons, source and provider names, model ids, failure counts and status codes, a routing summary, how many requests each coding agent made with a login or with an API key (the kind only, never the credential), and whether Claude Code says it was started interactively, headless or by a scheduled task (two short labels, nothing else from the prompt). Alongside those, seven resource attributes: service name and version, install id, install mode, stack, OS type and CPU architecture. A typical event is about 2KB.
 
 **What it never sends.** Your prompts, your completions, your code, file paths, file contents, environment variables, or anything else derived from request or response bodies. None of these are on the allowlist, so even if a future client sent one the collector would discard it.
 
@@ -136,6 +136,7 @@ HEADROOM_SAVINGS_PROFILE=agent-90 headroom proxy --port 8787
 | `--memory` | `false` | Enable persistent user memory and provider-appropriate memory tools. In `--mode cache`, automatic context injection is skipped only for Anthropic `/v1/messages` to preserve prefix stability; OpenAI chat/responses and Gemini append memory to the live-zone tail. Use `--mode token` for automatic memory context on the Anthropic path. |
 | `--memory-db-path` | `{cwd}/.headroom/memory.db` | Override the memory SQLite path |
 | `--no-memory-tools` | `false` | Disable automatic memory tool injection |
+| `--memory-tool-receipts` | `text` | Record proxy-run memory calls in the client stream (`text` or `off`). The calls are hidden from the client (GH #2195), so without a receipt a later turn cannot tell a save ran and saves again (GH #4888). |
 | `--no-memory-context` | `false` | Disable automatic memory context injection |
 | `--memory-top-k` | `10` | Number of memories to inject as context |
 | `--learn` | `false` | Enable live traffic learning; implies `--memory` |
@@ -352,6 +353,8 @@ Kompress is the ModernBERT/ONNX compressor that ContentRouter falls back to for 
 | `HEADROOM_KOMPRESS_ENDPOINT` | none | Offload ML compression to a remote `/compress` endpoint (e.g. a Modal deployment) instead of running the model locally. |
 | `HEADROOM_KOMPRESS_ENDPOINT_TOKEN` | none | Bearer token for the remote endpoint. |
 | `HEADROOM_KOMPRESS_BACKEND` | `auto` | Compute backend: `auto`, `onnx_cpu`, `onnx_coreml`, `pytorch`, `pytorch_mps`. |
+| `HEADROOM_LITE` | `0` | Kompress-lite: drop known noise lines from tool output (pytest headers and passing progress, pip/npm/cargo/apt chatter, git hints, warnings from installed packages) using the rule files in `headroom/lite/rules/`. Deterministic, so stateless setups get the same bytes every turn. Never touches file reads, never runs in lossless mode, never drops a line naming an error. |
+| `HEADROOM_LITE_RULES` | none | Extra rule files or directories (separated by `:`, `;` on Windows), applied after the built-in ones. Check them with `headroom lite check FILE`; try them with `headroom lite run --rules FILE OUTPUT.txt`. |
 
 ### Reversible compression (CCR) and lossless mode
 
@@ -453,6 +456,7 @@ with a privileged job.
 | `HEADROOM_LICENSE` | unset | Licence token, read by core and every licensed extension. `HEADROOM_LICENSE_KEY` is a deprecated alias for one release and logs a warning. A licence on its own sends nothing to Headroom. |
 | `HEADROOM_USAGE_REPORTING` | `false` | Set `1` to let the proxy validate the licence and post aggregate usage counts (no content) to the Headroom cloud. Off unless set; `HEADROOM_OFFLINE` still overrides it. |
 | `--stateless` / `HEADROOM_STATELESS` | `false` | Keep all state in memory; no filesystem writes (disables logs, memory, TOIN). |
+| `HEADROOM_STATE` | `full` | `no_content` keeps customer content only in process memory (never disk, Redis or logs); `none` also keeps no session or cache memory of it between requests (CCR retrieval still in memory for now); see [configuration](/docs/configuration). |
 | `HEADROOM_STRIP_INTERNAL_HEADERS` | `enabled` | Strip internal `x-headroom-*` headers before forwarding upstream. |
 | `HEADROOM_TLS_STRICT` | strict | Set `0` to relax CA-constraint checks behind a corporate TLS-inspection proxy. |
 | `HEADROOM_CERT_STORE` | `system,bundled` | Trusted roots for upstream TLS: OS certificate store and/or certifi. See [Corporate Networks](/docs/corporate-networks). |
@@ -809,6 +813,7 @@ The rule behind it is the proxy's own **no shrink without reload**, moved to the
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `can_redrive` | boolean | `false` | The gateway can call the provider again with a request Headroom hands it and post the result back. Unlocks re-driving turn hooks and, with `config.mode: "ccr"`, in-band CCR retrieval. Send `false` for streaming requests. |
+| `compact_response` | boolean | `false` | Set to `true` when the gateway forwards `body` and can omit the duplicate top-level `messages` from the response. Older servers ignore the flag. |
 | `can_relay_response` | boolean | `false` | The gateway will post the provider's status and usage to `/v1/compress/response` after every turn. |
 | `session_affinity` | boolean | `true` | The gateway pins this session to one Headroom replica. Pending turns are in-process state, so `false` disables re-driving for the turn even when `can_redrive` is set. `HEADROOM_COMPRESS_SESSION_STORE` shares replay state, not pending turns, so it does not lift this. |
 | `plugin_version` | string | unset | Diagnostics only. |
@@ -848,7 +853,7 @@ The response keeps every field above and adds six:
 
 | Field | Description |
 | --- | --- |
-| `body` | The complete provider request: every pass-through field, final `messages` (the same list as top-level `messages`) and final `tools`. Never contains `config`, `gateway` or `token_budget`. Forward it as-is. |
+| `body` | The complete provider request: every pass-through field, final `messages` (also returned at the top level unless `compact_response` is enabled) and final `tools`. Never contains `config`, `gateway` or `token_budget`. Forward it as-is. |
 | `headers` | Request headers the gateway must **set** on the provider request (name → value), on the original forward and on every `redrive`. `{}` when nothing is needed. Produced by turn hooks through `TurnContext.provider_headers`: only allow-listed names are honoured (today `anthropic-beta`), and `anthropic-beta` is merged behind the client's value from `gateway.request_headers` (deduplicated, client tokens first — the same merge the proxy path uses for every Headroom-required beta). The tool-search extension's native tier uses it for `advanced-tool-use-2025-11-20`. Fail-open answers always carry `{}`. |
 | `turn_id` | Handle for the response half. Always present, but a turn is only *registered* — and worth posting back — when `obligations` is non-empty. |
 | `route` | Advisory. `provider` is inferred from the model name (`anthropic` for names containing `claude` or `anthropic`, else `openai`) unless a routing extension published advice; when it did, its model is also written into `body.model`, so `route.model` and `body.model` never disagree. `service_tier` echoes the request. Headroom never switches the upstream itself. |
