@@ -346,6 +346,47 @@ def test_cli_ground_truth_failure_skips_judge_and_bfcl_matching(batch_endpoint):
     assert result.error.startswith("compressed: ")
 
 
+@pytest.mark.parametrize(
+    "arguments,response,preserved",
+    [
+        ({"number": [5]}, "factorial(15)", False),
+        ({"number": [5]}, "factorial(-5)", False),
+        ({"number": [5]}, "factorial(5.8)", False),
+        ({"value": [1e-9]}, "value = 0", False),
+        ({"value": [1e-9]}, "value = 1E-9", True),
+        ({"value": [5]}, "value = 5.00", True),
+        ({"weight_kg": [70], "height_m": [1.75]}, "Using 70kg and 1.75m, BMI is 22.9", True),
+        ({"weight_kg": [5]}, "5.8kg", False),
+        ({"time_s": [1e-9]}, "1e-9s", True),
+        ({"number": [5]}, "sensor5kg", False),
+        ({"number": [5]}, "factorial(5_000)", False),
+        ({"number": [5000]}, "factorial(5_000)", True),
+        ({"value": [0]}, "convert(0xff)", False),
+        ({"value": [255]}, "convert(0xff)", True),
+        ({"value": [5.0, 6.0], "unit": ["kg"], "city": ["Rome"]}, "5 or 6", False),
+        ({"city": ["Rome", "Roma"]}, "Weather for ROMA", True),
+    ],
+)
+def test_bfcl_fallback_counts_exact_values_once_per_argument(
+    batch_endpoint, arguments, response, preserved
+):
+    import json
+
+    responses, requests = batch_endpoint
+    responses.extend([response, TimeoutError("judge unavailable")])
+    runner = _runner()
+    case = _runner_case()
+    case.ground_truth = json.dumps([{"function": arguments}])
+    case.metadata["source"] = "BFCL"
+    try:
+        result = runner.evaluate_case(case, mode=EvalMode.GROUND_TRUTH)
+    finally:
+        _close_runner(runner)
+    assert len(requests) == 2
+    assert result.contains_ground_truth is preserved
+    assert result.accuracy_preserved is preserved
+
+
 @pytest.mark.parametrize("judge_fails,bfcl", [(False, False), (True, False), (True, True)])
 def test_cli_ground_truth_success_and_judge_fallback_unchanged(batch_endpoint, judge_fails, bfcl):
     responses, requests = batch_endpoint
