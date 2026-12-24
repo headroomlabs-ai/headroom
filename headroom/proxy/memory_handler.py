@@ -240,7 +240,7 @@ class MemoryHandler:
             from headroom.memory.storage_paths import guard_memory_db_path
 
             validated_db_path = guard_memory_db_path(config.db_path, cwd=Path.cwd())
-            db_path = Path(os.path.realpath(os.path.abspath(validated_db_path)))
+            db_path = Path(os.path.realpath(validated_db_path))
         else:
             db_path = Path(os.path.abspath(config.db_path))
         storage_root = (

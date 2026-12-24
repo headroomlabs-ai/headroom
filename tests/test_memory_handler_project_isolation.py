@@ -465,3 +465,41 @@ def test_handler_canonicalizes_allowed_db_alias(tmp_path: Path) -> None:
     backend, scope = handler._router.backend_for(_ctx_for_cwd(str(tmp_path / "any")))
     assert scope.db_path == canonical
     assert backend is handler._backend
+
+
+def test_handler_resolves_dir_symlink_before_dotdot(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    active = store / "active"
+    active.mkdir(parents=True)
+    real_db = store / "memory.db"
+    real_db.write_text("")
+    shortcuts = tmp_path / "shortcuts"
+    shortcuts.mkdir()
+    try:
+        (shortcuts / "current").symlink_to(active, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+    # A lexical abspath collapse would resolve to this wrong sibling instead.
+    wrong_db = shortcuts / "memory.db"
+    wrong_db.write_text("wrong")
+
+    # Keep the raw `..` in the string; Path joins preserve it.
+    config_path = f"{shortcuts / 'current' / '..' / 'memory.db'}"
+    cfg = MemoryConfig(
+        enabled=True,
+        backend="local",
+        db_path=config_path,
+        storage_mode=sr_mod.MemoryStorageMode.GLOBAL,
+    )
+    handler = MemoryHandler(cfg, agent_type="test")
+
+    canonical = real_db.resolve()
+    assert handler._router._config.global_db_path == canonical
+    assert handler._router._config.root_dir == canonical.parent / "memories"
+
+    asyncio.run(handler._init_backend_locked())
+
+    assert _FakeBackend.instances[-1].cfg.db_path == str(canonical)
+    assert canonical in handler._router._backends
+    assert str(wrong_db.resolve()) not in handler._router._backends
+    assert wrong_db.read_text() == "wrong"
