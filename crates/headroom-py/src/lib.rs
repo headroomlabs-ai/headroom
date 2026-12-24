@@ -1658,7 +1658,7 @@ fn known_html_tag_names() -> Vec<&'static str> {
 #[pyo3(signature = (body, auth_mode = "payg", model = ""))]
 fn compress_openai_responses_live_zone(
     py: Python<'_>,
-    body: &[u8],
+    body: &Bound<'_, PyBytes>,
     auth_mode: &str,
     model: &str,
 ) -> (Py<PyBytes>, bool, u64, Vec<String>, Option<String>) {
@@ -1674,7 +1674,9 @@ fn compress_openai_responses_live_zone(
         model
     };
 
-    match rust_compress_openai_responses_live_zone(body, mode, model_str) {
+    let bytes = body.as_bytes();
+    let outcome = py.detach(|| rust_compress_openai_responses_live_zone(bytes, mode, model_str));
+    match outcome {
         Ok(LiveZoneOutcome::NoChange { manifest }) => {
             let saved = manifest.tokens_saved() as u64;
             let transforms: Vec<String> = manifest
@@ -1684,7 +1686,7 @@ fn compress_openai_responses_live_zone(
                 .collect();
             let reason = rust_summarize_openai_responses_no_change_reason(&manifest).to_string();
             (
-                PyBytes::new(py, body).unbind(),
+                body.clone().unbind(),
                 false,
                 saved,
                 transforms,
@@ -1713,7 +1715,7 @@ fn compress_openai_responses_live_zone(
             // BodyNotJson / NoMessagesArray are non-fatal: nothing to
             // compress, fall through to passthrough byte-for-byte.
             (
-                PyBytes::new(py, body).unbind(),
+                body.clone().unbind(),
                 false,
                 0,
                 Vec::new(),

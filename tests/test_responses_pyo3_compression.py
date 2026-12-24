@@ -17,6 +17,9 @@ These tests pin:
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
@@ -81,6 +84,57 @@ class TestPassthroughCases:
         assert out == body
 
 
+class TestGilReleased:
+    def test_other_thread_runs_during_compression(self):
+        _ensure_binding()
+        script = textwrap.dedent(
+            """
+            import json
+            import sys
+            import threading
+            import time
+
+            from headroom._core import compress_openai_responses_live_zone
+
+            sys.setswitchinterval(10.0)
+            stop = False
+            counter = 0
+
+            def tick():
+                global counter
+                while not stop:
+                    counter += 1
+                    time.sleep(0)
+
+            # A body large enough that each call spends real time in Rust.
+            # With a trivial body the detached window is too short for the
+            # waiting thread to reliably take the GIL, so the test flaked.
+            body = json.dumps(
+                {
+                    "input": [
+                        {"type": "message", "role": "user", "content": "hello world " * 8}
+                        for _ in range(5000)
+                    ]
+                }
+            ).encode()
+            ticker = threading.Thread(target=tick, daemon=True)
+            ticker.start()
+            # Exclude progress made while Thread.start() released the GIL.
+            counter = 0
+            for _ in range(50):
+                out, modified, *_ = compress_openai_responses_live_zone(
+                    body, "payg", "gpt-4o-mini"
+                )
+            stop = True
+            ticker.join()
+            assert counter > 0, "ticker stalled during compression"
+            assert modified is False
+            assert out is body
+            """
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
+
 class TestAuthModeAccepted:
     """Every F1 AuthMode value is accepted; unrecognised falls back to
     Unknown (does not raise)."""
@@ -117,11 +171,11 @@ class TestNoExceptionsLeak:
 
     def test_garbage_bytes_no_raise(self):
         compress = _ensure_binding()
-        out, modified, _saved, _transforms, _reason = compress(
-            b"\xff\xfe\x00\xff", "payg", "gpt-4o-mini"
-        )
+        body = b"\xff\xfe\x00\xff"
+        out, modified, _saved, _transforms, reason = compress(body, "payg", "gpt-4o-mini")
         assert modified is False
-        assert out == b"\xff\xfe\x00\xff"
+        assert reason == "dispatch_error"
+        assert out is body
 
     def test_empty_body_no_raise(self):
         compress = _ensure_binding()
@@ -145,7 +199,7 @@ class TestTelemetryFields:
         body = json.dumps({"model": "gpt-4o-mini", "input": []}).encode()
         out, modified, saved, transforms, reason = compress(body, "payg", "gpt-4o-mini")
         assert modified is False
-        assert out == body
+        assert out is body
         assert saved == 0
         assert transforms == []
         assert reason == "no_eligible_items"
@@ -191,6 +245,8 @@ class TestTelemetryFields:
         ).encode()
         out, modified, saved, transforms, reason = compress(body, "payg", "gpt-4o")
         assert modified is True
+        assert isinstance(out, bytes)
+        assert out is not body
         assert saved > 0
         assert transforms, "expected at least one strategy in transforms"
         assert reason is None
