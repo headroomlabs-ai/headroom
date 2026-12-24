@@ -857,6 +857,49 @@ describe("Headroom OpenCode transport", () => {
     }
   });
 
+  it("preserves an explicitly empty child env as an isolation boundary (#5369)", () => {
+    const originalSpawn = childProcess.spawn;
+    const originalExec = childProcess.exec;
+    const originalExecFile = childProcess.execFile;
+    const originalFork = childProcess.fork;
+    const childStub = { on: vi.fn(), once: vi.fn(), emit: vi.fn(), kill: vi.fn(), killed: false, pid: 123 };
+    const spawnMock = vi.fn(() => childStub);
+    const execMock = vi.fn(() => childStub);
+    const execFileMock = vi.fn(() => childStub);
+    const forkMock = vi.fn(() => childStub);
+    childProcess.spawn = spawnMock as unknown as typeof childProcess.spawn;
+    childProcess.exec = execMock as unknown as typeof childProcess.exec;
+    childProcess.execFile = execFileMock as unknown as typeof childProcess.execFile;
+    childProcess.fork = forkMock as unknown as typeof childProcess.fork;
+
+    try {
+      installHeadroomTransport({ proxyUrl: "http://127.0.0.1:8787/v1", excludeHosts: ["localhost"] });
+
+      // env: {} is the caller asking for an isolated child: no NODE_OPTIONS
+      // preload and no HEADROOM_* variables may be injected into it.
+      childProcess.spawn("node", ["worker.js"], { env: {} });
+      childProcess.exec("node worker.js", { env: {} });
+      childProcess.execFile("node", ["worker.js"], { env: {} });
+      childProcess.fork("worker.js", [], { env: {} });
+
+      const pairs: Array<[unknown[], number]> = [
+        [spawnMock.mock.calls[0] as unknown[], 2],
+        [execMock.mock.calls[0] as unknown[], 1],
+        [execFileMock.mock.calls[0] as unknown[], 2],
+        [forkMock.mock.calls[0] as unknown[], 2],
+      ];
+      for (const [call, index] of pairs) {
+        expect((call[index] as { env: NodeJS.ProcessEnv }).env).toEqual({});
+      }
+    } finally {
+      uninstallHeadroomTransport();
+      childProcess.spawn = originalSpawn;
+      childProcess.exec = originalExec;
+      childProcess.execFile = originalExecFile;
+      childProcess.fork = originalFork;
+    }
+  });
+
   it("hides child process windows on Windows", () => {
     const originalSpawn = childProcess.spawn;
     const spawnMock = vi.fn(() => ({
