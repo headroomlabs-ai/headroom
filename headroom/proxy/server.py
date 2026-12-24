@@ -1163,6 +1163,19 @@ def _is_refused_browser_request(request: Request) -> bool:
     return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
+def _is_cors_preflight(request: Request) -> bool:
+    """A browser's CORS preflight, which ``CORSMiddleware`` answers without calling a route.
+
+    Same test as that middleware applies, plus a non-empty ``Origin``: any other
+    ``OPTIONS`` request is passed on to a route, so it still needs the token.
+    """
+    return (
+        request.method == "OPTIONS"
+        and bool(request.headers.get("origin"))
+        and "access-control-request-method" in request.headers
+    )
+
+
 def _is_trusted_page_origin(origin: str) -> bool:
     """A loopback page, or an origin listed in HEADROOM_WS_ORIGINS / HEADROOM_CORS_ORIGINS."""
     return (
@@ -5308,7 +5321,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             )
             if hello_probe:
                 request.state.headroom_local_hello_probe = True
-            exempt = hello_probe or (request.method == "GET" and path in _AUTH_EXEMPT_PATHS)
+            # A preflight announces the token header but never carries it, so
+            # demanding it here would stop the browser from sending the request
+            # that does. Host and Origin were checked above.
+            exempt = (
+                hello_probe
+                or (request.method == "GET" and path in _AUTH_EXEMPT_PATHS)
+                or _is_cors_preflight(request)
+            )
             # Gateway service authentication is mandatory even for a co-located
             # gateway. Other loopback endpoints retain their usual policy.
             gateway_path = split_project_path(path)[1]

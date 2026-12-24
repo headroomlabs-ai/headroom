@@ -420,6 +420,63 @@ def test_rust_front_relay_from_a_container_gateway_is_accepted(
     assert FRONT_RELAY_PROOF_HEADER not in {k.lower() for k in transport.requests[0].headers}
 
 
+def test_a_caller_local_to_a_container_front_is_accepted_by_its_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second hop of the Rust test
+    # local_caller_with_the_token_is_relayed_with_the_proof_and_no_remote_marker:
+    # no marker, the alias as Host, and this proxy sees the bridge gateway.
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "proxy-token")
+    client, transport = _client(peer="172.17.0.1")
+    hop = {"Host": "host.docker.internal:8787"}
+
+    proved = client.get(
+        _PATH, headers={**hop, FRONT_RELAY_PROOF_HEADER: front_relay_proof("proxy-token")}
+    )
+    unproved = client.get(_PATH, headers=hop)
+
+    assert proved.status_code == 200, proved.text
+    assert unproved.status_code == 401, unproved.text
+    assert len(transport.requests) == 1
+
+
+def test_an_allowed_pages_preflight_passes_the_token_gate_but_its_post_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A same-host reverse proxy keeps the public Host; the browser announces
+    # the token header in a preflight, which can never carry it.
+    page = "https://dashboard.example"
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "proxy-token")
+    monkeypatch.setenv("HEADROOM_CORS_ORIGINS", f"{page},https://proxy.example")
+    client, transport = _client(base_url="http://proxy.example")
+    preflight = {
+        "Origin": page,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type",
+    }
+    body = _ROUTES["/v1/messages"]
+
+    allowed = client.options("/v1/messages", headers=preflight)
+    foreign = client.options("/v1/messages", headers={**preflight, "Origin": FOREIGN_ORIGIN})
+    plain_options = client.options("/v1/messages", headers={"Origin": page})
+    unauthenticated = client.post("/v1/messages", json=body, headers={"Origin": page})
+
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.headers["access-control-allow-origin"] == page
+    assert foreign.status_code == 403, foreign.text
+    assert plain_options.status_code == 401, plain_options.text
+    assert unauthenticated.status_code == 401, unauthenticated.text
+    assert transport.requests == []
+
+    authenticated = client.post(
+        "/v1/messages",
+        json=body,
+        headers={"Origin": page, "Authorization": "Bearer proxy-token"},
+    )
+    assert authenticated.status_code == 200, authenticated.text
+    assert len(transport.requests) == 1
+
+
 def test_front_relay_proof_matches_the_rust_front() -> None:
     # The same vector as relay_proof_matches_python in
     # crates/headroom-proxy/src/inbound_auth.rs: both processes must agree.
