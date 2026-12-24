@@ -78,9 +78,12 @@ from headroom.proxy.turn_hooks import (
     run_responses_create_hooks,
 )
 from headroom.proxy.upstream_guard import (
+    bind_upstream_client,
     guarded_pin,
     is_safe_upstream_url,
     is_safe_upstream_url_async,
+    proxied_destination_listed,
+    upstream_client_key,
 )
 from headroom.proxy.ws_headers import WS_HOP_BY_HOP_HEADERS
 from headroom.proxy.ws_session_registry import (
@@ -706,6 +709,79 @@ def _upstream_pin_lapsed(url: str) -> bool:
     """True when this request pinned ``url``'s host and that pin has expired."""
     pin = guarded_pin(urlparse(url).hostname or "")
     return pin is not None and pin.is_expired()
+
+
+def _websocket_proxy_for_url(url: str) -> str | None:
+    """Return the system WebSocket proxy websockets would use for ``url``, if any."""
+    try:
+        from websockets.asyncio.client import get_proxy
+        from websockets.uri import parse_uri
+    except ImportError:
+        return None
+    try:
+        return get_proxy(parse_uri(url))
+    except (ValueError, TypeError):
+        return None
+
+
+_WEBSOCKET_PINNED_STAGGER_SECONDS = 0.25
+_WEBSOCKET_PIN_RACE_FRACTION = 0.75
+
+
+class _WebSocketPinExpired(RuntimeError):
+    """Raised when the upstream guard pin expires before a WebSocket dial."""
+
+
+class _WebSocketRaceBudgetExhausted(RuntimeError):
+    """Raised when the pinned dial race budget ends before a dial starts."""
+
+
+def _interleave_websocket_addresses(addresses: tuple[str, ...]) -> tuple[str, ...]:
+    """Try IPv4 first, then alternate families while preserving per-family order."""
+    ipv4 = [address for address in addresses if ":" not in address]
+    ipv6 = [address for address in addresses if ":" in address]
+    ordered: list[str] = []
+    v4_iter = iter(ipv4)
+    v6_iter = iter(ipv6)
+    while True:
+        progressed = False
+        next_v4 = next(v4_iter, None)
+        if next_v4 is not None:
+            ordered.append(next_v4)
+            progressed = True
+        next_v6 = next(v6_iter, None)
+        if next_v6 is not None:
+            ordered.append(next_v6)
+            progressed = True
+        if not progressed:
+            break
+    return tuple(ordered)
+
+
+def _websocket_no_redirect_connect(websockets_module: Any) -> type[Any] | None:
+    """Return a connect class that refuses redirects for client-chosen upstreams."""
+    connect = getattr(websockets_module, "connect", None)
+    if isinstance(connect, type) and callable(getattr(connect, "process_redirect", None)):
+        base = connect
+    else:
+        # websockets 13.x aliases top-level ``connect`` to the legacy connector,
+        # which doesn't expose process_redirect. Use the asyncio connector
+        # explicitly; 13.0 doesn't follow redirects and 13.1+ exposes the hook.
+        try:
+            from websockets.asyncio.client import connect as asyncio_connect
+        except ImportError:
+            return None
+        if not isinstance(asyncio_connect, type):
+            return None
+        base = asyncio_connect
+        if not callable(getattr(base, "process_redirect", None)):
+            return base
+
+    class _NoRedirectConnect(base):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc
+
+    return _NoRedirectConnect
 
 
 def _resolve_openai_chat_handler_path(base_url: str, model: str | None) -> str:
@@ -8431,6 +8507,45 @@ class OpenAIHandlerMixin:
             await websocket.close(code=1008, reason="origin not allowed")
             return
 
+        client_info = getattr(websocket, "client", None)
+        client_host = getattr(client_info, "host", None)
+        if client_host:
+            bind_upstream_client(upstream_client_key(str(client_host)))
+
+        raw_upstream_override = _header_get(ws_headers, _OPENAI_BASE_URL_HEADER)
+        has_upstream_override = raw_upstream_override is not None
+        try:
+            from fastapi import HTTPException
+
+            custom_upstream_base_url = await _resolve_openai_upstream_base_async(ws_headers)
+        except ValueError:
+            logger.warning(
+                "event=websocket_invalid_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="invalid upstream base URL")
+            return
+        except HTTPException:
+            logger.warning(
+                "event=websocket_unsafe_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="unsafe upstream base URL")
+            return
+        if has_upstream_override and custom_upstream_base_url is None:
+            logger.warning(
+                "event=websocket_invalid_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="invalid upstream base URL")
+            return
+
         # Budget check
         cost_tracker = self.cost_tracker
         if cost_tracker:
@@ -8569,10 +8684,55 @@ class OpenAIHandlerMixin:
                 f"[{request_id}] WS: ChatGPT session auth detected, routing to chatgpt.com"
             )
         else:
-            # API key auth → route to configured OpenAI API URL
-            base = self.OPENAI_API_URL
-            ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-            upstream_url = build_copilot_upstream_url(ws_base, "/v1/responses")
+            # API key auth → route to the OpenAI API, a client-selected
+            # compatible upstream (x-headroom-base-url), or a configured gateway.
+            if custom_upstream_base_url is not None:
+                base = custom_upstream_base_url
+                handler_path = _resolve_openai_handler_path(
+                    ws_headers, handler_path=_OPENAI_RESPONSES_PATH
+                )
+            else:
+                base = self.OPENAI_API_URL
+                handler_path = "/v1/responses"
+            ws_base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+            upstream_url = build_copilot_upstream_url(ws_base, handler_path)
+            ws_query = getattr(_ws_url_obj, "query", "") if _ws_url_obj is not None else ""
+            if ws_query:
+                upstream_url = _append_request_query(upstream_url, ws_query)
+
+        ws_connect: Any = websockets.connect
+        ws_pin = None
+        ws_pinned_addresses: tuple[str, ...] = ()
+        if custom_upstream_base_url is not None and not is_chatgpt_auth:
+            no_redirect_connect = _websocket_no_redirect_connect(websockets)
+            if no_redirect_connect is None:
+                logger.warning(
+                    "event=websocket_redirect_protection_unavailable request_id=%s session_id=%s",
+                    request_id,
+                    session_id,
+                )
+                await websocket.close(
+                    code=1008,
+                    reason="cannot enforce websocket redirect policy",
+                )
+                return
+            ws_connect = no_redirect_connect
+            ws_hostname = urlparse(upstream_url).hostname or ""
+            ws_pin = guarded_pin(ws_hostname)
+            if ws_pin is not None:
+                proxy_url = _websocket_proxy_for_url(upstream_url)
+                if proxy_url is not None:
+                    if not proxied_destination_listed(custom_upstream_base_url):
+                        logger.warning(
+                            "event=websocket_proxied_custom_upstream_refused "
+                            "request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="cannot pin proxied upstream")
+                        return
+                elif ws_pin.addresses:
+                    ws_pinned_addresses = _interleave_websocket_addresses(ws_pin.addresses)
 
         # Resolve Copilot auth for this upstream FIRST, before any generic
         # OpenAI-key fallback below -- ensures a real client-supplied Copilot
@@ -8608,14 +8768,21 @@ class OpenAIHandlerMixin:
         # real client-supplied Copilot credential is never mistaken for, or
         # clobbered by, this unrelated OpenAI-key fallback.
         if not any(k.lower() == "authorization" for k in upstream_headers):
-            api_key = os.environ.get("OPENAI_API_KEY")
-            if api_key:
-                upstream_headers["Authorization"] = f"Bearer {api_key}"
-                logger.debug(f"[{request_id}] WS: injected Authorization from OPENAI_API_KEY env")
+            if custom_upstream_base_url is None:
+                api_key = os.environ.get("OPENAI_API_KEY")
+                if api_key:
+                    upstream_headers["Authorization"] = f"Bearer {api_key}"
+                    logger.debug(
+                        f"[{request_id}] WS: injected Authorization from OPENAI_API_KEY env"
+                    )
+                else:
+                    logger.warning(
+                        f"[{request_id}] WS: no Authorization header from client and "
+                        f"OPENAI_API_KEY not set — upstream will likely reject"
+                    )
             else:
                 logger.warning(
-                    f"[{request_id}] WS: no Authorization header from client and "
-                    f"OPENAI_API_KEY not set — upstream will likely reject"
+                    f"[{request_id}] WS: no Authorization header from client for custom upstream"
                 )
 
         # Ensure the required beta header is present — OpenAI returns 500 without it.
@@ -8694,6 +8861,7 @@ class OpenAIHandlerMixin:
         )
         accept_subprotocol = client_subprotocols[0] if client_subprotocols else None
         accepted_client_ws = False
+        ws_race_cleanup_tasks: list[asyncio.Task[Any]] = []
 
         def _register_accepted_session() -> None:
             nonlocal session_handle
@@ -8765,6 +8933,9 @@ class OpenAIHandlerMixin:
 
             ws_connected = False
             ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            if ws_pinned_addresses:
+                ws_connect_attempts = max(ws_connect_attempts, len(ws_pinned_addresses))
+            ws_base_open_timeout = max(30, self.config.connect_timeout_seconds * 3)
             ws_last_err: Exception | None = None
             _upstream_connect_started = time.perf_counter()
             _upstream_connect_recorded = False
@@ -8772,68 +8943,275 @@ class OpenAIHandlerMixin:
             upstream: Any = None
             from headroom.proxy.helpers import merge_extra_headers
 
-            # The WS upstream is derived from config (chatgpt.com backend or
-            # OPENAI_API_URL), never from a request header.
+            # The WS upstream comes from the ChatGPT backend, the request's
+            # x-headroom-base-url override, or OPENAI_API_URL.
             upstream_headers = merge_extra_headers(
                 upstream_headers,
-                self.config.openai_extra_headers,
-                upstream_url=None,
+                self._openai_extra_headers_for_upstream(
+                    custom_upstream_base_url or self.OPENAI_API_URL
+                ),
+                upstream_url=custom_upstream_base_url,
                 config=self.config,
+                provider="openai",
             )
 
-            for ws_attempt in range(ws_connect_attempts):
-                try:
-                    upstream = await websockets.connect(
-                        upstream_url,
-                        additional_headers=upstream_headers,
-                        subprotocols=(
-                            [websockets.Subprotocol(p) for p in client_subprotocols]
-                            if client_subprotocols and hasattr(websockets, "Subprotocol")
-                            else client_subprotocols or None
-                        ),
-                        ssl=use_ssl,
-                        open_timeout=max(30, self.config.connect_timeout_seconds * 3),
-                        close_timeout=10,
-                        ping_interval=20,
-                        # Image-generation turns go silent for 20-60s while the
-                        # model renders (a single ``image_generation_call`` event,
-                        # then a long quiet gap with no data frames). A 20s pong
-                        # deadline false-kills the still-healthy upstream
-                        # mid-render with ``upstream_error`` before the image
-                        # lands. Keep ``ping_interval`` for NAT keepalive but do
-                        # not tear the session down on a missing pong.
-                        ping_timeout=None,
-                        # The finished image arrives inline as a single base64
-                        # frame that exceeds the websockets default 1 MiB cap,
-                        # raising ``PayloadTooBig`` exactly as the image lands.
-                        # The relay must accept frames as large as the endpoints
-                        # do, so do not cap the upstream payload size.
-                        max_size=None,
+            ws_subprotocols = (
+                [websockets.Subprotocol(p) for p in client_subprotocols]
+                if client_subprotocols and hasattr(websockets, "Subprotocol")
+                else client_subprotocols or None
+            )
+
+            async def _dial_ws(address: str | None, open_timeout: float) -> Any:
+                attempt_kwargs = {"host": address} if address is not None else {}
+                return await ws_connect(
+                    upstream_url,
+                    additional_headers=upstream_headers,
+                    subprotocols=ws_subprotocols,
+                    ssl=use_ssl,
+                    open_timeout=open_timeout,
+                    close_timeout=10,
+                    ping_interval=20,
+                    # Image-generation turns go silent for 20-60s while the
+                    # model renders (a single ``image_generation_call`` event,
+                    # then a long quiet gap with no data frames). A 20s pong
+                    # deadline false-kills the still-healthy upstream
+                    # mid-render with ``upstream_error`` before the image
+                    # lands. Keep ``ping_interval`` for NAT keepalive but do
+                    # not tear the session down on a missing pong.
+                    ping_timeout=None,
+                    # The finished image arrives inline as a single base64
+                    # frame that exceeds the websockets default 1 MiB cap,
+                    # raising ``PayloadTooBig`` exactly as the image lands.
+                    # The relay must accept frames as large as the endpoints
+                    # do, so do not cap the upstream payload size.
+                    max_size=None,
+                    **attempt_kwargs,
+                )
+
+            if ws_pinned_addresses and ws_pin is not None:
+                race_started = time.monotonic()
+                remaining_pin_at_start = ws_pin.expires_at - race_started
+                if remaining_pin_at_start <= 0:
+                    logger.warning(
+                        "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                        request_id,
+                        session_id,
                     )
-                    ws_connected = True
-                    if not _upstream_connect_recorded:
+                    await websocket.close(code=1008, reason="upstream pin expired")
+                    return
+                race_deadline = race_started + remaining_pin_at_start * (
+                    _WEBSOCKET_PIN_RACE_FRACTION
+                )
+                pending_attempts = [
+                    ws_pinned_addresses[i % len(ws_pinned_addresses)]
+                    for i in range(ws_connect_attempts)
+                ]
+                active: dict[asyncio.Task[Any], str] = {}
+                stagger_task: asyncio.Task[Any] | None = None
+                loser_connections: list[Any] = []
+                pin_expired = False
+
+                async def _dial_pinned(address: str, serial_attempts_left: int) -> Any:
+                    now = time.monotonic()
+                    remaining_pin = ws_pin.expires_at - now
+                    if remaining_pin <= 0:
+                        raise _WebSocketPinExpired()
+                    remaining_race = race_deadline - now
+                    if remaining_race <= 0:
+                        raise _WebSocketRaceBudgetExhausted()
+                    return await _dial_ws(
+                        address,
+                        min(
+                            ws_base_open_timeout,
+                            remaining_pin,
+                            remaining_race / max(1, serial_attempts_left),
+                        ),
+                    )
+
+                def _launch_next_pinned() -> bool:
+                    if time.monotonic() >= race_deadline:
+                        return False
+                    active_addresses = set(active.values())
+                    for _ in range(len(pending_attempts)):
+                        address = pending_attempts.pop(0)
+                        if address in active_addresses:
+                            pending_attempts.append(address)
+                            continue
+                        # Only retries for the same address run serially; overlapping
+                        # dials to distinct addresses share the race budget in parallel.
+                        serial_attempts_left = 1 + pending_attempts.count(address)
+                        active[asyncio.create_task(_dial_pinned(address, serial_attempts_left))] = (
+                            address
+                        )
+                        return True
+                    return False
+
+                async def _cleanup_race_losers(
+                    timer_task: asyncio.Task[Any] | None,
+                    tasks: set[asyncio.Task[Any]],
+                    connections: list[Any],
+                ) -> None:
+                    if timer_task is not None:
+                        if not timer_task.done():
+                            timer_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await timer_task
+                    if tasks:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        results = await asyncio.gather(*tasks, return_exceptions=True)
+                        for result in results:
+                            if result is not None and not isinstance(result, BaseException):
+                                with contextlib.suppress(Exception):
+                                    await result.close()
+                    for connection in connections:
+                        with contextlib.suppress(Exception):
+                            await connection.close()
+
+                if _launch_next_pinned():
+                    stagger_task = asyncio.create_task(
+                        asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
+                    )
+                try:
+                    while active:
+                        wait_set: set[asyncio.Task[Any]] = set(active)
+                        if stagger_task is not None:
+                            wait_set.add(stagger_task)
+                        done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                        stagger_elapsed = stagger_task is not None and stagger_task in done
+                        if stagger_elapsed:
+                            stagger_task = None
+                        dial_done = [task for task in done if task in active]
+                        failed_any = False
+                        for task in dial_done:
+                            active.pop(task, None)
+                            if task.cancelled():
+                                continue
+                            exc = task.exception()
+                            if exc is not None:
+                                failed_any = True
+                                if isinstance(exc, _WebSocketPinExpired):
+                                    pin_expired = True
+                                else:
+                                    ws_last_err = exc
+                                continue
+                            result = task.result()
+                            if upstream is None:
+                                upstream = result
+                                ws_connected = True
+                            else:
+                                loser_connections.append(result)
+                        if ws_connected:
+                            cleanup_timer = stagger_task
+                            if cleanup_timer is not None:
+                                cleanup_timer.cancel()
+                            cleanup_tasks = set(active)
+                            ws_race_cleanup_tasks.append(
+                                asyncio.create_task(
+                                    _cleanup_race_losers(
+                                        cleanup_timer,
+                                        cleanup_tasks,
+                                        list(loser_connections),
+                                    )
+                                )
+                            )
+                            active.clear()
+                            stagger_task = None
+                            loser_connections.clear()
+                            break
+                        if pin_expired:
+                            logger.warning(
+                                "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                                request_id,
+                                session_id,
+                            )
+                            await websocket.close(code=1008, reason="upstream pin expired")
+                            return
+                        if stagger_elapsed or failed_any:
+                            if stagger_task is not None:
+                                stagger_task.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await stagger_task
+                                stagger_task = None
+                            if _launch_next_pinned():
+                                stagger_task = asyncio.create_task(
+                                    asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
+                                )
+                    if ws_connected:
                         stage_timer.record(
                             "upstream_connect",
                             (time.perf_counter() - _upstream_connect_started) * 1000.0,
                         )
                         _upstream_connect_recorded = True
                         _upstream_first_event_started = time.perf_counter()
-                    break
-                except Exception as ws_err:
-                    ws_last_err = ws_err
-                    if ws_attempt >= ws_connect_attempts - 1:
+                    elif ws_pin.is_expired():
+                        logger.warning(
+                            "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="upstream pin expired")
+                        return
+                finally:
+                    leftover_timer = stagger_task
+                    leftover_tasks = set(active)
+                    leftover_connections = list(loser_connections)
+                    stagger_task = None
+                    active.clear()
+                    loser_connections.clear()
+                    if leftover_timer is not None or leftover_tasks or leftover_connections:
+                        await _cleanup_race_losers(
+                            leftover_timer,
+                            leftover_tasks,
+                            leftover_connections,
+                        )
+            else:
+                for ws_attempt in range(ws_connect_attempts):
+                    attempt_open_timeout = ws_base_open_timeout
+                    if ws_pin is not None and ws_pin.is_expired():
+                        logger.warning(
+                            "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="upstream pin expired")
+                        return
+                    try:
+                        upstream = await _dial_ws(None, attempt_open_timeout)
+                        ws_connected = True
+                        if not _upstream_connect_recorded:
+                            stage_timer.record(
+                                "upstream_connect",
+                                (time.perf_counter() - _upstream_connect_started) * 1000.0,
+                            )
+                            _upstream_connect_recorded = True
+                            _upstream_first_event_started = time.perf_counter()
                         break
-                    delay_with_jitter = jitter_delay_ms(
-                        self.config.retry_base_delay_ms,
-                        self.config.retry_max_delay_ms,
-                        ws_attempt,
-                    )
-                    logger.warning(
-                        f"[{request_id}] WS upstream connect failed "
-                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
-                        f"retrying in {delay_with_jitter:.0f}ms"
-                    )
-                    await asyncio.sleep(delay_with_jitter / 1000)
+                    except Exception as ws_err:
+                        ws_last_err = ws_err
+                        if ws_attempt >= ws_connect_attempts - 1:
+                            break
+                        delay_with_jitter = jitter_delay_ms(
+                            self.config.retry_base_delay_ms,
+                            self.config.retry_max_delay_ms,
+                            ws_attempt,
+                        )
+                        retry_delay_seconds = delay_with_jitter / 1000
+                        if ws_pin is not None:
+                            remaining_pin = ws_pin.expires_at - time.monotonic()
+                            attempts_left = ws_connect_attempts - ws_attempt - 1
+                            if attempts_left > 0 and remaining_pin > 0:
+                                retry_delay_seconds = min(
+                                    retry_delay_seconds,
+                                    remaining_pin / (2 * attempts_left + 1),
+                                )
+                        logger.warning(
+                            f"[{request_id}] WS upstream connect failed "
+                            f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
+                            f"retrying in {retry_delay_seconds * 1000:.0f}ms"
+                        )
+                        await asyncio.sleep(retry_delay_seconds)
 
             # Preserve any upstream x-codex-* handshake headers for internal
             # rate-limit state, and forward them onto the client-facing 101 only
@@ -11328,6 +11706,11 @@ class OpenAIHandlerMixin:
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
                 await describe_upstream_failure_async(ws_err, upstream_url)
+                fallback_kwargs: dict[str, Any] = {}
+                if custom_upstream_base_url is not None:
+                    fallback_kwargs["http_url_override"] = upstream_url.replace(
+                        "wss://", "https://", 1
+                    ).replace("ws://", "http://", 1)
                 (
                     fb_input_tokens,
                     fb_output_tokens,
@@ -11336,7 +11719,12 @@ class OpenAIHandlerMixin:
                     fb_uncached_tokens,
                     ws_cache_inferred,
                 ) = await self._ws_http_fallback(
-                    websocket, body, first_msg_raw, upstream_headers, request_id
+                    websocket,
+                    body,
+                    first_msg_raw,
+                    upstream_headers,
+                    request_id,
+                    **fallback_kwargs,
                 )
                 # Fold the fallback's provider usage into the session totals so
                 # the WS session-end outcome records the authoritative wire-token
@@ -11533,6 +11921,12 @@ class OpenAIHandlerMixin:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1011, reason=str(e)[:120])
         finally:
+            # Drain any background loser-dial cleanup started by the pinned
+            # address race. Cancellation fallback is handled in the race's own
+            # finally, so this is the winner path's teardown.
+            for _cleanup_task in ws_race_cleanup_tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await _cleanup_task
             # Unit 2: emit structured per-session stage timings.
             stage_timer.record(
                 "total_session",
@@ -11628,6 +12022,8 @@ class OpenAIHandlerMixin:
         first_msg_raw: str,
         upstream_headers: dict[str, str],
         request_id: str,
+        *,
+        http_url_override: str | None = None,
     ) -> tuple[int, int, int, int, int, bool]:
         """Fall back to HTTP POST streaming when upstream WS fails.
 
@@ -11661,6 +12057,8 @@ class OpenAIHandlerMixin:
         is_chatgpt_fallback = has_chatgpt_account_header(upstream_headers)
         if is_chatgpt_fallback:
             http_url = codex_responses_http_url()
+        elif http_url_override is not None:
+            http_url = http_url_override
         else:
             http_url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/responses")
 
