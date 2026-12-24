@@ -117,8 +117,31 @@ def set_process_stateless(value: bool) -> None:
 # Ordered from most to least retained; the strictest level is last.
 STATE_LEVELS = ("full", "no_content", "none")
 
+# One-time deprecation/conflict notices for deprecated env var aliases, so
+# repeated hot-path checks do not spam logs.
+_DEPRECATION_NOTICED: set[str] = set()
 
-def state_level() -> str:
+
+def _reset_deprecation_notices() -> None:
+    """Forget which env-var deprecation notices were logged. For tests."""
+
+    _DEPRECATION_NOTICED.clear()
+
+
+def _preset_set_vars(environ: Mapping[str, str]) -> set[str]:
+    return {v for v in (environ.get("_HEADROOM_PRESET_SET") or "").split(",") if v}
+
+
+def _warn_once(key: str, message: str, *args: object) -> None:
+    if key in _DEPRECATION_NOTICED:
+        return
+    _DEPRECATION_NOTICED.add(key)
+    import logging
+
+    logging.getLogger(__name__).warning(message, *args)
+
+
+def state_level(environ: Mapping[str, str] | None = None) -> str:
     """How much customer content the process may keep: ``HEADROOM_STATE``.
 
     ``full`` (default) keeps session and cache memory between requests.
@@ -127,16 +150,59 @@ def state_level() -> str:
     logs, and implies stateless.
     ``none`` keeps no prompt, compressed text or response beyond the request
     that carried it, and implies stateless (no workspace writes).
+
+    ``HEADROOM_STATELESS`` is a deprecated alias: ``HEADROOM_STATELESS=1`` (or
+    ``true``/``yes``/``on``) is read as ``HEADROOM_STATE=no_content`` when
+    ``HEADROOM_STATE`` is unset.
     """
 
     from headroom.exceptions import ConfigurationError
 
-    level = _env("HEADROOM_STATE").lower() or "full"
-    if level not in STATE_LEVELS:
-        raise ConfigurationError(
-            f"HEADROOM_STATE={level!r} is not a state level; use one of {', '.join(STATE_LEVELS)}."
-        )
-    return level
+    env = os.environ if environ is None else environ
+    raw_state = (env.get("HEADROOM_STATE") or "").strip().lower()
+    raw_stateless = (env.get("HEADROOM_STATELESS") or "").strip()
+    preset_set = _preset_set_vars(env)
+
+    if raw_state:
+        if raw_state not in STATE_LEVELS:
+            raise ConfigurationError(
+                f"HEADROOM_STATE={raw_state!r} is not a state level; "
+                f"use one of {', '.join(STATE_LEVELS)}."
+            )
+        if raw_stateless and "HEADROOM_STATELESS" not in preset_set:
+            legacy_stateless = stateless_env_enabled(raw_stateless)
+            canonical_stateless = raw_state != "full"
+            if legacy_stateless != canonical_stateless:
+                _warn_once(
+                    f"state_conflict:{raw_state}:{raw_stateless.lower()}",
+                    "event=state_env_conflict using=HEADROOM_STATE=%s "
+                    "ignored=HEADROOM_STATELESS=%s "
+                    "hint=unset_HEADROOM_STATELESS_it_is_deprecated",
+                    raw_state,
+                    raw_stateless,
+                )
+        return raw_state
+
+    if raw_stateless:
+        if stateless_env_enabled(raw_stateless):
+            if "HEADROOM_STATELESS" not in preset_set:
+                _warn_once(
+                    "HEADROOM_STATELESS:on",
+                    "event=state_env_deprecated variable=HEADROOM_STATELESS "
+                    "replacement=HEADROOM_STATE=no_content "
+                    "hint=use_HEADROOM_STATE_no_content_instead",
+                )
+            return "no_content"
+        if "HEADROOM_STATELESS" not in preset_set:
+            _warn_once(
+                "HEADROOM_STATELESS:off",
+                "event=state_env_deprecated variable=HEADROOM_STATELESS "
+                "replacement=HEADROOM_STATE=full "
+                "hint=use_HEADROOM_STATE_full_instead",
+            )
+        return "full"
+
+    return "full"
 
 
 def retains_content() -> bool:
@@ -156,9 +222,14 @@ def logs_content() -> bool:
     """Whether upstream text (error bodies) may appear in logs.
 
     Only at ``HEADROOM_STATE=full``; an unknown value fails closed.
+    ``HEADROOM_STATELESS=1`` (deprecated alias for ``HEADROOM_STATE=no_content``)
+    also withholds content from logs when ``HEADROOM_STATE`` is unset.
     """
 
-    return _env("HEADROOM_STATE").lower() in ("", "full")
+    raw_state = _env("HEADROOM_STATE").lower()
+    if raw_state:
+        return raw_state == "full"
+    return not stateless_env_enabled(os.environ.get("HEADROOM_STATELESS"))
 
 
 def process_is_stateless() -> bool:
@@ -173,11 +244,13 @@ def process_is_stateless() -> bool:
 
 
 def environ_is_stateless(environ: Mapping[str, str]) -> bool:
-    """Whether *environ* turns stateless mode on: ``HEADROOM_STATELESS``, or any
-    ``HEADROOM_STATE`` but ``full``. Lets a preset check judge settings before
-    they are exported, as startup will."""
-    if environ.get("HEADROOM_STATE", "").strip().lower() not in ("", "full"):
-        return True
+    """Whether *environ* turns stateless mode on: any ``HEADROOM_STATE`` other
+    than ``full``, or the deprecated ``HEADROOM_STATELESS`` alias when
+    ``HEADROOM_STATE`` is unset. Lets a preset check judge settings before they
+    are exported, as startup will."""
+    raw_state = environ.get("HEADROOM_STATE", "").strip().lower()
+    if raw_state:
+        return raw_state != "full"
     return stateless_env_enabled(environ.get("HEADROOM_STATELESS"))
 
 

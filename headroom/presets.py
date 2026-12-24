@@ -73,6 +73,7 @@ _ZDR_LOOSENING: dict[str, Callable[[str], bool]] = {
     "HEADROOM_STATELESS": lambda v: not stateless_env_enabled(v),
     "HEADROOM_STATE": lambda v: v not in ("no_content", "none"),
     "HEADROOM_TELEMETRY": lambda v: v in (*_TRUE, "enable", "enabled"),
+    "HEADROOM_BEACON": lambda v: v in (*_TRUE, "enable", "enabled"),
 }
 
 

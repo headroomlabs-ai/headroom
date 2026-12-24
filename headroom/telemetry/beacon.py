@@ -25,10 +25,47 @@ one crossing is deliberate and only ever turns the upload off: an explicit
 
 from __future__ import annotations
 
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 _OFF_VALUES = frozenset(("off", "false", "0", "no", "disable", "disabled"))
 _ON_VALUES = frozenset(("on", "true", "1", "yes", "enable", "enabled"))
+
+_DEPRECATION_NOTICED: set[str] = set()
+
+
+def _reset_deprecation_notices() -> None:
+    """Forget which telemetry env deprecation notices were logged. For tests."""
+
+    _DEPRECATION_NOTICED.clear()
+
+
+def _warn_deprecated_beacon(raw: str, local: str) -> None:
+    """Log a one-time deprecation warning when ``HEADROOM_BEACON`` is used.
+
+    Silent when ``HEADROOM_BEACON`` was injected by a preset or when both
+    ``HEADROOM_TELEMETRY`` and ``HEADROOM_BEACON`` are explicitly set to off
+    together (so operators transitioning smoothly are not spammed).
+    """
+    if not raw:
+        return
+    preset_set = {v for v in os.environ.get("_HEADROOM_PRESET_SET", "").split(",") if v}
+    if "HEADROOM_BEACON" in preset_set:
+        return
+    if raw in _OFF_VALUES and local in _OFF_VALUES:
+        return
+    key = f"HEADROOM_BEACON:{'off' if raw in _OFF_VALUES else 'on' if raw in _ON_VALUES else raw}"
+    if key in _DEPRECATION_NOTICED:
+        return
+    _DEPRECATION_NOTICED.add(key)
+    replacement = "HEADROOM_TELEMETRY=off" if raw in _OFF_VALUES else "HEADROOM_TELEMETRY"
+    logger.warning(
+        "event=telemetry_env_deprecated variable=HEADROOM_BEACON "
+        "replacement=%s hint=use_HEADROOM_TELEMETRY_instead",
+        replacement,
+    )
 
 
 def is_telemetry_enabled() -> bool:
@@ -45,7 +82,14 @@ def is_telemetry_enabled() -> bool:
     if is_offline():
         return False
     val = os.environ.get("HEADROOM_TELEMETRY", "").lower().strip()
-    return val in _ON_VALUES
+    if val:
+        return val in _ON_VALUES
+    # Deprecated alias: HEADROOM_BEACON=off is read as HEADROOM_TELEMETRY=off.
+    beacon_raw = os.environ.get("HEADROOM_BEACON", "").lower().strip()
+    if beacon_raw in _OFF_VALUES:
+        _warn_deprecated_beacon(beacon_raw, val)
+        return False
+    return False
 
 
 # Whether the upload beacon runs when the operator has expressed no preference.
@@ -88,11 +132,13 @@ def beacon_off_reason() -> str | None:
     if dnt and dnt not in _OFF_VALUES:
         return f"DO_NOT_TRACK={dnt}"
     raw = os.environ.get("HEADROOM_BEACON", "").lower().strip()
+    local = os.environ.get("HEADROOM_TELEMETRY", "").lower().strip()
+    if raw:
+        _warn_deprecated_beacon(raw, local)
     if raw in _OFF_VALUES:
         return f"HEADROOM_BEACON={raw}"
     if raw in _ON_VALUES:
         return None
-    local = os.environ.get("HEADROOM_TELEMETRY", "").lower().strip()
     if local in _OFF_VALUES:
         return f"HEADROOM_TELEMETRY={local}"
     return None if BEACON_DEFAULT_ON else "default (opt-in)"
@@ -157,7 +203,8 @@ def format_telemetry_notice(*, prefix: str = "") -> str:
     if beacon:
         return (
             f"{prefix}Telemetry:    anonymous usage counters — never prompts, code, or file "
-            "paths. See: headroom telemetry --show | Off: HEADROOM_BEACON=off"
+            "paths. See: headroom telemetry --show | Off: HEADROOM_TELEMETRY=off "
+            "(deprecated alias: HEADROOM_BEACON=off)"
         )
     return (
         f"{prefix}Telemetry:    ENABLED (local aggregate stats only — nothing sent externally) | "

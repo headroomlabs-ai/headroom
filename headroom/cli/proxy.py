@@ -1288,7 +1288,7 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
     is_flag=True,
     help="Disable all filesystem writes — run purely in-memory. "
     "For containerized / read-only / load-balanced deployments. "
-    "(env: HEADROOM_STATELESS=true)",
+    "(env: HEADROOM_STATE=no_content; deprecated alias: HEADROOM_STATELESS=1)",
 )
 @click.option(
     "--embedding-server/--no-embedding-server",
