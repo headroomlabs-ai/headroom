@@ -194,11 +194,12 @@ def note_live_proxy_elsewhere(check: CheckResult, live_port: int | None) -> Chec
 def check_proxy_readiness(
     livez: dict[str, Any] | None, readyz: dict[str, Any] | None, base_url: str
 ) -> CheckResult:
-    """Is the live proxy also *ready* (``/readyz``: upstream reachable, warmed up)?
+    """Is the live proxy also *ready* (``/readyz``: startup done, local components up)?
 
     ``/livez`` only proves the event loop answers. ``/readyz`` answers 503 --
-    which the probe reports as ``None`` -- while the upstream check fails or
-    startup work is pending, so a live-but-unready proxy is a WARN, not a FAIL.
+    which the probe reports as ``None`` -- while startup work is pending or a
+    local component failed, so a live-but-unready proxy is a WARN, not a FAIL.
+    An unreachable upstream is reported in ``/health`` but does not gate it.
     """
     name = "readiness"
     if livez is None:
@@ -208,7 +209,7 @@ def check_proxy_readiness(
     return CheckResult(
         name=name,
         status=WARN,
-        summary="proxy is live but /readyz is not ready (upstream unreachable or still starting)",
+        summary="proxy is live but /readyz is not ready (still starting or a local component failed)",
         hint=f"inspect component state: curl {base_url}/health",
     )
 
@@ -836,6 +837,28 @@ def check_proxy_env(environ: Mapping[str, str]) -> CheckResult | None:
     )
 
 
+def check_preset(environ: Mapping[str, str]) -> CheckResult:
+    """Show HEADROOM_PRESET and, per preset-owned variable, its value and source."""
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    # Validate what startup validates: the shell plus the preset's defaults.
+    effective = dict(environ)
+    try:
+        name = presets.apply_preset(effective)
+    except ConfigurationError as exc:
+        return CheckResult(name="preset", status=FAIL, summary=str(exc))
+    rows = presets.preset_sources(effective)
+    return CheckResult(
+        name="preset",
+        status=PASS,
+        summary=f"{name or 'none (laptop defaults)'} (this shell)",
+        hint="; ".join(f"{var}={value} ({source})" for var, value, source in rows)
+        if name
+        else None,
+    )
+
+
 # (label, url, required). Required endpoints fail the check; the rest only warn
 # because Headroom degrades (no ML compression, estimated token counts) rather
 # than breaking when they are unreachable.
@@ -1343,6 +1366,7 @@ def doctor(
     if not proxy_tls:
         trust_row.summary += " (this shell; proxy not reporting)"
     checks.append(trust_row)
+    checks.append(check_preset(os.environ))
     proxy_env_check = check_proxy_env(os.environ)
     if proxy_env_check is not None:
         checks.append(proxy_env_check)

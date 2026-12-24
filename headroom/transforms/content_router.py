@@ -47,14 +47,20 @@ import shlex
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from headroom.ccr_files import FileRetrieval
+
+from ..cache.compression_store import admit_deferred, defer_writes, without_pins
+from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
     DEFAULT_EXCLUDE_TOOLS,
@@ -82,8 +88,11 @@ from .compressor_registry import (
     CompressOutput,
 )
 from .content_detector import (
+    _CODE_MIN_CONFIDENCE,
+    _CODE_PATTERNS,
     ContentType,
     DetectionResult,
+    _try_detect_code,
     _try_detect_git_status,
     _try_detect_log,
     _try_detect_search,
@@ -102,6 +111,7 @@ from .relevance_split import build_relevance_query, plan_relevance_split, segmen
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
+    from .kompress_remote import RemoteKompressBatch
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +150,7 @@ _PROVIDER_KIND_FALLBACK = "provider"
 _ALREADY_COMPRESSED_MARKERS = (
     "Retrieve more: hash=",
     "Retrieve original: hash=",
+    "Read full output: ",
     "<<ccr:",
 )
 
@@ -1790,7 +1801,243 @@ def _strip_detection_envelope(content: str) -> str:
     return content
 
 
+# Line-number prefix of a numbered file view: Claude Code ``Read`` (``  12→``),
+# ``cat -n``/``nl -ba`` (``  12\t``), and ``grep -n``/``rg -n`` on one file
+# (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
+# ``path-`` that multi-file grep prints.
+_CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
+# CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
+
+
+def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
+    """Lines of a view that lie outside fenced examples.
+
+    Fences pair as in CommonMark: a closer is a bare run of the opener's marker,
+    at least as long. A view may end inside an example, so a block still open
+    at the end runs to the end. A view that starts mid-file may also start
+    inside one: with ``first_bare_fence_closes`` an unpaired bare first fence is
+    read as the closer of a block begun above the view, dropping the lines
+    before it.
+    """
+    out: list[str] = []
+    opener: str | None = None
+    seen_fence = False
+    for line in lines:
+        m = _FENCE_RE.match(line)
+        if m is None:
+            if opener is None:
+                out.append(line)
+            continue
+        run, info = m.groups()
+        if opener is not None:
+            if not info and run[0] == opener[0] and len(run) >= len(opener):
+                opener = None
+        elif not info and not seen_fence and first_bare_fence_closes:
+            out.clear()
+        else:
+            opener = run
+        seen_fence = True
+    return out
+
+
+_CODE_VIEW_MIN_LINES = 3
+_CODE_VIEW_MIN_FRACTION = 0.8
+_CODE_VIEW_MAX_FENCE_PIECES = 4
+
+
+def _try_detect_code_view(content: str) -> DetectionResult | None:
+    """SOURCE_CODE when ``content`` is a line-numbered view of source code.
+
+    ``sed``/``cat -n``/``nl``/``Read``/``grep -n`` output prefixes each line
+    with a line number, which hides the code from the detector, so such views
+    read as PLAIN_TEXT and reach Kompress, whose word-dropping corrupts code.
+    When nearly every line carries the prefix, detect the prefix-stripped body
+    instead; only a SOURCE_CODE body changes the verdict, so numbered prose
+    (Markdown, text) keeps its PLAIN_TEXT route.
+
+    Only the text outside fenced examples is judged: a guide's code examples do
+    not make it code, and a docstring's example (a log, say) does not hide the
+    code around it. A view that starts past line 1 may start inside an example;
+    both readings of its first bare fence are tried, and either one finding code
+    is enough, since compressing code corrupts it while sparing prose only
+    forgoes savings.
+    """
+    raw_lines = _strip_detection_envelope(content).splitlines()
+    lines = [line for line in raw_lines if line.strip()]
+    if len(lines) < _CODE_VIEW_MIN_LINES:
+        return None
+    body_lines = []
+    numbered = 0
+    first_line_no: str | None = None
+    for line in raw_lines:
+        if not line.strip():
+            # Plain ``nl`` leaves blank lines unnumbered; keep them (uncounted)
+            # so Markdown structure such as "heading, blank line" survives.
+            body_lines.append("")
+            continue
+        match = _CODE_VIEW_PREFIX_RE.match(line)
+        if match is not None:
+            body_lines.append(line[match.end() :])
+            numbered += 1
+            if first_line_no is None:
+                # Compared as text: int() of an unbounded digit run can raise.
+                # ``\d`` also matches non-ASCII decimals, so normalize them.
+                digits = (str(unicodedata.decimal(c)) for c in match.group(1))
+                first_line_no = "".join(digits).lstrip("0")
+    if numbered < _CODE_VIEW_MIN_FRACTION * len(lines):
+        return None
+    readings = (False,) if first_line_no == "1" else (False, True)
+    for first_bare_fence_closes in readings:
+        body = _detect_code(_outside_fences(body_lines, first_bare_fence_closes))
+        if body is not None:
+            return _as_code_view(body)
+    inline_fence = _has_inline_fence(body_lines)
+    if inline_fence:
+        # Source with a fence in a string or comment: CommonMark pairing misreads
+        # its closer as an opener, so also read every marker line as a toggle.
+        body = _detect_code(_outside_toggled_fences(body_lines))
+        if body is not None:
+            return _as_code_view(body)
+    # Fence parsing can be fooled (a fence inside a string literal, a view that
+    # skips lines), so code safety must not depend on it: split the view at every
+    # line holding a fence marker and judge each piece alone. Any piece of code
+    # is enough, unless the text outside fences is a Markdown document. A
+    # Markdown fence starts its line, so a fence marker mid-line (in a string
+    # literal or a comment) means source, whatever a licence header looks like.
+    # Only a bounded number of pieces reach the detector: those with the most
+    # lines that look like code, then the largest. A piece left unjudged keeps
+    # the view as code only if the regex code scorer alone would call it code: a
+    # lone keyword-like prose line ("from the archive ...") is not enough.
+    if not inline_fence and _has_markdown_heading(_outside_fences(body_lines, False)):
+        return None
+    ranked = sorted(
+        (
+            (_code_signal_lines(p), sum(1 for line in p if line.strip()), p)
+            for p in _split_at_fence_markers(body_lines)
+        ),
+        key=lambda r: (r[0], r[1]),
+        reverse=True,
+    )
+    ranked = [r for r in ranked if r[1] >= _CODE_VIEW_MIN_LINES]
+    for _, _, piece in ranked[:_CODE_VIEW_MAX_FENCE_PIECES]:
+        body = _detect_code(piece)
+        if body is not None:
+            return _as_code_view(body)
+    if any(_scores_as_code(piece) for _, _, piece in ranked[_CODE_VIEW_MAX_FENCE_PIECES:]):
+        return DetectionResult(content_type=ContentType.SOURCE_CODE, confidence=0.8, metadata={})
+    return None
+
+
+_CODE_SIGNAL_PATTERNS = tuple(p for group in _CODE_PATTERNS.values() for p in group)
+
+
+def _code_signal_lines(lines: list[str]) -> int:
+    """How many of ``lines`` match a source-code pattern (``def``, ``import``, ...)."""
+    return sum(1 for line in lines if any(p.match(line) for p in _CODE_SIGNAL_PATTERNS))
+
+
+def _scores_as_code(lines: list[str]) -> bool:
+    """Whether the regex code scorer calls ``lines`` code, as shown or without blanks.
+
+    It needs several same-language pattern hits at a minimum share of the
+    rows, so it never runs a detector backend and stays cheap per piece.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    return any(
+        (result := _try_detect_code(probe)) is not None
+        and result.confidence >= _CODE_MIN_CONFIDENCE
+        for probe in (as_shown, compact)
+    )
+
+
+_FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")
+# What may precede a Markdown fence on its line: indentation, blockquote and
+# list markers (``> ```text``, ``- ```text``, ``1. ```text``).
+_FENCE_CONTAINER_CHARS = " \t>*+-.)0123456789"
+
+
+def _has_inline_fence(lines: list[str]) -> bool:
+    """Whether a fence marker follows other text on a line, as in a string literal
+    or a comment in source; Markdown never puts its fences there."""
+    for line in lines:
+        m = _FENCE_ANYWHERE_RE.search(line)
+        if m is not None and line[: m.start()].strip(_FENCE_CONTAINER_CHARS):
+            return True
+    return False
+
+
+def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
+    """The runs of lines between lines that contain a fence marker anywhere."""
+    pieces: list[list[str]] = [[]]
+    for line in lines:
+        if _FENCE_ANYWHERE_RE.search(line):
+            pieces.append([])
+        else:
+            pieces[-1].append(line)
+    return pieces
+
+
+def _outside_toggled_fences(lines: list[str]) -> list[str]:
+    """Lines outside examples when every line holding a fence marker toggles."""
+    return [line for piece in _split_at_fence_markers(lines)[::2] for line in piece]
+
+
+def _detect_code(lines: list[str]) -> DetectionResult | None:
+    """A SOURCE_CODE detection of ``lines``, or None.
+
+    The detector samples a fixed number of rows and scores code hits against the
+    non-blank rows among them, so blank rows can either crowd code out of the
+    sample or keep the score above its cutoff. Try the rows as shown, then
+    without blanks; either finding code is enough.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    for probe in dict.fromkeys((as_shown, compact)):
+        if probe.strip():
+            body = _detect_content_chain(probe)
+            if body.content_type is ContentType.SOURCE_CODE:
+                return body
+    return None
+
+
+def _as_code_view(body: DetectionResult) -> DetectionResult:
+    return DetectionResult(
+        content_type=ContentType.SOURCE_CODE,
+        confidence=max(body.confidence, 0.8),
+        metadata=body.metadata,
+    )
+
+
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6} \S")
+
+
+def _has_markdown_heading(lines: list[str]) -> bool:
+    """A ``# Heading`` at column 0 followed by a blank line, as Markdown writes it.
+
+    Code comments rarely look like this: they sit at column 0 only at module
+    level, and are followed by the code they describe, not a blank line.
+    """
+    return any(
+        _MARKDOWN_HEADING_RE.match(line) and i + 1 < len(lines) and not lines[i + 1].strip()
+        for i, line in enumerate(lines)
+    )
+
+
 def _detect_content(content: str) -> DetectionResult:
+    """Detect content type, reading line-numbered code views as source code.
+
+    See ``_detect_content_chain`` for the backend chain; a PLAIN_TEXT verdict
+    is re-checked by ``_try_detect_code_view``.
+    """
+    detection = _detect_content_chain(content)
+    if detection.content_type is ContentType.PLAIN_TEXT:
+        return _try_detect_code_view(content) or detection
+    return detection
+
+
+def _detect_content_chain(content: str) -> DetectionResult:
     """Detect content type via the native chain, with a safe Windows default.
 
     Stage-3d (PR5) wired this through `headroom._core.detect_content_type`,
@@ -2260,9 +2507,15 @@ def _config_namespace(config: Any) -> str:
     # every HEADROOM_* setting is part of the digest, so changing any of them
     # starts a fresh namespace rather than serving output made under another.
     settings = sorted((k, v) for k, v in os.environ.items() if k.startswith("HEADROOM_"))
+    # Kompress-lite's rules live in files, so their digest (not just the
+    # HEADROOM_LITE_RULES path above) decides the namespace: editing a rule
+    # never serves output made under the old rules.
+    from .. import lite
+
     h = hashlib.blake2b(digest_size=8)
     h.update(
-        f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}".encode()
+        f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}"
+        f"|lite={lite.ruleset_version()}".encode()
     )
     return h.hexdigest() + ":"
 
@@ -2502,7 +2755,14 @@ class CompressionCache:
         strategy: str,
         marker_hashes: tuple[str, ...] = (),
     ) -> None:
-        """Store a compressed result (Tier 2).  Thread-safe."""
+        """Store a compressed result (Tier 2).  Thread-safe.
+
+        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        """
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return
         with self._lock:
             self._disk_reads.pop(key, None)
             self._skip.pop(key, None)
@@ -2531,7 +2791,15 @@ class CompressionCache:
                     del self._disk_writes[key]
 
     def mark_skip(self, key: str) -> None:
-        """Mark content as non-compressible (Tier 1).  Thread-safe."""
+        """Mark content as non-compressible (Tier 1).  Thread-safe.
+
+        Not after a CCR write was refused for room in this pass: the output
+        may have stayed verbatim for that reason alone.
+        """
+        from ..cache.compression_store import store_refused_this_pass
+
+        if store_refused_this_pass():
+            return
         with self._lock:
             self._skip_locked(key)
 
@@ -2902,6 +3170,24 @@ def _is_small_shell_result(tool_name: Any, text: Any, bash_tool_names: frozenset
     return name in bash_tool_names and len(text) < _shell_result_min_chars()
 
 
+def _kompress_yield_counts(text: str, result: Any) -> tuple[int, int]:
+    """Input and output size of one Kompress call, for the low-yield pause.
+
+    The governor sums these across its window, so every call must be in one
+    unit, and the unit must cost nothing on the request path. Characters are
+    that unit: the one ``payload_tokens`` itself falls back to, with no
+    tokenizer to load (a cold ``cl100k_base`` load is a download without a
+    timeout, after the ML budget is already charged). Backend counts (word
+    counts, payload tokens) and the router's heuristic estimate are never
+    mixed in. Unchanged text, from a call that gave up on its time budget or
+    an execution slot, is measured once, as zero saving.
+    """
+    compressed = getattr(result, "compressed", text)
+    if not isinstance(compressed, str) or compressed == text:
+        return len(text), len(text)
+    return len(text), len(compressed)
+
+
 @dataclass
 class ContentRouterConfig:
     """Configuration for intelligent content routing.
@@ -3051,6 +3337,7 @@ class ContentRouterConfig:
 
     # CCR (Compress-Cache-Retrieve) settings for SmartCrusher
     ccr_enabled: bool = True  # Enable CCR marker injection for reversible compression
+    file_retrieval: FileRetrieval | None = None
     ccr_inject_marker: bool = True  # Add retrieval markers to compressed content
     smart_crusher_max_items_after_crush: int | None = None
     smart_crusher_with_compaction: bool = True
@@ -3205,6 +3492,7 @@ class _PerRequestRuntimeState:
 
     compression_policy: Any = None
     target_ratio: float | None = None
+    remote_batch: RemoteKompressBatch | None = None
     # Whether an `apply()` call owns this state and the ML budget therefore
     # applies. False on the INSTANCE-SCOPED DEFAULT that direct `compress()`
     # callers read (see `ContentRouter.__init__`): that object is shared by
@@ -3249,6 +3537,7 @@ class _PerRequestRuntimeState:
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
 _runtime_state_var_ids = itertools.count()
+_remote_client_init_lock = threading.Lock()
 
 
 class ContentRouter(Transform):
@@ -3440,6 +3729,11 @@ class ContentRouter(Transform):
         except ValueError:
             self._kompress_max_tokens = 50000
         self._kompress_gate_fires: int = 0
+        # #5105: pause Kompress while its recent calls keep saving almost
+        # nothing (opt-in, HEADROOM_KOMPRESS_MIN_YIELD).
+        from .kompress_yield import KompressYieldGovernor
+
+        self._kompress_yield = KompressYieldGovernor.from_env()
         # Phase 2 (#1171): when enabled, the size-gate routes oversized text to
         # the fast extractive TextCrusher (real prose savings) instead of the
         # LogCompressor (~0 savings on prose). Opt-in, default off.
@@ -3485,6 +3779,13 @@ class ContentRouter(Transform):
             )
         except (TypeError, ValueError):
             self._lossy_min_extra_savings = self._DEFAULT_LOSSY_MIN_EXTRA_SAVINGS
+
+        # Kompress-lite (HEADROOM_LITE=1): deterministic noise rules run before
+        # the LOG / TEXT / KOMPRESS strategies. Loaded once; a bad rule file
+        # raises ConfigurationError here, at startup, not mid-request.
+        from .. import lite
+
+        self._lite_rules: lite.RuleSet | None = lite.default_ruleset() if lite.enabled() else None
 
         # TOIN integration for cross-strategy learning
         self._toin: Any = None
@@ -3668,6 +3969,18 @@ class ContentRouter(Transform):
     def _protect_read_msg_indices(self, value: dict[int, str]) -> None:
         self._get_local_runtime_state().protect_read_msg_indices = value
 
+    def _ratio_skip_is_sticky(self, ratio: float) -> bool:
+        """Whether a ``min_ratio`` rejection may enter the skip set.
+
+        Under prefix replay ``min_ratio`` depends on the turn being rendered,
+        so a rejection is cached only when no threshold would accept the
+        ratio. Otherwise a warm replica would pass through a block a cold one
+        compresses, and the replayed bytes would depend on process history.
+        """
+        if not prefix_replay_enabled():
+            return True
+        return ratio >= max(self.config.min_ratio_relaxed, self.config.min_ratio_aggressive)
+
     def _record_freeze_pin(self, content: str, cached_ratio: float) -> None:
         """Count one freeze divergence (thread-safe) and log it.
 
@@ -3735,7 +4048,11 @@ class ContentRouter(Transform):
         Reads ``HEADROOM_FREEZE_BLOCK_DECISION`` each call so it can be
         toggled per-process without restart in tests. Default off → the
         verdict store is never touched and behaviour is byte-identical.
+        Always off under prefix replay: a verdict frozen in this process would
+        pin bytes a cold replica, applying the tail's own threshold, rejects.
         """
+        if prefix_replay_enabled():
+            return False
         return os.environ.get("HEADROOM_FREEZE_BLOCK_DECISION", "").strip().lower() in {
             "1",
             "true",
@@ -3753,8 +4070,12 @@ class ContentRouter(Transform):
         structural fallback was never considered. Keep the background warmup,
         but let the regular detector choose a safe structural compressor until
         the model is ready.
+
+        Prefix replay never runs Kompress (see ``_try_ml_compressor``), so it
+        never forces it either: readiness differs per replica, and routing on
+        it would send the same output upstream in different bytes.
         """
-        if not self.config.enable_kompress:
+        if not self.config.enable_kompress or prefix_replay_enabled():
             return False
         try:
             compressor = self._get_kompress()
@@ -3910,10 +4231,73 @@ class ContentRouter(Transform):
     ) -> tuple[RouterCompressionResult, float]:
         """Compress with wall-clock timing.  Used by parallel executor."""
         t0 = time.perf_counter()
-        result = self.compress(
-            content, context=context, bias=bias, precomputed_detection=precomputed_detection
-        )
-        return result, (time.perf_counter() - t0) * 1000
+        try:
+            result = self.compress(
+                content, context=context, bias=bias, precomputed_detection=precomputed_detection
+            )
+            return result, (time.perf_counter() - t0) * 1000
+        finally:
+            batch = self._runtime_state_var.get().remote_batch
+            if batch is not None:
+                batch.task_done()
+
+    def _timed_compress_holding_writes(
+        self,
+        hold: bool,
+        content: str,
+        context: str,
+        bias: float,
+        precomputed_detection: DetectionResult | None = None,
+    ) -> tuple[RouterCompressionResult, float, list[Any]]:
+        """:meth:`_timed_compress`, with its CCR writes held back when ``hold``.
+
+        Held writes are returned for ordered admission; otherwise none are.
+        """
+        with defer_writes(hold) as held:
+            result, ms = self._timed_compress(content, context, bias, precomputed_detection)
+        return result, ms, held
+
+    def _admit_in_message_order(
+        self,
+        misses: list[Any],
+        results: list[tuple[RouterCompressionResult, float]],
+        held_writes: list[list[Any]],
+        hits: list[tuple[Any, tuple[str, ...]]],
+        compression_store: Any = None,
+    ) -> tuple[list[Any], list[tuple[RouterCompressionResult, float]]]:
+        """Pin hits' entries and make misses' held writes in message order.
+
+        Under prefix replay every replica must keep the same entries when the
+        store has room for only some, so admission follows message order, not
+        worker timing or what the result cache holds. A miss whose write is
+        refused, or a hit whose entry an earlier write evicted, is compressed
+        again with writes going straight in: its producer then sees the
+        refusal and keeps that output verbatim, as a serial pass would. The
+        returned tasks and results are the misses plus any such hits, for the
+        merge pass (which overwrites the hit's slot).
+        """
+        # (slot, task, miss result or None for a hit, miss held writes, hit hashes)
+        steps: list[tuple[int, Any, Any, list[Any], tuple[str, ...]]] = [
+            (task[0], task, result, held, ())
+            for task, result, held in zip(misses, results, held_writes)
+        ]
+        steps += [(task[0], task, None, [], hashes) for task, hashes in hits]
+        steps.sort(key=lambda step: step[0])
+        tasks: list[Any] = []
+        outcomes: list[tuple[RouterCompressionResult, float]] = []
+        for _, task, result, held, hit_hashes in steps:
+            if result is None:
+                if self._markers_currently_retrievable(
+                    hit_hashes, compression_store=compression_store
+                ):
+                    continue
+            elif admit_deferred(held):
+                tasks.append(task)
+                outcomes.append(result)
+                continue
+            tasks.append(task)
+            outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
+        return tasks, outcomes
 
     def compress(
         self,
@@ -4073,6 +4457,8 @@ class ContentRouter(Transform):
         anyway, swallow at debug level. Compression already succeeded;
         a buggy observer must not turn a 200 into a 500.
         """
+        if recomputing_earlier_turn():
+            return  # a replay recompute; counted when that turn was live
         _record_beacon_shapes(result.routing_log)
         if self._observer is None:
             return
@@ -5661,8 +6047,13 @@ class ContentRouter(Transform):
                 return None
         return elided, _estimate_tokens(elided)
 
-    def _charge_ml_time(self, elapsed: float, text: str) -> None:
+    def _charge_ml_time(
+        self, elapsed: float, text: str, *, seconds_per_token: float | None = None
+    ) -> None:
         """Bill *elapsed* seconds of ML work to this request's budget.
+
+        *seconds_per_token* overrides ``elapsed / tokens(text)`` for calls that
+        shared one remote batch, where *elapsed* covers every item in it.
 
         Also records the worst seconds-per-token seen so far, which is what the
         admission check in :meth:`_try_ml_compressor` projects the NEXT block
@@ -5677,6 +6068,9 @@ class ContentRouter(Transform):
             if not state.ml_budget_active:
                 return
             state.ml_elapsed += max(0.0, elapsed)
+            if seconds_per_token is not None:
+                state.ml_seconds_per_token = max(state.ml_seconds_per_token, seconds_per_token)
+                return
             tokens = _estimate_tokens(text)
             if tokens > 0 and elapsed > 0.0:
                 state.ml_seconds_per_token = max(state.ml_seconds_per_token, elapsed / tokens)
@@ -5715,6 +6109,7 @@ class ContentRouter(Transform):
         context: str,
         question: str | None = None,
         target_ratio: float | None = None,
+        ccr_original: str | None = None,
     ) -> tuple[str, int]:
         """ML-based compression using Kompress.
 
@@ -5729,6 +6124,9 @@ class ContentRouter(Transform):
             content: Content to compress.
             context: User context.
             question: Optional question for QA-aware compression.
+            ccr_original: The whole block ``content`` was cut from. Its marker
+                then points at that block, whose hash a reader can recompute
+                from the tool output alone; a section's hash it cannot.
 
         Returns:
             Tuple of (compressed, token_count).
@@ -5879,7 +6277,24 @@ class ContentRouter(Transform):
         # thread on a 274MB download that races the compression timeout and
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
-        if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
+        # Prefix replay recomputes earlier turns on whichever replica gets the
+        # request: Kompress's readiness and load shedding differ per replica,
+        # so a turn that went out raw on one could come back compressed on
+        # another. Replay takes the non-ML fallback below every time.
+        _replay = prefix_replay_enabled()
+        _yield_governor = None if _replay else getattr(self, "_kompress_yield", None)
+        _yield_ticket = _yield_governor.admit() if _yield_governor is not None else 0
+        if _yield_ticket is None:
+            # Same unchanged-bytes passthrough as the ML budget above: the
+            # router caches the verdict, so the block keeps these bytes on
+            # later turns and the prompt cache holds.
+            return content, _estimate_tokens(content)
+
+        if (
+            self.config.enable_kompress
+            and not _replay
+            and not getattr(self, "_runtime_skip_kompress", False)
+        ):
             compressor = self._get_kompress()
             if compressor:
                 if not compressor.is_ready():
@@ -5926,7 +6341,9 @@ class ContentRouter(Transform):
                         # protected block is lost from the retrieval path. Only set
                         # it when tags were protected so callers/compressors that
                         # don't accept the kwarg are unaffected on the common path.
-                        if protected:
+                        if ccr_original is not None:
+                            compress_kwargs["ccr_original"] = ccr_original
+                        elif protected:
                             compress_kwargs["ccr_original"] = content
                         # F2.2: forward the request's TOIN read-only gate per
                         # call, as _invoke_smart_crusher does for crush() —
@@ -5960,6 +6377,13 @@ class ContentRouter(Transform):
                             or getattr(compressor, "accepts_time_budget_cap", False)
                         ):
                             compress_kwargs["_time_budget_cap_seconds"] = _remaining
+                        if _ml_state.remote_batch is not None and compressor is getattr(
+                            self, "_kompress_remote", None
+                        ):
+                            compress_kwargs["_batch"] = _ml_state.remote_batch
+                        batch = compress_kwargs.get("_batch")
+                        if batch is not None:
+                            batch.start_timer(_estimate_tokens(text_to_compress))
                         _ml_started = time.monotonic()
                         try:
                             result = compressor.compress(text_to_compress, **compress_kwargs)
@@ -5969,9 +6393,24 @@ class ContentRouter(Transform):
                             # same non-preemptible wall clock as a passing one,
                             # and not charging for it let a request retry its
                             # way past the ceiling.
-                            self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
+                            if batch is not None:
+                                batch.stop_timer(
+                                    lambda elapsed, rate: self._charge_ml_time(
+                                        elapsed, text_to_compress, seconds_per_token=rate
+                                    )
+                                )
+                            else:
+                                self._charge_ml_time(
+                                    time.monotonic() - _ml_started, text_to_compress
+                                )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
+                        if _yield_governor is not None and _yield_governor.enabled:
+                            _yield_governor.record(
+                                _yield_ticket,
+                                *_kompress_yield_counts(text_to_compress, result),
+                                time.monotonic() - _ml_started,
+                            )
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
 
@@ -6233,7 +6672,7 @@ class ContentRouter(Transform):
                 out_parts.append(compact_lossless(text, kind))
                 continue
             try:
-                compressed, _ = self._try_ml_compressor(text, query)
+                compressed, _ = self._try_ml_compressor(text, query, ccr_original=content)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
@@ -6569,16 +7008,22 @@ class ContentRouter(Transform):
             # (Modal) deployments are unaffected: os.environ.get with a default
             # distinguishes "unset" (use /compress) from an explicit empty value
             # (the operator's endpoint is already a complete URL).
-            self._kompress_remote = RemoteKompressCompressor(
-                endpoint=endpoint,
-                token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
-                config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
-                path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
-                headers=parse_endpoint_headers(
-                    os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
-                ),
-            )
-            logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
+            # Cold parallel misses must share the same client and connection pool.
+            with _remote_client_init_lock:
+                existing = getattr(self, "_kompress_remote", None)
+                if existing is not None:
+                    return existing
+                self._kompress_remote = RemoteKompressCompressor(
+                    endpoint=endpoint,
+                    token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
+                    config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
+                    path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
+                    batch_path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip(),
+                    headers=parse_endpoint_headers(
+                        os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
+                    ),
+                )
+                logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
         return self._kompress_remote
 
     def _get_image_optimizer(self) -> Any:
@@ -6946,6 +7391,8 @@ class ContentRouter(Transform):
             )
         )
 
+        originals = messages
+        files = self.config.file_retrieval if self.config.ccr_inject_marker else None
         # Pre-process: Read lifecycle management (stale/superseded detection).
         # Lossless mode keeps every Read: a stale notice drops the bytes.
         if self.config.read_lifecycle.enabled and not self.config.lossless:
@@ -7336,6 +7783,14 @@ class ContentRouter(Transform):
         # cache-miss message is not re-detected inside compress().
         _PendingTask = tuple[int, str, str, float, str, bool, "DetectionResult | None"]
         pending_tasks: list[_PendingTask] = []
+        # Prefix replay must forward the same bytes from every replica. When
+        # the CCR store has room for only some of this pass's entries, which
+        # are kept must not depend on worker timing or on what the result
+        # cache holds: misses compress in parallel with their CCR writes held
+        # back, then hits' entries are pinned and misses' writes are made in
+        # message order (see the admission step after Pass 2).
+        replay_admission_in_order = prefix_replay_enabled()
+        ordered_hits: list[tuple[_PendingTask, tuple[str, ...]]] = []
 
         # #856 P2b (flag-gated, default off): net-cost frozen-floor unlock.
         # Without the flag, every message in the provider's prefix cache
@@ -7353,7 +7808,40 @@ class ContentRouter(Transform):
         # only, and the per-block cache_control contract in
         # _process_content_blocks is not net-cost aware, so opening them here
         # would mutate cached blocks ungated.
+        # The gate discounts later edits only when a shallower edit actually
+        # survives publication. Keep the shared cache's raw markers intact.
+        def render_candidate(index: int, candidate: str) -> str:
+            original = originals[index]
+            if netcost_enabled and files is not None and original.get("role") == "tool":
+                source = original.get("content")
+                if isinstance(source, str):
+                    return files.preview(source, candidate)
+            return candidate
+
+        # A gate admission is provisional until its file is published. When
+        # publication fails the slot stays verbatim, so it must not open the
+        # batch floor or count as admitted.
+        def netcost_checkpoint() -> tuple[int | None, dict[str, int], int]:
+            return netcost_batch_state.get("floor"), dict(route_counts), len(transforms_applied)
+
+        def netcost_rollback(checkpoint: tuple[int | None, dict[str, int], int]) -> None:
+            floor, counts, applied = checkpoint
+            netcost_batch_state["floor"] = floor
+            route_counts.clear()
+            route_counts.update(counts)
+            del transforms_applied[applied:]
+
         frozen_unlock_slots: set[int] = set()
+        # Slots Kompress-lite edited: a downstream rejection falls back to the
+        # edited message, the same bytes a later skip-cache hit returns.
+        lited_messages: dict[int, dict[str, Any]] = {}
+
+        def unlite(index: int) -> dict[str, Any]:
+            """The unedited message when its original could not be saved: no cut without a way back."""
+            if lited_messages.pop(index, None) is not None:
+                transforms_applied.remove("router:kompress_lite")
+            return messages[index]
+
         for i, message in enumerate(messages):
             if i < frozen_message_count:
                 if netcost_enabled and isinstance(message.get("content", ""), str):
@@ -7516,7 +8004,8 @@ class ContentRouter(Transform):
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
                 # Small MCP results stay verbatim: twin of the Anthropic
-                # tool_result branch in _process_content_blocks.
+                # tool_result branch in _process_content_blocks. Checked on the
+                # original bytes, before Kompress-lite edits anything.
                 if _is_small_mcp_result(tool_name, content):
                     result_slots[i] = message
                     transforms_applied.append("router:mcp_small_result_verbatim")
@@ -7524,6 +8013,21 @@ class ContentRouter(Transform):
                     if collect_diagnostics:
                         _diag[i] = "protected:mcp_small_result"
                     continue
+
+                # A frozen slot let through for the net-cost gate stays
+                # byte-exact here: lite edits are not priced by that gate.
+                lited = (
+                    None
+                    if i in frozen_unlock_slots
+                    else self._lite_tool_output(
+                        content, tool_call_id, tool_name, tool_call_id in excluded_tool_ids
+                    )
+                )
+                if lited is not None:
+                    content = lited
+                    message = {**message, "content": lited}
+                    lited_messages[i] = message
+                    transforms_applied.append("router:kompress_lite")
 
                 # Bash-search lossless pre-empt: a read-only search (grep/rg/git
                 # grep) run via a shell tool yields byte-losslessly foldable
@@ -7724,14 +8228,34 @@ class ContentRouter(Transform):
                     _diag[i] = "passthrough:cache_skip"
                 continue
 
-            # Tier 2: result cache — reuse compressed output
-            cached = self._cache.get(content_key, kwargs.get("compression_store"))
-            if cached is not None and not self._cached_markers_retrievable(
-                content_key,
-                compression_store=kwargs.get("compression_store"),
-            ):
-                self._cache.invalidate(content_key)
-                cached = None
+            # Tier 2: result cache — reuse compressed output. Under replay the
+            # lookup must not pin the hit's entries yet: they are pinned with
+            # the misses' writes, in message order, after Pass 2.
+            with without_pins() if replay_admission_in_order else nullcontext():
+                cached = self._cache.get(content_key, kwargs.get("compression_store"))
+                if cached is not None and not self._cached_markers_retrievable(
+                    content_key,
+                    compression_store=kwargs.get("compression_store"),
+                ):
+                    self._cache.invalidate(content_key)
+                    cached = None
+            if cached is not None and replay_admission_in_order:
+                hit_hashes = self._cache.get_marker_hashes(content_key)
+                if hit_hashes:
+                    ordered_hits.append(
+                        (
+                            (
+                                i,
+                                content,
+                                context,
+                                msg_bias,
+                                content_key,
+                                enforce_reversibility,
+                                None if force_kompress else detection,
+                            ),
+                            hit_hashes,
+                        )
+                    )
             if cached is not None:
                 cached_compressed, cached_ratio, cached_strategy = cached
                 # Cache-churn fix: if a verdict was frozen for this block on a
@@ -7753,6 +8277,8 @@ class ContentRouter(Transform):
                 # Re-check ratio against the active threshold (shifts with
                 # context pressure unless pinned by a frozen verdict).
                 if cached_ratio < accept_threshold:
+                    cached_compressed = render_candidate(i, cached_compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=i,
                         original_tokens=tokenizer.count_text(content),
@@ -7770,6 +8296,17 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[i] = "passthrough:netcost_blocked"
                     else:
+                        if files is not None and message.get("role") == "tool":
+                            source = originals[i].get("content")
+                            if isinstance(source, str):
+                                published = files.render(source, cached[0])
+                                if published == source:
+                                    netcost_rollback(checkpoint)
+                                    result_slots[i] = unlite(i)
+                                    if collect_diagnostics:
+                                        _diag[i] = "passthrough:file_unpublished"
+                                    continue
+                                cached_compressed = published
                         result_slots[i] = {**message, "content": cached_compressed}
                         transforms_applied.append(f"router:{cached_strategy}:{cached_ratio:.2f}")
                         compressed_details.append(f"{cached_strategy}:{cached_ratio:.2f}")
@@ -7793,7 +8330,8 @@ class ContentRouter(Transform):
                     # Threshold tightened — no longer qualifies. Move to skip.
                     # (Unreachable when the verdict is frozen-compress: the
                     # accept_threshold is pinned to 1.0 above.)
-                    self._cache.move_to_skip(content_key)
+                    if self._ratio_skip_is_sticky(cached_ratio):
+                        self._cache.move_to_skip(content_key)
                     result_slots[i] = message
                     route_counts["ratio_too_high"] += 1
                     if collect_diagnostics:
@@ -7822,84 +8360,91 @@ class ContentRouter(Transform):
             )
 
         # --- Pass 2: Parallel compression of all cache-miss messages ---
-        if pending_tasks:
+        if pending_tasks or ordered_hits:
             _ccr_store = self._resolve_ccr_store(kwargs.get("compression_store"))
             _ccr_write_seq_before = (
                 getattr(_ccr_store, "write_seq", None) if _ccr_store is not None else None
             )
             max_workers = min(len(pending_tasks), _compress_workers())
             t_parallel_start = time.perf_counter()
+            # Under replay each task's CCR writes are held back, then made in
+            # message order by the admission step below.
+            held_writes: list[list[Any]] = []
 
             if max_workers <= 1 or len(pending_tasks) == 1:
                 # Single task or parallelism disabled — compress inline
                 task_results = []
                 for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
                     t0 = time.perf_counter()
-                    deadline_s = _compression_deadline_seconds() if len(pending_tasks) == 1 else 0.0
-                    if deadline_s:
-                        box: dict[str, Any] = {}
+                    with defer_writes(replay_admission_in_order) as held:
+                        deadline_s = (
+                            _compression_deadline_seconds() if len(pending_tasks) == 1 else 0.0
+                        )
+                        if deadline_s:
+                            box: dict[str, Any] = {}
 
-                        def _run(
-                            _box: dict[str, Any] = box,
-                            _content: str = task_content,
-                            _context: str = task_ctx,
-                            _bias: float = task_bias,
-                            _detection: DetectionResult | None = task_detection,
-                        ) -> None:
-                            try:
-                                _box["result"] = self.compress(
-                                    _content,
-                                    context=_context,
-                                    bias=_bias,
-                                    precomputed_detection=_detection,
+                            def _run(
+                                _box: dict[str, Any] = box,
+                                _content: str = task_content,
+                                _context: str = task_ctx,
+                                _bias: float = task_bias,
+                                _detection: DetectionResult | None = task_detection,
+                            ) -> None:
+                                try:
+                                    _box["result"] = self.compress(
+                                        _content,
+                                        context=_context,
+                                        bias=_bias,
+                                        precomputed_detection=_detection,
+                                    )
+                                except BaseException as exc:  # noqa: BLE001
+                                    _box["error"] = exc
+
+                            # ponytail: daemon watchdog cannot stop native GIL holds; native layer owns that fix.
+                            # #3486/#3556: `threading.Thread` does NOT copy the calling
+                            # thread's `contextvars.Context`, so the watchdog thread
+                            # would otherwise see the ContextVar *default*
+                            # `_PerRequestRuntimeState` instead of the state this
+                            # `apply()` call bound — silently losing force_kompress /
+                            # target_ratio / kompress_model / compression_policy /
+                            # read-protection sets for this request. Snapshot the
+                            # context now and run `_run` inside it on the worker
+                            # thread so it observes exactly what the calling thread
+                            # would have.
+                            _watchdog_ctx = copy_context()
+                            worker = threading.Thread(
+                                target=_watchdog_ctx.run,
+                                args=(_run,),
+                                name="headroom-single-compress-watchdog",
+                                daemon=True,
+                            )
+                            worker.start()
+                            worker.join(deadline_s)
+                            if worker.is_alive():
+                                logger.warning(
+                                    "ContentRouter single-cache-miss compression exceeded %.1fs; "
+                                    "failing open via PASSTHROUGH",
+                                    deadline_s,
                                 )
-                            except BaseException as exc:  # noqa: BLE001
-                                _box["error"] = exc
-
-                        # ponytail: daemon watchdog cannot stop native GIL holds; native layer owns that fix.
-                        # #3486/#3556: `threading.Thread` does NOT copy the calling
-                        # thread's `contextvars.Context`, so the watchdog thread
-                        # would otherwise see the ContextVar *default*
-                        # `_PerRequestRuntimeState` instead of the state this
-                        # `apply()` call bound — silently losing force_kompress /
-                        # target_ratio / kompress_model / compression_policy /
-                        # read-protection sets for this request. Snapshot the
-                        # context now and run `_run` inside it on the worker
-                        # thread so it observes exactly what the calling thread
-                        # would have.
-                        _watchdog_ctx = copy_context()
-                        worker = threading.Thread(
-                            target=_watchdog_ctx.run,
-                            args=(_run,),
-                            name="headroom-single-compress-watchdog",
-                            daemon=True,
-                        )
-                        worker.start()
-                        worker.join(deadline_s)
-                        if worker.is_alive():
-                            logger.warning(
-                                "ContentRouter single-cache-miss compression exceeded %.1fs; "
-                                "failing open via PASSTHROUGH",
-                                deadline_s,
-                            )
-                            r = RouterCompressionResult(
-                                compressed=task_content,
-                                original=task_content,
-                                strategy_used=CompressionStrategy.PASSTHROUGH,
-                            )
-                        elif "error" in box:
-                            raise box["error"]
+                                r = RouterCompressionResult(
+                                    compressed=task_content,
+                                    original=task_content,
+                                    strategy_used=CompressionStrategy.PASSTHROUGH,
+                                )
+                            elif "error" in box:
+                                raise box["error"]
+                            else:
+                                r = box["result"]
                         else:
-                            r = box["result"]
-                    else:
-                        r = self.compress(
-                            task_content,
-                            context=task_ctx,
-                            bias=task_bias,
-                            precomputed_detection=task_detection,
-                        )
-                    compress_ms = (time.perf_counter() - t0) * 1000
-                    task_results.append((r, compress_ms))
+                            r = self.compress(
+                                task_content,
+                                context=task_ctx,
+                                bias=task_bias,
+                                precomputed_detection=task_detection,
+                            )
+                        compress_ms = (time.perf_counter() - t0) * 1000
+                        task_results.append((r, compress_ms))
+                    held_writes.append(held)
             else:
                 # Parallel compression via thread pool.
                 # #3486/#3556: `ThreadPoolExecutor.submit` does NOT copy the
@@ -7911,6 +8456,25 @@ class ContentRouter(Transform):
                 # concurrently — it raises `RuntimeError` — so the snapshot
                 # must not be shared/reused across submissions) and run
                 # `_timed_compress` inside it on the worker thread.
+                if (
+                    self.config.enable_kompress
+                    and not self._runtime_skip_kompress
+                    and self._runtime_kompress_model != "disabled"
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip()
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT", "").strip()
+                ):
+                    from .kompress_remote import RemoteKompressBatch
+
+                    _batch_state = self._runtime_state_var.get()
+
+                    def _budget_left(state: _PerRequestRuntimeState = _batch_state) -> float | None:
+                        budget = _ml_stage_deadline_seconds() if state.ml_budget_active else 0.0
+                        return budget - state.ml_elapsed if budget > 0 else None
+
+                    _batch_state.remote_batch = RemoteKompressBatch(
+                        max_workers, len(pending_tasks), budget_left=_budget_left
+                    )
+                task_results = []
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
                     for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
@@ -7918,14 +8482,27 @@ class ContentRouter(Transform):
                         futures.append(
                             executor.submit(
                                 _task_ctx_snapshot.run,
-                                self._timed_compress,
+                                self._timed_compress_holding_writes,
+                                replay_admission_in_order,
                                 task_content,
                                 task_ctx,
                                 task_bias,
                                 task_detection,
                             )
                         )
-                    task_results = [f.result() for f in futures]
+                    for future in futures:
+                        r, compress_ms, held = future.result()
+                        task_results.append((r, compress_ms))
+                        held_writes.append(held)
+
+            if replay_admission_in_order:
+                pending_tasks, task_results = self._admit_in_message_order(
+                    pending_tasks,
+                    task_results,
+                    held_writes,
+                    ordered_hits,
+                    compression_store=kwargs.get("compression_store"),
+                )
 
             parallel_ms = (time.perf_counter() - t_parallel_start) * 1000
             compressor_timing["parallel_compress_total"] = parallel_ms
@@ -7935,7 +8512,7 @@ class ContentRouter(Transform):
                 result,
                 compress_ms,
             ) in zip(pending_tasks, task_results):
-                message = messages[slot_idx]
+                message = lited_messages.get(slot_idx, messages[slot_idx])
                 strategy_key = f"compressor:{result.strategy_used.value}"
                 compressor_timing[strategy_key] = (
                     compressor_timing.get(strategy_key, 0.0) + compress_ms
@@ -8013,10 +8590,12 @@ class ContentRouter(Transform):
                     # re-applies a tighter min_ratio to this block.
                     if freeze_decision:
                         self._record_frozen_verdict(content_key, True)
+                    candidate = render_candidate(slot_idx, result.compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=slot_idx,
                         original_tokens=tokenizer.count_text(task_content),
-                        compressed_tokens=tokenizer.count_text(result.compressed),
+                        compressed_tokens=tokenizer.count_text(candidate),
                         suffix_tokens=netcost_suffix_tokens,
                         route_counts=route_counts,
                         transforms_applied=transforms_applied,
@@ -8028,7 +8607,17 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[slot_idx] = "passthrough:netcost_blocked"
                         continue
-                    result_slots[slot_idx] = {**message, "content": result.compressed}
+                    if files is not None and message.get("role") == "tool":
+                        source = originals[slot_idx].get("content")
+                        if isinstance(source, str):
+                            candidate = files.render(source, result.compressed)
+                            if candidate == source:
+                                netcost_rollback(checkpoint)
+                                result_slots[slot_idx] = unlite(slot_idx)
+                                if collect_diagnostics:
+                                    _diag[slot_idx] = "passthrough:file_unpublished"
+                                continue
+                    result_slots[slot_idx] = {**message, "content": candidate}
                     transforms_applied.append(
                         f"router:{result.strategy_used.value}:{accept_ratio:.2f}"
                     )
@@ -8043,7 +8632,8 @@ class ContentRouter(Transform):
                         route_counts["netcost_frozen_unlocked"] += 1
                 else:
                     # Didn't compress — add to skip set
-                    self._cache.mark_skip(content_key)
+                    if self._ratio_skip_is_sticky(accept_ratio):
+                        self._cache.mark_skip(content_key)
                     result_slots[slot_idx] = message
                     route_counts["ratio_too_high"] += 1
                     if collect_diagnostics:
@@ -8055,6 +8645,13 @@ class ContentRouter(Transform):
                     # entry can still expire/refresh per the existing TTL).
                     if freeze_decision and model_ready:
                         self._record_frozen_verdict(content_key, False)
+
+        if files is not None:
+            for index, slot in enumerate(result_slots):
+                if slot is not None and (
+                    index >= frozen_message_count or index in frozen_unlock_slots
+                ):
+                    result_slots[index] = files.message(originals[index], slot)
 
         # Build final message list from slots
         transformed_messages = [m for m in result_slots if m is not None]
@@ -8194,7 +8791,7 @@ class ContentRouter(Transform):
             tokens_before=tokens_before,
             tokens_after=tokens_after,
             transforms_applied=all_transforms if all_transforms else ["router:noop"],
-            markers_inserted=lifecycle_ccr_hashes,
+            markers_inserted=[] if files is not None else lifecycle_ccr_hashes,
             warnings=warnings,
             timing=compressor_timing,
             message_decisions=message_decisions,
@@ -8594,6 +9191,42 @@ class ContentRouter(Transform):
             compression_store=compression_store,
         )
 
+    def _lite_tool_output(
+        self,
+        text: Any,
+        tool_call_id: str,
+        tool_name: str,
+        excluded: bool,
+        *,
+        is_error: bool = False,
+    ) -> str | None:
+        """Kompress-lite's rules over one tool output (HEADROOM_LITE=1); None if unchanged.
+
+        Runs before the router's other gates so the noise it drops is gone for
+        all of them: what remains is treated as the tool's output, CCR originals
+        included. File reads (read tools, and shell cat/sed/head whether or not
+        HEADROOM_PROTECT_READS is set) and excluded tools are left alone: the
+        agent patches reads by exact match. So are outputs the error-output
+        guard keeps verbatim (#847), judged here on the unedited text.
+        Deterministic, so stateless recomputation gives the same bytes.
+        """
+        if self._lite_rules is None or self.config.lossless or not isinstance(text, str):
+            return None
+        if (
+            self.config.protect_error_outputs
+            and len(text) <= self.config.error_protection_max_chars
+            and (is_error or content_has_strong_error_indicators(text))
+        ):
+            return None
+        if (
+            excluded
+            or is_tool_excluded(tool_name, DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS)
+            or _is_read_command(getattr(self, "_tool_call_commands", {}).get(tool_call_id, ""))
+        ):
+            return None
+        out = self._lite_rules.apply(text)
+        return out if out != text else None
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -8871,8 +9504,8 @@ class ContentRouter(Transform):
                 tool_text = (
                     _join_tool_result_text_blocks(tool_content) if _tr_list_form else tool_content
                 )
-
-                # Small MCP results stay verbatim (see _is_small_mcp_result).
+                # Small MCP results stay verbatim (see _is_small_mcp_result),
+                # judged on the original bytes, before Kompress-lite runs.
                 if _is_small_mcp_result(tool_name, tool_text):
                     new_blocks.append(block)
                     transforms_applied.append("router:mcp_small_result_verbatim")
@@ -8881,6 +9514,30 @@ class ContentRouter(Transform):
                             route_counts.get("mcp_small_result", 0) + 1
                         )
                     continue
+
+                # Lite re-wraps a list into one block, which would lose a
+                # cache_control breakpoint on any block but the last.
+                lited = (
+                    None
+                    if _tr_list_form
+                    and any(
+                        isinstance(b, dict) and _carries_cache_control(b) for b in tool_content[:-1]
+                    )
+                    else self._lite_tool_output(
+                        tool_text,
+                        tool_use_id,
+                        tool_name,
+                        tool_use_id in excluded_tool_ids,
+                        is_error=block.get("is_error") is True,
+                    )
+                )
+                if lited is not None:
+                    tool_text = lited
+                    # Keep the last block's own keys (a cache_control marker) on re-wrap.
+                    tool_content = [{**tool_content[-1], "text": lited}] if _tr_list_form else lited
+                    block = {**block, "content": tool_content}
+                    any_compressed = True
+                    transforms_applied.append("router:kompress_lite")
 
                 # Bash-search lossless pre-empt (twin of the string-form path):
                 # fold read-only search output (grep/rg/git grep) byte-losslessly
@@ -9206,7 +9863,8 @@ class ContentRouter(Transform):
             # Threshold tightened — move result to skip set.
             # (Unreachable when the verdict is frozen-compress: the
             # accept_threshold is pinned to 1.0 above.)
-            self._cache.move_to_skip(content_key)
+            if self._ratio_skip_is_sticky(cached_ratio):
+                self._cache.move_to_skip(content_key)
             if route_counts is not None:
                 route_counts["ratio_too_high"] = route_counts.get("ratio_too_high", 0) + 1
             return None, False
@@ -9342,7 +10000,8 @@ class ContentRouter(Transform):
         # Didn't compress enough — add to skip set. In lossless-only mode this is
         # a "no fold available" passthrough (code/text left verbatim), not a
         # rejected lossy compression, so bucket it as lossless_noop.
-        self._cache.mark_skip(content_key)
+        if self._ratio_skip_is_sticky(result.compression_ratio):
+            self._cache.mark_skip(content_key)
         if route_counts is not None:
             route_counts[_noop_bucket] = route_counts.get(_noop_bucket, 0) + 1
         # Caveat (1): only freeze a "skip" verdict when the ML model is actually

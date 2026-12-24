@@ -19785,6 +19785,7 @@ function createHeadroomRetrieveTool(config2) {
 
 // src/transport.ts
 import { createRequire, syncBuiltinESMExports } from "module";
+import { promisify } from "util";
 var nodeRequire = createRequire(import.meta.url);
 var http = nodeRequire("node:http");
 var https = nodeRequire("node:https");
@@ -19795,6 +19796,7 @@ var BASE_URL_HEADER = "x-headroom-base-url";
 var ORIGINAL_PATH_HEADER = "x-headroom-original-path";
 var PROJECT_HEADER = "x-headroom-project";
 var SESSION_TOKEN_HEADER = "x-headroom-session-token";
+var MODEL_CONTEXT_HEADER = "x-headroom-model-context";
 function projectHeaderValue(project) {
   return encodeURIComponent(project);
 }
@@ -19909,24 +19911,18 @@ function wrapSpawn(originalSpawn) {
     return Reflect.apply(originalSpawn, this, injectOptionsEnv(args, optionIndex, state));
   };
 }
-function wrapExec(originalExec) {
-  return function headroomExec(...args) {
+function wrapExec(original, optionsIndex) {
+  const wrap = (fn) => function headroomExec(...args) {
     const state = getState();
-    if (!state) {
-      return Reflect.apply(originalExec, this, args);
-    }
-    return Reflect.apply(originalExec, this, injectOptionsEnv(args, 1, state));
+    const forwarded = state ? injectOptionsEnv(args, optionsIndex(args), state) : args;
+    return Reflect.apply(fn, this, forwarded);
   };
-}
-function wrapExecFile(originalExecFile) {
-  return function headroomExecFile(...args) {
-    const state = getState();
-    if (!state) {
-      return Reflect.apply(originalExecFile, this, args);
-    }
-    const optionIndex = optionsIndexAfterArgs(args);
-    return Reflect.apply(originalExecFile, this, injectOptionsEnv(args, optionIndex, state));
-  };
+  const wrapped = wrap(original);
+  const nativePromisified = Object.getOwnPropertyDescriptor(original, promisify.custom)?.value;
+  if (typeof nativePromisified === "function") {
+    Object.defineProperty(wrapped, promisify.custom, { value: wrap(nativePromisified) });
+  }
+  return wrapped;
 }
 function wrapFork(originalFork) {
   return function headroomFork(...args) {
@@ -20341,8 +20337,8 @@ function installHeadroomTransport(options) {
   https.get = wrapGet(https.request);
   http2.connect = wrapHttp2Connect(state.originalHttp2Connect);
   childProcess.spawn = wrapSpawn(state.originalChildSpawn);
-  childProcess.exec = wrapExec(state.originalChildExec);
-  childProcess.execFile = wrapExecFile(state.originalChildExecFile);
+  childProcess.exec = wrapExec(state.originalChildExec, () => 1);
+  childProcess.execFile = wrapExec(state.originalChildExecFile, optionsIndexAfterArgs);
   childProcess.fork = wrapFork(state.originalChildFork);
   syncBuiltinESMExports();
   return () => uninstallHeadroomTransport();
@@ -20480,6 +20476,7 @@ function routeModelsThroughProxy(models, proxyUrl, project, excludeHosts, sessio
     if (!modelBaseRoutesThroughProxy(baseURL, proxyUrl, excludeHosts)) continue;
     if (suffix === "/messages" && !anthropicBaseKeepsPath(baseURL)) continue;
     const upstream = new URL(baseURL);
+    const contextWindow = modelInputBudget(model.limit);
     models.update(providerID, modelID, (draft) => {
       draft.settings = { ...draft.settings, baseURL: `${proxyUrl}/v1` };
       draft.headers = {
@@ -20487,10 +20484,21 @@ function routeModelsThroughProxy(models, proxyUrl, project, excludeHosts, sessio
         [BASE_URL_HEADER]: upstream.origin,
         [ORIGINAL_PATH_HEADER]: `${trimTrailingSlashes(upstream.pathname)}${suffix}`,
         [PROJECT_HEADER]: projectHeaderValue(project),
-        ...sessionToken ? { [SESSION_TOKEN_HEADER]: sessionToken } : {}
+        ...sessionToken ? { [SESSION_TOKEN_HEADER]: sessionToken } : {},
+        ...contextWindow ? { [MODEL_CONTEXT_HEADER]: contextWindow } : {}
       };
     });
   }
+}
+function modelInputBudget(limit) {
+  if (!limit || typeof limit !== "object") return void 0;
+  const { input: input2, context } = limit;
+  for (const value of [input2, context]) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+      return String(value);
+    }
+  }
+  return void 0;
 }
 function modelBaseUrls(models) {
   const urls = /* @__PURE__ */ new Set();

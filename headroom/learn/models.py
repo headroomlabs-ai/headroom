@@ -121,6 +121,13 @@ class SessionData:
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     source: str = "main"  # "main" | "subagent" | "workflow" — where this transcript came from
+    # For a subagent or workflow transcript, the session that spawned it ("" if unknown).
+    parent_session_id: str = ""
+    # The directory the session ran in, when its transcript says and the scanner
+    # does not already group sessions by project; "" when the scanner groups them
+    # (the session ran at the project root); None when the scanner pools sessions
+    # from many directories and this transcript does not say which.
+    cwd: str | None = ""
 
     @property
     def failure_count(self) -> int:

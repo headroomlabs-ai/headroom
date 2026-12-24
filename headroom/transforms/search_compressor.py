@@ -42,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import cast
 
-from .base import persist_rust_ccr_entry
+from .base import rust_cut_retrievable
 
 # ─── Public dataclasses (preserve existing import surface) ──────────────────
 
@@ -141,25 +141,32 @@ class SearchCompressor:
 
         cfg = config or SearchCompressorConfig()
         self.config = cfg
-        # `min_compression_ratio_for_ccr` was inlined as 0.8 in the
-        # Python original; promoted to a config field on the Rust side
-        # but defaulted to 0.8 here so the existing Python config
-        # surface is unchanged.
-        self._rust = _RustSearchCompressor(
-            _RustSearchCompressorConfig(
-                max_matches_per_file=cfg.max_matches_per_file,
-                always_keep_first=cfg.always_keep_first,
-                always_keep_last=cfg.always_keep_last,
-                max_total_matches=cfg.max_total_matches,
-                max_files=cfg.max_files,
-                context_keywords=list(cfg.context_keywords),
-                boost_errors=cfg.boost_errors,
-                enable_ccr=cfg.enable_ccr,
-                min_matches_for_ccr=cfg.min_matches_for_ccr,
-                min_compression_ratio_for_ccr=0.8,
-                group_by_file=getattr(cfg, "group_by_file", False),
+
+        # Every cut carries a retrieval marker (ratio gate 1.0): below the
+        # old 0.8 gate the dropped matches went out with no way back.
+        def rust_compressor(group_by_file: bool) -> _RustSearchCompressor:
+            return _RustSearchCompressor(
+                _RustSearchCompressorConfig(
+                    max_matches_per_file=cfg.max_matches_per_file,
+                    always_keep_first=cfg.always_keep_first,
+                    always_keep_last=cfg.always_keep_last,
+                    max_total_matches=cfg.max_total_matches,
+                    max_files=cfg.max_files,
+                    context_keywords=list(cfg.context_keywords),
+                    boost_errors=cfg.boost_errors,
+                    enable_ccr=cfg.enable_ccr,
+                    min_matches_for_ccr=cfg.min_matches_for_ccr,
+                    min_compression_ratio_for_ccr=1.0,
+                    group_by_file=group_by_file,
+                )
             )
-        )
+
+        grouped = getattr(cfg, "group_by_file", False)
+        self._rust = rust_compressor(grouped)
+        # Path grouping rewrites every line without dropping one. To tell
+        # that lossless reformat from a cut, the same input runs through the
+        # ungrouped compressor: if it comes back unchanged, nothing was cut.
+        self._rust_flat = rust_compressor(False) if grouped else None
 
     # ─── Public API ─────────────────────────────────────────────────────
 
@@ -175,10 +182,16 @@ class SearchCompressor:
         # store. The Rust crate already wrote to its in-memory test
         # store; promote that to the long-lived Python store so the
         # marker remains retrievable beyond the request lifecycle.
-        if cache_key is not None and not persist_rust_ccr_entry(
-            content, rust_result.compressed, cache_key, source="search"
+        # A lossless regrouping needs no marker, but must still save tokens.
+        lossless_regroup = cache_key is None and self._is_lossless_regroup(content, context, bias)
+        if not rust_cut_retrievable(
+            content,
+            rust_result.compressed,
+            cache_key,
+            enable_ccr=self.config.enable_ccr and not lossless_regroup,
+            source="search",
         ):
-            return SearchCompressionResult(  # unstored original: no marker
+            return SearchCompressionResult(  # no stored original, so nothing may be cut
                 compressed=content,
                 original=content,
                 original_match_count=rust_result.original_match_count,
@@ -198,6 +211,18 @@ class SearchCompressor:
             cache_key=cache_key,
             summaries=summaries,
         )
+
+    def _is_lossless_regroup(self, content: str, context: str, bias: float) -> bool:
+        """Whether grouped output keeps every input line, so needs no marker."""
+        if self._rust_flat is None:
+            return False
+        # The grouped heading drops a row's leading whitespace, which the
+        # flat render keeps: " a.py:1:x" would land under "a.py".
+        if any(line[:1].isspace() for line in content.splitlines()):
+            return False
+        # The flat render also drops the final newline: a format change, not a cut.
+        flat = self._rust_flat.compress(content, context, bias).compressed
+        return bool(flat == content.removesuffix("\n"))
 
 
 __all__ = [
