@@ -280,8 +280,13 @@ def _build_system_context(alpn: list[str]) -> ssl.SSLContext:
         *(os.environ.get(var) for var in _ADDITIVE_CA_VARS),
     )
     cached = _system_ctx_cache.get(key)
-    if cached is not None:
-        return cached
+    if cached is None:
+        cached = _system_ctx_cache[key] = _new_system_context(alpn)
+    return cached
+
+
+def _new_system_context(alpn: list[str]) -> ssl.SSLContext:
+    """An unshared :func:`_build_system_context`."""
     import truststore
 
     ctx: ssl.SSLContext = _require_tls12(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
@@ -301,7 +306,6 @@ def _build_system_context(alpn: list[str]) -> ssl.SSLContext:
     for path in _additive_ca_paths():
         ctx.load_verify_locations(cafile=path)
     ctx.set_alpn_protocols(alpn)
-    _system_ctx_cache[key] = ctx
     return ctx
 
 
@@ -512,6 +516,53 @@ def build_websocket_ssl() -> ssl.SSLContext:
     return _build_context(["http/1.1"], _stdlib_default_context)
 
 
+def _httpx2_context() -> ssl.SSLContext:
+    """Headroom's trust for ``httpx2`` clients (``huggingface_hub`` 2.x downloads).
+
+    Always a new context: truststore switches ``check_hostname`` off while it
+    configures a handshake, so one shared with another consumer (the WebSocket
+    context) could leave that consumer's peer unchecked.
+
+    Unlike :func:`_build_context`, extra roots and the strict toggle apply on
+    top of certifi, never the stdlib default store, which holds OS-only roots.
+    """
+    if _system_store_enabled():
+        try:
+            return _new_system_context(["http/1.1"])
+        except Exception as exc:
+            logger.warning("event=ssl_system_store_failed error=%r (falling back to bundled)", exc)
+    replacement = _replacement_ca_path()
+    if replacement is not None:
+        ctx = _replacement_ca_context(replacement)
+    else:
+        ctx = _bundled_default_context()
+        additive = _additive_ca_paths()
+        for path in additive:
+            ctx.load_verify_locations(cafile=path)
+        if additive:
+            ctx = _relax_x509_strict_for_custom_ca(ctx, path=additive[0])
+        elif tls_strict_disabled():
+            ctx = _clear_x509_strict(ctx, reason="env_toggle")
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
+def _pin_httpx2_trust() -> None:
+    """Make every ``httpx2`` client's default verification follow Headroom's trust.
+
+    ``httpx2`` trusts the OS store only, unless told otherwise: without this,
+    certifi and the additive bundles are lost under the default policy, and an
+    operator who left ``system`` out still gets the OS store. ``httpx2`` looks
+    ``default_ssl_context`` up on ``httpcore2`` each time it builds a client.
+    """
+    try:
+        import httpcore2
+    except ImportError:
+        return
+
+    httpcore2.default_ssl_context = lambda *, _trust_env=True: _httpx2_context()
+
+
 def ensure_process_trust() -> bool:
     """Make every TLS client in this *application* process use the OS store.
 
@@ -528,10 +579,12 @@ def ensure_process_trust() -> bool:
 
     Skipped when the operator pinned a replacement bundle (``SSL_CERT_FILE`` /
     ``REQUESTS_CA_BUNDLE``) or opted out via ``HEADROOM_CERT_STORE``.
-    Idempotent. Returns True when injection is in place.
+    ``httpx2`` picks its own store, so it is pointed at the configured trust
+    in every case. Idempotent. Returns True when injection is in place.
     """
     global _process_trust_injected
     os.environ[PROCESS_TRUST_ENV] = "1"
+    _pin_httpx2_trust()
     if _process_trust_injected:
         return True
     if not _system_store_enabled():
