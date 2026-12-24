@@ -316,12 +316,17 @@ _BILLABLE_ROUTES = [
 ]
 
 
-def _app_with_upstream(upstream: _RecordingUpstream, budget_limit_usd: float):  # noqa: ANN202
+def _app_with_upstream(  # noqa: ANN202
+    upstream: _RecordingUpstream,
+    budget_limit_usd: float,
+    bedrock_api_url: str | None = None,
+):
     return create_app(
         ProxyConfig(
             openai_api_url=upstream.url,
             anthropic_api_url=upstream.url,
             gemini_api_url=upstream.url,
+            bedrock_api_url=bedrock_api_url,
             optimize=False,
             cache_enabled=False,
             rate_limit_enabled=False,
@@ -368,6 +373,56 @@ def test_budget_with_room_still_forwards_billable_non_generation_routes(
             _app_with_upstream(upstream, budget_limit_usd=1000.0), client=("127.0.0.1", 50000)
         ) as client:
             response = client.post(path, headers=headers, json=body)
+    finally:
+        upstream.close()
+
+    assert response.status_code != 429
+    assert upstream.paths, "request never reached the upstream"
+
+
+# Bedrock InvokeModel bills the upstream gateway too. #5149 guarded the batch and
+# passthrough routes; these two routes kept forwarding with the budget spent.
+_BEDROCK_MODEL = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+_BEDROCK_BODY = {
+    "anthropic_version": "bedrock-2023-05-31",
+    "max_tokens": 16,
+    "messages": _MSG,
+}
+_BEDROCK_ROUTES = [
+    pytest.param(f"/model/{_BEDROCK_MODEL}/invoke", id="bedrock-invoke"),
+    pytest.param(
+        f"/model/{_BEDROCK_MODEL}/invoke-with-response-stream",
+        id="bedrock-invoke-with-response-stream",
+    ),
+]
+
+
+@pytest.mark.parametrize("path", _BEDROCK_ROUTES)
+def test_exhausted_budget_rejects_bedrock_invoke_before_upstream(path: str) -> None:
+    upstream = _RecordingUpstream()
+    try:
+        with TestClient(
+            _app_with_upstream(upstream, budget_limit_usd=0.0, bedrock_api_url=upstream.url),
+            client=("127.0.0.1", 50000),
+        ) as client:
+            response = client.post(path, headers=_OPENAI, json=_BEDROCK_BODY)
+    finally:
+        upstream.close()
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Budget exceeded for daily period"
+    assert upstream.paths == []
+
+
+@pytest.mark.parametrize("path", _BEDROCK_ROUTES)
+def test_budget_with_room_still_forwards_bedrock_invoke(path: str) -> None:
+    upstream = _RecordingUpstream()
+    try:
+        with TestClient(
+            _app_with_upstream(upstream, budget_limit_usd=1000.0, bedrock_api_url=upstream.url),
+            client=("127.0.0.1", 50000),
+        ) as client:
+            response = client.post(path, headers=_OPENAI, json=_BEDROCK_BODY)
     finally:
         upstream.close()
 
