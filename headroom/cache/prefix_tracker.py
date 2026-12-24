@@ -117,6 +117,12 @@ _resolved_turn: ContextVar[tuple[Any, int, tuple[Any, ...] | None] | None] = Con
     "headroom_resolved_lineage_turn", default=None
 )
 
+# (tracker, provider TTL) the current request asked for, so a concurrent
+# request on the same tracker cannot swap in its TTL before this one's response.
+_requested_cache_ttl: ContextVar[tuple[Any, int | None] | None] = ContextVar(
+    "headroom_requested_cache_ttl", default=None
+)
+
 
 @dataclass
 class PrefixFreezeConfig:
@@ -1320,6 +1326,14 @@ class PrefixCacheTracker:
         self.provider = provider
         self.config = config or PrefixFreezeConfig()
         self._cache_ttl_seconds: int | None = None
+        # The provider TTL of the latest turn upstream confirmed, and that TTL
+        # as of the request being served (snapshotted at fetch). The cached
+        # prefix lives on the previous turn's clock: a read restarts the
+        # entry's own lifetime. The request's own TTL waits in the pending slot
+        # until its response shows it wrote the cache.
+        self._last_turn_cache_ttl_seconds: int | None = None
+        self._pending_turn_cache_ttl_seconds: int | None = None
+        self._prev_cache_ttl_at_fetch: int | None = None
         self._cached_token_count: int = 0
         self._cached_message_count: int = 0
         self._turn_number: int = 0
@@ -1414,6 +1428,25 @@ class PrefixCacheTracker:
 
         # Compute total cached tokens (read + write = what's in cache now)
         total_cached = cache_read_tokens + cache_write_tokens
+
+        # A rejected turn touched no cache entry, so its TTL must not replace
+        # the confirmed one. A turn with caching off (None) cached nothing.
+        requested = _requested_cache_ttl.get()
+        ttl = (
+            requested[1]
+            if requested is not None and requested[0] is self
+            else self._pending_turn_cache_ttl_seconds
+        )
+        # A read restarts the entry's own lifetime, so a read-only turn keeps
+        # the confirmed TTL; a write adds an entry on this request's TTL.
+        prev = self._last_turn_cache_ttl_seconds
+        if ttl is None:
+            self._last_turn_cache_ttl_seconds = None
+        elif prev is None or cache_read_tokens == 0:
+            if cache_write_tokens > 0 or (prev is None and total_cached > 0):
+                self._last_turn_cache_ttl_seconds = ttl
+        elif cache_write_tokens > 0:
+            self._last_turn_cache_ttl_seconds = max(prev, ttl)
 
         if total_cached == 0:
             self._cached_token_count = 0
@@ -1963,6 +1996,9 @@ class SessionTrackerStore:
             # Snapshot idle-since-last-response BEFORE bumping the access clock.
             tracker._idle_seconds_at_fetch = max(0.0, time.time() - tracker._last_activity)
             tracker._last_activity = time.time()
+            tracker._prev_cache_ttl_at_fetch = tracker._last_turn_cache_ttl_seconds
+            tracker._pending_turn_cache_ttl_seconds = cache_ttl_seconds
+            _requested_cache_ttl.set((tracker, cache_ttl_seconds))
             self._enforce_budget(keep=session_id)
             return tracker
 
@@ -1970,6 +2006,8 @@ class SessionTrackerStore:
         tracker = PrefixCacheTracker(provider, self._default_config)
         tracker.observe_cache_ttl(cache_ttl_seconds)
         tracker._idle_seconds_at_fetch = 0.0
+        tracker._pending_turn_cache_ttl_seconds = cache_ttl_seconds
+        _requested_cache_ttl.set((tracker, cache_ttl_seconds))
         self._trackers[session_id] = tracker
         return tracker
 
@@ -2487,6 +2525,7 @@ class SessionTrackerStore:
             "provider": tracker.provider,
             "last_activity": tracker._last_activity,
             "cache_ttl": tracker._cache_ttl_seconds,
+            "last_turn_ttl": tracker._last_turn_cache_ttl_seconds,
             "state": state(tracker._turn_state()),
             "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
@@ -2541,6 +2580,9 @@ class SessionTrackerStore:
         tracker = PrefixCacheTracker(str(meta["provider"]), self._default_config)
         tracker._last_activity = float(meta["last_activity"])
         tracker.observe_cache_ttl(meta["cache_ttl"])
+        last_turn_ttl = meta.get("last_turn_ttl")  # absent in older state files
+        if isinstance(last_turn_ttl, int) and not isinstance(last_turn_ttl, bool):
+            tracker._last_turn_cache_ttl_seconds = last_turn_ttl
         # NaN or a future stamp would never expire.
         if tracker.is_expired or not tracker._last_activity <= now:
             return None
