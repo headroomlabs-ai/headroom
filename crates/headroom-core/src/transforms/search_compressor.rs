@@ -63,6 +63,12 @@
 //!   file_selected` linearly inside a loop (worst-case O(n²) for big
 //!   files). Rust uses a `BTreeSet<(line_number, content_hash)>` so the
 //!   membership check is logarithmic.
+//! - **Lines longer than 64 KiB are dropped.** `MAX_SEARCH_LINE_BYTES` keeps
+//!   per-line marker scanning and index tables bounded; oversized lines whose
+//!   bounded prefix parses as a grep match are counted in
+//!   [`SearchCompressorStats::lines_oversized`] and still count toward CCR
+//!   retrieval eligibility. Unrecognized oversized lines are counted as
+//!   malformed [`SearchCompressorStats::lines_unparsed`] instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -255,6 +261,11 @@ impl SearchCompressionResult {
 pub struct SearchCompressorStats {
     pub lines_scanned: usize,
     pub lines_unparsed: usize,
+    /// Oversized lines that still parse as grep matches on a bounded prefix
+    /// and were skipped because they exceeded `MAX_SEARCH_LINE_BYTES`. Tracked
+    /// apart from malformed lines so bounded real hits still count toward CCR
+    /// retrieval eligibility; unrecognized oversized lines go to `lines_unparsed`.
+    pub lines_oversized: usize,
     pub files_dropped: usize,
     pub matches_dropped_by_per_file_cap: usize,
     pub matches_dropped_by_global_cap: usize,
@@ -336,7 +347,7 @@ impl SearchCompressor {
         let mut stats = SearchCompressorStats::default();
         let parsed = self.parse_search_results(content, &mut stats);
 
-        if parsed.is_empty() {
+        if parsed.is_empty() && stats.lines_oversized == 0 {
             return (
                 SearchCompressionResult {
                     compressed: content.to_string(),
@@ -352,7 +363,9 @@ impl SearchCompressor {
             );
         }
 
-        let original_count: usize = parsed.values().map(|fm| fm.matches.len()).sum();
+        let parsed_empty = parsed.is_empty();
+        let parsed_count: usize = parsed.values().map(|fm| fm.matches.len()).sum();
+        let original_count = parsed_count.saturating_add(stats.lines_oversized);
 
         let mut scored = parsed;
         self.score_matches(&mut scored, context);
@@ -387,6 +400,25 @@ impl SearchCompressor {
             stats.ccr_skip_reason = Some("ccr disabled in config");
         }
 
+        if parsed_empty && cache_key.is_none() {
+            // All matches were oversized and no retrieval marker could be
+            // emitted; leave the input untouched instead of returning an
+            // empty body.
+            return (
+                SearchCompressionResult {
+                    compressed: content.to_string(),
+                    original: content.to_string(),
+                    original_match_count: original_count,
+                    compressed_match_count: 0,
+                    files_affected: 0,
+                    compression_ratio: 1.0,
+                    cache_key: None,
+                    summaries: BTreeMap::new(),
+                },
+                stats,
+            );
+        }
+
         let result = SearchCompressionResult {
             compressed,
             original: content.to_string(),
@@ -418,6 +450,17 @@ impl SearchCompressor {
                 continue;
             }
             stats.lines_scanned += 1;
+            if line.len() > MAX_SEARCH_LINE_BYTES {
+                // Only oversized real grep hits count toward retrieval
+                // eligibility; a huge diagnostic must stay an unparsed line.
+                let prefix = bounded_prefix(line, MAX_SEARCH_LINE_BYTES);
+                if parse_match_line(prefix.trim_start()).is_some() {
+                    stats.lines_oversized += 1;
+                } else {
+                    stats.lines_unparsed += 1;
+                }
+                continue;
+            }
             let rest = line.trim_start();
             match parse_match_line(rest) {
                 Some((file, line_no, body)) => {
@@ -730,8 +773,12 @@ impl SearchCompressor {
 ///    Only reached when neither tier matched (e.g. a path containing a
 ///    space), so behaviour for those lines is exactly as before.
 fn parse_match_line(line: &str) -> Option<(&str, u64, &str)> {
-    let colon = scan_marker(line, ScanTier::Colon);
-    let dash = scan_marker(line, ScanTier::Dash);
+    if line.len() > MAX_SEARCH_LINE_BYTES {
+        return None;
+    }
+    let index = LineIndex::new(line);
+    let colon = scan_marker(line, &index, ScanTier::Colon);
+    let dash = scan_marker(line, &index, ScanTier::Dash);
 
     // The colon tier keeps priority: `path:line:content` is what grep emits for
     // matches and a path practically never contains a colon. It yields in
@@ -759,7 +806,7 @@ fn parse_match_line(line: &str) -> Option<(&str, u64, &str)> {
     // could *not* confirm: `logs/2026-05-03/app.log:12:ERROR` and
     // `migrations/20240101-002-add_users.sql:12:SELECT` both leave the digits
     // inside the path, so the flag is false and the hand-off never applies. See
-    // [`path_continues`], which is what decides the flag.
+    // [`LineIndex::path_continues_from`], which is what decides the flag.
     let dash_overrides = match (colon, dash) {
         (Some((colon_marker, _)), Some((dash_marker, true))) => colon_marker.0 > dash_marker.2,
         _ => false,
@@ -770,7 +817,7 @@ fn parse_match_line(line: &str) -> Option<(&str, u64, &str)> {
     } else {
         colon
             .or(dash)
-            .or_else(|| scan_marker(line, ScanTier::Permissive))
+            .or_else(|| scan_marker(line, &index, ScanTier::Permissive))
     };
 
     build_match(line, marker?.0)
@@ -783,9 +830,30 @@ enum ScanTier {
     Permissive,
 }
 
-/// True when `tok` holds a dot that looks like a *file extension*: a run
-/// of 1–8 alphanumerics, at least one of them a letter, ending the token
-/// or bounded by a path/marker separator.
+/// Longest single search line the parser will scan. Longer lines are treated
+/// as unparseable: per-line indexes and marker walks are linear in line
+/// length, and a crafted multi-megabyte grep-shaped line would otherwise still
+/// cost megabyte-scale scans and allocations per request.
+const MAX_SEARCH_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum `<sep><digits><sep>` candidates a single tier considers. Crafted
+/// lines like `-1--1-…-1-.txt` hit this cap instead of walking every marker.
+const MAX_MARKER_CANDIDATES: usize = 64;
+
+/// Longest UTF-8 prefix of `line` of at most `max_bytes` bytes.
+fn bounded_prefix(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+/// True when `bytes[dot] == '.'` starts a run of 1–8 ASCII alphanumerics with
+/// at least one letter, bounded by a non-alphanumeric or end of input.
 ///
 /// The letter requirement is what keeps a dotted *version* out of the
 /// extension test. `v1.2.3` and `rel.1.2` end in all-digit runs, so they
@@ -794,49 +862,136 @@ enum ScanTier {
 /// `Makefile`, a version bump in a `CHANGELOG`), and reading one as an
 /// extension is what lets the dash tier walk out of the path and into the
 /// body. `.md`, `.sql`, `.log`, `.7z` all still qualify.
-fn has_extension_dot(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    b.iter().enumerate().any(|(i, &c)| {
-        if c != b'.' || i + 1 == b.len() {
-            return false;
-        }
-        let tail = &b[i + 1..];
-        let end = tail
-            .iter()
-            .position(|c| !c.is_ascii_alphanumeric())
-            .unwrap_or(tail.len());
-        let ext = &tail[..end];
-        (1..=8).contains(&ext.len()) && ext.iter().any(|c| c.is_ascii_alphabetic())
-    })
+fn is_extension_dot_at(bytes: &[u8], dot: usize) -> bool {
+    if bytes.get(dot) != Some(&b'.') {
+        return false;
+    }
+    let tail = &bytes[dot + 1..];
+    let mut end = 0;
+    while end < tail.len() && end < 9 && tail[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    (1..=8).contains(&end) && tail[..end].iter().any(|c| c.is_ascii_alphabetic())
 }
 
-/// True when `path`'s final segment carries a file extension.
+/// Per-line lookup tables so marker scanning is linear in line length even on
+/// crafted input: the first ASCII whitespace (the typed tiers' guard), and for
+/// every byte offset the next whitespace / non-whitespace / path-structure
+/// (`/`, `\`, or extension dot) position. [`LineIndex::path_continues_from`]
+/// then answers the "does the path continue?" test in O(1).
+struct LineIndex {
+    len: usize,
+    first_ascii_ws: Option<usize>,
+    next_ws: Vec<u32>,
+    next_non_ws: Vec<u32>,
+    next_path: Vec<u32>,
+}
+
+impl LineIndex {
+    fn new(line: &str) -> Self {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        // `split_whitespace` (used by the old path_continues) splits on
+        // Unicode whitespace, so mark every byte of each whitespace char.
+        let mut is_ws = vec![false; len];
+        for (idx, c) in line.char_indices() {
+            if c.is_whitespace() {
+                is_ws[idx..idx + c.len_utf8()].fill(true);
+            }
+        }
+        let sentinel = len as u32;
+        let mut next_ws = vec![sentinel; len + 1];
+        let mut next_non_ws = vec![sentinel; len + 1];
+        let mut next_path = vec![sentinel; len + 1];
+        let mut ws = len;
+        let mut non_ws = len;
+        let mut path = len;
+        for p in (0..len).rev() {
+            let b = bytes[p];
+            if is_ws[p] {
+                ws = p;
+            } else {
+                non_ws = p;
+            }
+            if b == b'/' || b == b'\\' || (b == b'.' && is_extension_dot_at(bytes, p)) {
+                path = p;
+            }
+            next_ws[p] = ws as u32;
+            next_non_ws[p] = non_ws as u32;
+            next_path[p] = path as u32;
+        }
+        let first_ascii_ws = line.bytes().position(|b| b.is_ascii_whitespace());
+        Self {
+            len,
+            first_ascii_ws,
+            next_ws,
+            next_non_ws,
+            next_path,
+        }
+    }
+
+    #[inline]
+    fn has_ascii_whitespace_before(&self, i: usize) -> bool {
+        self.first_ascii_ws.is_some_and(|w| w < i)
+    }
+
+    /// True when the first whitespace-delimited token at or after `from`
+    /// still carries *path structure* — a directory separator or an extension
+    /// dot.
+    ///
+    /// This is the positive evidence that the digits just matched were still
+    /// inside the path rather than the line-number marker. Both forms occur:
+    ///
+    /// ```text
+    /// logs/2026-05-03/app.log             -> the path continues via `/`
+    /// migrations/20240101-002-add_users.sql -> ...and here via `.`, same directory
+    /// ```
+    ///
+    /// Its absence is *not* proof of the opposite, which is why the caller
+    /// falls back to the leftmost marker rather than reading "no evidence" as
+    /// "keep walking".
+    fn path_continues_from(&self, from: usize) -> bool {
+        debug_assert!(from <= self.len);
+        let start = self.next_non_ws[from] as usize;
+        if start >= self.len {
+            return false;
+        }
+        let end = self.next_ws[start] as usize;
+        (self.next_path[start] as usize) < end
+    }
+}
+
+/// True when the path segment ending just before the candidate marker carries
+/// a file extension.
 ///
 /// The dash tier uses this to tell "these digits are still inside the
 /// path" (`logs/2026`, no extension → keep scanning) from "these digits
 /// are the line-number marker" (`logs/2026-05-03/app.log` → stop).
-fn last_segment_has_extension(path: &str) -> bool {
-    has_extension_dot(path.rsplit(['/', '\\']).next().unwrap_or(path))
+fn segment_has_extension(last_sep: Option<usize>, last_ext_dot: Option<usize>) -> bool {
+    match (last_sep, last_ext_dot) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(sep), Some(dot)) => dot > sep,
+    }
 }
 
-/// True when the token after this marker still carries *path structure* —
-/// a directory separator or an extension dot — before the next whitespace.
-///
-/// This is the positive evidence that the digits just matched were still
-/// inside the path rather than the line-number marker. Both forms occur:
-///
-/// ```text
-/// logs/2026-05-03/app.log             -> the path continues via `/`
-/// migrations/20240101-002-add_users.sql -> ...and here via `.`, same directory
-/// ```
-///
-/// Its absence is *not* proof of the opposite, which is why the caller
-/// falls back to the leftmost marker rather than reading "no evidence" as
-/// "keep walking".
-fn path_continues(rest: &str) -> bool {
-    rest.split_whitespace()
-        .next()
-        .is_some_and(|tok| tok.contains('/') || tok.contains('\\') || has_extension_dot(tok))
+/// Fold `bytes[from..to]` into the incremental segment state as the scan
+/// advances: the latest `/`/`\` and the latest qualifying extension dot.
+fn advance_segment_state(
+    bytes: &[u8],
+    from: usize,
+    to: usize,
+    last_sep: &mut Option<usize>,
+    last_ext_dot: &mut Option<usize>,
+) {
+    for (offset, &b) in bytes[from..to].iter().enumerate() {
+        let pos = from + offset;
+        if b == b'/' || b == b'\\' {
+            *last_sep = Some(pos);
+        } else if b == b'.' && is_extension_dot_at(bytes, pos) {
+            *last_ext_dot = Some(pos);
+        }
+    }
 }
 
 /// Byte offsets of one `<sep><digits><sep>` marker: where the path ends, where
@@ -854,7 +1009,7 @@ fn build_match(line: &str, marker: Marker) -> Option<(&str, u64, &str)> {
 /// that marker was a *positively confirmed* boundary (`chosen`) rather than the
 /// leftmost fallback (`first`). Callers need that flag to tell a proven boundary
 /// from a guess.
-fn scan_marker(line: &str, tier: ScanTier) -> Option<(Marker, bool)> {
+fn scan_marker(line: &str, index: &LineIndex, tier: ScanTier) -> Option<(Marker, bool)> {
     let bytes = line.as_bytes();
     // Windows drive prefix: starts with [A-Za-z]:[\\/]
     let scan_start = if bytes.len() >= 3
@@ -877,9 +1032,15 @@ fn scan_marker(line: &str, tier: ScanTier) -> Option<(Marker, bool)> {
     // confirmed as the path/body boundary.
     let mut first: Option<(usize, usize, usize)> = None;
     let mut chosen: Option<(usize, usize, usize)> = None;
+    let mut candidates = 0usize;
+    let mut last_sep: Option<usize> = None;
+    let mut last_ext_dot: Option<usize> = None;
+    let mut segment_cursor = 0usize;
 
     let mut i = scan_start;
     while i < bytes.len() {
+        advance_segment_state(bytes, segment_cursor, i, &mut last_sep, &mut last_ext_dot);
+        segment_cursor = i;
         let is_sep = bytes[i] == b':' || bytes[i] == b'-';
         let tier_sep = match tier {
             ScanTier::Colon => bytes[i] == b':',
@@ -901,7 +1062,7 @@ fn scan_marker(line: &str, tier: ScanTier) -> Option<(Marker, bool)> {
             // The typed tiers only consider markers that sit inside the
             // leading whitespace-free run — grep paths don't contain
             // whitespace, bodies routinely do.
-            if tier != ScanTier::Permissive && bytes[..i].iter().any(|b| b.is_ascii_whitespace()) {
+            if tier != ScanTier::Permissive && index.has_ascii_whitespace_before(i) {
                 break;
             }
             // Try this as the first separator. Walk through digits.
@@ -931,6 +1092,7 @@ fn scan_marker(line: &str, tier: ScanTier) -> Option<(Marker, bool)> {
                 if i == 0 {
                     return None;
                 }
+                candidates += 1;
                 if first.is_none() {
                     first = Some((i, digits_start, j));
                 }
@@ -959,8 +1121,15 @@ fn scan_marker(line: &str, tier: ScanTier) -> Option<(Marker, bool)> {
                 // the *body* — silently, and for exactly the paths that
                 // carry no extension (`Makefile`, `Dockerfile`,
                 // `LICENSE`, `.github/workflows/ci`).
-                if last_segment_has_extension(&line[..i]) || !path_continues(&line[j + 1..]) {
+                if segment_has_extension(last_sep, last_ext_dot)
+                    || !index.path_continues_from(j + 1)
+                {
                     chosen = Some((i, digits_start, j));
+                    break;
+                }
+                // Stop walking after a fixed number of candidates so a
+                // marker-dense line cannot make the tier scan forever.
+                if candidates >= MAX_MARKER_CANDIDATES {
                     break;
                 }
                 i = j + 1;
@@ -1215,6 +1384,161 @@ mod tests {
             parse_line("src/main.py-43-context after match"),
             Some(("src/main.py".into(), 43, "context after match".into()))
         );
+    }
+
+    #[test]
+    fn dash_scan_caps_candidate_markers() {
+        // 80 dash candidates before a confirmed `file.txt-99-` boundary.
+        // The scanner must stop after MAX_MARKER_CANDIDATES and fall back to
+        // the leftmost marker instead of walking every marker.
+        let line = format!("a{}file.txt-99-body", "x-1-".repeat(80));
+        let (file, line_no, _) = parse_match_line(&line).unwrap();
+        assert_eq!(file, "ax");
+        assert_eq!(line_no, 1);
+    }
+
+    #[test]
+    fn dash_scan_candidate_cap_boundary() {
+        // The 64th candidate is still considered (confirmed at 63 markers
+        // before `file.txt`); the 65th is past the cap and falls back.
+        let prefix = "x-1-".repeat(MAX_MARKER_CANDIDATES - 1);
+        let at_cap = format!("a{prefix}file.txt-99-body");
+        let (file, line_no, _) = parse_match_line(&at_cap).unwrap();
+        assert_eq!(file, format!("a{prefix}file.txt"));
+        assert_eq!(line_no, 99);
+
+        let prefix = "x-1-".repeat(MAX_MARKER_CANDIDATES);
+        let past_cap = format!("a{prefix}file.txt-99-body");
+        let (file, line_no, _) = parse_match_line(&past_cap).unwrap();
+        assert_eq!(file, "ax");
+        assert_eq!(line_no, 1);
+    }
+
+    #[test]
+    fn overlong_search_line_is_rejected_without_scanning() {
+        // Repeated `-1` tokens ending in `.txt` made the old dash scanner
+        // rescan the suffix for every candidate marker: O(L²) on one line.
+        let mut line = String::from("a");
+        line.push_str(&"-1".repeat(70_000));
+        line.push_str(".txt");
+        assert!(line.len() > MAX_SEARCH_LINE_BYTES);
+        assert_eq!(parse_match_line(&line), None);
+
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let mut stats = SearchCompressorStats::default();
+        let parsed = compressor.parse_search_results(&line, &mut stats);
+        assert!(parsed.is_empty());
+        assert_eq!(stats.lines_scanned, 1);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
+    }
+
+    #[test]
+    fn oversized_row_counts_toward_ccr_eligibility() {
+        let prefix = "src/a.py:10:";
+        let body = "x".repeat(MAX_SEARCH_LINE_BYTES + 1 - prefix.len());
+        let mut content = String::new();
+        for i in 1..=9 {
+            content.push_str(&format!("src/a.py:{i}:line {i}\n"));
+        }
+        content.push_str(&format!("{prefix}{body}\n"));
+
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = compressor.compress_with_store(&content, "", 1.0, Some(&store));
+        assert_eq!(stats.lines_scanned, 10);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
+        assert_eq!(result.original_match_count, 10);
+        assert!(stats.ccr_emitted);
+        let key = result
+            .cache_key
+            .as_ref()
+            .expect("bounded cut must carry a marker");
+        assert!(result.compressed != content);
+        assert!(result.compressed.contains("Retrieve more: hash="));
+        assert!(store.get(key).is_some());
+    }
+
+    #[test]
+    fn oversized_non_match_does_not_count_toward_ccr_eligibility() {
+        let diagnostic = format!("ERROR {}", "x".repeat(MAX_SEARCH_LINE_BYTES));
+        assert!(diagnostic.len() > MAX_SEARCH_LINE_BYTES);
+        let mut content = String::new();
+        for i in 1..=9 {
+            content.push_str(&format!("src/a.py:{i}:line {i}\n"));
+        }
+        content.push_str(&diagnostic);
+        content.push('\n');
+
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = compressor.compress_with_store(&content, "", 1.0, Some(&store));
+        assert_eq!(stats.lines_scanned, 10);
+        assert_eq!(stats.lines_oversized, 0);
+        assert_eq!(stats.lines_unparsed, 1);
+        assert_eq!(result.original_match_count, 9);
+        assert!(result.cache_key.is_none());
+        assert!(!stats.ccr_emitted);
+        assert_eq!(stats.ccr_skip_reason, Some("below min_matches_for_ccr"));
+    }
+
+    #[test]
+    fn search_line_length_cap_boundary() {
+        let prefix = "src/a.py:12:";
+        let body_len = MAX_SEARCH_LINE_BYTES - prefix.len();
+        let exact = format!("{prefix}{}", "x".repeat(body_len));
+        assert_eq!(exact.len(), MAX_SEARCH_LINE_BYTES);
+        let (file, line_no, body) = parse_match_line(&exact).unwrap();
+        assert_eq!((file, line_no), ("src/a.py", 12));
+        assert_eq!(body.len(), body_len);
+
+        let over = format!("{exact}x");
+        assert_eq!(over.len(), MAX_SEARCH_LINE_BYTES + 1);
+        assert_eq!(parse_match_line(&over), None);
+    }
+
+    #[test]
+    fn overlong_line_is_dropped_while_short_lines_parse() {
+        let long = format!("a{}.txt", "-1".repeat(40_000));
+        assert!(long.len() > MAX_SEARCH_LINE_BYTES);
+        let content = format!("src/a.py:1:one\n{long}\nsrc/b.py:2:two\n");
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let mut stats = SearchCompressorStats::default();
+        let parsed = compressor.parse_search_results(&content, &mut stats);
+        assert_eq!(stats.lines_scanned, 3);
+        assert_eq!(stats.lines_oversized, 1);
+        assert_eq!(stats.lines_unparsed, 0);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["src/a.py"].matches.len(), 1);
+        assert_eq!(parsed["src/b.py"].matches.len(), 1);
+
+        let (result, _) = compressor.compress(&content, "", 1.0);
+        assert!(result.compressed.contains("src/a.py:1:one"));
+        assert!(result.compressed.contains("src/b.py:2:two"));
+        assert!(!result.compressed.contains(".txt"));
+    }
+
+    #[test]
+    fn line_index_matches_unicode_whitespace_and_crlf_semantics() {
+        // NBSP separates tokens for `split_whitespace`: the token right after
+        // the marker has no path structure, so the dash tier stops at line 1.
+        assert_eq!(
+            parse_line("a-1-x\u{00A0}dir/file-9-body"),
+            Some(("a".into(), 1, "x\u{00A0}dir/file-9-body".into()))
+        );
+        // Trailing CR stays in the content.
+        assert_eq!(
+            parse_line("src/main.py-12-ctx\r"),
+            Some(("src/main.py".into(), 12, "ctx\r".into()))
+        );
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let mut stats = SearchCompressorStats::default();
+        let parsed =
+            compressor.parse_search_results("src/a.py:1:one\r\nsrc/b.py:2:two\r\n", &mut stats);
+        assert_eq!(stats.lines_unparsed, 0);
+        assert_eq!(parsed["src/a.py"].matches[0].content, "one\r");
+        assert_eq!(parsed["src/b.py"].matches[0].content, "two\r");
     }
 
     #[test]
