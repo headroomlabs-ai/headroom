@@ -52,7 +52,10 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
+from headroom.proxy.sse_byte_buffer_policy import (
+    SSE_SCAN_OVERLAP,
+    find_sse_event_terminator,
+)
 
 logger = logging.getLogger("headroom.proxy")
 
@@ -429,6 +432,7 @@ class StreamUsageGuard:
         self._effective_limit = effective_limit
         self._request_id = request_id
         self._buf = bytearray()
+        self._scan_from = 0
         self._seen_message_start = False
         self._target_total: int | None = None
         self._start_cache_read = 0
@@ -444,12 +448,14 @@ class StreamUsageGuard:
         while not self._done:
             # LF or CRLF framing: a CRLF stream never contains ``\n\n`` and
             # was held until the buffer cap, so it stopped streaming.
-            terminator = find_sse_event_terminator(self._buf)
+            terminator = find_sse_event_terminator(self._buf, self._scan_from)
             if terminator is None:
+                self._scan_from = max(0, len(self._buf) - SSE_SCAN_OVERLAP)
                 break
             end = terminator[0] + terminator[1]
             event = bytes(self._buf[:end])
             del self._buf[:end]
+            self._scan_from = 0
             out += self._process_event(event)
         # Capped on what is still unframed, so one large chunk carrying
         # message_start is read before the cap can disarm the guard.
@@ -465,6 +471,7 @@ class StreamUsageGuard:
         self._done = True
         remaining = bytes(self._buf)
         self._buf = bytearray()
+        self._scan_from = 0
         return remaining
 
     def _process_event(self, event: bytes) -> bytes:

@@ -1540,6 +1540,9 @@ def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
 
 def parse_sse_events_from_byte_buffer(
     buf: bytearray,
+    scan_state: dict[str, Any] | None = None,
+    *,
+    max_event_size: int | None = None,
 ) -> list[tuple[str | None, str]]:
     """Drain complete ``event:`` + ``data:`` events from a bytes buffer.
 
@@ -1554,7 +1557,9 @@ def parse_sse_events_from_byte_buffer(
     ``decode("utf-8", errors="ignore")`` on a partial buffer; UTF-8
     multi-byte characters split across TCP reads will corrupt content.
     """
-    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(buf)
+    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(
+        buf, scan_state, max_event_size=max_event_size
+    )
 
 
 # Maximum message array length (prevents DoS from deeply nested payloads)

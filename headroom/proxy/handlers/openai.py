@@ -13686,8 +13686,6 @@ class OpenAIHandlerMixin:
         """Stream pass-through responses without buffering the upstream body."""
         from fastapi.responses import Response, StreamingResponse
 
-        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
-
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
         url = build_copilot_upstream_url(
@@ -13823,10 +13821,9 @@ class OpenAIHandlerMixin:
                         if stream_state["ttfb_ms"] is None:
                             stream_state["ttfb_ms"] = (time.time() - start_time) * 1000
                         stream_state["total_bytes"] += len(chunk)
+                        # The shared SSE buffer parser drops oversized
+                        # unterminated events instead of keeping a sliding tail.
                         stream_state["sse_buffer"].extend(chunk)
-                        if len(stream_state["sse_buffer"]) > MAX_SSE_BUFFER_SIZE:
-                            tail = bytes(stream_state["sse_buffer"][-MAX_SSE_BUFFER_SIZE // 2 :])
-                            stream_state["sse_buffer"] = bytearray(tail)
 
                         _absorb_usage(
                             self._parse_sse_usage_from_buffer(stream_state, stream_provider)
