@@ -651,7 +651,9 @@ def test_the_override_tolerates_spaces_after_commas(monkeypatch: pytest.MonkeyPa
     """
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash, read , terminal")
 
-    assert resolved_core_tools() == frozenset({"bash", "read", "terminal", "toolsearch"})
+    assert resolved_core_tools() == frozenset(
+        {"bash", "read", "terminal", "toolsearch"}
+    )
 
 
 def test_an_override_cannot_defer_the_clients_search_tool(
@@ -669,6 +671,25 @@ def test_an_override_cannot_defer_the_clients_search_tool(
     by_name = {t.get("name"): t for t in inject_tool_search_deferral(tools) if isinstance(t, dict)}
 
     assert by_name["ToolSearch"].get("defer_loading") is None
+    assert by_name["mcp__srv0__do"].get("defer_loading") is True
+
+
+def test_an_override_cannot_defer_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dynamic workflows must remain resident under any override (#4313)."""
+    monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "Bash,Read")
+    tools = [
+        CLAUDE_CODE_TOOL_SEARCH,
+        {"name": "Workflow", "input_schema": {}},
+        {"name": "Bash", "input_schema": {}},
+        *_mcp(14),
+    ]
+    by_name = {t.get("name"): t for t in inject_tool_search_deferral(tools) if isinstance(t, dict)}
+
+    assert by_name["Workflow"].get("defer_loading") is None
+    assert by_name["ToolSearch"].get("defer_loading") is None
+    assert by_name["Bash"].get("defer_loading") is None
     assert by_name["mcp__srv0__do"].get("defer_loading") is True
 
 
