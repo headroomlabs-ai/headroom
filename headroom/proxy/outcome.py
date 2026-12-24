@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
+from headroom.proxy.budget_basis_policy import PRICE_BASIS_ESTIMATED
 from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -458,6 +459,74 @@ class RequestOutcome:
 # ── The funnel ───────────────────────────────────────────────────────
 
 
+def _resolve_outcome_pricing(
+    handler: Any, provider_name: str, model: str
+) -> tuple[tuple[float, float] | None, str, bool]:
+    """Provider-resolved price, provenance, and explicit-override selection.
+
+    Asks the handler's provider object for its own per-lookup resolution so
+    explicit pricing overrides and the built-in table keep their measured
+    provenance, and only the unknown-model default is flagged estimated
+    (#3732). On the ``custom`` route the model name is operator-chosen, so
+    the OpenAI provider's family-prefix guess is not a price for that model:
+    the custom-route lookup stamps prefix/family guesses estimated while
+    keeping explicit overrides and catalog pricing measured (#3825 re-review).
+    Anything missing or raising degrades to ``(None, measured, False)``:
+    the cost tracker then applies its generic fallback, stamped estimated.
+    Bookkeeping must never break a response, so every step is defensive.
+    """
+    from headroom.proxy.budget_basis_policy import (
+        PRICE_BASIS_ESTIMATED,
+        PRICE_BASIS_MEASURED,
+    )
+    from headroom.proxy.passthrough import CUSTOM_BASE_PROVIDER
+
+    # ``custom`` is the reporting label for OpenAI-compatible chat traffic on
+    # a custom base URL (``x-headroom-base-url``); no provider registers under
+    # it, so the lookup below found nothing and the request booked catalog or
+    # fallback rates instead of the operator's configured price. The request
+    # was served by the OpenAI pipeline, so its pricing lives on the OpenAI
+    # provider -- resolve through it (#3825 re-review). The outcome keeps the
+    # ``custom`` label everywhere else; only this lookup is remapped.
+    is_custom_route = provider_name == CUSTOM_BASE_PROVIDER
+    if is_custom_route:
+        provider_name = "openai"
+
+    provider = None
+    runtime = getattr(handler, "provider_runtime", None)
+    if runtime is not None:
+        try:
+            provider = runtime.pipeline_provider(provider_name)
+        except Exception:  # noqa: BLE001 -- degrade, don't break the response
+            provider = None
+    if provider is None:
+        provider = getattr(handler, f"{provider_name}_provider", None)
+    # Custom-route traffic resolves through the provider's custom-route
+    # lookup when it offers one, so an unconfigured private model (``gpt-4-local``)
+    # books the OpenAI family-prefix guess as estimated, not authoritative;
+    # explicit overrides and catalog pricing stay measured. Providers without
+    # the lookup keep the ledger one.
+    resolve = None
+    if is_custom_route:
+        resolve = getattr(provider, "resolve_pricing_for_custom_route", None)
+    if not callable(resolve):
+        resolve = getattr(provider, "resolve_pricing_for_ledger", None)
+    if not callable(resolve):
+        return None, PRICE_BASIS_MEASURED, False
+    try:
+        pricing, price_basis = resolve(model)
+    except Exception:  # noqa: BLE001 -- degrade, don't break the response
+        return None, PRICE_BASIS_MEASURED, False
+    if price_basis not in (PRICE_BASIS_MEASURED, PRICE_BASIS_ESTIMATED):
+        price_basis = PRICE_BASIS_MEASURED
+    override_lookup = getattr(provider, "has_pricing_override", None)
+    try:
+        is_override = bool(override_lookup(model)) if callable(override_lookup) else False
+    except Exception:  # noqa: BLE001 -- degrade, don't break response
+        is_override = False
+    return pricing, price_basis, is_override
+
+
 _estimated_input_warned: set[tuple[str, str]] = set()
 
 
@@ -489,9 +558,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
       0. ``telemetry.session.record_outcome(...)`` — anonymous session beacon
          (opt-in, no-op unless ``HEADROOM_TELEMETRY`` is on). Runs ahead of the
          5xx guard below so session error rates see upstream failures.
-      1. ``handler.metrics.record_request(...)`` — Prometheus / SavingsTracker
-      2. ``handler.cost_tracker.record_tokens(...)`` — cost dashboard
-         (skipped when cost_tracker is None, i.e. ``--no-cost``)
+      1. ``handler.cost_tracker.record_tokens(...)`` — cost dashboard
+         (skipped when cost_tracker is None, i.e. ``--no-cost``). Runs
+         first so the dollars it books at the request's selected price
+         can be carried into the savings history below (#3825): history
+         used to reprice the request through its own estimator, which
+         knows neither operator overrides nor the built-in table, so a
+         fully-cached operator-priced request booked $0.50 in the ledger
+         while daily history reported the $1.50 fallback.
+      2. ``handler.metrics.record_request(...)`` — Prometheus / SavingsTracker
       3. ``handler.logger.log(RequestLog(...))`` — per-request log feed
          (skipped when logger is None, i.e. ``--no-request-logging``)
       4. structured PERF log line — consumed by ``headroom perf``
@@ -524,6 +599,16 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         timings_from_tags,
     )
     from headroom.telemetry.session import record_outcome
+
+    # Resolve the request's pricing provenance per lookup, BEFORE the Copilot
+    # relabel below: the relabelled "copilot" name has no provider object on
+    # the handler, and the wire provider (openai/anthropic) is what actually
+    # resolved the price. The outcome path previously never supplied this, so
+    # unknown-to-LiteLLM models booked zero ledger entries and the budget
+    # could never trip on them (#3825 review).
+    pricing, price_basis, pricing_override = _resolve_outcome_pricing(
+        handler, outcome.provider, outcome.model
+    )
 
     # GitHub Copilot: requests routed to the Copilot API travel on the OpenAI or
     # Anthropic wire, so the handlers stamp the wire provider. Relabel to
@@ -736,7 +821,54 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
-    # 1. Prometheus / SavingsTracker.
+    # 1. Cost tracker (optional). Booked first so its selected-price
+    # dollars can be carried into the savings history in step 2 (#3825):
+    # history previously repriced the request through its own estimator
+    # and disagreed with the ledger on operator-priced and built-in-table
+    # models. ``record_tokens`` returns the dollars it booked.
+    booked_input_usd: float | None = None
+    booked_read_usd: float | None = None
+    booked_output_usd: float | None = None
+    cost_tracker = getattr(handler, "cost_tracker", None)
+    if cost_tracker is not None:
+        booked_usd = cost_tracker.record_tokens(
+            outcome.model,
+            booked_tokens_saved,
+            billed_input_tokens,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            output_tokens=outcome.output_tokens,
+            # Same figure already handed to metrics.record_request below. The
+            # cost tracker feeds the dashboard's per-model table, which read
+            # compression only while its own headline counted both layers.
+            tool_schema_saved=tool_search_saved,
+            replayed_saved=replayed_tokens_saved,
+            provider_reported=input_provider_reported,
+            # Per-lookup price + provenance resolved above (#3732): an
+            # unknown-to-LiteLLM model books the provider's fallback price as
+            # an estimated-provenance entry instead of $0, so the selected
+            # budget policy applies to it like any other spend.
+            price_basis=price_basis,
+            pricing=pricing,
+            **({"pricing_override": True} if pricing_override else {}),
+            # Prices the tool savings as metrics.record_request does below.
+            provider=outcome.provider,
+            # The savings tier follows the local count too, as it does for
+            # metrics.record_request; spend stays on the billed count above.
+            local_tokens=outcome.optimized_tokens,
+        )
+        # A tracker that predates the booked-dollars return (test doubles)
+        # yields None or an empty tuple; history then derives the
+        # selection from the resolved price below instead of crashing
+        # the funnel.
+        if isinstance(booked_usd, tuple) and len(booked_usd) == 3:
+            booked_input_usd, booked_read_usd, booked_output_usd = booked_usd
+
+    # 2. Prometheus / SavingsTracker.
     await handler.metrics.record_request(
         provider=outcome.provider,
         model=outcome.model,
@@ -770,34 +902,20 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         # OpenAI never charges.
         cache_inferred=outcome.cache_inferred,
         input_provider_reported=input_provider_reported,
+        # The dollars step 1 booked at this request's selected price,
+        # carried into history verbatim (#3825). All None under
+        # ``--no-cost``, where the resolved price below lets history
+        # derive the same selection itself.
+        selected_input_cost_usd=booked_input_usd,
+        selected_cache_read_cost_usd=booked_read_usd,
+        selected_output_cost_usd=booked_output_usd,
+        selected_pricing=pricing,
+        pricing_override=pricing_override,
+        # The guess keeps its estimated provenance on the savings side
+        # too: savings price through the labelled fallback, never at
+        # the default as if it were a selected rate.
+        selected_price_estimated=price_basis == PRICE_BASIS_ESTIMATED,
     )
-
-    # 2. Cost tracker (optional).
-    cost_tracker = getattr(handler, "cost_tracker", None)
-    if cost_tracker is not None:
-        cost_tracker.record_tokens(
-            outcome.model,
-            booked_tokens_saved,
-            billed_input_tokens,
-            cache_read_tokens=outcome.cache_read_tokens,
-            cache_write_tokens=outcome.cache_write_tokens,
-            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
-            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
-            uncached_tokens=outcome.uncached_input_tokens,
-            cache_inferred=outcome.cache_inferred,
-            output_tokens=outcome.output_tokens,
-            # Same figure already handed to metrics.record_request above. The
-            # cost tracker feeds the dashboard's per-model table, which read
-            # compression only while its own headline counted both layers.
-            tool_schema_saved=tool_search_saved,
-            replayed_saved=replayed_tokens_saved,
-            provider_reported=input_provider_reported,
-            # Prices the tool savings as metrics.record_request does above.
-            provider=outcome.provider,
-            # The savings tier follows the local count too, as it does for
-            # metrics.record_request; spend stays on the billed count above.
-            local_tokens=outcome.optimized_tokens,
-        )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
     #    copied into ``tags["client"]`` so the dashboard's existing
