@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -388,25 +390,29 @@ def test_clear_all_search_indexes_sqlite_vec_missing_returns_false(tmp_path):
     assert result is False
 
 
-def test_reindex_pages_through_complete_store(tmp_path, monkeypatch):
-    """Records beyond the first page remain represented in rebuilt FTS."""
+def test_reindex_replaces_stale_entries_with_current_memories(tmp_path):
+    """Reindex replaces outdated text and fills missing entries."""
     db_path = tmp_path / "memory.db"
     store = SQLiteMemoryStore(str(db_path))
     memories = [_make_memory(f"id-{i}", f"content {i}") for i in range(5)]
+    memories[0].content = "current rollout"
     for memory in memories:
         asyncio.run(store.save(memory))
-    _seed_fts(db_path, memories[:2])
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 2)
+    _seed_fts(db_path, [_make_memory(memories[0].id, "outdated rollout"), memories[1]])
+    fts = FTS5TextIndex(db_path)
+    assert [hit.memory_id for hit in fts.search("outdated")] == [memories[0].id]
 
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 0, result.output
     assert _fts_ids(db_path) == {memory.id for memory in memories}
+    assert not fts.search("outdated")
+    assert [hit.memory_id for hit in fts.search("current")] == [memories[0].id]
     assert "Re-indexed 5/5 memories" in result.output
 
 
 @requires_sqlite_vec
-def test_reindex_keeps_valid_vectors_beyond_first_page(tmp_path, monkeypatch):
+def test_reindex_keeps_valid_vectors_and_removes_orphans(tmp_path):
     """Complete primary IDs, not one page, determine vector orphans."""
     db_path = tmp_path / "memory.db"
     store = SQLiteMemoryStore(str(db_path))
@@ -414,7 +420,6 @@ def test_reindex_keeps_valid_vectors_beyond_first_page(tmp_path, monkeypatch):
     for memory in memories:
         asyncio.run(store.save(memory))
     _seed_vector(db_path, [memory.id for memory in memories] + ["orphan"])
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 2)
 
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
@@ -513,13 +518,6 @@ def test_purge_command_exits_nonzero_when_index_sync_fails(tmp_path, monkeypatch
 # ---------------------------------------------------------------------------
 
 
-def _always_raises(message: str):
-    async def _raise(*_args, **_kwargs):
-        raise RuntimeError(message)
-
-    return _raise
-
-
 def _fts_rows(db_path: Path) -> dict[str, tuple[str, str, str, str]]:
     with sqlite3.connect(str(db_path)) as conn:
         rows = conn.execute(
@@ -539,57 +537,25 @@ def _seeded_store(db_path: Path, count: int) -> list[Memory]:
     return memories
 
 
-def test_reindex_batches_pages_instead_of_indexing_record_by_record(tmp_path, monkeypatch):
-    """The batch API does the work; the per-record path is only a fallback."""
+def test_reindex_matches_normal_indexing_for_active_memories(tmp_path):
     db_path = tmp_path / "memory.db"
-    _seeded_store(db_path, 5)
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 2)
-
-    batch_sizes: list[int] = []
-    real_batch = FTS5TextIndex.index_batch_memories
-
-    async def spy_batch(self, memories):
-        batch_sizes.append(len(memories))
-        return await real_batch(self, memories)
-
-    monkeypatch.setattr(FTS5TextIndex, "index_batch_memories", spy_batch)
-    monkeypatch.setattr(
-        FTS5TextIndex,
-        "index_memory",
-        lambda *_a, **_k: pytest.fail("reindex fell back to per-record indexing"),
-    )
+    expected_db = tmp_path / "expected.db"
+    store = SQLiteMemoryStore(str(db_path))
+    first = _make_memory("first", "project rollout notes")
+    second = _make_memory("second", "rollout notes")
+    second.session_id = "active-session"
+    old = _make_memory("old", "rollout drafts")
+    old.valid_until = datetime.now(timezone.utc)
+    for memory in (first, second, old):
+        asyncio.run(store.save(memory))
+    _seed_fts(db_path, [old])
+    _seed_fts(expected_db, [first, second])
 
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 0, result.output
-    assert batch_sizes == [2, 2, 1]
-    assert "Re-indexed 5/5 memories" in result.output
-
-
-def test_reindex_batched_output_matches_per_record_output(tmp_path, monkeypatch):
-    """Every indexed field and FTS query result is identical either way."""
-    batched_db = tmp_path / "batched.db"
-    per_record_db = tmp_path / "per_record.db"
-    for db_path in (batched_db, per_record_db):
-        _seeded_store(db_path, 7)
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 3)
-
-    batched = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(batched_db)])
-    assert batched.exit_code == 0, batched.output
-
-    # Force the per-record path by making every batch fail.
-    monkeypatch.setattr(
-        FTS5TextIndex,
-        "index_batch_memories",
-        _always_raises("batching disabled for parity check"),
-    )
-    per_record = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(per_record_db)])
-    assert per_record.exit_code == 0, per_record.output
-
-    assert _fts_rows(batched_db) == _fts_rows(per_record_db)
-    batched_hits = FTS5TextIndex(db_path=str(batched_db)).search("content", k=10)
-    per_record_hits = FTS5TextIndex(db_path=str(per_record_db)).search("content", k=10)
-    assert [h.memory_id for h in batched_hits] == [h.memory_id for h in per_record_hits]
+    assert _fts_rows(db_path) == _fts_rows(expected_db)
+    assert "Re-indexed 2/2 memories" in result.output
 
 
 def test_reindex_empty_store_indexes_nothing_and_succeeds(tmp_path):
@@ -603,57 +569,53 @@ def test_reindex_empty_store_indexes_nothing_and_succeeds(tmp_path):
     assert "Re-indexed 0/0 memories" in result.output
 
 
-def test_reindex_indexes_more_records_than_one_page(tmp_path, monkeypatch):
+def test_reindex_preserves_utc_order_for_tied_matches(tmp_path):
     db_path = tmp_path / "memory.db"
-    memories = _seeded_store(db_path, 7)
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 3)
+    store = SQLiteMemoryStore(str(db_path))
+    earlier = _make_memory("alpha", "rollout alpha")
+    earlier.created_at = datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+    later = _make_memory("bravo", "rollout bravo")
+    later.created_at = datetime(2026, 1, 1, 11, tzinfo=timezone.utc)
+    for memory in (later, earlier):
+        asyncio.run(store.save(memory))
+    _seed_fts(db_path, [earlier, later])
+    fts = FTS5TextIndex(db_path)
+    assert [hit.memory_id for hit in fts.search("rollout", k=1)] == [earlier.id]
 
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 0, result.output
-    assert _fts_ids(db_path) == {m.id for m in memories}
-    assert "Re-indexed 7/7 memories" in result.output
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        order = connection.execute("SELECT memory_id FROM memory_fts ORDER BY rowid").fetchall()
+    assert order == [(earlier.id,), (later.id,)]
+    assert [hit.memory_id for hit in fts.search("rollout", k=1)] == [earlier.id]
 
 
-def test_reindex_failed_batch_still_indexes_valid_records_in_that_page(tmp_path, monkeypatch):
-    """A rolled-back page must not leave a hole: valid records still land."""
+def test_failed_reindex_preserves_previous_search_results(tmp_path, monkeypatch):
     db_path = tmp_path / "memory.db"
-    memories = _seeded_store(db_path, 4)
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 4)
-    monkeypatch.setattr(
-        FTS5TextIndex, "index_batch_memories", _always_raises("simulated batch failure")
-    )
+    previous, _ = _seeded_store(db_path, 2)
+    _seed_fts(db_path, [previous])
+    connect = sqlite3.connect
 
-    result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
+    class FailingIndexWrite(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.lstrip().startswith("INSERT INTO memory_fts"):
+                raise sqlite3.OperationalError("simulated index write failure")
+            return super().execute(sql, parameters)
 
-    assert result.exit_code == 0, result.output
-    assert _fts_ids(db_path) == {m.id for m in memories}
-    assert "page rolled back" in result.output
-    assert "Re-indexed 4/4 memories" in result.output
+        def executemany(self, sql, parameters):
+            if sql.lstrip().startswith("INSERT INTO memory_fts"):
+                raise sqlite3.OperationalError("simulated index write failure")
+            return super().executemany(sql, parameters)
 
+    def connect_with_failure(*args, **kwargs):
+        return connect(*args, factory=FailingIndexWrite, **kwargs)
 
-def test_reindex_failed_record_is_named_and_exits_nonzero(tmp_path, monkeypatch):
-    """Per-record diagnosability survives batching."""
-    db_path = tmp_path / "memory.db"
-    memories = _seeded_store(db_path, 3)
-    monkeypatch.setattr(memory_cli, "_REINDEX_PAGE_SIZE", 3)
-    monkeypatch.setattr(
-        FTS5TextIndex, "index_batch_memories", _always_raises("simulated batch failure")
-    )
-
-    broken = memories[1].id
-    real_index_memory = FTS5TextIndex.index_memory
-
-    async def index_or_fail(self, memory):
-        if memory.id == broken:
-            raise RuntimeError("simulated record failure")
-        await real_index_memory(self, memory)
-
-    monkeypatch.setattr(FTS5TextIndex, "index_memory", index_or_fail)
-
-    result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect_with_failure)
+        result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 1
-    assert f"failed to index {broken[:8]}" in result.output
-    assert _fts_ids(db_path) == {memories[0].id, memories[2].id}
-    assert "Re-indexed 2/3 memories" in result.output
+    assert "simulated index write failure" in result.output
+    hits = FTS5TextIndex(db_path).search("content")
+    assert [hit.memory_id for hit in hits] == [previous.id]
