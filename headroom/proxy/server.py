@@ -7571,6 +7571,7 @@ def run_server(
     workers: int = 1,
     limit_concurrency: int = 1000,
     print_banner: bool = True,
+    timeout_keep_alive: int | None = None,
 ):
     """Run the proxy server.
 
@@ -7583,6 +7584,9 @@ def run_server(
             before calling this — printing a second banner here is the
             "dual banner" UX issue. Direct `python -m headroom.proxy.server`
             still gets the banner since it has no other startup output.
+        timeout_keep_alive: Seconds to keep idle HTTP keep-alive connections
+            open in Uvicorn. When None, reads ``HEADROOM_KEEP_ALIVE_TIMEOUT``
+            from the environment, defaulting to 5.
     """
     if not FASTAPI_AVAILABLE:
         print("ERROR: FastAPI required. Install: pip install fastapi uvicorn httpx")
@@ -7785,6 +7789,7 @@ def run_server(
         # incident could not see uvicorn's view of the traffic at all, with no env var
         # and no CLI flag to change it. Overridable now; the default is unchanged.
         uvicorn_log_level = _resolve_uvicorn_log_level()
+        resolved_timeout_keep_alive = _resolve_timeout_keep_alive(timeout_keep_alive)
 
         # Bind target: a Unix socket when one is configured, otherwise host:port.
         # uvicorn treats `uds` and `host`/`port` as alternatives, so they are built
@@ -7805,6 +7810,7 @@ def run_server(
             limit_concurrency,
             uvicorn_log_level,
             uvicorn_kwargs,
+            timeout_keep_alive=resolved_timeout_keep_alive,
         )
     finally:
         if uds_path is not None:
@@ -7828,6 +7834,8 @@ def _run_uvicorn(
     limit_concurrency: int,
     log_level: str,
     uvicorn_kwargs: dict[str, Any],
+    *,
+    timeout_keep_alive: int = 5,
 ) -> None:
     """Hand off to uvicorn. Split out so the bind target stays testable."""
     from headroom.proxy.uvicorn_logging import uvicorn_log_config
@@ -7848,6 +7856,7 @@ def _run_uvicorn(
         # real peer address regardless of env.
         proxy_headers=False,
         timeout_graceful_shutdown=10,
+        timeout_keep_alive=timeout_keep_alive,
         **uvicorn_kwargs,
     )
 
@@ -7879,6 +7888,13 @@ def _get_env_int(name: str, default: int, *, min_value: int | None = None) -> in
         return default
     if min_value is not None and parsed < min_value:
         return default
+    return parsed
+
+
+def _non_negative_int_arg(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
     return parsed
 
 
@@ -7927,6 +7943,37 @@ def _resolve_uvicorn_log_level() -> str:
         ", ".join(sorted(_UVICORN_LOG_LEVELS)),
     )
     return _UVICORN_LOG_LEVEL_DEFAULT
+
+
+_TIMEOUT_KEEP_ALIVE_DEFAULT = 5
+
+
+def _resolve_timeout_keep_alive(timeout_keep_alive: int | None = None) -> int:
+    """Resolve uvicorn's ``timeout_keep_alive`` from an explicit arg or ``HEADROOM_KEEP_ALIVE_TIMEOUT``."""
+    if timeout_keep_alive is not None:
+        if timeout_keep_alive < 0:
+            raise ValueError("timeout_keep_alive must be >= 0")
+        return timeout_keep_alive
+    raw = os.environ.get("HEADROOM_KEEP_ALIVE_TIMEOUT")
+    if raw is None or raw.strip() == "":
+        return _TIMEOUT_KEEP_ALIVE_DEFAULT
+    try:
+        parsed = int(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid HEADROOM_KEEP_ALIVE_TIMEOUT=%r; using %d",
+            raw,
+            _TIMEOUT_KEEP_ALIVE_DEFAULT,
+        )
+        return _TIMEOUT_KEEP_ALIVE_DEFAULT
+    if parsed < 0:
+        logger.warning(
+            "Ignoring negative HEADROOM_KEEP_ALIVE_TIMEOUT=%r; using %d",
+            raw,
+            _TIMEOUT_KEEP_ALIVE_DEFAULT,
+        )
+        return _TIMEOUT_KEEP_ALIVE_DEFAULT
+    return parsed
 
 
 def _parse_exclude_tools(cli_excludes: str | None) -> set[str]:
@@ -8112,6 +8159,15 @@ if __name__ == "__main__":
         type=int,
         default=1000,
         help="Max concurrent connections before 503 (default: 1000)",
+    )
+    parser.add_argument(
+        "--timeout-keep-alive",
+        type=_non_negative_int_arg,
+        default=None,
+        help=(
+            "Close Keep-Alive connections if no new data is received within this "
+            "timeout in seconds (default: 5, env: HEADROOM_KEEP_ALIVE_TIMEOUT)"
+        ),
     )
 
     # Optimization
@@ -8473,4 +8529,9 @@ if __name__ == "__main__":
     from headroom.paths import process_is_stateless
 
     config.stateless = config.stateless or process_is_stateless()
-    run_server(config, workers=workers, limit_concurrency=limit_concurrency)
+    run_server(
+        config,
+        workers=workers,
+        limit_concurrency=limit_concurrency,
+        timeout_keep_alive=args.timeout_keep_alive,
+    )
