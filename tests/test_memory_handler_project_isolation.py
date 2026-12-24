@@ -410,3 +410,58 @@ def test_unresolved_project_native_memory_tool_fails_closed(tmp_path: Path) -> N
         for result in results
     )
     assert _FakeBackend.instances == []
+
+
+def test_handler_refuses_symlinked_project_headroom(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (project / ".headroom").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+    cfg = MemoryConfig(
+        enabled=True,
+        backend="local",
+        db_path=str(project / ".headroom" / "memory.db"),
+    )
+    with pytest.raises(OSError, match="symlink"):
+        MemoryHandler(cfg, agent_type="test")
+
+    assert list(outside.iterdir()) == []
+
+
+def test_handler_canonicalizes_allowed_db_alias(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real-store"
+    real_dir.mkdir()
+    real_db = real_dir / "memory.db"
+    real_db.write_text("")
+    alias = tmp_path / "alias-memory.db"
+    try:
+        alias.symlink_to(real_db)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+
+    cfg = MemoryConfig(
+        enabled=True,
+        backend="local",
+        db_path=str(alias),
+        storage_mode=sr_mod.MemoryStorageMode.GLOBAL,
+    )
+    handler = MemoryHandler(cfg, agent_type="test")
+
+    canonical = real_db.resolve()
+    assert handler._router._config.root_dir == canonical.parent / "memories"
+    assert handler._router._config.global_db_path == canonical
+
+    asyncio.run(handler._init_backend_locked())
+
+    assert _FakeBackend.instances[-1].cfg.db_path == str(canonical)
+    assert canonical in handler._router._backends
+    # GLOBAL routing resolves to the same canonical key and reuses the seeded
+    # backend instead of opening a second handle under the alias path.
+    backend, scope = handler._router.backend_for(_ctx_for_cwd(str(tmp_path / "any")))
+    assert scope.db_path == canonical
+    assert backend is handler._backend

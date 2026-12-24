@@ -140,3 +140,105 @@ def test_mcp_main_refuses_symlinked_headroom(
         mcp_server_mod.main()
 
     assert list(outside.iterdir()) == []
+
+
+def test_guard_refuses_symlinked_ancestor_above_nested_headroom(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "alias", target_is_directory=True)
+    db_path = project / "alias" / ".headroom" / "memory.db"
+
+    with pytest.raises(OSError, match="symlink"):
+        guard_memory_db_path(db_path, create_parent=True, cwd=project)
+
+    assert list(outside.iterdir()) == []
+
+
+def test_guard_refuses_symlinked_component_above_nested_headroom(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / "nested").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / "nested" / "alias", target_is_directory=True)
+    db_path = project / "nested" / "alias" / "deep" / ".headroom" / "memory.db"
+
+    with pytest.raises(OSError, match="symlink"):
+        guard_memory_db_path(db_path, create_parent=True, cwd=tmp_path)
+
+    assert list(outside.iterdir()) == []
+
+
+def test_proxy_local_memory_symlink_disables_memory_not_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.models import ProxyConfig
+    from headroom.proxy.server import create_app
+
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / ".headroom", target_is_directory=True)
+    monkeypatch.chdir(project)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        memory_enabled=True,
+        memory_backend="local",
+    )
+    app = create_app(config)
+    assert app.state.proxy.memory_handler is None
+    with TestClient(app) as client:
+        assert client.get("/livez").status_code == 200
+        data = client.get("/readyz").json()
+    assert data["checks"]["memory"]["enabled"] is False
+    assert list(outside.iterdir()) == []
+
+
+def test_proxy_qdrant_memory_unaffected_by_symlinked_headroom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.memory.backends import direct_mem0
+    from headroom.proxy.models import ProxyConfig
+    from headroom.proxy.server import create_app
+
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink_or_skip(outside, project / ".headroom", target_is_directory=True)
+    monkeypatch.chdir(project)
+
+    class FakeDirectMem0Adapter:
+        def __init__(self, config):
+            self.config = config
+
+        async def ensure_initialized(self):
+            return None
+
+    monkeypatch.setattr(direct_mem0, "DirectMem0Adapter", FakeDirectMem0Adapter)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        memory_enabled=True,
+        memory_backend="qdrant-neo4j",
+    )
+    app = create_app(config)
+    assert app.state.proxy.memory_handler is not None
+    with TestClient(app) as client:
+        data = client.get("/readyz").json()
+    assert data["checks"]["memory"]["backend"] == "qdrant-neo4j"
+    assert list(outside.iterdir()) == []

@@ -311,18 +311,23 @@ def _prepare_project_memory_db(*, cwd: Path | None = None) -> Path:
     return guard_memory_db_path(db_path, create_parent=True, cwd=root)
 
 
-def _write_text(path: Path, content: str, *, root: Path | None = None) -> None:
+_AUTO_SCOPE = object()
+
+
+def _write_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
     """Write a text file as UTF-8 without translating line endings (preserves CRLF).
 
-    Project-controlled paths pass *root* (or live under cwd) and are written
-    without following symlinks, confined to the project root.
+    *root* selects the scope: omitted means infer from cwd (project writes are
+    confined and never follow symlinks); ``None`` is an explicit user/global
+    scope (custom ``CODEX_HOME`` etc. keep dotfile-symlink behavior); a Path is
+    that project root, written without following symlinks.
     """
-    if root is None:
-        root = fsutil.project_root_for(path)
-    if root is None:
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
         fsutil.write_text(path, content)
     else:
-        fsutil.write_text(path, content, follow_symlinks=False, root=root)
+        assert isinstance(effective, Path)
+        fsutil.write_text(path, content, follow_symlinks=False, root=effective)
 
 
 def _read_settings_for_write(path: Path) -> dict[str, Any]:
@@ -498,18 +503,17 @@ def _instruction_write_root(file_path: Path) -> Path | None:
     return root
 
 
-def _append_text(path: Path, content: str, *, root: Path | None = None) -> None:
+def _append_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
     """Append to a text file as UTF-8 without translating line endings.
 
-    Project-controlled paths pass *root* (or live under cwd) and are appended
-    without following symlinks, confined to the project root.
+    *root* selects the scope exactly like :func:`_write_text`.
     """
-    if root is None:
-        root = fsutil.project_root_for(path)
-    if root is None:
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
         fsutil.append_text(path, content)
     else:
-        fsutil.append_text(path, content, follow_symlinks=False, root=root)
+        assert isinstance(effective, Path)
+        fsutil.append_text(path, content, follow_symlinks=False, root=effective)
 
 
 _WRAP_PROXY_TIMEOUT_ENV = "HEADROOM_WRAP_PROXY_TIMEOUT"
@@ -4238,7 +4242,7 @@ def _inject_codex_provider_config(port: int) -> str | None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Codex config: injected Headroom provider (WS + HTTP) into {config_file}")
         if custom_upstream_base_url:
             click.echo(
@@ -4303,7 +4307,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 backup_file.unlink()
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             # Init's helper may predate wrap but its only reference was just
             # removed. Cleanup checks all retained providers before deleting it.
             cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
@@ -4355,7 +4359,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 if helper_was_referenced is True:
                     cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             if helper_was_referenced is True:
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
             return "cleaned", config_file
@@ -4535,7 +4539,7 @@ def _inject_memory_mcp_config(user_id: str) -> None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Memory MCP: registered in {config_file}")
     except Exception as e:
         click.echo(f"  Warning: could not register memory MCP: {e}")
@@ -9763,7 +9767,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
             click.echo(f"  Nothing to undo: {config_file} is not valid JSON.")
             status = "noop"
         elif remove_managed_opencode_provider(data, managed_state):
-            _write_text(config_file, json.dumps(data, indent=2) + "\n")
+            _write_text(config_file, json.dumps(data, indent=2) + "\n", root=None)
             click.echo(
                 f"  Removed Headroom's provider entry from {config_file}; other content preserved."
             )
@@ -9779,7 +9783,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
         if _PROVIDER_MARKER_START in content or _MCP_MARKER_START in content:
             cleaned = strip_opencode_headroom_blocks(content)
             if cleaned.strip():
-                _write_text(config_file, cleaned + "\n")
+                _write_text(config_file, cleaned + "\n", root=None)
                 click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
                 status = "cleaned"
             else:

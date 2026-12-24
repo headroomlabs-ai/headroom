@@ -1096,10 +1096,15 @@ def _init_copilot(*, global_scope: bool, profile: str, port: int, backend: str) 
 
 def _init_codex(*, global_scope: bool, profile: str, port: int) -> None:
     config_path = _codex_scope_path(global_scope)
+    hooks_path = _codex_hooks_path(global_scope)
     with _project_scope(None if global_scope else Path.cwd()):
+        # Preflight both local Codex paths before rewriting provider config so a
+        # refused hooks file cannot leave the provider rerouted without hooks.
+        _check_project_write(config_path)
+        _check_project_write(hooks_path)
         _ensure_codex_provider(config_path, port)
         _ensure_codex_feature_flag(config_path)
-        _ensure_codex_hooks(_codex_hooks_path(global_scope), profile)
+        _ensure_codex_hooks(hooks_path, profile)
     click.echo(f"Configured Codex ({'user' if global_scope else 'local'} scope).")
     if os.name == "nt":
         click.echo(

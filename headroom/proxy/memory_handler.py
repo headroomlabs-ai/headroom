@@ -232,7 +232,17 @@ class MemoryHandler:
         self.config = config
         self.agent_type = agent_type
         self._backend: LocalBackend | Any = None
-        db_path = Path(os.path.abspath(config.db_path))
+        # Validate project-controlled SQLite store paths before resolving
+        # symlinks; an allowed operator-configured alias is then canonicalized
+        # so storage root and router backend keys agree with the real directory.
+        # Remote backends (Qdrant) never touch the local .headroom store.
+        if config.backend == "local":
+            from headroom.memory.storage_paths import guard_memory_db_path
+
+            validated_db_path = guard_memory_db_path(config.db_path, cwd=Path.cwd())
+            db_path = Path(os.path.realpath(os.path.abspath(validated_db_path)))
+        else:
+            db_path = Path(os.path.abspath(config.db_path))
         storage_root = (
             Path(config.storage_root) if config.storage_root else (db_path.parent / "memories")
         )
@@ -443,8 +453,9 @@ class MemoryHandler:
                         "Memory: onnxruntime not available, falling back to sentence-transformers"
                     )
 
+            global_db_path = self._router._config.global_db_path
             backend_config = LocalBackendConfig(
-                db_path=self.config.db_path,
+                db_path=str(global_db_path),
                 embedder_backend=embedder_backend,
                 embedder_model=embedder_model,
                 vector_dimension=vector_dimension,
@@ -452,7 +463,7 @@ class MemoryHandler:
             self._backend = LocalBackend(backend_config)
             await self._backend._ensure_initialized()
             logger.info(
-                f"Memory: Initialized LocalBackend at {self.config.db_path} "
+                f"Memory: Initialized LocalBackend at {global_db_path} "
                 f"(embedder: {embedder_backend})"
             )
 
@@ -462,7 +473,6 @@ class MemoryHandler:
             # remains the GLOBAL-mode fallback / legacy compatibility
             # backend; callers that pass a ``RequestContext`` route
             # through ``self._router`` instead.
-            global_db_path = Path(self.config.db_path).resolve()
             self._router._config.backend_config_template = backend_config
             # Seed the router's LRU with the already-initialized
             # legacy backend so GLOBAL-mode requests reuse it instead

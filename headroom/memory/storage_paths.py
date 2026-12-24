@@ -44,9 +44,10 @@ def guard_memory_db_path(
     raw = Path(db_path)
     base = Path(os.path.abspath(cwd or Path.cwd()))
     target_abs = Path(os.path.abspath(raw if raw.is_absolute() else base / raw))
-    root = _project_root_under_headroom(target_abs)
-    if root is None:
-        root = fsutil.project_root_for(target_abs)
+    # Prefer the trusted project root (cwd or the caller's cwd) when the target
+    # is lexically inside it: checking every component below that root catches
+    # a repository symlink used as an intermediate path segment.
+    root = fsutil.project_root_for(target_abs)
     if root is None and not fsutil.is_home_path(base):
         try:
             target_abs.relative_to(base)
@@ -54,6 +55,13 @@ def guard_memory_db_path(
             pass
         else:
             root = base
+    if root is None:
+        root = _project_root_under_headroom(target_abs)
+        if root is not None:
+            # An ancestor above a nested .headroom is not trusted on its own:
+            # refuse symlinks in the root path itself (e.g. repo/alias/.headroom
+            # where alias points outside the repository).
+            fsutil.check_write_path(root)
     if root is None:
         return raw
     candidates = (target_abs, graph_db_path(target_abs))

@@ -256,3 +256,24 @@ def test_wrap_base_url_allows_dotfile_symlink_in_home(tmp_path: Path, monkeypatc
 
     assert settings.is_symlink()
     assert json.loads(real.read_text())["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+
+
+def test_wrap_memory_mcp_config_allows_symlinked_custom_codex_home(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    codex_home = repo / "custom-codex"
+    codex_home.mkdir(parents=True)
+    real = tmp_path / "dotfiles-codex-config.toml"
+    real.write_text('model = "keep"\n', encoding="utf-8")
+    config = codex_home / "config.toml"
+    _symlink_or_skip(real, config)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    wrap_cli._inject_memory_mcp_config("alice")
+
+    assert config.is_symlink()
+    content = real.read_text(encoding="utf-8")
+    assert "[mcp_servers.headroom_memory]" in content
+    assert "headroom.memory.mcp_server" in content

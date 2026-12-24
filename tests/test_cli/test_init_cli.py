@@ -2086,3 +2086,25 @@ def test_init_explicit_global_scope_follows_dotfile_symlink(monkeypatch, tmp_pat
     assert settings.is_symlink()
     payload = json.loads(real.read_text(encoding="utf-8"))
     assert payload["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+
+
+def test_init_codex_refused_hooks_leaves_existing_routing_untouched(
+    monkeypatch, tmp_path: Path
+) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".codex").mkdir(parents=True)
+    config = repo / ".codex" / "config.toml"
+    original = 'model_provider = "keep"\nopenai_base_url = "https://keep.example/v1"\n'
+    config.write_text(original, encoding="utf-8")
+    outside = tmp_path / "outside-hooks.json"
+    outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
+    before_outside = outside.read_text(encoding="utf-8")
+    _symlink_or_skip(outside, repo / ".codex" / "hooks.json")
+    monkeypatch.chdir(repo)
+
+    with pytest.raises(OSError, match="symlink"):
+        init_cli._init_codex(global_scope=False, profile="profile", port=9000)
+
+    assert config.read_text(encoding="utf-8") == original
+    assert outside.read_text(encoding="utf-8") == before_outside
