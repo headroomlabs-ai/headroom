@@ -64,10 +64,11 @@
 //!   files). Rust uses a `BTreeSet<(line_number, content_hash)>` so the
 //!   membership check is logarithmic.
 //! - **Lines longer than 64 KiB are dropped.** `MAX_SEARCH_LINE_BYTES` keeps
-//!   per-line marker scanning and index tables bounded; oversized lines are
-//!   counted in [`SearchCompressorStats::lines_oversized`] (separate from
-//!   malformed [`SearchCompressorStats::lines_unparsed`]) and still count
-//!   toward CCR retrieval eligibility.
+//!   per-line marker scanning and index tables bounded; oversized lines whose
+//!   bounded prefix parses as a grep match are counted in
+//!   [`SearchCompressorStats::lines_oversized`] and still count toward CCR
+//!   retrieval eligibility. Unrecognized oversized lines are counted as
+//!   malformed [`SearchCompressorStats::lines_unparsed`] instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,9 +261,10 @@ impl SearchCompressionResult {
 pub struct SearchCompressorStats {
     pub lines_scanned: usize,
     pub lines_unparsed: usize,
-    /// Lines skipped because they exceeded `MAX_SEARCH_LINE_BYTES`. Tracked
-    /// apart from malformed lines so bounded cuts still count toward CCR
-    /// retrieval eligibility.
+    /// Oversized lines that still parse as grep matches on a bounded prefix
+    /// and were skipped because they exceeded `MAX_SEARCH_LINE_BYTES`. Tracked
+    /// apart from malformed lines so bounded real hits still count toward CCR
+    /// retrieval eligibility; unrecognized oversized lines go to `lines_unparsed`.
     pub lines_oversized: usize,
     pub files_dropped: usize,
     pub matches_dropped_by_per_file_cap: usize,
@@ -449,7 +451,14 @@ impl SearchCompressor {
             }
             stats.lines_scanned += 1;
             if line.len() > MAX_SEARCH_LINE_BYTES {
-                stats.lines_oversized += 1;
+                // Only oversized real grep hits count toward retrieval
+                // eligibility; a huge diagnostic must stay an unparsed line.
+                let prefix = bounded_prefix(line, MAX_SEARCH_LINE_BYTES);
+                if parse_match_line(prefix.trim_start()).is_some() {
+                    stats.lines_oversized += 1;
+                } else {
+                    stats.lines_unparsed += 1;
+                }
                 continue;
             }
             let rest = line.trim_start();
@@ -830,6 +839,18 @@ const MAX_SEARCH_LINE_BYTES: usize = 64 * 1024;
 /// Maximum `<sep><digits><sep>` candidates a single tier considers. Crafted
 /// lines like `-1--1-…-1-.txt` hit this cap instead of walking every marker.
 const MAX_MARKER_CANDIDATES: usize = 64;
+
+/// Longest UTF-8 prefix of `line` of at most `max_bytes` bytes.
+fn bounded_prefix(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
 
 /// True when `bytes[dot] == '.'` starts a run of 1–8 ASCII alphanumerics with
 /// at least one letter, bounded by a non-alphanumeric or end of input.
@@ -1437,6 +1458,29 @@ mod tests {
         assert!(result.compressed != content);
         assert!(result.compressed.contains("Retrieve more: hash="));
         assert!(store.get(key).is_some());
+    }
+
+    #[test]
+    fn oversized_non_match_does_not_count_toward_ccr_eligibility() {
+        let diagnostic = format!("ERROR {}", "x".repeat(MAX_SEARCH_LINE_BYTES));
+        assert!(diagnostic.len() > MAX_SEARCH_LINE_BYTES);
+        let mut content = String::new();
+        for i in 1..=9 {
+            content.push_str(&format!("src/a.py:{i}:line {i}\n"));
+        }
+        content.push_str(&diagnostic);
+        content.push('\n');
+
+        let compressor = SearchCompressor::new(SearchCompressorConfig::default());
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = compressor.compress_with_store(&content, "", 1.0, Some(&store));
+        assert_eq!(stats.lines_scanned, 10);
+        assert_eq!(stats.lines_oversized, 0);
+        assert_eq!(stats.lines_unparsed, 1);
+        assert_eq!(result.original_match_count, 9);
+        assert!(result.cache_key.is_none());
+        assert!(!stats.ccr_emitted);
+        assert_eq!(stats.ccr_skip_reason, Some("below min_matches_for_ccr"));
     }
 
     #[test]

@@ -849,3 +849,22 @@ src/file.py:3:more normal code
         assert result.compressed != content
         assert "Retrieve more: hash=" in result.compressed
         assert result.original_match_count == 10
+
+    def test_oversized_non_match_does_not_open_retrieval_gate(self):
+        """An unrecognized oversized diagnostic must not count toward
+        min_matches_for_ccr and make the wrapper hide itself."""
+        diagnostic = "ERROR " + "x" * (64 * 1024 + 1)
+        lines = [f"src/file.py:{i}:line {i}" for i in range(1, 10)]
+        lines.append(diagnostic)
+        content = "\n".join(lines)
+
+        compressor = SearchCompressor(
+            config=SearchCompressorConfig(
+                min_matches_for_ccr=10,
+                enable_ccr=True,
+            )
+        )
+        result = compressor.compress(content)
+
+        assert result.cache_key is None
+        assert result.compressed == content
