@@ -15,9 +15,9 @@ SSE_TERMINATOR_MAX_LEN = max(len(terminator) for terminator in SSE_EVENT_TERMINA
 # Bytes re-examined on the next incremental scan so a separator split across
 # reads is still found.
 SSE_SCAN_OVERLAP = SSE_TERMINATOR_MAX_LEN - 1
-# Largest SSE event we retain (same budget as helpers.MAX_SSE_BUFFER_SIZE).
-# Kept in step so large-but-legitimate complete events still parse; events
-# past it are dropped with a warning instead of buffered without bound.
+# Event cap used by telemetry/usage consumers (same budget as
+# helpers.MAX_SSE_BUFFER_SIZE). Closed-response reconstruction calls the
+# parser without a cap so legitimate large events are preserved.
 MAX_SSE_EVENT_SIZE = 10 * 1024 * 1024
 SSE_EVENT_LINE_PREFIX = "event:"
 SSE_DATA_LINE_PREFIX = "data:"
@@ -101,19 +101,19 @@ def parse_sse_events_from_byte_buffer(
     an unterminated event is not rescanned from offset 0 on every chunk. It
     is paired with the buffer object (``state["buffer_id"]``); replacing the
     buffer resets the cursor and skip state. ``state["oversized_events_dropped"]``
-    counts events discarded for exceeding ``max_event_size`` (default
-    :data:`MAX_SSE_EVENT_SIZE`; non-positive disables the cap).
+    counts events discarded for exceeding ``max_event_size``.
 
-    An unterminated event is discarded once it exceeds ``max_event_size`` plus
-    the terminator overlap, and frames are ignored until its terminator
-    arrives. Complete events larger than ``max_event_size`` are dropped
-    without decoding. Both drops log a warning; when ``scan_state`` is supplied
-    the drop count is recorded there.
+    ``max_event_size`` is an optional telemetry/usage consumer cap (non-positive
+    disables it). It defaults to ``None``: without a cap every complete event
+    is drained, as closed-response reconstruction must preserve large valid
+    payloads. With a positive cap, an unterminated event is discarded once it
+    exceeds ``max_event_size`` plus the terminator overlap and frames are
+    ignored until its terminator arrives; complete events larger than the cap
+    are dropped without decoding. Both capped drops log a warning and, when
+    ``scan_state`` is supplied, increment the drop counter.
     """
     events: list[tuple[str | None, str]] = []
-    if max_event_size is None:
-        max_event_size = MAX_SSE_EVENT_SIZE
-    if max_event_size <= 0:
+    if max_event_size is not None and max_event_size <= 0:
         max_event_size = None
 
     persist = scan_state is not None

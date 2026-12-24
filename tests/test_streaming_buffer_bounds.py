@@ -142,7 +142,7 @@ def test_parse_sse_events_drops_complete_oversized_event_with_warning(
     assert any("oversized complete event" in r.getMessage() for r in caplog.records)
 
 
-def test_sse_usage_parser_keeps_large_complete_event_under_default_cap() -> None:
+def test_sse_usage_parser_keeps_large_complete_event_under_telemetry_cap() -> None:
     handler = _Handler()
     large_text = "x" * (1024 * 1024 + 4096)
     payload = {
@@ -164,6 +164,60 @@ def test_sse_usage_parser_keeps_large_complete_event_under_default_cap() -> None
     }
     assert state["stream_terminal"] is True
     assert state["sse_scan_state"].get("oversized_events_dropped") is None
+
+
+def test_sse_usage_parser_drops_complete_oversized_event_with_counter(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import headroom.proxy.helpers as helpers
+
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 64)
+    handler = _Handler()
+    state: dict[str, object] = {
+        "sse_buffer": bytearray(),
+        "sse_dialect": "anthropic",
+    }
+    buf = state["sse_buffer"]
+    assert isinstance(buf, bytearray)
+    huge = (
+        b'data: {"type":"message_delta","usage":{"output_tokens":77},"pad":"'
+        + b"x" * 100
+        + b'"}\n\n'
+    )
+    buf.extend(huge + b'data: {"type":"message_delta","usage":{"output_tokens":11}}\n\n')
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy.sse_byte_buffer_policy"):
+        usage = handler._parse_sse_usage_from_buffer(state, "anthropic")
+    assert usage == {"output_tokens": 11}
+    assert state["sse_scan_state"]["oversized_events_dropped"] == 1
+    assert any("oversized complete event" in r.getMessage() for r in caplog.records)
+
+
+def test_buffered_ccr_reconstructs_large_openai_delta_event() -> None:
+    from headroom.ccr.response_handler import CCRResponseHandler, StreamingCCRHandler
+
+    content = "x" * (10 * 1024 * 1024)
+    big_event = {
+        "id": "chatcmpl_large",
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}}],
+    }
+    finish_event = {
+        "id": "chatcmpl_large",
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    }
+    wire = (
+        f"data: {json.dumps(big_event)}\n\n".encode()
+        + f"data: {json.dumps(finish_event)}\n\n".encode()
+        + b"data: [DONE]\n\n"
+    )
+    handler = StreamingCCRHandler(CCRResponseHandler(), provider="openai")
+
+    parsed = handler._parse_sse_stream(wire)
+
+    choice = parsed["choices"][0]
+    assert choice["message"]["content"] == content
+    assert choice["finish_reason"] == "stop"
 
 
 def test_memory_tool_stream_filter_scans_incrementally(
