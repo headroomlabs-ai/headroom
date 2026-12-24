@@ -63,7 +63,7 @@ elif args[:2] == ["issue", "create"]:
         "title": opt("--title"),
         "body": open(opt("--body-file")).read(),
         "state": "open",
-        "labels": [opt("--label")],
+        "labels": [args[i + 1] for i, a in enumerate(args) if a == "--label"],
         "user": BOT,
         "created_at": now,
         "comments": [],
@@ -156,6 +156,7 @@ def test_first_run_opens_one_issue_keyed_to_the_iso_week(harness):
     assert issue["title"] == "CodeQL triage: week of 2026-10-05 (2 critical/high open)"
     assert "<!-- codeql-triage:2026-W41 -->" in issue["body"]
     assert "Critical: 1, high: 1." in issue["body"]  # medium is out of scope
+    assert issue["labels"] == ["security", "P1"]
     assert "https://github.com/o/r/security/code-scanning" in issue["body"]
 
 
@@ -242,6 +243,7 @@ def test_no_alerts_still_records_the_review(harness):
     run("2026-10-05")
     (issue,) = state()["issues"]
     assert "(0 critical/high open)" in issue["title"]
+    assert issue["labels"] == ["security", "P3"]
     assert "None. Close this issue to record the review." in issue["body"]
 
 
