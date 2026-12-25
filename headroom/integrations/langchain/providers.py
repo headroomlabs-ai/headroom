@@ -155,6 +155,7 @@ def get_headroom_provider(model: Any) -> Provider:
     # Import providers lazily to avoid circular imports
     from headroom.providers import (
         AnthropicProvider,
+        CohereProvider,
         GoogleProvider,
         OpenAIProvider,
     )
@@ -165,7 +166,13 @@ def get_headroom_provider(model: Any) -> Provider:
         return AnthropicProvider()
     elif provider_name == "google":
         return GoogleProvider()
-    # Cohere and Mistral fall back to OpenAI-compatible for now
+    elif provider_name == "cohere":
+        cohere_provider = CohereProvider()
+        # Hosted IDs such as Bedrock's "cohere.command-r-v1:0" are not recognized
+        # by CohereProvider, so they keep the OpenAI-compatible fallback
+        if cohere_provider.supports_model(get_model_name_from_langchain(model)):
+            return cohere_provider
+    # Mistral falls back to OpenAI-compatible for now
     # TODO: Add dedicated providers when needed
 
     # Default to OpenAI
