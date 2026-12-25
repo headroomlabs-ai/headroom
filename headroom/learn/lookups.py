@@ -32,6 +32,7 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ..shell_words import is_windows_dir, program_name, split_powershell
 from .loops import _tokens
 from .models import SessionData, ToolCall
 
@@ -46,6 +47,15 @@ _MAX_COUNTED_BYTES = 8 * 1024 * 1024
 _READ_COMMANDS = frozenset({"cat", "head", "tail", "nl", "less", "more", "bat"})
 _SEARCH_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg"})
 _LIST_COMMANDS = frozenset({"ls", "find", "tree"})
+# In PowerShell `cat`, `gc` and `type` are all Get-Content, which takes named parameters.
+_POWERSHELL_READ_COMMANDS = frozenset({"get-content", "gc", "type", "cat"})
+_GET_CONTENT_PATH_PARAMS = frozenset({"-path", "-literalpath", "-lp", "-pspath"})
+_GET_CONTENT_VALUE_PARAMS = frozenset(
+    {
+        *("-totalcount", "-head", "-first", "-tail", "-last", "-readcount"),
+        *("-encoding", "-delimiter", "-stream", "-filter", "-include", "-exclude"),
+    }
+)
 _EDIT_TOOLS = frozenset({"edit", "multiedit", "write", "notebookedit", "apply_patch"})
 
 # Flags of the shell commands above that take a separate value, which must not
@@ -135,7 +145,13 @@ def lookup_keys(
         start = cwd
         if isinstance(workdir, str) and workdir:
             start = _join(cwd, workdir)
-        keys = _shell_lookups(command, roots, start) if isinstance(command, str) else []
+        # A call that ran in a Windows directory ran in PowerShell (Codex on Windows).
+        windows = is_windows_dir(workdir)
+        keys = (
+            _shell_lookups(command, roots, start, windows=windows)
+            if isinstance(command, str)
+            else []
+        )
     elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
         keys = [("read", p) for p in _paths([str(path)], roots, cwd)] if path else []
@@ -392,13 +408,14 @@ def _search_target(
 
 
 def _shell_lookups(
-    command: str, roots: tuple[Path, ...], start: str | None
+    command: str, roots: tuple[Path, ...], start: str | None, *, windows: bool = False
 ) -> list[tuple[str, str]]:
+    """Lookups in a shell ``command``; ``windows`` splits it by PowerShell's rules."""
     keys: list[tuple[str, str]] = []
     cwd: str | None = start
     for segment, piped in _split_commands(_strip_heredocs(command)):
         try:
-            words = shlex.split(segment)
+            words = split_powershell(segment) if windows else shlex.split(segment)
         except ValueError:
             continue
         words, writes = _without_redirects(words)
@@ -408,12 +425,38 @@ def _shell_lookups(
         # (and a `cd` there runs in a subshell).
         if not words or piped:
             continue
-        cmd = PurePosixPath(words[0]).name
+        cmd = program_name(words[0], windows) if windows else PurePosixPath(words[0]).name
         if cmd in ("cd", "pushd"):
             cwd = _cd(words[1:], cwd)
-        elif not writes:  # a command whose stdout goes to a file writes, not shows
+        elif writes:  # a command whose stdout goes to a file writes, not shows
+            continue
+        elif windows and cmd in _POWERSHELL_READ_COMMANDS:
+            keys.extend(("read", p) for p in _paths(_get_content_paths(words[1:]), roots, cwd))
+        else:
             keys.extend(_command_lookups(cmd, words[1:], roots, cwd))
     return keys
+
+
+def _get_content_paths(args: list[str]) -> list[str]:
+    """The files a ``Get-Content`` (or its ``cat``/``gc``/``type`` alias) call reads.
+
+    PowerShell parameter names ignore case and take a value as the next word or
+    after a colon (``-TotalCount 50``, ``-Path:a.py``); only ``-Path`` and
+    ``-LiteralPath`` values, and bare words, are files.
+    """
+    paths: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word.startswith("-") and len(word) > 1:
+            name, colon, value = word.partition(":")
+            if name.lower() in _GET_CONTENT_PATH_PARAMS:
+                paths.append(value if colon else next(words, ""))
+            elif name.lower() in _GET_CONTENT_VALUE_PARAMS and not colon:
+                next(words, None)
+            continue
+        paths.append(word)
+    # `Get-Content a.py,b.py` passes an array: each element is a file.
+    return [p for joined in paths for p in joined.split(",") if p]
 
 
 def _cd(args: list[str], cwd: str | None) -> str | None:

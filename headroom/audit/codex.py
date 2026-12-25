@@ -16,15 +16,24 @@ outputs clear the 2KB maturation floor.
 from __future__ import annotations
 
 import json
+import ntpath
 import re
 import shlex
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from headroom.shell_words import is_windows_dir, program_name, split_powershell
+
 # Programs whose output is file content.
 _READ_PROGS = frozenset({"cat", "sed", "head", "tail", "nl", "bat", "more"})
 _SEARCH_PROGS = frozenset({"rg", "grep", "ugrep", "ag", "fd", "find"})
+# What the same jobs are called in PowerShell, which Codex uses on Windows
+# (names compared lowercased; `type` and `gc` are Get-Content aliases there).
+_POWERSHELL_READ_PROGS = _READ_PROGS | {"get-content", "gc", "type"}
+_POWERSHELL_SEARCH_PROGS = _SEARCH_PROGS | {"select-string", "sls"}
+# Get-Content parameters that read only part of a file.
+_POWERSHELL_PARTIAL_FLAGS = frozenset({"-totalcount", "-head", "-first", "-tail", "-last"})
 _BUILD_PROGS = frozenset({"python", "python3", "pytest", "cargo", "npm", "make", "uv", "ruff"})
 _RANGE_RE = re.compile(r"^\d+([,:-]\d+)?p?$")
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
@@ -62,6 +71,9 @@ def _resolve_path(path: str | None, workdir: str = "") -> str | None:
     p = path.strip().strip("'\"")
     if not p or p in {"-", "&1", "&2"}:
         return None
+    if is_windows_dir(workdir):
+        # One key per file however it was spelled: `src/a.py`, `src\a.py`, `C:\r\src\a.py`.
+        return ntpath.normpath(ntpath.join(workdir, p))
     if workdir and not p.startswith("/"):
         return f"{workdir.rstrip('/')}/{p}"
     return p
@@ -73,8 +85,16 @@ def _path_candidates(tokens: list[str]) -> list[str]:
         for t in tokens
         if not t.startswith("-")
         and not _RANGE_RE.match(t.strip("'\""))
-        and ("/" in t or "." in t.rsplit("/", 1)[-1])
+        and ("/" in t or "\\" in t or "." in re.split(r"[\\/]", t)[-1])
     ]
+
+
+def _words(text: str, windows: bool) -> list[str]:
+    """Split a command into words: PowerShell rules on Windows, POSIX elsewhere."""
+    try:
+        return split_powershell(text) if windows else shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | None:
@@ -86,22 +106,20 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
     if redirect_match:
         return _resolve_path(redirect_match.group(1), workdir)
 
+    windows = is_windows_dir(workdir)
     parts = re.split(r"&&|\|", cmd)
     for part in parts:
-        try:
-            ptoks = shlex.split(part.strip())
-        except ValueError:
-            ptoks = part.strip().split()
+        ptoks = _words(part.strip(), windows)
         if not ptoks:
             continue
-        prog = ptoks[0].rsplit("/", 1)[-1]
+        prog = program_name(ptoks[0], windows)
         if prog == "tee":
             paths = _path_candidates(ptoks[1:])
             if paths:
                 return _resolve_path(paths[0], workdir)
 
     if tokens:
-        prog = tokens[0].rsplit("/", 1)[-1]
+        prog = program_name(tokens[0], windows)
         if prog == "sed" and any(t == "-i" or t.startswith("-i") for t in tokens[1:]):
             paths = _path_candidates(tokens[1:])
             if paths:
@@ -114,12 +132,13 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
 
     Categories: read, search, git, edit, build/test, compound, other.
     For reads and edits, the path is resolved against ``workdir`` when relative.
+    A Windows ``workdir`` means Codex ran the command in PowerShell, so it is
+    split by PowerShell's rules (``\\`` is a path separator, not an escape) and
+    PowerShell's own read and search commands are recognized.
     """
     c = cmd.strip()
-    try:
-        toks = shlex.split(c)
-    except ValueError:
-        toks = c.split()
+    windows = is_windows_dir(workdir)
+    toks = _words(c, windows)
     if not toks:
         return "other", None, False
 
@@ -127,18 +146,22 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
     if edit_path or "apply_patch" in c:
         return "edit", edit_path, False
 
-    prog = toks[0].rsplit("/", 1)[-1]
+    prog = program_name(toks[0], windows)
 
-    if prog in _READ_PROGS:
+    if prog in (_POWERSHELL_READ_PROGS if windows else _READ_PROGS):
         candidates = _path_candidates(toks[1:])
         fpath = _resolve_path(candidates[0], workdir) if candidates else None
         partial = (
             prog in ("sed", "head", "tail")
             or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
             or "--lines" in c
+            or (
+                windows
+                and any(t.lower().split(":", 1)[0] in _POWERSHELL_PARTIAL_FLAGS for t in toks[1:])
+            )
         )
         return "read", fpath, partial
-    if prog in _SEARCH_PROGS:
+    if prog in (_POWERSHELL_SEARCH_PROGS if windows else _SEARCH_PROGS):
         return "search", None, False
     if prog == "git":
         return "git", None, False
@@ -224,7 +247,9 @@ def audit_codex(root: Path) -> CodexAuditReport:
         r.read_size_p50 = rs[len(rs) // 2]
         r.read_size_p90 = rs[int(len(rs) * 0.9)]
     r.top_reread_files = [
-        (f.rsplit("/", 1)[-1], n) for f, n in per_file_reads.most_common(5) if n > 1
+        (ntpath.basename(f) if is_windows_dir(f) else f.rsplit("/", 1)[-1], n)
+        for f, n in per_file_reads.most_common(5)
+        if n > 1
     ]
     return r
 

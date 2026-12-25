@@ -387,3 +387,64 @@ def test_repeated_lookups_alone_are_reason_to_analyze(mock_call_llm: MagicMock, 
 
     mock_call_llm.assert_called_once()
     assert "read a.py: 3 sessions" in mock_call_llm.call_args[0][0]
+
+
+def _codex_windows(command: str, n: int = 0) -> ToolCall:
+    # Codex on Windows records each call's directory and runs it in PowerShell.
+    return _call("Bash", n, command=command, workdir="C:\\repo")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat src\\app.py",
+        "cat C:\\repo\\src\\app.py",
+        "Get-Content src\\app.py",
+        "Get-Content -Path 'src\\app.py' -TotalCount 50",
+        "gc -LiteralPath:src\\app.py -Raw",
+        "type src/app.py",
+        "cd src; Get-Content app.py",
+        "Get-Content src\\app.py | Select-Object -First 5",
+    ],
+)
+def test_a_powershell_read_keys_like_any_other_read_of_the_file(command: str) -> None:
+    roots = (Path("C:/repo"),)
+    assert lookup_keys(_codex_windows(command), roots) == [("read", "src/app.py")]
+
+
+def test_powershell_keeps_backslashes_in_search_patterns_and_paths():
+    roots = (Path("C:/repo"),)
+    keys = lookup_keys(_codex_windows('rg -n "foo\\(" src\\services'), roots)
+    assert keys == [("search", '"foo\\(" in src/services')]
+    # A redirected Get-Content writes a file; it is not a lookup.
+    assert lookup_keys(_codex_windows("Get-Content src\\app.py > out.txt"), roots) == []
+
+
+def test_three_sessions_reading_one_file_through_powershell_are_one_repeated_lookup():
+    roots = (Path("C:/repo"),)
+    sessions = [
+        _session("s1", _codex_windows("Get-Content src\\app.py", 1)),
+        _session("s2", _codex_windows("cat src/app.py", 2)),
+        _session("s3", _codex_windows("Get-Content -Path C:\\repo\\src\\app.py -TotalCount 80", 3)),
+    ]
+
+    [lookup] = detect_repeated_lookups(sessions, roots)
+
+    assert (lookup.kind, lookup.target, lookup.sessions) == ("read", "src/app.py", 3)
+
+
+def test_posix_codex_calls_keep_posix_rules():
+    # `type` is a shell builtin, not a read, and `\|` stays a grep alternation.
+    keys = lookup_keys(_call("Bash", 0, command="type src/app.py", workdir="/repo"), (ROOT,))
+    assert keys == []
+    grep = _call("Bash", 1, command="grep -n 'a\\|b' src/app.py", workdir="/repo")
+    assert lookup_keys(grep, (ROOT,)) == [("search", '"a\\|b" in src/app.py')]
+
+
+def test_a_powershell_path_array_is_one_read_per_file():
+    command = "Get-Content -Path src\\app.py,src\\util.py -TotalCount 5"
+
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "src/app.py"),
+        ("read", "src/util.py"),
+    ]
