@@ -326,3 +326,61 @@ def test_excluded_hostile_kind_is_replaced(tokenizer):
     assert out == "compact"
     labels = [t for t in applied if t.startswith("router:excluded:lossless_")]
     assert labels == ["router:excluded:lossless_provider"]
+
+
+def test_lossless_mode_verifier_gates_the_provider_fold():
+    router = ContentRouter(ContentRouterConfig(lossless=True))
+
+    def raising(original, candidate):
+        raise RuntimeError("verifier exploded")
+
+    set_lossless_provider(lambda content: ("folded", "custom"), verifier=lambda o, c: True)
+    assert router._lossless_compact_excluded(GREP) == ("folded", "custom")
+    for rejecting in (lambda o, c: False, raising):
+        set_lossless_provider(lambda content: ("folded", "custom"), verifier=rejecting)
+        assert router._lossless_compact_excluded(GREP) is None
+
+
+def test_review_request_protects_the_code_it_was_sent_with(tokenizer):
+    """The model's reply is first sent with the next request, so that request's intent applies."""
+    code = "".join(
+        f"def step_{i}(values):\n    total = sum(values)\n    return total * {i}\n\n"
+        for i in range(60)
+    )
+    asked = [
+        {"role": "user", "content": "Write a Python module."},
+        {"role": "assistant", "content": code},
+        {"role": "user", "content": "Review that module for edge cases."},
+    ]
+    later = [*asked, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Thanks!"}]
+    note = {"role": "user", "content": "It targets Python 3.11."}
+    note_first = [*asked[:2], note, asked[2]]
+    note_last = [*asked, note]
+    for messages in (asked, later, note_first, note_last):
+        result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
+            messages, tokenizer
+        )
+        assert result.messages[1]["content"] == code
+        assert "router:protected:analysis_context" in result.transforms_applied
+
+
+def test_analysis_verdict_survives_an_omitted_image_only_turn(tokenizer):
+    """Gemini's text view drops image-only turns, which leaves two replies adjacent."""
+    code = "".join(
+        f"def step_{i}(values):\n    total = sum(values)\n    return total * {i}\n\n"
+        for i in range(60)
+    )
+    image_turn = [
+        {"role": "user", "content": "Explain with a Python example."},
+        {"role": "assistant", "content": code},
+    ]
+    later = [
+        *image_turn,
+        {"role": "assistant", "content": "That is a chart."},
+        {"role": "user", "content": "Thanks!"},
+    ]
+    for messages in (image_turn, later):
+        result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
+            messages, tokenizer
+        )
+        assert "router:protected:analysis_context" in result.transforms_applied
