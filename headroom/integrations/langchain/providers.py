@@ -167,7 +167,11 @@ def get_headroom_provider(model: Any) -> Provider:
     elif provider_name == "google":
         return GoogleProvider()
     elif provider_name == "cohere":
-        return CohereProvider()
+        cohere_provider = CohereProvider()
+        # Hosted IDs such as Bedrock's "cohere.command-r-v1:0" are not recognized
+        # by CohereProvider, so they keep the OpenAI-compatible fallback
+        if cohere_provider.supports_model(get_model_name_from_langchain(model)):
+            return cohere_provider
     # Mistral falls back to OpenAI-compatible for now
     # TODO: Add dedicated providers when needed
 
