@@ -21,6 +21,20 @@ import re
 _WINDOWS_DIR = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")
 _WINDOWS_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
+# What :func:`split_powershell` puts for an unquoted ``,`` when asked to mark
+# arrays: ``gc a.py,b.py`` reads two files, ``gc 'a,b.py'`` reads one.
+ARRAY_SEP = "\x1e"
+
+# In PowerShell `cat`, `gc` and `type` are all Get-Content (names lowercased).
+GET_CONTENT_NAMES = frozenset({"get-content", "gc", "type", "cat"})
+_GET_CONTENT_PATH_PARAMS = frozenset({"-path", "-literalpath", "-lp", "-pspath"})
+_GET_CONTENT_VALUE_PARAMS = frozenset(
+    {
+        *("-totalcount", "-head", "-first", "-tail", "-last", "-readcount"),
+        *("-encoding", "-delimiter", "-stream", "-filter", "-include", "-exclude"),
+    }
+)
+
 
 def is_windows_dir(path: object) -> bool:
     """True when ``path`` is an absolute Windows directory (a drive or a share)."""
@@ -43,9 +57,11 @@ def program_name(word: str, windows: bool) -> str:
     return name
 
 
-def split_powershell(text: str) -> list[str]:
+def split_powershell(text: str, *, mark_arrays: bool = False) -> list[str]:
     """Return the words of ``text`` with PowerShell quoting removed.
 
+    With ``mark_arrays`` an unquoted ``,`` (an array separator) becomes
+    :data:`ARRAY_SEP`, so a quoted comma in a filename stays part of it.
     Raises :class:`ValueError` on an unclosed quote, as :func:`shlex.split`
     does, so callers can share one fallback for both.
     """
@@ -82,10 +98,32 @@ def split_powershell(text: str) -> list[str]:
                 i += 2
                 continue
             else:
-                word.append(ch)
+                word.append(ARRAY_SEP if ch == "," and mark_arrays else ch)
         i += 1
     if quote:
         raise ValueError("No closing quotation")
     if in_word:
         words.append("".join(word))
     return words
+
+
+def get_content_paths(args: list[str]) -> list[str]:
+    """The files a ``Get-Content`` call (or its ``cat``/``gc``/``type`` alias) reads.
+
+    ``args`` come from :func:`split_powershell` with ``mark_arrays``. Parameter
+    names ignore case and take a value as the next word or after a colon
+    (``-TotalCount 50``, ``-Path:a.py``); only ``-Path``/``-LiteralPath`` values
+    and bare words are files, and an array (``a.py,b.py``) is one per element.
+    """
+    paths: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word.startswith("-") and len(word) > 1:
+            name, colon, value = word.partition(":")
+            if name.lower() in _GET_CONTENT_PATH_PARAMS:
+                paths.append(value if colon else next(words, ""))
+            elif name.lower() in _GET_CONTENT_VALUE_PARAMS and not colon:
+                next(words, None)
+            continue
+        paths.append(word)
+    return [p for joined in paths for p in joined.split(ARRAY_SEP) if p]

@@ -23,14 +23,20 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from headroom.shell_words import is_windows_dir, program_name, split_powershell
+from headroom.shell_words import (
+    GET_CONTENT_NAMES,
+    get_content_paths,
+    is_windows_dir,
+    program_name,
+    split_powershell,
+)
 
 # Programs whose output is file content.
 _READ_PROGS = frozenset({"cat", "sed", "head", "tail", "nl", "bat", "more"})
 _SEARCH_PROGS = frozenset({"rg", "grep", "ugrep", "ag", "fd", "find"})
 # What the same jobs are called in PowerShell, which Codex uses on Windows
-# (names compared lowercased; `type` and `gc` are Get-Content aliases there).
-_POWERSHELL_READ_PROGS = _READ_PROGS | {"get-content", "gc", "type"}
+# (names compared lowercased; `cat`, `type` and `gc` are Get-Content there).
+_POWERSHELL_READ_PROGS = _READ_PROGS | GET_CONTENT_NAMES
 _POWERSHELL_SEARCH_PROGS = _SEARCH_PROGS | {"select-string", "sls"}
 # Get-Content parameters that read only part of a file.
 _POWERSHELL_PARTIAL_FLAGS = frozenset({"-totalcount", "-head", "-first", "-tail", "-last"})
@@ -97,6 +103,16 @@ def _words(text: str, windows: bool) -> list[str]:
         return text.split()
 
 
+def _get_content_paths(cmd: str) -> list[str]:
+    """The files the Get-Content call that starts ``cmd`` reads, by its own parameters."""
+    first = re.split(r"&&|\|", cmd, maxsplit=1)[0]
+    try:
+        words = split_powershell(first, mark_arrays=True)
+    except ValueError:
+        return []
+    return get_content_paths(words[1:])
+
+
 def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | None:
     patch_match = _PATCH_FILE_RE.search(cmd)
     if patch_match:
@@ -149,7 +165,10 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
     prog = program_name(toks[0], windows)
 
     if prog in (_POWERSHELL_READ_PROGS if windows else _READ_PROGS):
-        candidates = _path_candidates(toks[1:])
+        if windows and prog in GET_CONTENT_NAMES:
+            candidates = _get_content_paths(c)
+        else:
+            candidates = _path_candidates(toks[1:])
         fpath = _resolve_path(candidates[0], workdir) if candidates else None
         partial = (
             prog in ("sed", "head", "tail")

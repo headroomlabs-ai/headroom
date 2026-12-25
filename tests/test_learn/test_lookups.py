@@ -448,3 +448,42 @@ def test_a_powershell_path_array_is_one_read_per_file():
         ("read", "src/app.py"),
         ("read", "src/util.py"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # The backtick escapes `;` in PowerShell, so the file is `a;b.txt`.
+        ("Get-Content a`;b.txt", [("read", "a;b.txt")]),
+        ("Get-Content 'a;b.txt'", [("read", "a;b.txt")]),
+        # Unescaped, `;` ends the statement: `Get-Content a`, then `b.txt`.
+        ("Get-Content a;b.txt", [("read", "a")]),
+    ],
+)
+def test_powershell_escaped_semicolon_stays_in_the_filename(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+def test_posix_backslash_still_escapes_a_semicolon():
+    tc = _call("Bash", 0, command="cat a\\;b.txt; grep -n 'x' c.py")
+    assert lookup_keys(tc, (ROOT,)) == [("read", "a;b.txt"), ("search", '"x" in c.py')]
+
+
+def test_a_quoted_comma_is_part_of_one_powershell_filename():
+    command = "Get-Content -LiteralPath 'report,final.txt'"
+
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "report,final.txt")
+    ]
+
+
+@pytest.mark.parametrize("command", ["Get-Content \\README.md", "cd src; gc \\README.md"])
+def test_a_drive_rooted_powershell_path_is_not_the_repos_file(command):
+    # From C:\repo, `\README.md` is C:\README.md, outside the project.
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == []
+
+
+def test_a_powershell_read_sent_to_a_file_is_not_a_lookup():
+    assert (
+        lookup_keys(_codex_windows("Get-Content src\\app.py > out.txt"), (Path("C:/repo"),)) == []
+    )

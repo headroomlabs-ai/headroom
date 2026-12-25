@@ -32,7 +32,14 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ..shell_words import is_windows_dir, program_name, split_powershell
+from ..shell_words import (
+    ARRAY_SEP,
+    GET_CONTENT_NAMES,
+    get_content_paths,
+    is_windows_dir,
+    program_name,
+    split_powershell,
+)
 from .loops import _tokens
 from .models import SessionData, ToolCall
 
@@ -47,15 +54,6 @@ _MAX_COUNTED_BYTES = 8 * 1024 * 1024
 _READ_COMMANDS = frozenset({"cat", "head", "tail", "nl", "less", "more", "bat"})
 _SEARCH_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg"})
 _LIST_COMMANDS = frozenset({"ls", "find", "tree"})
-# In PowerShell `cat`, `gc` and `type` are all Get-Content, which takes named parameters.
-_POWERSHELL_READ_COMMANDS = frozenset({"get-content", "gc", "type", "cat"})
-_GET_CONTENT_PATH_PARAMS = frozenset({"-path", "-literalpath", "-lp", "-pspath"})
-_GET_CONTENT_VALUE_PARAMS = frozenset(
-    {
-        *("-totalcount", "-head", "-first", "-tail", "-last", "-readcount"),
-        *("-encoding", "-delimiter", "-stream", "-filter", "-include", "-exclude"),
-    }
-)
 _EDIT_TOOLS = frozenset({"edit", "multiedit", "write", "notebookedit", "apply_patch"})
 
 # Flags of the shell commands above that take a separate value, which must not
@@ -389,9 +387,14 @@ def _windows_relative(path: str, roots: tuple[Path, ...]) -> str | None:
 
 
 def _join(base: str | None, path: str) -> str | None:
-    """``path`` taken from ``base``; None when it is relative and ``base`` unknown."""
+    """``path`` taken from ``base``; None when it is relative and ``base`` unknown.
+
+    On Windows ``\\README.md`` is at the root of ``base``'s drive, not under it.
+    """
     if _is_absolute(path):
         return path
+    if path.startswith("\\") and base and _WINDOWS_ABSOLUTE.match(base):
+        return ntpath.splitdrive(base)[0] + path
     return None if base is None else posixpath.join(base, path)
 
 
@@ -413,9 +416,9 @@ def _shell_lookups(
     """Lookups in a shell ``command``; ``windows`` splits it by PowerShell's rules."""
     keys: list[tuple[str, str]] = []
     cwd: str | None = start
-    for segment, piped in _split_commands(_strip_heredocs(command)):
+    for segment, piped in _split_commands(_strip_heredocs(command), windows=windows):
         try:
-            words = split_powershell(segment) if windows else shlex.split(segment)
+            words = split_powershell(segment, mark_arrays=True) if windows else shlex.split(segment)
         except ValueError:
             continue
         words, writes = _without_redirects(words)
@@ -426,37 +429,17 @@ def _shell_lookups(
         if not words or piped:
             continue
         cmd = program_name(words[0], windows) if windows else PurePosixPath(words[0]).name
+        if windows and cmd in GET_CONTENT_NAMES:
+            if not writes:
+                keys.extend(("read", p) for p in _paths(get_content_paths(words[1:]), roots, cwd))
+            continue
+        # Other commands get their arguments as typed: `rg -g a,b` is one glob.
+        words = [w.replace(ARRAY_SEP, ",") for w in words]
         if cmd in ("cd", "pushd"):
             cwd = _cd(words[1:], cwd)
-        elif writes:  # a command whose stdout goes to a file writes, not shows
-            continue
-        elif windows and cmd in _POWERSHELL_READ_COMMANDS:
-            keys.extend(("read", p) for p in _paths(_get_content_paths(words[1:]), roots, cwd))
-        else:
+        elif not writes:  # a command whose stdout goes to a file writes, not shows
             keys.extend(_command_lookups(cmd, words[1:], roots, cwd))
     return keys
-
-
-def _get_content_paths(args: list[str]) -> list[str]:
-    """The files a ``Get-Content`` (or its ``cat``/``gc``/``type`` alias) call reads.
-
-    PowerShell parameter names ignore case and take a value as the next word or
-    after a colon (``-TotalCount 50``, ``-Path:a.py``); only ``-Path`` and
-    ``-LiteralPath`` values, and bare words, are files.
-    """
-    paths: list[str] = []
-    words = iter(args)
-    for word in words:
-        if word.startswith("-") and len(word) > 1:
-            name, colon, value = word.partition(":")
-            if name.lower() in _GET_CONTENT_PATH_PARAMS:
-                paths.append(value if colon else next(words, ""))
-            elif name.lower() in _GET_CONTENT_VALUE_PARAMS and not colon:
-                next(words, None)
-            continue
-        paths.append(word)
-    # `Get-Content a.py,b.py` passes an array: each element is a file.
-    return [p for joined in paths for p in joined.split(",") if p]
 
 
 def _cd(args: list[str], cwd: str | None) -> str | None:
@@ -547,14 +530,16 @@ def _heredoc_delimiter(line: str, quote: str = "") -> tuple[str | None, str]:
     return delimiter, quote
 
 
-def _split_commands(command: str) -> list[tuple[str, bool]]:
+def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, bool]]:
     """Split at unquoted ``;``, ``&&``, ``||``, ``|`` and newlines.
 
     Returns each command with whether a pipe feeds it. Quotes and backslash
     escapes are honoured, so ``grep -n "a\\|b" f`` stays one command, and each
     unquoted ``<``/``>`` operator is marked with ``_OP`` for
-    :func:`_without_redirects`.
+    :func:`_without_redirects`. With ``windows`` the escape is PowerShell's
+    backtick instead (``gc a`;b.txt`` is one command) and ``\\`` is literal.
     """
+    escape = "`" if windows else "\\"
     parts: list[tuple[str, bool]] = []
     current: list[str] = []
     piped = False
@@ -563,13 +548,13 @@ def _split_commands(command: str) -> list[tuple[str, bool]]:
     while i < len(command):
         ch = command[i]
         if quote:
-            if ch == "\\" and quote == '"' and i + 1 < len(command):
+            if ch == escape and quote == '"' and i + 1 < len(command):
                 current.append(command[i : i + 2])
                 i += 2
                 continue
             if ch == quote:
                 quote = ""
-        elif ch == "\\" and i + 1 < len(command):
+        elif ch == escape and i + 1 < len(command):
             current.append(command[i : i + 2])
             i += 2
             continue

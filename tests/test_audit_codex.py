@@ -89,6 +89,21 @@ class TestWindowsPowerShell:
     def test_reads_of_one_file_share_one_path(self, cmd, partial):
         assert classify_command(cmd, WIN) == ("read", "C:\\repo\\src\\app.py", partial)
 
+    @pytest.mark.parametrize(
+        ("cmd", "path"),
+        [
+            ("Get-Content -LiteralPath:README.md", "C:\\repo\\README.md"),
+            ("Get-Content LICENSE", "C:\\repo\\LICENSE"),
+            ("Get-Content -Filter *.py -Path src\\app.py", "C:\\repo\\src\\app.py"),
+            ("Get-Content src\\app.py,src\\util.py", "C:\\repo\\src\\app.py"),
+            ("Get-Content 'report,final.txt'", "C:\\repo\\report,final.txt"),
+            ("Get-Content a`;b.txt", "C:\\repo\\a;b.txt"),
+            ("Get-Content \\README.md", "C:\\README.md"),
+        ],
+    )
+    def test_get_content_paths_come_from_its_parameters(self, cmd, path):
+        assert classify_command(cmd, WIN)[:2] == ("read", path)
+
     def test_quoted_path_with_spaces(self):
         _, path, _ = classify_command('Get-Content "src\\my file.py"', WIN)
         assert path == "C:\\repo\\src\\my file.py"
