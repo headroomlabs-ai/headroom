@@ -781,36 +781,19 @@ def _has_outer_pipes(row: str) -> bool:
     return s.startswith("|") and _has_unescaped_trailing_pipe(s)
 
 
-def _has_matching_framed_md_row(lines: list[str], i: int, cols: int) -> bool:
-    """True when ``lines[i + 2]`` continues a framed markdown table of ``cols`` cells."""
-    if i + 2 >= len(lines):
-        return False
-    body = lines[i + 2]
-    return (
-        _has_outer_pipes(body) and _md_cell_count(body) == cols and not _is_md_separator_shape(body)
-    )
-
-
-def _md_header_cell_count(
-    row: str,
-    sep: str = "",
-    *,
-    lines: list[str] | None = None,
-    index: int = 0,
-) -> int:
+def _md_header_cell_count(row: str, sep: str = "", *, starts_block: bool = False) -> int:
     """Count columns in a candidate markdown header row.
 
-    When header, separator, and the following body row form a framed markdown
-    table (e.g. ``| Job ||``, ``|---|---|``, ``| job-0 | ready |`` after a
-    caption), empty edge cells are preserved via ``_md_cell_count``. Otherwise
-    outer pipe runs are stripped so CSV rows like ``||unknown``, ``unknown||``,
-    ``||unknown||``, or ``|Job||`` above ``|---|---|`` inside an unframed
-    export do not masquerade as multi-column markdown headers.
+    When both header and separator have explicit outer frames and the pair
+    starts a block (top of input or preceded by a blank line), empty edge cells
+    are preserved via ``_md_cell_count`` so captioned tables like ``| Job | |``
+    above ``|---|---|`` stay blocked from pipe-CSV fallback even when a body
+    row omits its closing pipe. Otherwise outer pipe runs are stripped so CSV
+    rows like ``||unknown``, ``unknown||``, ``||unknown||``, or ``|Job||``
+    inside an unframed export do not masquerade as multi-column headers.
     """
-    if _has_outer_pipes(row) and _has_outer_pipes(sep):
-        cols = _md_cell_count(row)
-        if lines is not None and _has_matching_framed_md_row(lines, index, cols):
-            return cols
+    if starts_block and _has_outer_pipes(row) and _has_outer_pipes(sep):
+        return _md_cell_count(row)
     s = row.strip().lstrip("|")
     while _has_unescaped_trailing_pipe(s):
         s = s[:-1]
@@ -833,41 +816,39 @@ def _is_md_separator_shape(row: str) -> bool:
     return all(_MD_SEP_CELL.match(c) for c in cells)
 
 
-def _has_collapsed_markdown_header(
-    row: str,
-    sep: str = "",
-    *,
-    lines: list[str] | None = None,
-    index: int = 0,
-) -> bool:
+def _has_collapsed_markdown_header(row: str, sep: str = "", *, starts_block: bool = False) -> bool:
     """True when escapes or inline code hide pipes so a piped header collapses to <2 cells."""
-    if _md_header_cell_count(row, sep, lines=lines, index=index) >= 2:
+    if _md_header_cell_count(row, sep, starts_block=starts_block) >= 2:
         return False
     raw_cells = [c.strip() for c in row.strip().strip("|").split("|") if c.strip()]
     return len(raw_cells) >= 2
 
 
-def _has_markdown_table_shape(lines: list[str]) -> bool:
+def _has_markdown_table_shape(lines: list[str], *, block_starts: list[bool] | None = None) -> bool:
     """True when ``lines`` contains a markdown-shaped header followed by a separator."""
     for i in range(len(lines) - 1):
         header, sep = lines[i], lines[i + 1]
         if "|" not in header or not _is_md_separator_shape(sep):
             continue
-        if _has_collapsed_markdown_header(header, sep, lines=lines, index=i):
+        starts_block = block_starts[i] if block_starts is not None else i == 0
+        if _has_collapsed_markdown_header(header, sep, starts_block=starts_block):
             return True
-        if _md_header_cell_count(header, sep, lines=lines, index=i) >= 2 and not _is_md_separator(
-            sep
+        if _md_header_cell_count(header, sep, starts_block=starts_block) >= 2 and not (
+            _is_md_separator(sep)
         ):
             return True
     return False
 
 
-def _try_detect_markdown_table(lines: list[str]) -> DetectionResult | None:
+def _try_detect_markdown_table(
+    lines: list[str], *, block_starts: list[bool] | None = None
+) -> DetectionResult | None:
     """Detect a markdown table: a piped header row followed by a separator."""
     for i in range(len(lines) - 1):
         header, sep = lines[i], lines[i + 1]
         if "|" in header and _is_md_separator(sep):
-            cols = _md_header_cell_count(header, sep, lines=lines, index=i)
+            starts_block = block_starts[i] if block_starts is not None else i == 0
+            cols = _md_header_cell_count(header, sep, starts_block=starts_block)
             if cols >= 2:
                 return DetectionResult(
                     ContentType.TABULAR,
@@ -933,9 +914,12 @@ def _looks_like_prose(sample: list[str], delim: str) -> bool:
 
 def _try_detect_tabular(content: str) -> DetectionResult | None:
     """Detect tabular text: markdown tables first, then delimited CSV/TSV."""
-    lines = [ln for ln in content.split("\n") if ln.strip()][:50]
-    if len(lines) < 3:
+    raw_lines = content.split("\n")
+    non_empty = [(idx, ln) for idx, ln in enumerate(raw_lines) if ln.strip()][:50]
+    if len(non_empty) < 3:
         return None
+    lines = [ln for _, ln in non_empty]
+    block_starts = [idx == 0 or not raw_lines[idx - 1].strip() for idx, _ in non_empty]
 
     if _is_whole_markdown_table(content):
         return DetectionResult(
@@ -943,7 +927,9 @@ def _try_detect_tabular(content: str) -> DetectionResult | None:
             0.95,
             {"format": "markdown", "columns": _md_cell_count(lines[0])},
         )
-    if _try_detect_markdown_table(lines) or _has_markdown_table_shape(lines):
+    if _try_detect_markdown_table(lines, block_starts=block_starts) or _has_markdown_table_shape(
+        lines, block_starts=block_starts
+    ):
         # The tabular compressor replaces the whole payload with the table's
         # rows, so malformed markdown or a table mixed with prose must never
         # fall back to treating ``|`` as an ordinary CSV delimiter.

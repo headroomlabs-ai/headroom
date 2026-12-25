@@ -650,6 +650,40 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
         "csv",
     )
 
+    # Same unframed 4-column pipe CSV when the row after the dash row also has empty edge fields.
+    interior_framed_with_empty_body = (
+        "name|team|status|other\n|Job||\n|---|---|\n|Bob|pending|\nJoe|C|ready|z"
+    )
+    assert detect_content_type(interior_framed_with_empty_body).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 4,
+    }
+    assert parse_tabular(interior_framed_with_empty_body) == (
+        ["name", "team", "status", "other"],
+        [
+            ["", "Job", "", ""],
+            ["", "---", "---", ""],
+            ["", "Bob", "pending", ""],
+            ["Joe", "C", "ready", "z"],
+        ],
+        "csv",
+    )
+
+    # Captioned framed markdown table whose first body row omits the closing pipe
+    # and contains an escaped pipe must still refuse pipe-CSV fallback.
+    captioned_missing_closing_pipe = (
+        "Allowed states: `new|ready|blocked|done`\n\n"
+        "| Job | |\n"
+        "|---|---|\n"
+        "| job-0 | ready \\| queued\n"
+        "| job-1 | done |"
+    )
+    assert detect_content_type(captioned_missing_closing_pipe).content_type is not (
+        ContentType.TABULAR
+    )
+    assert parse_tabular(captioned_missing_closing_pipe) is None
+
     # Valid uniform table with inline-code and escaped pipes compresses as markdown.
     valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
         f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
