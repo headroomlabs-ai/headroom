@@ -581,6 +581,31 @@ class TestGenericParser:
         assert [s.heading for s in claude_parsed.sections] == ["Notes"]
         assert claude_parsed.sections[0].facts == ["inside quote prose"]
 
+    def test_quoted_thematic_break_does_not_start_paragraph_before_fenced_ordered_item(self):
+        content = (
+            "## Notes\n"
+            "1. Setup\n"
+            "> ***\n"
+            "2. Check output\n"
+            "    ```text\n"
+            "    - sample output\n"
+            "    ```\n"
+            "- Keep this\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Keep this"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "1. Setup",
+            "> ***",
+            "2. Check output",
+            "    ```text\n    - sample output\n    ```",
+            "Keep this",
+        ]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):

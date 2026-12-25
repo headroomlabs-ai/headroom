@@ -446,7 +446,13 @@ def _advance_block_state(
         quoted = blockquote_match.group(1)
         while (nested_quote := _BLOCKQUOTE_RE.match(quoted)) is not None:
             quoted = nested_quote.group(1)
-        state.in_paragraph = bool(quoted.strip()) and not _ATX_HEADING_RE.match(quoted)
+        state.in_paragraph = not (
+            not quoted.strip()
+            or _ATX_HEADING_RE.match(quoted) is not None
+            or _THEMATIC_BREAK_RE.match(quoted) is not None
+            or _PRE_OPEN_RE.match(quoted) is not None
+            or _next_fence_state(quoted, None)[1]
+        )
         return False, None
 
     if not state.in_paragraph and not committed_stack:
