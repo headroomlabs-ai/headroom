@@ -209,6 +209,27 @@ class TestMissingDatabaseFolder:
         assert "Error: Cannot open the memory database" in result.output
         assert not folder.exists()
 
+    @pytest.mark.parametrize("folder_exists", [False, True])
+    def test_stateless_mode_writes_nothing(
+        self,
+        runner: CliRunner,
+        fresh_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        folder_exists: bool,
+    ) -> None:
+        workspace = fresh_home / "workspace"
+        if folder_exists:
+            workspace.mkdir()
+        monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(workspace))
+        monkeypatch.setenv("HEADROOM_STATELESS", "1")
+
+        result = runner.invoke(main, ["memory", "list"])
+
+        assert result.exit_code == 1
+        assert "Error: Stateless mode is on" in result.output
+        assert workspace.exists() is folder_exists
+        assert not (workspace / "memory.db").exists()
+
     def test_default_folder_that_cannot_be_created_is_reported(
         self, runner: CliRunner, fresh_home: Path
     ) -> None:
