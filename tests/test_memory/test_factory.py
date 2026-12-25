@@ -6,8 +6,10 @@ Tests component creation via the factory functions.
 from __future__ import annotations
 
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from headroom.memory.config import (
@@ -25,6 +27,8 @@ from headroom.memory.factory import (
     _create_vector_index,
     create_memory_system,
 )
+from headroom.memory.models import Memory
+from headroom.memory.ports import VectorFilter
 
 # Check if hnswlib is available (most factory tests require it)
 try:
@@ -405,6 +409,31 @@ class TestCreateMemorySystem:
             store, vector, text, embedder, cache = await create_memory_system(config)
 
             assert cache is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("max_entries", "expected"), [(None, {"old", "new"}), (1, {"new"})])
+    async def test_hnsw_starts_with_the_stored_memories(self, tmp_path, max_entries, expected):
+        """HNSW lives in memory, so a restart must not lose what was saved before it."""
+        config = MemoryConfig(
+            db_path=tmp_path / "test.db",
+            vector_backend=VectorBackend.HNSW,
+            vector_dimension=4,
+            hnsw_max_entries=max_entries,
+        )
+        store = _create_store(config)
+        query = np.ones(4, dtype=np.float32)
+        # The newest two cannot be indexed and must not count towards the limit.
+        saved = {"old": query, "new": query, "text only": None, "other size": np.ones(8)}
+        for day, (content, embedding) in enumerate(saved.items(), start=1):
+            created = datetime(2026, 1, day)
+            await store.save(
+                Memory(content=content, user_id="u", embedding=embedding, created_at=created)
+            )
+
+        _store, vector, *_rest = await create_memory_system(config)
+
+        found = await vector.search(VectorFilter(query_vector=query, top_k=5, user_id="u"))
+        assert {result.memory.content for result in found} == expected
 
     @pytest.mark.asyncio
     async def test_creates_components_with_none_config(self):
