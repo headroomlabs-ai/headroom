@@ -318,6 +318,27 @@ def _can_interrupt_paragraph(
     return True
 
 
+def _quote_ends_in_paragraph(quoted: str) -> bool:
+    """Return True if a blockquote line ends inside paragraph text."""
+    rest = quoted
+    while True:
+        if (nested_quote := _BLOCKQUOTE_RE.match(rest)) is not None:
+            rest = nested_quote.group(1)
+            continue
+        if _THEMATIC_BREAK_RE.match(rest) is not None:
+            return False
+        list_match = _LIST_ITEM_RE.match(rest)
+        if list_match is not None:
+            rest = list_match.group(4) or ""
+            continue
+        break
+    return bool(rest.strip()) and not (
+        _ATX_HEADING_RE.match(rest) is not None
+        or _PRE_OPEN_RE.match(rest) is not None
+        or _next_fence_state(rest, None)[1]
+    )
+
+
 def _advance_block_state(
     line: str,
     state: _BlockState,
@@ -443,16 +464,7 @@ def _advance_block_state(
     if blockquote_match:
         if not committed_stack:
             state.list_stack = candidate_stack
-        quoted = blockquote_match.group(1)
-        while (nested_quote := _BLOCKQUOTE_RE.match(quoted)) is not None:
-            quoted = nested_quote.group(1)
-        state.in_paragraph = not (
-            not quoted.strip()
-            or _ATX_HEADING_RE.match(quoted) is not None
-            or _THEMATIC_BREAK_RE.match(quoted) is not None
-            or _PRE_OPEN_RE.match(quoted) is not None
-            or _next_fence_state(quoted, None)[1]
-        )
+        state.in_paragraph = _quote_ends_in_paragraph(blockquote_match.group(1))
         return False, None
 
     if not state.in_paragraph and not committed_stack:
