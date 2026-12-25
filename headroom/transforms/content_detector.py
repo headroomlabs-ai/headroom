@@ -685,26 +685,171 @@ def _try_detect_log(content: str) -> DetectionResult | None:
     )
 
 
+def _has_unescaped_trailing_pipe(row: str) -> bool:
+    """True when ``row`` ends with an unescaped ``|``."""
+    if not row.endswith("|"):
+        return False
+    bs = 0
+    k = len(row) - 2
+    while k >= 0 and row[k] == "\\":
+        bs += 1
+        k -= 1
+    return bs % 2 == 0
+
+
+def _split_markdown_row(row: str, *, unescape: bool = True, strip_outer: bool = True) -> list[str]:
+    """Split a markdown table row on unescaped ``|`` outside inline code spans."""
+    s = row.strip()
+    if strip_outer:
+        if s.startswith("|"):
+            s = s[1:]
+        if _has_unescaped_trailing_pipe(s):
+            s = s[:-1]
+
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    tick_len = 0
+    while i < n:
+        ch = s[i]
+        if ch == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            run_len = j - i
+            if tick_len == 0:
+                close_marker = "`" * run_len
+                pos = j
+                found_close = False
+                while pos < n:
+                    idx = s.find(close_marker, pos)
+                    if idx == -1:
+                        break
+                    after = idx + run_len
+                    if (idx == 0 or s[idx - 1] != "`") and (after == n or s[after] != "`"):
+                        found_close = True
+                        break
+                    pos = idx + 1
+                if found_close:
+                    tick_len = run_len
+            elif run_len == tick_len:
+                tick_len = 0
+            buf.append(s[i:j])
+            i = j
+            continue
+
+        if ch == "\\":
+            j = i
+            while j < n and s[j] == "\\":
+                j += 1
+            bs = j - i
+            if j < n and s[j] == "|" and bs % 2 == 1:
+                buf.append("\\" * (bs - 1 if unescape else bs))
+                buf.append("|")
+                i = j + 1
+                continue
+            if tick_len == 0 and j < n and s[j] == "`" and bs % 2 == 1:
+                buf.append(s[i:j])
+                buf.append("`")
+                i = j + 1
+                continue
+            buf.append(s[i:j])
+            i = j
+            continue
+
+        if ch == "|" and tick_len == 0:
+            cells.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    cells.append("".join(buf).strip())
+    return cells
+
+
 def _md_cell_count(row: str) -> int:
     """Count cells in a markdown table row, ignoring the outer pipes."""
-    return len(row.strip().strip("|").split("|"))
+    return len(_split_markdown_row(row, unescape=False))
+
+
+def _has_outer_pipes(row: str) -> bool:
+    """True when ``row`` has both a leading and an unescaped trailing ``|``."""
+    s = row.strip()
+    return s.startswith("|") and _has_unescaped_trailing_pipe(s)
+
+
+def _md_header_cell_count(row: str, sep: str = "", *, starts_block: bool = False) -> int:
+    """Count columns in a candidate markdown header row.
+
+    When both header and separator have explicit outer frames and the pair
+    starts a block (top of input or preceded by a blank line), empty edge cells
+    are preserved via ``_md_cell_count`` so captioned tables like ``| Job | |``
+    above ``|---|---|`` stay blocked from pipe-CSV fallback even when a body
+    row omits its closing pipe. Otherwise outer pipe runs are stripped so CSV
+    rows like ``||unknown``, ``unknown||``, ``||unknown||``, or ``|Job||``
+    inside an unframed export do not masquerade as multi-column headers.
+    """
+    if starts_block and _has_outer_pipes(row) and _has_outer_pipes(sep):
+        return _md_cell_count(row)
+    s = row.strip().lstrip("|")
+    while _has_unescaped_trailing_pipe(s):
+        s = s[:-1]
+    return len(_split_markdown_row(s, unescape=False, strip_outer=False))
 
 
 def _is_md_separator(row: str) -> bool:
     """True if `row` is a markdown table separator (e.g. ``| --- | :--: |``)."""
-    cells = [c.strip() for c in row.strip().strip("|").split("|")]
-    cells = [c for c in cells if c != ""]
+    cells = _split_markdown_row(row, unescape=False)
     if len(cells) < 2:
         return False
     return all(_MD_SEP_CELL.match(c) for c in cells)
 
 
-def _try_detect_markdown_table(lines: list[str]) -> DetectionResult | None:
+def _is_md_separator_shape(row: str) -> bool:
+    """True if `row` resembles a markdown separator, ignoring empty cells."""
+    cells = [c for c in _split_markdown_row(row, unescape=False) if c != ""]
+    if len(cells) < 2:
+        return False
+    return all(_MD_SEP_CELL.match(c) for c in cells)
+
+
+def _has_collapsed_markdown_header(row: str, sep: str = "", *, starts_block: bool = False) -> bool:
+    """True when escapes or inline code hide pipes so a piped header collapses to <2 cells."""
+    if _md_header_cell_count(row, sep, starts_block=starts_block) >= 2:
+        return False
+    raw_cells = [c.strip() for c in row.strip().strip("|").split("|") if c.strip()]
+    return len(raw_cells) >= 2
+
+
+def _has_markdown_table_shape(lines: list[str], *, block_starts: list[bool] | None = None) -> bool:
+    """True when ``lines`` contains a markdown-shaped header followed by a separator."""
+    for i in range(len(lines) - 1):
+        header, sep = lines[i], lines[i + 1]
+        if "|" not in header or not _is_md_separator_shape(sep):
+            continue
+        starts_block = block_starts[i] if block_starts is not None else i == 0
+        if _has_collapsed_markdown_header(header, sep, starts_block=starts_block):
+            return True
+        if _md_header_cell_count(header, sep, starts_block=starts_block) >= 2 and not (
+            _is_md_separator(sep)
+        ):
+            return True
+    return False
+
+
+def _try_detect_markdown_table(
+    lines: list[str], *, block_starts: list[bool] | None = None
+) -> DetectionResult | None:
     """Detect a markdown table: a piped header row followed by a separator."""
     for i in range(len(lines) - 1):
         header, sep = lines[i], lines[i + 1]
         if "|" in header and _is_md_separator(sep):
-            cols = _md_cell_count(header)
+            starts_block = block_starts[i] if block_starts is not None else i == 0
+            cols = _md_header_cell_count(header, sep, starts_block=starts_block)
             if cols >= 2:
                 return DetectionResult(
                     ContentType.TABULAR,
@@ -770,17 +915,25 @@ def _looks_like_prose(sample: list[str], delim: str) -> bool:
 
 def _try_detect_tabular(content: str) -> DetectionResult | None:
     """Detect tabular text: markdown tables first, then delimited CSV/TSV."""
-    lines = [ln for ln in content.split("\n") if ln.strip()][:50]
-    if len(lines) < 3:
+    raw_lines = content.split("\n")
+    non_empty = [(idx, ln) for idx, ln in enumerate(raw_lines) if ln.strip()][:50]
+    if len(non_empty) < 3:
         return None
+    lines = [ln for _, ln in non_empty]
+    block_starts = [idx == 0 or not raw_lines[idx - 1].strip() for idx, _ in non_empty]
 
-    md_result = _try_detect_markdown_table(lines)
-    if md_result:
+    if _is_whole_markdown_table(content):
+        return DetectionResult(
+            ContentType.TABULAR,
+            0.95,
+            {"format": "markdown", "columns": _md_cell_count(lines[0])},
+        )
+    if _try_detect_markdown_table(lines, block_starts=block_starts) or _has_markdown_table_shape(
+        lines, block_starts=block_starts
+    ):
         # The tabular compressor replaces the whole payload with the table's
-        # rows, so a table with a heading, prose or other output around it is
-        # not tabular content: every line outside the table would be dropped.
-        if _is_whole_markdown_table(content):
-            return md_result
+        # rows, so malformed markdown or a table mixed with prose must never
+        # fall back to treating ``|`` as an ordinary CSV delimiter.
         # It can still be CSV holding markdown in a quoted field. Its pipes
         # belong to that markdown, so they are never the delimiter here.
         delimited = _try_detect_delimited(lines)
@@ -801,16 +954,13 @@ def _is_whole_markdown_table(content: str) -> bool:
 
     Every row must also split into exactly the header's cells, the way the
     tabular parser splits it, or the records built from it would truncate or
-    pad the row. The parser does not unescape ``\\|``, so a table that uses it
-    is left alone too.
+    pad the row.
     """
-    if "\\|" in content:
-        return False
     rows = content.strip().split("\n")
     if len(rows) < 3 or not _is_md_separator(rows[1]):
         return False
     cols = _md_cell_count(rows[0])
-    if cols < 2:
+    if cols < 2 or _md_cell_count(rows[1]) != cols:
         return False
     leading_pipe = rows[0].lstrip().startswith("|")
     return all(

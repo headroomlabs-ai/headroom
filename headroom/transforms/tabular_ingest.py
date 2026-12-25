@@ -19,18 +19,20 @@ import json
 import re
 from dataclasses import dataclass
 
-from .content_detector import ContentType, detect_content_type
+from .content_detector import (
+    ContentType,
+    _is_md_separator,
+    _split_markdown_row,
+    detect_content_type,
+)
 
-# Mirrors content_detector's separator-cell pattern (e.g. ``| --- | :--: |``)
-# plus psql-style ``----+------+----`` separator lines and ``(N rows)`` footers.
-_MD_SEP_CELL = re.compile(r"^:?-{2,}:?$")
+# psql-style ``----+------+----`` separator lines and ``(N rows)`` footers.
 _PSQL_SEP_LINE = re.compile(r"^\s*-+(?:\+-+)+\s*$")
 _TABLE_FOOTER_LINE = re.compile(r"^\s*\((\d+)\s+rows?\)\s*$", re.IGNORECASE)
 # What psql right-aligns: numbers, including ``money`` (``-$1,234.50``).
 _PSQL_NUMERIC_CELL = re.compile(
     r"[-+]?[$€£¥]?[-+]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|NaN|[-+]?Infinity"
 )
-
 
 # ─── Public dataclasses (mirror SearchCompressor / LogCompressor surface) ────
 
@@ -203,21 +205,14 @@ def _psql_column_values(cells: list[str], *, width: int, last: bool) -> list[str
 def parse_markdown_table(content: str) -> tuple[list[str], list[list[str]]]:
     """Parse a markdown table, dropping the ``|---|`` separator row."""
 
-    def split_row(row: str) -> list[str]:
-        return [c.strip() for c in row.strip().strip("|").split("|")]
-
-    def is_separator(row: str) -> bool:
-        cells = [c for c in split_row(row) if c]
-        return len(cells) >= 2 and all(_MD_SEP_CELL.match(c) for c in cells)
-
     lines = [ln for ln in content.split("\n") if ln.strip() and "|" in ln]
     if len(lines) < 2:
         return [], []
-    headers = split_row(lines[0])
+    headers = _split_markdown_row(lines[0])
     body_lines = lines[1:]
-    if body_lines and is_separator(body_lines[0]):
+    if body_lines and _is_md_separator(body_lines[0]):
         body_lines = body_lines[1:]
-    rows = [split_row(ln) for ln in body_lines]
+    rows = [_split_markdown_row(ln) for ln in body_lines]
     return headers, rows
 
 

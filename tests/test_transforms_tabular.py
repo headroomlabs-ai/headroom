@@ -361,6 +361,7 @@ def test_whole_markdown_table_needs_a_piped_header_then_a_separator() -> None:
 def test_markdown_table_needs_multiple_columns() -> None:
     # Valid separator below, but the header is a single column -> not a table.
     assert _try_detect_markdown_table(["x|", "---|---", "y|"]) is None
+    assert not _is_md_separator("| --- || --- |")
 
 
 def test_delimited_needs_three_rows() -> None:
@@ -463,6 +464,239 @@ def test_parse_markdown_table_keeps_separator_like_body_row() -> None:
     headers, rows = parse_markdown_table("| a | b |\n|---|---|\n| 1 | 2 |\n| --- | --- |")
     assert headers == ["a", "b"]
     assert rows == [["1", "2"], ["---", "---"]]
+
+
+def test_parse_markdown_table_preserves_pipes_in_inline_code_and_escapes() -> None:
+    md = (
+        "| Name | Type | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| id | `string | number` | ``a | `b` | c`` |\n"
+        "| mask | `a \\| b` | plain \\| pipe |\n"
+        "| trail | path\\\\| exact |\n"
+        "| lit | literal \\` | `string | number` |\n"
+        "| stray | `unclosed | still_splits |"
+    )
+    headers, rows = parse_markdown_table(md)
+    assert headers == ["Name", "Type", "Notes"]
+    assert rows[0] == ["id", "`string | number`", "``a | `b` | c``"]
+    assert rows[1] == ["mask", "`a | b`", "plain | pipe"]
+    assert rows[2] == ["trail", "path\\\\", "exact"]
+    assert rows[3] == ["lit", "literal \\`", "`string | number`"]
+    assert rows[4] == ["stray", "`unclosed", "still_splits"]
+
+
+def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consistent() -> None:
+    # Two-cell row whose inline code contains `|` must NOT pass a 3-col check as 3 cells.
+    ragged = (
+        "| Name | Type | Default |\n"
+        "| --- | --- | --- |\n"
+        + "\n".join(f"| f_{i} | string | none |" for i in range(40))
+        + "\n| x | `string | number` |"
+    )
+    assert detect_content_type(ragged).metadata.get("format") != "markdown"
+    assert parse_tabular(ragged) is None
+
+    # Escaped pipe in header must still reject mismatched separator column count.
+    mismatched_sep = "| Region \\| Zone | Status |\n| --- | --- | --- |\n" + "\n".join(
+        f"| us-east | ok_{i} |" for i in range(40)
+    )
+    assert detect_content_type(mismatched_sep).metadata.get("format") != "markdown"
+    assert parse_tabular(mismatched_sep) is None
+
+    # Escaped/inline-code header collapsing to <2 columns must not fall back to pipe CSV.
+    escaped_single_col_header = "A \\| B\n---|---\nx|y\na|b"
+    assert detect_content_type(escaped_single_col_header).content_type is not ContentType.TABULAR
+    assert parse_tabular(escaped_single_col_header) is None
+
+    # Separator row with an empty internal cell (| --- || --- |) is not a valid table.
+    empty_sep_cell = "| Key \\| Alias | Status | Notes |\n| --- || --- |\n| a | ready | ok |\n| b | active | fine |"
+    assert detect_content_type(empty_sep_cell).metadata.get("format") != "markdown"
+    assert parse_tabular(empty_sep_cell) is None
+
+    # Malformed markdown table with an empty separator cell and inline-code/escaped pipes
+    # must reject markdown AND refuse to fall back to pipe-delimited CSV.
+    malformed_empty_sep_code = (
+        "Name \\| Type | Status\n--- | | ---\nid_1 | `Ready | Waiting`\nid_2 | `Ready | Waiting`"
+    )
+    assert detect_content_type(malformed_empty_sep_code).content_type is not ContentType.TABULAR
+    assert parse_tabular(malformed_empty_sep_code) is None
+
+    # Valid pipe-delimited CSV exports with empty fields before a dash row must still parse.
+    pipe_export = "name|status\n|unknown\n---|---\nAlice|ready\nBob|pending"
+    assert detect_content_type(pipe_export).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 2,
+    }
+    parsed_export = parse_tabular(pipe_export)
+    assert parsed_export == (
+        ["name", "status"],
+        [["", "unknown"], ["---", "---"], ["Alice", "ready"], ["Bob", "pending"]],
+        "csv",
+    )
+
+    pipe_export_leading_double = (
+        "name|team|status\n||unknown\n---|---|---\nAlice|A|ready\nBob|B|pending"
+    )
+    assert detect_content_type(pipe_export_leading_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 3,
+    }
+    assert parse_tabular(pipe_export_leading_double) == (
+        ["name", "team", "status"],
+        [
+            ["", "", "unknown"],
+            ["---", "---", "---"],
+            ["Alice", "A", "ready"],
+            ["Bob", "B", "pending"],
+        ],
+        "csv",
+    )
+
+    pipe_export_trailing_double = (
+        "name|team|status\nunknown||\n---|---|---\nAlice|A|ready\nBob|B|pending"
+    )
+    assert detect_content_type(pipe_export_trailing_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 3,
+    }
+    assert parse_tabular(pipe_export_trailing_double) == (
+        ["name", "team", "status"],
+        [
+            ["unknown", "", ""],
+            ["---", "---", "---"],
+            ["Alice", "A", "ready"],
+            ["Bob", "B", "pending"],
+        ],
+        "csv",
+    )
+
+    pipe_export_both_double = "a|b|c|d|e\n||unknown||\n---|---|---|---|---\nA|B|C|D|E\nF|G|H|I|J"
+    assert detect_content_type(pipe_export_both_double).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 5,
+    }
+    assert parse_tabular(pipe_export_both_double) == (
+        ["a", "b", "c", "d", "e"],
+        [
+            ["", "", "unknown", "", ""],
+            ["---", "---", "---", "---", "---"],
+            ["A", "B", "C", "D", "E"],
+            ["F", "G", "H", "I", "J"],
+        ],
+        "csv",
+    )
+
+    # Whole one-sided markdown tables with an empty outer header cell use the parsed width.
+    one_sided_trailing_2col = "Name||\n---|---\nAlice|ready\nBob|pending"
+    assert detect_content_type(one_sided_trailing_2col).metadata == {
+        "format": "markdown",
+        "columns": 2,
+    }
+    assert parse_tabular(one_sided_trailing_2col) == (
+        ["Name", ""],
+        [["Alice", "ready"], ["Bob", "pending"]],
+        "markdown",
+    )
+
+    one_sided_trailing_3col = "Dept|Name||\n---|---|---\nA|Alice|ready\nB|Bob|pending"
+    assert detect_content_type(one_sided_trailing_3col).metadata == {
+        "format": "markdown",
+        "columns": 3,
+    }
+    assert parse_tabular(one_sided_trailing_3col) == (
+        ["Dept", "Name", ""],
+        [["A", "Alice", "ready"], ["B", "Bob", "pending"]],
+        "markdown",
+    )
+
+    one_sided_leading_2col = "||Name\n|---|---\n|Alice|ready\n|Bob|pending"
+    assert detect_content_type(one_sided_leading_2col).metadata == {
+        "format": "markdown",
+        "columns": 2,
+    }
+    assert parse_tabular(one_sided_leading_2col) == (
+        ["", "Name"],
+        [["Alice", "ready"], ["Bob", "pending"]],
+        "markdown",
+    )
+
+    # Captioned framed markdown table with a blank edge header must not fall back to pipe CSV.
+    captioned_framed_empty_header = (
+        "Allowed states: `new|ready|blocked|done`\n\n| Job ||\n|---|---|\n| job-0 | ready |"
+    )
+    assert detect_content_type(captioned_framed_empty_header).content_type is not (
+        ContentType.TABULAR
+    )
+    assert parse_tabular(captioned_framed_empty_header) is None
+
+    # Regular unframed 4-column pipe CSV containing |Job|| and |---|---| interior rows must parse.
+    interior_framed_csv = "name|team|status|other\n|Job||\n|---|---|\nBob|B|pending|y"
+    assert detect_content_type(interior_framed_csv).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 4,
+    }
+    assert parse_tabular(interior_framed_csv) == (
+        ["name", "team", "status", "other"],
+        [
+            ["", "Job", "", ""],
+            ["", "---", "---", ""],
+            ["Bob", "B", "pending", "y"],
+        ],
+        "csv",
+    )
+
+    # Same unframed 4-column pipe CSV when the row after the dash row also has empty edge fields.
+    interior_framed_with_empty_body = (
+        "name|team|status|other\n|Job||\n|---|---|\n|Bob|pending|\nJoe|C|ready|z"
+    )
+    assert detect_content_type(interior_framed_with_empty_body).metadata == {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 4,
+    }
+    assert parse_tabular(interior_framed_with_empty_body) == (
+        ["name", "team", "status", "other"],
+        [
+            ["", "Job", "", ""],
+            ["", "---", "---", ""],
+            ["", "Bob", "pending", ""],
+            ["Joe", "C", "ready", "z"],
+        ],
+        "csv",
+    )
+
+    # Captioned framed markdown table whose first body row omits the closing pipe
+    # and contains an escaped pipe must still refuse pipe-CSV fallback.
+    captioned_missing_closing_pipe = (
+        "Allowed states: `new|ready|blocked|done`\n"
+        "| Job | |\n"
+        "|---|---|\n"
+        "| job-0 | ready \\| queued\n"
+        "| job-1 | done |"
+    )
+    assert detect_content_type(captioned_missing_closing_pipe).content_type is not (
+        ContentType.TABULAR
+    )
+    assert parse_tabular(captioned_missing_closing_pipe) is None
+
+    # Valid uniform table with inline-code and escaped pipes compresses as markdown.
+    valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
+        f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
+    )
+    detected = detect_content_type(valid)
+    assert detected.content_type is ContentType.TABULAR
+    assert detected.metadata.get("format") == "markdown"
+    parsed = parse_tabular(valid)
+    assert parsed is not None
+    assert parsed[1][0] == ["field_0", "`string | number`", "union | type"]
+    compressed = TabularCompressor().compress(valid)
+    assert compressed.was_modified
+    assert "`string | number`" in compressed.compressed
 
 
 def test_parse_tabular_rejects_ragged_fixed_width(monkeypatch) -> None:
