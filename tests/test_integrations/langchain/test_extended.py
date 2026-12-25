@@ -115,13 +115,14 @@ class TestProviderDetection:
         mock_model = MagicMock()
         mock_model.__class__.__name__ = "ChatCohere"
         mock_model.__class__.__module__ = "langchain_cohere"
-        mock_model.model_name = "command-r-plus"
+        mock_model.model_name = "command-light"
 
         provider = get_headroom_provider(mock_model)
         assert isinstance(provider, CohereProvider)
+        assert provider.get_context_limit("command-light") == 4096
 
-    def test_bedrock_cohere_model_id_does_not_raise(self):
-        """Bedrock Cohere IDs keep working through HeadroomChatModel."""
+    def test_bedrock_cohere_prompt_reaches_model(self):
+        """Prompts for Bedrock Cohere IDs reach the wrapped model."""
         from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
         from headroom.integrations.langchain import HeadroomChatModel
@@ -129,9 +130,12 @@ class TestProviderDetection:
         class FakeBedrockChat(FakeListChatModel):
             model_id: str = "cohere.command-r-v1:0"
 
-        model = HeadroomChatModel(FakeBedrockChat(responses=["Hi"]))
+            def _call(self, messages, *args, **kwargs):
+                return f"Received: {messages[-1].content}"
 
-        assert model.invoke("Hello").content == "Hi"
+        model = HeadroomChatModel(FakeBedrockChat(responses=[]))
+
+        assert model.invoke("Hello").content == "Received: Hello"
 
     def test_get_model_name_from_langchain(self):
         """Extract model name from LangChain model."""
