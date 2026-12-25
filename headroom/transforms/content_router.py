@@ -7706,11 +7706,6 @@ class ContentRouter(Transform):
         collect_diagnostics = bool(kwargs.get("collect_diagnostics", False))
         _diag: dict[int, str] = {}  # slot_index → action string
 
-        # Check for analysis intent in the most recent user message
-        analysis_intent = False
-        if self.config.protect_analysis_context:
-            analysis_intent = self._detect_analysis_intent(messages)
-
         frozen_message_count = kwargs.get("frozen_message_count", 0)
         mutable_turn_start = max(frozen_message_count, last_assistant_index + 1)
 
@@ -8179,9 +8174,20 @@ class ContentRouter(Transform):
                 continue
 
             # Protection 3: Don't compress CODE when analysis intent detected
-            if protect_analysis and analysis_intent and is_code:
-                result_slots[i] = message
-                transforms_applied.append("router:protected:analysis_context")
+            # The intent is the one in force at message i, never a later turn's:
+            # otherwise a follow-up flips the verdict and rewrites cached history.
+            if protect_analysis and is_code and self._detect_analysis_intent(messages[: i + 1]):
+                # A user turn may still take the information-preserving folds
+                # (pasted grep output reads as code). Tool output stays verbatim:
+                # it may be a file read the model will edit from.
+                compacted = self._lossless_compact_excluded(content) if role == "user" else None
+                if compacted is not None:
+                    folded, kind = compacted
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:analysis_context:lossless_{kind}")
+                else:
+                    result_slots[i] = message
+                    transforms_applied.append("router:protected:analysis_context")
                 route_counts["analysis_ctx"] += 1
                 if collect_diagnostics:
                     _diag[i] = "protected:analysis_context"
@@ -10014,7 +10020,7 @@ class ContentRouter(Transform):
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
 
-        Looks at the most recent user message for analysis keywords.
+        Looks at the last user message in ``messages`` for analysis keywords.
 
         Args:
             messages: Conversation messages.

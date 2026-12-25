@@ -97,16 +97,16 @@ def _fake_apply_factory(frozen_seen: list[int | None]):
     return _fake_apply
 
 
-def _gemini_provider(sent: list[dict[str, Any]]):
+def _gemini_provider(sent: list[dict[str, Any]], prompt_tokens: int = PROVIDER_PROMPT_TOKENS):
     def _provider(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         sent.append(payload)
         if ":countTokens" in str(request.url):
             return httpx.Response(200, json={"totalTokens": 123})
         usage = {
-            "promptTokenCount": PROVIDER_PROMPT_TOKENS,
+            "promptTokenCount": prompt_tokens,
             "candidatesTokenCount": 5,
-            "totalTokenCount": PROVIDER_PROMPT_TOKENS + 5,
+            "totalTokenCount": prompt_tokens + 5,
             "cachedContentTokenCount": 0,
         }
         if ":streamGenerateContent" in str(request.url):
@@ -281,3 +281,36 @@ def test_cloudcode_streaming_advances_tracker_and_replays_prefix() -> None:
     assert "[z]" in req0["systemInstruction"]["parts"][0]["text"]
     assert req1["systemInstruction"] == req0["systemInstruction"]
     assert req1["contents"][:1] == req0["contents"]
+
+
+def test_gemini_pasted_search_results_keep_their_first_turn_bytes() -> None:
+    """A follow-up must not change how the first message was compressed.
+
+    The pasted grep lines read as source code and contain "error", so turn 1 saw
+    analysis intent and forwarded them raw; the follow-up lacked the keyword, so
+    turn 2 folded them and rewrote the cached prefix.
+    """
+    pasted = "Look at this output:\n" + "\n".join(
+        f"pkg/module_{i // 8}.py:{i}:    raise ValueError('binary_search: error {i}')"
+        for i in range(200)
+    )
+    first = {"role": "user", "parts": [{"text": pasted}]}
+    follow_up = [
+        {"role": "model", "parts": [{"text": "ack"}]},
+        {"role": "user", "parts": [{"text": "Follow-up?"}]},
+    ]
+    config = _config()
+    config.savings_profile = "coding"  # compresses user messages
+    config.disable_kompress = True
+    sent: list[dict[str, Any]] = []
+    with TestClient(create_app(config)) as client:
+        client.app.state.proxy.http_client = httpx.AsyncClient(
+            # Too few prompt tokens to set a freeze floor, so only the
+            # router's own verdict keeps the prefix stable.
+            transport=httpx.MockTransport(_gemini_provider(sent, prompt_tokens=50))
+        )
+        _post(client, {"contents": [first]})
+        _post(client, {"contents": [first, *follow_up]})
+
+    assert sent[1]["contents"][0] == sent[0]["contents"][0]
+    assert len(sent[0]["contents"][0]["parts"][0]["text"]) < len(pasted)
