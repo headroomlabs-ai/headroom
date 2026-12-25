@@ -32,6 +32,14 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ..shell_words import (
+    ARRAY_SEP,
+    GET_CONTENT_NAMES,
+    get_content_paths,
+    is_windows_dir,
+    program_name,
+    split_powershell,
+)
 from .loops import _tokens
 from .models import SessionData, ToolCall
 
@@ -135,7 +143,13 @@ def lookup_keys(
         start = cwd
         if isinstance(workdir, str) and workdir:
             start = _join(cwd, workdir)
-        keys = _shell_lookups(command, roots, start) if isinstance(command, str) else []
+        # A call that ran in a Windows directory ran in PowerShell (Codex on Windows).
+        windows = is_windows_dir(workdir)
+        keys = (
+            _shell_lookups(command, roots, start, windows=windows)
+            if isinstance(command, str)
+            else []
+        )
     elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
         keys = [("read", p) for p in _paths([str(path)], roots, cwd)] if path else []
@@ -373,9 +387,14 @@ def _windows_relative(path: str, roots: tuple[Path, ...]) -> str | None:
 
 
 def _join(base: str | None, path: str) -> str | None:
-    """``path`` taken from ``base``; None when it is relative and ``base`` unknown."""
+    """``path`` taken from ``base``; None when it is relative and ``base`` unknown.
+
+    On Windows ``\\README.md`` is at the root of ``base``'s drive, not under it.
+    """
     if _is_absolute(path):
         return path
+    if path.startswith("\\") and base and _WINDOWS_ABSOLUTE.match(base):
+        return ntpath.splitdrive(base)[0] + path
     return None if base is None else posixpath.join(base, path)
 
 
@@ -392,13 +411,14 @@ def _search_target(
 
 
 def _shell_lookups(
-    command: str, roots: tuple[Path, ...], start: str | None
+    command: str, roots: tuple[Path, ...], start: str | None, *, windows: bool = False
 ) -> list[tuple[str, str]]:
+    """Lookups in a shell ``command``; ``windows`` splits it by PowerShell's rules."""
     keys: list[tuple[str, str]] = []
     cwd: str | None = start
-    for segment, piped in _split_commands(_strip_heredocs(command)):
+    for segment, piped in _split_commands(_strip_heredocs(command), windows=windows):
         try:
-            words = shlex.split(segment)
+            words = split_powershell(segment, mark_arrays=True) if windows else shlex.split(segment)
         except ValueError:
             continue
         words, writes = _without_redirects(words)
@@ -408,7 +428,13 @@ def _shell_lookups(
         # (and a `cd` there runs in a subshell).
         if not words or piped:
             continue
-        cmd = PurePosixPath(words[0]).name
+        cmd = program_name(words[0], windows) if windows else PurePosixPath(words[0]).name
+        if windows and cmd in GET_CONTENT_NAMES:
+            if not writes:
+                keys.extend(("read", p) for p in _paths(get_content_paths(words[1:]), roots, cwd))
+            continue
+        # Other commands get their arguments as typed: `rg -g a,b` is one glob.
+        words = [w.replace(ARRAY_SEP, ",") for w in words]
         if cmd in ("cd", "pushd"):
             cwd = _cd(words[1:], cwd)
         elif not writes:  # a command whose stdout goes to a file writes, not shows
@@ -504,14 +530,16 @@ def _heredoc_delimiter(line: str, quote: str = "") -> tuple[str | None, str]:
     return delimiter, quote
 
 
-def _split_commands(command: str) -> list[tuple[str, bool]]:
+def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, bool]]:
     """Split at unquoted ``;``, ``&&``, ``||``, ``|`` and newlines.
 
     Returns each command with whether a pipe feeds it. Quotes and backslash
     escapes are honoured, so ``grep -n "a\\|b" f`` stays one command, and each
     unquoted ``<``/``>`` operator is marked with ``_OP`` for
-    :func:`_without_redirects`.
+    :func:`_without_redirects`. With ``windows`` the escape is PowerShell's
+    backtick instead (``gc a`;b.txt`` is one command) and ``\\`` is literal.
     """
+    escape = "`" if windows else "\\"
     parts: list[tuple[str, bool]] = []
     current: list[str] = []
     piped = False
@@ -520,13 +548,13 @@ def _split_commands(command: str) -> list[tuple[str, bool]]:
     while i < len(command):
         ch = command[i]
         if quote:
-            if ch == "\\" and quote == '"' and i + 1 < len(command):
+            if ch == escape and quote == '"' and i + 1 < len(command):
                 current.append(command[i : i + 2])
                 i += 2
                 continue
             if ch == quote:
                 quote = ""
-        elif ch == "\\" and i + 1 < len(command):
+        elif ch == escape and i + 1 < len(command):
             current.append(command[i : i + 2])
             i += 2
             continue

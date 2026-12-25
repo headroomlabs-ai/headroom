@@ -66,6 +66,67 @@ class TestClassifier:
         assert partial is False
 
 
+WIN = "C:\\repo"
+
+
+class TestWindowsPowerShell:
+    """A Windows workdir means Codex ran the command in PowerShell (#5444)."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "partial"),
+        [
+            ("cat src\\app.py", False),
+            ("cat C:\\repo\\src\\app.py", False),
+            ("cat src/app.py", False),
+            ("Get-Content src\\app.py", False),
+            ("get-content src\\app.py -Raw", False),
+            ("gc src\\app.py", False),
+            ("type src\\app.py", False),
+            ("Get-Content -Path 'src\\app.py' -TotalCount 50", True),
+            ("Get-Content src\\app.py -Tail:20", True),
+        ],
+    )
+    def test_reads_of_one_file_share_one_path(self, cmd, partial):
+        assert classify_command(cmd, WIN) == ("read", "C:\\repo\\src\\app.py", partial)
+
+    @pytest.mark.parametrize(
+        ("cmd", "path"),
+        [
+            ("Get-Content -LiteralPath:README.md", "C:\\repo\\README.md"),
+            ("Get-Content LICENSE", "C:\\repo\\LICENSE"),
+            ("Get-Content -Filter *.py -Path src\\app.py", "C:\\repo\\src\\app.py"),
+            ("Get-Content src\\app.py,src\\util.py", "C:\\repo\\src\\app.py"),
+            ("Get-Content 'report,final.txt'", "C:\\repo\\report,final.txt"),
+            ("Get-Content a`;b.txt", "C:\\repo\\a;b.txt"),
+            ("Get-Content \\README.md", "C:\\README.md"),
+        ],
+    )
+    def test_get_content_paths_come_from_its_parameters(self, cmd, path):
+        assert classify_command(cmd, WIN)[:2] == ("read", path)
+
+    def test_quoted_path_with_spaces(self):
+        _, path, _ = classify_command('Get-Content "src\\my file.py"', WIN)
+        assert path == "C:\\repo\\src\\my file.py"
+
+    @pytest.mark.parametrize(
+        ("cmd", "category"),
+        [
+            ("Select-String -Path src\\*.py -Pattern retry", "search"),
+            ("sls retry src\\app.py", "search"),
+            ("rg -n retry src\\services", "search"),
+            ("C:\\Git\\cmd\\git.exe status", "git"),
+            ("npm.cmd test", "build/test"),
+        ],
+    )
+    def test_powershell_program_names(self, cmd, category):
+        assert classify_command(cmd, WIN)[0] == category
+
+    def test_posix_workdir_keeps_posix_rules(self):
+        # `type` is a shell builtin there, and a backslash is an escape.
+        assert classify_command("type src/app.py", "/repo")[0] == "other"
+        assert classify_command("cat src\\ app.py", "/repo")[1] == "/repo/src app.py"
+
+
 def _call(call_id: str, cmd: str, workdir: str = "/repo") -> str:
     return json.dumps(
         {
@@ -217,3 +278,24 @@ class TestCli:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_windows_rereads_of_one_file_count_however_it_is_spelled(tmp_path):
+    content = "line\n" * 600
+    lines = [
+        _call("c1", "Get-Content src\\foo.py", workdir=WIN),
+        _output("c1", content),
+        _call("c2", "cat src/foo.py", workdir=WIN),
+        _output("c2", content),
+        _call("c3", "Get-Content -Path C:\\repo\\src\\foo.py -TotalCount 40", workdir=WIN),
+        _output("c3", content[:200]),
+    ]
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "rollout.jsonl").write_text("\n".join(lines))
+
+    r = audit_codex(sessions)
+
+    assert (r.read_calls, r.reads_partial, r.rereads_same_path) == (3, 1, 2)
+    assert r.distinct_files_read == 1
+    assert r.top_reread_files == [("foo.py", 3)]
