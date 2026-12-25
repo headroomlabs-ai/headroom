@@ -6,7 +6,12 @@ import json
 
 import pytest
 
-from headroom.audit.codex import audit_codex, classify_command, render_codex_text
+from headroom.audit.codex import (
+    audit_codex,
+    classify_command,
+    render_codex_text,
+    shell_call_command,
+)
 
 
 class TestClassifier:
@@ -66,14 +71,20 @@ class TestClassifier:
         assert partial is False
 
 
-def _call(call_id: str, cmd: str, workdir: str = "/repo") -> str:
+def _call(call_id: str, cmd: str, workdir: str = "/repo", tool: str = "exec_command") -> str:
+    # Codex records unified exec as {"cmd": ...} and the shell_command tool
+    # (its Windows default) as {"command": ..., "timeout_ms": ...}.
+    if tool == "shell_command":
+        args = {"command": cmd, "workdir": workdir, "timeout_ms": 10000}
+    else:
+        args = {"cmd": cmd, "workdir": workdir}
     return json.dumps(
         {
             "payload": {
                 "type": "function_call",
-                "name": "exec_command",
+                "name": tool,
                 "call_id": call_id,
-                "arguments": json.dumps({"cmd": cmd, "workdir": workdir}),
+                "arguments": json.dumps(args),
             }
         }
     )
@@ -85,17 +96,18 @@ def _output(call_id: str, text: str) -> str:
     )
 
 
-@pytest.fixture
-def codex_dir(tmp_path):
+@pytest.fixture(params=["exec_command", "shell_command"])
+def codex_dir(tmp_path, request):
+    tool = request.param
     content = "line\n" * 600  # 3000B — over the maturation floor
     lines = [
-        _call("c1", "cat src/foo.py"),
+        _call("c1", "cat src/foo.py", tool=tool),
         _output("c1", content),
-        _call("c2", "sed -n '1,100p' src/foo.py"),  # partial re-read, same path
+        _call("c2", "sed -n '1,100p' src/foo.py", tool=tool),  # partial re-read, same path
         _output("c2", content[:500]),
-        _call("c3", "rg -n 'def ' src/"),
+        _call("c3", "rg -n 'def ' src/", tool=tool),
         _output("c3", "src/foo.py:1:def x():"),
-        _call("c4", "bat src/bar.py --lines 1-50"),
+        _call("c4", "bat src/bar.py --lines 1-50", tool=tool),
         _output("c4", "bar content " * 10),
     ]
     sessions = tmp_path / "sessions" / "2026" / "06"
@@ -195,6 +207,40 @@ class TestCodexMaturationSim:
         assert r.edits_without_prior_read == 1
         assert r.at_risk_edits[1] == 1
         assert r.at_risk_edits[2] == 0
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"name": "exec_command", "arguments": json.dumps({"cmd": "cat a.py", "workdir": "/r"})},
+            ("cat a.py", "/r"),
+        ),
+        (
+            {
+                "name": "shell_command",
+                "arguments": json.dumps(
+                    {"command": "cat a.py", "workdir": "C:\\r", "timeout_ms": 1}
+                ),
+            },
+            ("cat a.py", "C:\\r"),
+        ),
+        # A non-shell tool that happens to take a `command` is not a shell call.
+        ({"name": "update_plan", "arguments": json.dumps({"command": "cat a.py"})}, None),
+        # Unparseable or non-object arguments still count as a call, with no command.
+        ({"name": "shell_command", "arguments": "{not json"}, ("", "")),
+        ({"name": "shell_command", "arguments": json.dumps(["cat", "a.py"])}, ("", "")),
+        ({"name": "shell_command", "arguments": json.dumps({"command": ["cat"]})}, ("", "")),
+    ],
+)
+def test_shell_call_command(payload, expected):
+    assert shell_call_command({"type": "function_call", **payload}) == expected
+
+
+def test_shell_call_command_ignores_outputs_and_malformed_names():
+    assert shell_call_command({"type": "function_call_output", "name": "shell_command"}) is None
+    # Transcripts are written by another program: an unhashable name is skipped, not raised.
+    assert shell_call_command({"type": "function_call", "name": ["shell_command"]}) is None
 
 
 class TestCli:

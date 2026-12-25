@@ -121,3 +121,38 @@ def test_codex_rollouts_with_an_empty_or_relative_cwd_name_no_checkout(
         sessions.append(session)
 
     assert detect_repeated_lookups(sessions, (Path("/repo"),)) == []
+
+
+def test_codex_shell_command_reads_count_as_repeated_lookups(tmp_path: Path) -> None:
+    # Codex's shell_command tool (its Windows default) records {"command", "workdir"};
+    # learn must treat it as a shell call, like `shell` and `exec_command`.
+    sessions = []
+    for n in range(3):
+        jsonl = tmp_path / f"rollout{n}.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": f"s{n}", "cwd": "/repo"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": f"c{n}",
+                    "name": "shell_command",
+                    "arguments": json.dumps(
+                        {"command": "cat README.md", "workdir": "/repo", "timeout_ms": 10000}
+                    ),
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": f"c{n}", "output": "hi"},
+            },
+        ]
+        jsonl.write_text("\n".join(json.dumps(line) for line in lines))
+        session = CodexPlugin()._scan_jsonl_session(jsonl)
+        assert session is not None
+        [call] = session.tool_calls
+        assert (call.name, call.input_summary) == ("Bash", "cat README.md")
+        sessions.append(session)
+
+    [lookup] = detect_repeated_lookups(sessions, (Path("/repo"),))
+    assert (lookup.kind, lookup.target, lookup.sessions) == ("read", "README.md", 3)
