@@ -3543,17 +3543,16 @@ _remote_client_init_lock = threading.Lock()
 def _intent_scope_end(messages: list[dict[str, Any]], i: int) -> int:
     """End index of the messages whose analysis intent applies to ``messages[i]``.
 
-    A model reply is first sent with the user message right after it, so that
-    message counts; everything else is judged as of itself. Looking no further
-    keeps the verdict the same on every later turn, even when the caller left
-    out a turn without text and two replies are adjacent.
+    A model reply is first sent with the user messages right after it, so those
+    count; everything else is judged as of itself. The scope never crosses
+    another reply, so the verdict stays the same on later turns, even when the
+    caller left out a turn without text and two replies are adjacent.
     """
-    sent_with_user = (
-        messages[i].get("role") == "assistant"
-        and i + 1 < len(messages)
-        and messages[i + 1].get("role") == "user"
-    )
-    return i + 2 if sent_with_user else i + 1
+    end = i + 1
+    if messages[i].get("role") == "assistant":
+        while end < len(messages) and messages[end].get("role") == "user":
+            end += 1
+    return end
 
 
 class ContentRouter(Transform):

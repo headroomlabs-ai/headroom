@@ -314,3 +314,38 @@ def test_gemini_pasted_search_results_keep_their_first_turn_bytes() -> None:
 
     assert sent[1]["contents"][0] == sent[0]["contents"][0]
     assert len(sent[0]["contents"][0]["parts"][0]["text"]) < len(pasted)
+
+
+def test_gemini_code_reply_survives_an_image_only_follow_up() -> None:
+    """The router never sees the image-only turn, so it must not judge the code by a later prompt."""
+    code = "\n\n".join(
+        f'def step_{i}(values):\n    """Step {i}."""\n'
+        + "\n".join(f"    value_{j} = sum(values) * {j} + {i}" for j in range(12))
+        + "\n    return value_11"
+        for i in range(20)
+    )
+    screenshot = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    image_turn = [
+        {"role": "user", "parts": [{"text": "Explain with a Python example."}]},
+        {"role": "model", "parts": [{"text": code}]},
+        {"role": "user", "parts": [screenshot]},
+    ]
+    follow_up = [
+        {"role": "model", "parts": [{"text": "That is a chart."}]},
+        {"role": "user", "parts": [{"text": "Thanks!"}]},
+    ]
+    config = _config()
+    config.savings_profile = "coding"
+    config.code_aware_enabled = True
+    config.disable_kompress = True
+    sent: list[dict[str, Any]] = []
+    with TestClient(create_app(config)) as client:
+        client.app.state.proxy.http_client = httpx.AsyncClient(
+            # Too few prompt tokens to set a freeze floor, as in the test above.
+            transport=httpx.MockTransport(_gemini_provider(sent, prompt_tokens=50))
+        )
+        _post(client, {"contents": image_turn})
+        _post(client, {"contents": [*image_turn, *follow_up]})
+
+    assert sent[0]["contents"][1]["parts"][0]["text"] == code
+    assert sent[1]["contents"][:3] == sent[0]["contents"]
