@@ -225,7 +225,10 @@ from headroom.proxy.ssl_context import (
     ensure_process_trust_if_owned,
 )
 from headroom.proxy.tcp_keepalive import install_tcp_keepalive
-from headroom.proxy.tls_diagnostics import sanitize_no_proxy_env
+from headroom.proxy.tls_diagnostics import (
+    bracketed_ipv6_no_proxy_exclusions,
+    build_no_proxy_ipv6_async_client,
+)
 from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
 from headroom.proxy.upstream_guard import bind_upstream_client, upstream_client_key
 from headroom.proxy.upstream_pinning import install_upstream_pinning
@@ -2519,14 +2522,14 @@ class HeadroomProxy(
         # app without going through the CLI (they inherit the CLI's marker).
         # Bracketed IPv6 in NO_PROXY ("[::1]", common in container/VM
         # environments) makes httpx raise InvalidURL while building the
-        # upstream client below, killing startup (#5404). Strip the
-        # brackets first; the unbracketed form parses fine.
-        _sanitized = sanitize_no_proxy_env(os.environ)
-        if _sanitized:
+        # upstream client below, killing startup (#5404). The client
+        # builder sanitizes the environment only for construction and
+        # applies the exclusions client-locally, leaving the operator's
+        # NO_PROXY untouched for urllib/WebSocket proxy discovery.
+        if bracketed_ipv6_no_proxy_exclusions(os.environ):
             logger.warning(
-                "Stripped brackets from IPv6 entries in %s: httpx cannot parse "
-                "the bracketed form and would fail startup",
-                "/".join(_sanitized),
+                "Bracketed IPv6 entries in NO_PROXY: applying them "
+                "client-locally; httpx cannot parse the bracketed form"
             )
         ensure_process_trust_if_owned()
         _verify = build_httpx_verify()
@@ -2855,7 +2858,9 @@ class HeadroomProxy(
         """One shared upstream client: keepalive, then pinning (see startup)."""
         return install_upstream_pinning(
             install_tcp_keepalive(
-                httpx.AsyncClient(http2=http2, **self._upstream_client_kwargs),
+                build_no_proxy_ipv6_async_client(
+                    os.environ, http2=http2, **self._upstream_client_kwargs
+                ),
                 self.config.upstream_tcp_keepalive_seconds,
             )
         )
