@@ -1869,17 +1869,20 @@ class RequestWriteTrace:
     already have accepted, and billed, the POST, so it is not replayed.
 
     The same holds for an upstream watchdog expiry after the request headers
-    went out (its ``response``/``body`` phases): upstream may be running the
-    request, and the client it waited on is not recycled for those phases, so a
-    retry would wait on the same connection. Only a ``send``-phase expiry, which
-    the request never got past, is retried.
+    went out (its ``response``/``body`` phases): upstream may be running, and
+    billing, the request, so it is not replayed even when the client was
+    recycled. Only a ``send``-phase expiry, which the request never got past, is
+    retried.
     """
 
     def __init__(self) -> None:
         self.write_failed = False
 
     async def __call__(self, event: str, info: dict[str, Any]) -> None:
-        if event.endswith((".send_request_headers.failed", ".send_request_body.failed")):
+        # The watchdog can move a request to another connection under one trace.
+        if event.endswith(".send_request_headers.started"):
+            self.write_failed = False
+        elif event.endswith((".send_request_headers.failed", ".send_request_body.failed")):
             self.write_failed = True
 
     def forbids_retry(self, exc: BaseException) -> bool:

@@ -230,10 +230,13 @@ from headroom.proxy.upstream_guard import bind_upstream_client, upstream_client_
 from headroom.proxy.upstream_pinning import install_upstream_pinning
 from headroom.proxy.upstream_watchdog import (
     DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
+    NATIVE_TIMEOUT_MARGIN_SECONDS,
+    RETIRE_GRACE_SECONDS,
     SHUTDOWN_CLOSE_TIMEOUT_SECONDS,
     UpstreamClientGeneration,
     UpstreamClientRetirer,
     close_upstream_client,
+    exchange_transports,
     install_upstream_watchdog,
 )
 from headroom.proxy.warmup import WarmupRegistry
@@ -1586,7 +1589,21 @@ class HeadroomProxy(
         self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
-        self._upstream_retirer = UpstreamClientRetirer()
+        # A drain must outlast the longest wait a request may still be in, or it
+        # would cut that request, and the caller would send it again.
+        self._upstream_retirer = UpstreamClientRetirer(
+            grace_seconds=max(
+                RETIRE_GRACE_SECONDS,
+                config.upstream_watchdog_seconds
+                + 2 * config.connect_timeout_seconds
+                + config.write_timeout_seconds
+                + max(
+                    config.request_timeout_seconds,
+                    config.anthropic_buffered_request_timeout_seconds,
+                )
+                + 2 * NATIVE_TIMEOUT_MARGIN_SECONDS,
+            )
+        )
         self._upstream_http2 = False
         self._upstream_client_kwargs: dict[str, Any] = {}
         self._shutdown_event: asyncio.Event | None = None
@@ -2848,54 +2865,61 @@ class HeadroomProxy(
             )
         )
 
-    def _install_upstream_clients(self) -> None:
+    def _build_upstream_clients(
+        self,
+        primary_owner: httpx.AsyncClient | None = None,
+        h1_owner: httpx.AsyncClient | None = None,
+    ) -> tuple[httpx.AsyncClient, httpx.AsyncClient, UpstreamClientGeneration]:
         """Build a new generation of the shared clients under the watchdog."""
         previous = self._upstream_generation
         generation = UpstreamClientGeneration(0 if previous is None else previous.number + 1)
         deadline = float(getattr(self.config, "upstream_watchdog_seconds", 0) or 0)
 
-        def build(http2: bool) -> httpx.AsyncClient:
+        def build(http2: bool, owner: httpx.AsyncClient | None) -> httpx.AsyncClient:
             return install_upstream_watchdog(
                 self._new_upstream_client(http2=http2),
                 send_deadline=deadline,
                 generation=generation,
-                on_send_timeout=self._recycle_upstream_clients,
+                on_recycle=self._recycle_upstream_clients,
+                owner=owner,
             )
 
-        primary = build(self._upstream_http2)
+        primary = build(self._upstream_http2, primary_owner)
         # Reuse the primary client when HTTP/2 is already off; otherwise keep a
         # dedicated HTTP/1.1 client for ChatGPT passthrough.
-        h1 = primary if not self._upstream_http2 else build(False)
-        self._upstream_generation = generation
-        self.http_client = primary
-        self.http_client_h1 = h1
+        h1 = primary if not self._upstream_http2 else build(False, h1_owner)
+        return primary, h1, generation
 
-    def _recycle_upstream_clients(self, generation: UpstreamClientGeneration) -> None:
-        """Swap in fresh clients after a send-phase watchdog expiry.
+    def _install_upstream_clients(self) -> None:
+        self.http_client, self.http_client_h1, self._upstream_generation = (
+            self._build_upstream_clients()
+        )
+
+    def _recycle_upstream_clients(self, generation: UpstreamClientGeneration) -> bool:
+        """Give the shared clients fresh connections; False if ``generation`` is not current.
 
         Runs synchronously on the event loop, so the generation check and the
-        swap are atomic: of many requests timing out together, the first swaps
-        and the rest find their generation already retired. The old clients
+        swap are atomic: of many requests failing together, the first swaps
+        and the rest find their generation already retired. The clients stay the
+        same objects, so callers holding one keep working; the old connections
         close in the background once their open streams drain.
         """
-        if generation is not self._upstream_generation or self.http_client is None:
-            return
-        old_clients = [self.http_client]
-        if self.http_client_h1 is not None and self.http_client_h1 is not self.http_client:
-            old_clients.append(self.http_client_h1)
-        try:
-            self._install_upstream_clients()
-        except Exception:
-            logger.exception("Upstream watchdog: could not build replacement clients")
-            return
-        logger.warning(
-            "Upstream watchdog: replaced upstream clients (generation %d -> %d); "
-            "%d request(s) still open on the old ones",
-            generation.number,
-            generation.number + 1,
-            generation.in_flight,
-        )
-        self._upstream_retirer.retire(old_clients, generation)
+        client, h1 = self.http_client, self.http_client_h1
+        if (
+            generation is not self._upstream_generation
+            or client is None
+            or self._get_shutdown_event().is_set()
+        ):
+            return False
+        # After the exchange these hold the old connections.
+        spare, spare_h1, self._upstream_generation = self._build_upstream_clients(client, h1)
+        exchange_transports(client, spare)
+        retired = [spare]
+        if h1 is not None and spare_h1 is not spare:
+            exchange_transports(h1, spare_h1)
+            retired.append(spare_h1)
+        self._upstream_retirer.retire(retired, generation)
+        return True
 
     async def shutdown(self):
         """Cleanup async resources."""

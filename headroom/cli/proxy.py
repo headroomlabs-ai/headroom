@@ -792,7 +792,9 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
         "Seconds a request may wait to get onto an upstream connection before "
         "it fails with 504 and the shared upstream client is replaced "
         "(default: 60, 0 disables). Catches HTTP/2 connection stalls that the "
-        "other timeouts cannot see. Env: HEADROOM_UPSTREAM_WATCHDOG_SECONDS."
+        "other timeouts cannot see. The client is also replaced when a provider "
+        "goes silent over HTTP/2 and, even at 0, when abandoned "
+        "requests have used up its connection's HTTP/2 streams. Env: HEADROOM_UPSTREAM_WATCHDOG_SECONDS."
     ),
 )
 @click.option(

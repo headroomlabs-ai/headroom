@@ -68,6 +68,14 @@ def test_tls_failure_wrapped_in_connect_error_is_tls() -> None:
     assert public_errors.classify_exception(outer) == public_errors.UPSTREAM_TLS_ERROR
 
 
+def test_read_timeout_over_tls_is_a_timeout() -> None:
+    """A read that times out over TLS was waiting on ``SSLWantReadError``."""
+    outer = httpx.ReadTimeout(SECRET)
+    outer.__cause__ = TimeoutError()
+    outer.__cause__.__context__ = ssl.SSLWantReadError(2, "The operation did not complete")
+    assert public_errors.classify_exception(outer) == public_errors.UPSTREAM_TIMEOUT
+
+
 def test_non_transport_exceptions_are_not_classified() -> None:
     """Provider API errors (litellm/anyllm exceptions) keep their own message."""
     assert public_errors.classify_exception(RuntimeError("model not found: gpt-x")) is None
