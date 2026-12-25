@@ -353,8 +353,10 @@ def test_review_request_protects_the_code_it_was_sent_with(tokenizer):
         {"role": "user", "content": "Review that module for edge cases."},
     ]
     later = [*asked, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Thanks!"}]
-    split = [*asked[:2], {"role": "user", "content": "It targets Python 3.11."}, asked[2]]
-    for messages in (asked, later, split):
+    note = {"role": "user", "content": "It targets Python 3.11."}
+    note_first = [*asked[:2], note, asked[2]]
+    note_last = [*asked, note]
+    for messages in (asked, later, note_first, note_last):
         result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
             messages, tokenizer
         )

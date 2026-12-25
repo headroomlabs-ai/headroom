@@ -3540,21 +3540,6 @@ _runtime_state_var_ids = itertools.count()
 _remote_client_init_lock = threading.Lock()
 
 
-def _intent_scope_end(messages: list[dict[str, Any]], i: int) -> int:
-    """End index of the messages whose analysis intent applies to ``messages[i]``.
-
-    A model reply is first sent with the user messages right after it, so those
-    count; everything else is judged as of itself. The scope never crosses
-    another reply, so the verdict stays the same on later turns, even when the
-    caller left out a turn without text and two replies are adjacent.
-    """
-    end = i + 1
-    if messages[i].get("role") == "assistant":
-        while end < len(messages) and messages[end].get("role") == "user":
-            end += 1
-    return end
-
-
 class ContentRouter(Transform):
     """Intelligent router that selects optimal compression strategy.
 
@@ -8196,11 +8181,7 @@ class ContentRouter(Transform):
             # Protection 3: Don't compress CODE when analysis intent detected
             # The intent is the one in force when message i was first sent, never a
             # later turn's: a follow-up would flip the verdict and rewrite cached history.
-            if (
-                protect_analysis
-                and is_code
-                and self._detect_analysis_intent(messages[: _intent_scope_end(messages, i)])
-            ):
+            if protect_analysis and is_code and self._analysis_intent_when_first_sent(messages, i):
                 # A user turn may still take the information-preserving folds
                 # (pasted grep output reads as code). Tool output stays verbatim:
                 # it may be a file read the model will edit from.
@@ -10043,6 +10024,22 @@ class ContentRouter(Transform):
         if freeze_decision and model_ready:
             self._record_frozen_verdict(content_key, False)
         return None, False
+
+    def _analysis_intent_when_first_sent(self, messages: list[dict[str, Any]], i: int) -> bool:
+        """Whether the request that first carried ``messages[i]`` asks for analysis.
+
+        A model reply is first sent with the user messages right after it, so any
+        of those can ask; everything else is judged as of itself. The scan stops
+        at the next reply, so the verdict stays the same on later turns, even when
+        the caller left out a turn without text and two replies are adjacent.
+        """
+        ends = []
+        if messages[i].get("role") == "assistant":
+            for end in range(i + 2, len(messages) + 1):
+                if messages[end - 1].get("role") != "user":
+                    break
+                ends.append(end)
+        return any(self._detect_analysis_intent(messages[:end]) for end in ends or [i + 1])
 
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
