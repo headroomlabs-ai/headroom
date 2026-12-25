@@ -1538,6 +1538,16 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
 _RUNTIME_OPTIONS = ("backend", "anyllm_provider", "region", "memory")
 
 
+def _is_anyllm_backend(backend: str) -> bool:
+    """Whether ``backend`` selects the any-llm adapter, as the proxy decides it.
+
+    ``anyllm`` and every ``anyllm-*`` name select the same adapter
+    (``create_proxy_backend``); the suffix does not pick the upstream, which
+    comes only from ``--anyllm-provider``.
+    """
+    return backend == "anyllm" or backend.startswith("anyllm-")
+
+
 def _region_cloud(backend: str) -> str | None:
     """The cloud ``--region`` names for ``backend``: ``"aws"``, ``"gcp"`` or None.
 
@@ -1546,7 +1556,7 @@ def _region_cloud(backend: str) -> str | None:
     Backend names are normalized as the proxy does, so ``litellm-vertex`` and
     ``vertex`` are the same cloud.
     """
-    if backend == "anthropic" or backend == "anyllm" or backend.startswith("anyllm-"):
+    if backend == "anthropic" or _is_anyllm_backend(backend):
         return None
     provider = _litellm_provider(backend)
     if provider == "bedrock":
@@ -1557,7 +1567,7 @@ def _region_cloud(backend: str) -> str | None:
 
 
 def _warn_ignored_anyllm_provider(backend: str, anyllm_provider: str | None) -> None:
-    if anyllm_provider and backend != "anyllm":
+    if anyllm_provider and not _is_anyllm_backend(backend):
         click.echo(
             f"Warning: --anyllm-provider is ignored unless --backend anyllm "
             f"(got --backend {backend})."
@@ -1575,9 +1585,10 @@ def _init_runtime_options(
     backend or turn memory off for the other agents using it. An option that
     is given still wins.
 
-    The saved region and any-llm provider belong to the saved backend. They
-    are kept only while the backend stays on the same cloud (region) or is
-    unchanged (provider). On a switch to Bedrock or Vertex from any other
+    The saved region and any-llm provider belong to the saved backend. The
+    region is kept only while the backend stays on the same cloud, and the
+    provider only while both backends select the any-llm adapter (``anyllm``
+    or any ``anyllm-*`` name); leaving any-llm clears it. On a switch to Bedrock or Vertex from any other
     backend, a saved region may name the wrong cloud and the proxy's default
     is an AWS region, so ``--region`` is required. On a switch to a backend
     without a region, the saved one is dropped, so it cannot carry over into
@@ -1600,7 +1611,11 @@ def _init_runtime_options(
         options["memory"] = bool(previous.memory_enabled)
     backend = options["backend"]
     if "anyllm_provider" not in given:
-        options["anyllm_provider"] = previous.anyllm_provider if backend == saved_backend else None
+        options["anyllm_provider"] = (
+            previous.anyllm_provider
+            if _is_anyllm_backend(backend) and _is_anyllm_backend(saved_backend)
+            else None
+        )
     if "region" not in given:
         cloud = _region_cloud(backend)
         if backend == saved_backend or (cloud and cloud == _region_cloud(saved_backend)):

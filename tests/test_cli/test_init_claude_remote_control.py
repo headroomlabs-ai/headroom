@@ -689,6 +689,67 @@ def test_anyllm_provider_on_a_saved_anyllm_backend_is_not_called_ignored(
     assert _runtime(init_cli) == ("anyllm", None, "anthropic", False)
 
 
+def _proxy_provider(init_cli) -> str | None:
+    args = _manifest(init_cli).proxy_args
+    return args[args.index("--anyllm-provider") + 1] if "--anyllm-provider" in args else None
+
+
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [("anyllm", "anyllm-groq"), ("anyllm-groq", "anyllm")],
+)
+def test_anyllm_alias_switch_keeps_the_saved_provider(init_env, monkeypatch, first, then) -> None:
+    """``anyllm`` and ``anyllm-*`` select the same adapter (review on #5186)."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    routed = _init(runner, fake_main, "--backend", first, "--anyllm-provider", "groq", "claude")
+    assert "is ignored" not in routed.output
+
+    result = _init(runner, fake_main, "--backend", then, "claude", "--no-routing")
+
+    assert "is ignored" not in result.output
+    assert _runtime(init_cli) == (then, None, "groq", False)
+    assert _proxy_provider(init_cli) == "groq"
+
+
+def test_explicit_provider_on_a_prefixed_anyllm_backend_applies_without_a_warning(
+    init_env, monkeypatch
+) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "anyllm-groq", "--anyllm-provider", "groq", "claude")
+
+    result = _init(runner, fake_main, "--anyllm-provider", "anthropic", "claude", "--no-routing")
+
+    assert "is ignored" not in result.output
+    assert _runtime(init_cli) == ("anyllm-groq", None, "anthropic", False)
+    assert _proxy_provider(init_cli) == "anthropic"
+
+
+@pytest.mark.parametrize("saved", ["anyllm", "anyllm-groq"])
+def test_leaving_anyllm_clears_the_saved_provider(init_env, monkeypatch, saved) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", saved, "--anyllm-provider", "groq", "--memory", "claude")
+
+    _init(
+        runner,
+        fake_main,
+        "--backend",
+        "bedrock",
+        "--region",
+        "us-west-2",
+        "claude",
+        "--no-routing",
+    )
+
+    assert _runtime(init_cli) == ("bedrock", "us-west-2", None, True)
+    assert _proxy_provider(init_cli) is None
+
+
 def test_anyllm_provider_on_a_non_anyllm_backend_is_still_called_ignored(
     init_env, monkeypatch
 ) -> None:
