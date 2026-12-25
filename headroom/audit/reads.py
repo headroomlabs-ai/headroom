@@ -114,7 +114,8 @@ class ReadAuditReport:
 
 
 def _classify_path(p: str) -> str:
-    low = p.lower()
+    # Claude Code on Windows records Read paths with backslashes.
+    low = p.lower().replace("\\", "/")
     name = low.rsplit("/", 1)[-1]
     if name in _LOCK_GENERATED or "/node_modules/" in low or "/dist/" in low or ".min." in name:
         return "lock/generated/vendored"
@@ -167,7 +168,7 @@ def _audit_session(path: Path, agg: _Agg) -> None:
     prev_ts: float | None = None
     had_gap = False
 
-    with path.open(errors="replace") as f:
+    with path.open(encoding="utf-8", errors="replace") as f:
         for raw in f:
             try:
                 line = json.loads(raw)

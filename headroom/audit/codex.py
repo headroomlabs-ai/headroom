@@ -173,7 +173,7 @@ def audit_codex(root: Path) -> CodexAuditReport:
         seen_paths: set[str] = set()
         saw_lines = False
         try:
-            with path.open(errors="replace") as f:
+            with path.open(encoding="utf-8", errors="replace") as f:
                 for raw in f:
                     try:
                         line = json.loads(raw)
