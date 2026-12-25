@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from headroom.audit.reads import audit_reads, render_text
+from headroom.audit.codex import audit_codex
+from headroom.audit.maturation import simulate_codex_maturation, simulate_maturation
+from headroom.audit.reads import _classify_path, audit_reads, render_text
 
 CONTENT = "     1\tdef foo():\n     2\t    return 42\n" * 30  # >512B
 
@@ -189,6 +192,73 @@ class TestCli:
         assert res.exit_code == 0
         data = json.loads(res.output)
         assert data["maturation_simulation"]["read_calls"] == 3
+
+
+@pytest.fixture
+def cp1252_locale(monkeypatch):
+    """Make an open() without ``encoding`` decode as cp1252, Windows' usual locale."""
+    original = Path.open
+
+    def legacy_locale_open(self, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+        if "b" not in mode and encoding is None:
+            encoding = "cp1252"
+        return original(self, mode, buffering, encoding, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", legacy_locale_open)
+
+
+def test_non_ascii_read_bytes_match_utf8_size_under_cp1252_locale(tmp_path, cp1252_locale):
+    body = "# Résumé — naïve café 日本語\n" * 40
+    messages = [
+        {"role": "assistant", "content": [_tool_use("r1", "Read", {"file_path": "/x/notes.md"})]},
+        {"role": "user", "content": [_tool_result("r1", body)]},
+    ]
+    # Claude Code writes transcripts as UTF-8 without escaping non-ASCII.
+    raw = "".join(json.dumps({"message": m}, ensure_ascii=False) + "\n" for m in messages)
+    (tmp_path / "s.jsonl").write_bytes(raw.encode("utf-8"))
+
+    report = audit_reads(tmp_path)
+
+    assert report.read_bytes == len(body.encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("audit", "module"),
+    [
+        (audit_reads, "headroom.audit.reads"),
+        (simulate_maturation, "headroom.audit.maturation"),
+        (simulate_codex_maturation, "headroom.audit.maturation"),
+        (audit_codex, "headroom.audit.codex"),
+    ],
+)
+def test_transcripts_are_opened_as_utf8(tmp_path, monkeypatch, audit, module):
+    (tmp_path / "s.jsonl").write_text("{}\n", encoding="utf-8")
+    seen: list[str | None] = []
+    original = Path.open
+
+    def recording_open(self, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+        seen.append(encoding)
+        return original(self, mode, buffering, encoding, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", recording_open)
+    audit(tmp_path)
+
+    assert seen == ["utf-8"], module
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"C:\proj\package-lock.json", "lock/generated/vendored"),
+        (r"C:\proj\node_modules\react\index.js", "lock/generated/vendored"),
+        (r"C:\proj\dist\bundle.js", "lock/generated/vendored"),
+        (r"C:\proj\src\app.py", "source code"),
+        (r"C:\proj\config.json", "data/config"),
+        ("/proj/package-lock.json", "lock/generated/vendored"),
+    ],
+)
+def test_classify_path_handles_windows_separators(path, expected):
+    assert _classify_path(path) == expected
 
 
 if __name__ == "__main__":
