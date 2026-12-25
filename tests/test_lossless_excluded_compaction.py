@@ -359,3 +359,25 @@ def test_review_request_protects_the_code_it_was_sent_with(tokenizer):
         )
         assert result.messages[1]["content"] == code
         assert "router:protected:analysis_context" in result.transforms_applied
+
+
+def test_analysis_verdict_survives_an_omitted_image_only_turn(tokenizer):
+    """Gemini's text view drops image-only turns, which leaves two replies adjacent."""
+    code = "".join(
+        f"def step_{i}(values):\n    total = sum(values)\n    return total * {i}\n\n"
+        for i in range(60)
+    )
+    image_turn = [
+        {"role": "user", "content": "Explain with a Python example."},
+        {"role": "assistant", "content": code},
+    ]
+    later = [
+        *image_turn,
+        {"role": "assistant", "content": "That is a chart."},
+        {"role": "user", "content": "Thanks!"},
+    ]
+    for messages in (image_turn, later):
+        result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
+            messages, tokenizer
+        )
+        assert "router:protected:analysis_context" in result.transforms_applied

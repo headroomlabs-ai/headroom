@@ -3540,18 +3540,20 @@ _runtime_state_var_ids = itertools.count()
 _remote_client_init_lock = threading.Lock()
 
 
-def _first_sent_end(messages: list[dict[str, Any]], i: int) -> int:
-    """End index of the request that first carried ``messages[i]``.
+def _intent_scope_end(messages: list[dict[str, Any]], i: int) -> int:
+    """End index of the messages whose analysis intent applies to ``messages[i]``.
 
-    A request ends where the next model reply begins. A reply is first sent
-    together with the messages that follow it, up to the reply after that.
+    A model reply is first sent with the user message right after it, so that
+    message counts; everything else is judged as of itself. Looking no further
+    keeps the verdict the same on every later turn, even when the caller left
+    out a turn without text and two replies are adjacent.
     """
-    end = i
-    while end < len(messages) and messages[end].get("role") == "assistant":
-        end += 1
-    while end < len(messages) and messages[end].get("role") != "assistant":
-        end += 1
-    return end
+    sent_with_user = (
+        messages[i].get("role") == "assistant"
+        and i + 1 < len(messages)
+        and messages[i + 1].get("role") == "user"
+    )
+    return i + 2 if sent_with_user else i + 1
 
 
 class ContentRouter(Transform):
@@ -8198,7 +8200,7 @@ class ContentRouter(Transform):
             if (
                 protect_analysis
                 and is_code
-                and self._detect_analysis_intent(messages[: _first_sent_end(messages, i)])
+                and self._detect_analysis_intent(messages[: _intent_scope_end(messages, i)])
             ):
                 # A user turn may still take the information-preserving folds
                 # (pasted grep output reads as code). Tool output stays verbatim:
