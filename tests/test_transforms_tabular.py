@@ -673,7 +673,7 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
     # Captioned framed markdown table whose first body row omits the closing pipe
     # and contains an escaped pipe must still refuse pipe-CSV fallback.
     captioned_missing_closing_pipe = (
-        "Allowed states: `new|ready|blocked|done`\n\n"
+        "Allowed states: `new|ready|blocked|done`\n"
         "| Job | |\n"
         "|---|---|\n"
         "| job-0 | ready \\| queued\n"

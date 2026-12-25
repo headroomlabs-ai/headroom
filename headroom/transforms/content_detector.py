@@ -697,13 +697,14 @@ def _has_unescaped_trailing_pipe(row: str) -> bool:
     return bs % 2 == 0
 
 
-def _split_markdown_row(row: str, *, unescape: bool = True) -> list[str]:
+def _split_markdown_row(row: str, *, unescape: bool = True, strip_outer: bool = True) -> list[str]:
     """Split a markdown table row on unescaped ``|`` outside inline code spans."""
     s = row.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if _has_unescaped_trailing_pipe(s):
-        s = s[:-1]
+    if strip_outer:
+        if s.startswith("|"):
+            s = s[1:]
+        if _has_unescaped_trailing_pipe(s):
+            s = s[:-1]
 
     cells: list[str] = []
     buf: list[str] = []
@@ -797,7 +798,7 @@ def _md_header_cell_count(row: str, sep: str = "", *, starts_block: bool = False
     s = row.strip().lstrip("|")
     while _has_unescaped_trailing_pipe(s):
         s = s[:-1]
-    return len(_split_markdown_row(s, unescape=False))
+    return len(_split_markdown_row(s, unescape=False, strip_outer=False))
 
 
 def _is_md_separator(row: str) -> bool:
