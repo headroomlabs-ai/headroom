@@ -2,7 +2,7 @@
 
 Codex has no structured Read tool: it reads files through shell commands
 (``cat``, ``sed -n 'a,bp'``, ``head``/``tail``, ``nl``). This module
-classifies ``exec_command`` calls in Codex session transcripts
+classifies shell calls (``exec_command`` or ``shell_command``) in Codex session transcripts
 (``~/.codex/sessions/**/*.jsonl``) and measures the read pattern so the
 read-maturation mechanism can be sized for Codex workloads.
 
@@ -31,6 +31,33 @@ _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MUL
 _REDIRECT_RE = re.compile(r"(?:^|\s)(?:>|>>)\s*([^\s;&|]+)")
 
 MATURE_FLOOR = 2048  # ReadMaturationConfig.min_size_bytes
+
+# Codex shell tools, with the argument that holds the command line. Which one a
+# session uses depends on the model's ``shell_type``; ``shell_command`` is what
+# Headroom's Codex model metadata defaults to and what Codex records on Windows.
+_SHELL_CALL_COMMAND_ARG = {"exec_command": "cmd", "shell_command": "command"}
+
+
+def shell_call_command(payload: dict) -> tuple[str, str] | None:
+    """Return ``(command, workdir)`` for a Codex shell ``function_call``, else None.
+
+    Unparseable arguments still count as a shell call, with an empty command.
+    """
+    name = payload.get("name")
+    arg = _SHELL_CALL_COMMAND_ARG.get(name) if isinstance(name, str) else None
+    if payload.get("type") != "function_call" or arg is None:
+        return None
+    try:
+        args = json.loads(payload.get("arguments", "{}"))
+    except (json.JSONDecodeError, TypeError):
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    command, workdir = args.get(arg, ""), args.get("workdir", "")
+    return (
+        command if isinstance(command, str) else "",
+        workdir if isinstance(workdir, str) else "",
+    )
 
 
 @dataclass
@@ -182,14 +209,8 @@ def audit_codex(root: Path) -> CodexAuditReport:
                     saw_lines = True
                     pl = line.get("payload") or {}
                     t = pl.get("type")
-                    if t == "function_call" and pl.get("name") == "exec_command":
-                        try:
-                            args = json.loads(pl.get("arguments", "{}"))
-                        except (json.JSONDecodeError, TypeError):
-                            args = {}
-                        cat, fpath, partial = classify_command(
-                            args.get("cmd", ""), args.get("workdir", "")
-                        )
+                    if (shell := shell_call_command(pl)) is not None:
+                        cat, fpath, partial = classify_command(*shell)
                         r.exec_calls += 1
                         calls[cat] += 1
                         pending[pl.get("call_id", "")] = cat
@@ -234,7 +255,7 @@ def render_codex_text(r: CodexAuditReport) -> str:
     total = r.total_output_bytes or 1
     out: list[str] = []
     out.append("── codex read-pattern audit ──")
-    out.append(f"  sessions: {r.sessions}, exec_command calls: {r.exec_calls}")
+    out.append(f"  sessions: {r.sessions}, shell calls: {r.exec_calls}")
     out.append(f"  output bytes by category ({total / 1e6:.1f}MB total):")
     for cat, b in r.bytes_by_category.items():
         out.append(f"    {cat:<12} {b / 1e6:>6.2f}MB  {100 * b / total:.1f}%")
