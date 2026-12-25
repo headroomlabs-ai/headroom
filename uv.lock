@@ -1018,6 +1018,20 @@ wheels = [
 ]
 
 [[package]]
+name = "enola-cli"
+version = "0.5.10"
+source = { registry = "https://pypi.org/simple/" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/07/17163e36bec5ceed09dcc8d575867aaa96d4928395e3e1ef66cd024412b5/enola_cli-0.5.10-py3-none-macosx_12_0_arm64.whl", hash = "sha256:d5bd915f4c25abc5dbbcefd0409758ebeab179dd60ff550113610e8a93cb2fc5", size = 15822565, upload-time = "2026-12-22T22:20:14.081Z" },
+    { url = "https://files.pythonhosted.org/packages/66/73/239e153445e5eb048c8e80e66cf99c264c33b420a984ded1c722a9e43360/enola_cli-0.5.10-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:e840bdaac693f10bedb38a0f03d73bbe3cba4df3e01789478b66f7d33abbb5b4", size = 16792541, upload-time = "2026-12-22T22:20:16.629Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/ef/59b269fb4b1bdb5846f9ccf1c89f11c38bb3cf15ff4d283b8dbf7804f260/enola_cli-0.5.10-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:22515e34196398c1ca4747fdf83ceb8d8765a32bae825983d1b3deff73f8b8df", size = 15315308, upload-time = "2026-12-22T22:20:18.954Z" },
+    { url = "https://files.pythonhosted.org/packages/97/40/02f909eacea90d835a4efbf9e0b1a240c6141f2e7915dfc7e58a5c60a7b4/enola_cli-0.5.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:6e3f5a90e2fee56a960754fedcfbaf11c0f9bff20be7255cd375b82af1e0901e", size = 16762386, upload-time = "2026-12-22T22:20:21.032Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/88/6c4ebad9125aeb226d1ca2e13c6868730038dbc8baf1c4debde2b7725b43/enola_cli-0.5.10-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:f795b31c4ff9d83e22ad9ab5612ddf9943f9d96193d02cf2e97e6375b8db8b1a", size = 15318643, upload-time = "2026-12-22T22:20:23.53Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/30/45123c9be7a31b010d76f0bbc4b8202271c659e2c49ca77d37844a6fb992/enola_cli-0.5.10-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:66296030d8f1eaa8d47c3aac901cf77175d3ee2e85264fc74b18bb538ff362e6", size = 16758715, upload-time = "2026-12-22T22:20:25.583Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/0f/bb76e59a7374f3a3df21897b9bd649bfa957fb9da1f1cd557bf05b555ea8/enola_cli-0.5.10-py3-none-win_amd64.whl", hash = "sha256:cc0d5ea22c4e6efa633050bb2188c31731da3b169ebe15710cb92ae59ec21b21", size = 16998695, upload-time = "2026-12-22T22:20:28.114Z" },
+]
+
+[[package]]
 name = "et-xmlfile"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple/" }
@@ -1777,6 +1791,9 @@ dev = [
     { name = "xlrd" },
     { name = "xlwt" },
 ]
+enola = [
+    { name = "enola-cli" },
+]
 evals = [
     { name = "anthropic" },
     { name = "datasets" },
@@ -1977,6 +1994,7 @@ requires-dist = [
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=50.0.0" },
     { name = "datasets", marker = "extra == 'evals'", specifier = ">=5.0.1" },
     { name = "datasets", marker = "extra == 'voice-train'", specifier = ">=5.0.1" },
+    { name = "enola-cli", marker = "extra == 'enola'", specifier = "==0.5.10" },
     { name = "fakeredis", extras = ["lua"], marker = "extra == 'dev'", specifier = ">=2.20.0" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.100.0" },
     { name = "fastapi", marker = "extra == 'proxy'", specifier = ">=0.100.0" },
@@ -2083,7 +2101,7 @@ requires-dist = [
     { name = "xlwt", marker = "extra == 'dev'", specifier = ">=1.3.0" },
     { name = "zstandard", marker = "extra == 'proxy'", specifier = ">=0.20.0" },
 ]
-provides-extras = ["proxy", "proxy-prod", "vertex", "code", "ml", "memory", "vector", "memory-stack", "pytorch-mps", "relevance", "image", "reports", "spreadsheet", "otel", "anyllm", "langchain", "langgraph", "agno", "strands", "autogen", "mcp", "voice", "voice-train", "evals", "bedrock", "redis", "tray", "html", "dev", "all", "lean", "sandbox"]
+provides-extras = ["enola", "proxy", "proxy-prod", "vertex", "code", "ml", "memory", "vector", "memory-stack", "pytorch-mps", "relevance", "image", "reports", "spreadsheet", "otel", "anyllm", "langchain", "langgraph", "agno", "strands", "autogen", "mcp", "voice", "voice-train", "evals", "bedrock", "redis", "tray", "html", "dev", "all", "lean", "sandbox"]
 
 [[package]]
 name = "hf-xet"

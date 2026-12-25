@@ -316,6 +316,63 @@ def test_register_server_force_overwrites_mismatch(tmp_path: Path) -> None:
     assert updated.command == "headroom"
 
 
+@pytest.mark.parametrize("timeout", [1, 1.0, 120000, 120000.0, 2**53 - 1])
+def test_timeout_compatibility_preserves_identity_and_explicit_requests(
+    tmp_path: Path, timeout
+) -> None:
+    registrar = _registrar(tmp_path)
+    existing = ServerSpec("enola", "/bin/enola", extra={"timeout": timeout})
+    requested = ServerSpec("enola", "/bin/enola")
+    assert registrar.register_server(existing).ok
+    path = tmp_path / "opencode.json"
+    original = path.read_bytes()
+    assert registrar.register_server(requested, force=True).status == RegisterStatus.ALREADY
+    assert path.read_bytes() == original
+    assert not _specs_equivalent(registrar.get_server("enola"), requested)
+    explicit = ServerSpec("enola", "/bin/enola", extra={"timeout": 1000})
+    assert registrar.register_server(explicit).status == RegisterStatus.MISMATCH
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 1.5, True, False, "120000", None, 2**53])
+def test_invalid_requested_timeout_is_rejected_even_with_force(tmp_path: Path, timeout) -> None:
+    registrar = _registrar(tmp_path)
+    spec = ServerSpec("enola", "/bin/enola")
+    assert registrar.register_server(spec).ok
+    path = tmp_path / "opencode.json"
+    original = path.read_bytes()
+    invalid = ServerSpec("enola", "/bin/enola", extra={"timeout": timeout})
+    assert registrar.register_server(invalid, force=True).status == RegisterStatus.FAILED
+    assert path.read_bytes() == original
+
+
+def test_retrieval_refresh_discards_invalid_timeout(tmp_path: Path) -> None:
+    from headroom.cli.wrap import _setup_headroom_mcp
+
+    registrar = _registrar(tmp_path)
+    _setup_headroom_mcp(registrar, 8787, force=True)
+    path = tmp_path / "opencode.json"
+    data = json.loads(path.read_text())
+    data["mcp"]["headroom"]["timeout"] = 0
+    _write_json(path, data)
+    _setup_headroom_mcp(registrar, 8787, force=True)
+    assert "timeout" not in json.loads(path.read_text())["mcp"]["headroom"]
+
+
+@pytest.mark.parametrize("port", [8787, 9999])
+def test_retrieval_refresh_keeps_disabled_state(tmp_path: Path, port: int) -> None:
+    from headroom.cli.wrap import _setup_headroom_mcp
+
+    registrar = _registrar(tmp_path)
+    _setup_headroom_mcp(registrar, 8787, force=True)
+    path = tmp_path / "opencode.json"
+    data = json.loads(path.read_text())
+    data["mcp"]["headroom"]["enabled"] = False
+    _write_json(path, data)
+    _setup_headroom_mcp(registrar, port, force=True)
+    assert json.loads(path.read_text())["mcp"]["headroom"]["enabled"] is False
+
+
 def test_unregister_removes_mcp_key_when_empty(tmp_path: Path) -> None:
     """unregister_server removes the top-level 'mcp' key when it becomes empty."""
     registrar = _registrar(tmp_path)
@@ -625,3 +682,58 @@ def test_get_all_registrars_includes_opencode() -> None:
     registrars = get_all_registrars()
     names = [r.name for r in registrars]
     assert "opencode" in names
+
+
+def test_diff_specs_does_not_leak_extra_or_env_values() -> None:
+    """Mismatch diagnostics name changed options but never render their values."""
+    from headroom.mcp_registry.base import ServerSpec
+
+    a = ServerSpec(
+        name="s",
+        command="x",
+        env={"TOKEN": "env-secret-old"},
+        extra={"headers": {"Authorization": "Bearer extra-secret-old"}, "same": "keep"},
+    )
+    b = ServerSpec(
+        name="s",
+        command="x",
+        env={"TOKEN": "env-secret-new"},
+        extra={"headers": {"Authorization": "Bearer extra-secret-new"}, "same": "keep"},
+    )
+    diff = _diff_specs(a, b)
+    assert "secret" not in diff
+    assert "Bearer" not in diff
+    assert "keep" not in diff
+    assert "headers" in diff
+    assert "TOKEN" in diff
+
+
+@pytest.mark.windows_newline
+def test_enola_refresh_over_crlf_config_writes_lf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from headroom import fsutil
+
+    fdopen = fsutil.os.fdopen
+    writes: list[dict[str, Any]] = []
+
+    def checked_fdopen(*args: Any, **kwargs: Any) -> Any:
+        writes.append(kwargs)
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("newline") == ""
+        return fdopen(*args, **kwargs)
+
+    monkeypatch.setattr(fsutil.os, "fdopen", checked_fdopen)
+    registrar = _registrar(tmp_path)
+    path = tmp_path / "opencode.json"
+    path.write_bytes(b'{\r\n  "theme": "dark",\r\n  "mcp": {}\r\n}\r\n')
+    spec = ServerSpec(name="enola", command="/bin/enola", args=("mcp",))
+
+    assert registrar.register_server(spec).status is RegisterStatus.REGISTERED
+    assert registrar.register_server(spec).status is RegisterStatus.ALREADY
+    raw = path.read_bytes()
+    assert b"\r" not in raw
+    data = json.loads(raw)
+    assert data["theme"] == "dark"
+    assert data["mcp"]["enola"]["command"] == ["/bin/enola", "mcp"]
+    assert writes
