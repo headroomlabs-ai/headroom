@@ -7,6 +7,10 @@ follow-up request, which used to repeat the client's ``previous_message_id``.
 The API refuses that, so the call went to a client without such a tool: Claude
 Code answers "No such tool available: headroom_retrieve".
 
+The client has to be able to go on afterwards. A streamed reply shows it the
+first reply's ID, which the follow-up has used, so the proxy continues from the
+latest one.
+
 ``_ThreadApi`` stands in for the API and refuses what a thread refuses.
 """
 
@@ -31,6 +35,7 @@ from headroom.cache.compression_store import (  # noqa: E402
 )
 from headroom.ccr.tool_injection import create_ccr_tool_definition  # noqa: E402
 from headroom.proxy.anthropic_wire import (  # noqa: E402
+    LatestReplies,
     build_continuation_body,
     fold_anthropic_stream,
     render_anthropic_sse_response,
@@ -202,8 +207,10 @@ def _proxy_before(api: _ThreadApi) -> Iterator[TestClient]:
         yield client
 
 
-def _send(client: TestClient, previous: str, content: Any, **fields: Any) -> dict[str, Any]:
-    """Continue the thread from ``previous`` as the client does; return its reply."""
+def _post(
+    client: TestClient, previous: str, content: Any, key: str = "test-key", **fields: Any
+) -> httpx.Response:
+    """Continue the thread from ``previous`` as the client does."""
     body = {
         "model": "claude-test",
         "max_tokens": 64,
@@ -212,13 +219,18 @@ def _send(client: TestClient, previous: str, content: Any, **fields: Any) -> dic
         **fields,
     }
     headers = {
-        "x-api-key": "test-key",
+        "x-api-key": key,
         "anthropic-version": "2023-06-01",
         "x-headroom-user-id": "user-1",
     }
-    response = client.post("/v1/messages", headers=headers, json=body)
+    return client.post("/v1/messages", headers=headers, json=body)
+
+
+def _send(client: TestClient, previous: str, content: Any, **fields: Any) -> dict[str, Any]:
+    """Like ``_post``, for a request that must be accepted; return its reply."""
+    response = _post(client, previous, content, **fields)
     assert response.status_code == 200, response.text
-    if not body.get("stream"):
+    if not fields.get("stream"):
         return response.json()
     reply = fold_anthropic_stream(response.content)
     assert reply is not None and reply["type"] == "message", response.text
@@ -282,14 +294,76 @@ def test_a_request_that_leaves_out_tools_keeps_leaving_them_out(marker: str) -> 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "json"])
 def test_a_memory_call_continues_from_the_reply_that_made_it(marker: str, stream: bool) -> None:
-    api = _ThreadApi(marker, [MEMORY], ["Bash"])
+    api = _ThreadApi(marker, [MEMORY], ["Bash"], [])
     with _proxy_before(api) as client:
         client.app.state.proxy.memory_handler = _MemoryHandler()
         reply = _send(client, STORED_REPLY, "remember this", stream=stream, tools=TOOLS)
+        _send(client, reply["id"], _results(reply), stream=True, tools=TOOLS)
 
     assert api.refused == []
     assert _called(reply) == ["Bash"]
-    assert api.sent[1]["thread"]["previous_message_id"] == "msg_1"
+    assert [body["thread"]["previous_message_id"] for body in api.sent] == [
+        STORED_REPLY,
+        "msg_1",
+        "msg_2",
+    ]
+
+
+@pytest.mark.parametrize("fields", [{}, {"thread": {"type": "create"}}], ids=["continue", "create"])
+@pytest.mark.parametrize(
+    "replies",
+    [
+        pytest.param([[RETRIEVE], ["Bash"]], id="retrieval"),
+        pytest.param([[RETRIEVE, "Bash"], ["Bash"]], id="retrieval-and-client-tool"),
+        pytest.param([[MEMORY], [RETRIEVE], ["Bash"]], id="two-rounds"),
+    ],
+)
+def test_the_client_goes_on_after_a_follow_up_inside_its_stream(
+    marker: str, replies: list[list[str]], fields: dict[str, Any]
+) -> None:
+    """The stream has shown the first reply's ID before the model calls a tool.
+
+    A marker from an earlier turn keeps the turn streaming, so the first turn
+    here only introduces it.
+    """
+    api = _ThreadApi(marker, [], *replies, [])
+    question = f"see <<ccr:{marker}>>"
+    with _proxy_before(api) as client:
+        client.app.state.proxy.memory_handler = _MemoryHandler()
+        first = _send(client, STORED_REPLY, question, stream=True, tools=TOOLS)
+        reply = _send(client, first["id"], question, stream=True, tools=TOOLS, **fields)
+        _send(client, reply["id"], _results(reply), stream=True, tools=TOOLS)
+
+    assert api.refused == []
+    assert _called(reply) == ["Bash"]
+    assert reply["id"] == "msg_2"
+    assert api.sent[-1]["thread"]["previous_message_id"] == f"msg_{len(replies) + 1}"
+
+
+def test_another_login_does_not_get_the_latest_reply(marker: str) -> None:
+    api = _ThreadApi(marker, [MEMORY], ["Bash"])
+    with _proxy_before(api) as client:
+        client.app.state.proxy.memory_handler = _MemoryHandler()
+        reply = _send(client, STORED_REPLY, "remember this", stream=True, tools=TOOLS)
+        _post(client, reply["id"], _results(reply), key="other-key", stream=True, tools=TOOLS)
+
+    assert api.sent[-1]["thread"]["previous_message_id"] == reply["id"]
+
+
+def test_only_the_last_turns_are_remembered() -> None:
+    login = {"x-api-key": "test-key"}
+    latest_replies = LatestReplies()
+    for number in range(LatestReplies.MAX_TURNS + 1):
+        latest_replies.remember(login, f"msg_{number}", f"msg_{number}_later")
+
+    oldest, next_oldest = (
+        {"thread": {"type": "continue", "previous_message_id": f"msg_{number}"}}
+        for number in range(2)
+    )
+    assert not latest_replies.apply(login, oldest)
+    assert latest_replies.apply(login, next_oldest)
+    assert oldest["thread"]["previous_message_id"] == "msg_0"
+    assert next_oldest["thread"]["previous_message_id"] == "msg_1_later"
 
 
 def test_each_call_of_a_turn_hook_continues_from_the_latest_reply(marker: str) -> None:

@@ -4969,6 +4969,8 @@ class AnthropicHandlerMixin:
             # Keep a conversation on one replica of providers that route on a
             # header (Fireworks), so each turn finds the previous turn's cache.
             headers.update(session_affinity_headers(url, session_id, headers))
+            if "thread" in body and self.latest_replies.apply(headers, body):
+                body_mutation_tracker.mark_mutated("thread_latest_reply")
 
             try:
                 ccr_handler_config = getattr(self.ccr_response_handler, "config", None)

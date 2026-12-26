@@ -691,6 +691,7 @@ class StreamingMixin:
             return isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES
 
         rounds = 0
+        shown_id = (response or {}).get("id")
         # What the client received across rounds; the prefix tracker must see
         # this, not round one, because it is what the client sends back.
         visible_content: list[Any] = []
@@ -917,6 +918,10 @@ class StreamingMixin:
             )
             _add_round_usage(stream_state, round_state["usage"])
             logger.info(f"[{request_id}] Memory: Continuation round {rounds} streamed")
+            if response is not None and "thread" in base_body:
+                # Now, not at the end: once its message ends, the client may
+                # send the next request at any time.
+                self.latest_replies.remember(headers, shown_id, response.get("id"))
 
     def _note_sse_cache_use(
         self, prefix_tracker: Any, usage_state: dict[str, Any], chunk: bytes

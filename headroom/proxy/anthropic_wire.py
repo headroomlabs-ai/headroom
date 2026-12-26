@@ -19,11 +19,13 @@ import codecs
 import copy
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from headroom.copilot_auth import build_copilot_upstream_url
+from headroom.proxy.context_guard import credential_scope_from_headers
 
 _DANGEROUS_TOOL_USE_RE = re.compile(r"(?:^|,)\s*dangerous-tool-use-[^,\s]+", re.IGNORECASE)
 # Members of each known event (and delta type) that reconstruction interprets.
@@ -209,6 +211,42 @@ def build_continuation_body(
         "thread": {**thread, "previous_message_id": reply["id"]},
         "messages": [{**first, "content": [*not_run, *results]}, *rest],
     }
+
+
+class LatestReplies:
+    """The reply a message thread is at when the client knows an older one.
+
+    A streamed reply shows the client its ID before the model calls a tool of
+    the proxy. The proxy answers that call in a follow-up, and the thread goes
+    on from a later reply. The API refuses a request that names the first one.
+
+    Holds two IDs for each such turn, by credential, for the last ``MAX_TURNS``.
+    Without them (after a restart, or in another worker) the client's request
+    is refused, and it sends the whole conversation again.
+    """
+
+    MAX_TURNS = 1000
+
+    def __init__(self) -> None:
+        self._latest: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+    def remember(self, headers: Any, shown_id: str, latest_id: str) -> None:
+        """Note that the thread of the reply ``shown_id`` is at ``latest_id``."""
+        self._latest[credential_scope_from_headers(headers), shown_id] = latest_id
+        if len(self._latest) > self.MAX_TURNS:
+            self._latest.popitem(last=False)
+
+    def apply(self, headers: Any, body: dict[str, Any]) -> bool:
+        """Make ``body`` continue from the latest reply; True if that changed it."""
+        thread = body.get("thread")
+        if not isinstance(thread, dict):
+            return False
+        shown_id = str(thread.get("previous_message_id"))
+        latest_id = self._latest.get((credential_scope_from_headers(headers), shown_id))
+        if latest_id is None:
+            return False
+        body["thread"] = {**thread, "previous_message_id": latest_id}
+        return True
 
 
 def _split_frames(raw: bytes) -> list[bytes]:
