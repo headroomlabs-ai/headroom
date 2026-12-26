@@ -22,13 +22,15 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import socket
 import ssl
 import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -543,3 +545,169 @@ def loopback_no_proxy_gap(environ: Mapping[str, str]) -> str | None:
     if "*" in entries or {"127.0.0.1", "localhost"} <= entries:
         return None
     return proxy_var
+
+
+_BRACKETED_IPV6_ENTRY = re.compile(r"^\[(?P<addr>[^\]]*:[^\]]*)\](?::(?P<port>\d+))?$")
+
+
+def _effective_no_proxy_var(environ: Mapping[str, str]) -> str | None:
+    """The ``NO_PROXY`` variable Python proxy discovery actually reads.
+
+    Lowercase ``no_proxy`` overrides ``NO_PROXY`` (even when empty), so a
+    shadowed uppercase value must not drive routing. With neither
+    canonical spelling present, the last case-insensitive variant wins,
+    mirroring urllib's lowercasing of names on POSIX (``No_Proxy``).
+    """
+    if "no_proxy" in environ:
+        return "no_proxy"
+    if "NO_PROXY" in environ:
+        return "NO_PROXY"
+    variants = [name for name in environ if name.lower() == "no_proxy"]
+    return variants[-1] if variants else None
+
+
+def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
+    """Strip brackets from IPv6 entries in ``NO_PROXY`` in place.
+
+    Container/VM environments commonly export ``NO_PROXY=...,::1,[::1]``.
+    httpx (``trust_env``) cannot parse the bracketed form and raises
+    ``InvalidURL: Invalid port: ':1]'`` while building its client, which
+    killed proxy startup with an error that never mentions NO_PROXY
+    (#5404). The unbracketed form parses fine. A port-specific
+    ``[addr]:port`` entry is rewritten to ``all://[addr]:port``, the
+    spelling httpx accepts, so other ports on that host still use the
+    proxy. Only the effective value is rewritten: lowercase ``no_proxy``
+    overrides ``NO_PROXY`` in Python proxy discovery, and a shadowed
+    value must not drive routing. Mixed-case names (``No_Proxy``) count
+    when no canonical spelling is present and keep their spelling.
+    Returns the variables rewritten; an environment with no bracketed
+    entries in its effective value is left byte-for-byte alone.
+    """
+    written: list[str] = []
+    effective = _effective_no_proxy_var(environ)
+    for var in [effective] if effective is not None else []:
+        raw = environ.get(var)
+        if not raw or "[" not in raw:
+            continue
+        entries: list[str] = []
+        changed = False
+        for entry in raw.split(","):
+            stripped = entry.strip()
+            match = _BRACKETED_IPV6_ENTRY.match(stripped)
+            if match:
+                port = match.group("port")
+                stripped = f"all://[{match.group('addr')}]:{port}" if port else match.group("addr")
+                changed = True
+            if stripped and stripped not in entries:
+                entries.append(stripped)
+        if changed:
+            environ[var] = ",".join(entries)
+            written.append(var)
+    return written
+
+
+def bracketed_ipv6_no_proxy_exclusions(
+    environ: Mapping[str, str],
+) -> tuple[tuple[str, int | None], ...]:
+    """Bracketed IPv6 ``NO_PROXY`` entries as ``(address, port|None)``.
+
+    Only the effective value counts (lowercase ``no_proxy`` overrides
+    ``NO_PROXY``). Entries keep their configured port (``None`` means
+    every port); routing applies them client-locally (see
+    :func:`build_no_proxy_ipv6_async_client`) so the process-wide
+    environment stays exactly as the operator wrote it.
+    """
+    exclusions: list[tuple[str, int | None]] = []
+    effective = _effective_no_proxy_var(environ)
+    for var in [effective] if effective is not None else []:
+        for entry in environ.get(var, "").split(","):
+            match = _BRACKETED_IPV6_ENTRY.match(entry.strip())
+            if match:
+                port = match.group("port")
+                item = (match.group("addr").lower(), int(port) if port else None)
+                if item not in exclusions:
+                    exclusions.append(item)
+    return tuple(exclusions)
+
+
+@contextmanager
+def _temporarily_sanitized_no_proxy(
+    environ: MutableMapping[str, str],
+) -> Iterator[list[str]]:
+    """Sanitize ``NO_PROXY`` only while httpx reads it, then restore.
+
+    httpx parses the environment once, at client construction. Rewriting
+    it permanently broke other consumers: ``urllib.request.proxy_bypass``
+    (and WebSocket proxy discovery built on it) no longer recognised
+    ``[fd00::1]:8080`` once it became ``all://[fd00::1]:8080``. Restoring
+    the original values immediately after construction keeps the
+    operator's exclusion usable process-wide.
+    """
+    originals = {name: environ[name] for name in environ if name.lower() == "no_proxy"}
+    written = sanitize_no_proxy_env(environ)
+    try:
+        yield written
+    finally:
+        for name, value in originals.items():
+            environ[name] = value
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+_no_proxy_ipv6_client_cls: Any = None
+
+
+def build_no_proxy_ipv6_async_client(environ: MutableMapping[str, str], **kwargs: Any) -> Any:
+    """Build the upstream ``httpx.AsyncClient``, honouring bracketed IPv6
+    ``NO_PROXY`` entries without rewriting the process environment.
+
+    With no bracketed entries this is a plain ``httpx.AsyncClient``.
+    Otherwise the environment is sanitized only for the construction
+    (httpx cannot parse ``[::1]`` and would kill startup, #5404) and
+    restored immediately after; a client subclass then applies the
+    bracketed exclusions itself, matching the request's *effective*
+    port. That covers what httpx's own mounts cannot: an explicit
+    default port (``[fd00::1]:443``) never matches a request URL whose
+    default port httpx drops, and httpx 0.25 prefixes scheme-qualified
+    entries with ``all://*``, so the rewritten entry matches nothing.
+    Non-matching ports fall through to httpx's normal selection, so
+    they keep using the proxy. An explicitly configured proxy (or
+    explicit mounts, or ``trust_env=False``) takes precedence: the
+    exclusions are not applied around a proxy the operator configured
+    directly, e.g. via ``--http-proxy``.
+    """
+    import httpx
+
+    if (
+        kwargs.get("proxy") is not None
+        or kwargs.get("mounts") is not None
+        or kwargs.get("trust_env") is False
+    ):
+        # httpx still parses the environment for mounts even then, so
+        # sanitize during construction (restored after) to avoid the
+        # bracketed-entry crash without applying the exclusions.
+        with _temporarily_sanitized_no_proxy(environ):
+            return httpx.AsyncClient(**kwargs)
+    exclusions = bracketed_ipv6_no_proxy_exclusions(environ)
+    if not exclusions:
+        return httpx.AsyncClient(**kwargs)
+
+    global _no_proxy_ipv6_client_cls
+    if _no_proxy_ipv6_client_cls is None:
+
+        class _NoProxyIPv6AsyncClient(httpx.AsyncClient):
+            _no_proxy_ipv6_exclusions: tuple[tuple[str, int | None], ...] = ()
+
+            def _transport_for_url(self, url: Any) -> Any:
+                host = url.host.lower()
+                effective_port = url.port or _DEFAULT_PORTS.get(url.scheme)
+                for addr, port in self._no_proxy_ipv6_exclusions:
+                    if addr == host and (port is None or port == effective_port):
+                        return self._transport
+                return super()._transport_for_url(url)
+
+        _no_proxy_ipv6_client_cls = _NoProxyIPv6AsyncClient
+
+    with _temporarily_sanitized_no_proxy(environ):
+        client = _no_proxy_ipv6_client_cls(**kwargs)
+    client._no_proxy_ipv6_exclusions = exclusions
+    return client
