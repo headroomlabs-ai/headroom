@@ -871,10 +871,38 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
-// An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
-fn opens_quote(value: &str, index: usize, quote: char) -> bool {
-    !value[..index].chars().next_back().is_some_and(py_is_word)
-        || value[index + 1..].contains(quote)
+/// Whether brackets pair up, ignoring group closers at the end of the value.
+fn brackets_balance(value: &str, suffix_start: usize) -> bool {
+    let mut expected = Vec::new();
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '[' => expected.push(']'),
+            '(' => expected.push(')'),
+            ']' | ')' => {
+                if expected.last() == Some(&ch) {
+                    expected.pop();
+                } else if index < suffix_start {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    expected.is_empty()
+}
+
+fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
+    if !value[..index].chars().next_back().is_some_and(py_is_word) {
+        return true;
+    }
+    // An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
+    let rest = &value[index + 1..];
+    if !rest.contains(quote) {
+        return false;
+    }
+    // Between word characters, prefer apostrophes when the brackets already pair up
+    // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
+    !(balanced && rest.chars().next().is_some_and(py_is_word))
 }
 
 // A lone delimiter value may have closed its group. Prefer a literal value
@@ -949,6 +977,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         let suffix_start = value
             .trim_end_matches([']', ')', '.', ',', ';', ':', '!', '?'])
             .len();
+        let balanced = brackets_balance(value, suffix_start);
         let mut chars = value.char_indices();
         while let Some((index, ch)) = chars.next() {
             match ch {
@@ -957,7 +986,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 }
                 _ if quote == Some(ch) => quote = None,
                 _ if quote.is_some() => {}
-                '"' | '\'' if opens_quote(value, index, ch) => quote = Some(ch),
+                '"' | '\'' if opens_quote(value, index, ch, balanced) => quote = Some(ch),
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
@@ -2845,6 +2874,26 @@ mod tests {
             (
                 r#"(pattern=prefix'[' status=active )"#,
                 r#"(pattern=prefix'[' status=active )"#,
+            ),
+            (
+                r#"[path=/home/O'Connor/report[Q1's].txt status=active ]"#,
+                r#"[path=/home/O'Connor/report[Q1's].txt status=active ]"#,
+            ),
+            (
+                r#"[status=active (path=/home/O'Connor/report[Q1's]) ]"#,
+                r#"[status=active (path=/home/O'Connor/report[Q1's]) ]"#,
+            ),
+            (
+                r#"(path=/home/O'Connor/report(Q1's).txt status=active )"#,
+                r#"(path=/home/O'Connor/report(Q1's).txt status=active )"#,
+            ),
+            (
+                r#"[pattern=r'abc[' status=active ]"#,
+                r#"[pattern=r'abc[' status=active ]"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix'(') ]"#,
+                r#"[status=active (pattern=prefix'(') ]"#,
             ),
             (
                 "[pattern=\"a\\\"]\" status=active ]",

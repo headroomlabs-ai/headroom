@@ -248,6 +248,11 @@ class TestMustKeepCompression:
             "(pattern=rb'[' status=active )",
             '(pattern=prefix"[" status=active )',
             "(pattern=prefix'[' status=active )",
+            "[path=/home/O'Connor/report[Q1's].txt status=active ]",
+            "[status=active (path=/home/O'Connor/report[Q1's]) ]",
+            "(path=/home/O'Connor/report(Q1's).txt status=active )",
+            "[pattern=r'abc[' status=active ]",
+            "[status=active (pattern=prefix'(') ]",
         ]:
             kept = set()
             words = group.split()

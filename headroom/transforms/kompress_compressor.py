@@ -148,10 +148,33 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
-def _opens_quote(value: str, index: int) -> bool:
+def _is_word_char(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _brackets_balance(value: str, suffix_start: int) -> bool:
+    """Whether brackets pair up, ignoring group closers at the end of the value."""
+    expected: list[str] = []
+    for index, char in enumerate(value):
+        if char in "[(":
+            expected.append("]" if char == "[" else ")")
+        elif char in "])":
+            if expected and expected[-1] == char:
+                expected.pop()
+            elif index < suffix_start:
+                return False
+    return not expected
+
+
+def _opens_quote(value: str, index: int, balanced: bool) -> bool:
+    if not _is_word_char(value[index - 1 : index]):
+        return True
     # An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
-    before = value[index - 1] if index else ""
-    return not (before.isalnum() or before == "_") or value.find(value[index], index + 1) != -1
+    if value.find(value[index], index + 1) == -1:
+        return False
+    # Between word characters, prefer apostrophes when the brackets already pair up
+    # (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
+    return not (balanced and _is_word_char(value[index + 1 : index + 2]))
 
 
 def _close_field_group(
@@ -217,6 +240,7 @@ def _add_kompress_must_keep_words(
         quote = ""
         escaped = False
         suffix_start = len(value.rstrip("]).,;:!?"))
+        balanced = _brackets_balance(value, suffix_start)
         for index, char in enumerate(value):
             if escaped:
                 escaped = False
@@ -226,7 +250,7 @@ def _add_kompress_must_keep_words(
                 if char == quote:
                     quote = ""
             elif char in "\"'":
-                if _opens_quote(value, index):
+                if _opens_quote(value, index, balanced):
                     quote = char
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
