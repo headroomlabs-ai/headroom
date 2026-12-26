@@ -3087,6 +3087,7 @@ class HeadroomProxy(
         forwarder_name: str = "server",
         path_for_log: str | None = None,
         timeout: httpx.Timeout | float | None = None,
+        on_discarded_response: Callable[[httpx.Response], object] | None = None,
     ) -> httpx.Response:
         """Make request with retry and exponential backoff.
 
@@ -3175,6 +3176,8 @@ class HeadroomProxy(
                             )
                         ):
                             return response
+                        if on_discarded_response is not None:
+                            on_discarded_response(response)
                         delay_ms = retry_after_ms(
                             response, self.config.retry_max_delay_ms
                         ) or jitter_delay_ms(
@@ -3235,6 +3238,9 @@ class HeadroomProxy(
                     if isinstance(e, httpx.HTTPStatusError) and e.response is not None:
                         return e.response
                     raise
+
+                if on_discarded_response is not None and isinstance(e, httpx.HTTPStatusError):
+                    on_discarded_response(e.response)
 
                 # Exponential backoff with jitter
                 delay_with_jitter = jitter_delay_ms(

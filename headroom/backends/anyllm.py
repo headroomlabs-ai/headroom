@@ -17,7 +17,7 @@ from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
-from .litellm import _convert_anthropic_tool, _convert_tool_choice
+from .litellm import _convert_anthropic_tool, _convert_tool_choice, _openai_usage_from_completion
 
 logger = logging.getLogger(__name__)
 
@@ -570,18 +570,13 @@ class AnyLLMBackend(Backend):
                     }
                 )
 
-            usage = response.usage
             response_dict: dict[str, Any] = {
                 "id": response.id,
                 "object": "chat.completion",
                 "created": response.created,
                 "model": original_model,
                 "choices": choices,
-                "usage": {
-                    "prompt_tokens": usage.prompt_tokens if usage else 0,
-                    "completion_tokens": usage.completion_tokens if usage else 0,
-                    "total_tokens": usage.total_tokens if usage else 0,
-                },
+                "usage": _openai_usage_from_completion(getattr(response, "usage", None)),
             }
 
             return BackendResponse(

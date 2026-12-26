@@ -359,9 +359,9 @@ def _post_openai_ccr_twice(
     upstream: list,
     hash_key: str,
     memory_handler=None,  # noqa: ANN001
+    statuses=(200, 200),
 ) -> tuple[list, int]:
     """POST the same non-streaming chat request twice; return both replies and the upstream call count."""
-    reset_compression_store()
     remaining = list(upstream)
     sent: list[dict] = []
 
@@ -391,14 +391,15 @@ def _post_openai_ccr_twice(
             client.app.state.proxy._retry_request = _retry
             if memory_handler is not None:
                 client.app.state.proxy.memory_handler = memory_handler
-            for _ in range(2):
+            for status in statuses:
                 resp = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
                     json=request,
                 )
-                assert resp.status_code == 200, resp.text
-                replies.append(resp.json()["choices"][0]["message"])
+                assert resp.status_code == status, resp.text
+                reply = resp.json()
+                replies.append(reply["choices"][0]["message"] if status == 200 else reply)
     return replies, len(sent)
 
 
@@ -435,7 +436,7 @@ def test_openai_cache_replays_the_ccr_resolved_reply():
 
 
 def test_openai_cache_does_not_store_a_reply_still_asking_for_retrieval():
-    """A failed continuation forwards the model's own reply; it must not be pinned in the cache."""
+
     hash_key = _store_openai_ccr_original()
     try:
         replies, upstream_calls = _post_openai_ccr_twice(
@@ -446,10 +447,12 @@ def test_openai_cache_does_not_store_a_reply_still_asking_for_retrieval():
                 (200, _openai_final_reply()),  # request 2: goes upstream and resolves
             ],
             hash_key,
+            statuses=(200, 200),
         )
     finally:
         reset_compression_store()
 
+    assert replies[0]["tool_calls"][0]["function"]["name"] == "headroom_retrieve"
     assert upstream_calls == 4, "request 2 must reach the upstream, not the cache"
     assert replies[1]["content"] == "there are 2 rows"
 
@@ -534,12 +537,7 @@ class _OpenAIMemoryHandler:
         return results
 
 
-def test_openai_cache_skips_a_turn_a_memory_continuation_replaced():
-    """CCR resolved the reply, then a memory tool ran and its continuation won.
-
-    The client body stays the CCR-resolved one; the cache must not store it,
-    because it is a memory tool call the client cannot run.
-    """
+def test_openai_cache_replays_the_final_reply_after_memory_continuation():
     hash_key = _store_openai_ccr_original()
     memory_call = {
         "id": "call_mem",
@@ -557,14 +555,14 @@ def test_openai_cache_skips_a_turn_a_memory_continuation_replaced():
     handler = _OpenAIMemoryHandler()
     try:
         replies, upstream_calls = _post_openai_ccr_twice(
-            one_request + one_request, hash_key, memory_handler=handler
+            one_request, hash_key, memory_handler=handler
         )
     finally:
         reset_compression_store()
 
-    assert upstream_calls == 6, "request 2 must reach the upstream, not the cache"
-    assert handler.executed == ["memory_search", "memory_search"], "memory tool must run each turn"
-    assert replies[0]["tool_calls"][0]["function"]["name"] == "memory_search"
+    assert upstream_calls == 3
+    assert handler.executed == ["memory_search"]
+    assert replies[0] == _openai_final_reply()["choices"][0]["message"]
     assert replies[1] == replies[0]
 
 
@@ -630,3 +628,162 @@ def test_perf_analyzer_reads_the_cached_field():
     assert parsed["client"] == "claude"
     assert parsed["transforms"] == "none"
     assert parsed["model"] == "claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+def test_openai_cache_cannot_leak_retrieval_after_an_in_place_hook(seeded, ccr_marker):
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            response["choices"] = _openai_final_reply()["choices"]
+
+    app = create_app(_ccr_cache_config())
+    proxy = app.state.proxy
+    proxy._retry_request = AsyncMock(
+        return_value=httpx.Response(200, json=_openai_retrieve_reply("abc"))
+    )
+    request = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": ccr_marker[0]}],
+    }
+    headers = {"Authorization": "Bearer test-key"}
+    try:
+        with TestClient(app) as client:
+            if seeded:
+                handler, proxy.ccr_response_handler = proxy.ccr_response_handler, None
+                response = client.post("/v1/chat/completions", headers=headers, json=request)
+                assert response.status_code == 200, response.text
+                assert "headroom_retrieve" in response.text
+                proxy.ccr_response_handler = handler
+
+            register_turn_hook(Hook())
+            for _ in range(2):
+                response = client.post("/v1/chat/completions", headers=headers, json=request)
+                assert response.status_code == 200, response.text
+                assert response.json()["choices"] == _openai_final_reply()["choices"]
+    finally:
+        clear_turn_hooks()
+
+    assert proxy._retry_request.await_count == (2 if seeded else 1)
+
+
+def test_openai_memory_continuation_does_not_freeze_original_live_history(monkeypatch):
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    config = _ccr_cache_config()
+    config.cache_enabled = False
+    config.mode = "cache"
+    app = create_app(config)
+    proxy = app.state.proxy
+    memory = _OpenAIMemoryHandler()
+    first = _openai_completion(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "memory_call",
+                    "type": "function",
+                    "function": {"name": "memory_search", "arguments": '{"query":"rows"}'},
+                }
+            ],
+        },
+        "tool_calls",
+    )
+    first["usage"]["prompt_tokens"] = 1100
+    continued = _openai_final_reply()
+    continued["usage"]["prompt_tokens"] = 10_000
+    proxy._retry_request = AsyncMock(
+        side_effect=[
+            httpx.Response(200, json=payload)
+            for payload in (first, continued, _openai_final_reply())
+        ]
+    )
+    capture = proxy._record_request_outcome = AsyncMock()
+    frozen = []
+    original = PrefixCacheTracker.get_frozen_message_count
+
+    def get_frozen(tracker):
+        count = original(tracker)
+        frozen.append(count)
+        return count
+
+    monkeypatch.setattr(PrefixCacheTracker, "get_frozen_message_count", get_frozen)
+    messages = [
+        {"role": "user", "content": "prefix " * 200},
+        {"role": "assistant", "content": "words " * 1000},
+        {"role": "user", "content": "find my notes"},
+    ]
+    with TestClient(app) as client:
+        proxy.memory_handler = memory
+        for history in (
+            messages,
+            [
+                *messages,
+                {"role": "assistant", "content": "found them"},
+                {"role": "user", "content": "continue"},
+            ],
+        ):
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "gpt-4o",
+                    "messages": history,
+                    "tools": [create_ccr_tool_definition("openai")],
+                },
+            )
+            assert response.status_code == 200, response.text
+
+    assert memory.executed == ["memory_search"]
+    assert proxy._retry_request.await_count == 3
+    assert capture.await_count == 2
+    assert capture.await_args_list[0].args[0].provider_input_tokens == 11_100
+    assert frozen == [0, 1]
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_openai_cache_replays_inline_resolution(inline, ccr_marker):
+    _, hash_key = ccr_marker
+    marker = f"<<ccr:{hash_key} 2_rows_offloaded>>"
+    config = _ccr_cache_config()
+    config.ccr_resolve_markers_inline = inline
+    app = create_app(config)
+    proxy = app.state.proxy
+    reply = _openai_completion({"role": "assistant", "content": marker}, "stop")
+    proxy._retry_request = AsyncMock(return_value=httpx.Response(200, json=reply))
+    request = {"model": "gpt-4o", "messages": [{"role": "user", "content": "show rows"}]}
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post(
+                "/v1/chat/completions", headers={"Authorization": "Bearer test-key"}, json=request
+            )
+            assert response.status_code == 200
+            content = response.json()["choices"][0]["message"]["content"]
+            assert content == ('["first row", "second row"]' if inline else marker)
+    proxy._retry_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("inject", [False, True])
+def test_openai_cache_replays_client_owned_retrieval(inject, ccr_marker):
+    marker, hash_key = ccr_marker
+    config = _ccr_cache_config()
+    config.ccr_inject_tool = inject
+    app = create_app(config)
+    proxy = app.state.proxy
+    reply = _openai_retrieve_reply(hash_key)
+    proxy._retry_request = AsyncMock(return_value=httpx.Response(200, json=reply))
+    request = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": marker}],
+        "tools": [create_ccr_tool_definition("openai")],
+    }
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post(
+                "/v1/chat/completions", headers={"Authorization": "Bearer test-key"}, json=request
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["choices"] == reply["choices"]
+    proxy._retry_request.assert_awaited_once()

@@ -648,7 +648,12 @@ async def test_send_openai_message_maps_choices_and_tool_calls(
             ],
             index=0,
         ),
-        usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+        usage=SimpleNamespace(
+            prompt_tokens=2,
+            completion_tokens=3,
+            total_tokens=5,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1),
+        ),
     )
 
     result = await backend.send_openai_message(
@@ -677,7 +682,20 @@ async def test_send_openai_message_maps_choices_and_tool_calls(
         "id": "tc2",
         "type": "function",
     }
-    assert result.body["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+    usage = result.body["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (2, 3, 5)
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 1
+
+
+@pytest.mark.parametrize("usage", [None, SimpleNamespace(completion_tokens=1)])
+async def test_send_openai_message_preserves_missing_prompt_usage(monkeypatch, usage):
+    backend, instance = make_backend(monkeypatch)
+    instance.response = make_response(make_choice(content="answer"), usage=usage)
+
+    result = await backend.send_openai_message({"model": "gpt-4o", "messages": []}, {})
+
+    assert result.status_code == 200
+    assert "prompt_tokens" not in result.body["usage"]
 
 
 @pytest.mark.asyncio

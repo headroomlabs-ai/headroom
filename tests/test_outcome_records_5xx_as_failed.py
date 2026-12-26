@@ -158,3 +158,39 @@ def test_stream_outcome_without_status_code_defaults_to_success():
     asyncio.run(emit_request_outcome(handler, outcome))
     assert handler.metrics.failed == []
     assert len(handler.metrics.requested) == 1
+
+
+class _CostTracker:
+    def __init__(self):
+        self.recorded = []
+
+    def record_tokens(self, *args, **kwargs):
+        self.recorded.append((args, kwargs))
+
+
+def test_failed_stream_partial_usage_excludes_estimated_output():
+    handler = _Handler()
+    handler.cost_tracker = _CostTracker()
+    outcome = RequestOutcome(
+        request_id="req-failed-stream",
+        provider="openai",
+        model="gpt-4o",
+        original_tokens=100,
+        optimized_tokens=100,
+        output_tokens=500,
+        tokens_saved=0,
+        attempted_input_tokens=100,
+        status_code=503,
+        provider_input_tokens=100,
+        uncached_input_tokens=100,
+        tags={"output_tokens_source": "estimated_bytes"},
+    )
+    asyncio.run(emit_request_outcome(handler, outcome))
+    assert handler.metrics.failed == ["openai"]
+    assert handler.metrics.requested[0]["input_tokens"] == 100
+    assert handler.metrics.requested[0]["output_tokens"] == 0
+    args, kwargs = handler.cost_tracker.recorded[0]
+    assert args[2] == 100
+    assert kwargs["output_tokens"] == 0
+    assert kwargs["uncached_tokens"] == 100
+    assert kwargs["provider_reported"] is True

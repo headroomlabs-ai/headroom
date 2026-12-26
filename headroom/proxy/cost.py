@@ -12,7 +12,7 @@ import importlib.util
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -36,6 +36,7 @@ from headroom.proxy.persistent_metrics import (
 )
 
 if TYPE_CHECKING:
+    from headroom.proxy.outcome import BilledCallUsage
     from headroom.proxy.prometheus_metrics import PrometheusMetrics
 
 LITELLM_AVAILABLE = importlib.util.find_spec("litellm") is not None
@@ -124,6 +125,24 @@ class CostEntry(NamedTuple):
     timestamp: datetime
     cost_usd: float
     basis: str
+    estimated_usd: float = 0.0
+
+    @property
+    def estimated_cost(self) -> float:
+        return self.cost_usd if self.basis == COST_BASIS_ESTIMATED else self.estimated_usd
+
+
+class _CallUsage(NamedTuple):
+    """One billed call, normalized for tiered pricing in ``record_tokens``."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    cache_write_5m_tokens: int
+    cache_write_1h_tokens: int
+    uncached_tokens: int
+    billed_forwarded: int
 
 
 # Provider-specific cache discount multipliers (what fraction of input price).
@@ -1002,6 +1021,10 @@ class CostTracker:
         self._api_cache_write_5m_by_model: dict[str, int] = {}
         self._api_cache_write_1h_by_model: dict[str, int] = {}
         self._api_uncached_by_model: dict[str, int] = {}
+        # The same breakdown split by context tier, as
+        # [read, write, write_5m, write_1h, uncached, sent], so input spend
+        # prices each call at the tier it billed in.
+        self._api_tokens_by_tier: dict[tuple[str, bool], list[int]] = {}
         # Priced dollars of requests whose model label was folded into ``other``:
         # the read-time pass prices by label, and ``other`` has no price, so
         # those dollars are priced once here, at record time.
@@ -1040,6 +1063,7 @@ class CostTracker:
         self._api_cache_write_5m_by_model.clear()
         self._api_cache_write_1h_by_model.clear()
         self._api_uncached_by_model.clear()
+        self._api_tokens_by_tier.clear()
         self._folded_input_usd = 0.0
         self._folded_output_usd = 0.0
         self._folded_savings_usd = 0.0
@@ -1053,6 +1077,7 @@ class CostTracker:
         output_tokens: int,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
     ) -> float | None:
         """Estimate cost in USD using LiteLLM's pricing database.
 
@@ -1092,6 +1117,17 @@ class CostTracker:
             )
 
             total_cost = input_cost + output_cost
+            # LiteLLM prices every write at the 5m rate; add the 1h premium
+            # for the share reported at that TTL.
+            write_1h = min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0))
+            if write_1h:
+                from headroom.pricing.counterfactual import long_context_threshold
+
+                prices = self._get_cache_prices(
+                    model, long_context=input_tokens > long_context_threshold(model)
+                )
+                if prices:
+                    total_cost += write_1h * max(0.0, prices[2] - prices[1])
             return float(total_cost) if total_cost > 0 else None
 
         except Exception as e:
@@ -1131,9 +1167,11 @@ class CostTracker:
         cache_inferred: bool = False,
         tool_schema_saved: int = 0,
         provider_reported: bool = False,
+        input_estimated: bool = False,
         provider: str | None = None,
         replayed_saved: int = 0,
         local_tokens: int = 0,
+        billed_calls: Sequence[BilledCallUsage] = (),
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
 
@@ -1173,6 +1211,12 @@ class CostTracker:
                 when ``provider_reported``. It takes part in choosing the
                 long-context tier the savings are valued at, exactly as the
                 savings tracker uses it, and never in what was spent.
+            billed_calls: Per-call usage when this one client request billed
+                several upstream calls, in call order. The aggregate fields
+                above remain the totals (one request, total volume); the
+                breakdown only keeps tiered pricing per call, as the
+                provider applies it, so short calls summing over the
+                long-context threshold are not priced as one long call.
         """
         # Post-guard invariant (all providers): Headroom never forwards a request
         # larger than the original (handlers revert any inflation before sending),
@@ -1206,30 +1250,96 @@ class CostTracker:
         write_1h_eff = 0 if cache_inferred else max(0, cache_write_1h_tokens)
         billed_prompt = max(0, cache_read_tokens) + write_eff + max(0, uncached_tokens)
         threshold = _long_context_threshold(model)
-        # Spend is billed by the provider's tier, set by its own count.
-        billed_forwarded = max(billed_prompt, tokens_sent)
-        long_context = billed_forwarded > threshold
-        # Removed tokens are valued at the larger of that and Headroom's local
-        # count, as the savings tracker does, so the session summary and
-        # telemetry price them at the same tier.
-        savings_long_context = max(billed_forwarded, local_tokens) > threshold
-        # Compression that kept the BILLED prompt under the threshold: the
-        # removed tokens would have billed at the long card, and so would
+        # Spend is billed by the provider's tier, set by its own count, per
+        # call: a multi-call turn's calls are tiered separately, never on
+        # their sum. Without a breakdown the aggregate fields are the
+        # single call, exactly as before.
+        if len(billed_calls) > 1:
+            calls = []
+            for billed_call in billed_calls:
+                read = max(0, billed_call.cache_read_tokens)
+                write = (
+                    0
+                    if billed_call.cache_write_inferred
+                    else max(0, billed_call.cache_write_tokens)
+                )
+                calls.append(
+                    _CallUsage(
+                        input_tokens=max(0, billed_call.input_tokens),
+                        output_tokens=max(0, billed_call.output_tokens),
+                        cache_read_tokens=read,
+                        cache_write_tokens=write,
+                        cache_write_5m_tokens=0
+                        if billed_call.cache_write_inferred
+                        else max(0, billed_call.cache_write_5m_tokens),
+                        cache_write_1h_tokens=0
+                        if billed_call.cache_write_inferred
+                        else max(0, billed_call.cache_write_1h_tokens),
+                        uncached_tokens=max(0, billed_call.input_tokens - read - write),
+                        billed_forwarded=max(billed_call.input_tokens, read + write),
+                    )
+                )
+        else:
+            calls = [
+                _CallUsage(
+                    input_tokens=tokens_sent,
+                    output_tokens=output_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=write_eff,
+                    cache_write_5m_tokens=write_5m_eff,
+                    cache_write_1h_tokens=write_1h_eff,
+                    uncached_tokens=uncached_tokens,
+                    billed_forwarded=max(billed_prompt, tokens_sent),
+                )
+            ]
+        if len(calls) > 1:
+            # Effective (billable) aggregates follow per-call provenance: an
+            # inferred write on one call neither earns a write premium nor
+            # suppresses a reported write on another.
+            write_eff = sum(call.cache_write_tokens for call in calls)
+            write_5m_eff = sum(call.cache_write_5m_tokens for call in calls)
+            write_1h_eff = sum(call.cache_write_1h_tokens for call in calls)
+            uncached_eff = sum(call.uncached_tokens for call in calls)
+        else:
+            uncached_eff = uncached_tokens
+        # Removed tokens are valued at the tier of the largest call that
+        # carried them and Headroom's local count, as the savings tracker
+        # does, so the session summary and telemetry price them alike.
+        savings_long_context = (
+            max(max(call.billed_forwarded for call in calls), local_tokens) > threshold
+        )
+        # Compression that kept the first BILLED prompt under the threshold:
+        # the removed tokens would have billed at the long card, and so would
         # everything forwarded (see `_tier_crossing_by_model`). Decided on the
         # billed count, because the provider's tier is what the premium is
         # avoided against; a local count over the cutoff must not rule it out.
-        crossed = not long_context and billed_forwarded + tokens_saved > threshold
+        first = calls[0]
+        crossed = (
+            first.billed_forwarded <= threshold
+            and first.billed_forwarded + tokens_saved > threshold
+        )
         if crossed:
-            w1h = min(write_1h_eff, write_eff)
-            row = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)
-            if billed_prompt > 0:
-                row[0] += max(0, cache_read_tokens)
-                row[1] += write_eff - w1h
+            w1h = min(first.cache_write_1h_tokens, first.cache_write_tokens)
+            row = [0.0] * 5
+            if (
+                first.cache_read_tokens + first.cache_write_tokens + max(0, first.uncached_tokens)
+                > 0
+            ):
+                row[0] += max(0, first.cache_read_tokens)
+                row[1] += first.cache_write_tokens - w1h
                 row[2] += w1h
-                row[3] += max(0, uncached_tokens)
+                row[3] += max(0, first.uncached_tokens)
             else:
-                row[3] += max(0, tokens_sent)
-            row[4] += max(0, output_tokens)
+                row[3] += max(0, first.input_tokens)
+            row[4] += max(0, first.output_tokens)
+            if key == OTHER_MODEL and model != OTHER_MODEL:
+                # Price now under the original model: a row stored under
+                # "other" would be re-priced at that label's rates in stats().
+                self._folded_cache_aware_savings_usd += self._crossing_premium_usd(model, row)
+            else:
+                stored = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)
+                for index, value in enumerate(row):
+                    stored[index] += value
         replayed_saved = min(max(0, replayed_saved), max(0, tokens_saved))
         fresh_saved = tokens_saved - replayed_saved
         if fresh_saved > 0:
@@ -1250,7 +1360,7 @@ class CostTracker:
                 cache_write_tokens=write_eff,
                 cache_write_5m_tokens=write_5m_eff,
                 cache_write_1h_tokens=write_1h_eff,
-                uncached_tokens=uncached_tokens,
+                uncached_tokens=uncached_eff,
                 region="live_zone",
             )
             wkey = (key, savings_long_context or crossed)
@@ -1264,7 +1374,7 @@ class CostTracker:
                 cache_write_tokens=write_eff,
                 cache_write_5m_tokens=write_5m_eff,
                 cache_write_1h_tokens=write_1h_eff,
-                uncached_tokens=uncached_tokens,
+                uncached_tokens=uncached_eff,
                 region="history",
             )
             rkey = (key, savings_long_context or crossed)
@@ -1288,16 +1398,23 @@ class CostTracker:
             )
             from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
 
+            mix_call = calls[0] if len(calls) > 1 else None
             priced = price_deferred_tool_savings(
                 tool_schema_saved,
                 model=model,
                 mix=CacheMix.from_usage(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    cache_write_5m_tokens=cache_write_5m_tokens,
-                    cache_write_1h_tokens=cache_write_1h_tokens,
-                    uncached_input_tokens=uncached_tokens,
-                    cache_inferred=cache_inferred,
+                    cache_read_tokens=mix_call.cache_read_tokens if mix_call else cache_read_tokens,
+                    cache_write_tokens=mix_call.cache_write_tokens
+                    if mix_call
+                    else cache_write_tokens,
+                    cache_write_5m_tokens=mix_call.cache_write_5m_tokens
+                    if mix_call
+                    else cache_write_5m_tokens,
+                    cache_write_1h_tokens=mix_call.cache_write_1h_tokens
+                    if mix_call
+                    else cache_write_1h_tokens,
+                    uncached_input_tokens=mix_call.uncached_tokens if mix_call else uncached_tokens,
+                    cache_inferred=cache_inferred and mix_call is None,
                 ),
                 provider=provider,
                 fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
@@ -1314,10 +1431,25 @@ class CostTracker:
                 self._provider_tokens_sent_by_model.get(key, 0) + tokens_sent
             )
             self._provider_requests_by_model[key] = self._provider_requests_by_model.get(key, 0) + 1
-        okey = (key, long_context)
-        self._output_tokens_by_tier[okey] = self._output_tokens_by_tier.get(okey, 0) + max(
-            0, output_tokens
-        )
+        for call in calls:
+            okey = (key, call.billed_forwarded > threshold)
+            self._output_tokens_by_tier[okey] = self._output_tokens_by_tier.get(okey, 0) + max(
+                0, call.output_tokens
+            )
+            spend_bucket = self._api_tokens_by_tier.setdefault(okey, [0] * 6)
+            spend_bucket[0] += max(0, call.cache_read_tokens)
+            spend_bucket[1] += call.cache_write_tokens
+            spend_bucket[2] += call.cache_write_5m_tokens
+            spend_bucket[3] += call.cache_write_1h_tokens
+            sent = call.input_tokens if len(calls) > 1 else tokens_sent
+            uncached = max(0, call.uncached_tokens) if len(calls) > 1 else uncached_eff
+            # A call with no cache breakdown still billed its sent tokens;
+            # book them as uncached now rather than dropping them when a
+            # segmented call shares the tier bucket.
+            if not (max(0, call.cache_read_tokens) + call.cache_write_tokens + uncached):
+                uncached = max(0, sent)
+            spend_bucket[4] += uncached
+            spend_bucket[5] += sent
         self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
         self._api_cache_read_by_model[key] = (
             self._api_cache_read_by_model.get(key, 0) + cache_read_tokens
@@ -1329,22 +1461,32 @@ class CostTracker:
         self._api_cache_write_1h_by_model[key] = (
             self._api_cache_write_1h_by_model.get(key, 0) + write_1h_eff
         )
-        self._api_uncached_by_model[key] = self._api_uncached_by_model.get(key, 0) + uncached_tokens
+        self._api_uncached_by_model[key] = self._api_uncached_by_model.get(key, 0) + uncached_eff
         if key == OTHER_MODEL and model != OTHER_MODEL:
-            self._book_folded_usd(
-                model,
-                long_context=long_context,
-                savings_long_context=savings_long_context or crossed,
-                tokens_saved=fresh_saved,
-                replayed_saved=replayed_saved,
-                tokens_sent=tokens_sent,
-                cache_read=cache_read_tokens,
-                write=write_eff,
-                write_5m=write_5m_eff,
-                write_1h=write_1h_eff,
-                uncached=uncached_tokens,
-                output=output_tokens,
-            )
+            for index, call in enumerate(calls):
+                self._book_folded_usd(
+                    model,
+                    long_context=call.billed_forwarded > threshold,
+                    savings_long_context=savings_long_context or crossed,
+                    tokens_saved=fresh_saved if index == 0 else 0,
+                    replayed_saved=replayed_saved if index == 0 else 0,
+                    tokens_sent=call.input_tokens if len(calls) > 1 else tokens_sent,
+                    cache_read=call.cache_read_tokens,
+                    write=call.cache_write_tokens,
+                    write_5m=call.cache_write_5m_tokens,
+                    write_1h=call.cache_write_1h_tokens,
+                    uncached=call.uncached_tokens,
+                    output=call.output_tokens,
+                    savings_mix=(
+                        cache_read_tokens,
+                        write_eff,
+                        write_5m_eff,
+                        write_1h_eff,
+                        uncached_eff,
+                    )
+                    if index == 0
+                    else None,
+                )
 
         # Populate _costs so check_budget() has real data to enforce against.
         # When the call site had no API usage breakdown (all cache/uncached
@@ -1373,22 +1515,38 @@ class CostTracker:
         # ``uncached_tokens``. Adding it to the total would double-count the
         # prompt, and charging it at the write premium would invent a cost OpenAI
         # does not have — so it is excluded from both.
-        effective_cache_write = write_eff
-        basis = COST_BASIS_MEASURED
-        input_tokens = uncached_tokens + cache_read_tokens + effective_cache_write
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
-            input_tokens = tokens_sent
-            basis = COST_BASIS_ESTIMATED
-            _warn_estimated_basis_once(key)
-        cost = self.estimate_cost(
-            model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=effective_cache_write,
-        )
-        if cost is not None:
-            entry = CostEntry(datetime.now(), cost, basis)
+        cost = estimated_cost = 0.0
+        multi_call = len(calls) > 1
+        for index, call in enumerate(calls):
+            estimated = (
+                billed_calls[index].input_estimated
+                if multi_call
+                else input_estimated
+                or not (uncached_tokens or cache_read_tokens or cache_write_tokens)
+            )
+            call_cost = self.estimate_cost(
+                model=model,
+                input_tokens=(
+                    call.billed_forwarded
+                    if multi_call
+                    else tokens_sent
+                    if estimated
+                    else billed_prompt
+                ),
+                output_tokens=call.output_tokens,
+                cache_read_tokens=call.cache_read_tokens,
+                cache_write_tokens=call.cache_write_tokens,
+                cache_write_1h_tokens=call.cache_write_1h_tokens,
+            )
+            if call_cost is not None:
+                cost += call_cost
+                if estimated:
+                    estimated_cost += call_cost
+        if cost:
+            if estimated_cost:
+                _warn_estimated_basis_once(key)
+            basis = COST_BASIS_ESTIMATED if estimated_cost == cost else COST_BASIS_MEASURED
+            entry = CostEntry(datetime.now(), cost, basis, estimated_cost)
             self._costs.append(entry)
             self._record_budget_cost(entry)
             self._prune_old_costs()
@@ -1405,11 +1563,9 @@ class CostTracker:
         return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     def _subtract_budget_cost(self, entry: CostEntry) -> None:
-        if entry.basis == COST_BASIS_ESTIMATED:
-            self._budget_estimated_usd -= entry.cost_usd
-            self._budget_estimated_records -= 1
-        else:
-            self._budget_measured_usd -= entry.cost_usd
+        self._budget_estimated_usd -= entry.estimated_cost
+        self._budget_measured_usd -= entry.cost_usd - entry.estimated_cost
+        self._budget_estimated_records -= int(entry.estimated_cost > 0)
 
     def _refresh_budget_window(self, now: datetime | None = None) -> None:
         """Evict expired current-period entries, each exactly once."""
@@ -1427,11 +1583,9 @@ class CostTracker:
         """Add one entry to the current-period aggregate in amortized O(1)."""
         self._refresh_budget_window(entry.timestamp)
         self._budget_costs.append(entry)
-        if entry.basis == COST_BASIS_ESTIMATED:
-            self._budget_estimated_usd += entry.cost_usd
-            self._budget_estimated_records += 1
-        else:
-            self._budget_measured_usd += entry.cost_usd
+        self._budget_estimated_usd += entry.estimated_cost
+        self._budget_measured_usd += entry.cost_usd - entry.estimated_cost
+        self._budget_estimated_records += int(entry.estimated_cost > 0)
 
     def get_period_cost(self, basis: str | None = None) -> float:
         """Get cost for current budget period.
@@ -1570,24 +1724,20 @@ class CostTracker:
             _warn_pricing_once("output_price", "Failed to get output price", model, e)
             return None
 
-    def _write_cost_usd(self, model: str, w5m_price: float, w1h_price: float) -> float:
-        """Dollar cost of ``model``'s cache writes, split by the TTL they used.
-
-        The 1h count is what the provider reported explicitly; everything else
-        in the write total is 5m, which is the TTL a request gets when it does
-        not ask for the extended one. Clamped so a 1h count exceeding the total
-        (a malformed or partial usage frame) cannot manufacture negative 5m
-        tokens and refund money.
-
-        Previously all writes were charged the 5m rate, which under-bills a 1h
-        write by 60% of its premium — and, because this is the denominator the
-        savings percentages are taken against, quietly flattered every ratio on
-        a session using the extended TTL.
-        """
-        total = max(0, self._api_cache_write_by_model.get(model, 0))
-        w1h = min(max(0, self._api_cache_write_1h_by_model.get(model, 0)), total)
-        w5m = total - w1h
-        return w5m * w5m_price + w1h * w1h_price
+    def _crossing_premium_usd(self, model: str, crossing: list[float]) -> float:
+        long_prices = self._get_cache_prices(model, long_context=True)
+        base_prices = self._get_cache_prices(model)
+        if not long_prices or not base_prices:
+            return 0.0
+        premium = sum(
+            tokens * max(0.0, hi - lo)
+            for tokens, hi, lo in zip(crossing[:4], long_prices, base_prices, strict=True)
+        )
+        long_out = self._get_output_price(model, long_context=True)
+        base_out = self._get_output_price(model)
+        if long_out and base_out:
+            premium += crossing[4] * max(0.0, long_out - base_out)
+        return premium
 
     def _book_folded_usd(
         self,
@@ -1604,6 +1754,7 @@ class CostTracker:
         output: int,
         replayed_saved: int = 0,
         savings_long_context: bool = False,
+        savings_mix: tuple[int, int, int, int, int] | None = None,
     ) -> None:
         """Price one request whose label was folded, with the read-time formulas.
 
@@ -1611,7 +1762,7 @@ class CostTracker:
         ``savings_long_context`` is the tier its uncompressed prompt would have
         been billed in, which is the one the removed tokens are valued at.
         """
-        prices = self._get_cache_prices(model)
+        prices = self._get_cache_prices(model, long_context=long_context)
         if prices:
             cr_price, w5_price, w1h_price, uncached_price = prices
             if cache_read + write + uncached > 0:
@@ -1624,34 +1775,45 @@ class CostTracker:
                 )
             else:
                 self._folded_input_usd += tokens_sent * uncached_price
-            self._folded_savings_usd += (tokens_saved + replayed_saved) * uncached_price
+            # Flat-list savings keep the base rate, as retained labels do.
+            base_prices = self._get_cache_prices(model) if long_context else prices
+            self._folded_savings_usd += (tokens_saved + replayed_saved) * (
+                base_prices[3] if base_prices else uncached_price
+            )
         out_price = self._get_output_price(model, long_context=long_context)
         if out_price:
             self._folded_output_usd += max(0, output) * out_price
         # Cache-aware compression savings: same buckets and same price lookups
         # as the record-time maps and stats() use. Tool-schema savings are
         # priced per request in record_tokens, folded or not.
+        mix_read, mix_write, mix_w5, mix_w1, mix_uncached = savings_mix or (
+            cache_read,
+            write,
+            write_5m,
+            write_1h,
+            uncached,
+        )
         if tokens_saved > 0:
             _r, c5, c1, cl = _bucket_by_cache_mix(
                 tokens_saved,
                 cache_read_tokens=0,
-                cache_write_tokens=write,
-                cache_write_5m_tokens=write_5m,
-                cache_write_1h_tokens=write_1h,
-                uncached_tokens=uncached,
+                cache_write_tokens=mix_write,
+                cache_write_5m_tokens=mix_w5,
+                cache_write_1h_tokens=mix_w1,
+                uncached_tokens=mix_uncached,
                 region="live_zone",
             )
             ca = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
             if ca:
                 self._folded_cache_aware_savings_usd += c5 * ca[1] + c1 * ca[2] + cl * ca[3]
-        if replayed_saved > 0 and cache_read + write + uncached > 0:
+        if replayed_saved > 0 and mix_read + mix_write + mix_uncached > 0:
             rd, r5, r1, rl = _bucket_by_cache_mix(
                 replayed_saved,
-                cache_read_tokens=cache_read,
-                cache_write_tokens=write,
-                cache_write_5m_tokens=write_5m,
-                cache_write_1h_tokens=write_1h,
-                uncached_tokens=uncached,
+                cache_read_tokens=mix_read,
+                cache_write_tokens=mix_write,
+                cache_write_5m_tokens=mix_w5,
+                cache_write_1h_tokens=mix_w1,
+                uncached_tokens=mix_uncached,
                 region="history",
             )
             rp = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
@@ -1699,6 +1861,35 @@ class CostTracker:
             return None
         return (rates.read, rates.write_5m, rates.write_1h, rates.uncached)
 
+    def _input_cost_usd(self, model: str) -> tuple[float, int]:
+        """Input spend and billed tokens for ``model``, priced per tier."""
+        cost = 0.0
+        billed = 0
+        for long_context in (False, True):
+            bucket = self._api_tokens_by_tier.get((model, long_context))
+            if not bucket:
+                continue
+            read, write, _w5, w1h, uncached, sent = bucket
+            prices = self._get_cache_prices(model, long_context=long_context)
+            if not prices:
+                continue
+            read_price, w5_price, w1h_price, uncached_price = prices
+            if read + write + uncached > 0:
+                # Everything not reported as 1h is a 5m write; clamped so a
+                # malformed split cannot manufacture negative 5m tokens.
+                w1h = min(max(0, w1h), max(0, write))
+                cost += (
+                    read * read_price
+                    + (write - w1h) * w5_price
+                    + w1h * w1h_price
+                    + uncached * uncached_price
+                )
+                billed += read + write + uncached
+            else:
+                cost += sent * uncached_price
+                billed += sent
+        return cost, billed
+
     def totals(self) -> tuple[int, float]:
         """Return just ``(total_input_tokens, total_input_cost_usd)``.
 
@@ -1717,23 +1908,8 @@ class CostTracker:
         total_input_tokens = 0
         cost_with_headroom = 0.0
         for model in self._tokens_saved_by_model:
-            sent = self._tokens_sent_by_model.get(model, 0)
-            cr = self._api_cache_read_by_model.get(model, 0)
-            cw = self._api_cache_write_by_model.get(model, 0)
-            uncached = self._api_uncached_by_model.get(model, 0)
-            total_input_tokens += sent
-
-            prices = self._get_cache_prices(model)
-            if prices:
-                cr_price, cw5_price, cw1h_price, uncached_price = prices
-                if cr + cw + uncached > 0:
-                    cost_with_headroom += (
-                        cr * cr_price
-                        + self._write_cost_usd(model, cw5_price, cw1h_price)
-                        + uncached * uncached_price
-                    )
-                else:
-                    cost_with_headroom += sent * uncached_price
+            total_input_tokens += self._tokens_sent_by_model.get(model, 0)
+            cost_with_headroom += self._input_cost_usd(model)[0]
         return total_input_tokens, round(cost_with_headroom + self._folded_input_usd, 4)
 
     def stats(self) -> dict:
@@ -1785,31 +1961,10 @@ class CostTracker:
         for model in self._tokens_saved_by_model:
             if model.startswith("passthrough:"):
                 continue
-            saved = self._tokens_saved_by_model[model]
-            sent = self._tokens_sent_by_model.get(model, 0)
-            cr = self._api_cache_read_by_model.get(model, 0)
-            cw = self._api_cache_write_by_model.get(model, 0)
-            uncached = self._api_uncached_by_model.get(model, 0)
-            total_input_tokens += sent
-
-            prices = self._get_cache_prices(model)
-            if prices:
-                cr_price, cw5_price, cw1h_price, uncached_price = prices
-                if cr + cw + uncached > 0:
-                    # Use API's real cache breakdown with LiteLLM pricing,
-                    # writes split by the TTL they were actually written at.
-                    model_cost = (
-                        cr * cr_price
-                        + self._write_cost_usd(model, cw5_price, cw1h_price)
-                        + uncached * uncached_price
-                    )
-                    billed_tokens = cr + cw + uncached
-                else:
-                    # No cache data from API — fall back to list price
-                    model_cost = sent * uncached_price
-                    billed_tokens = sent
-                cost_with_headroom += model_cost
-                total_billed_input_tokens += billed_tokens
+            total_input_tokens += self._tokens_sent_by_model.get(model, 0)
+            model_cost, billed_tokens = self._input_cost_usd(model)
+            cost_with_headroom += model_cost
+            total_billed_input_tokens += billed_tokens
 
         cost_with_headroom += self._folded_input_usd
         # Compression savings: price saved tokens at the model's list input price.
@@ -1867,19 +2022,7 @@ class CostTracker:
         # The long card's premium that tier-crossing requests' forwarded
         # tokens avoided (see `_tier_crossing_by_model`).
         for model, crossing in self._tier_crossing_by_model.items():
-            long_prices = self._get_cache_prices(model, long_context=True)
-            base_prices = self._get_cache_prices(model)
-            if not long_prices or not base_prices:
-                continue
-            premium = sum(
-                tokens * max(0.0, hi - lo)
-                for tokens, hi, lo in zip(crossing[:4], long_prices, base_prices, strict=True)
-            )
-            long_out = self._get_output_price(model, long_context=True)
-            base_out = self._get_output_price(model)
-            if long_out and base_out:
-                premium += crossing[4] * max(0.0, long_out - base_out)
-            cache_aware_savings_usd += premium
+            cache_aware_savings_usd += self._crossing_premium_usd(model, crossing)
 
         # Tool-schema deferral, priced CACHE-AWARE rather than flat at list:
         # had the schemas shipped they would have been part of the same prefix

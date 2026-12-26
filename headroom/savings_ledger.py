@@ -225,6 +225,7 @@ def _price_event(
         from headroom.pricing.counterfactual import (
             CacheMix,
             Region,
+            long_context_premium_avoided_usd,
             long_context_threshold,
             price_deferred_tool_savings,
             price_savings,
@@ -234,14 +235,19 @@ def _price_event(
         return None
 
     cache = event.get("cache") or {}
-    mix = CacheMix.from_usage(
-        cache_read_tokens=cache.get("cr", 0),
-        cache_write_tokens=cache.get("cw", 0),
-        cache_write_5m_tokens=cache.get("cw5", 0),
-        cache_write_1h_tokens=cache.get("cw1h", 0),
-        uncached_input_tokens=cache.get("un", 0),
-        cache_inferred=cache.get("inf", False),
-    )
+
+    def cache_mix(counts: dict[str, Any]) -> CacheMix:
+        return CacheMix.from_usage(
+            cache_read_tokens=counts.get("cr", 0),
+            cache_write_tokens=counts.get("cw", 0),
+            cache_write_5m_tokens=counts.get("cw5", 0),
+            cache_write_1h_tokens=counts.get("cw1h", 0),
+            uncached_input_tokens=counts.get("un", 0),
+            cache_inferred=counts.get("inf", False),
+        )
+
+    mix = cache_mix(cache)
+    first_mix = cache_mix(cache["fm"]) if "fm" in cache else mix
     saved = _nonneg_int(event.get("saved"))
     # Only the tool-schema half is stored; compression is the remainder. An
     # event with no split at all is entirely message compression, which is what
@@ -263,10 +269,24 @@ def _price_event(
         # have been billed in: compression that kept a request under the
         # model's long-context threshold saved them at the long rates.
         threshold = long_context_threshold(model)
-        billed_long = mix.is_long_context(threshold=threshold)
-        would_be_long = billed_long or (
-            mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
+        largest_call = _nonneg_int(cache.get("mc"))
+        local_tokens = _nonneg_int(event.get("after"))
+        first_call = (
+            _nonneg_int(cache["fc"])
+            if "fc" in cache
+            else (mix.billed if mix.has_signal() else local_tokens)
         )
+        billed_long = max(largest_call, first_call, local_tokens) > threshold
+        crossed = first_call <= threshold < first_call + compression + replayed
+        would_be_long = billed_long or crossed
+        if crossed and ("fc" not in cache or "fm" in cache):
+            total += long_context_premium_avoided_usd(
+                model,
+                first_mix,
+                local_tokens=local_tokens,
+                output_tokens=_nonneg_int(cache.get("fo")),
+                provider=provider,
+            )
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
         for tokens, region, earns in (
@@ -277,11 +297,10 @@ def _price_event(
             if tokens <= 0:
                 continue
             if region is Region.PREFIX:
-                # The tier rule shared with the session summary and telemetry.
                 priced = price_deferred_tool_savings(
                     tokens,
                     model=model,
-                    mix=mix,
+                    mix=first_mix if "fm" in cache or "lm" not in cache else cache_mix(cache["lm"]),
                     provider=provider,
                     fallback_rate_per_token=fallback_rate,
                 )
@@ -340,6 +359,10 @@ def record_savings_event(
     provider: Any = None,
     new_input_tokens: int | None = None,
     deferred_tokens: int = 0,
+    largest_call_tokens: Any = 0,
+    first_call_tokens: Any = 0,
+    first_call_mix: dict[str, Any] | None = None,
+    first_call_output_tokens: int = 0,
 ) -> bool:
     """Append one savings event to the durable ledger. Never raises.
 
@@ -438,16 +461,23 @@ def record_savings_event(
         "cw": _nonneg_int(cache_write_tokens),
         "un": _nonneg_int(uncached_input_tokens),
     }
-    if any(mix.values()):
+    if any(mix.values()) or provider or largest_call_tokens or first_call_output_tokens:
         # `cw` is the write TOTAL and is redundant whenever the TTL buckets
         # already account for it, which is the common Anthropic case. It is kept
         # only when a provider reported a total it did not break down.
         if mix["cw"] <= mix["cw5"] + mix["cw1h"]:
             mix.pop("cw")
-        mix = {k: v for k, v in mix.items() if v}
+        stored_mix: dict[str, Any] = {k: v for k, v in mix.items() if v}
         if cache_inferred:
-            mix["inf"] = True
-        event["cache"] = mix
+            stored_mix["inf"] = True
+        if _nonneg_int(largest_call_tokens) or first_call_mix is not None:
+            stored_mix["mc"] = _nonneg_int(largest_call_tokens)
+            stored_mix["fc"] = _nonneg_int(first_call_tokens)
+            if first_call_mix is not None:
+                stored_mix["fm"] = {k: v for k, v in first_call_mix.items() if v}
+        if first_call_output_tokens:
+            stored_mix["fo"] = _nonneg_int(first_call_output_tokens)
+        event["cache"] = stored_mix
         if provider:
             event["provider"] = str(provider)[:64]
         priced = _price_event(event, fallback_rate=fallback_rate)

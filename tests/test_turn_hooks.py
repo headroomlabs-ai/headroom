@@ -250,6 +250,25 @@ async def test_hook_without_on_response_is_skipped():
     assert out is resp
 
 
+@pytest.mark.asyncio
+async def test_failed_response_hook_rolls_back_in_place_changes():
+    class Failing:
+        async def on_response(self, ctx, response, call_model):
+            ctx.messages[0]["content"] = "changed"
+            ctx.tools[0]["name"] = "changed"
+            response["output"].append("changed")
+            raise RuntimeError("continuation failed")
+
+    register_turn_hook(Failing())
+    messages, tools = [{"content": "original"}], [{"name": "original"}]
+    ctx = _ctx(messages=messages, tools=tools)
+    response = {"output": ["original"]}
+    assert await run_response_hooks(ctx, response, _noop_call_model) is response
+    assert response == {"output": ["original"]}
+    assert ctx.messages is messages and messages == [{"content": "original"}]
+    assert ctx.tools is tools and tools == [{"name": "original"}]
+
+
 def test_reuse_measurement_only_across_successful_hooks():
     from types import SimpleNamespace
 

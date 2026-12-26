@@ -916,6 +916,8 @@ class PrometheusMetrics:
         # when it is Headroom's local estimate. None (callers predating the
         # split) records nothing in either bucket.
         input_provider_reported: bool | None = None,
+        billed_calls: tuple = (),
+        failed: bool = False,
     ):
         """Record metrics for a request.
 
@@ -932,7 +934,32 @@ class PrometheusMetrics:
         ledger_input_tokens = input_tokens if local_input_tokens is None else local_input_tokens
         # An inferred write is the uncached slice under another name (see
         # ``cache_inferred``), so it adds neither new input nor a billed write.
-        billed_write_tokens = 0 if cache_inferred else cache_write_tokens
+        billed_write_tokens = (
+            sum(
+                0 if getattr(call, "cache_write_inferred", False) else int(call.cache_write_tokens)
+                for call in billed_calls
+            )
+            if len(billed_calls) > 1
+            else 0
+            if cache_inferred
+            else cache_write_tokens
+        )
+        if len(billed_calls) > 1:
+            # Per call, so one call's cache buckets cannot cancel another
+            # call's uncached input in the aggregate subtraction.
+            uncached_input_tokens = sum(
+                max(
+                    int(call.billed_tokens)
+                    - int(call.cache_read_tokens)
+                    - (
+                        0
+                        if getattr(call, "cache_write_inferred", False)
+                        else int(call.cache_write_tokens)
+                    ),
+                    0,
+                )
+                for call in billed_calls
+            )
         new_input_tokens = int(uncached_input_tokens) + int(billed_write_tokens)
         # Post-guard invariant (all providers): Headroom never forwards a request
         # larger than the original — handlers revert any inflation before sending
@@ -970,9 +997,22 @@ class PrometheusMetrics:
             # Locally-counted forwarded tokens, used only to decide the
             # above-200k price tier when the provider reported no breakdown.
             local_input_tokens=ledger_input_tokens,
+            billed_input_tokens=input_tokens if input_provider_reported else 0,
             provider=provider,
+            billed_calls=billed_calls,
         )
         async with self._lock:
+            self.tokens_input_total += input_tokens
+            if input_provider_reported is True:
+                self.tokens_input_provider_reported_total += input_tokens
+                self.requests_input_provider_reported += 1
+            elif input_provider_reported is False and input_tokens > 0:
+                self.tokens_input_estimated_total += input_tokens
+                self.requests_input_estimated += 1
+            self.tokens_output_total += output_tokens
+            if failed:
+                return
+
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -1005,14 +1045,6 @@ class PrometheusMetrics:
             if cached:
                 self.requests_cached += 1
 
-            self.tokens_input_total += input_tokens
-            if input_provider_reported is True:
-                self.tokens_input_provider_reported_total += input_tokens
-                self.requests_input_provider_reported += 1
-            elif input_provider_reported is False and input_tokens > 0:
-                self.tokens_input_estimated_total += input_tokens
-                self.requests_input_estimated += 1
-            self.tokens_output_total += output_tokens
             self.tokens_saved_total += tokens_saved
             self.tool_search_saved_total += max(0, int(tool_search_saved))
             for item in savings_attribution or ():
@@ -1151,8 +1183,29 @@ class PrometheusMetrics:
             if len(self.savings_history) > 500:
                 self.savings_history = self.savings_history[-500:]
 
+            if len(billed_calls) > 1:
+                # Aggregates handed to the durable trackers count reported
+                # writes only; an inferred slice is already uncached input.
+                cache_write_tokens = billed_write_tokens
+                cache_write_5m_tokens = sum(
+                    0
+                    if getattr(call, "cache_write_inferred", False)
+                    else int(call.cache_write_5m_tokens)
+                    for call in billed_calls
+                )
+                cache_write_1h_tokens = sum(
+                    0
+                    if getattr(call, "cache_write_inferred", False)
+                    else int(call.cache_write_1h_tokens)
+                    for call in billed_calls
+                )
+                cache_inferred = False
             self.savings_tracker.record_lifetime_request(
                 persist=False,
+                compression_savings_usd=savings_usd["compression"],
+                compression_savings_list_usd=savings_usd["compression_list"],
+                savings_basis=savings_usd["basis"],
+                cache_savings_usd=savings_usd["provider_cache"],
                 provider=provider,
                 stack=None,
                 record_stack=False,
@@ -1168,6 +1221,8 @@ class PrometheusMetrics:
                 cache_write_1h_tokens=cache_write_1h_tokens,
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
+                billed_calls=billed_calls,
+                local_input_tokens=ledger_input_tokens,
                 waste_signals=waste_signals,
             )
             total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
@@ -1188,6 +1243,7 @@ class PrometheusMetrics:
                 project=project,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
                 total_input_tokens=total_input_tokens,
@@ -1196,6 +1252,13 @@ class PrometheusMetrics:
                 output_tokens_saved_high=output_tokens_saved_high,
                 output_tokens=output_tokens,
                 estimated_savings_usd=savings_usd,
+                billed_calls=billed_calls,
+                billed_input_tokens=(
+                    input_tokens
+                    if input_provider_reported
+                    else cache_read_tokens + billed_write_tokens + uncached_input_tokens
+                    or ledger_input_tokens
+                ),
             )
 
         # Also append to the durable, multi-process savings ledger so
@@ -1269,11 +1332,31 @@ class PrometheusMetrics:
                 # report nothing leave these zero and the event prices at list,
                 # labelled `no-mix`.
                 cache_read_tokens=cache_read_tokens,
-                cache_write_5m_tokens=cache_write_5m_tokens,
-                cache_write_1h_tokens=cache_write_1h_tokens,
-                cache_write_tokens=cache_write_tokens,
+                cache_write_5m_tokens=(
+                    sum(
+                        0
+                        if getattr(call, "cache_write_inferred", False)
+                        else int(call.cache_write_5m_tokens)
+                        for call in billed_calls
+                    )
+                    if len(billed_calls) > 1
+                    else cache_write_5m_tokens
+                ),
+                cache_write_1h_tokens=(
+                    sum(
+                        0
+                        if getattr(call, "cache_write_inferred", False)
+                        else int(call.cache_write_1h_tokens)
+                        for call in billed_calls
+                    )
+                    if len(billed_calls) > 1
+                    else cache_write_1h_tokens
+                ),
+                cache_write_tokens=(
+                    billed_write_tokens if len(billed_calls) > 1 else cache_write_tokens
+                ),
                 uncached_input_tokens=uncached_input_tokens,
-                cache_inferred=cache_inferred,
+                cache_inferred=False if len(billed_calls) > 1 else cache_inferred,
                 provider=provider,
                 # Provider-billed new input (the /stats new_input denominator)
                 # and the deferral share of `saved`, so `headroom savings` can
@@ -1282,6 +1365,42 @@ class PrometheusMetrics:
                 # the ledger never divides savings by themselves.
                 new_input_tokens=new_input_tokens if has_new_input else None,
                 deferred_tokens=deferral_saved,
+                largest_call_tokens=(
+                    max(int(call.billed_tokens) for call in billed_calls)
+                    if len(billed_calls) > 1
+                    else 0
+                ),
+                first_call_tokens=(
+                    int(billed_calls[0].billed_tokens) if len(billed_calls) > 1 else 0
+                ),
+                first_call_output_tokens=(
+                    int(billed_calls[0].output_tokens) if len(billed_calls) > 1 else output_tokens
+                ),
+                first_call_mix=(
+                    {
+                        "cr": int(_first.cache_read_tokens),
+                        "cw5": int(_first.cache_write_5m_tokens),
+                        "cw1h": int(_first.cache_write_1h_tokens),
+                        "cw": (
+                            0
+                            if getattr(_first, "cache_write_inferred", False)
+                            else int(_first.cache_write_tokens)
+                        ),
+                        "un": max(
+                            int(_first.input_tokens)
+                            - int(_first.cache_read_tokens)
+                            - (
+                                0
+                                if getattr(_first, "cache_write_inferred", False)
+                                else int(_first.cache_write_tokens)
+                            ),
+                            0,
+                        ),
+                        "inf": bool(getattr(_first, "cache_write_inferred", False)),
+                    }
+                    if len(billed_calls) > 1 and (_first := billed_calls[0])
+                    else None
+                ),
             )
 
         otel_metrics = self._get_otel_metrics()
