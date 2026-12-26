@@ -1224,7 +1224,6 @@ class HeadroomMCPServer:
         content = safe_decode_for_logging(raw)
 
         content_hash = hashlib.sha256(content.encode()).hexdigest()[:24]
-        line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
         str_path = str(path)
 
         # Check cache (unless fresh=true)
@@ -1261,6 +1260,13 @@ class HeadroomMCPServer:
                 del self._file_cache[str_path]
             # File changed — fall through to fresh read
 
+        # Normalize newlines for display only. A final terminator ends the last
+        # line, while an empty line before it still gets a number.
+        lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if not lines[-1]:
+            lines.pop()
+        line_count = len(lines)
+
         # Fresh read: store in CCR and cache the hash
         store = self._get_local_store()
         token_estimate = self._estimate_tokens(content)
@@ -1281,10 +1287,7 @@ class HeadroomMCPServer:
             self._file_cache[str_path] = (content_hash, ccr_hash, line_count, token_estimate)
 
         # Return full content with line numbers (like Claude Code's Read tool)
-        numbered_lines = []
-        for i, line in enumerate(content.split("\n"), 1):
-            numbered_lines.append(f"{i:>6}\t{line}")
-        numbered_content = "\n".join(numbered_lines)
+        numbered_content = "\n".join(f"{i:>6}\t{line}" for i, line in enumerate(lines, 1))
 
         return [
             TextContent(
