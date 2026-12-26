@@ -61,6 +61,8 @@ _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
 _WINDOWS_FIELD_PATH = re.compile(
     r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
 )
+_STRING_PREFIXES = {"b", "f", "r", "t", "u", "br", "fr", "tr", "rb", "rf", "rt"}
+_TRAILING_WORD = re.compile(r"\w*\Z")
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
@@ -148,6 +150,14 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
+def _opens_quote(value: str, index: int) -> bool:
+    # A quote inside or after a word is an apostrophe or a unit (O'Brien, 6'2"),
+    # unless the word is the prefix of a complete string literal (r"]").
+    match = _TRAILING_WORD.search(value[:index])
+    prefix = match.group().lower() if match else ""
+    return not prefix or (prefix in _STRING_PREFIXES and value[index] in value[index + 1 :])
+
+
 def _close_field_group(
     closers: list[tuple[str, bool]], end: str, *, attached: bool = False
 ) -> bool:
@@ -220,7 +230,8 @@ def _add_kompress_must_keep_words(
                 if char == quote:
                     quote = ""
             elif char in "\"'":
-                quote = char
+                if _opens_quote(value, index):
+                    quote = char
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
             elif char in "])":
