@@ -61,6 +61,7 @@ from headroom.pipeline import PipelineStage, summarize_routing_markers
 from headroom.proxy import public_errors
 from headroom.proxy.anthropic_wire import (
     build_anthropic_upstream_url,
+    build_continuation_body,
     fold_anthropic_stream,
     is_safeguard_capable_request,
     preserve_opaque_response_fields,
@@ -5599,16 +5600,18 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] CCR: Detected retrieval tool call, handling..."
                             )
 
+                            latest_reply = resp_json
+
                             # Create API call function for continuation
                             # Use a fresh client to avoid potential decompression state issues
                             async def api_call_fn(
                                 msgs: list[dict], tls: list[dict] | None
                             ) -> dict[str, Any]:
-                                continuation_body = {
-                                    **body,
-                                    "messages": msgs,
-                                }
-                                if tls is not None:
+                                nonlocal latest_reply
+                                continuation_body = build_continuation_body(
+                                    body, msgs, latest_reply
+                                )
+                                if tls:
                                     continuation_body["tools"] = tls
 
                                 # Use clean headers for continuation
@@ -5702,6 +5705,7 @@ class AnthropicHandlerMixin:
                                         )
                                     result: dict[str, Any] = cont_response.json()
                                     logger.info(f"[{request_id}] CCR: Parsed JSON successfully")
+                                    latest_reply = result
                                     return result
                                 except Exception as e:
                                     # Status and the upstream request id only:
@@ -5909,7 +5913,9 @@ class AnthropicHandlerMixin:
                                     ]
 
                                     # Make continuation API call
-                                    continuation_body = {**body, "messages": continuation_messages}
+                                    continuation_body = build_continuation_body(
+                                        body, continuation_messages, resp_json
+                                    )
                                     if tools:
                                         continuation_body["tools"] = tools
 
@@ -5998,10 +6004,15 @@ class AnthropicHandlerMixin:
 
                             _hook_usage.record(resp_json)
 
+                            latest_reply = resp_json
+
                             async def _turn_hook_call_model(
                                 hook_messages: list[dict[str, Any]],
                             ) -> dict[str, Any]:
-                                continuation_body = {**body, "messages": hook_messages}
+                                nonlocal latest_reply
+                                continuation_body = build_continuation_body(
+                                    body, hook_messages, latest_reply
+                                )
                                 continuation_response = await self._send_buffered_as_stream(
                                     partial(
                                         self._retry_request,
@@ -6024,6 +6035,7 @@ class AnthropicHandlerMixin:
                                     )
                                 continuation_json = continuation_response.json()
                                 _hook_usage.record(continuation_json)
+                                latest_reply = continuation_json
                                 return continuation_json
 
                             # Hooks re-ask from this reply, so it must be one

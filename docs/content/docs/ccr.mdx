@@ -327,9 +327,17 @@ When the LLM calls `headroom_retrieve`:
 3. The result is added to the conversation
 4. The API call continues automatically
 
-On the Anthropic and OpenAI proxy paths, only retrieval-only responses naming
-the proxy's bare `headroom_retrieve` are resolved server-side. Mixed responses
-and all MCP-registered retrieval aliases are forwarded for the client to execute.
+On the Anthropic and OpenAI Chat Completions proxy paths, this also works for a
+response that calls your application's tools at the same time. Those calls have
+not run yet, so Headroom leaves them out, and the model makes them again with the
+retrieved data in hand. Other mixed responses and all MCP-registered retrieval
+aliases are forwarded for the client to execute.
+
+On an Anthropic [message thread](https://platform.claude.com/docs/en/build-with-claude/message-threads),
+which Claude Code uses, the API already holds the conversation. Headroom
+continues from the response that asked for the data and sends only the results.
+Your application's calls in that response get an error result that says they were
+not run.
 
 <Callout type="warning" title="Gemini CCR boundary">
   Buffered native Gemini requests resolve `headroom_retrieve` server-side and

@@ -157,6 +157,60 @@ def preserve_opaque_response_fields(
     return merged
 
 
+def build_continuation_body(
+    body: dict[str, Any],
+    messages: list[dict[str, Any]],
+    reply: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the request that answers the tool calls of ``reply``.
+
+    ``messages`` is the whole exchange: what ``body`` sent, the assistant turn
+    from ``reply``, and the proxy's answer to it.
+
+    On a message thread the API holds the conversation and lets each reply be
+    continued once, which ``body`` did with the reply it names. So the request
+    continues from ``reply`` and sends only the answer. The API also wants a
+    result for every call it holds, including the client calls the proxy left
+    out of ``messages`` because they had not run. Those get one that says so.
+
+    Any other request sends ``messages`` unchanged. So does a turn hook whose
+    messages do not answer ``reply``: a thread has no request for that.
+    """
+    unchanged = {**body, "messages": messages}
+    thread = body.get("thread")
+    if not isinstance(thread, dict) or thread.get("type") != "continue":
+        return unchanged
+
+    reply_blocks = reply.get("content") or []
+    turn = len(messages) - 1
+    while turn >= 0 and messages[turn].get("role") != "assistant":
+        turn -= 1
+    answer = messages[turn + 1 :]
+    if turn < 0 or not answer or any(b not in reply_blocks for b in messages[turn]["content"]):
+        return unchanged
+
+    first, *rest = answer
+    results = first["content"]
+    if isinstance(results, str):
+        results = [{"type": "text", "text": results}]
+    answered = {block.get("tool_use_id") for block in results}
+    not_run = [
+        {
+            "type": "tool_result",
+            "tool_use_id": block["id"],
+            "content": "Not run. Call this tool again if you still need it.",
+            "is_error": True,
+        }
+        for block in reply_blocks
+        if block.get("type") == "tool_use" and block["id"] not in answered
+    ]
+    return {
+        **body,
+        "thread": {**thread, "previous_message_id": reply["id"]},
+        "messages": [{**first, "content": [*not_run, *results]}, *rest],
+    }
+
+
 def _split_frames(raw: bytes) -> list[bytes]:
     """Split SSE bytes while retaining each frame's original delimiters."""
 

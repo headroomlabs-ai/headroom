@@ -658,6 +658,7 @@ class StreamingMixin:
         falls back to when the store misses.
         """
         from headroom.ccr.tool_injection import CCR_TOOL_NAME
+        from headroom.proxy.anthropic_wire import build_continuation_body
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
 
         try:
@@ -864,7 +865,9 @@ class StreamingMixin:
                 {"role": "assistant", "content": content},
                 {"role": "user", "content": tool_results},
             ]
-            continuation_bytes = json.dumps({**base_body, "messages": messages}).encode("utf-8")
+            continuation_bytes = json.dumps(
+                build_continuation_body(base_body, messages, response)
+            ).encode("utf-8")
             assert self.http_client is not None
             continuation_client = self._select_streaming_client(url)
             continuation_request = continuation_client.build_request(
