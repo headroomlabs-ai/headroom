@@ -179,9 +179,12 @@ def _are_inch_marks(value: str, index: int, end: int) -> bool:
     if value[index - 1] not in "0123456789" or value[end - 1] not in "0123456789":
         return False
     start = index
-    while start and _is_word_char(value[start - 1]):
+    while start and (
+        _is_word_char(value[start - 1])
+        or (start > 1 and value[start - 1] in ".,:/+-" and value[start - 2] in "0123456789")
+    ):
         start -= 1
-    # The first number must stand alone, unlike v2"abc(3".
+    # The first number must stand alone, unlike v2.0"x(3".
     return all(
         word.lower() in _DIMENSION_UNITS for word in _LETTERS.findall(value, start, index)
     ) and all(word.lower() in _DIMENSION_WORDS for word in _LETTERS.findall(value, index, end))

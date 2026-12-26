@@ -910,8 +910,18 @@ fn are_inch_marks(before: &str, inner: &str) -> bool {
             .filter(|word| !word.is_empty())
             .all(|word| listed(word, DIMENSION_UNITS) || listed(word, labels))
     };
-    // The first number must stand alone, unlike v2"abc(3".
-    let number = before.rsplit(|c| !py_is_word(c)).next().unwrap_or_default();
+    // The first number must stand alone, unlike v2.0"x(3".
+    let mut start = before.len();
+    while let Some(ch) = before[..start].chars().next_back() {
+        let previous = start - ch.len_utf8();
+        let joins_digits =
+            matches!(ch, '.' | ',' | ':' | '/' | '+' | '-') && after_digit(&before[..previous]);
+        if !py_is_word(ch) && !joins_digits {
+            break;
+        }
+        start = previous;
+    }
+    let number = &before[start..];
     only_dimensions(number, &[]) && only_dimensions(inner, DIMENSION_LABELS)
 }
 
@@ -2968,6 +2978,26 @@ mod tests {
             (
                 r#"[status=active (pattern=v2"x(3") ]"#,
                 r#"[status=active (pattern=v2"x(3") ]"#,
+            ),
+            (
+                r#"[status=active (pattern=v2.0"x(3") ]"#,
+                r#"[status=active (pattern=v2.0"x(3") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=v2.0.1"x[3"] )"#,
+                r#"(status=active [pattern=v2.0.1"x[3"] )"#,
+            ),
+            (
+                r#"[status=active (pattern=v2-1"x(3") ]"#,
+                r#"[status=active (pattern=v2-1"x(3") ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=2.5"x(3.5")) ]"#,
+                r#"[status=active (dimensions=2.5"x(3.5")) ]"#,
+            ),
+            (
+                r#"[status=active (size=1-1/2"x(3")) ]"#,
+                r#"[status=active (size=1-1/2"x(3")) ]"#,
             ),
             (
                 r#"[status=active (dimensions=6.5"×(8")) ]"#,
