@@ -728,9 +728,8 @@ const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
 static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
 });
-// A measurement such as 6'2"x(8'1") has no other letters.
-static DIMENSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^[0-9xX×'".,;:!?*/+()\[\]-]*$"#).unwrap());
+const DIMENSION_UNITS: &[&str] = &["x", "by", "in", "ft", "yd", "mm", "cm", "m"];
+const DIMENSION_LABELS: &[&str] = &["w", "h", "d", "l"];
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -899,7 +898,24 @@ fn brackets_balance(value: &str, suffix_start: usize) -> bool {
     expected.is_empty()
 }
 
-fn opens_quote(value: &str, index: usize, quote: char, balanced: bool, dimension: bool) -> bool {
+/// Whether two double quotes belong to one measurement, such as 6"x(8").
+fn are_inch_marks(before: &str, inner: &str) -> bool {
+    let after_digit = |text: &str| text.ends_with(|c: char| c.is_ascii_digit());
+    if !after_digit(before) || !after_digit(inner) {
+        return false;
+    }
+    let listed = |word: &str, list: &[&str]| list.iter().any(|w| w.eq_ignore_ascii_case(word));
+    let only_dimensions = |text: &str, labels: &[&str]| {
+        text.split(|c: char| !py_is_word(c) || c.is_ascii_digit())
+            .filter(|word| !word.is_empty())
+            .all(|word| listed(word, DIMENSION_UNITS) || listed(word, labels))
+    };
+    // The first number must stand alone, unlike v2"abc(3".
+    let number = before.rsplit(|c| !py_is_word(c)).next().unwrap_or_default();
+    only_dimensions(number, &[]) && only_dimensions(inner, DIMENSION_LABELS)
+}
+
+fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
     if !value[..index].chars().next_back().is_some_and(py_is_word) {
         return true;
     }
@@ -910,9 +926,7 @@ fn opens_quote(value: &str, index: usize, quote: char, balanced: bool, dimension
     };
     let inner = &rest[..end];
     if quote == '"' {
-        // In a dimension, two double quotes after digits are inch marks (6"x(8")).
-        let after_digit = |text: &str| text.ends_with(|c: char| c.is_ascii_digit());
-        return !(dimension && after_digit(&value[..index]) && after_digit(inner));
+        return !are_inch_marks(&value[..index], inner);
     }
     // Two single quotes after words are apostrophes when the brackets already pair up
     // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
@@ -994,7 +1008,6 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             .trim_end_matches([']', ')', '.', ',', ';', ':', '!', '?'])
             .len();
         let balanced = brackets_balance(value, suffix_start);
-        let dimension = DIMENSION.is_match(value);
         let mut chars = value.char_indices();
         while let Some((index, ch)) = chars.next() {
             match ch {
@@ -1003,9 +1016,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 }
                 _ if quote == Some(ch) => quote = None,
                 _ if quote.is_some() => {}
-                '"' | '\'' if opens_quote(value, index, ch, balanced, dimension) => {
-                    quote = Some(ch)
-                }
+                '"' | '\'' if opens_quote(value, index, ch, balanced) => quote = Some(ch),
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
@@ -2929,6 +2940,22 @@ mod tests {
             (
                 r#"[status=active (dimensions=6"x(8") ) ]"#,
                 r#"[status=active (dimensions=6"x(8") ) ]"#,
+            ),
+            (
+                r#"[status=active dimensions=6"×(8")×2ft ]"#,
+                r#"[status=active dimensions=6"×(8")×2ft ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6"x2ft(8") ) ]"#,
+                r#"[status=active (dimensions=6"x2ft(8") ) ]"#,
+            ),
+            (
+                r#"[status=active (size=1/2"W×(3/4"H)) ]"#,
+                r#"[status=active (size=1/2"W×(3/4"H)) ]"#,
+            ),
+            (
+                r#"[status=active (pattern=6"abc(8") ]"#,
+                r#"[status=active (pattern=6"abc(8") ]"#,
             ),
             (
                 r#"[status=active (pattern=v2"abc(3") ]"#,

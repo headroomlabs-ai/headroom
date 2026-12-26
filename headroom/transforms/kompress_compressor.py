@@ -61,8 +61,9 @@ _FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
 _WINDOWS_FIELD_PATH = re.compile(
     r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
 )
-# A measurement such as 6'2"x(8'1") has no other letters.
-_DIMENSION_RE = re.compile(r"""[0-9xX×'".,;:!?*/+()\[\]-]*""")
+_LETTERS = re.compile(r"[^\W0-9]+")
+_DIMENSION_UNITS = {"x", "by", "in", "ft", "yd", "mm", "cm", "m"}
+_DIMENSION_WORDS = _DIMENSION_UNITS | {"w", "h", "d", "l"}
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
@@ -173,20 +174,31 @@ def _brackets_balance(value: str, suffix_start: int) -> bool:
     return not expected
 
 
-def _opens_quote(value: str, index: int, balanced: bool, dimension: bool) -> bool:
+def _are_inch_marks(value: str, index: int, end: int) -> bool:
+    """Whether two double quotes belong to one measurement, such as 6"x(8")."""
+    if value[index - 1] not in "0123456789" or value[end - 1] not in "0123456789":
+        return False
+    start = index
+    while start and _is_word_char(value[start - 1]):
+        start -= 1
+    # The first number must stand alone, unlike v2"abc(3".
+    return all(
+        word.lower() in _DIMENSION_UNITS for word in _LETTERS.findall(value, start, index)
+    ) and all(word.lower() in _DIMENSION_WORDS for word in _LETTERS.findall(value, index, end))
+
+
+def _opens_quote(value: str, index: int, balanced: bool) -> bool:
     if not _is_word_char(value[index - 1 : index]):
         return True
     # An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
     end = value.find(value[index], index + 1)
     if end == -1:
         return False
-    last = value[end - 1]
     if value[index] == '"':
-        # In a dimension, two double quotes after digits are inch marks (6"x(8")).
-        return not (dimension and value[index - 1] in "0123456789" and last in "0123456789")
+        return not _are_inch_marks(value, index, end)
     # Two single quotes after words are apostrophes when the brackets already pair up
     # (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
-    return not (balanced and _is_word_char(value[index + 1]) and _is_word_char(last))
+    return not (balanced and _is_word_char(value[index + 1]) and _is_word_char(value[end - 1]))
 
 
 def _close_field_group(
@@ -253,7 +265,6 @@ def _add_kompress_must_keep_words(
         escaped = False
         suffix_start = len(value.rstrip("]).,;:!?"))
         balanced = _brackets_balance(value, suffix_start)
-        dimension = _DIMENSION_RE.fullmatch(value) is not None
         for index, char in enumerate(value):
             if escaped:
                 escaped = False
@@ -263,7 +274,7 @@ def _add_kompress_must_keep_words(
                 if char == quote:
                     quote = ""
             elif char in "\"'":
-                if _opens_quote(value, index, balanced, dimension):
+                if _opens_quote(value, index, balanced):
                     quote = char
             elif char in "[(":
                 closers.append(("]" if char == "[" else ")", False))
