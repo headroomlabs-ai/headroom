@@ -728,7 +728,6 @@ const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
 static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
 });
-const STRING_PREFIXES: &[&str] = &["b", "f", "r", "t", "u", "br", "fr", "tr", "rb", "rf", "rt"];
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -872,16 +871,10 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
-// A quote inside or after a word is an apostrophe or a unit (O'Brien, 6'2"),
-// unless the word is the prefix of a complete string literal (r"]").
+// An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
 fn opens_quote(value: &str, index: usize, quote: char) -> bool {
-    let prefix = value[..index]
-        .rsplit(|c| !py_is_word(c))
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    prefix.is_empty()
-        || (STRING_PREFIXES.contains(&prefix.as_str()) && value[index + 1..].contains(quote))
+    !value[..index].chars().next_back().is_some_and(py_is_word)
+        || value[index + 1..].contains(quote)
 }
 
 // A lone delimiter value may have closed its group. Prefer a literal value
@@ -2844,6 +2837,14 @@ mod tests {
             (
                 r#"(pattern=rb'[' status=active )"#,
                 r#"(pattern=rb'[' status=active )"#,
+            ),
+            (
+                r#"(pattern=prefix"[" status=active )"#,
+                r#"(pattern=prefix"[" status=active )"#,
+            ),
+            (
+                r#"(pattern=prefix'[' status=active )"#,
+                r#"(pattern=prefix'[' status=active )"#,
             ),
             (
                 "[pattern=\"a\\\"]\" status=active ]",

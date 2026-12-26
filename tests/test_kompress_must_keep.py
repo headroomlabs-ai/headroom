@@ -246,6 +246,8 @@ class TestMustKeepCompression:
             "[status=active (region=west owner=R'Kelly) ]",
             '[pattern=r"]" status=active ]',
             "(pattern=rb'[' status=active )",
+            '(pattern=prefix"[" status=active )',
+            "(pattern=prefix'[' status=active )",
         ]:
             kept = set()
             words = group.split()
