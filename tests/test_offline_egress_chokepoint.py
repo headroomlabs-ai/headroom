@@ -3150,14 +3150,19 @@ _PERMITTED_CATEGORIES = frozenset(
 )
 
 _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
-    "proxy/server.py": (
-        1,
+    "proxy/tls_diagnostics.py": (
+        2,
         "user-traffic: the proxy forwarding the caller's request to the "
         "upstream they configured. Blocking this would break every air-gapped "
         "deployment that points Headroom at an on-prem model endpoint, which "
-        "is the main reason such a deployment exists. The one site is "
-        "_new_upstream_client, which builds both shared upstream clients "
-        "(HTTP/2 and HTTP/1.1) and their watchdog replacements.",
+        "is the main reason such a deployment exists. The construction moved "
+        "from proxy/server.py's _new_upstream_client into the "
+        "build_no_proxy_ipv6_async_client factory (#5404), which builds both "
+        "shared upstream clients (HTTP/2 and HTTP/1.1) and their watchdog "
+        "replacements. The two counted sites are its plain-client paths "
+        "(explicit proxy/mounts, and no bracketed exclusions); the "
+        "bracketed-IPv6 subclass path in the same factory builds the same "
+        "user-traffic client.",
     ),
     "backends/litellm.py": (
         6,

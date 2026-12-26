@@ -29,12 +29,21 @@ def _clear_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_sanitize_strips_bracketed_ipv6_no_proxy() -> None:
-    env = {"NO_PROXY": "localhost,127.0.0.1,::1,[::1]", "no_proxy": "[fd00::1]:8080,.svc"}
+    env = {"NO_PROXY": "localhost,127.0.0.1,::1,[::1]"}
     written = tls_diagnostics.sanitize_no_proxy_env(env)
-    assert set(written) == {"NO_PROXY", "no_proxy"}
+    assert written == ["NO_PROXY"]
     assert env["NO_PROXY"] == "localhost,127.0.0.1,::1"
-    assert env["no_proxy"] == "all://[fd00::1]:8080,.svc"
     assert tls_diagnostics.sanitize_no_proxy_env(env) == []
+
+
+def test_sanitize_only_effective_no_proxy_value() -> None:
+    # Lowercase no_proxy overrides NO_PROXY in Python proxy discovery, so
+    # the shadowed uppercase value is not effective and stays untouched.
+    env = {"NO_PROXY": "[::1]", "no_proxy": "[fd00::1]:8080,.svc"}
+    assert tls_diagnostics.bracketed_ipv6_no_proxy_exclusions(env) == (("fd00::1", 8080),)
+    assert tls_diagnostics.sanitize_no_proxy_env(env) == ["no_proxy"]
+    assert env["NO_PROXY"] == "[::1]"
+    assert env["no_proxy"] == "all://[fd00::1]:8080,.svc"
 
 
 def test_sanitize_leaves_plain_no_proxy_alone() -> None:
@@ -117,3 +126,34 @@ def test_client_reporter_env_builds_and_env_untouched(
     client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
     assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1,[::1]"
     assert _direct(client, "https://[::1]/")
+
+
+@pytest.mark.parametrize("override", ["localhost", ""])
+def test_client_lowercase_no_proxy_override_wins(
+    monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    monkeypatch.setenv("no_proxy", override)
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    # Effective NO_PROXY is the lowercase override, so [::1] is not
+    # excluded and the request keeps using the proxy.
+    assert not _direct(client, "https://[::1]/")
+    assert os.environ["NO_PROXY"] == "[::1]"
+    assert os.environ["no_proxy"] == override
+
+
+def test_client_explicit_proxy_wins_over_bracketed_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(
+        os.environ, proxy="http://explicit:3128"
+    )
+    # An explicitly configured proxy (--http-proxy) takes precedence:
+    # the bracketed exclusion must not route around it.
+    assert not _direct(client, "https://[::1]/")
+    assert os.environ["NO_PROXY"] == "[::1]"
