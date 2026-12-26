@@ -728,6 +728,9 @@ const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
 static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
 });
+// A measurement such as 6'2"x(8'1") has no other letters.
+static DIMENSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[0-9xX×'".,;:!?*/+()\[\]-]*$"#).unwrap());
 static FIELD_CONTINUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -896,7 +899,7 @@ fn brackets_balance(value: &str, suffix_start: usize) -> bool {
     expected.is_empty()
 }
 
-fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
+fn opens_quote(value: &str, index: usize, quote: char, balanced: bool, dimension: bool) -> bool {
     if !value[..index].chars().next_back().is_some_and(py_is_word) {
         return true;
     }
@@ -907,9 +910,9 @@ fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
     };
     let inner = &rest[..end];
     if quote == '"' {
-        // Two double quotes after digits are inch marks (6"x(8")).
+        // In a dimension, two double quotes after digits are inch marks (6"x(8")).
         let after_digit = |text: &str| text.ends_with(|c: char| c.is_ascii_digit());
-        return !(after_digit(&value[..index]) && after_digit(inner));
+        return !(dimension && after_digit(&value[..index]) && after_digit(inner));
     }
     // Two single quotes after words are apostrophes when the brackets already pair up
     // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
@@ -991,6 +994,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             .trim_end_matches([']', ')', '.', ',', ';', ':', '!', '?'])
             .len();
         let balanced = brackets_balance(value, suffix_start);
+        let dimension = DIMENSION.is_match(value);
         let mut chars = value.char_indices();
         while let Some((index, ch)) = chars.next() {
             match ch {
@@ -999,7 +1003,9 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 }
                 _ if quote == Some(ch) => quote = None,
                 _ if quote.is_some() => {}
-                '"' | '\'' if opens_quote(value, index, ch, balanced) => quote = Some(ch),
+                '"' | '\'' if opens_quote(value, index, ch, balanced, dimension) => {
+                    quote = Some(ch)
+                }
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
@@ -2923,6 +2929,22 @@ mod tests {
             (
                 r#"[status=active (dimensions=6"x(8") ) ]"#,
                 r#"[status=active (dimensions=6"x(8") ) ]"#,
+            ),
+            (
+                r#"[status=active (pattern=v2"abc(3") ]"#,
+                r#"[status=active (pattern=v2"abc(3") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=v2"abc[3"] )"#,
+                r#"(status=active [pattern=v2"abc[3"] )"#,
+            ),
+            (
+                r#"[status=active (pattern=v2"x(3") ]"#,
+                r#"[status=active (pattern=v2"x(3") ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6.5"×(8")) ]"#,
+                r#"[status=active (dimensions=6.5"×(8")) ]"#,
             ),
             (
                 r#"[status=active dimensions=6"x(8") ]"#,
