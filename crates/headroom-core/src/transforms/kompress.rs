@@ -964,11 +964,7 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
                 }
                 _ if quote == Some(ch) => quote = None,
                 _ if quote.is_some() => {}
-                '"' | '\'' => {
-                    if opens_quote(value, index, ch) {
-                        quote = Some(ch);
-                    }
-                }
+                '"' | '\'' if opens_quote(value, index, ch) => quote = Some(ch),
                 '[' => closers.push((']', false)),
                 '(' => closers.push((')', false)),
                 ']' | ')' => {
