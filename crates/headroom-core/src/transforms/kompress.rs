@@ -905,11 +905,15 @@ fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
     let Some(end) = rest.find(quote) else {
         return false;
     };
+    let inner = &rest[..end];
+    if quote == '"' {
+        // Two double quotes after digits are inch marks (6"x(8")).
+        let after_digit = |text: &str| text.ends_with(|c: char| c.is_ascii_digit());
+        return !(after_digit(&value[..index]) && after_digit(inner));
+    }
     // Two single quotes after words are apostrophes when the brackets already pair up
     // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
-    let inner = &rest[..end];
-    !(quote == '\''
-        && balanced
+    !(balanced
         && inner.chars().next().is_some_and(py_is_word)
         && inner.chars().next_back().is_some_and(py_is_word))
 }
@@ -2915,6 +2919,22 @@ mod tests {
             (
                 r#"[status=active (pattern=prefix'abc(') ]"#,
                 r#"[status=active (pattern=prefix'abc(') ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6"x(8") ) ]"#,
+                r#"[status=active (dimensions=6"x(8") ) ]"#,
+            ),
+            (
+                r#"[status=active dimensions=6"x(8") ]"#,
+                r#"[status=active dimensions=6"x(8") ]"#,
+            ),
+            (
+                r#"[status=active (height=6'2"x(8'1")) ]"#,
+                r#"[status=active (height=6'2"x(8'1")) ]"#,
+            ),
+            (
+                r#"(pattern=v2"abc[" status=active )"#,
+                r#"(pattern=v2"abc[" status=active )"#,
             ),
             (
                 r#"[path=O'Connor"["/report[Q1's].txt status=active ]"#,

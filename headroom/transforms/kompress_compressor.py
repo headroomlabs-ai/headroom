@@ -178,14 +178,13 @@ def _opens_quote(value: str, index: int, balanced: bool) -> bool:
     end = value.find(value[index], index + 1)
     if end == -1:
         return False
+    last = value[end - 1]
+    if value[index] == '"':
+        # Two double quotes after digits are inch marks (6"x(8")).
+        return not (value[index - 1] in "0123456789" and last in "0123456789")
     # Two single quotes after words are apostrophes when the brackets already pair up
     # (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
-    return not (
-        value[index] == "'"
-        and balanced
-        and _is_word_char(value[index + 1])
-        and _is_word_char(value[end - 1])
-    )
+    return not (balanced and _is_word_char(value[index + 1]) and _is_word_char(last))
 
 
 def _close_field_group(

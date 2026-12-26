@@ -256,6 +256,10 @@ class TestMustKeepCompression:
             '[status=active (pattern=prefix"abc(") ]',
             '(status=active [pattern=prefix"abc["] )',
             "[status=active (pattern=prefix'abc(') ]",
+            '[status=active (dimensions=6"x(8") ) ]',
+            '[status=active dimensions=6"x(8") ]',
+            "[status=active (height=6'2\"x(8'1\")) ]",
+            '(pattern=v2"abc[" status=active )',
             "[path=O'Connor\"[\"/report[Q1's].txt status=active ]",
         ]:
             kept = set()
