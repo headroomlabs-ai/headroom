@@ -129,6 +129,35 @@ def test_read_tool_prices_files_in_tokens_not_words(fresh_store, tmp_path, monke
     assert estimated > len(content.split())
 
 
+@pytest.mark.parametrize(
+    ("content", "numbered", "count"),
+    [
+        ("", "", 0),
+        ("one", "     1\tone", 1),
+        ("one\n", "     1\tone", 1),
+        ("one\n\n", "     1\tone\n     2\t", 2),
+        ("one\r\ntwo\r\n", "     1\tone\n     2\ttwo", 2),
+        ("one\rtwo", "     1\tone\n     2\ttwo", 2),
+        ("one\u2028two", "     1\tone\u2028two", 1),
+    ],
+)
+def test_read_tool_numbers_the_lines_reported_on_cache_hit(
+    fresh_store, tmp_path, monkeypatch, content, numbered, count
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "lines.txt"
+    path.write_bytes(content.encode())
+    server = mcp_server.HeadroomMCPServer(check_proxy=False)
+    args = {"file_path": str(path)}
+
+    first = asyncio.run(server._handle_read(args))
+    cached = json.loads(asyncio.run(server._handle_read(args))[0].kwargs["text"])
+
+    assert first[0].kwargs["text"] == numbered
+    assert cached["lines"] == count
+    assert get_compression_store().retrieve(cached["hash"]).original_content == content
+
+
 def test_read_tool_cache_note_reports_tokens(fresh_store, tmp_path, monkeypatch) -> None:
     """The 'already in your context' note is read by the agent to decide whether
     to re-read the file, so its ``~N tokens`` figure has to be a token count."""
