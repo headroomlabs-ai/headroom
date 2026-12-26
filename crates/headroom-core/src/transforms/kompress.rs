@@ -871,11 +871,16 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
-/// Whether brackets pair up, ignoring group closers at the end of the value.
+/// Whether brackets pair up outside double quotes, ignoring trailing group closers.
 fn brackets_balance(value: &str, suffix_start: usize) -> bool {
     let mut expected = Vec::new();
+    let mut quote_end = None;
     for (index, ch) in value.char_indices() {
+        if quote_end.is_some_and(|end| index <= end) {
+            continue;
+        }
         match ch {
+            '"' => quote_end = value[index + 1..].find('"').map(|end| index + 1 + end),
             '[' => expected.push(']'),
             '(' => expected.push(')'),
             ']' | ')' => {
@@ -897,12 +902,16 @@ fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
     }
     // An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
     let rest = &value[index + 1..];
-    if !rest.contains(quote) {
+    let Some(end) = rest.find(quote) else {
         return false;
-    }
-    // Between word characters, prefer apostrophes when the brackets already pair up
+    };
+    // Two single quotes after words are apostrophes when the brackets already pair up
     // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
-    !(balanced && rest.chars().next().is_some_and(py_is_word))
+    let inner = &rest[..end];
+    !(quote == '\''
+        && balanced
+        && inner.chars().next().is_some_and(py_is_word)
+        && inner.chars().next_back().is_some_and(py_is_word))
 }
 
 // A lone delimiter value may have closed its group. Prefer a literal value
@@ -2894,6 +2903,22 @@ mod tests {
             (
                 r#"[status=active (pattern=prefix'(') ]"#,
                 r#"[status=active (pattern=prefix'(') ]"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix"abc(") ]"#,
+                r#"[status=active (pattern=prefix"abc(") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=prefix"abc["] )"#,
+                r#"(status=active [pattern=prefix"abc["] )"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix'abc(') ]"#,
+                r#"[status=active (pattern=prefix'abc(') ]"#,
+            ),
+            (
+                r#"[path=O'Connor"["/report[Q1's].txt status=active ]"#,
+                r#"[path=O'Connor"["/report[Q1's].txt status=active ]"#,
             ),
             (
                 "[pattern=\"a\\\"]\" status=active ]",

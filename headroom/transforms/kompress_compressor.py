@@ -153,10 +153,15 @@ def _is_word_char(char: str) -> bool:
 
 
 def _brackets_balance(value: str, suffix_start: int) -> bool:
-    """Whether brackets pair up, ignoring group closers at the end of the value."""
+    """Whether brackets pair up outside double quotes, ignoring trailing group closers."""
     expected: list[str] = []
+    quote_end = -1
     for index, char in enumerate(value):
-        if char in "[(":
+        if index <= quote_end:
+            continue
+        if char == '"':
+            quote_end = value.find(char, index + 1)
+        elif char in "[(":
             expected.append("]" if char == "[" else ")")
         elif char in "])":
             if expected and expected[-1] == char:
@@ -170,11 +175,17 @@ def _opens_quote(value: str, index: int, balanced: bool) -> bool:
     if not _is_word_char(value[index - 1 : index]):
         return True
     # An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
-    if value.find(value[index], index + 1) == -1:
+    end = value.find(value[index], index + 1)
+    if end == -1:
         return False
-    # Between word characters, prefer apostrophes when the brackets already pair up
+    # Two single quotes after words are apostrophes when the brackets already pair up
     # (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
-    return not (balanced and _is_word_char(value[index + 1 : index + 2]))
+    return not (
+        value[index] == "'"
+        and balanced
+        and _is_word_char(value[index + 1])
+        and _is_word_char(value[end - 1])
+    )
 
 
 def _close_field_group(
