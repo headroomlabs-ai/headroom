@@ -553,17 +553,23 @@ _BRACKETED_IPV6_ENTRY = re.compile(r"^\[(?P<addr>[^\]]*:[^\]]*)\](?::(?P<port>\d
 def _effective_no_proxy_var(environ: Mapping[str, str]) -> str | None:
     """The ``NO_PROXY`` variable Python proxy discovery actually reads.
 
-    Lowercase ``no_proxy`` overrides ``NO_PROXY`` (even when empty), so a
-    shadowed uppercase value must not drive routing. With neither
-    canonical spelling present, the last case-insensitive variant wins,
-    mirroring urllib's lowercasing of names on POSIX (``No_Proxy``).
+    Mirrors urllib's two passes in ``getproxies_environment`` (which
+    httpx also uses): first any case variant in environment order,
+    skipping empty values, then only names ending in lowercase
+    ``_proxy``, where an empty value clears the earlier result. So
+    ``No_proxy=localhost`` after ``NO_PROXY=[::1]`` makes localhost
+    effective, while an empty ``NO_PROXY`` does not shadow
+    ``No_Proxy=[::1]``. A shadowed value must not drive routing.
     """
-    if "no_proxy" in environ:
-        return "no_proxy"
-    if "NO_PROXY" in environ:
-        return "NO_PROXY"
     variants = [name for name in environ if name.lower() == "no_proxy"]
-    return variants[-1] if variants else None
+    effective: str | None = None
+    for name in variants:
+        if environ[name]:
+            effective = name
+    for name in variants:
+        if name[-6:] == "_proxy":
+            effective = name if environ[name] else None
+    return effective
 
 
 def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
@@ -576,10 +582,10 @@ def sanitize_no_proxy_env(environ: MutableMapping[str, str]) -> list[str]:
     (#5404). The unbracketed form parses fine. A port-specific
     ``[addr]:port`` entry is rewritten to ``all://[addr]:port``, the
     spelling httpx accepts, so other ports on that host still use the
-    proxy. Only the effective value is rewritten: lowercase ``no_proxy``
-    overrides ``NO_PROXY`` in Python proxy discovery, and a shadowed
-    value must not drive routing. Mixed-case names (``No_Proxy``) count
-    when no canonical spelling is present and keep their spelling.
+    proxy. Only the effective value is rewritten (see
+    :func:`_effective_no_proxy_var` for urllib's two-pass selection);
+    a shadowed value must not drive routing, and the effective
+    variable keeps its original spelling.
     Returns the variables rewritten; an environment with no bracketed
     entries in its effective value is left byte-for-byte alone.
     """
@@ -611,9 +617,9 @@ def bracketed_ipv6_no_proxy_exclusions(
 ) -> tuple[tuple[str, int | None], ...]:
     """Bracketed IPv6 ``NO_PROXY`` entries as ``(address, port|None)``.
 
-    Only the effective value counts (lowercase ``no_proxy`` overrides
-    ``NO_PROXY``). Entries keep their configured port (``None`` means
-    every port); routing applies them client-locally (see
+    Only the effective value counts (urllib's two-pass selection, see
+    :func:`_effective_no_proxy_var`). Entries keep their configured
+    port (``None`` means every port); routing applies them client-locally (see
     :func:`build_no_proxy_ipv6_async_client`) so the process-wide
     environment stays exactly as the operator wrote it.
     """
