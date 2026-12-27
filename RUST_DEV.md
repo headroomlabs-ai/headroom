@@ -13,6 +13,7 @@ crates/
   headroom-core/                 # library: shared types + transform trait surface
   headroom-proxy/                # binary: axum /healthz (Phase 2 grows this)
   headroom-py/                   # PyO3 cdylib exposing `headroom._core`
+  headroom-node/                 # Node-API addon + `headroom-ai-native` npm package
   headroom-parity/               # lib + `parity-run` CLI for Python parity tests
   headroom-simulators/           # binary: deterministic local upstream stub for proxy tests
 tests/parity/
@@ -38,6 +39,7 @@ exposes the same targets:
 | `make bench` | `cargo bench --workspace` |
 | `make build-proxy` | Release-builds `headroom-proxy`, strips, prints size |
 | `make build-wheel` | `maturin build --release -m crates/headroom-py/Cargo.toml` |
+| `make test-node` | Builds the `headroom-node` addon and runs its Node tests |
 | `make fmt` | `cargo fmt --all` |
 | `make lint` | `cargo fmt --check` + `cargo clippy --workspace -- -D warnings` |
 

@@ -1,0 +1,31 @@
+[package]
+name = "headroom-node"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Node-API bindings exposing headroom-core to Node.js without Python or a proxy."
+
+[lib]
+name = "headroom_node"
+crate-type = ["cdylib"]
+# The Node-API symbols only exist inside a running `node`, so `cargo test`
+# cannot link a harness for this crate. Its tests are in `test/` and run with
+# `npm test`.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+# Without `ml` there is no ONNX Runtime in the addon: it is one self-contained
+# file that never downloads a model.
+headroom-core = { path = "../headroom-core", default-features = false }
+# Node-API 8 is ABI-stable and covers every Node.js release from 18 on, so one
+# binary per platform is enough.
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = { version = "3", default-features = false }
+serde_json = { workspace = true }
+
+[build-dependencies]
+napi-build = "2"

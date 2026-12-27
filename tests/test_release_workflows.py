@@ -1773,6 +1773,10 @@ def test_release_please_config_and_manifest_are_present_and_consistent() -> None
         "release-please must bump sdk/typescript/package.json so the npm "
         "publish in release.yml ships the same version as the wheel."
     )
+    assert "crates/headroom-node/package.json" in extra_paths, (
+        "release-please must bump crates/headroom-node/package.json, or "
+        "verify-versions.py fails the release."
+    )
     assert "plugins/openclaw/package.json" in extra_paths, (
         "release-please must bump plugins/openclaw/package.json so the "
         "openclaw npm publish stays in sync."
@@ -1828,6 +1832,7 @@ def test_version_sync_covers_every_file_the_verifier_gates() -> None:
         "pyproject.toml",
         "plugins/openclaw/package.json",
         "sdk/typescript/package.json",
+        "crates/headroom-node/package.json",
         "plugins/headroom-agent-hooks/.claude-plugin/plugin.json",
         "plugins/headroom-agent-hooks/.github/plugin/plugin.json",
         "plugins/headroom-skill/.claude-plugin/plugin.json",

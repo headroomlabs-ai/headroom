@@ -106,6 +106,12 @@ def temp_project(tmp_path: Path) -> dict[str, Path]:
     typescript_pkg = typescript / "package.json"
     typescript_pkg.write_text(json.dumps({"name": "test", "version": "0.5.25"}))
 
+    # crates/headroom-node/package.json
+    node_native = root / "crates" / "headroom-node"
+    node_native.mkdir(parents=True)
+    node_native_pkg = node_native / "package.json"
+    node_native_pkg.write_text(json.dumps({"name": "test-native", "version": "0.5.25"}))
+
     # server.json — the MCP registry descriptor. Asserted byte-for-byte against
     # render_server_json(), which reads the version from pyproject.toml, so it has
     # to move with every bump or the release PR's test job fails.
@@ -133,6 +139,7 @@ def temp_project(tmp_path: Path) -> dict[str, Path]:
         "skill_plugins": skill_plugins,
         "github_plugin": github_plugin,
         "typescript_pkg": typescript_pkg,
+        "node_native_pkg": node_native_pkg,
         "server_json": server_json,
     }
 
@@ -170,6 +177,10 @@ def test_version_sync_explicit_version(temp_project: dict[str, Path]) -> None:
     # Verify sdk/typescript/package.json
     typescript_pkg = json.loads(temp_project["typescript_pkg"].read_text())
     assert typescript_pkg["version"] == "0.7.0"
+
+    # Verify crates/headroom-node/package.json
+    node_native_pkg = json.loads(temp_project["node_native_pkg"].read_text())
+    assert node_native_pkg["version"] == "0.7.0"
 
     repo_claude_marketplace = json.loads(temp_project["repo_claude_marketplace"].read_text())
     assert repo_claude_marketplace["metadata"]["version"] == "0.7.0"

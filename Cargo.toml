@@ -6,12 +6,15 @@ members = [
     "crates/headroom-simulators",
     "crates/headroom-py",
     "crates/headroom-parity",
+    "crates/headroom-node",
 ]
 # headroom-py is a Python extension module — it must be built via maturin, not
 # plain cargo (the "extension-module" feature tells pyo3 not to link libpython,
 # which is required for `import` to work). `cargo build --workspace` without
 # explicit members skips it; `cargo test --workspace` still runs its tests
 # because pyo3 can dynamically link here for the cdylib used by tests.
+# headroom-node is a Node.js addon and is left out for the same reason: build
+# it with `npm run build` in crates/headroom-node.
 default-members = [
     "crates/headroom-core",
     "crates/headroom-proxy",
