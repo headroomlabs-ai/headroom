@@ -12415,7 +12415,9 @@ class OpenAIHandlerMixin:
             # into a sidecar session's tracker or replay cache (the same
             # trick SessionTrackerStore uses for its synthetic lineage
             # keys). A plain "compress:" string prefix was spoofable.
-            _session_key = f"compress\x00{session_id}" if session_id else None
+            from headroom.ccr_http import legacy_references, session_key
+
+            _session_key = session_key(session_id) if session_id else None
             if _session_key is not None and not _replay:
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
@@ -12670,6 +12672,7 @@ class OpenAIHandlerMixin:
                 _runner = _run_replay_turn
             else:
                 _runner = _run_session_turn if session_id else _run_stateless
+            _input_references = legacy_references(messages)
             # Offload the CPU-bound work to the bounded compression executor
             # (mirrors the request handlers above). Running it inline blocked
             # the single event loop on a large payload, so even GET /health
@@ -12799,6 +12802,17 @@ class OpenAIHandlerMixin:
             }
             if session_info is not None:
                 _payload["session"] = session_info
+            if (
+                mode == "ccr"
+                and getattr(self, "gateway_retrieval", None) is not None
+                and not (legacy_references(final_messages) - _input_references)
+            ):
+                # Every reference this compression added is a gateway URL: none is
+                # hash-keyed (the renderer leaves e.g. role "function" results and
+                # the diff compressor's "Retrieve full diff" as they are). Text the
+                # caller already sent is not ours. The LiteLLM callback uses the
+                # result only when this is set.
+                _payload["ccr_retrieval"] = "http"
             if _turn is not None:
                 # Tool definitions kept out of the context (deferral, a hook's
                 # tool shrink), which the message counts never see. The headline
@@ -13018,7 +13032,9 @@ class OpenAIHandlerMixin:
         # session is answered without leaving a footprint, and the session
         # keeps the provider its compress call inferred rather than a default
         # from here.
-        _session_key = f"compress\x00{session_id}"
+        from headroom.ccr_http import session_key
+
+        _session_key = session_key(session_id)
         tracker = self.session_tracker_store.peek(_session_key)
         shared = self.shared_compress_sessions
         if shared is not None:
