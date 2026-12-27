@@ -277,6 +277,114 @@ def test_cli_stateless_flag_with_state_full_propagates_to_child_process(monkeypa
     }
 
 
+@pytest.mark.parametrize("initial_state", ["full", None])
+def test_second_proxy_without_stateless_flag_preserves_inherited_cli_stateless_marker(
+    monkeypatch, initial_state
+):
+    """When a child starts a second `headroom proxy` without repeating `--stateless`,
+    the inherited `_HEADROOM_CLI_STATELESS=1` marker must be preserved for both
+    `HEADROOM_STATE=full` and unset `HEADROOM_STATE` so fresh descendants keep
+    blocking persistence while allowing in-memory logging."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("click")
+    import json
+    import os
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+    from headroom.proxy.server import _check_state_level, create_app
+
+    if initial_state is None:
+        monkeypatch.delenv("HEADROOM_STATE", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_STATE", initial_state)
+    monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+    monkeypatch.delenv("_HEADROOM_CLI_STATELESS", raising=False)
+
+    first_captured: dict[str, object] = {}
+
+    def capture_first(config, **kwargs):
+        state = paths.state_level()
+        if state != "full":
+            _check_state_level(config, state)
+        first_captured["env"] = dict(os.environ)
+
+    with patch("headroom.proxy.server.run_server", side_effect=capture_first):
+        first_result = CliRunner().invoke(main, ["proxy", "--stateless"])
+
+    assert first_result.exit_code == 0, first_result.output
+    inherited_env = first_captured["env"]
+    assert inherited_env.get("_HEADROOM_CLI_STATELESS") == "1"
+    assert inherited_env.get("HEADROOM_STATELESS") == "1"
+
+    # Simulate a child process starting a second proxy without repeating --stateless.
+    paths.set_process_stateless(False)
+    monkeypatch.delenv("HEADROOM_STATE", raising=False)
+    monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+    monkeypatch.delenv("_HEADROOM_CLI_STATELESS", raising=False)
+    monkeypatch.delenv("HEADROOM_TOIN_BACKEND", raising=False)
+    for key in (
+        "HEADROOM_STATE",
+        "HEADROOM_STATELESS",
+        "_HEADROOM_CLI_STATELESS",
+        "HEADROOM_TOIN_BACKEND",
+    ):
+        if key in inherited_env:
+            monkeypatch.setenv(key, inherited_env[key])
+
+    second_captured: dict[str, object] = {}
+
+    def capture_second(config, **kwargs):
+        state = paths.state_level()
+        if state != "full":
+            _check_state_level(config, state)
+        app = create_app(config)
+        second_captured["state"] = state
+        second_captured["stateless"] = config.stateless
+        second_captured["log_full_messages"] = config.log_full_messages
+        second_captured["log_file"] = app.state.proxy.logger.log_file
+        second_captured["env"] = dict(os.environ)
+
+    with patch("headroom.proxy.server.run_server", side_effect=capture_second):
+        second_result = CliRunner().invoke(main, ["proxy", "--log-messages"])
+
+    assert second_result.exit_code == 0, second_result.output
+    assert second_captured["state"] == "full"
+    assert second_captured["stateless"] is True
+    assert second_captured["log_full_messages"] is True
+    assert second_captured["log_file"] is None
+    descendant_env = second_captured["env"]
+    assert descendant_env.get("_HEADROOM_CLI_STATELESS") == "1"
+    assert descendant_env.get("HEADROOM_STATELESS") == "1"
+
+    descendant_code = (
+        "import json; from headroom import paths; "
+        "print(json.dumps({"
+        "'process_is_stateless': paths.process_is_stateless(), "
+        "'persistence_allowed': paths.persistence_allowed('descendant_workspace_write'), "
+        "'state_level': paths.state_level(), "
+        "'logs_content': paths.logs_content()"
+        "}))"
+    )
+    descendant_proc = subprocess.run(
+        [sys.executable, "-c", descendant_code],
+        env=descendant_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(descendant_proc.stdout.strip()) == {
+        "process_is_stateless": True,
+        "persistence_allowed": False,
+        "state_level": "full",
+        "logs_content": True,
+    }
+
+
 def test_ttl_observations_honor_state_full_override_and_stateless_no_write(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace

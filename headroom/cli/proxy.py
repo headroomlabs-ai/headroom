@@ -1641,8 +1641,15 @@ def proxy(
         operator_legacy_stateless = _paths.stateless_env_enabled(
             os.environ.get("HEADROOM_STATELESS")
         )
-        if stateless and (
-            bool((os.environ.get("HEADROOM_STATE") or "").strip()) or not operator_legacy_stateless
+        inherited_cli_stateless = (
+            os.environ.get("_HEADROOM_CLI_STATELESS") or ""
+        ).strip() == "1" and operator_legacy_stateless
+        if inherited_cli_stateless or (
+            stateless
+            and (
+                bool((os.environ.get("HEADROOM_STATE") or "").strip())
+                or not operator_legacy_stateless
+            )
         ):
             os.environ["_HEADROOM_CLI_STATELESS"] = "1"
         else:
