@@ -1,0 +1,20 @@
+{
+  "logs": {
+    "before": 39848,
+    "after": 756,
+    "saved": 0.9810279060429633,
+    "accuracy": 1.0
+  },
+  "search": {
+    "before": 53629,
+    "after": 39189,
+    "saved": 0.26925730481642396,
+    "accuracy": 1.0
+  },
+  "repo": {
+    "before": 33058,
+    "after": 20302,
+    "saved": 0.3858672635973138,
+    "accuracy": 1.0
+  }
+}
