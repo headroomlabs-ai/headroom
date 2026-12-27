@@ -157,3 +157,43 @@ def test_client_explicit_proxy_wins_over_bracketed_exclusion(
     # the bracketed exclusion must not route around it.
     assert not _direct(client, "https://[::1]/")
     assert os.environ["NO_PROXY"] == "[::1]"
+
+
+def test_client_mixed_case_no_proxy_suffix_override_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # urllib reads proxy vars in two passes: any case first, then names
+    # ending in lowercase "_proxy" only. "No_proxy" therefore overrides
+    # the earlier "NO_PROXY" even with lowercase no_proxy unset.
+    import urllib.request
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    monkeypatch.setenv("No_proxy", "localhost")
+    assert urllib.request.getproxies_environment()["no"] == "localhost"
+    assert tls_diagnostics.bracketed_ipv6_no_proxy_exclusions(os.environ) == ()
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    assert not _direct(client, "https://[::1]/")
+    assert os.environ["NO_PROXY"] == "[::1]"
+    assert os.environ["No_proxy"] == "localhost"
+
+
+def test_client_empty_no_proxy_mixed_case_bracketed_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An empty NO_PROXY does not shadow No_Proxy in urllib's first pass
+    # (empty values are skipped), so the bracketed entry is effective:
+    # it must be sanitized for construction and applied as an exclusion
+    # instead of crashing startup.
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("No_Proxy", "[::1]")
+    with pytest.raises(httpx.InvalidURL):
+        httpx.AsyncClient()
+    assert tls_diagnostics.bracketed_ipv6_no_proxy_exclusions(os.environ) == (("::1", None),)
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    assert _direct(client, "https://[::1]/")
+    assert os.environ["NO_PROXY"] == ""
+    assert os.environ["No_Proxy"] == "[::1]"
