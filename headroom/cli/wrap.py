@@ -230,6 +230,12 @@ from headroom.providers.mcode.hooks import (
 from headroom.providers.mcode.runtime import (
     render_setup_lines as _render_mcode_setup_lines,
 )
+from headroom.providers.mcode.state import (
+    remove_mcode_state as _remove_mcode_state,
+)
+from headroom.providers.mcode.state import (
+    write_mcode_state as _write_mcode_state,
+)
 from headroom.providers.mistral_vibe import build_launch_env as _build_mistral_vibe_launch_env
 from headroom.providers.omp import build_launch_env as _build_omp_launch_env
 from headroom.providers.omp import inject_models_override as _inject_omp_models_override
@@ -8633,7 +8639,12 @@ def grok_build(
 # ======================================================================
 
 
-def _apply_mcode_setup(port: int, provider: str, no_hooks: bool) -> bool:
+def _apply_mcode_setup(
+    port: int,
+    provider: str,
+    no_hooks: bool,
+    source_base_url: str,
+) -> bool:
     """Add the proxy-backed provider and, unless disabled, the keep-alive hooks.
 
     Returns whether the hooks were installed.
@@ -8643,11 +8654,40 @@ def _apply_mcode_setup(port: int, provider: str, no_hooks: bool) -> bool:
     except _MCodeConfigError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"  MCode config: added provider '{_MCODE_PROVIDER_NAME}' to {config_path}")
+    # The keep-alive hook has to know what the proxy forwards to: the MCode
+    # config only carries the proxy URL, never the upstream behind it.
+    _write_mcode_state(
+        port=port,
+        upstream=_derive_anthropic_upstream(source_base_url),
+        provider=provider,
+    )
     if no_hooks:
         return False
     hooks_path = _install_mcode_hooks()
     click.echo(f"  MCode hooks: installed proxy keep-alive hooks in {hooks_path}")
     return True
+
+
+def _require_headroom_proxy(port: int) -> None:
+    """Fail closed when ``--no-proxy`` is used without a Headroom proxy.
+
+    The MCode provider carries the user's API key and points at the port, so
+    any listener there receives that key. Only a Headroom proxy is
+    acceptable; a foreign process is not.
+    """
+    helpers = _live_wrap_module()
+    if not helpers._check_proxy(port):
+        raise click.ClickException(
+            f"--no-proxy requires a Headroom proxy on port {port}: nothing is listening there. "
+            "Start one with headroom wrap mcode (without --no-proxy) first."
+        )
+    payload = helpers._query_proxy_health(port)
+    if not (isinstance(payload, dict) and payload.get("service") == "headroom-proxy"):
+        raise click.ClickException(
+            f"--no-proxy requires a Headroom proxy on port {port}: the listener there is not a "
+            "Headroom proxy and would receive your API key. Start one with headroom wrap mcode "
+            "(without --no-proxy) first."
+        )
 
 
 @wrap.command("mcode")
@@ -8708,7 +8748,9 @@ def mcode(
             block = _preview_mcode_provider_block(port, provider)
         except _MCodeConfigError as exc:
             raise click.ClickException(str(exc)) from exc
-        click.echo("  Provider block that would be added to the MCode config:")
+        click.echo(
+            "  Provider block that would be added to the MCode config (secret values masked):"
+        )
         for line in block.splitlines():
             click.echo(f"    {line}")
         click.echo()
@@ -8716,12 +8758,15 @@ def mcode(
             click.echo(line)
         return
 
+    if no_proxy:
+        _require_headroom_proxy(port)
+
     if prepare_only:
-        _apply_mcode_setup(port, provider, no_hooks)
+        _apply_mcode_setup(port, provider, no_hooks, source_base_url)
         return
 
     def _print_mcode_setup(actual_port: int) -> None:
-        hooks_installed = _apply_mcode_setup(actual_port, provider, no_hooks)
+        hooks_installed = _apply_mcode_setup(actual_port, provider, no_hooks, source_base_url)
         for line in _render_mcode_setup_lines(
             actual_port,
             source_base_url,
@@ -8751,13 +8796,15 @@ def unwrap_mcode() -> None:
     click.echo()
     status, config_path = _restore_mcode_provider_config()
     if status == "restored":
-        click.echo(f"  Restored the MCode config from the Headroom backup: {config_path}")
+        click.echo(f"  Restored the missing MCode config from the Headroom backup: {config_path}")
     elif status == "cleaned":
         click.echo(f"  Removed the Headroom provider from {config_path}")
     else:
         click.echo("  No Headroom provider found in the MCode config.")
     hooks_path = _uninstall_mcode_hooks()
     click.echo(f"  Removed Headroom hooks from {hooks_path}")
+    if _remove_mcode_state():
+        click.echo("  Removed the Headroom proxy state file.")
 
 
 # ======================================================================# Cline (VS Code extension)
