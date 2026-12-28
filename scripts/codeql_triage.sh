@@ -200,6 +200,7 @@ created="$(gh issue create --repo "$REPO" \
   --title "CodeQL triage: week of $week_start ($count critical/high open)" \
   --body-file body.md \
   --assignee "$TRIAGE_ASSIGNEE" \
-  --label "security,$priority")"
+  --label security \
+  --label "$priority")"
 echo "Week $week_key: opened $created."
 supersede_older_weeks "${created##*/}"
