@@ -131,6 +131,31 @@ def test_unwrap_mcode_restores_the_config(tmp_path: Path, monkeypatch) -> None:
     assert "SessionStart" not in hooks["hooks"]
 
 
+def test_unwrap_mcode_refuses_to_overwrite_a_malformed_hooks_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+    CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    (tmp_path / "hooks.json").write_text("{broken", encoding="utf-8")
+    result = CliRunner().invoke(unwrap, ["mcode"])
+    assert result.exit_code != 0
+    assert "not valid JSON" in result.output
+    assert (tmp_path / "hooks.json").read_text(encoding="utf-8") == "{broken"
+
+
+def test_wrap_mcode_reports_a_disabled_hooks_file(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    (tmp_path / "hooks.json").write_text(
+        json.dumps({"enabled": False, "hooks": {}}),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    assert result.exit_code == 0
+    assert "hooks file is disabled" in result.output
+    data = json.loads((tmp_path / "hooks.json").read_text(encoding="utf-8"))
+    assert data["enabled"] is False
+
+
 def test_unwrap_mcode_stops_the_hook_started_proxy(tmp_path: Path, monkeypatch) -> None:
     _prepare(tmp_path, monkeypatch)
     CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])

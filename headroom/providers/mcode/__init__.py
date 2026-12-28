@@ -29,10 +29,13 @@ from .config import (
 from .hooks import (
     HOOK_MARKER,
     HOOK_TIMEOUT_SECONDS,
+    MCodeHooksError,
+    hooks_enabled,
     install_headroom_hooks,
     mcode_hooks_path,
     render_headroom_hooks,
     uninstall_headroom_hooks,
+    validate_headroom_hooks,
 )
 from .keepalive import ensure_mcode_proxy
 from .runtime import MCodeProxyTargets, build_proxy_targets, render_setup_lines
@@ -44,11 +47,13 @@ __all__ = [
     "HOOK_TIMEOUT_SECONDS",
     "MCODE_PROVIDER_NAME",
     "MCodeConfigError",
+    "MCodeHooksError",
     "MCodeProxyTargets",
     "build_proxy_targets",
     "derive_anthropic_upstream",
     "ensure_mcode_proxy",
     "find_provider_block",
+    "hooks_enabled",
     "inject_mcode_provider_config",
     "install_headroom_hooks",
     "mcode_backup_path",
@@ -64,4 +69,5 @@ __all__ = [
     "restore_mcode_provider_config",
     "strip_provider_block",
     "uninstall_headroom_hooks",
+    "validate_headroom_hooks",
 ]

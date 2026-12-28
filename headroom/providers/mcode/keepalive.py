@@ -163,7 +163,19 @@ def _spawn_detached_proxy(command: list[str], log_path: Path, cwd: str | None = 
     else:
         kwargs["start_new_session"] = True
     try:
-        process = subprocess.Popen(command, **kwargs)
+        try:
+            process = subprocess.Popen(command, **kwargs)
+        except FileNotFoundError:
+            if not cwd or Path(cwd).is_dir():
+                raise
+            # The directory disappeared between the check and the spawn.
+            logger.warning(
+                "the directory %s the MCode proxy was started in is gone; starting the "
+                "proxy in the current directory instead",
+                cwd,
+            )
+            kwargs.pop("cwd", None)
+            process = subprocess.Popen(command, **kwargs)
     finally:
         # The child inherited the descriptor, so the parent's copy is dead
         # weight. Closing it (even when Popen raises) avoids leaking one fd
@@ -201,6 +213,29 @@ def _record_pid(state: MCodeProxyState, pid: int, data_dir: Path | None) -> None
         logger.warning("could not record the MCode proxy process id: %s", exc)
 
 
+def _resolve_cwd(state: MCodeProxyState) -> str | None:
+    """Working directory for the replacement proxy.
+
+    The proxy resolves its memory database under its working directory, so
+    the replacement has to run where the original ran. A directory that is
+    gone must not keep the proxy from starting: the replacement starts in
+    the current directory instead. With memory enabled the saved memories
+    are not visible any more, so that case is reported with a hint.
+    """
+    if not state.cwd:
+        return None
+    if Path(state.cwd).is_dir():
+        return state.cwd
+    if state.memory or state.learn:
+        logger.warning(
+            "the directory %s the MCode proxy was started in is gone; the replacement starts "
+            "in the current directory, so the saved memories are not visible any more. Run "
+            "headroom wrap mcode from the project directory to keep using them.",
+            state.cwd,
+        )
+    return None
+
+
 def _ensure_proxy(data_dir: Path | None, *, timeout_seconds: float) -> bool:
     """Body of :func:`ensure_mcode_proxy`, without the safety net."""
     state = read_mcode_state(data_dir)
@@ -235,7 +270,7 @@ def _ensure_proxy(data_dir: Path | None, *, timeout_seconds: float) -> bool:
         memory=state.memory,
         learn=state.learn,
     )
-    pid = _spawn_detached_proxy(command, log_path, cwd=state.cwd or None)
+    pid = _spawn_detached_proxy(command, log_path, cwd=_resolve_cwd(state))
     _record_pid(state, pid, data_dir)
     return _wait_for_ready(state.port, timeout_seconds)
 

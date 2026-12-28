@@ -155,13 +155,29 @@ def test_restart_runs_in_the_recorded_directory(
     # The proxy resolves its memory database under its working directory, so
     # the replacement has to run where the original ran.
     monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
-    _write_state(tmp_path, cwd="/tmp/project")
+    _write_state(tmp_path, cwd=str(tmp_path))
     monkeypatch.setattr(keepalive, "_port_has_listener", lambda port: False)
     answers = iter([False, True])
     monkeypatch.setattr(keepalive, "_is_headroom_proxy", lambda port: next(answers, True))
     spawned = _capture_spawns(monkeypatch)
     assert keepalive.ensure_mcode_proxy(timeout_seconds=1.0) is True
-    assert spawned[0][2] == "/tmp/project"
+    assert spawned[0][2] == str(tmp_path)
+
+
+def test_restart_starts_in_the_current_directory_when_the_recorded_one_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A directory that is gone must not keep the proxy from starting.
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
+    _write_state(tmp_path, memory=True, cwd=str(tmp_path / "moved-away"))
+    monkeypatch.setattr(keepalive, "_port_has_listener", lambda port: False)
+    answers = iter([False, True])
+    monkeypatch.setattr(keepalive, "_is_headroom_proxy", lambda port: next(answers, True))
+    spawned = _capture_spawns(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="headroom.providers.mcode.keepalive"):
+        assert keepalive.ensure_mcode_proxy(timeout_seconds=1.0) is True
+    assert spawned[0][2] is None
+    assert "is gone" in caplog.text
 
 
 def test_spawn_failure_returns_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

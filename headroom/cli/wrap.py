@@ -222,10 +222,19 @@ from headroom.providers.mcode.config import (
     restore_mcode_provider_config as _restore_mcode_provider_config,
 )
 from headroom.providers.mcode.hooks import (
+    MCodeHooksError as _MCodeHooksError,
+)
+from headroom.providers.mcode.hooks import (
+    hooks_enabled as _mcode_hooks_enabled,
+)
+from headroom.providers.mcode.hooks import (
     install_headroom_hooks as _install_mcode_hooks,
 )
 from headroom.providers.mcode.hooks import (
     uninstall_headroom_hooks as _uninstall_mcode_hooks,
+)
+from headroom.providers.mcode.hooks import (
+    validate_headroom_hooks as _validate_mcode_hooks,
 )
 from headroom.providers.mcode.keepalive import (
     stop_mcode_proxy as _stop_mcode_proxy,
@@ -8687,8 +8696,16 @@ def _apply_mcode_setup(
     )
     if no_hooks:
         return False
-    hooks_path = _install_mcode_hooks()
+    try:
+        hooks_path = _install_mcode_hooks()
+    except _MCodeHooksError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"  MCode hooks: installed proxy keep-alive hooks in {hooks_path}")
+    if not _mcode_hooks_enabled():
+        click.echo(
+            "  Note: the MCode hooks file is disabled, so the keep-alive hook stays inactive "
+            "until hooks are enabled in MCode."
+        )
     return True
 
 
@@ -8832,6 +8849,12 @@ def unwrap_mcode() -> None:
     click.echo("  ║          HEADROOM UNWRAP: MCODE               ║")
     click.echo("  ╚═══════════════════════════════════════════════╝")
     click.echo()
+    # A hooks file that cannot be read is the user's to repair, and it
+    # must not be overwritten: fail before anything is changed.
+    try:
+        _validate_mcode_hooks()
+    except _MCodeHooksError as exc:
+        raise click.ClickException(str(exc)) from exc
     status, config_path = _restore_mcode_provider_config()
     if status == "restored":
         click.echo(f"  Restored the missing MCode config from the Headroom backup: {config_path}")
@@ -8839,7 +8862,10 @@ def unwrap_mcode() -> None:
         click.echo(f"  Removed the Headroom provider from {config_path}")
     else:
         click.echo("  No Headroom provider found in the MCode config.")
-    hooks_path = _uninstall_mcode_hooks()
+    try:
+        hooks_path = _uninstall_mcode_hooks()
+    except _MCodeHooksError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"  Removed Headroom hooks from {hooks_path}")
     if _stop_mcode_proxy():
         click.echo("  Stopped the Headroom proxy started by the keep-alive hook.")
