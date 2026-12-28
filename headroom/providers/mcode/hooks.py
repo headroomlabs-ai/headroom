@@ -13,7 +13,7 @@ configuration lives in ``<data dir>/hooks.json``::
               {
                 "type": "command",
                 "name": "Headroom proxy keep-alive",
-                "command": "headroom init hook ensure",
+                "command": "headroom init hook ensure --agent mcode",
                 "timeout": 10
               }
             ]
@@ -22,9 +22,14 @@ configuration lives in ``<data dir>/hooks.json``::
       }
     }
 
-The hook only makes sure the local proxy is running. Compression happens
-inside the proxy, before the provider call, so nothing in the agent's
-context has to change.
+The hook keeps the local proxy alive. `headroom wrap mcode` records the
+proxy it pointed the MCode provider at, and the hook starts that proxy
+again when it is gone -- so a session that begins after the proxy died
+still has a working upstream. The hook is best-effort: it never fails
+the session start.
+
+Compression happens inside the proxy, before the provider call, so
+nothing in the agent's context has to change.
 
 MCode caps a hook timeout at 10 seconds and names tools with their native
 lowercase names (``bash``, ``read``, ``write``, ``edit``, ``task``), which
@@ -47,8 +52,8 @@ HOOK_MARKER = "headroom"
 # MCode rejects hook timeouts above 10 seconds.
 HOOK_TIMEOUT_SECONDS = 10
 
-# Command that makes sure a durable proxy deployment is alive.
-KEEP_ALIVE_COMMAND = "headroom init hook ensure"
+# Command that makes sure the recorded MCode proxy is alive.
+KEEP_ALIVE_COMMAND = "headroom init hook ensure --agent mcode"
 
 
 def mcode_hooks_path(data_dir: Path | None = None) -> Path:

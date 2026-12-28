@@ -1287,10 +1287,30 @@ def init_hook() -> None:
     """Internal hook helpers."""
 
 
+def _ensure_mcode_proxy() -> bool:
+    """Best-effort: make sure the proxy the MCode provider points at is alive.
+
+    The MCode keep-alive hook runs inside the session start, so a failure
+    is logged and swallowed: the user must still be able to work.
+    """
+    try:
+        from headroom.providers.mcode.keepalive import ensure_mcode_proxy
+
+        return ensure_mcode_proxy()
+    except Exception as exc:  # noqa: BLE001 - a hook must never break the session
+        logger.warning("headroom: could not keep the MCode proxy alive: %s", exc)
+        return False
+
+
 @init_hook.command("ensure")
 @click.option("--profile", default=None, help="Explicit deployment profile to ensure.")
 @click.option("--marker", default=None, hidden=True)
-def init_hook_ensure(profile: str | None, marker: str | None) -> None:
+@click.option(
+    "--agent",
+    default=None,
+    help="Agent whose keep-alive hook should be ensured (currently only 'mcode').",
+)
+def init_hook_ensure(profile: str | None, marker: str | None, agent: str | None) -> None:
     """Best-effort ensure used by installed agent hooks."""
 
     def _has_manifest(name: str) -> bool:
@@ -1299,6 +1319,14 @@ def init_hook_ensure(profile: str | None, marker: str | None) -> None:
             return load_manifest(name) is not None
         except ManifestError:
             return False
+
+    if agent == "mcode":
+        # MCode caps its hook timeout at 10 seconds, so the agent-specific
+        # keep-alive runs before the deployment path, which can wait on a
+        # supervised proxy for much longer.
+        _ensure_mcode_proxy()
+    elif agent:
+        logger.warning("headroom: unknown agent %r in the keep-alive hook", agent)
 
     profiles: list[str] = []
     if profile:

@@ -6,6 +6,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from headroom.cli.wrap import unwrap, wrap
+from headroom.providers.mcode.state import read_mcode_state
 
 CONFIG = """\
 logLevel: info
@@ -38,6 +39,14 @@ def test_wrap_mcode_dry_run_shows_provider_block(tmp_path: Path, monkeypatch) ->
     assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == CONFIG
 
 
+def test_wrap_mcode_dry_run_masks_the_api_key(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    result = CliRunner().invoke(wrap, ["mcode", "--dry-run", "--port", "8787"])
+    assert result.exit_code == 0
+    assert "sk-test" not in result.output
+    assert "apiKey: ***redacted***" in result.output
+
+
 def test_wrap_mcode_prepare_only_adds_provider_and_hooks(tmp_path: Path, monkeypatch) -> None:
     _prepare(tmp_path, monkeypatch)
     result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
@@ -49,11 +58,32 @@ def test_wrap_mcode_prepare_only_adds_provider_and_hooks(tmp_path: Path, monkeyp
     assert "SessionStart" in hooks["hooks"]
 
 
+def test_wrap_mcode_records_the_proxy_state(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    assert result.exit_code == 0
+    state = read_mcode_state(tmp_path)
+    assert state is not None
+    assert state.port == 8787
+    assert state.upstream == "https://agent.minimaxi.com/mavis/api/v1/llm"
+    assert state.provider == "minimax"
+
+
 def test_wrap_mcode_no_hooks_skips_hook_install(tmp_path: Path, monkeypatch) -> None:
     _prepare(tmp_path, monkeypatch)
     result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--no-hooks"])
     assert result.exit_code == 0
     assert not (tmp_path / "hooks.json").exists()
+
+
+def test_wrap_mcode_no_proxy_requires_a_headroom_proxy(tmp_path: Path, monkeypatch) -> None:
+    # The MCode provider carries the API key, so an unverified listener on
+    # the port must never be pointed at.
+    _prepare(tmp_path, monkeypatch)
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--no-proxy"])
+    assert result.exit_code != 0
+    assert "requires a Headroom proxy" in result.output
+    assert "minimax-headroom" not in (tmp_path / "config.yaml").read_text(encoding="utf-8")
 
 
 def test_unwrap_mcode_restores_the_config(tmp_path: Path, monkeypatch) -> None:
@@ -64,3 +94,12 @@ def test_unwrap_mcode_restores_the_config(tmp_path: Path, monkeypatch) -> None:
     assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == CONFIG
     hooks = json.loads((tmp_path / "hooks.json").read_text(encoding="utf-8"))
     assert "SessionStart" not in hooks["hooks"]
+
+
+def test_unwrap_mcode_removes_the_proxy_state(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    assert read_mcode_state(tmp_path) is not None
+    result = CliRunner().invoke(unwrap, ["mcode"])
+    assert result.exit_code == 0
+    assert read_mcode_state(tmp_path) is None

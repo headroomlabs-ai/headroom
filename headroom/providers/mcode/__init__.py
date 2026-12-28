@@ -34,6 +34,7 @@ from .hooks import (
     render_headroom_hooks,
     uninstall_headroom_hooks,
 )
+from .keepalive import ensure_mcode_proxy
 from .runtime import MCodeProxyTargets, build_proxy_targets, render_setup_lines
 
 __all__ = [
@@ -46,6 +47,7 @@ __all__ = [
     "MCodeProxyTargets",
     "build_proxy_targets",
     "derive_anthropic_upstream",
+    "ensure_mcode_proxy",
     "find_provider_block",
     "inject_mcode_provider_config",
     "install_headroom_hooks",
