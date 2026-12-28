@@ -18,6 +18,7 @@
 pub mod adaptive_sizer;
 pub mod anchor_selector;
 pub mod code_compressor;
+pub mod code_view;
 pub mod content_detector;
 pub mod detection;
 pub mod diff_compressor;
@@ -41,6 +42,7 @@ pub use code_compressor::{
     detect_language, CodeAwareCompressor, CodeCompressionResult, CodeCompressorConfig,
     CodeLanguage, DocstringMode,
 };
+pub use code_view::detect_routing_content_type;
 pub use content_detector::{
     detect_content_type, is_json_array_of_dicts, ContentType, DetectionResult,
 };

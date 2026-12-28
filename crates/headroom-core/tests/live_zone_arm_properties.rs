@@ -31,7 +31,9 @@ mod common;
 
 use common::{body_with_tool_result, dispatch, python_module_source, sha256};
 use headroom_core::transforms::live_zone::threshold_for;
-use headroom_core::transforms::{detect_content_type, BlockAction, ContentType, LiveZoneOutcome};
+use headroom_core::transforms::{
+    detect_routing_content_type, BlockAction, ContentType, LiveZoneOutcome,
+};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
@@ -728,7 +730,7 @@ fn plain_text_arm_preserves_bytes_outside_the_compressed_block() {
 // asserting the fix worked.
 
 /// Sample count for the reach-fraction measurement below. Classification
-/// runs through `detect_content_type` only — no compressor is ever
+/// runs through `detect_routing_content_type` only — no compressor is ever
 /// invoked — so this stays well under a second even at this size.
 const REACH_SAMPLE_COUNT: u32 = 5_000;
 
@@ -737,7 +739,7 @@ const REACH_SAMPLE_COUNT: u32 = 5_000;
 /// would reach a `dispatch_compressor` arm (as opposed to being filtered
 /// out at `BelowByteThreshold` before any compressor runs), broken down
 /// by content type. Classification uses the SAME public function the
-/// dispatcher itself calls (`headroom_core::transforms::detect_content_type`,
+/// dispatcher itself calls (`headroom_core::transforms::detect_routing_content_type`,
 /// invoked from `live_zone.rs` right before `compress_one_block`'s
 /// threshold gate — see that call site), on the same raw content-text
 /// string this file's own `body_with_tool_result` embeds, so this
@@ -784,7 +786,7 @@ fn dispatch_reach_fractions_meet_floor() {
             continue;
         }
         sampled += 1;
-        let detected = detect_content_type(&text);
+        let detected = detect_routing_content_type(&text);
         let reached = text.len() >= threshold_for(detected.content_type);
         if reached {
             reached_total += 1;

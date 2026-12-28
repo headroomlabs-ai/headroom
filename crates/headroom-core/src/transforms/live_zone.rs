@@ -111,7 +111,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
-use super::content_detector::{detect_content_type, ContentType};
+use super::code_view::detect_routing_content_type;
+use super::content_detector::ContentType;
 use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
 use super::kompress::{CompressOptions, Kompress, KompressConfig};
@@ -1129,7 +1130,7 @@ fn compress_anthropic_live_zone_since(
                 content_byte_range,
                 tool_use_id,
             } => {
-                let detected = detect_content_type(&content_text);
+                let detected = detect_routing_content_type(&content_text);
                 let terminal_cleanup = block_type == "tool_result"
                     && tool_use_id.is_some_and(|id| cleanable.contains(&id));
                 let outcome: BlockOutcome = compress_one_block(
@@ -1151,7 +1152,7 @@ fn compress_anthropic_live_zone_since(
                 content_text,
                 content_byte_range,
             } => {
-                let detected = detect_content_type(&content_text);
+                let detected = detect_routing_content_type(&content_text);
                 compress_one_block(
                     &content_text,
                     detected.content_type,
@@ -2716,7 +2717,7 @@ pub fn compress_openai_chat_live_zone(
     let mut replacements: Vec<Replacement> = Vec::new();
 
     for (msg_idx, slot) in all_slots {
-        let detected = detect_content_type(&slot.content_text);
+        let detected = detect_routing_content_type(&slot.content_text);
         let outcome = compress_one_block(
             &slot.content_text,
             detected.content_type,
@@ -3229,7 +3230,7 @@ pub fn compress_openai_responses_live_zone(
             });
             continue;
         }
-        let detected = detect_content_type(&slot.content_text);
+        let detected = detect_routing_content_type(&slot.content_text);
         let outcome = compress_one_block(
             &slot.content_text,
             detected.content_type,

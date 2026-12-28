@@ -8,6 +8,9 @@ view read as PLAIN_TEXT and went to Kompress, whose word-dropping corrupts code.
 from __future__ import annotations
 
 import importlib.util
+import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -415,3 +418,20 @@ def test_keyword_like_prose_lines_do_not_make_fenced_prose_code(
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
 def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.LOG
+
+
+_SHARED_CASES = json.loads(
+    (Path(__file__).parent / "parity" / "code_view_routing" / "cases.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+@pytest.mark.parametrize("case", _SHARED_CASES, ids=lambda case: case["id"])
+def test_shared_cases_match_the_rust_live_zone(
+    monkeypatch: pytest.MonkeyPatch, case: dict[str, Any]
+) -> None:
+    # crates/headroom-core/tests/live_zone_numbered_code.rs checks the same cases.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    view = content_router._try_detect_code_view(case["text"])
+    assert (view is not None) is case["is_code_view"]
