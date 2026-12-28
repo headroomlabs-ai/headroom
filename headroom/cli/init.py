@@ -1587,8 +1587,10 @@ def _init_runtime_options(
 
     The saved region and any-llm provider belong to the saved backend. The
     region is kept only while the backend stays on the same cloud, and the
-    provider only while both backends select the any-llm adapter (``anyllm``
-    or any ``anyllm-*`` name); leaving any-llm clears it. On a switch to Bedrock or Vertex from any other
+    provider while the backend name is unchanged or both backends select the
+    any-llm adapter (``anyllm`` or any ``anyllm-*`` name); switching to another
+    backend clears it. An unchanged backend keeps every saved value, so a run
+    without options changes nothing and never stops the shared proxy. On a switch to Bedrock or Vertex from any other
     backend, a saved region may name the wrong cloud and the proxy's default
     is an AWS region, so ``--region`` is required. On a switch to a backend
     without a region, the saved one is dropped, so it cannot carry over into
@@ -1613,7 +1615,8 @@ def _init_runtime_options(
     if "anyllm_provider" not in given:
         options["anyllm_provider"] = (
             previous.anyllm_provider
-            if _is_anyllm_backend(backend) and _is_anyllm_backend(saved_backend)
+            if backend == saved_backend
+            or (_is_anyllm_backend(backend) and _is_anyllm_backend(saved_backend))
             else None
         )
     if "region" not in given:

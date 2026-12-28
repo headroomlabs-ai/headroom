@@ -750,6 +750,71 @@ def test_leaving_anyllm_clears_the_saved_provider(init_env, monkeypatch, saved) 
     assert _proxy_provider(init_cli) is None
 
 
+def _runtime_snapshot(init_cli) -> tuple:
+    manifest = _manifest(init_cli)
+    return (
+        manifest.port,
+        manifest.backend,
+        manifest.region,
+        manifest.anyllm_provider,
+        manifest.memory_enabled,
+        list(manifest.proxy_args),
+    )
+
+
+def test_no_routing_keeps_a_provider_on_an_unchanged_backend_and_the_shared_proxy_running(
+    init_env, monkeypatch
+) -> None:
+    """A provider the backend ignores is still kept: dropping it stopped Codex's proxy (review on #5186)."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--anyllm-provider", "openai", "claude")
+    manifest = _manifest(init_cli)
+    manifest.targets = sorted({*manifest.targets, "codex"})  # Codex shares this proxy
+    init_cli.save_manifest(manifest)
+    before = _runtime_snapshot(init_cli)
+    stopped: list[object] = []
+    monkeypatch.setattr(init_cli, "stop_runtime", lambda m: stopped.append(m))
+
+    _init(runner, fake_main, "claude", "--no-routing")
+
+    assert stopped == []
+    assert _runtime_snapshot(init_cli) == before
+    assert _manifest(init_cli).anyllm_provider == "openai"
+    assert "codex" in _manifest(init_cli).targets
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        ["--anyllm-provider", "openai"],
+        ["--backend", "bedrock", "--region", "us-west-2", "--memory"],
+        ["--backend", "litellm-vertex", "--region", "us-east5"],
+        ["--backend", "anyllm-groq", "--anyllm-provider", "groq", "--memory"],
+        ["--backend", "anyllm", "--anyllm-provider", "mistral"],
+        ["--port", "18787", "--backend", "bedrock", "--anyllm-provider", "openai", "--memory"],
+    ],
+)
+def test_no_routing_without_options_never_changes_or_stops_the_runtime(
+    init_env, monkeypatch, setup
+) -> None:
+    """Undoing routing alone leaves the shared runtime exactly as it was, whatever was saved."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, *setup, "claude")
+    before = _runtime_snapshot(init_cli)
+    stopped: list[object] = []
+    monkeypatch.setattr(init_cli, "stop_runtime", lambda m: stopped.append(m))
+
+    _init(runner, fake_main, "claude", "--no-routing")
+    _init(runner, fake_main, "claude", "--no-routing")  # and again: still a no-op
+
+    assert stopped == []
+    assert _runtime_snapshot(init_cli) == before
+
+
 def test_anyllm_provider_on_a_non_anyllm_backend_is_still_called_ignored(
     init_env, monkeypatch
 ) -> None:
