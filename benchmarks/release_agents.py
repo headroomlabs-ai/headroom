@@ -74,8 +74,8 @@ def run(model: str, log_dir: Path) -> dict[str, dict[str, float]]:
     from inspect_ai import Task, eval
     from inspect_ai.dataset import Sample
     from inspect_ai.model import ChatMessage, ModelOutput, get_model
-    from inspect_ai.scorer import CORRECT, match
-    from inspect_ai.solver import generate, use_tools
+    from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer
+    from inspect_ai.solver import TaskState, generate, use_tools
     from inspect_ai.tool import Tool, tool
     from inspect_ai.util import store
 
@@ -107,6 +107,15 @@ def run(model: str, log_dir: Path) -> dict[str, dict[str, float]]:
         code = re.search(r"\b([A-Z]+_[A-Z]+_\d+)\b", text)
         return ModelOutput.from_content("replay", code[1] if code else "missing")
 
+    # Inspect's match("exact") strips punctuation, including underscores.
+    @scorer(metrics=[accuracy()])
+    def error_code() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            answer = state.output.completion.strip()
+            return Score(value=CORRECT if answer == target.text else INCORRECT, answer=answer)
+
+        return score
+
     epochs = 1 if model == "replay" else 3
     task = Task(
         name="release_compression",
@@ -120,7 +129,7 @@ def run(model: str, log_dir: Path) -> dict[str, dict[str, float]]:
             for name, (index, _, answer) in CASES.items()
         ],
         solver=[use_tools(lookup()), generate()],
-        scorer=match(location="exact", ignore_case=False),
+        scorer=error_code(),
         message_limit=8,
     )
     agent = get_model("mockllm/replay", custom_outputs=replay) if model == "replay" else model
@@ -152,7 +161,7 @@ def run(model: str, log_dir: Path) -> dict[str, dict[str, float]]:
                 raw, compressed = sample.store[key]
                 before += raw
                 after += compressed
-            if sample.scores and sample.scores["match"].value == CORRECT:
+            if sample.scores and sample.scores["error_code"].value == CORRECT:
                 correct += 1
         results[name] = {
             "before": before,
@@ -188,7 +197,7 @@ def main() -> None:
         raise SystemExit("Only a successful replay can update the baseline")
     results = run(args.model, args.log_dir)
     report = json.dumps(results, indent=2) + "\n"
-    print(report)
+    print(report, end="")
     if args.update_baseline:
         if any(r["accuracy"] != 1 or r["saved"] <= 0 for r in results.values()):
             raise SystemExit("Only a successful replay can update the baseline")

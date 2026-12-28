@@ -81,3 +81,25 @@ def test_baseline_update_rejects_failed_or_live_runs(
     with pytest.raises(SystemExit, match="successful replay"):
         release_agents.main()
     assert not baseline.exists()
+
+
+def test_replay_ignores_only_surrounding_whitespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    pytest.importorskip("inspect_ai")
+    from inspect_ai.model import ModelOutput
+
+    from benchmarks.release_agents import run
+
+    original = ModelOutput.from_content
+
+    def format_answer(model: str, content: str) -> ModelOutput:
+        if content == "DISK_FULL_72":
+            content += "_"
+        return original(model, f" {content}\n")
+
+    monkeypatch.setattr(ModelOutput, "from_content", format_answer)
+    results = run("replay", tmp_path)
+    assert results["logs"]["accuracy"] == 0
+    assert results["search"]["accuracy"] == 1

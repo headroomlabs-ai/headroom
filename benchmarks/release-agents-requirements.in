@@ -1,0 +1,4 @@
+inspect-ai==0.3.298
+openai==3.76.1
+anthropic==2.25.0
+maturin>=1.5,<2.0

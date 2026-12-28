@@ -29,7 +29,12 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install benchmark dependencies
-        run: python -m pip install -e . -r benchmarks/release-agents-requirements.txt
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --require-hashes --only-binary=:all: -r benchmarks/release-agents-requirements.txt
+          PIP_NO_INDEX=1 maturin develop --locked
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - name: Replay reference agents
         run: python -m benchmarks.release_agents
       - name: Run live agents

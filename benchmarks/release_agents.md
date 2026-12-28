@@ -8,12 +8,28 @@ local path or run a command.
 
 ## Run locally
 
-Use Python 3.13 and the repository Rust toolchain. From the repository root, run
+Use Linux x86-64, Python 3.13 and the repository Rust toolchain. Start with a
+fresh virtual environment. From the repository root, run
 
 ```sh
-python -m pip install -e . -r benchmarks/release-agents-requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --require-hashes --only-binary=:all: -r benchmarks/release-agents-requirements.txt
+PIP_NO_INDEX=1 maturin develop --locked
 export HEADROOM_OFFLINE=1
 python -m benchmarks.release_agents
+```
+
+The lock covers Headroom's dependencies, the providers, Inspect and Maturin.
+Pip checks wheel hashes. Maturin builds the extension with the committed
+`Cargo.lock`. `PIP_NO_INDEX=1` stops the build if Headroom needs a package that
+is not in the lock. To refresh the lock, run the command at the top of
+`release-agents-requirements.txt` with `--upgrade` on Linux x86-64. Repeat the
+clean install, then compare the replay with the baseline.
+
+```sh
+python -m benchmarks.release_agents > .venv/replay.json
+diff -u benchmarks/release_agents.json .venv/replay.json
 ```
 
 The default replay extracts the next path and answer from the compressed
@@ -41,7 +57,8 @@ two required files per completed pair. It excludes prompts and generated tokens.
 - Each workflow must stay within five percentage points of its reference byte
   savings or improve on them.
 - Replay must solve all three incidents. Each live model gets three attempts
-  per incident at temperature zero and must solve at least two. A missing file
+  per incident at temperature zero and must solve at least two. Answers must
+  match the code exactly after trimming surrounding whitespace. A missing file
   read counts as a failed attempt even if the model guesses the answer.
 - Inspect errors and missing workflows fail the run. Check the trajectory
   before attributing a failure to compression. Provider errors and model
