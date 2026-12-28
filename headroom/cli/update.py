@@ -2,7 +2,7 @@
 
 Detects how Headroom was installed and runs the matching upgrade command, or
 refuses with clear guidance when in-tool self-update isn't appropriate (git
-checkout, editable install, Docker image, system package manager).
+checkout, editable install, Docker image, Nix store, system package manager).
 
 The upgrade always runs through ``sys.executable -m pip`` for the pip path so
 it can never touch a different interpreter than the one actually running
@@ -107,6 +107,16 @@ def _package_location() -> str | None:
         return _norm(str(distribution(PACKAGE_NAME).locate_file("")))
     except Exception:
         return None
+
+
+def _is_nix_store_install(location: str | None) -> bool:
+    """True when the distribution itself lives in the Nix store.
+
+    Only the package location counts: a pipx, uv or plain venv created with a
+    Nix-provided interpreter also has ``sys.executable`` in the store, but its
+    site-packages are writable and pip works there.
+    """
+    return bool(location) and str(location).startswith("/nix/store/")
 
 
 def _user_site() -> str | None:
@@ -362,13 +372,14 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
       1. git checkout            → refuse (`git pull`)
       2. editable install        → refuse (reinstall from source)
       3. explicit HEADROOM_IN_DOCKER → refuse (official image opt-out)
-      4. pipx                    → `pipx upgrade`
-      5. uv tool                 → `uv tool upgrade`
-      6. venv / virtualenv / conda → `sys.executable -m pip install -U`
-      7. user-site (`pip --user`)  → `sys.executable -m pip install -U --user`
-      8. bare /.dockerenv (system interpreter) → refuse (pull a new image)
-      9. externally-managed system Python (PEP 668) → refuse with guidance
-     10. writable global Python  → `sys.executable -m pip install -U` (last resort)
+      4. Nix store               → refuse (upgrade with Nix)
+      5. pipx                    → `pipx upgrade`
+      6. uv tool                 → `uv tool upgrade`
+      7. venv / virtualenv / conda → `sys.executable -m pip install -U`
+      8. user-site (`pip --user`)  → `sys.executable -m pip install -U --user`
+      9. bare /.dockerenv (system interpreter) → refuse (pull a new image)
+     10. externally-managed system Python (PEP 668) → refuse with guidance
+     11. writable global Python  → `sys.executable -m pip install -U` (last resort)
     """
     if _is_source_checkout():
         return InstallMethod(
@@ -397,6 +408,19 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
             can_self_update=False,
             guidance=(
                 "Running inside a container — pull a newer Headroom image instead of self-updating."
+            ),
+        )
+
+    # A Nix build runs from a virtualenv in the read-only store, so it has to be
+    # ruled out before the venv branch below plans a pip upgrade into it.
+    if _is_nix_store_install(_package_location()):
+        return InstallMethod(
+            kind="nix",
+            can_self_update=False,
+            guidance=(
+                "Installed from the Nix store, which is read-only. Update it with Nix: "
+                "`nix profile upgrade <name>` (see `nix profile list`), or `nix flake update` "
+                "in the flake that provides Headroom."
             ),
         )
 
@@ -486,8 +510,8 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     """Update Headroom to the latest release.
 
     Detects pipx / uv tool / pip installs and runs the right upgrade. Refuses
-    (with guidance) for git checkouts, editable installs, Docker, and system
-    Python.
+    (with guidance) for git checkouts, editable installs, Docker, Nix, and
+    system Python.
     """
     current = installed_version()
 

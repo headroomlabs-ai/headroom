@@ -1,6 +1,6 @@
 ---
 title: Installation
-description: Install Headroom via pip, npm, or Docker. Includes all Python extras, TypeScript setup, Docker image tags, and environment variables.
+description: Install Headroom via pip, npm, Nix, or Docker. Includes all Python extras, TypeScript setup, Docker image tags, and environment variables.
 ---
 
 ---
@@ -192,6 +192,59 @@ Check which Python an existing `pipx` environment uses:
 ```bash
 pipx list
 ```
+
+### Nix
+
+The repository is a flake for `x86_64-linux`, `aarch64-linux`, and
+`aarch64-darwin`. It builds the CLI with the `all` extras from the versions
+pinned in `uv.lock` and `Cargo.lock`. You need Nix with the `nix-command` and
+`flakes` features enabled.
+
+```bash
+# Run once, without installing
+nix run github:headroomlabs-ai/headroom -- --version
+
+# Put headroom on PATH in a temporary shell
+nix shell github:headroomlabs-ai/headroom
+
+# Install into your profile
+nix profile install github:headroomlabs-ai/headroom
+```
+
+The first build compiles the Rust extension, because no binary cache is
+published. Add `/v<version>` to the URL to build a release tag instead of
+`main`.
+
+For NixOS or Home Manager, add the flake as an input and install its package:
+
+```nix
+{
+  inputs.headroom.url = "github:headroomlabs-ai/headroom";
+
+  # In a module that receives `inputs` and `pkgs`:
+  environment.systemPackages = [
+    inputs.headroom.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
+Choose other [extras](#extras) with `override`:
+
+```nix
+inputs.headroom.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
+  extras = [ "all" "bedrock" ];
+}
+```
+
+The Nix store is read-only, so `headroom update` does not upgrade this install.
+Use `nix profile upgrade <name>` (the name is in `nix profile list`), or
+`nix flake update headroom` in your own flake. A
+[persistent deployment](/docs/persistent-installs) can record the store path of
+the version that created it, so run `headroom install apply` again after an
+upgrade.
+
+To work on Headroom itself, `nix develop` opens a shell with the Python, uv,
+Node.js, and Rust tools that the contributing guide asks for.
 
 ### Verify the install
 

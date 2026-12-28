@@ -95,6 +95,39 @@ def test_detect_user_site(monkeypatch):
     assert m.kind == "pip-user" and "--user" in m.argv
 
 
+def test_detect_nix_store_refuses_instead_of_pip(monkeypatch):
+    # A Nix build runs from a virtualenv, so without its own branch it would be
+    # classified as "pip" and try to write to the read-only store.
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(
+        up,
+        "_package_location",
+        lambda: "/nix/store/abc123-headroom-ai-env/lib/python3.13/site-packages",
+    )
+    m = up.detect_install_method()
+    assert m.kind == "nix" and m.can_self_update is False and m.argv is None
+    assert "nix profile upgrade" in m.guidance
+
+
+@pytest.mark.parametrize(
+    ("location", "kind"),
+    [
+        ("/home/u/project/.venv/lib/python3.13/site-packages", "pip"),
+        ("/home/u/.local/share/uv/tools/headroom-ai/lib/python3.13/site-packages", "uv-tool"),
+        ("/home/u/nix/store/venv/lib/python3.13/site-packages", "pip"),
+        (None, "pip"),
+    ],
+)
+def test_nix_interpreter_with_writable_venv_still_self_updates(monkeypatch, location, kind):
+    # On NixOS every venv resolves its interpreter to the store; only the
+    # package location says whether the install itself is read-only.
+    monkeypatch.setattr(up.sys, "executable", "/nix/store/abc123-python3-3.13.18/bin/python3.13")
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(up, "_package_location", lambda: location)
+    m = up.detect_install_method()
+    assert m.kind == kind and m.can_self_update is True
+
+
 def test_detect_externally_managed_refuses(monkeypatch):
     monkeypatch.setattr(up, "_in_virtualenv", lambda: False)
     monkeypatch.setattr(up, "_is_user_site_install", lambda loc: False)
@@ -113,6 +146,21 @@ def test_update_already_current(monkeypatch):
     res = CliRunner().invoke(main, ["update"])
     assert res.exit_code == 0
     assert "up to date" in res.output
+
+
+def test_update_from_nix_store_prints_guidance_and_runs_nothing(monkeypatch):
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    monkeypatch.setattr(up, "_package_location", lambda: "/nix/store/abc123-headroom-ai-env/lib")
+
+    def _no_run(*a, **k):
+        raise AssertionError("no upgrade command may run against the Nix store")
+
+    monkeypatch.setattr(up, "safe_update", _no_run)
+    res = CliRunner().invoke(main, ["update", "--yes"])
+    assert res.exit_code == 0
+    assert "Update available: 0.26.0" in res.output
+    assert "read-only" in res.output
 
 
 def test_update_check_reports_command_without_running(monkeypatch):
