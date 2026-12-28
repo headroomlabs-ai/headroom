@@ -227,6 +227,9 @@ from headroom.providers.mcode.hooks import (
 from headroom.providers.mcode.hooks import (
     uninstall_headroom_hooks as _uninstall_mcode_hooks,
 )
+from headroom.providers.mcode.keepalive import (
+    stop_mcode_proxy as _stop_mcode_proxy,
+)
 from headroom.providers.mcode.runtime import (
     render_setup_lines as _render_mcode_setup_lines,
 )
@@ -8644,6 +8647,8 @@ def _apply_mcode_setup(
     provider: str,
     no_hooks: bool,
     source_base_url: str,
+    learn: bool = False,
+    memory: bool = False,
 ) -> bool:
     """Add the proxy-backed provider and, unless disabled, the keep-alive hooks.
 
@@ -8660,6 +8665,8 @@ def _apply_mcode_setup(
         port=port,
         upstream=_derive_anthropic_upstream(source_base_url),
         provider=provider,
+        memory=memory,
+        learn=learn,
     )
     if no_hooks:
         return False
@@ -8762,11 +8769,25 @@ def mcode(
         _require_headroom_proxy(port)
 
     if prepare_only:
-        _apply_mcode_setup(port, provider, no_hooks, source_base_url)
+        _apply_mcode_setup(
+            port,
+            provider,
+            no_hooks,
+            source_base_url,
+            learn=learn,
+            memory=memory,
+        )
         return
 
     def _print_mcode_setup(actual_port: int) -> None:
-        hooks_installed = _apply_mcode_setup(actual_port, provider, no_hooks, source_base_url)
+        hooks_installed = _apply_mcode_setup(
+            actual_port,
+            provider,
+            no_hooks,
+            source_base_url,
+            learn=learn,
+            memory=memory,
+        )
         for line in _render_mcode_setup_lines(
             actual_port,
             source_base_url,
@@ -8803,6 +8824,8 @@ def unwrap_mcode() -> None:
         click.echo("  No Headroom provider found in the MCode config.")
     hooks_path = _uninstall_mcode_hooks()
     click.echo(f"  Removed Headroom hooks from {hooks_path}")
+    if _stop_mcode_proxy():
+        click.echo("  Stopped the Headroom proxy started by the keep-alive hook.")
     if _remove_mcode_state():
         click.echo("  Removed the Headroom proxy state file.")
 

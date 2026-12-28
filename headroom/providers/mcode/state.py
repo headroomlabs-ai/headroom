@@ -7,7 +7,10 @@ the MCode config -- the Headroom provider block only carries the proxy URL
 -- so the wrap command records it here, next to the MCode config.
 
 The file holds no credentials: the upstream is a base URL and the proxy
-still reads the API key from the request MCode sends.
+still reads the API key from the request MCode sends. It also records the
+features the proxy was started with, so a restarted proxy behaves like the
+one it replaces, and the process id of a proxy the hook started, so the
+uninstall can stop it again.
 """
 
 from __future__ import annotations
@@ -33,6 +36,12 @@ class MCodeProxyState:
     upstream: str
     # MCode provider the proxy-backed provider was copied from.
     provider: str
+    # Whether the proxy runs with persistent memory.
+    memory: bool = False
+    # Whether the proxy learns from live traffic.
+    learn: bool = False
+    # Process id of a proxy the keep-alive hook started, if any.
+    pid: int | None = None
 
 
 def mcode_state_path(data_dir: Path | None = None) -> Path:
@@ -45,12 +54,23 @@ def write_mcode_state(
     port: int,
     upstream: str,
     provider: str,
+    memory: bool = False,
+    learn: bool = False,
+    pid: int | None = None,
     data_dir: Path | None = None,
 ) -> Path:
     """Record the proxy the MCode provider points at."""
     path = mcode_state_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"port": port, "upstream": upstream, "provider": provider}
+    payload = {
+        "port": port,
+        "upstream": upstream,
+        "provider": provider,
+        "memory": memory,
+        "learn": learn,
+    }
+    if pid is not None:
+        payload["pid"] = pid
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if os.name != "nt":
         path.chmod(0o600)
@@ -75,7 +95,17 @@ def read_mcode_state(data_dir: Path | None = None) -> MCodeProxyState | None:
         return None
     if not isinstance(provider, str):
         provider = ""
-    return MCodeProxyState(port=port, upstream=upstream, provider=provider)
+    pid = payload.get("pid")
+    if not isinstance(pid, int):
+        pid = None
+    return MCodeProxyState(
+        port=port,
+        upstream=upstream,
+        provider=provider,
+        memory=bool(payload.get("memory")),
+        learn=bool(payload.get("learn")),
+        pid=pid,
+    )
 
 
 def remove_mcode_state(data_dir: Path | None = None) -> bool:

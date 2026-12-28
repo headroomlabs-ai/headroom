@@ -69,6 +69,16 @@ def test_wrap_mcode_records_the_proxy_state(tmp_path: Path, monkeypatch) -> None
     assert state.provider == "minimax"
 
 
+def test_wrap_mcode_records_the_requested_features(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--memory"])
+    assert result.exit_code == 0
+    state = read_mcode_state(tmp_path)
+    assert state is not None
+    assert state.memory is True
+    assert state.learn is False
+
+
 def test_wrap_mcode_no_hooks_skips_hook_install(tmp_path: Path, monkeypatch) -> None:
     _prepare(tmp_path, monkeypatch)
     result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--no-hooks"])
@@ -94,6 +104,15 @@ def test_unwrap_mcode_restores_the_config(tmp_path: Path, monkeypatch) -> None:
     assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == CONFIG
     hooks = json.loads((tmp_path / "hooks.json").read_text(encoding="utf-8"))
     assert "SessionStart" not in hooks["hooks"]
+
+
+def test_unwrap_mcode_stops_the_hook_started_proxy(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    monkeypatch.setattr("headroom.cli.wrap._stop_mcode_proxy", lambda: True)
+    result = CliRunner().invoke(unwrap, ["mcode"])
+    assert result.exit_code == 0
+    assert "Stopped the Headroom proxy" in result.output
 
 
 def test_unwrap_mcode_removes_the_proxy_state(tmp_path: Path, monkeypatch) -> None:
