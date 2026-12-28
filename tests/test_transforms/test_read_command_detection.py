@@ -533,6 +533,12 @@ def test_codex_argv_numbered_source_read_stays_protected(monkeypatch) -> None:
         ("bash -lc cat -n a.py", True),
         ("sh -c 'wc -l a.py; cat -n a.py'", True),
         ("sed -n '1,40p' a.py | nl -ba", True),
+        ("cat -n<a.py", True),
+        ("cat -n <a.py", True),
+        ("cat a.py | awk '{printf \"%d\\t%s\\n\", NR, $0}'", True),
+        ("cat a.py | awk -v OFS='\\t' '{print NR, $0}'", True),
+        ("cat a.py | gawk '{print FNR \"\\t\" $0}'", True),
+        ("cat a.py | awk 'BEGIN {OFS=\"\\t\"} {print NR, $0}'", True),
         ("cat a.py", False),
         ("cat -s a-nb.py", False),
         ("cat -- -n", False),
@@ -540,7 +546,68 @@ def test_codex_argv_numbered_source_read_stays_protected(monkeypatch) -> None:
         ("bash -lc 'cat a.py'", False),
         ("head -n 40 a.py", False),
         ("sed -n '1,40p' a.py", False),
+        ("cat <a.py", False),
+        ('cat "a.py<-n"', False),
+        ("cat a.py\\<-n", False),
+        ("cat data.tsv | awk -F'\\t' 'NR > 1'", False),
+        ("cat a.py | awk '{print NR \": \" $0}'", False),
+        ("cat a.py | awk -f number.awk", False),
+        ("cat data.tsv | awk -F'\\t' -v OFS='\\t' 'NR>1 {print $1, $2}'", False),
+        ("cat data.tsv | awk -F'\\t' 'NR>1 {print $1 \"\\t\" $2}'", False),
+        ("cat a.py | awk '{print \"NR\\t\" $0}'", False),
     ],
 )
 def test_line_numbering_command(command: str, numbers: bool) -> None:
     assert _command_numbers_lines(command) is numbers
+
+
+@pytest.mark.parametrize(
+    "command", ["cat -n<a.py", "cat a.py | awk '{printf \"%d\\t%s\\n\", NR, $0}'"]
+)
+def test_redirected_and_awk_numbered_source_reads_stay_protected(monkeypatch, command: str) -> None:
+    # `cat -n<a.py` hid `-n` inside one shlex word, and an awk stage that prints
+    # NR and a tab was not seen as numbering, so the column released the source.
+    import inspect
+    import json.decoder
+
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    source = inspect.getsource(json.decoder)
+    if "awk" in command:
+        text = "".join(f"{n}\t{line}\n" for n, line in enumerate(source.splitlines(), 1))
+    else:
+        text = _numbered(source)
+    assert _is_read_command(command)
+    assert _read_output_should_be_protected(text, command=command)
+
+
+def test_numbered_csv_with_quoted_delimiter_is_still_released(monkeypatch) -> None:
+    # A quoted comma is part of its field, so the row still has three columns.
+    # Row 25 is past the detector's sample, which only the width check reads.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    rows = [f"{i},Boston,open" for i in range(1, 300)]
+    rows[24] = '25,"Annapolis, MD",open'
+    csv = "id,city,status\n" + "\n".join(rows)
+    assert not _read_output_should_be_protected(_numbered(csv), command="cat -n data.csv")
+
+
+def test_numbered_csv_with_quoted_delimiter_in_every_row_is_released(monkeypatch) -> None:
+    # The detector counts raw commas, so it reports four columns for these
+    # three-field rows. The width check must read parsed fields, not that count.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    rows = [f'{i},"Boston, MA",open' for i in range(1, 300)]
+    csv = "id,city,status\n" + "\n".join(rows)
+    assert not _read_output_should_be_protected(_numbered(csv), command="cat -n data.csv")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat data.tsv | awk -F'\\t' -v OFS='\\t' 'NR>1 {print $1, $2}'",
+        "cat data.tsv | awk -F'\\t' 'NR>1 {print $1 \"\\t\" $2}'",
+    ],
+)
+def test_awk_reshape_of_sequential_id_tsv_is_still_released(monkeypatch, command: str) -> None:
+    # NR only picks the rows here; the leading ids are the file's own column.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    tsv = "".join(f"{i}\titem_{i:05d}\n" for i in range(1, 301))
+    assert not _read_output_should_be_protected(tsv, command=command)
