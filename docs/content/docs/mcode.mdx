@@ -56,7 +56,7 @@ Prints the provider block that would be added without writing anything. Secret o
 
 The hook command is `headroom init hook ensure --agent mcode`. It checks whether a Headroom proxy answers on the port your MCode config points at and, if not, starts one in the background. The upstream it forwards to is recorded next to your MCode config in `<data dir>/headroom-mcode.json` when the provider is added, because the config itself only carries the proxy URL. Skip the hooks with `--no-hooks`.
 
-The replacement behaves like the proxy it replaces: `--memory` and `--learn` are recorded with the rest of the state and passed on again. When the port belongs to a persistent Headroom deployment, that deployment is restarted instead — a standalone proxy on the same port would keep the deployment from binding.
+The replacement behaves like the proxy it replaces: `--memory` and `--learn` are recorded with the rest of the state and passed on again, and it runs in the directory the original proxy was started in, so the memory database it resolves stays the same one. When the port belongs to a persistent Headroom deployment, that deployment is restarted instead — a standalone proxy on the same port would keep the deployment from binding.
 
 If the port is taken by a process that is not a Headroom proxy, the hook does nothing: that process would receive your API key.
 
