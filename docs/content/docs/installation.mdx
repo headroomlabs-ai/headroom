@@ -260,12 +260,26 @@ If you want a host `headroom` CLI that keeps Headroom itself inside a container 
 | `latest` | `proxy,bedrock,redis` | Debian slim | Default image, runs as non-root |
 | `<version>` | `proxy,bedrock,redis` | Debian slim | Pinned release, same default variant |
 | `nonroot` | `proxy,bedrock,redis` | Debian slim | Explicit non-root variant |
+| `otel` | `proxy,bedrock,redis,otel` | Debian slim | OpenTelemetry SDK and OTLP/HTTP metrics exporter |
+| `otel-nonroot` | `proxy,bedrock,redis,otel` | Debian slim | OpenTelemetry, non-root |
 | `code` | `proxy,code,bedrock,redis` | Debian slim | Includes tree-sitter for code compression |
 | `code-nonroot` | `proxy,code,bedrock,redis` | Debian slim | Code compression, non-root |
 | `slim` | `proxy,bedrock,redis` | Distroless | Minimal image, no shell |
 | `slim-nonroot` | `proxy,bedrock,redis` | Distroless | Minimal, non-root |
 | `code-slim` | `proxy,code,bedrock,redis` | Distroless | Code compression, minimal |
 | `code-slim-nonroot` | `proxy,code,bedrock,redis` | Distroless | Code compression, minimal, non-root |
+
+For Kubernetes, pin `ghcr.io/headroomlabs-ai/headroom:<version>-otel-nonroot`.
+Metrics export stays off by default. Set these environment variables on the
+proxy container, replacing the collector address with your OTLP/HTTP endpoint.
+
+```yaml
+env:
+  - name: HEADROOM_OTEL_METRICS_ENABLED
+    value: "true"
+  - name: HEADROOM_OTEL_METRICS_ENDPOINT
+    value: "http://otel-collector:4318/v1/metrics"
+```
 
 ### Build from source
 

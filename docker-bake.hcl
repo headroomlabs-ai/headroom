@@ -34,6 +34,25 @@ target "runtime-nonroot" {
   }
 }
 
+target "runtime-otel" {
+  inherits = ["_common", "docker-metadata-action"]
+  target   = "runtime"
+  args = {
+    HEADROOM_EXTRAS = "proxy,bedrock,redis,otel"
+    RUNTIME_USER    = "root"
+    RUNTIME_HOME    = "/root"
+  }
+}
+
+target "runtime-otel-nonroot" {
+  inherits = ["_common", "docker-metadata-action"]
+  target   = "runtime"
+  args = {
+    HEADROOM_EXTRAS = "proxy,bedrock,redis,otel"
+    RUNTIME_USER    = "nonroot"
+  }
+}
+
 target "runtime-code" {
   inherits = ["_common", "docker-metadata-action"]
   target   = "runtime"

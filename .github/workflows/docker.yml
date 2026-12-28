@@ -61,6 +61,8 @@ jobs:
         variant:
           - { name: "", bake_target: runtime }
           - { name: nonroot, bake_target: runtime-nonroot }
+          - { name: otel, bake_target: runtime-otel }
+          - { name: otel-nonroot, bake_target: runtime-otel-nonroot }
           - { name: code, bake_target: runtime-code }
           - { name: code-nonroot, bake_target: runtime-code-nonroot }
           - { name: slim, bake_target: runtime-slim }
@@ -228,6 +230,26 @@ jobs:
                 '| SmartCrusher', SmartCrusher.__name__)
           "
 
+      - name: Smoke-test OpenTelemetry export
+        if: startsWith(matrix.variant.name, 'otel')
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ steps.image-name.outputs.image_name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          PLATFORM: ${{ matrix.arch.platform }}
+        run: |
+          set -o pipefail
+          docker run --rm -i --network none --platform "$PLATFORM" \
+            --entrypoint python3 "${IMAGE}@${DIGEST}" - <<'PY' | grep -F 'headroom.smoke'
+          from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+          from headroom.observability.metrics import (
+              OTelMetricsConfig, configure_otel_metrics, get_otel_meter, shutdown_otel_metrics,
+          )
+
+          configure_otel_metrics(OTelMetricsConfig(enabled=True, exporter="console"))
+          get_otel_meter("smoke").create_counter("headroom.smoke").add(1)
+          shutdown_otel_metrics()
+          PY
+
       - name: Upload digest marker
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -256,6 +278,8 @@ jobs:
         variant:
           - { name: "", bake_target: runtime }
           - { name: nonroot, bake_target: runtime-nonroot }
+          - { name: otel, bake_target: runtime-otel }
+          - { name: otel-nonroot, bake_target: runtime-otel-nonroot }
           - { name: code, bake_target: runtime-code }
           - { name: code-nonroot, bake_target: runtime-code-nonroot }
           - { name: slim, bake_target: runtime-slim }

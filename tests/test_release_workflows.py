@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -145,7 +146,7 @@ def test_every_published_docker_variant_includes_bedrock_auth_dependencies() -> 
     extras_lines = [
         line.strip() for line in bake.splitlines() if line.strip().startswith("HEADROOM_EXTRAS =")
     ]
-    assert len(extras_lines) == 9
+    assert len(extras_lines) == 11
     assert all("bedrock" in line for line in extras_lines), extras_lines
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -231,7 +232,7 @@ def test_every_docker_variant_includes_the_redis_extra() -> None:
 
     bake = (ROOT / "docker-bake.hcl").read_text(encoding="utf-8")
     targets = re.findall(r'^\s*HEADROOM_EXTRAS = "([^"]*)"$', bake, re.MULTILINE)
-    assert len(targets) == 9
+    assert len(targets) == 11
     assert all("redis" in extras.split(",") for extras in targets), targets
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -240,6 +241,55 @@ def test_every_docker_variant_includes_the_redis_extra() -> None:
         for requirement in project["project"]["optional-dependencies"]["redis"]
     }
     assert "redis" in redis_names
+
+
+def test_otel_images_are_built_and_smoke_tested_before_publication() -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/docker.yml").read_text())["jobs"]
+    build = jobs["docker-build"]
+    variants = build["strategy"]["matrix"]["variant"]
+    assert variants == jobs["docker-manifest"]["strategy"]["matrix"]["variant"]
+    assert {v["name"]: v["bake_target"] for v in variants if v["name"].startswith("otel")} == {
+        "otel": "runtime-otel",
+        "otel-nonroot": "runtime-otel-nonroot",
+    }
+    steps = build["steps"]
+    smoke = next(s for s in steps if s.get("name") == "Smoke-test OpenTelemetry export")
+    upload = next(s for s in steps if s.get("name") == "Upload digest marker")
+    assert steps.index(smoke) < steps.index(upload)
+    assert smoke["if"] == "startsWith(matrix.variant.name, 'otel')"
+    assert "OTLPMetricExporter" in smoke["run"]
+    assert "shutdown_otel_metrics()" in smoke["run"]
+
+
+def test_otel_bake_targets_only_add_the_otel_extra() -> None:
+    """Resolve the actual Bake plan without building or pulling any images."""
+    if (
+        not shutil.which("docker")
+        or subprocess.run(["docker", "buildx", "version"], capture_output=True).returncode
+    ):
+        pytest.skip("Docker Buildx is unavailable")
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/docker.yml").read_text())["jobs"]
+    variants = jobs["docker-build"]["strategy"]["matrix"]["variant"]
+    targets = [v["bake_target"] for v in variants]
+    plan = json.loads(
+        subprocess.check_output(
+            ["docker", "buildx", "bake", "-f", "docker-bake.hcl", "--print", *targets],
+            cwd=ROOT,
+        )
+    )["target"]
+    for name, target in plan.items():
+        extras = target["args"]["HEADROOM_EXTRAS"].split(",")
+        assert ("otel" in extras) == name.startswith("runtime-otel")
+    for suffix in ("", "-nonroot"):
+        base = plan["runtime" + suffix]
+        otel = plan["runtime-otel" + suffix]
+        assert otel["platforms"] == base["platforms"]
+        assert otel["target"] == base["target"]
+        assert otel["args"] == {
+            **base["args"],
+            "HEADROOM_EXTRAS": base["args"]["HEADROOM_EXTRAS"] + ",otel",
+        }
 
 
 def test_public_docker_instructions_use_the_current_organization_package() -> None:
@@ -346,7 +396,7 @@ def test_docker_latest_promotion_is_owned_by_root_manifest_cell() -> None:
     )
     command = promotion["run"]
 
-    assert len(variants) == 8
+    assert len(variants) == 10
     assert [entry["name"] for entry in build_variants] == [entry["name"] for entry in variants]
     assert len(architectures) == 2
     assert {entry["platform"] for entry in architectures} == {"linux/amd64", "linux/arm64"}
@@ -872,7 +922,7 @@ def test_docker_workflow_builds_on_native_arch_runners() -> None:
     Pre-#377 each variant ran `docker bake` with
     `platforms = ["linux/amd64","linux/arm64"]` on a single x64 runner
     using QEMU for arm64 emulation — ~1h per variant. Splitting into
-    16 native single-arch builds (8 variants × 2 arches) + a manifest
+    native single-arch builds + a manifest
     merge job per variant cuts wall-clock to ~10 min and removes the
     QEMU surface that contributed to transient build failures.
     """
