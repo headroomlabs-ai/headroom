@@ -56,6 +56,8 @@ Prints the provider block that would be added without writing anything. Secret o
 
 The hook command is `headroom init hook ensure --agent mcode`. It checks whether a Headroom proxy answers on the port your MCode config points at and, if not, starts one in the background. The upstream it forwards to is recorded next to your MCode config in `<data dir>/headroom-mcode.json` when the provider is added, because the config itself only carries the proxy URL. Skip the hooks with `--no-hooks`.
 
+The replacement behaves like the proxy it replaces: `--memory` and `--learn` are recorded with the rest of the state and passed on again. When the port belongs to a persistent Headroom deployment, that deployment is restarted instead — a standalone proxy on the same port would keep the deployment from binding.
+
 If the port is taken by a process that is not a Headroom proxy, the hook does nothing: that process would receive your API key.
 
 MCode caps hook timeouts at 10 seconds and names tools with their native lowercase names (`bash`, `read`, `write`, `edit`, `task`), so the Claude Code plugin's hook file cannot be reused as is.
@@ -66,7 +68,7 @@ MCode caps hook timeouts at 10 seconds and names tools with their native lowerca
 headroom unwrap mcode
 ```
 
-This removes the `minimax-headroom` provider from the MCode config, removes the Headroom hooks and removes the recorded proxy state. Only Headroom's own block is removed, so every change you made after `headroom wrap mcode` — a new provider, a new default model, a comment — stays in your config.
+This removes the `minimax-headroom` provider from the MCode config, removes the Headroom hooks, stops the proxy the keep-alive hook started and removes the recorded proxy state. Only Headroom's own block is removed, so every change you made after `headroom wrap mcode` — a new provider, a new default model, a comment — stays in your config. A proxy you started yourself is left running.
 
 The first run keeps a one-time backup of the original config next to it (`config.yaml.headroom-backup`). It is a recovery copy: restore it by hand if the config was damaged. `unwrap` only uses it when the config file is missing altogether.
 
