@@ -8642,6 +8642,21 @@ def grok_build(
 # ======================================================================
 
 
+def _mcode_proxy_features(port: int, memory: bool, learn: bool) -> tuple[bool, bool]:
+    """Effective memory and learning settings of the proxy on ``port``.
+
+    The command line says what should run, but with ``--no-proxy`` the
+    running proxy keeps its own settings and the restart has to reproduce
+    the proxy it replaces. The listener has the last word.
+    """
+    helpers = _live_wrap_module()
+    payload = helpers._query_proxy_health(port)
+    config = helpers._proxy_health_config(payload)
+    if not isinstance(config, dict):
+        return memory, learn
+    return bool(config.get("memory", memory)), bool(config.get("learn", learn))
+
+
 def _apply_mcode_setup(
     port: int,
     provider: str,
@@ -8661,12 +8676,14 @@ def _apply_mcode_setup(
     click.echo(f"  MCode config: added provider '{_MCODE_PROVIDER_NAME}' to {config_path}")
     # The keep-alive hook has to know what the proxy forwards to: the MCode
     # config only carries the proxy URL, never the upstream behind it.
+    effective_memory, effective_learn = _mcode_proxy_features(port, memory, learn)
     _write_mcode_state(
         port=port,
         upstream=_derive_anthropic_upstream(source_base_url),
         provider=provider,
-        memory=memory,
-        learn=learn,
+        memory=effective_memory,
+        learn=effective_learn,
+        cwd=os.getcwd(),
     )
     if no_hooks:
         return False

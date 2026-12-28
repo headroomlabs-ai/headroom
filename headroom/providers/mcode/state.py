@@ -42,6 +42,10 @@ class MCodeProxyState:
     learn: bool = False
     # Process id of a proxy the keep-alive hook started, if any.
     pid: int | None = None
+    # Directory the proxy was launched in. The proxy resolves its memory
+    # database under its working directory, so a replacement has to run in
+    # the same one to see the memories that were saved.
+    cwd: str = ""
 
 
 def mcode_state_path(data_dir: Path | None = None) -> Path:
@@ -57,6 +61,7 @@ def write_mcode_state(
     memory: bool = False,
     learn: bool = False,
     pid: int | None = None,
+    cwd: str = "",
     data_dir: Path | None = None,
 ) -> Path:
     """Record the proxy the MCode provider points at."""
@@ -71,6 +76,8 @@ def write_mcode_state(
     }
     if pid is not None:
         payload["pid"] = pid
+    if cwd:
+        payload["cwd"] = cwd
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if os.name != "nt":
         path.chmod(0o600)
@@ -98,6 +105,9 @@ def read_mcode_state(data_dir: Path | None = None) -> MCodeProxyState | None:
     pid = payload.get("pid")
     if not isinstance(pid, int):
         pid = None
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str):
+        cwd = ""
     return MCodeProxyState(
         port=port,
         upstream=upstream,
@@ -105,6 +115,7 @@ def read_mcode_state(data_dir: Path | None = None) -> MCodeProxyState | None:
         memory=bool(payload.get("memory")),
         learn=bool(payload.get("learn")),
         pid=pid,
+        cwd=cwd,
     )
 
 

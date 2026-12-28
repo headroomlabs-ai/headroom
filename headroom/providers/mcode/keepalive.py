@@ -30,14 +30,13 @@ broken keep-alive must never keep the user from working.
 from __future__ import annotations
 
 import logging
-import os
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from headroom._subprocess import pid_alive
 from headroom.providers.mcode.config import mcode_data_dir
 from headroom.providers.mcode.state import MCodeProxyState, read_mcode_state, write_mcode_state
 
@@ -134,7 +133,7 @@ def _build_proxy_command(
     return command
 
 
-def _spawn_detached_proxy(command: list[str], log_path: Path) -> int:
+def _spawn_detached_proxy(command: list[str], log_path: Path, cwd: str | None = None) -> int:
     """Start ``command`` detached so it outlives the hook process.
 
     The proxy is spawned in its own session (``start_new_session``) so the
@@ -150,6 +149,10 @@ def _spawn_detached_proxy(command: list[str], log_path: Path) -> int:
         "stdout": log_file,
         "stderr": log_file,
     }
+    if cwd:
+        # The proxy resolves its memory database under its working
+        # directory, so the replacement runs where the original ran.
+        kwargs["cwd"] = cwd
     if sys.platform.startswith("win"):
         # DETACHED_PROCESS makes CREATE_NO_WINDOW a no-op (per Win32 docs), so
         # a detached console child pops up a visible window; CREATE_NO_WINDOW
@@ -191,6 +194,7 @@ def _record_pid(state: MCodeProxyState, pid: int, data_dir: Path | None) -> None
             memory=state.memory,
             learn=state.learn,
             pid=pid,
+            cwd=state.cwd,
             data_dir=data_dir,
         )
     except OSError as exc:
@@ -231,7 +235,7 @@ def _ensure_proxy(data_dir: Path | None, *, timeout_seconds: float) -> bool:
         memory=state.memory,
         learn=state.learn,
     )
-    pid = _spawn_detached_proxy(command, log_path)
+    pid = _spawn_detached_proxy(command, log_path, cwd=state.cwd or None)
     _record_pid(state, pid, data_dir)
     return _wait_for_ready(state.port, timeout_seconds)
 
@@ -251,39 +255,19 @@ def ensure_mcode_proxy(data_dir: Path | None = None, *, timeout_seconds: float =
         return False
 
 
-def _process_command_line(pid: int) -> str:
-    """Command line of a running process, or an empty string."""
-    if sys.platform.startswith("win"):
-        return ""
-    try:
-        result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return result.stdout.strip()
-
-
 def _is_our_proxy_process(pid: int, port: int) -> bool:
-    """True when ``pid`` still looks like the proxy it was recorded for.
+    """True when ``pid`` still owns the proxy on ``port``.
 
     The process id was written by the hook that started the proxy, but a
-    process id can be reused after that proxy died. The command line has
-    to mention Headroom before the process is touched, and the port has to
-    still serve a Headroom proxy.
+    process id can be reused after that proxy died. Ownership is therefore
+    established, not assumed: the process has to be alive and the operating
+    system has to report it as the listener on the port. The check fails
+    closed -- when ownership cannot be established nothing is signalled.
     """
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if not pid_alive(pid):
         return False
-    command_line = _process_command_line(pid).lower()
-    if command_line and "headroom" not in command_line:
-        return False
-    return _is_headroom_proxy(port)
+    helpers = _live_wrap_module()
+    return bool(helpers._is_headroom_proxy_pid(pid, port))
 
 
 def stop_mcode_proxy(data_dir: Path | None = None) -> bool:
@@ -291,16 +275,13 @@ def stop_mcode_proxy(data_dir: Path | None = None) -> bool:
 
     Returns ``True`` when a proxy was stopped. A proxy the user started
     themselves is left running: only the one the hook spawned is recorded,
-    and only that one is stopped.
+    and stopping it goes through the ownership check, so a reused process
+    id cannot make the uninstall kill an unrelated process.
     """
     state = read_mcode_state(data_dir)
     if state is None or state.pid is None:
         return False
-    if not _is_our_proxy_process(state.pid, state.port):
+    if not pid_alive(state.pid):
         return False
-    try:
-        os.kill(state.pid, signal.SIGTERM)
-    except OSError as exc:
-        logger.warning("could not stop the MCode proxy: %s", exc)
-        return False
-    return True
+    helpers = _live_wrap_module()
+    return bool(helpers._kill_proxy_by_pid(state.pid, state.port))

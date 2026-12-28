@@ -79,6 +79,31 @@ def test_wrap_mcode_records_the_requested_features(tmp_path: Path, monkeypatch) 
     assert state.learn is False
 
 
+def test_wrap_mcode_records_the_features_of_the_running_proxy(tmp_path: Path, monkeypatch) -> None:
+    # With --no-proxy the listener keeps its own settings, so the restart
+    # has to reproduce the proxy it replaces, not the command line.
+    _prepare(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "headroom.cli.wrap._query_proxy_health",
+        lambda port: {"config": {"memory": False, "learn": True}},
+    )
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--memory"])
+    assert result.exit_code == 0
+    state = read_mcode_state(tmp_path)
+    assert state is not None
+    assert state.memory is False
+    assert state.learn is True
+
+
+def test_wrap_mcode_records_the_launch_directory(tmp_path: Path, monkeypatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    assert result.exit_code == 0
+    state = read_mcode_state(tmp_path)
+    assert state is not None
+    assert state.cwd == str(Path.cwd())
+
+
 def test_wrap_mcode_no_hooks_skips_hook_install(tmp_path: Path, monkeypatch) -> None:
     _prepare(tmp_path, monkeypatch)
     result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787", "--no-hooks"])

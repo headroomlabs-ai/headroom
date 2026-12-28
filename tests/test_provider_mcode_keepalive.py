@@ -24,6 +24,7 @@ def _write_state(
     memory: bool = False,
     learn: bool = False,
     pid: int | None = None,
+    cwd: str = "",
 ) -> Path:
     return write_mcode_state(
         port=port,
@@ -32,16 +33,17 @@ def _write_state(
         memory=memory,
         learn=learn,
         pid=pid,
+        cwd=cwd,
         data_dir=tmp_path,
     )
 
 
-def _capture_spawns(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], Path]]:
+def _capture_spawns(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], Path, str | None]]:
     """Record every spawn instead of starting a real proxy."""
-    spawned: list[tuple[list[str], Path]] = []
+    spawned: list[tuple[list[str], Path, str | None]] = []
 
-    def _fake_spawn(command: list[str], log_path: Path) -> int:
-        spawned.append((command, log_path))
+    def _fake_spawn(command: list[str], log_path: Path, cwd: str | None = None) -> int:
+        spawned.append((command, log_path, cwd))
         return 4242
 
     monkeypatch.setattr(keepalive, "_spawn_detached_proxy", _fake_spawn)
@@ -87,7 +89,7 @@ def test_missing_proxy_is_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     spawned = _capture_spawns(monkeypatch)
     assert keepalive.ensure_mcode_proxy(timeout_seconds=1.0) is True
     assert len(spawned) == 1
-    command, log_path = spawned[0]
+    command, log_path, _cwd = spawned[0]
     assert command[-5:] == [
         "proxy",
         "--port",
@@ -138,11 +140,28 @@ def test_started_proxy_pid_is_recorded(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(keepalive, "_port_has_listener", lambda port: False)
     answers = iter([False, True])
     monkeypatch.setattr(keepalive, "_is_headroom_proxy", lambda port: next(answers, True))
-    monkeypatch.setattr(keepalive, "_spawn_detached_proxy", lambda command, log_path: 4242)
+    monkeypatch.setattr(
+        keepalive, "_spawn_detached_proxy", lambda command, log_path, cwd=None: 4242
+    )
     assert keepalive.ensure_mcode_proxy(timeout_seconds=1.0) is True
     state = read_mcode_state(tmp_path)
     assert state is not None
     assert state.pid == 4242
+
+
+def test_restart_runs_in_the_recorded_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The proxy resolves its memory database under its working directory, so
+    # the replacement has to run where the original ran.
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
+    _write_state(tmp_path, cwd="/tmp/project")
+    monkeypatch.setattr(keepalive, "_port_has_listener", lambda port: False)
+    answers = iter([False, True])
+    monkeypatch.setattr(keepalive, "_is_headroom_proxy", lambda port: next(answers, True))
+    spawned = _capture_spawns(monkeypatch)
+    assert keepalive.ensure_mcode_proxy(timeout_seconds=1.0) is True
+    assert spawned[0][2] == "/tmp/project"
 
 
 def test_spawn_failure_returns_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -151,7 +170,7 @@ def test_spawn_failure_returns_false(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(keepalive, "_port_has_listener", lambda port: False)
     monkeypatch.setattr(keepalive, "_is_headroom_proxy", lambda port: False)
 
-    def _boom(command: list[str], log_path: Path) -> int:
+    def _boom(command: list[str], log_path: Path, cwd: str | None = None) -> int:
         raise OSError("cannot spawn the proxy")
 
     monkeypatch.setattr(keepalive, "_spawn_detached_proxy", _boom)
@@ -175,11 +194,26 @@ def test_stop_mcode_proxy_stops_the_recorded_process(
 ) -> None:
     monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
     _write_state(tmp_path, pid=4242)
-    monkeypatch.setattr(keepalive, "_is_our_proxy_process", lambda pid, port: True)
+    monkeypatch.setattr(keepalive, "pid_alive", lambda pid: True)
+    monkeypatch.setattr("headroom.cli.wrap._is_headroom_proxy_pid", lambda pid, port: True)
     killed: list[tuple[int, int]] = []
-    monkeypatch.setattr(keepalive.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(
+        "headroom.cli.wrap._kill_proxy_by_pid",
+        lambda pid, port: bool(killed.append((pid, port))) or True,
+    )
     assert keepalive.stop_mcode_proxy(tmp_path) is True
-    assert killed and killed[0][0] == 4242
+    assert killed == [(4242, PORT)]
+
+
+def test_stop_mcode_proxy_refuses_a_process_that_does_not_own_the_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A recycled process id must never make the uninstall kill something else.
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
+    _write_state(tmp_path, pid=4242)
+    monkeypatch.setattr(keepalive, "pid_alive", lambda pid: True)
+    monkeypatch.setattr("headroom.cli.wrap._is_headroom_proxy_pid", lambda pid, port: False)
+    assert keepalive.stop_mcode_proxy(tmp_path) is False
 
 
 def test_stop_mcode_proxy_leaves_a_foreign_process_alone(
@@ -187,7 +221,7 @@ def test_stop_mcode_proxy_leaves_a_foreign_process_alone(
 ) -> None:
     monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path))
     _write_state(tmp_path, pid=4242)
-    monkeypatch.setattr(keepalive, "_is_our_proxy_process", lambda pid, port: False)
+    monkeypatch.setattr(keepalive, "pid_alive", lambda pid: False)
     assert keepalive.stop_mcode_proxy(tmp_path) is False
 
 
