@@ -15,6 +15,7 @@ Usage:
     headroom wrap grok-build                # Start proxy + configure Grok Build
     headroom wrap openclaw                  # Install + configure OpenClaw plugin
     headroom wrap hermes                    # Start proxy + Hermes agent
+    headroom wrap mcode                    # Start proxy + MiniMax Code provider
     headroom wrap claude --port 9999        # Custom proxy port
     headroom wrap claude -- --model opus    # Pass args to claude
 """
@@ -196,6 +197,39 @@ from headroom.providers.grok_build.config import (
 from headroom.providers.hermes import build_launch_env as _build_hermes_launch_env
 from headroom.providers.hermes import unsupported_provider_error as _hermes_provider_error
 from headroom.providers.kimi import build_launch_env as _build_kimi_launch_env
+from headroom.providers.mcode.config import (
+    DEFAULT_SOURCE_PROVIDER as _MCODE_DEFAULT_SOURCE_PROVIDER,
+)
+from headroom.providers.mcode.config import (
+    MCODE_PROVIDER_NAME as _MCODE_PROVIDER_NAME,
+)
+from headroom.providers.mcode.config import (
+    MCodeConfigError as _MCodeConfigError,
+)
+from headroom.providers.mcode.config import (
+    derive_anthropic_upstream as _derive_anthropic_upstream,
+)
+from headroom.providers.mcode.config import (
+    inject_mcode_provider_config as _inject_mcode_provider_config,
+)
+from headroom.providers.mcode.config import (
+    preview_mcode_provider_block as _preview_mcode_provider_block,
+)
+from headroom.providers.mcode.config import (
+    read_mcode_source_base_url as _read_mcode_source_base_url,
+)
+from headroom.providers.mcode.config import (
+    restore_mcode_provider_config as _restore_mcode_provider_config,
+)
+from headroom.providers.mcode.hooks import (
+    install_headroom_hooks as _install_mcode_hooks,
+)
+from headroom.providers.mcode.hooks import (
+    uninstall_headroom_hooks as _uninstall_mcode_hooks,
+)
+from headroom.providers.mcode.runtime import (
+    render_setup_lines as _render_mcode_setup_lines,
+)
 from headroom.providers.mistral_vibe import build_launch_env as _build_mistral_vibe_launch_env
 from headroom.providers.omp import build_launch_env as _build_omp_launch_env
 from headroom.providers.omp import inject_models_override as _inject_omp_models_override
@@ -6394,6 +6428,7 @@ def wrap(ctx: click.Context) -> None:
         headroom wrap opencode            # OpenCode CLI
         headroom wrap omp                 # Oh My Pi CLI
         headroom wrap zcode               # ZCode desktop app setup
+        headroom wrap mcode               # MiniMax Code (adds a proxy-backed provider)
 
     \b
     `wrap` vs `proxy`:
@@ -8592,6 +8627,137 @@ def grok_build(
         print_setup_lines=_print_grok_build_setup,
         openai_api_url=_GROK_DEFAULT_API_URL,
     )
+
+
+# ======================================================================# MiniMax Code (MCode)
+# ======================================================================
+
+
+def _apply_mcode_setup(port: int, provider: str, no_hooks: bool) -> bool:
+    """Add the proxy-backed provider and, unless disabled, the keep-alive hooks.
+
+    Returns whether the hooks were installed.
+    """
+    try:
+        config_path = _inject_mcode_provider_config(port, source_provider=provider)
+    except _MCodeConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"  MCode config: added provider '{_MCODE_PROVIDER_NAME}' to {config_path}")
+    if no_hooks:
+        return False
+    hooks_path = _install_mcode_hooks()
+    click.echo(f"  MCode hooks: installed proxy keep-alive hooks in {hooks_path}")
+    return True
+
+
+@wrap.command("mcode")
+@_retired_context_tool_option
+@proxy_port_option()
+@click.option("--no-proxy", is_flag=True, help="Skip proxy startup (use existing proxy)")
+@click.option("--learn", is_flag=True, help="Enable live traffic learning")
+@click.option("--memory", is_flag=True, help="Enable persistent cross-session memory")
+@click.option(
+    "--provider",
+    default=_MCODE_DEFAULT_SOURCE_PROVIDER,
+    show_default=True,
+    help="MCode provider to copy the proxy provider from",
+)
+@click.option("--no-hooks", is_flag=True, help="Do not install the proxy keep-alive hooks")
+@click.option("--dry-run", is_flag=True, help="Show the changes without writing them")
+@click.option("--verbose", "-v", is_flag=True, help="Verbose output")
+@click.option("--prepare-only", is_flag=True, hidden=True)
+def mcode(
+    port: int,
+    no_proxy: bool,
+    learn: bool,
+    memory: bool,
+    provider: str,
+    no_hooks: bool,
+    dry_run: bool,
+    verbose: bool,
+    prepare_only: bool,
+) -> None:
+    """Start Headroom proxy for use with MiniMax Code (MCode).
+
+    \b
+    MiniMax Code reads its model providers from ``<data dir>/config.yaml``.
+    This command starts the proxy and adds a second provider whose
+    ``options.baseURL`` points at the local proxy. The provider you already
+    use is never modified and your default model stays as it is -- pick the
+    Headroom provider in MCode's model settings to route calls through it.
+
+    \b
+    Uninstall: ``headroom unwrap mcode`` removes the provider and the hooks.
+
+    \b
+    Examples:
+        headroom wrap mcode                 # Start proxy + add provider
+        headroom wrap mcode --dry-run       # Show the provider block only
+        headroom wrap mcode --port 9999     # Custom proxy port
+    """
+    del verbose
+    source_base_url = _read_mcode_source_base_url(provider)
+    if not source_base_url:
+        raise click.ClickException(
+            f"could not read the base URL of provider '{provider}' from the MCode config; "
+            "pass --provider with the provider key to copy from"
+        )
+
+    if dry_run:
+        try:
+            block = _preview_mcode_provider_block(port, provider)
+        except _MCodeConfigError as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo("  Provider block that would be added to the MCode config:")
+        for line in block.splitlines():
+            click.echo(f"    {line}")
+        click.echo()
+        for line in _render_mcode_setup_lines(port, source_base_url):
+            click.echo(line)
+        return
+
+    if prepare_only:
+        _apply_mcode_setup(port, provider, no_hooks)
+        return
+
+    def _print_mcode_setup(actual_port: int) -> None:
+        hooks_installed = _apply_mcode_setup(actual_port, provider, no_hooks)
+        for line in _render_mcode_setup_lines(
+            actual_port,
+            source_base_url,
+            hooks_installed=hooks_installed,
+        ):
+            click.echo(line)
+
+    _run_proxy_only_watcher(
+        agent_label="mcode",
+        port=port,
+        no_proxy=no_proxy,
+        learn=learn,
+        memory=memory,
+        agent_type="mcode",
+        print_setup_lines=_print_mcode_setup,
+        anthropic_api_url=_derive_anthropic_upstream(source_base_url),
+    )
+
+
+@unwrap.command("mcode")
+def unwrap_mcode() -> None:
+    """Undo durable setup from ``headroom wrap mcode``."""
+    click.echo()
+    click.echo("  ╔═══════════════════════════════════════════════╗")
+    click.echo("  ║          HEADROOM UNWRAP: MCODE               ║")
+    click.echo("  ╚═══════════════════════════════════════════════╝")
+    click.echo()
+    status, config_path = _restore_mcode_provider_config()
+    if status == "restored":
+        click.echo(f"  Restored the MCode config from the Headroom backup: {config_path}")
+    elif status == "cleaned":
+        click.echo(f"  Removed the Headroom provider from {config_path}")
+    else:
+        click.echo("  No Headroom provider found in the MCode config.")
+    hooks_path = _uninstall_mcode_hooks()
+    click.echo(f"  Removed Headroom hooks from {hooks_path}")
 
 
 # ======================================================================# Cline (VS Code extension)
