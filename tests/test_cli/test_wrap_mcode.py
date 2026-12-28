@@ -131,6 +131,23 @@ def test_unwrap_mcode_restores_the_config(tmp_path: Path, monkeypatch) -> None:
     assert "SessionStart" not in hooks["hooks"]
 
 
+def test_wrap_mcode_changes_nothing_when_the_hooks_file_is_broken(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The provider and the restart state must not be written when the hooks
+    # file is rejected: the proxy the provider points at would be stopped
+    # again right away.
+    _prepare(tmp_path, monkeypatch)
+    (tmp_path / "hooks.json").write_text("{broken", encoding="utf-8")
+    before = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    result = CliRunner().invoke(wrap, ["mcode", "--prepare-only", "--port", "8787"])
+    assert result.exit_code != 0
+    assert "not valid JSON" in result.output
+    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == before
+    assert read_mcode_state(tmp_path) is None
+    assert (tmp_path / "hooks.json").read_text(encoding="utf-8") == "{broken"
+
+
 def test_unwrap_mcode_refuses_to_overwrite_a_malformed_hooks_file(
     tmp_path: Path, monkeypatch
 ) -> None:

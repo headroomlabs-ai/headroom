@@ -8678,6 +8678,14 @@ def _apply_mcode_setup(
 
     Returns whether the hooks were installed.
     """
+    if not no_hooks:
+        # The hooks file is validated before anything is written: a broken
+        # file must not leave the MCode provider pointing at a proxy that
+        # the watcher is about to stop again.
+        try:
+            _validate_mcode_hooks()
+        except _MCodeHooksError as exc:
+            raise click.ClickException(str(exc)) from exc
     try:
         config_path = _inject_mcode_provider_config(port, source_provider=provider)
     except _MCodeConfigError as exc:
