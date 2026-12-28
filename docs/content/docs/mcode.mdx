@@ -60,6 +60,8 @@ The replacement behaves like the proxy it replaces: `--memory` and `--learn` are
 
 If the port is taken by a process that is not a Headroom proxy, the hook does nothing: that process would receive your API key.
 
+Your own settings in `<data dir>/hooks.json` are left alone: hooks that are disabled there stay disabled, your own hook groups are never removed, and a hooks file that cannot be parsed makes the command fail instead of being overwritten.
+
 MCode caps hook timeouts at 10 seconds and names tools with their native lowercase names (`bash`, `read`, `write`, `edit`, `task`), so the Claude Code plugin's hook file cannot be reused as is.
 
 ## Uninstall
