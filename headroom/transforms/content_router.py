@@ -7437,7 +7437,8 @@ class ContentRouter(Transform):
         protect_analysis = kwargs.get(
             "protect_analysis_context", self.config.protect_analysis_context
         )
-        min_tokens = int(kwargs.get("min_tokens_to_compress", 50) or 50)
+        token_floor = kwargs.get("min_tokens_to_compress")
+        min_tokens = 50 if token_floor is None else int(token_floor)
         # Cache-safety knobs for content-block (Anthropic-format) handling:
         compress_assistant_text_blocks = kwargs.get(
             "compress_assistant_text_blocks",

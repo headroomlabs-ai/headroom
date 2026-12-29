@@ -41,6 +41,49 @@ class TestCompressFunction:
         assert result.messages[0]["content"] == "hello"
         assert result.tokens_saved == 0
 
+    def test_zero_floor_routes_short_retrieval_chunks_per_call(self):
+        """The floor applies to each chunk, even when the batch exceeds it."""
+        facts = ["Orchid listens on port 8192.", "Orchid is owned by team Cedar."]
+        chunks = [json.dumps([i] * 48) for i in range(10)] + facts
+        messages = [{"role": "user", "content": "Who owns Orchid and what port does it use?"}]
+        messages.extend(
+            {"role": "tool", "tool_call_id": str(i), "content": chunk}
+            for i, chunk in enumerate(chunks)
+        )
+        config = CompressConfig(diagnostics=True, kompress_model="disabled")
+        default = compress(messages, config=config)
+        assert default.tokens_before > config.min_tokens_to_compress
+        assert default.diagnostics and len(default.diagnostics) == len(messages)
+        assert all(d.action == "passthrough:small" for d in default.diagnostics[1:])
+
+        routed = compress(messages, config=config, min_tokens_to_compress=0)
+        assert routed.diagnostics and len(routed.diagnostics) == len(messages)
+        assert all(d.action != "passthrough:small" for d in routed.diagnostics[1:])
+        assert routed.messages[0] == messages[0]
+        assert routed.tokens_saved > 0
+        assert [m["content"] for m in routed.messages[-2:]] == facts
+        assert config.min_tokens_to_compress == 250
+
+    @pytest.mark.parametrize("block_type", ["text", "tool_result"])
+    def test_coding_profile_routes_short_retrieval_blocks(self, block_type):
+        """The coding profile lowers the independent block floor for both APIs."""
+        payload = json.dumps([42] * 90)
+        assert 25 < len(payload) < 500
+        if block_type == "text":
+            block = {"type": "text", "text": payload}
+            message = {"role": "tool", "tool_call_id": "search", "content": [block]}
+        else:
+            block = {"type": "tool_result", "tool_use_id": "search", "content": payload}
+            message = {"role": "user", "content": [block]}
+
+        result = compress([message], savings_profile="coding", kompress_model="disabled")
+        assert result.tokens_saved > 0
+        assert result.messages[0]["content"][0]["type"] == block_type
+        # Reusing the pipeline must not leak the lower floor to later requests.
+        for profile in (None, "balanced"):
+            default = compress([message], savings_profile=profile, kompress_model="disabled")
+            assert default.messages == [message]
+
     def test_returns_compress_result(self):
         result = compress([{"role": "user", "content": "hi"}])
         assert isinstance(result, CompressResult)
