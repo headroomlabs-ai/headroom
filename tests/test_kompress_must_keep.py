@@ -316,3 +316,30 @@ class TestTruncatedWordsCompression:
         # Windows score 255 and 95 complete words, each applying the
         # requested ratio independently with rounding down (127 + 47).
         assert kept == words[:127] + words[255:302]
+
+
+def test_all_protected_text_skips_model_in_single_and_batch(monkeypatch):
+    import pytest
+
+    monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+    monkeypatch.setattr(kc, "_load_kompress", lambda *a, **k: pytest.fail("unneeded inference"))
+    compressor = KompressCompressor(KompressConfig(enable_ccr=True, min_input_words=10))
+    monkeypatch.setattr(kc, "_kompress_cache", {})
+    text = "\n".join(f"ERROR {i} /tmp/data.json" for i in range(10))
+    for result in (compressor.compress(text), *compressor.compress_batch([text, text])):
+        assert result.compressed == text
+        assert result.tokens_saved == 0
+
+
+def test_protected_shortcut_preserves_mixed_batch_and_override(monkeypatch):
+    _install_fake_kompress(monkeypatch)
+    monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+    compressor = KompressCompressor(KompressConfig(enable_ccr=False, min_input_words=10))
+    monkeypatch.setattr(compressor, "_should_use_sequential_fallback", lambda: False)
+    text = " ".join(str(i) for i in range(12))
+    ordinary = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
+    results = compressor.compress_batch([text, ordinary])
+    assert [r.compressed for r in results] == [text, "alpha"]
+    assert compressor.compress(text.replace(" ", "  ")).compressed == text
+    monkeypatch.setenv(_KOMPRESS_MUST_KEEP_ENV, "0")
+    assert compressor.compress(text).compressed == "0"

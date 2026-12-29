@@ -1,0 +1,44 @@
+# Python runtime noise: warnings raised inside installed packages, and frames
+# from the interpreter's own import machinery. Frames and warnings from the
+# project's own files are never touched.
+domain: python
+scope:
+  - '(site-packages|dist-packages)/'
+  - 'File "<frozen '
+rules:
+  - id: python.third-party-warning
+    # `.../site-packages/pkg/mod.py:12: DeprecationWarning: ...` plus the
+    # indented source line Python prints under it.
+    drop: '^\s*\S*/(site-packages|dist-packages)/\S+\.py:\d+: \w*Warning: '
+    with_indented: true
+    note: '[{n} warnings from installed packages]'
+    examples:
+      - in: |
+          tests/test_api.py::test_get
+            /venv/lib/python3.11/site-packages/fastapi/testclient.py:5: StarletteDeprecationWarning: Using `httpx` is deprecated
+              from starlette.testclient import TestClient as TestClient  # noqa
+          src/app.py:9: UserWarning: config missing
+        out: |
+          tests/test_api.py::test_get
+          [1 warnings from installed packages]
+          src/app.py:9: UserWarning: config missing
+  - id: python.third-party-warning-location
+    # pytest's warnings summary lists `.venv/.../site-packages/x.py:12` alone on a line.
+    drop: '^\s*\S*/(site-packages|dist-packages)/\S+\.py:\d+\s*$'
+    examples:
+      - in: |
+          tests/test_api.py: 4 warnings
+            .venv/lib/python3.12/site-packages/fastapi/testclient.py:5
+        out: |
+          tests/test_api.py: 4 warnings
+  - id: python.frozen-import-frame
+    drop: '^\s*File "<frozen importlib\._bootstrap(_external)?>", line \d+, in '
+    allow_error: true
+    examples:
+      - in: |
+          Traceback (most recent call last):
+            File "<frozen importlib._bootstrap>", line 1206, in _gcd_import
+            File "/app/main.py", line 3, in <module>
+        out: |
+          Traceback (most recent call last):
+            File "/app/main.py", line 3, in <module>

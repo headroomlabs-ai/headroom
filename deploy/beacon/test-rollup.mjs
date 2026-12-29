@@ -437,7 +437,27 @@ if (dir) {
   full.client_usage = [{ client: 'claude_code', ...usage }, { client: 'via_compress_api', ...usage }];
   full.model_usage = [{ model: 'claude-haiku-4-5', ...usage }];
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
+  full.credentials = [{ client: 'claude_code', kind: 'oauth', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
+  full.conversations.by_role = [
+    { role: 'helper', conversations: 2, started_alongside: 2, joined_midway: 0, ...usage,
+      start_tokens: [0, 0, 0, 0, 2, 0, 0, 0], start_tokens_sum: 86000, calls: [2, 0, 0, 0, 0, 0] },
+    { role: 'main', conversations: 1, started_alongside: 0, joined_midway: 0, ...usage,
+      start_tokens: [0, 0, 0, 0, 1, 0, 0, 0], start_tokens_sum: 43000, calls: [0, 1, 0, 0, 0, 0] },
+  ];
+  full.launch = [
+    { entrypoint: 'cli', workload: 'none', ...usage },
+    { entrypoint: 'sdk-cli', workload: 'cron', ...usage },
+  ];
+  full.images = {
+    requests: 1, new: 2, max_per_request: 2,
+    by_kind: [{ media: 'png', source: 'base64', origin: 'message', n: 2, bytes: 4096 }],
+    hist: {
+      bytes: { edges: [16384, 65536], counts: [2, 0, 0] },
+      long_side_px: { edges: [256, 512], counts: [0, 2, 0] },
+    },
+    compression: [{ technique: 'downscale', n: 1 }],
+  };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
@@ -482,8 +502,14 @@ if (dir) {
   injected.client_usage[0].prompt = 'x';                         // unknown key in a usage row
   injected.client_usage[1].client = 'Acme Corp Billing';         // not a harness slug
   injected.client_versions[0].version = '2.1.311-host.internal'; // not a release number
+  injected.credentials[0].kind = 'sk-ant-api03-abc';             // not a credential kind
   injected.install.hostname = 'build-7';
+  injected.conversations.by_role[0].agent_id = 'a625b241250efafc5'; // an id the client must never send
+  injected.conversations.by_role[1].role = 'code-reviewer';        // an agent type, not a role
+  injected.launch[0].cc_version = '2.1.353.abc';                  // the rest of the line is never sent
+  injected.launch[1].entrypoint = 'Summarise /home/me/notes.txt'; // prompt text, not a label
   injected.install.age_days = 'twelve';
+  injected.images.hist.synthetic = { edges: [1], counts: [1] }; // unknown histogram
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
@@ -493,7 +519,10 @@ if (dir) {
   delete expected.trajectory.kinds;
   delete expected.client_usage[1].client;
   delete expected.client_versions[0].version;
+  delete expected.credentials[0].kind;
   delete expected.install.age_days;
+  delete expected.conversations.by_role[1].role;
+  delete expected.launch[1].entrypoint;
   expected.config.push({ key: 'endpoint' });
   expected.strata.push({ dim: 'arm', n: 1 });
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');

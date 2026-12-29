@@ -153,6 +153,7 @@ class GatewayCapabilities:
     # only the ones Headroom merges into the ``headers`` it hands back
     # (``anthropic-beta`` today). Never forwarded anywhere by Headroom.
     request_headers: dict[str, str] = field(default_factory=dict)
+    compact_response: bool = False
 
     @property
     def redrive_allowed(self) -> bool:
@@ -167,12 +168,14 @@ class GatewayCapabilities:
         return {
             "can_redrive": self.can_redrive,
             "can_relay_response": self.can_relay_response,
+            **({"compact_response": True} if self.compact_response else {}),
             "session_affinity": self.session_affinity,
         }
 
 
 _BOOL_FIELDS: tuple[tuple[str, bool], ...] = (
     ("can_redrive", False),
+    ("compact_response", False),
     ("can_relay_response", False),
     ("session_affinity", True),
 )
@@ -668,6 +671,9 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # The client's original /v1/compress body, held only for this turn:
+    # headroom_retrieve is answered from it before the CCR store.
+    history: Any = None
     # Approximate bytes of ``body``, set by the registry for its byte budget.
     size_bytes: int = 0
     # The exact steering block output shaping placed on this OpenAI chat body;
@@ -737,7 +743,7 @@ class PendingTurnRegistry:
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
-        turn.size_bytes = approx_bytes(turn.body)
+        turn.size_bytes = _held_bytes(turn)
         with self._lock:
             dropped = self._sweep_locked(now)
             if 0 < self.max_bytes < turn.size_bytes:
@@ -895,16 +901,18 @@ class PendingTurnRegistry:
 
 
 def _held_bytes(turn: PendingTurn) -> int:
-    """Approximate bytes a parked turn holds: its body plus what the re-drive added.
+    """Approximate bytes a parked turn holds: its body plus what it keeps beside it.
 
-    The continuation shares objects with the body (the transcript, under
-    ``messages`` or a Responses ``input``), so anything already reachable from
-    the body is not charged again; only new objects (retrieved originals, tool
-    results) are.
+    The retrieval history (the client's original body) and the continuation
+    share objects with the body (an unchanged system prompt, the transcript
+    under ``messages`` or a Responses ``input``), so anything already
+    reachable from the body is not charged again; only new objects (original
+    tool outputs, retrieved originals, tool results) are.
     """
     held = approx_bytes(turn.body)
     pending = turn.runner.pending_request if turn.runner is not None else None
-    if not pending:
+    extras = [item for item in (turn.history, pending) if item]
+    if not extras:
         return held
     charged: set[int] = set()
     stack: list[Any] = [turn.body]
@@ -918,7 +926,7 @@ def _held_bytes(turn: PendingTurn) -> int:
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
-    stack = [pending]
+    stack = extras
     while stack:
         item = stack.pop()
         if id(item) in charged:
@@ -1385,6 +1393,7 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                         ctx.tools,
                         api_call_fn,
                         provider=turn.tool_call_provider,
+                        history=turn.history,
                     )
             except asyncio.CancelledError:
                 raise
@@ -1637,6 +1646,7 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    history: Any = None,
     steering_block: str | None = None,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise."""
@@ -1661,6 +1671,7 @@ def register_pending_turn(
         client=client,
         ccr_armed=ccr_armed,
         wire_shape=wire_shape,
+        history=history if ccr_armed else None,
         steering_block=steering_block,
     )
     registry.register(turn)
