@@ -2164,6 +2164,38 @@ def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
     )
 
 
+def _codex_init_hook_words(command: str) -> list[str] | None:
+    """Split a hook command init could have written, or return None.
+
+    init quotes a word list with ``shlex.join`` on POSIX and ``list2cmdline`` on
+    Windows (`_command_string`). Quoting the split words again must give back the
+    same text, which rules out anything a shell would act on: operators,
+    substitutions, redirects, globs and line breaks.
+    """
+    if re.match(r'"?(?:[A-Za-z]:[\\/]|[\\/]{2}|\.\\)', command):
+        # list2cmdline only quotes whitespace, so a Windows path must also be free
+        # of operators outside quotes and of substitutions anywhere.
+        words = [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]
+        if (
+            subprocess.list2cmdline(words) == command
+            and not re.search(r"[;&|<>()^,=]", re.sub(r'"[^"]*"', "", command))
+            and not re.search(r"`|\$\(", command)
+        ):
+            return words
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None  # unbalanced quotes
+    if not words or shlex.join(words) != command:
+        return None
+    # Two characters shlex.join leaves bare still matter before a path:
+    # `FOO=/bin/headroom init` runs `init`, and cmd splits words at `,` and `=`.
+    if not words[0].startswith("/") and re.search(r"[,=]", words[0]):
+        return None
+    return words
+
+
 def _is_codex_init_hook_command(command: str) -> bool:
     """True for the hook command ``headroom init codex`` writes.
 
@@ -2171,41 +2203,36 @@ def _is_codex_init_hook_command(command: str) -> bool:
     exactly init's arguments. A user command that quotes, prints or chains it
     does not match.
     """
-    from headroom.cli.init import _CODEX_HOOK_MARKER
+    from headroom.cli.init import _CODEX_HOOK_MARKER, _GLOBAL_PROFILE, _hook_command
 
-    # init quotes with shlex.join on POSIX and list2cmdline on Windows, where
-    # backslashes and apostrophes are ordinary characters.
-    splits = [[quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]]
-    try:
-        splits.append(shlex.split(command))
-    except ValueError:
-        pass  # unbalanced quotes: not a POSIX command line
-    for words in splits:
-        if not words:
-            continue
-        program = re.split(r"[\\/]", words[0])[-1].lower()
-        args = words[1:]
-        if not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
-            # Real interpreter names only (version, GUI `w`, free-threaded `t`,
-            # debug `d`/`_d`), so a user's own `python_audit` wrapper does not
-            # match. An interpreter with any other name must be the one running.
-            if not re.fullmatch(
-                r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program
-            ) and words[0].replace("\\", "/") != sys.executable.replace("\\", "/"):
-                continue
-            if args[:1] == ["-P"]:
-                args = args[1:]
-            if args[:2] != ["-m", "headroom.cli"]:
-                continue
-            args = args[2:]
-        if args[:3] != ["init", "hook", "ensure"]:
-            continue
-        args = args[3:]
-        if args[:1] == ["--profile"]:
-            args = args[2:]
-        if args == ["--marker", _CODEX_HOOK_MARKER]:
-            return True
-    return False
+    # Exactly what init writes on this machine, whatever its path looks like.
+    if command == f"{_hook_command('--profile', _GLOBAL_PROFILE)} --marker {_CODEX_HOOK_MARKER}":
+        return True
+
+    words = _codex_init_hook_words(command)
+    if not words:
+        return False
+    program = re.split(r"[\\/]", words[0])[-1].lower()
+    args = words[1:]
+    if not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
+        # Real interpreter names only (version, GUI `w`, free-threaded `t`,
+        # debug `d`/`_d`), so a user's own `python_audit` wrapper does not
+        # match. An interpreter with any other name must be the one running.
+        known_name = re.fullmatch(r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program)
+        running = words[0].replace("\\", "/") == sys.executable.replace("\\", "/")
+        if not known_name and not running:
+            return False
+        if args[:1] == ["-P"]:
+            args = args[1:]
+        if args[:2] != ["-m", "headroom.cli"]:
+            return False
+        args = args[2:]
+    if args[:3] != ["init", "hook", "ensure"]:
+        return False
+    args = args[3:]
+    if args[:1] == ["--profile"]:
+        args = args[2:]
+    return args == ["--marker", _CODEX_HOOK_MARKER]
 
 
 def _hooks_file_has_hooks(hooks_path: Path) -> bool:
@@ -2220,7 +2247,7 @@ def _hooks_file_has_hooks(hooks_path: Path) -> bool:
     if not isinstance(payload, dict):
         return True
     hooks = payload.get("hooks")
-    return isinstance(hooks, dict) and any(hooks.values())
+    return any(hooks.values()) if isinstance(hooks, dict) else bool(hooks)
 
 
 def _codex_config_defines_hooks(content: str) -> bool:
@@ -3542,14 +3569,20 @@ def _strip_codex_headroom_blocks(
     *,
     remove_mcp: bool = False,
     remove_named_mcp: bool = True,
+    remove_root_routing: bool = True,
 ) -> str:
     """Remove all Headroom-managed blocks from a Codex ``config.toml`` string.
 
     Returns the cleaned content.  Safe to call on content that never contained
     any markers — it will be returned effectively unchanged (only trailing
     whitespace is normalized).
+
+    ``remove_root_routing=False`` keeps root routing keys, for a file Headroom
+    only added an MCP server to: a loopback ``openai_base_url`` is the user's.
     """
     import re
+
+    from headroom.providers.codex.config_toml import remove_marked_block
 
     def _remove_marker_span(text: str, start_marker: str, end_marker: str) -> str:
         while start_marker in text and end_marker in text:
@@ -3568,22 +3601,32 @@ def _strip_codex_headroom_blocks(
 
     if remove_mcp:
         # Remove Headroom-managed MCP blocks written by `wrap codex`.
-        content = _remove_marker_span(content, _CODEX_MCP_MARKER, _CODEX_MCP_END)
+        # Tables Codex added inside a block since then are the user's and stay.
+        blocks = [
+            ("headroom", _CODEX_MCP_MARKER, _CODEX_MCP_END),
+            ("headroom_memory", _MEMORY_MCP_MARKER, _MEMORY_MCP_END),
+        ]
         if remove_named_mcp:
-            content = re.sub(
-                r"(?ms)^# --- Headroom MCP server: [^\n]+ ---\n.*?"
-                r"^# --- end Headroom MCP server: [^\n]+ ---\n?",
-                "",
-                content,
+            blocks += [
+                (
+                    name,
+                    f"# --- Headroom MCP server: {name} ---",
+                    f"# --- end Headroom MCP server: {name} ---",
+                )
+                for name in re.findall(r"(?m)^# --- Headroom MCP server: ([^\n]+) ---$", content)
+            ]
+        for name, start_marker, end_marker in blocks:
+            content = remove_marked_block(
+                content, start_marker, end_marker, table=("mcp_servers", name)
             )
-        content = _remove_marker_span(content, _MEMORY_MCP_MARKER, _MEMORY_MCP_END)
 
     # Strip any leftover top-level keys that older (or crashed) versions of
     # `wrap codex` may have written outside the marker block. Root only:
     # [profiles.*] overrides are the user's.
     from headroom.cli.init import _strip_codex_root_routing_orphans
 
-    content = _strip_codex_root_routing_orphans(content)
+    if remove_root_routing:
+        content = _strip_codex_root_routing_orphans(content)
 
     # Remove an orphaned local-proxy provider structurally. Text-level table
     # matching cannot safely distinguish comments, multiline strings, and
@@ -3735,6 +3778,16 @@ def _codex_config_has_headroom_markers(content: str) -> bool:
         _MEMORY_MCP_MARKER,
     )
     return any(marker in content for marker in managed_markers)
+
+
+def _codex_config_is_routed(content: str) -> bool:
+    """True when wrap, not just an MCP install, pointed this config at the proxy."""
+    if _CODEX_TOP_LEVEL_MARKER in content or _CODEX_END_MARKER in content:
+        return True
+    try:
+        return loads_codex_config(content).get("model_provider") == "headroom"
+    except ValueError:
+        return False
 
 
 def _snapshot_codex_config_if_unwrapped(config_file: Path, backup_file: Path) -> None:
@@ -4178,12 +4231,13 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         _strip_codex_init_block,
         _strip_codex_init_feature_block,
     )
+    from headroom.providers.codex.config_toml import has_marker_line
 
     def _has_feature_block(text: str) -> bool:
         """True when ``text`` carries init's hooks flag and nothing still needs it."""
         return (
             not keep_feature_flag
-            and _CODEX_FEATURE_MARKER_START in text
+            and has_marker_line(text, _CODEX_FEATURE_MARKER_START)
             and not _codex_config_defines_hooks(text)
         )
 
@@ -4192,7 +4246,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         # so they only run when init's provider block shows init routed this
         # file. A features block left by an older unwrap goes on its own, and
         # a user's own local `openai_base_url` survives.
-        if _CODEX_PROVIDER_MARKER_START in text:
+        if has_marker_line(text, _CODEX_PROVIDER_MARKER_START):
             return _strip_codex_init_block(
                 text,
                 restore_provider=restore_provider,
@@ -4220,7 +4274,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
         snapshot = _read_text(backup_file)
-        if _CODEX_PROVIDER_MARKER_START in snapshot or _has_feature_block(snapshot):
+        if has_marker_line(snapshot, _CODEX_PROVIDER_MARKER_START) or _has_feature_block(snapshot):
             cleaned = _strip_init(snapshot)
             if not cleaned.strip():
                 config_file.unlink(missing_ok=True)
@@ -4241,7 +4295,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
         original = _read_text(config_file)
-        has_provider_block = _CODEX_PROVIDER_MARKER_START in original
+        has_provider_block = has_marker_line(original, _CODEX_PROVIDER_MARKER_START)
         has_wrap_markers = _codex_config_has_headroom_markers(original)
         if has_provider_block or has_wrap_markers or _has_feature_block(original):
             helper_was_referenced = codex_auth_helper_is_referenced(
@@ -4269,6 +4323,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
                     content,
                     remove_mcp=True,
                     remove_named_mcp=remove_named_mcp,
+                    remove_root_routing=has_provider_block or _codex_config_is_routed(original),
                 )
                 if has_provider_block or has_wrap_markers
                 else content
@@ -9920,8 +9975,11 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     # `[features].hooks` flag can go with the routing.
     hooks_file = _codex_hooks_path(True)
     try:
+        # The removal skips a file it cannot read or parse, so check that here.
+        if hooks_file.exists() and (hooks_text := _read_text(hooks_file).strip()):
+            json.loads(hooks_text)
         hooks_removed = _remove_codex_managed_hooks(hooks_file)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         # Still undo the routing; the flag stays while these hooks remain.
         hooks_removed = False
         click.echo(f"  Warning: could not remove Headroom init hooks from {hooks_file}: {e}")

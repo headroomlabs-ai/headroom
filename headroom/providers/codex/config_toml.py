@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any, cast
 
 import tomlkit
@@ -112,3 +112,81 @@ def top_level_lines(content: str) -> Iterator[tuple[int, str]]:
                 elif char in "]}" and depth:
                     depth -= 1
                 pos += 1
+
+
+def table_path(line: str) -> list[str] | None:
+    """Key path of a ``[table]`` or ``[[array]]`` header line, else ``None``.
+
+    Parsed by tomllib so quoted keys (``[mcp_servers."foo#bar"]``) and trailing
+    comments are read as TOML reads them. Only a header line starts with ``[``
+    and parses on its own; a continuation line of a multi-line array does not.
+    """
+    if not line.lstrip().startswith("["):
+        return None
+    try:
+        node: Any = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    while isinstance(node, dict) and node:
+        key, node = next(iter(node.items()))
+        path.append(key)
+    return path
+
+
+def has_marker_line(content: str, marker: str) -> bool:
+    """True when ``marker`` is a comment line of its own, not text in a string."""
+    return any(line.strip() == marker for _, line in top_level_lines(content))
+
+
+def remove_marked_block(
+    content: str,
+    start_marker: str,
+    end_marker: str,
+    *,
+    table: tuple[str, str],
+    root_keys: Collection[str] = (),
+) -> str:
+    """Remove Headroom's marked blocks, keeping settings that are not Headroom's.
+
+    Codex's TOML writer adds a root key after the last root key and a new table
+    before the file's trailing comment, so either can land between our markers.
+    Only ``table`` (with its subtables), ``root_keys`` and the markers are
+    removed; anything else in the block stays where the block was. Markers
+    without a partner are removed on their own.
+    """
+    while True:
+        lines = split_toml_lines(content, keepends=True)
+        top_level = dict(top_level_lines(content))
+        start = next((i for i, line in top_level.items() if line.strip() == start_marker), None)
+        end = next(
+            (
+                i
+                for i, line in top_level.items()
+                if start is not None and i > start and line.strip() == end_marker
+            ),
+            None,
+        )
+        if start is None or end is None:
+            break
+        kept: list[str] = []
+        in_table = False
+        owned = True
+        for index in range(start + 1, end):
+            line = lines[index]
+            # A line that continues a multi-line value goes with its first line.
+            if index in top_level:
+                if line.lstrip(" \t").startswith("["):
+                    in_table = True
+                    owned = tuple((table_path(line) or [])[:2]) == table
+                elif not in_table:
+                    key = line.partition("=")[0].strip()
+                    owned = not line.strip() or key in root_keys
+            if not owned:
+                kept.append(line)
+        before = "".join(lines[:start]).rstrip("\n")
+        after = "".join(lines[end + 1 :]).lstrip("\n")
+        middle = "".join(kept).strip("\n")
+        content = f"{before}\n{middle}\n\n{after}" if middle else f"{before}\n{after}"
+    stray = {i for i, line in top_level.items() if line.strip() in (start_marker, end_marker)}
+    return "".join(line for i, line in enumerate(lines) if i not in stray)

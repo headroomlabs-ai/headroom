@@ -60,6 +60,7 @@ from headroom.providers.claude import TOOL_SEARCH_DEFAULT, TOOL_SEARCH_ENV
 from headroom.providers.claude.runtime import TOOL_SEARCH_FOUNDRY_DEFAULT
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
+    remove_marked_block,
     root_assignment_lines,
     split_toml_lines,
     top_level_lines,
@@ -312,7 +313,7 @@ def _replace_marker_block(
         # header; appended after a table (e.g. [features]) TOML scopes those keys
         # into that table and Codex rejects the config (#260).
         lines = split_toml_lines(content)
-        for index, line in enumerate(lines):
+        for index, line in top_level_lines(content):
             if _TOML_TABLE_HEADER_RE.search(line):
                 head = "\n".join(lines[:index]).rstrip()
                 tail = "\n".join(lines[index:]).lstrip("\n")
@@ -329,6 +330,12 @@ def _remove_marker_block(content: str, marker_start: str, marker_end: str) -> st
     return content[:start].rstrip() + "\n\n" + content[end:].lstrip()
 
 
+_CODEX_ROOT_ROUTING_ORPHAN_RE = re.compile(
+    r'[ \t]*(?:model_provider[ \t]*=[ \t]*"headroom"'
+    r'|openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1")[ \t]*\r?\n?$'
+)
+
+
 def _strip_codex_root_routing_orphans(content: str) -> str:
     """Drop Headroom loopback routing keys left at the document root.
 
@@ -336,18 +343,12 @@ def _strip_codex_root_routing_orphans(content: str) -> str:
     clean: the same keys inside ``[profiles.*]`` tables are user-owned
     per-profile overrides, even when they point at Headroom.
     """
-    import re
-
-    first_table = re.search(r"(?m)^[ \t]*\[", content)
-    split = first_table.start() if first_table else len(content)
-    root, rest = content[:split], content[split:]
-    root = re.sub(r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"[ \t]*\r?\n', "", root)
-    root = re.sub(
-        r'(?m)^[ \t]*openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[ \t]*\r?\n',
-        "",
-        root,
+    roots = root_assignment_lines(content)
+    return "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in roots or not _CODEX_ROOT_ROUTING_ORPHAN_RE.match(line)
     )
-    return root + rest
 
 
 _CODEX_PROVIDER_SNAPSHOT_PREFIX = "# Headroom init previous provider: "
@@ -410,7 +411,11 @@ def _strip_codex_init_feature_block(content: str) -> str:
         None,
     )
     if end is None:
-        return content
+        # Removing the table after the block takes the end marker, its leading
+        # comment, along. Only the flag right after our marker is init's then.
+        end = start
+        if start + 1 < len(lines) and _CODEX_INIT_FEATURE_FLAG_RE.match(lines[start + 1].rstrip()):
+            end = start + 1
     kept: list[str] = []
     in_later_table = False
     for index in range(start + 1, end):
@@ -443,18 +448,14 @@ def _strip_codex_init_block(
     if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
         content = _strip_codex_init_feature_block(content)
 
-    # Remove any provider marker → end marker span, possibly repeated.
-    while _CODEX_PROVIDER_MARKER_START in content and _CODEX_PROVIDER_MARKER_END in content:
-        start = content.index(_CODEX_PROVIDER_MARKER_START)
-        end_idx = content.index(_CODEX_PROVIDER_MARKER_END, start)
-        if end_idx < start:
-            break
-        end = end_idx + len(_CODEX_PROVIDER_MARKER_END)
-        content = content[:start].rstrip("\n") + "\n" + content[end:].lstrip("\n")
-
-    # Remove stale unpaired markers.
-    content = content.replace(_CODEX_PROVIDER_MARKER_START + "\n", "")
-    content = content.replace(_CODEX_PROVIDER_MARKER_END + "\n", "")
+    # Settings Codex added inside the block after init are the user's and stay.
+    content = remove_marked_block(
+        content,
+        _CODEX_PROVIDER_MARKER_START,
+        _CODEX_PROVIDER_MARKER_END,
+        table=("model_providers", "headroom"),
+        root_keys=("model_provider", "openai_base_url"),
+    )
 
     # Strip any orphan top-level keys that a crashed or partial write may have
     # left outside the marker block.
@@ -590,7 +591,11 @@ def _codex_dotted_feature_block() -> str:
 
 def _codex_features_table_index(lines: list[str]) -> int | None:
     return next(
-        (index for index, line in enumerate(lines) if _CODEX_FEATURES_TABLE_RE.search(line)),
+        (
+            index
+            for index, line in top_level_lines("\n".join(lines))
+            if _CODEX_FEATURES_TABLE_RE.search(line)
+        ),
         None,
     )
 
