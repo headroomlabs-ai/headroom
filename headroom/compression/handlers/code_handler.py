@@ -155,6 +155,7 @@ _STRUCTURAL_NODE_TYPES: dict[str, set[str]] = {
         "import_statement",
         "export_statement",
         "function_declaration",
+        "generator_function_declaration",
         "class_declaration",
         "method_definition",
         "arrow_function",  # Signature only
@@ -163,8 +164,11 @@ _STRUCTURAL_NODE_TYPES: dict[str, set[str]] = {
         "import_statement",
         "export_statement",
         "function_declaration",
+        "generator_function_declaration",
         "class_declaration",
+        "abstract_class_declaration",
         "method_definition",
+        "arrow_function",  # Signature only
         "interface_declaration",
         "type_alias_declaration",
     },
@@ -209,15 +213,30 @@ _SIGNATURE_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"^\s*@\w+(\([^)]*\))?\s*$", re.MULTILINE),
     ],
     "javascript": [
-        re.compile(r"^\s*(async\s+)?function\s+\w+\s*\([^)]*\)", re.MULTILINE),
-        re.compile(r"^\s*class\s+\w+(\s+extends\s+\w+)?", re.MULTILINE),
-        re.compile(r"^\s*(const|let|var)\s+\w+\s*=\s*(async\s+)?\([^)]*\)\s*=>", re.MULTILINE),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(async\s+)?function(\s*\*)?\s+\w+\s*\([^)]*\)",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?class\s+\w+(\s+extends\s+\w+)?",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+)?(const|let|var)\s+\w+\s*=\s*(async\s+)?\([^)]*\)\s*=>",
+            re.MULTILINE,
+        ),
     ],
     "typescript": [
-        re.compile(r"^\s*(async\s+)?function\s+\w+\s*(<[^>]+>)?\s*\([^)]*\)", re.MULTILINE),
-        re.compile(r"^\s*class\s+\w+(<[^>]+>)?(\s+extends\s+\w+)?", re.MULTILINE),
-        re.compile(r"^\s*interface\s+\w+(<[^>]+>)?", re.MULTILINE),
-        re.compile(r"^\s*type\s+\w+(<[^>]+>)?\s*=", re.MULTILINE),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(async\s+)?function(\s*\*)?\s+\w+\s*(<[^>]+>)?\s*\([^)]*\)",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(abstract\s+)?class\s+\w+(<[^>]+>)?(\s+extends\s+\w+)?",
+            re.MULTILINE,
+        ),
+        re.compile(r"^\s*(export\s+)?interface\s+\w+(<[^>]+>)?", re.MULTILINE),
+        re.compile(r"^\s*(export\s+)?type\s+\w+(<[^>]+>)?\s*=", re.MULTILINE),
     ],
     "go": [
         re.compile(r"^\s*func\s+(\([^)]+\)\s+)?\w+\s*\([^)]*\)", re.MULTILINE),
@@ -403,6 +422,16 @@ class CodeStructureHandler(BaseStructureHandler):
         # Collect structural spans
         spans: list[CodeSpan] = []
 
+        def first_body_node(target: Any) -> Any | None:
+            """Return the first body descendant in source order, if any."""
+            for child in _ts_children(target):
+                if _ts_kind(child) in _CONTAINER_BODY_TYPES:
+                    return child
+                nested = first_body_node(child)
+                if nested is not None:
+                    return nested
+            return None
+
         def visit_node(node: Any, depth: int = 0) -> None:
             """Visit AST node and collect structural spans."""
             node_type = _ts_kind(node)
@@ -455,6 +484,39 @@ class CodeStructureHandler(BaseStructureHandler):
                     # inner function its signature/body split. A whole-
                     # node span here would preserve the function body.
                     pass
+                elif node_type == "export_statement":
+                    # Wrapper around JS/TS exported declarations. Preserve only
+                    # the export prefix (or up to the first body for wrapped
+                    # lexical/anonymous declarations) so exported function and
+                    # class bodies stay compressible; keep non-body exports
+                    # (re-exports, type aliases, constants) intact.
+                    wrapped_structural = next(
+                        (c for c in children if _ts_kind(c) in structural_types),
+                        None,
+                    )
+                    if wrapped_structural is not None:
+                        spans.append(
+                            CodeSpan(
+                                start=_ts_start_byte(node),
+                                end=_ts_start_byte(wrapped_structural),
+                                role="export",
+                                is_structural=True,
+                            )
+                        )
+                    else:
+                        body_node = first_body_node(node)
+                        spans.append(
+                            CodeSpan(
+                                start=_ts_start_byte(node),
+                                end=(
+                                    _ts_start_byte(body_node)
+                                    if body_node is not None
+                                    else _ts_end_byte(node)
+                                ),
+                                role="signature" if body_node is not None else node_type,
+                                is_structural=True,
+                            )
+                        )
                 else:
                     # Container definitions (class, impl, trait): the
                     # signature runs to the body start; the body is NOT
