@@ -33,6 +33,7 @@ from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
 from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
+from headroom.memory.storage_router import ProjectKeyStrategy
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -288,6 +289,43 @@ def get_memory_injection_mode() -> MemoryInjectionMode:
     return memory_injection_mode_policy.resolve_memory_injection_mode(
         os.environ.get(_MEMORY_INJECTION_MODE_ENV)
     )
+
+
+def project_key_strategy_from_config(config: Any) -> ProjectKeyStrategy | None:
+    """Read the memory project-key strategy off a ``ProxyConfig``-like.
+
+    GH #4712: ``--memory-project-key=git`` keys a project on its git
+    repository instead of its directory. Returns ``None`` (meaning the
+    resolver default, ``cwd``) when unset or the config object predates
+    the field — handlers pass this to ``RequestContext`` so CCR scoping,
+    Codex resolution, and the memory router agree on one key.
+    """
+    raw = getattr(config, "memory_project_key_strategy", "") or ""
+    raw = str(raw).strip().lower()
+    if not raw or raw == "cwd":
+        return None
+    return ProjectKeyStrategy(mode=raw)
+
+
+def memory_storage_root_from_config(config: Any) -> str:
+    """Directory that holds the per-project memory stores, or "" for the default.
+
+    ``--memory-storage-root`` wins outright. An explicit ``--memory-db-path`` is
+    also the operator's choice of seed, so derive ``<db_dir>/memories`` from it:
+    git keying used to drop the flag and strand memories in
+    ``~/.headroom/memory`` (GH #4712 review). "" leaves the strategy default,
+    which git mode makes host-wide.
+
+    Paths are taken literally: a configured root or DB path with leading or
+    trailing spaces names that directory, so stripping is never applied here.
+    """
+    explicit = str(getattr(config, "memory_storage_root", "") or "")
+    if explicit:
+        return explicit
+    db_path = str(getattr(config, "memory_db_path", "") or "")
+    if db_path:
+        return str(Path(db_path).resolve().parent / "memories")
+    return ""
 
 
 def hash_query_for_log(query: str) -> str:
@@ -4479,7 +4517,9 @@ def inject_tool_search_deferral(
     deferred = 0
     dropped_cache_control = False
     dropped_marker: dict[str, Any] | None = None
-    last_resident_real: dict[str, Any] | None = None
+    # Index into ``out``, not the tool itself: relocating the breakpoint replaces
+    # that slot with a copy and never writes onto the caller's dict (#4172).
+    last_resident_real_idx: int | None = None
     resident_has_cache_control = False
 
     # Clients disagree on casing and leading namespace markers for the same tool:
@@ -4498,7 +4538,7 @@ def inject_tool_search_deferral(
             # tools stay resident and unchanged.
             out.append(tool)
             if isinstance(tool, dict) and not tool.get("type"):
-                last_resident_real = tool
+                last_resident_real_idx = len(out) - 1
                 resident_has_cache_control = resident_has_cache_control or bool(
                     tool.get("cache_control")
                 )
@@ -4520,10 +4560,17 @@ def inject_tool_search_deferral(
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
-    if dropped_cache_control and not resident_has_cache_control and last_resident_real is not None:
-        last_resident_real["cache_control"] = (
+    # The marker goes on a shallow copy so the caller's ``tools`` stay unchanged.
+    if (
+        dropped_cache_control
+        and not resident_has_cache_control
+        and last_resident_real_idx is not None
+    ):
+        anchored = dict(out[last_resident_real_idx])
+        anchored["cache_control"] = (
             dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
         )
+        out[last_resident_real_idx] = anchored
     return out
 
 
