@@ -1121,6 +1121,39 @@ def test_unwrap_claude_does_not_restore_stopped_init_route(
     assert not wrap_cli._payload_has_claude_init_hook(final)
 
 
+def test_unwrap_claude_keeps_manual_route_after_no_routing_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *a: None)
+    profile = init_cli._local_profile(repo)
+    settings_path = Path.cwd() / ".claude" / "settings.local.json"
+    url = "http://127.0.0.1:9200"
+    unwrap = ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+
+    # A routed init is undone, and its routing record is retired with it.
+    init_cli._init_claude(global_scope=False, profile=profile, port=9200)
+    result = CliRunner().invoke(main, unwrap)
+    assert result.exit_code == 0, result.output
+    assert "ANTHROPIC_BASE_URL" not in settings.read_text(encoding="utf-8")
+    assert init_cli._claude_routing_records(profile) == {str(settings_path): None}
+
+    # The same URL written by hand beside hook-only init belongs to the user.
+    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": url}})
+    init_cli._init_claude(global_scope=False, profile=profile, port=9200, routing=False)
+    result = CliRunner().invoke(main, unwrap)
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {"ANTHROPIC_BASE_URL": url}
+
+
 # --- unwrap preserves a user's tool-search preference ---------------------
 
 

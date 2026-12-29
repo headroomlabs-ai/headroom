@@ -98,6 +98,7 @@ from headroom.providers.claude import (
     REMOTE_CONTROL_BASE_URL_ENV,
     TOOL_SEARCH_DEFAULT,
     TOOL_SEARCH_ENV,
+    VSCODE_CLAUDE_TOOL_SEARCH,
     claude_auth_conflict_message,
     claude_auth_conflict_sources,
     claude_effective_env,
@@ -201,6 +202,13 @@ from headroom.providers.hermes import build_launch_env as _build_hermes_launch_e
 from headroom.providers.hermes import unsupported_provider_error as _hermes_provider_error
 from headroom.providers.kimi import build_launch_env as _build_kimi_launch_env
 from headroom.providers.mistral_vibe import build_launch_env as _build_mistral_vibe_launch_env
+from headroom.providers.mistral_vibe import (
+    vibe_args_are_programmatic as _vibe_args_are_programmatic,
+)
+from headroom.providers.mistral_vibe import (
+    vibe_args_request_help_or_version as _vibe_args_request_help_or_version,
+)
+from headroom.providers.mistral_vibe import vibe_uses_oidc_auth as _vibe_uses_oidc_auth
 from headroom.providers.omp import build_launch_env as _build_omp_launch_env
 from headroom.providers.omp import inject_models_override as _inject_omp_models_override
 from headroom.providers.omp import models_yml_path as _omp_models_yml_path
@@ -1700,6 +1708,18 @@ def _manifest_owns_claude_settings(manifest: Any, settings_path: Path) -> bool:
     return getattr(manifest, "profile", None) == local_profile
 
 
+def _claude_init_disowns_route(settings_path: Path, base_url: str) -> bool:
+    """Whether init's routing records say *base_url* here is not init's (#4950).
+
+    ``init claude --no-routing`` installs the hooks without a route, so hooks
+    alone no longer prove ownership. A profile without records predates them.
+    """
+    from headroom.cli.init import _claude_routing_records, _local_profile
+
+    records = _claude_routing_records(_local_profile(settings_path.parent.parent))
+    return records is not None and records.get(str(settings_path)) != base_url
+
+
 def _claude_project_managed_route(settings_path: Path, port: int) -> str | None:
     """Expected base URL when project settings are managed for ``port``.
 
@@ -1722,6 +1742,8 @@ def _claude_project_managed_route(settings_path: Path, port: int) -> str | None:
         return None
     expected = f"http://127.0.0.1:{port}"
     if env.get("ANTHROPIC_BASE_URL") != expected:
+        return None
+    if _claude_init_disowns_route(settings_path, expected):
         return None
     if _payload_has_claude_init_hook(payload):
         return expected
@@ -1751,9 +1773,23 @@ def _claude_managed_env_keys(settings_path: Path, env: Mapping[str, Any]) -> tup
 
 
 def _clear_claude_init_state(settings_path: Path) -> None:
-    from headroom.cli.init import _write_claude_init_owned_env
+    from headroom.cli.init import (
+        _claude_routing_records,
+        _local_profile,
+        _record_claude_routing,
+        _write_claude_init_owned_env,
+    )
 
     _write_claude_init_owned_env(settings_path, {})
+    profile = _local_profile(settings_path.parent.parent)
+    if _claude_routing_records(profile) is None:
+        return
+    try:
+        _record_claude_routing(profile, settings_path, None)
+    except OSError as exc:
+        click.echo(
+            f"  Could not retire the Claude routing record for {settings_path}: {exc}", err=True
+        )
 
 
 def _remove_claude_project_init_config(settings_path: Path, expected_base_url: str) -> bool:
@@ -8710,7 +8746,7 @@ def vscode_claude(
             return
         click.echo(f"  Add these values under 'env' in {target_settings}:")
         click.echo(f'  "ANTHROPIC_BASE_URL": "{proxy_url}",')
-        click.echo(f'  "{_TOOL_SEARCH_ENV}": "{_TOOL_SEARCH_DEFAULT}"')
+        click.echo(f'  "{_TOOL_SEARCH_ENV}": "{VSCODE_CLAUDE_TOOL_SEARCH}"')
         if context_1m:
             click.echo(f"  Add this top-level setting to {target_settings}:")
             click.echo(
@@ -9161,6 +9197,8 @@ def vibe(
 
     \b
     Sets VIBE_PROVIDERS to route all Mistral API calls through Headroom.
+    Requires a Mistral API key: Vibe's OIDC sign-in only sends its credential
+    to Mistral origins, not to the local proxy.
 
     \b
     Examples:
@@ -9174,6 +9212,27 @@ def vibe(
     vibe_bin = _require_binary(
         "vibe", install_hint="Install Mistral Vibe: https://github.com/mistralai/mistral-vibe"
     )
+
+    if _vibe_args_request_help_or_version(vibe_args):
+        # Help/version exit during Vibe's argument parsing without needing an
+        # upstream, so run the binary directly instead of starting the proxy.
+        result = subprocess.run([vibe_bin, *vibe_args], env=dict(os.environ))
+        raise SystemExit(result.returncode)
+
+    if _vibe_uses_oidc_auth(
+        os.environ,
+        programmatic=_vibe_args_are_programmatic(vibe_args),
+    ):
+        raise click.ClickException(
+            "Mistral Vibe is configured for OIDC sign-in, which cannot be used "
+            "through the local Headroom proxy: Vibe only sends its OIDC "
+            "credential to Mistral origins, so it rejects the loopback proxy URL, "
+            "leaves the model catalog empty, and falls back to the built-in "
+            "Mistral Large 4 only. Use a Mistral API key instead (run "
+            "`vibe --setup` and choose API-key sign-in, or set MISTRAL_API_KEY "
+            "and run with VIBE_AUTH_MECHANISM=api_key), or run `vibe` without "
+            "Headroom."
+        )
 
     env, env_vars_display = _build_mistral_vibe_launch_env(
         port, os.environ, project=_project_name_from_cwd()
