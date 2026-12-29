@@ -8542,7 +8542,7 @@ class OpenAIHandlerMixin:
             else:
                 base = self.OPENAI_API_URL
                 handler_path = "/v1/responses"
-            ws_base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+            ws_base = re.sub(r"^http(s?)://", r"ws\1://", base)
             upstream_url = build_copilot_upstream_url(ws_base, handler_path)
             ws_query = getattr(_ws_url_obj, "query", "") if _ws_url_obj is not None else ""
             if ws_query:
@@ -11416,9 +11416,9 @@ class OpenAIHandlerMixin:
                 await describe_upstream_failure_async(ws_err, upstream_url)
                 fallback_kwargs: dict[str, Any] = {}
                 if custom_upstream_base_url is not None:
-                    fallback_kwargs["http_url_override"] = upstream_url.replace(
-                        "wss://", "https://", 1
-                    ).replace("ws://", "http://", 1)
+                    fallback_kwargs["http_url_override"] = re.sub(
+                        r"^ws(s?)://", r"http\1://", upstream_url
+                    )
                 (
                     fb_input_tokens,
                     fb_output_tokens,

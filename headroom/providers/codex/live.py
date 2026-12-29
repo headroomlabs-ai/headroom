@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -57,7 +58,7 @@ def codex_live_websocket_url(
     if subscription:
         url = codex_backend_ws_url(codex_live_ws_path())
     else:
-        ws_base = base_url.replace("https://", "wss://").replace("http://", "ws://")
+        ws_base = re.sub(r"^http(s?)://", r"ws\1://", base_url)
         url = build_copilot_upstream_url(ws_base, path)
     return f"{url}?{query}" if query else url
 

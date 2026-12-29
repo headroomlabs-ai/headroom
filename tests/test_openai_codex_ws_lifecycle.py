@@ -2804,6 +2804,42 @@ async def test_api_key_ws_http_fallback_stays_on_custom_upstream(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scheme,ws_scheme", [("https", "wss"), ("http", "ws")])
+async def test_api_key_ws_scheme_conversion_keeps_nested_urls(monkeypatch, scheme, ws_scheme):
+    """Only the leading scheme changes; URLs nested in path or query are route data."""
+    _patch_public_dns(monkeypatch)
+    connect_calls: list[tuple[tuple, dict]] = []
+    fake_ws_mod = _make_fake_websockets_module(
+        None, connect_calls=connect_calls, connect_error=RuntimeError("upgrade rejected")
+    )
+    nested = "/http://relay.example/https://relay.example"
+    query = "x=ws://relay.example/a&x=wss://relay.example/b"
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": f"{scheme}://opencode.ai{nested}",
+        },
+    )
+    client_ws.url = SimpleNamespace(path="/v1/responses", query=query)
+    handler = _DummyOpenAIHandler()
+    fallback_urls: list[str | None] = []
+
+    async def _fallback(*args, http_url_override=None):
+        fallback_urls.append(http_url_override)
+        return (0, 0, 0, 0, 0, True)
+
+    handler._ws_http_fallback = _fallback  # type: ignore[assignment]
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    route = f"opencode.ai{nested}/v1/responses?{query}"
+    assert connect_calls[0][0][0] == f"{ws_scheme}://{route}"
+    assert fallback_urls == [f"{scheme}://{route}"]
+
+
+@pytest.mark.asyncio
 async def test_api_key_ws_rejects_unsafe_custom_base_url(monkeypatch):
     monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "")
     upstream = _FakeUpstream([])
