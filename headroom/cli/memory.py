@@ -83,10 +83,10 @@ def get_store(db_path: str) -> SQLiteMemoryStore:
     A missing folder in a custom ``--db-path`` is an error instead: creating it
     would turn a mistyped path into a new, empty database.
     """
-    from ..paths import ensure_workspace_dir, memory_db_path
+    from ..paths import ensure_workspace_dir, memory_db_path, persistence_allowed
 
     try:
-        if Path(db_path) == memory_db_path():
+        if Path(db_path) == memory_db_path() and persistence_allowed("memory database"):
             ensure_workspace_dir()
         return SQLiteMemoryStore(db_path)
     except OSError as exc:

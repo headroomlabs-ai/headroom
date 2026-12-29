@@ -230,6 +230,19 @@ class TestMissingDatabaseFolder:
         assert workspace.exists() is folder_exists
         assert not (workspace / "memory.db").exists()
 
+    def test_stateless_mode_does_not_create_the_folder_of_a_named_path(
+        self, runner: CliRunner, fresh_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Naming the default's own path does not bring its folder back."""
+        monkeypatch.setenv("HEADROOM_STATELESS", "1")
+        folder = fresh_home / ".headroom"
+
+        result = runner.invoke(main, ["memory", "list", "--db-path", str(folder / "memory.db")])
+
+        assert result.exit_code == 1
+        assert "Error: Cannot open the memory database" in result.output
+        assert not folder.exists()
+
     def test_stateless_mode_leaves_the_project_database_alone(
         self, runner: CliRunner, fresh_home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
