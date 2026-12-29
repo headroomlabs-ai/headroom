@@ -86,6 +86,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
+    project_key_strategy_from_config,
     refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
@@ -732,6 +733,7 @@ class AnthropicHandlerMixin:
                 system_prompt=_extract_sys_prompt(body),
                 base_user_id=resolve_memory_identity(request, default=""),
                 project_root_override=(getattr(config, "memory_project_root_override", "") or None),
+                key_strategy=project_key_strategy_from_config(config),
             )
             ident = ProjectResolver().resolve(ctx)
         except Exception as exc:  # noqa: BLE001
@@ -1948,6 +1950,7 @@ class AnthropicHandlerMixin:
                     project_root_override=(
                         getattr(self.memory_handler.config, "project_root_override", "") or None
                     ),
+                    key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
                 )
 
             # Canonical memory-injection gate. Reads `request.headers`
@@ -4910,9 +4913,37 @@ class AnthropicHandlerMixin:
                 # and the ordering rule spans tools/system/messages, which no
                 # single transform is in a position to check (#2939).
                 from headroom.proxy.helpers import (
+                    enforce_cache_breakpoint_budget,
                     enforce_cache_control_ttl_order,
                     log_cache_breakpoints,
                 )
+
+                # Anthropic rejects a fifth breakpoint with a 400. The message
+                # breakpoint Headroom places when the client marked none can be
+                # that fifth (client already used four on system/tools); the
+                # guard drops the oldest message markers first, so the
+                # client's own system/tools breakpoints win. client_messages
+                # is None: re-normalizing would just place the generated
+                # marker again.
+                (
+                    _bp_system,
+                    _bp_messages,
+                    _bp_tools,
+                    _bp_stats,
+                ) = enforce_cache_breakpoint_budget(
+                    body.get("system"),
+                    body.get("messages"),
+                    body.get("tools"),
+                    request_id=request_id,
+                )
+                if _bp_stats["repaired"]:
+                    if body.get("system") is not None:
+                        body["system"] = _bp_system
+                    body["messages"] = _bp_messages
+                    if body.get("tools") is not None:
+                        body["tools"] = _bp_tools
+                        tools = _bp_tools
+                    body_mutation_tracker.mark_mutated("cache_breakpoint_budget")
 
                 (
                     _ttl_system,
