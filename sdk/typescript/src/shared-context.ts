@@ -4,7 +4,7 @@
  */
 
 import { HeadroomClient } from "./client.js";
-import type { HeadroomClientOptions, CompressResult } from "./types.js";
+import type { HeadroomClientOptions } from "./types.js";
 
 export interface ContextEntry {
   key: string;
@@ -68,22 +68,9 @@ export class SharedContext {
     options?: { agent?: string },
   ): Promise<ContextEntry> {
     const messages = [{ role: "user" as const, content }];
-    let result: CompressResult;
-    try {
-      result = await this.client.compress(messages, { model: this.model });
-    } catch {
-      // If proxy unavailable, store uncompressed
-      result = {
-        messages,
-        tokensBefore: content.length / 4, // rough estimate
-        tokensAfter: content.length / 4,
-        tokensSaved: 0,
-        compressionRatio: 1.0,
-        transformsApplied: [],
-        ccrHashes: [],
-        compressed: false,
-      };
-    }
+    // The client handles retries and fallback. A rejected write must not
+    // replace an entry or evict another key.
+    const result = await this.client.compress(messages, { model: this.model });
 
     const compressed = result.compressed
       ? typeof result.messages[0]?.content === "string"
