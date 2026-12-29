@@ -286,3 +286,150 @@ def test_relocation_kill_switch_restores_newest_block(monkeypatch) -> None:  # n
     forwarded = normalize_message_cache_control(current, previous)
 
     assert _breakpoint(forwarded) == (0, len(current[0]["content"]) - 1)
+
+
+def test_rewritten_tail_anchor_never_lands_on_an_earlier_client_checkpoint() -> None:
+    # The client marks a 1h checkpoint mid-message and its 5m tail on the final
+    # block. Re-anchoring the tail to the stable run would land it on (or
+    # before) the 1h checkpoint, overwriting that TTL and leaving the final
+    # block unmarked. Both client checkpoints must go out where they were sent.
+    previous = _rewritten_tail(1, 3)
+    current = _rewritten_tail(2, 5)
+    client = json.loads(json.dumps(current))
+    blocks = client[0]["content"]
+    blocks[29]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+    blocks[-1]["cache_control"] = {"type": "ephemeral"}
+
+    forwarded = normalize_message_cache_control(current, previous, client_messages=client)
+
+    marked = [
+        (index, block["cache_control"])
+        for index, block in enumerate(forwarded[0]["content"])
+        if "cache_control" in block
+    ]
+    assert marked == [
+        (29, {"type": "ephemeral", "ttl": "1h"}),
+        (len(blocks) - 1, {"type": "ephemeral"}),
+    ]
+
+
+def _nested_marked_result(marker: dict[str, Any] | None) -> dict[str, Any]:
+    inner: dict[str, Any] = {"type": "text", "text": "build ok"}
+    if marker is not None:
+        inner["cache_control"] = marker
+    return {"type": "tool_result", "tool_use_id": "toolu_1", "content": [inner]}
+
+
+def test_nested_client_checkpoint_suppresses_the_generated_breakpoint() -> None:
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    client = _message([_nested_marked_result(one_hour), _text("what failed?")])
+
+    forwarded = normalize_message_cache_control(
+        json.loads(json.dumps(client)), None, client_messages=client
+    )
+
+    assert forwarded[0]["content"][0]["content"][0]["cache_control"] == one_hour
+    assert "cache_control" not in forwarded[0]["content"][-1]
+
+
+def test_generated_breakpoint_returns_when_the_nested_checkpoint_was_stripped() -> None:
+    # The cache-mode delta path strips nested markers from the new suffix
+    # before normalizing; the conversation must still get a breakpoint.
+    client = _message([_nested_marked_result({"type": "ephemeral", "ttl": "1h"}), _text("why?")])
+    stripped = _message([_nested_marked_result(None), _text("why?")])
+
+    forwarded = normalize_message_cache_control(stripped, None, client_messages=client)
+
+    assert forwarded[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_replayed_nested_checkpoint_does_not_stand_in_for_the_clients_moved_one() -> None:
+    # Turn 1 forwarded a tool result carrying the client's nested checkpoint.
+    # Turn 2 the client moved its only checkpoint to an appended tool result;
+    # the replayed prefix still holds the old one, the stripped delta has none.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    previous = _message([_nested_marked_result(one_hour)])
+    reply = {"role": "assistant", "content": [_text("checking")]}
+    client = [
+        *_message([_nested_marked_result(None)]),
+        reply,
+        *_message([_nested_marked_result(one_hour), _text("and now?")]),
+    ]
+    outbound = [
+        *json.loads(json.dumps(previous)),
+        reply,
+        *_message([_nested_marked_result(None), _text("and now?")]),
+    ]
+
+    forwarded = normalize_message_cache_control(outbound, previous, client_messages=client)
+
+    assert forwarded[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_nested_checkpoint_moved_by_a_sub_block_merge_still_counts() -> None:
+    # Compression can merge a tool result's text sub-blocks, carrying the
+    # client's checkpoint from sub-block 1 to sub-block 0 of the same result.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    result = _nested_marked_result(None)
+    result["content"].append({"type": "text", "text": "done", "cache_control": one_hour})
+    client = _message([result, _text("next?")])
+    merged = _message([_nested_marked_result(one_hour), _text("next?")])
+
+    forwarded = normalize_message_cache_control(merged, None, client_messages=client)
+
+    assert forwarded[0]["content"][0]["content"][0]["cache_control"] == one_hour
+    assert "cache_control" not in forwarded[0]["content"][-1]
+
+
+def test_checkpoint_moved_within_one_tool_result_still_gets_a_write_anchor() -> None:
+    # Turn 1 marks the build-log sub-block; turn 2 the client moves its only
+    # checkpoint to the test-log sub-block of the same tool result. The prefix
+    # replay restores the old build-log marker, which is not the client's
+    # current checkpoint, so the new turn still needs a write anchor.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+
+    def _logs(marked: int) -> list[dict[str, Any]]:
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [_text("build logs: ok"), _text("test logs: 3 failed")],
+        }
+        result["content"][marked]["cache_control"] = dict(one_hour)
+        return _message([result])
+
+    previous = _logs(0)
+    current = [
+        *_logs(1),
+        {"role": "assistant", "content": [_text("three tests failed")]},
+        *_message([_text("fix them")]),
+    ]
+
+    replayed = overlay_cached_prefix(
+        json.loads(json.dumps(current)), current, previous, json.loads(json.dumps(previous))
+    )
+    assert replayed[0] == previous[0]  # the old build-log marker came back
+    forwarded = normalize_message_cache_control(replayed, previous, client_messages=current)
+
+    assert forwarded[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    ttls = [
+        marker.get("ttl", "5m")
+        for message in forwarded
+        for block in message["content"]
+        for marker in [block.get("cache_control")]
+        + [sub.get("cache_control") for sub in block.get("content") or [] if isinstance(sub, dict)]
+        if isinstance(marker, dict)
+    ]
+    assert ttls == ["1h", "5m"]  # at most four, longer TTL first
+
+
+def test_malformed_tool_use_id_still_normalizes() -> None:
+    # The proxy forwards a malformed id for the provider to reject; checkpoint
+    # normalization must not raise on an unhashable one first.
+    result = {"type": "tool_result", "tool_use_id": ["toolu_1"], "content": [_text("ok")]}
+    client = _message([result, _text("next?")])
+
+    forwarded = normalize_message_cache_control(
+        json.loads(json.dumps(client)), None, client_messages=client
+    )
+
+    assert forwarded[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}

@@ -32,6 +32,7 @@ from headroom.install.paths import (
     codex_config_path,
     codex_project_config_path,
 )
+from headroom.install.runtime import runtime_ownership, runtime_status
 from headroom.install.state import list_manifests
 from headroom.paths import savings_path
 from headroom.providers.claude import (
@@ -48,7 +49,12 @@ from headroom.providers.claude import (
 
 from .main import get_version, main
 from .port_discovery import find_live_proxy_elsewhere, is_headroom_livez, loopback_port
-from .wrap import _read_wrap_marker, _wrap_marker_is_stale
+from .wrap import (
+    _read_wrap_marker,
+    _wrap_marker_is_stale,
+    _wrap_marker_is_trusted,
+    _wrap_state_unsafe_path,
+)
 
 PASS = "pass"
 WARN = "warn"
@@ -338,8 +344,19 @@ def expected_init_hooks(
     return expected
 
 
-def check_version_drift(livez: dict[str, Any] | None, installed: str) -> CheckResult:
-    """Does the running proxy match the installed package version?"""
+def check_version_drift(
+    livez: dict[str, Any] | None,
+    installed: str,
+    *,
+    docker_profile: str | None = None,
+) -> CheckResult:
+    """Does the running proxy match the installed package version?
+
+    ``docker_profile`` names the managed persistent-docker deployment serving
+    the probed port. Its container keeps the old image until pulled and
+    recreated, so the hint must not send the user to `headroom proxy` (that
+    would start a second proxy on the host and collide with the container port).
+    """
     if livez is None:
         return CheckResult(name="version", status=SKIP, summary="proxy not reachable")
     running = str(livez.get("version") or "unknown")
@@ -362,7 +379,12 @@ def check_version_drift(livez: dict[str, Any] | None, installed: str) -> CheckRe
             name="version",
             status=WARN,
             summary=f"version drift: proxy {running}, installed {installed}",
-            hint="restart the proxy to pick up new code: headroom proxy",
+            hint=(
+                "pull the image and recreate the container: headroom install restart --pull"
+                + ("" if docker_profile == "default" else f" --profile {docker_profile}")
+                if docker_profile is not None
+                else "restart the proxy to pick up new code: headroom proxy"
+            ),
         )
     return CheckResult(
         name="version",
@@ -606,9 +628,25 @@ def check_wrap_marker_staleness(settings_path: Path) -> CheckResult:
     ``~/.claude/settings.json`` :func:`check_claude_routing` inspects.
     """
     name = "wrap_marker"
+    unsafe = _wrap_state_unsafe_path(settings_path)
+    if unsafe is not None:
+        return CheckResult(
+            name=name,
+            status=WARN,
+            summary=f"wrap state path {unsafe} is a symlink; refusing to follow it",
+        )
     marker = _read_wrap_marker(settings_path)
     if marker is None:
         return CheckResult(name=name, status=SKIP, summary="no wrap marker found")
+    if not _wrap_marker_is_trusted(settings_path, marker):
+        return CheckResult(
+            name=name,
+            status=WARN,
+            summary=(
+                "untrusted wrap marker (missing or invalid signature) — ignoring it; "
+                "run `headroom unwrap claude` to clean it up"
+            ),
+        )
     if not _wrap_marker_is_stale(marker):
         return CheckResult(
             name=name, status=PASS, summary=f"live wrap session (pid {marker.get('pid')})"
@@ -1234,6 +1272,26 @@ def _render(checks: list[CheckResult], port: int, installed: str) -> None:
         console.print("\n[green bold]all checks passed[/green bold]")
 
 
+def _docker_managed_profile(manifests: Sequence[DeploymentManifest], port: int) -> str | None:
+    """Profile of the running managed Docker deployment serving ``port``, if any.
+
+    Manifests outlive a stop, so a stopped profile can share the port a newer
+    profile took over. Only a container Docker reports as running owns the port.
+    """
+
+    on_port = [m for m in manifests if m.port == port]
+    on_port.sort(key=lambda m: m.profile != "default")
+    for manifest in on_port:
+        if runtime_ownership(manifest) != "docker-supervisor":
+            continue
+        try:
+            if runtime_status(manifest) == "running":
+                return manifest.profile
+        except OSError:
+            continue
+    return None
+
+
 def resolve_probe_port(
     requested: int | None,
     manifests: Sequence[DeploymentManifest],
@@ -1343,7 +1401,11 @@ def doctor(
     checks = [
         note_live_proxy_elsewhere(check_proxy_liveness(livez, base_url), live_elsewhere),
         check_proxy_readiness(livez, readyz, base_url),
-        check_version_drift(livez, installed),
+        check_version_drift(
+            livez,
+            installed,
+            docker_profile=_docker_managed_profile(manifests, port),
+        ),
         check_claude_routing(
             claude_settings_path(),
             port,

@@ -229,6 +229,317 @@ def test_update_windows_non_pip_path_stays_synchronous(monkeypatch):
     assert calls["safe_update"] == ["pipx", "upgrade", "headroom-ai"]
 
 
+def _fake_docker_manifest():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        profile="default",
+        container_name="headroom-default",
+        image="ghcr.io/headroomlabs-ai/headroom:latest",
+        preset="persistent-docker",
+        runtime_kind="docker",
+    )
+
+
+def _stub_cli_upgrade(monkeypatch):
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(up.sys, "platform", "linux")
+    monkeypatch.setattr(up, "_find_core_pyd", lambda: None)
+
+    class _Result:
+        returncode = 0
+        stdout = "0.27.0\n"
+
+    monkeypatch.setattr(up.subprocess, "run", lambda *a, **k: _Result())
+
+
+def _stub_docker_deployment(monkeypatch, calls, *, status="running"):
+    import headroom.cli.install as install_cli
+
+    manifest = _fake_docker_manifest()
+    monkeypatch.setattr(up, "list_manifests", lambda: [manifest])
+    monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(up, "pull_persistent_docker_image", lambda m: calls.append("pull"))
+    monkeypatch.setattr(up, "runtime_status", lambda m: status)
+    monkeypatch.setattr(up, "capture_persistent_docker_env", lambda m: {})
+    _forbid_settings_rewrites(monkeypatch, install_cli)
+    monkeypatch.setattr(install_cli, "_stop_deployment", lambda m: calls.append("stop"))
+    monkeypatch.setattr(install_cli, "_start_deployment", lambda m, **k: calls.append("start"))
+
+
+def _forbid_settings_rewrites(monkeypatch, install_cli):
+    """Updating containers must never rewrite shared client/shell settings."""
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("update must not deactivate/activate shared settings")
+
+    monkeypatch.setattr(install_cli, "_deactivate_deployment_mutations", _fail)
+    monkeypatch.setattr(install_cli, "_activate_deployment_mutations", _fail)
+
+
+def test_update_pulls_and_recreates_running_docker_deployment(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull", "stop", "start"]
+    assert "Recreating deployment 'default'" in res.output
+
+
+def test_update_only_pulls_when_docker_deployment_stopped(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls, status="stopped")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull"]
+    assert "next start will use the pulled image" in res.output
+
+
+def test_update_reports_docker_deployment_without_pulling(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--check"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "Would pull ghcr.io/headroomlabs-ai/headroom:latest" in res.output
+
+
+def test_update_skips_docker_refresh_inside_container(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+    monkeypatch.setattr(up, "_in_docker", lambda: True)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "headroom install restart --pull" in res.output
+
+
+def test_update_skips_docker_refresh_without_docker_cli(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+    monkeypatch.setattr(up.shutil, "which", lambda name: None)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "headroom install restart --pull" in res.output
+
+
+def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
+    calls: list[str] = []
+    popen: dict = {}
+
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    monkeypatch.setattr(up.sys, "platform", "win32")
+    monkeypatch.setattr(
+        up,
+        "detect_install_method",
+        lambda extras=None: up.InstallMethod(
+            kind="pip",
+            can_self_update=True,
+            argv=[sys.executable, "-m", "pip", "install", "-U", "headroom-ai"],
+        ),
+    )
+    _stub_docker_deployment(monkeypatch, calls, status="stopped")
+
+    def _popen(argv, *a, **k):
+        popen["argv"] = argv
+        popen["env"] = k.get("env")
+        return object()
+
+    monkeypatch.setattr(up.subprocess, "Popen", _popen)
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []  # parent never pulls: headroom.exe must be free for pip
+    # A stopped deployment must still be pulled by the child, or its next start
+    # comes back on the old image.
+    assert popen["env"]["HEADROOM_HANDOFF_DOCKER_REFRESH"] == "1"
+    assert "_update_docker_deployments" in popen["argv"][2]
+    assert "HEADROOM_HANDOFF_DOCKER_REFRESH" in popen["argv"][2]
+    assert "pulled and recreated after the upgrade succeeds" in res.output
+
+
+def test_update_preserves_existing_container_env_across_recreate(monkeypatch, tmp_path):
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    manifest = docker_manifest()
+    fake.containers["headroom-default"] = {
+        "env": {
+            "HEADROOM_PROXY_TOKEN": "secret-token",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "HEADROOM_WORKSPACE_DIR": "/tmp/headroom-home",
+            "HEADROOM_BACKEND": "stale",
+        },
+        "running": True,
+    }
+    monkeypatch.setattr(up, "list_manifests", lambda: [manifest])
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    env = fake.containers["headroom-default"]["env"]
+    assert env["HEADROOM_PROXY_TOKEN"] == "secret-token"
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert env["HEADROOM_BACKEND"] == "anthropic"
+    assert env["HEADROOM_WORKSPACE_DIR"] == "/tmp/headroom-home/.headroom"
+    run_calls = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert run_calls
+    assert "secret-token" not in " ".join(run_calls[-1])
+    assert "sk-ant-secret" not in " ".join(run_calls[-1])
+
+
+def test_update_partial_pull_failure_keeps_shared_routing(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from headroom.install import providers
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    shell = tmp_path / ".bashrc"
+    monkeypatch.setattr(providers, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(providers, "unix_user_env_targets", lambda: [shell])
+    monkeypatch.setattr(providers, "apply_provider_scope_mutations", lambda manifest: [])
+
+    def _manifest(profile, port):
+        return docker_manifest(
+            profile=profile,
+            port=port,
+            base_env={
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+                "HEADROOM_BACKEND": "anthropic",
+                "HEADROOM_PORT": str(port),
+            },
+        )
+
+    work = _manifest("work", 8788)
+    dev = _manifest("dev", 8787)
+    # Install order leaves dev owning the shared shell endpoint.
+    providers.apply_mutations(work)
+    providers.apply_mutations(dev)
+    text = shell.read_text(encoding="utf-8")
+    assert "127.0.0.1:8787" in text
+    assert "127.0.0.1:8788" not in text
+    for manifest in (dev, work):
+        fake.containers[manifest.container_name] = {
+            "env": dict(manifest.base_env),
+            "running": True,
+        }
+
+    def _pull(manifest):
+        if manifest.profile == "dev":
+            raise RuntimeError("pull access denied for dev")
+        return fake.run(["docker", "pull", manifest.image])
+
+    monkeypatch.setattr(up, "pull_persistent_docker_image", _pull)
+    monkeypatch.setattr(up, "list_manifests", lambda: [dev, work])
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code != 0
+    assert "pull access denied for dev" in res.output
+    assert any(call[:3] == ["docker", "pull", work.image] for call in fake.calls)
+    run_calls = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert any(call[call.index("--name") + 1] == "headroom-work" for call in run_calls)
+    text = shell.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL=http://127.0.0.1:8787" in text
+    assert "127.0.0.1:8788" not in text
+
+
+def test_update_continues_after_one_docker_pull_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    import headroom.cli.install as install_cli
+
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    manifests = [
+        SimpleNamespace(
+            profile="dev",
+            container_name="headroom-dev",
+            image="local-only:dev",
+            port=8787,
+            preset="persistent-docker",
+            runtime_kind="docker",
+        ),
+        SimpleNamespace(
+            profile="work",
+            container_name="headroom-work",
+            image="ghcr.io/headroomlabs-ai/headroom:latest",
+            port=8788,
+            preset="persistent-docker",
+            runtime_kind="docker",
+        ),
+    ]
+    monkeypatch.setattr(up, "list_manifests", lambda: manifests)
+    monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
+
+    def _pull(manifest):
+        calls.append(f"pull:{manifest.profile}")
+        if manifest.profile == "dev":
+            raise RuntimeError("pull access denied for local-only:dev")
+
+    monkeypatch.setattr(up, "pull_persistent_docker_image", _pull)
+    # Both user-scoped profiles run on distinct ports; refresh must not switch
+    # the shared client routing to whichever profile updated last.
+    monkeypatch.setattr(up, "runtime_status", lambda m: "running")
+    monkeypatch.setattr(up, "capture_persistent_docker_env", lambda m: {})
+    _forbid_settings_rewrites(monkeypatch, install_cli)
+    monkeypatch.setattr(
+        install_cli, "_stop_deployment", lambda m: calls.append(f"stop:{m.profile}")
+    )
+    monkeypatch.setattr(
+        install_cli, "_start_deployment", lambda m, **k: calls.append(f"start:{m.profile}")
+    )
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert calls == [
+        "pull:dev",
+        "pull:work",
+        "stop:work",
+        "start:work",
+    ]
+    assert res.exit_code != 0
+    assert "pull access denied for local-only:dev" in res.output
+
+
+def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull", "stop", "start"]
+    assert "up to date" in res.output
+
+
 def test_update_refuses_in_checkout(monkeypatch):
     monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
     monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
