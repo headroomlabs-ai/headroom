@@ -55,6 +55,8 @@ class TestClassifier:
                 "/repo/src/foo.py",
             ),
             ("sed -i 's/old/new/' src/foo.py", "/repo/src/foo.py"),
+            ("echo ok >> src/foo.py", "/repo/src/foo.py"),
+            ("echo ok >>src/foo.py", "/repo/src/foo.py"),
             ("printf 'x' | tee src/foo.py", "/repo/src/foo.py"),
             ("cat <<'EOF' > src/foo.py\nx\nEOF", "/repo/src/foo.py"),
         ],
