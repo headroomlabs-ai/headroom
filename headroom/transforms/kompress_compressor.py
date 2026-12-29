@@ -71,7 +71,9 @@ _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
     # delimiter alone counts as a value only inside a complete wrapper.
     rf"^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
-    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*)$"
+    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*"
+    # A quoted value may contain equals signs.
+    rf"|[\[(]?{_FIELD_PREFIX}(?:[^=\s\"'\])][^=\s\"']*)?[\"']\S*)$"
 )
 _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038

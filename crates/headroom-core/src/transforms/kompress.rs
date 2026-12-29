@@ -738,7 +738,9 @@ static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
     // The closing bracket of a multi-field group may be on a later word.
     let first = format!(r"[\[(]{prefix}[^=\s\])][^=\s]*");
-    Regex::new(&format!(r"^(?:{field}|{wrapped}|{first})$")).unwrap()
+    // A quoted value may contain equals signs.
+    let quoted = format!(r#"[\[(]?{prefix}(?:[^=\s"'\])][^=\s"']*)?["']\S*"#);
+    Regex::new(&format!(r"^(?:{field}|{wrapped}|{first}|{quoted})$")).unwrap()
 });
 
 /// Whether `word` matches Python's `_KOMPRESS_MUST_KEEP_RE` anywhere (a
@@ -3081,6 +3083,50 @@ mod tests {
             (
                 r#"[owner=R'Kelly pattern=']' ]"#,
                 r#"[owner=R'Kelly pattern=']' ]"#,
+            ),
+            (
+                r#"[status=active message="key=value missing" ]"#,
+                r#"[status=active message="key=value missing" ]"#,
+            ),
+            (
+                r#"(status=active message="a=1 b=2" )"#,
+                r#"(status=active message="a=1 b=2" )"#,
+            ),
+            (
+                r#"[query="a=b c" region=west ]"#,
+                r#"[query="a=b c" region=west ]"#,
+            ),
+            (
+                r#"[message="a=b" status=active ]"#,
+                r#"[message="a=b" status=active ]"#,
+            ),
+            (
+                r#"[status=active message='x==y failed' ]"#,
+                r#"[status=active message='x==y failed' ]"#,
+            ),
+            (
+                r#"[status=active pattern=r"a=b c" ]"#,
+                r#"[status=active pattern=r"a=b c" ]"#,
+            ),
+            (
+                r#"[status=active message='can't set a=b' ]"#,
+                r#"[status=active message='can't set a=b' ]"#,
+            ),
+            (
+                r#"message="key=value missing""#,
+                r#"message="key=value missing""#,
+            ),
+            (
+                r#"[status=active message="=] a" ]"#,
+                r#"[status=active message="=] a" ]"#,
+            ),
+            (
+                r#"a=="b=c d""#,
+                r#""#,
+            ),
+            (
+                r#"[a=="b=c" ]"#,
+                r#""#,
             ),
             (
                 r#"[owner="disk pattern="]" ]"#,

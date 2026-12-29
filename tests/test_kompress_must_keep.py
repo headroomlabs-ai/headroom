@@ -290,6 +290,15 @@ class TestMustKeepCompression:
             "message='disk is full',",
             '[status=active message=" disk full " ]',
             "[owner=R'Kelly pattern=']' ]",
+            '[status=active message="key=value missing" ]',
+            '(status=active message="a=1 b=2" )',
+            '[query="a=b c" region=west ]',
+            '[message="a=b" status=active ]',
+            "[status=active message='x==y failed' ]",
+            '[status=active pattern=r"a=b c" ]',
+            "[status=active message='can't set a=b' ]",
+            'message="key=value missing"',
+            '[status=active message="=] a" ]',
             '[owner="disk pattern="]" ]',
             '(owner="disk pattern=")" )',
             '[message="set a=",b="c d" ]',
@@ -318,6 +327,8 @@ class TestMustKeepCompression:
     def test_quoted_values_end_at_the_matching_quote(self, monkeypatch):
         monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
         for text, expected in [
+            ('a=="b=c d"', ""),
+            ('[a=="b=c" ]', ""),
             ('message="disk full', 'message="disk'),
             ('[status=active size=6" free ]', '[status=active size=6"'),
             (
