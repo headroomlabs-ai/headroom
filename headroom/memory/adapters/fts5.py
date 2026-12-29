@@ -224,8 +224,8 @@ class FTS5TextIndex:
         if not fts_query.strip():
             return []
 
-        # Build WHERE clause with filters
-        where_clauses = ["memory_fts MATCH ?"]
+        # Match only the memory text. Identifiers are indexed too, but are not search hits.
+        where_clauses = ["content MATCH ?"]
         params: list = [fts_query]
 
         if filter is not None:
