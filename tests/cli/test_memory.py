@@ -230,6 +230,29 @@ class TestMissingDatabaseFolder:
         assert workspace.exists() is folder_exists
         assert not (workspace / "memory.db").exists()
 
+    def test_stateless_mode_leaves_the_project_database_alone(
+        self, runner: CliRunner, fresh_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The project database is the default when there is one."""
+        project_db = fresh_home / ".headroom" / "memory.db"
+        project_db.parent.mkdir()
+        project_db.touch()
+        monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(fresh_home / "other"))
+        monkeypatch.setenv("HEADROOM_STATELESS", "1")
+
+        result = runner.invoke(main, ["memory", "list"])
+
+        assert result.exit_code == 1
+        assert "Error: Stateless mode is on" in result.output
+        assert list(project_db.parent.iterdir()) == [project_db]
+        assert project_db.read_bytes() == b""
+
+        # The same file named with --db-path is the user's choice, not a default.
+        result = runner.invoke(main, ["memory", "list", "--db-path", str(project_db)])
+
+        assert result.exit_code == 0, result.output
+        assert "No memories found." in result.output
+
     def test_default_folder_that_cannot_be_created_is_reported(
         self, runner: CliRunner, fresh_home: Path
     ) -> None:
