@@ -186,7 +186,8 @@ def _resolve_cli_command(cmd: list[str]) -> list[str]:
         return [str(found), *cmd[1:]]
     if shutil.which(cmd[0]) is not None:
         raise RuntimeError(
-            f"`{cmd[0]}` resolves only inside the current directory; refusing to run it."
+            f"`{cmd[0]}` resolves only through the current directory or a relative "
+            "PATH entry; refusing to run it."
         )
     return cmd
 

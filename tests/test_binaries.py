@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import ntpath
 import os
 import ssl
 import sys
 import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -285,20 +287,46 @@ def test_which_skips_relative_path_entry_inside_cwd(monkeypatch, tmp_path):
     assert binaries.which_outside_cwd("difft") is None
 
 
-def test_which_resolves_safe_relative_path_entry_outside_cwd(monkeypatch, tmp_path):
-    project = tmp_path / "project"
-    project.mkdir()
-    bindir = tmp_path / "tools"
-    bindir.mkdir()
-    tool = bindir / "difft"
-    tool.write_text("#!/bin/sh\n")
-    tool.chmod(0o755)
-    monkeypatch.chdir(project)
-    monkeypatch.setenv("PATH", os.path.join("..", "tools"))
+@pytest.mark.parametrize("trusted_on_path", [True, False])
+@pytest.mark.parametrize(
+    "relative", [os.path.join("..", "bin"), os.path.join("..", "sub", "..", "bin")]
+)
+def test_which_skips_relative_path_entry_above_cwd(
+    monkeypatch, tmp_path, relative, trusted_on_path
+):
+    """From a checkout's subdirectory, ``../bin`` is still the checkout's code."""
+    checkout = tmp_path / "checkout"
+    sub = checkout / "sub"
+    sub.mkdir(parents=True)
+    trusted_dir = tmp_path / "trusted"
+    for directory in (checkout / "bin", trusted_dir):
+        directory.mkdir()
+        tool = directory / "claude"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+    monkeypatch.chdir(sub)
+    entries = [relative, "", *([str(trusted_dir)] if trusted_on_path else [])]
+    monkeypatch.setenv("PATH", os.pathsep.join(entries))
 
-    found = binaries.which_outside_cwd("difft")
-    assert found is not None
-    assert found.samefile(tool)
+    expected = trusted_dir / "claude" if trusted_on_path else None
+    assert binaries.which_outside_cwd("claude") == expected
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("", False),
+        (".", False),
+        ("..\\bin", False),
+        ("C:bin", False),
+        ("\\bin", False),
+        ("C:\\bin", True),
+        ("\\\\server\\share\\bin", True),
+    ],
+)
+def test_windows_path_entry_needs_a_drive_and_a_root(monkeypatch, entry, expected):
+    monkeypatch.setattr(binaries, "os", SimpleNamespace(name="nt", path=ntpath))
+    assert binaries._is_absolute_dir(entry) is expected
 
 
 def test_which_uses_defpath_when_path_unset_after_cwd_hit(monkeypatch, tmp_path):
@@ -316,24 +344,16 @@ def test_which_uses_defpath_when_path_unset_after_cwd_hit(monkeypatch, tmp_path)
     assert found.samefile(tool)
 
 
-def test_in_cwd_falls_back_to_path_comparison_on_samefile_error(monkeypatch, tmp_path):
-    project = tmp_path / "project"
-    (project / "bin").mkdir(parents=True)
-    inside = project / "bin" / "tool"
-    inside.write_text("")
-    other = tmp_path / "other"
-    other.mkdir()
-    outside = other / "tool"
-    outside.write_text("")
-    monkeypatch.chdir(project)
+def test_which_rejects_cwd_path_entry_on_samefile_error(monkeypatch, tmp_path):
+    _plant_in_cwd(monkeypatch, tmp_path, "difft")
+    monkeypatch.setenv("PATH", str(tmp_path / "project"))
 
     def _samefile_error(a, b):
         raise OSError("transient stat failure")
 
     monkeypatch.setattr(binaries.os.path, "samefile", _samefile_error)
 
-    assert binaries._in_cwd(str(inside)) is True
-    assert binaries._in_cwd(str(outside)) is False
+    assert binaries.which_outside_cwd("difft") is None
 
 
 def test_which_skips_a_cwd_hit_and_finds_the_next_path_entry(monkeypatch, tmp_path):

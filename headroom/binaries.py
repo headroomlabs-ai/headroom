@@ -568,72 +568,52 @@ def _same_dir_as_cwd(directory: str) -> bool:
     return os.path.normcase(cwd) == os.path.normcase(candidate)
 
 
-def _dir_inside_cwd(directory: str) -> bool:
-    """True if ``directory`` is the cwd or lies below it."""
-    if _same_dir_as_cwd(directory):
-        return True
-    try:
-        cwd = os.path.realpath(os.getcwd())
-        candidate = os.path.realpath(directory)
-    except OSError:
-        cwd = os.path.abspath(os.getcwd())
-        candidate = os.path.abspath(directory)
-    if not os.path.isabs(candidate):
-        return True
-    try:
-        return os.path.commonpath(
-            [os.path.normcase(cwd), os.path.normcase(candidate)]
-        ) == os.path.normcase(cwd)
-    except ValueError:
+def _is_absolute_dir(directory: str) -> bool:
+    """True if ``directory`` names the same place whatever the cwd is.
+
+    On Windows that takes a drive (or UNC share) as well as a root: ``C:bin``
+    resolves against that drive's cwd and ``\\bin`` against the current drive,
+    and ``os.path.isabs`` accepts the latter before Python 3.13.
+    """
+    if not os.path.isabs(directory):
         return False
-
-
-def _in_cwd(found: str) -> bool:
-    """True if a PATH hit is relative or sits in/below the current directory."""
-    if not os.path.isabs(found):
-        return True
-    return _dir_inside_cwd(os.path.dirname(found))
+    return os.name != "nt" or bool(os.path.splitdrive(directory)[0])
 
 
 def which_outside_cwd(name: str) -> Path | None:
-    """``shutil.which(name)``, skipping hits from the cwd or relative PATH entries.
+    """``shutil.which(name)``, using only absolute PATH entries outside the cwd.
 
     Returns an absolute path or ``None``. On Windows ``shutil.which`` looks in
     the current directory before PATH unless ``NoDefaultCurrentDirectoryInExePath``
-    is set, and on any OS a relative PATH entry (``.``, empty, ``bin``)
-    resolves against the cwd. The cwd is usually the project being worked on,
-    so a same-named file there would run instead of the real tool. Such a hit
-    is skipped and the search continues through PATH; relative entries that
-    resolve inside the cwd are skipped, while explicitly absolute PATH
-    directories are trusted (so an activated project ``.venv/bin`` still
-    works). An absolute PATH entry equal to the cwd itself is rejected. With
-    no hit the caller falls back to the interpreter's Scripts dir or the
-    verified cache.
+    is set, and on any OS a relative PATH entry (``.``, empty, ``bin``,
+    ``../bin``) resolves against the cwd. The cwd is usually inside the project
+    being worked on, so a same-named file there would run instead of the real
+    tool. Every relative entry is skipped, wherever it resolves: from a
+    subdirectory, ``../bin`` is still the project's. Absolute entries are
+    trusted (so an activated project ``.venv/bin`` still works) unless they are
+    the cwd itself. With no hit the caller falls back to the interpreter's
+    Scripts dir or the verified cache.
     """
     found = shutil.which(name)
     if not found:
         return None
-    # An absolute hit whose directory is not the cwd itself came from an
-    # explicitly absolute PATH entry (project venv, system dirs), so trust it.
-    if os.path.isabs(found) and not _same_dir_as_cwd(os.path.dirname(found)):
+    found_dir = os.path.dirname(found)
+    if _is_absolute_dir(found_dir) and not _same_dir_as_cwd(found_dir):
         return Path(found)
     ignored = os.path.abspath(found)
     # resolve() runs per tool result in the proxy; say it once per file.
     if ignored not in _WARNED_CWD_HITS:
         _WARNED_CWD_HITS.add(ignored)
-        logger.warning("Ignoring %s in the current directory (%s)", name, ignored)
+        logger.warning(
+            "Ignoring %s found through the current directory or a relative PATH entry (%s)",
+            name,
+            ignored,
+        )
     path_env = os.environ.get("PATH")
     if path_env is None:
         path_env = os.defpath
-    for entry in path_env.split(os.pathsep):
-        if not entry:
-            entry = os.curdir
-        is_abs = os.path.isabs(entry)
-        directory = entry if is_abs else os.path.abspath(entry)
-        if is_abs:
-            if _same_dir_as_cwd(directory):
-                continue
-        elif _dir_inside_cwd(directory):
+    for directory in path_env.split(os.pathsep):
+        if not _is_absolute_dir(directory) or _same_dir_as_cwd(directory):
             continue
         hit = _executable_in(directory, name)
         if hit:
