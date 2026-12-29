@@ -409,6 +409,7 @@ def test_exhausted_budget_rejects_bedrock_invoke_before_upstream(path: str) -> N
     try:
         with TestClient(
             _app_with_upstream(upstream, budget_limit_usd=0.0, bedrock_api_url=upstream.url),
+            base_url="http://127.0.0.1",
             client=("127.0.0.1", 50000),
         ) as client:
             response = client.post(path, headers=_OPENAI, json=_BEDROCK_BODY)
@@ -426,6 +427,7 @@ def test_budget_with_room_still_forwards_bedrock_invoke(path: str) -> None:
     try:
         with TestClient(
             _app_with_upstream(upstream, budget_limit_usd=1000.0, bedrock_api_url=upstream.url),
+            base_url="http://127.0.0.1",
             client=("127.0.0.1", 50000),
         ) as client:
             response = client.post(path, headers=_OPENAI, json=_BEDROCK_BODY)
