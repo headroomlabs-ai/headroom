@@ -1116,6 +1116,8 @@ _OTHER_COMMANDS = [
     "rg -e>&1 --files steps.sh",
     "rg -e 2>/dev/null --files steps.sh",
     "rg --files | sort>&1 steps.sh",
+    'find . | sort "2">&1',  # reads the file 2
+    "find . | sort ''2>&1",
     "rg --files | sort < steps.sh",
     "find . &>/dev/stdout cat steps.sh",  # dash: "&", then a redirect of cat
     # Bash's other ways to make an option, or a quote, out of something else.

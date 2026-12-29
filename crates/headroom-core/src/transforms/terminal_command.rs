@@ -404,10 +404,12 @@ fn is_assignment(word: &str) -> bool {
 
 /// `command` without its quote marks, and with `_` for each quoted character
 /// the shell could read as syntax, so that [`split_commands`] reads the words
-/// of `find . -name '*.py'`. `None` for an expansion, escape or comment, or
-/// an open quote.
+/// of `find . -name '*.py'`. `None` for an expansion, escape or comment, an
+/// open quote, or a `>` right after a word with quotes: the `2` of `"2">&1`
+/// is an argument and not the redirect's.
 fn unquote(command: &str) -> Option<String> {
     let mut quote = None;
+    let mut quoted_word = false;
     let mut out = String::with_capacity(command.len());
     for c in command.chars() {
         match quote {
@@ -415,9 +417,15 @@ fn unquote(command: &str) -> Option<String> {
             Some(q) if c == q => quote = None,
             Some(_) if c.is_alphanumeric() || "-./_".contains(c) => out.push(c),
             Some(_) => out.push('_'),
-            None if matches!(c, '\'' | '"') => quote = Some(c),
-            None if c == '#' => return None,
-            None => out.push(c),
+            None if matches!(c, '\'' | '"') => {
+                quote = Some(c);
+                quoted_word = true;
+            }
+            None if c == '#' || c == '>' && quoted_word => return None,
+            None => {
+                quoted_word &= !c.is_whitespace();
+                out.push(c);
+            }
         }
     }
     quote.is_none().then_some(out)
@@ -507,6 +515,7 @@ mod tests {
             "timeout 5 find src tests -newer a.txt 2>/dev/null | tail -20",
             "find . -name 'a&b' 2>&1",
             "find . -name 'a>b' 2> /dev/null | sort 2>/dev/null",
+            "find . -name '*.py'|sort 2>&1",
             "rg --files",
             "rg --files --hidden -g '!*.lock' .",
             "timeout 5 /usr/bin/find .",
@@ -566,6 +575,9 @@ mod tests {
             "rg -e>&1 --files steps.sh",
             "rg -e 2>/dev/null --files steps.sh",
             "find . | sort>&1 steps.sh",
+            // A quoted number is a file name here.
+            "find . | sort \"2\">&1",
+            "find . | sort ''2>&1",
             "find . 'open",
             "find prepare < steps.sh",
             "rg -e --files steps.sh",

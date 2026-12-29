@@ -297,6 +297,7 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
                 "find . -name steps.sh -exec>/dev/stderr cat '{}' +",
                 "find . -name steps.sh -exec>&1 cat steps.sh ';'",
                 "find . | sort>&1 steps.sh",
+                "find . | sort \"2\">&1",
                 "timeout 2> find 5 cat steps.sh",
             ] {
                 let (out, _) = run_command(command, &steps);
