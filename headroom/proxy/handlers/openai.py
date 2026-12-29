@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from fastapi.responses import JSONResponse, Response, StreamingResponse
 
     from headroom.proxy.cost import CostTracker
+    from headroom.transforms.compression_policy import CompressionPolicy
 
 import httpx
 
@@ -130,6 +131,7 @@ from headroom.providers.grok.runtime import DEFAULT_API_URL as XAI_API_URL
 from headroom.providers.proxy_targets import route_grok_to_xai
 from headroom.proxy import public_errors
 from headroom.proxy.auth_mode import (
+    AuthMode,
     classify_auth_mode,
     classify_client,
     should_stamp_codex_client,
@@ -891,6 +893,13 @@ def _openai_responses_unit_parallelism() -> int:
         )
         return _OPENAI_RESPONSES_UNIT_PARALLELISM_DEFAULT
     return max(1, min(_OPENAI_RESPONSES_UNIT_PARALLELISM_MAX, requested))
+
+
+def _responses_compression_policy(auth_mode: AuthMode) -> CompressionPolicy:
+    """The per-auth-mode policy for one Responses request or WebSocket frame."""
+    from headroom.transforms.compression_policy import resolve_policy
+
+    return resolve_policy(auth_mode)
 
 
 def _openai_responses_deadline_started_at(timeout: float) -> float | None:
@@ -2668,12 +2677,17 @@ class OpenAIHandlerMixin:
         deadline_started_at: float | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
         resolve_token_counter: Any = None,
+        compression_policy: CompressionPolicy | None = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], dict[str, int], list[str], int]:
         """Run ContentRouter on OpenAI Responses text units.
 
         ``resolve_token_counter`` returns the counter the caller counts this
         request with; pass it so the router's savings share the caller's unit
         (#5037). It is called only once the router actually needs a counter.
+
+        ``compression_policy`` is the request's auth-mode policy. Units reach
+        the router through ``compress()``, not ``apply()``, so it is bound per
+        unit and per batch.
 
         This is the Responses provider scaffold: it extracts text-bearing
         request slots into provider-neutral ``CompressionUnit`` objects, lets
@@ -3073,6 +3087,7 @@ class OpenAIHandlerMixin:
                 tokenizer=tokenizer,
                 target_ratio=unit_target_ratio,
                 deadline_started_at=deadline_started_at,
+                compression_policy=compression_policy,
             )
             elapsed_ms = (time.perf_counter() - unit_started) * 1000.0
             return routed.slot, result, elapsed_ms
@@ -3187,6 +3202,7 @@ class OpenAIHandlerMixin:
                 tokenizer=tokenizer,
                 target_ratio=unit_target_ratio,
                 deadline_started_at=deadline_started_at,
+                compression_policy=compression_policy,
             )
             return results, (time.perf_counter() - batch_started) * 1000.0
 
@@ -3360,6 +3376,7 @@ class OpenAIHandlerMixin:
         tool_names_by_call_id: dict[str, str] | None = None,
         proxy_steering: bool = False,
         token_counter: Any = None,
+        compression_policy: CompressionPolicy | None = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int]:
         """Compress an OpenAI Responses payload through the shared router.
 
@@ -3375,6 +3392,9 @@ class OpenAIHandlerMixin:
         with. A caller that subtracts the returned ``tokens_saved`` from its
         own count must pass it (#5037); without it one counter is looked up
         for the whole payload.
+
+        ``compression_policy`` is the policy resolved from the request's auth
+        mode. Without it the router applies no per-request gate.
         """
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
@@ -3701,6 +3721,7 @@ class OpenAIHandlerMixin:
             deadline_started_at=deadline_started_at,
             tool_names_by_call_id=tool_names_by_call_id,
             resolve_token_counter=_counter,
+            compression_policy=compression_policy,
         )
         _add_timing("compression_live_units_total", live_units_started)
         if router_modified:
@@ -3778,12 +3799,14 @@ class OpenAIHandlerMixin:
         tool_names_by_call_id: dict[str, str] | None = None,
         output_arm_key: str | None = None,
         token_counter: Any = None,
+        compression_policy: CompressionPolicy | None = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         """``conversation`` is the caller's ``turn_conversation_key``,
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
         for output shaping, when the caller shapes this request again later.
-        ``token_counter``: see ``_compress_openai_responses_payload``."""
+        ``token_counter`` and ``compression_policy``: see
+        ``_compress_openai_responses_payload``."""
         timing: dict[str, float] = {}
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
@@ -3842,6 +3865,8 @@ class OpenAIHandlerMixin:
                 compression_kwargs["proxy_steering"] = True
             if token_counter is not None:
                 compression_kwargs["token_counter"] = token_counter
+            if compression_policy is not None:
+                compression_kwargs["compression_policy"] = compression_policy
             while True:
                 try:
                     result = self._compress_openai_responses_payload(
@@ -3861,6 +3886,7 @@ class OpenAIHandlerMixin:
                                 "conversation",
                                 "proxy_steering",
                                 "token_counter",
+                                "compression_policy",
                             )
                             if f"unexpected keyword argument '{name}'" in str(exc)
                             and name in compression_kwargs
@@ -7451,9 +7477,8 @@ class OpenAIHandlerMixin:
         # The standalone Rust proxy has native /v1/responses item handling,
         # but the default CLI runtime is this Python proxy. Compress the
         # Python runtime path here by extracting mutable Responses text into
-        # CompressionUnits and routing them through ContentRouter. Policy
-        # gating already happened upstream (auth_mode classify,
-        # CompressionPolicy resolve at request entry).
+        # CompressionUnits and routing them through ContentRouter, under the
+        # policy of the auth mode classified at request entry.
         if self.config.optimize and not _bypass:
             # Pre-compression tools reference: the compression pass is
             # copy-on-write on the payload, so this still points at the
@@ -7481,6 +7506,7 @@ class OpenAIHandlerMixin:
                     # tokens_saved is subtracted from original_tokens, which
                     # was counted with `tokenizer` (#5037).
                     token_counter=tokenizer,
+                    compression_policy=_responses_compression_policy(auth_mode),
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _transforms:
@@ -9740,6 +9766,7 @@ class OpenAIHandlerMixin:
                                 conversation=turn_conversation_key(
                                     _inner, session_id=_responses_session_header(ws_headers)
                                 ),
+                                compression_policy=_responses_compression_policy(_ws_auth_mode),
                             )
                             for _timing_name, _timing_ms in _ws_compression_timing.items():
                                 _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -10164,6 +10191,9 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
+                                    compression_policy=_responses_compression_policy(
+                                        _frame_auth_mode
+                                    ),
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -13186,7 +13216,11 @@ class OpenAIHandlerMixin:
         )
 
     async def _maybe_compress_passthrough_responses(
-        self, body: bytes, *, client: str | None = None
+        self,
+        body: bytes,
+        *,
+        client: str | None = None,
+        compression_policy: CompressionPolicy | None = None,
     ) -> bytes:
         """Compress an OpenAI Responses-shaped passthrough body, fail-open.
 
@@ -13205,6 +13239,9 @@ class OpenAIHandlerMixin:
 
         model = str(payload.get("model") or "passthrough")
         request_id = await self._next_request_id()
+        policy_kwargs: dict[str, Any] = (
+            {} if compression_policy is None else {"compression_policy": compression_policy}
+        )
         try:
             try:
                 result = await self._compress_openai_responses_payload_in_executor(
@@ -13212,6 +13249,7 @@ class OpenAIHandlerMixin:
                     model=model,
                     request_id=request_id,
                     client=client,
+                    **policy_kwargs,
                 )
             except TypeError as exc:
                 if "unexpected keyword argument 'client'" not in str(exc):
@@ -13220,6 +13258,7 @@ class OpenAIHandlerMixin:
                     payload,
                     model=model,
                     request_id=request_id,
+                    **policy_kwargs,
                 )
             compressed_payload, modified, *_rest = result
         except Exception as exc:  # noqa: BLE001 — fail-open on any compressor error
@@ -13479,7 +13518,13 @@ class OpenAIHandlerMixin:
             and path.rstrip("/").endswith("/responses")
             and body
         ):
-            compressed = await self._maybe_compress_passthrough_responses(body, client=client)
+            compressed = await self._maybe_compress_passthrough_responses(
+                body,
+                client=client,
+                compression_policy=_responses_compression_policy(
+                    classify_auth_mode(request.headers)
+                ),
+            )
             if compressed != body:
                 body = compressed
                 # Body size changed — let httpx recompute Content-Length.

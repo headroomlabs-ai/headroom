@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 
 from ..log_safety import describe_exception, safe_id
+from .compression_policy import CompressionPolicy
 from .compression_units import (
     _CCR_MARKER_RE,
     _LOSSY_UNMARKED_STRATEGIES,
@@ -19,6 +20,7 @@ from .compression_units import (
     _categorize_reason,
     _is_structured_shell_output,
     check_unit_protection,
+    request_router_options,
 )
 from .content_router import RouterCompressionResult
 from .tag_protector import protect_tags, restore_tags
@@ -244,10 +246,12 @@ def compress_batch_with_router(
     tokenizer: TokenCounterLike,
     target_ratio: float | None = None,
     deadline_started_at: float | None = None,
+    compression_policy: CompressionPolicy | None = None,
 ) -> list[tuple[object, UnitCompressionResult]]:
     """Compress one tagged batch and split only structurally valid output.
 
-    ``deadline_started_at`` works as in ``compress_unit_with_router``.
+    ``deadline_started_at`` and ``compression_policy`` work as in
+    ``compress_unit_with_router``.
     """
 
     if any(check_unit_protection(entry.routed.unit) is not None for entry in batch.entries):
@@ -260,16 +264,16 @@ def compress_batch_with_router(
     batch_texts, marker_blocks = _protect_ccr_markers(batch, nonce)
     envelope = _batch_envelope(batch, nonce, batch_texts)
     protected, protected_blocks = protect_tags(envelope, compress_tagged_content=True)
-    prior_target_ratio = getattr(router, "_runtime_target_ratio", None)
-    if target_ratio is not None:
-        router._runtime_target_ratio = target_ratio
     try:
-        router_result = router.compress(
-            protected,
-            context=batch.entries[0].routed.unit.context,
-            question=batch.entries[0].routed.unit.question,
-            bias=batch.entries[0].routed.unit.bias,
-        )
+        with request_router_options(
+            router, target_ratio=target_ratio, compression_policy=compression_policy
+        ):
+            router_result = router.compress(
+                protected,
+                context=batch.entries[0].routed.unit.context,
+                question=batch.entries[0].routed.unit.question,
+                bias=batch.entries[0].routed.unit.bias,
+            )
     except Exception as e:
         # The exception text can quote tool output, so no level logs it;
         # describe_exception keeps only types and code locations.
@@ -285,9 +289,6 @@ def compress_batch_with_router(
             tokenizer=tokenizer,
             reason="batch_router_error",
         )
-    finally:
-        if target_ratio is not None:
-            router._runtime_target_ratio = prior_target_ratio
 
     compressed = router_result.compressed
     if not compressed or compressed == protected:
