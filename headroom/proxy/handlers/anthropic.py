@@ -4015,7 +4015,9 @@ class AnthropicHandlerMixin:
                 from headroom.proxy.helpers import request_already_defers_tools
 
                 _ts_client_defers = request_already_defers_tools(_ts_before)
-                _ts_after = inject_tool_search_deferral(_ts_before)
+                _ts_after = inject_tool_search_deferral(
+                    _ts_before, tool_choice=body.get("tool_choice")
+                )
                 # "headroom" only when we actually deferred something. Injection
                 # also declines on a small tool surface or when nothing is
                 # deferrable, and calling that "headroom" would overstate our
@@ -4105,6 +4107,7 @@ class AnthropicHandlerMixin:
                     or conversation_from(
                         "headroom-session", request.headers.get("x-headroom-session-id")
                     ),
+                    tool_choice=body.get("tool_choice"),
                 )
                 _th_sys_before = count_system_tokens(tokenizer.count_messages, body.get("system"))
                 # Snapshot BEFORE the hook (same tokenizer) so we can tell whether the

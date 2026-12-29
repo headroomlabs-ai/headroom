@@ -103,6 +103,19 @@ class GatewayTurn:
         # Set by the compress handler from the session id (see CompressTurn);
         # hooks see it as ``TurnContext.conversation``.
         self.conversation: str | None = None
+        # Snapshot the client's original cache_control TTL lane before any
+        # transform or hook runs so finish() can validate final TTL ordering
+        # against what the client actually sent (parity with the direct handler).
+        if not (self.responses_shape or self.native_shape) and isinstance(body, dict):
+            from headroom.proxy.helpers import CACHE_TTL_1H, cache_control_ttl_lanes
+
+            self._client_uses_1h = CACHE_TTL_1H in cache_control_ttl_lanes(
+                body.get("system"),
+                body.get("messages"),
+                body.get("tools"),
+            )
+        else:
+            self._client_uses_1h = False
 
     # -- fail-open ---------------------------------------------------------
     def fail_open_fields(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -147,6 +160,7 @@ class GatewayTurn:
                 else None
             ),
             conversation=self.conversation,
+            tool_choice=None if self.native_shape else self.body.get("tool_choice"),
         )
 
     # -- executor side -----------------------------------------------------
@@ -264,9 +278,13 @@ class GatewayTurn:
             provider_for_model(self.model_name),
         ):
             # Last stop before the body leaves: a request over Anthropic's
-            # cache_control budget is a guaranteed 400 on the provider. The
-            # budget belongs to the upstream, so a chat body to Claude counts.
-            from headroom.proxy.helpers import enforce_cache_breakpoint_budget
+            # cache_control budget or with a 5m breakpoint before a 1h one is
+            # a guaranteed 400 on the provider. Both guards belong to the
+            # upstream, so a chat body to Claude counts.
+            from headroom.proxy.helpers import (
+                enforce_cache_breakpoint_budget,
+                enforce_cache_control_ttl_order,
+            )
 
             provider_body = self._fields["body"]
             client_messages = self.body.get("messages") if isinstance(self.body, dict) else None
@@ -284,6 +302,22 @@ class GatewayTurn:
                 if provider_body.get("tools") is not None:
                     provider_body["tools"] = tools
                 transforms.append("cache_breakpoint_budget")
+
+            ttl_system, ttl_messages, ttl_tools, ttl_stats = enforce_cache_control_ttl_order(
+                provider_body.get("system"),
+                provider_body.get("messages"),
+                provider_body.get("tools"),
+                client_uses_1h=self._client_uses_1h,
+                request_id=self._turn_id or "",
+            )
+            if ttl_stats["violation"]:
+                if provider_body.get("system") is not None:
+                    provider_body["system"] = ttl_system
+                if provider_body.get("messages") is not None:
+                    provider_body["messages"] = ttl_messages
+                if provider_body.get("tools") is not None:
+                    provider_body["tools"] = ttl_tools
+                transforms.append("cache_control_ttl_order")
         # I-BODY: top-level `messages` and `body.messages` are one list --
         # `body.messages` is authoritative because the cache-breakpoint guard
         # above may have replaced it. A Responses body has no `body.messages`
@@ -353,6 +387,7 @@ class GatewayTurn:
             wire_shape="openai_responses" if self.responses_shape else None,
             history=self.body,
             steering_block=self._steering_block,
+            client_uses_1h=self._client_uses_1h,
         )
         return defer
 

@@ -21,6 +21,7 @@ the same deprecation policy.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import logging
@@ -104,6 +105,13 @@ class TurnContext:
     # Keys compare within one endpoint: the same session header gives a
     # different key on /v1/messages and /v1/responses.
     conversation: str | None = None
+    # The effective provider-native ``tool_choice`` forwarded upstream, or
+    # ``None`` when the request did not set one (e.g. ``"auto"``,
+    # ``{"type": "function", "function": {"name": "..."}}`` on OpenAI Chat
+    # Completions, ``{"type": "function", "name": "..."}`` on OpenAI Responses,
+    # or ``{"type": "tool", "name": "..."}`` on Anthropic Messages). Request
+    # hooks inspect this so they never defer or drop a tool the caller forced.
+    tool_choice: Any = None
 
     def record_savings(
         self,
@@ -272,6 +280,124 @@ def clear_turn_hooks() -> None:
     _hooks.clear()
 
 
+def _tool_entry_name(tool: Any) -> str | None:
+    """Return the declared tool name for a provider-native tool entry, or None."""
+    if not isinstance(tool, dict):
+        return None
+    name = tool.get("name")
+    if isinstance(name, str) and name:
+        return name
+    fn = tool.get("function")
+    if isinstance(fn, dict):
+        fn_name = fn.get("name")
+        if isinstance(fn_name, str) and fn_name:
+            return fn_name
+    return None
+
+
+def forced_tool_names(tool_choice: Any) -> frozenset[str]:
+    """Tool/function names explicitly referenced by a provider ``tool_choice``.
+
+    Handles OpenAI Chat Completions (``{"type": "function", "function": {"name": ...}}``),
+    OpenAI Responses (``{"type": "function", "name": ...}``), Anthropic Messages
+    (``{"type": "tool", "name": ...}``), and OpenAI ``allowed_tools`` shapes.
+    Strings such as ``"auto"`` / ``"required"`` / ``"none"`` force no specific
+    function name and return an empty set.
+    """
+    if not isinstance(tool_choice, dict):
+        return frozenset()
+    choice_type = tool_choice.get("type")
+    if choice_type == "function":
+        fn = tool_choice.get("function")
+        if isinstance(fn, dict):
+            name = fn.get("name")
+            if isinstance(name, str) and name:
+                return frozenset({name})
+        name = tool_choice.get("name")
+        if isinstance(name, str) and name:
+            return frozenset({name})
+        return frozenset()
+    if choice_type == "tool":
+        name = tool_choice.get("name")
+        if isinstance(name, str) and name:
+            return frozenset({name})
+        return frozenset()
+    if choice_type == "allowed_tools":
+        allowed = tool_choice.get("allowed_tools")
+        entries = allowed.get("tools") if isinstance(allowed, dict) else tool_choice.get("tools")
+        if isinstance(entries, list):
+            names: set[str] = set()
+            for entry in entries:
+                names.update(forced_tool_names(entry))
+            return frozenset(names)
+    return frozenset()
+
+
+def _snapshot_forced_tools(tools: Any, forced_names: frozenset[str]) -> dict[str, dict[str, Any]]:
+    """Copy pre-hook definitions of tools named by ``forced_names``."""
+    if not forced_names or not isinstance(tools, list):
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for tool in tools:
+        name = _tool_entry_name(tool)
+        if name in forced_names and name not in found:
+            found[name] = copy.deepcopy(tool)
+    return found
+
+
+def _restore_forced_tools(ctx: TurnContext, pre_hook_forced: dict[str, dict[str, Any]]) -> None:
+    """Keep tools forced by ``ctx.tool_choice`` declared if a hook deferred or dropped them.
+
+    Even before an extension reads ``ctx.tool_choice``, forwarding a request
+    whose ``tool_choice`` names a function no longer present in ``tools`` causes
+    an upstream 400. Restoring only tools that existed before the hook ran keeps
+    the outbound request valid without inventing tools for malformed client input.
+    """
+    if not pre_hook_forced:
+        return
+    active_forced = forced_tool_names(ctx.tool_choice)
+    needed = {name: tool for name, tool in pre_hook_forced.items() if name in active_forced}
+    if not needed:
+        return
+
+    current = ctx.tools
+    if current is None:
+        ctx.tools = [copy.deepcopy(tool) for tool in needed.values()]
+        log.debug(
+            "turn hook cleared tools while tool_choice forced %s; restored forced tool definitions",
+            sorted(needed),
+        )
+        return
+    if not isinstance(current, list):
+        return
+
+    declared: dict[str, int] = {}
+    for idx, tool in enumerate(current):
+        name = _tool_entry_name(tool)
+        if name in needed and name not in declared:
+            declared[name] = idx
+
+    restored: list[str] = []
+    for name, original in needed.items():
+        existing_idx = declared.get(name)
+        if existing_idx is None:
+            current.append(copy.deepcopy(original))
+            restored.append(name)
+        elif (
+            isinstance(current[existing_idx], dict)
+            and current[existing_idx].get("defer_loading")
+            and not original.get("defer_loading")
+        ):
+            # A hook marked a forced tool defer_loading=True; keep it resident.
+            current[existing_idx] = copy.deepcopy(original)
+            restored.append(name)
+    if restored:
+        log.debug(
+            "turn hook deferred or removed forced tool(s) %s; kept them declared for tool_choice",
+            sorted(restored),
+        )
+
+
 def _tool_loading_history(ctx: TurnContext) -> object:
     if ctx.deferred_tools_billed:
         return None
@@ -392,11 +518,13 @@ def run_request_hooks(
                 ctx.tags,
                 deferred_billed=ctx.deferred_tools_billed,
             )
+        pre_hook_forced = _snapshot_forced_tools(ctx.tools, forced_tool_names(ctx.tool_choice))
         try:
             fn(ctx)
         except Exception:  # a hook must never break the proxy
             log.exception("turn hook %r on_request failed", getattr(hook, "name", hook))
         else:
+            _restore_forced_tools(ctx, pre_hook_forced)
             # Signed deltas, netted: a hook that folds messages but ADDS a tool
             # (skill search's ``search_skills``) saved the difference, not the
             # fold alone. Booked only when the net is a saving.

@@ -62,7 +62,11 @@ class DeferralHook:
         # set it got the built-in list on this path and their own on the proxy
         # path -- the two-paths-disagree failure the one-knob change exists to
         # prevent, reintroduced by the reference hook.
-        after = inject_tool_search_deferral(ctx.tools, core_tools=resolved_core_tools())
+        after = inject_tool_search_deferral(
+            ctx.tools,
+            core_tools=resolved_core_tools(),
+            tool_choice=getattr(ctx, "tool_choice", None),
+        )
         if after is ctx.tools:
             return
         ctx.tools = after
