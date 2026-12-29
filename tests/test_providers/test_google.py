@@ -41,7 +41,8 @@ class TestGoogleProvider:
         """Fallback table: flash-8b must not be shadowed by flash pricing."""
         monkeypatch.setattr("headroom.providers.google.LITELLM_AVAILABLE", False)
         cost = provider.estimate_cost(
-            input_tokens=1_000_000, output_tokens=500_000,
+            input_tokens=1_000_000,
+            output_tokens=500_000,
             model="gemini-1.5-flash-8b",
         )
         assert cost == pytest.approx(0.1125)
