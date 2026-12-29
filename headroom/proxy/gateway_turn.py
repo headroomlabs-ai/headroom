@@ -1381,10 +1381,11 @@ async def book_claimed_late_relay(
     latency_ms: float | None,
 ) -> Any:
     """:func:`book_late_relay`, then settle this replica's claim on the shared
-    tombstone. A cancel once the outcome write has begun settles it too: the
-    write is shielded and may still finish, so the correction must never be
-    handed out again. A cancel before it, or any other failure, hands the
-    claim back to a retry here."""
+    tombstone, also when the booking is cancelled or fails: the write is
+    shielded from a cancel and may still finish, and one that failed may have
+    booked part of the usage, so the correction must never be handed out again.
+    A cancel before the booking hands the claim back to a retry on any
+    replica."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     registry = getattr(proxy, "gateway_turns", None)
     pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
@@ -1398,20 +1399,12 @@ async def book_claimed_late_relay(
                 shared.release_dug_up(turn_id)  # nothing written yet
             raise
     try:
-        answer = await book_late_relay(
+        return await book_late_relay(
             proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
         )
-    except asyncio.CancelledError:
+    finally:
         if shared is not None:
             shared.settle_dug_up(turn_id)
-        raise
-    except Exception:
-        if shared is not None:
-            shared.release_dug_up(turn_id)
-        raise
-    if shared is not None:
-        shared.settle_dug_up(turn_id)
-    return answer
 
 
 def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
@@ -1459,10 +1452,14 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     bookings: list[RequestOutcome] = []
     if draft is not None:
         # Calls relayed before expiry are billed usage, not an estimate.
-        bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
-        draft = bookings[0]
-        if not recovered:
-            bury_turn(proxy, turn, draft)
+        try:
+            bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
+            draft = bookings[0]
+            if not recovered:
+                bury_turn(proxy, turn, draft)
+        except Exception:
+            unclaim_turn(proxy, turn)  # nothing booked: a relay elsewhere may
+            raise
         settle_claim(proxy, turn)
     to_record: list[RequestOutcome] = []
     if orphans:
@@ -2515,19 +2512,30 @@ def settle_claim(proxy: Any, turn: PendingTurn) -> None:
         shared.settle(turn.turn_id)
 
 
+def unclaim_turn(proxy: Any, turn: PendingTurn) -> None:
+    """Nothing was booked for ``turn``: any replica may claim it again."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if turn.claimed and shared is not None:
+        turn.claimed = False
+        shared.unclaim(turn.turn_id)
+
+
 def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None, bool]:
     """A usage-only turn another replica registered, taken from the shared
     store so this replica books it; ``None`` when there is none. The flag is
     True when Redis could not answer or another replica's claim is still
     unsettled: the relay may yet be booked, so the gateway should retry."""
     shared = getattr(proxy, "gateway_shared_turns", None)
-    record = shared.take(turn_id) if shared is not None else None
+    if shared is None:
+        return None, False
+    record = shared.take(turn_id)
     if not isinstance(record, dict):
         return None, record is UNAVAILABLE or record is CLAIMED
     try:
         draft = decode_outcome(record["outcome"])
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
+        shared.unclaim(turn_id)  # its owner can still book its own copy
         return None, False
     now = time.time()
     return PendingTurn(
@@ -3085,15 +3093,16 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if turn.claimed and turn.outcome_draft is not None:
             # Stopped (cancelled or failed) before the outcome write began:
             # hand the claim back so a retry on any replica books the usage.
-            # Once the write began it may finish after a cancel, so it stays.
             # An owner's retained copy forgets this relay's usage and asks
             # Redis again before it books (the retry may have booked it).
-            shared = getattr(proxy, "gateway_shared_turns", None)
-            if shared is not None:
-                turn.claimed = False
-                turn.shared = True
-                calls = held_usage[2]
-                turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
-                turn.usage, turn.billed = held_usage[0], held_usage[1]
-                del turn.call_usages[calls:]
-                shared.unclaim(turn.turn_id)
+            turn.shared = True
+            calls = held_usage[2]
+            turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
+            turn.usage, turn.billed = held_usage[0], held_usage[1]
+            del turn.call_usages[calls:]
+            unclaim_turn(proxy, turn)
+        else:
+            # Stopped once the write began: it may have run, or (shielded from
+            # a cancel) still finish, so the claim is settled, never handed out
+            # again. A no-op when the booking above settled it.
+            settle_claim(proxy, turn)

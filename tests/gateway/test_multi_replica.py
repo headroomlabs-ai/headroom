@@ -1344,10 +1344,29 @@ def test_an_owner_does_not_book_a_claim_its_claimant_left_unsettled(
     assert [o for spy in spies for o in spy] == []
 
 
-def test_a_retry_while_the_claimant_is_still_booking_is_not_booked_twice(replicas, outcome_spy):
+def _advance_monotonic(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """Move the shared-turn store's monotonic clock on. Only that module's
+    clock: the event loops keep the real one."""
+    import time
+    from types import SimpleNamespace
+
+    from headroom.proxy import gateway_shared_turns
+
+    clock = SimpleNamespace(
+        time=time.time, sleep=time.sleep, monotonic=lambda: time.monotonic() + seconds
+    )
+    monkeypatch.setattr(gateway_shared_turns, "time", clock)
+
+
+def test_a_retry_while_the_claimant_is_still_booking_is_not_booked_twice(
+    replicas, outcome_spy, monkeypatch
+):
     """B is still booking its claim (its first handler holds it) when the
     gateway retries to B: the retry gets a retryable 503, not a second copy of
-    the draft; once the first handler lets go, a retry books it once."""
+    the draft, however long the first handler takes; once it lets go, a retry
+    books it once."""
+    from headroom.proxy.gateway_shared_turns import CLAIM_LEASE_SECONDS
+
     a, b, _ = replicas
     spies = [outcome_spy(r) for r in replicas]
     turn_id = compress(a, _chat(big_tool_history(), "conv-inflight")).json()["turn_id"]
@@ -1355,8 +1374,137 @@ def test_a_retry_while_the_claimant_is_still_booking_is_not_booked_twice(replica
     assert isinstance(shared_b.take(turn_id), dict)  # the first handler's claim
 
     assert _relay(b, turn_id).status_code == 503
+    _advance_monotonic(monkeypatch, CLAIM_LEASE_SECONDS + 1)
+    assert _relay(b, turn_id).status_code == 503
     assert [o for spy in spies for o in spy] == []
     shared_b.release(turn_id)  # the first handler failed before booking
+    assert _relay(b, turn_id).status_code == 200
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["pending-turn", "late-relay"])
+def test_a_booking_slower_than_the_lease_is_booked_once(replicas, monkeypatch, late):
+    """B's real handler is still writing the outcome when the claim's lease
+    passes. A retry to B gets 503 until that write ends, then finds the turn
+    booked."""
+    import asyncio
+
+    from headroom.proxy.gateway_shared_turns import CLAIM_LEASE_SECONDS
+
+    a, b, _ = replicas
+    if late:
+        turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-slow-late")
+    else:
+        turn_id = compress(a, _chat(big_tool_history(), "conv-slow")).json()["turn_id"]
+    started, finish = threading.Event(), threading.Event()
+    booked: list[int] = []
+
+    async def slow_write(outcome: Any) -> None:
+        started.set()
+        while not finish.is_set():
+            await asyncio.sleep(0.01)
+        booked.append(outcome.output_tokens)
+
+    monkeypatch.setattr(b.app.state.proxy, "_record_request_outcome", slow_write)
+    answers: list[Any] = []
+    first = threading.Thread(target=lambda: answers.append(_relay(b, turn_id)))
+    first.start()
+    try:
+        assert started.wait(10)
+        _advance_monotonic(monkeypatch, CLAIM_LEASE_SECONDS + 1)
+        # Without the guard the retry books too: let its write end, not hang.
+        threading.Timer(5, finish.set).start()
+        assert _relay(b, turn_id).status_code == 503
+    finally:
+        finish.set()
+        first.join(10)
+    assert [r.status_code for r in answers] == [200]
+    assert _relay(b, turn_id).status_code == 404
+    assert booked == [7]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["pending-turn", "late-relay"])
+@pytest.mark.parametrize("error", ["cancelled", "failed"])
+def test_a_relay_stopped_during_its_write_settles_its_claim(
+    replicas, outcome_spy, monkeypatch, error, late
+):
+    """B's handler stops after its outcome write began. The write may still
+    finish, so the claim is settled at once: no retry waits on it, and neither
+    a retry nor A's expiry books the turn again."""
+    import asyncio
+
+    a, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    proxy_a, proxy_b = a.app.state.proxy, b.app.state.proxy
+    if late:
+        turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-stopped-late")
+    else:
+        turn_id = compress(a, _chat(big_tool_history(), "conv-stopped-write")).json()["turn_id"]
+    record = proxy_b._record_request_outcome
+
+    async def written_then_stopped(outcome: Any) -> None:
+        await record(outcome)
+        raise asyncio.CancelledError if error == "cancelled" else RuntimeError("ledger failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy_b, "_record_request_outcome", written_then_stopped)
+        with pytest.raises(BaseException):  # noqa: B017 - the portal wraps a cancel
+            _relay(b, turn_id)
+    assert not proxy_b.gateway_shared_turns._in_flight
+    assert _relay(b, turn_id).status_code == 404
+    assert _relay(c, turn_id).status_code == 404
+    clock = FakeClock(monkeypatch, replicas)
+    clock.advance(proxy_a.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy_a.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    booked = [o.output_tokens for spy in spies for o in spy]
+    assert booked == ([0, 7] if late else [7])  # late: after the expiry's estimate
+
+
+def test_a_claim_on_an_unusable_record_is_handed_back(replicas, outcome_spy, monkeypatch):
+    """B cannot decode A's record (another version wrote it), so B books
+    nothing and hands the claim back: A's expiry books its own copy."""
+    from headroom.proxy import gateway_turn
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-unusable")).json()["turn_id"]
+
+    def unusable(fields: Any) -> Any:
+        raise TypeError("unexpected field")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "decode_outcome", unusable)
+        assert _relay(b, turn_id).status_code == 404
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [len(spy) for spy in spies] == [1, 0, 0]
+
+
+def test_an_expiry_that_fails_before_booking_hands_its_claim_back(
+    replicas, outcome_spy, monkeypatch
+):
+    """A's expiry claims the turn, then fails before booking it: a relay to
+    another replica can still take the turn and book its usage."""
+    from headroom.proxy import gateway_turn
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-expiry-fails")).json()["turn_id"]
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("booking failed")
+
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "turn_bookings", broken)
+        a.portal.call(proxy.gateway_turns.sweep)
+    assert not proxy.gateway_shared_turns._in_flight
     assert _relay(b, turn_id).status_code == 200
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
@@ -1744,8 +1892,8 @@ def test_an_overlapping_late_delivery_is_told_to_retry_and_books_once(
     assert _relay(c, turn_id).status_code == 503
     assert _relay(b, turn_id).status_code == 503  # B's own handler is still on it
     shared_b.release_dug_up(turn_id)  # it stopped before booking
-    assert _relay(b, turn_id).json()["status"] == "late"
-    assert _relay(c, turn_id).status_code == 404
+    assert _relay(c, turn_id).json()["status"] == "late"  # any replica may retry
+    assert _relay(b, turn_id).status_code == 404
     assert _late_bookings(spies) == [7]
 
 
