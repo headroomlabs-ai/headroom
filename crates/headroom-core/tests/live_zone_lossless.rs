@@ -294,6 +294,10 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
                 "/home/me/repo/find .",
                 "python3 -m find",
                 "cd . > >(cat steps.sh) && find . -name absent",
+                "find . -name steps.sh -exec>/dev/stderr cat '{}' +",
+                "find . -name steps.sh -exec>&1 cat steps.sh ';'",
+                "find . | sort>&1 steps.sh",
+                "timeout 2> find 5 cat steps.sh",
             ] {
                 let (out, _) = run_command(command, &steps);
                 assert_eq!(out.as_deref().unwrap_or(&steps), steps, "{command}");

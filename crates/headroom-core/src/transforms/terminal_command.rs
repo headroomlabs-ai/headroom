@@ -84,7 +84,8 @@ pub fn command_allows_cleanup(command: &str) -> bool {
 
 /// True when `command` prints file paths, one per row: every command in it
 /// is a `find` that only prints its paths or an `rg --files` (after `cd`, as
-/// above), piped at most through `head`, `tail` or a plain `sort`. Narrower
+/// above), piped at most through `head`, `tail` or a plain `sort`, with no
+/// redirect but the ones [`drop_plain_redirects`] knows. Narrower
 /// than Python's `_bash_command_lists_files`: a false "no" only leaves a
 /// listing with top-level `./` rows unfolded.
 pub fn command_lists_files(command: &str) -> bool {
@@ -93,15 +94,42 @@ pub fn command_lists_files(command: &str) -> bool {
         "sort" => args.is_empty(),
         _ => false,
     };
-    // `&>` is one redirect to Bash. To dash its `&` ends the command, and
-    // another can follow.
-    !command.contains("&>")
-        && unquote(command)
-            .and_then(|c| split_commands(&c))
-            .is_some_and(|c| {
-                c.iter().flatten().all(|stage| plain_start(stage))
-                    && every_command(&c, lists_files, row_filter)
-            })
+    unquote(command)
+        .and_then(|c| split_commands(&c))
+        .and_then(|c| {
+            c.iter()
+                .map(|stages| stages.iter().map(|s| drop_plain_redirects(s)).collect())
+                .collect::<Option<Vec<Vec<String>>>>()
+        })
+        .is_some_and(|c| {
+            c.iter().flatten().all(|stage| plain_start(stage))
+                && every_command(&c, lists_files, row_filter)
+        })
+}
+
+/// `stage` without its plain redirects, such as `2>&1` and `2> /dev/null`.
+/// `None` when it has another one: the shell ends a word at `>`
+/// (`-exec>/dev/stderr cat`), a file name can pass for the program
+/// (`timeout 2> find 5 cat steps.sh`), and to dash the `&` of `&>` ends the
+/// command.
+fn drop_plain_redirects(stage: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut words = stage.split_whitespace();
+    while let Some(word) = words.next() {
+        let Some((fd, target)) = word.split_once('>') else {
+            kept.push(word);
+            continue;
+        };
+        let target = match target {
+            "" => words.next()?,
+            file => file,
+        };
+        let plain_fd = fd.is_empty() || fd.len() == 1 && is_count(fd);
+        if !plain_fd || !["&1", "&2", "/dev/null"].contains(&target) {
+            return None;
+        }
+    }
+    Some(kept.join(" "))
 }
 
 /// False when the words up to the program of `stage` set a variable, which
@@ -478,6 +506,7 @@ mod tests {
             "cd . && find . -type f",
             "timeout 5 find src tests -newer a.txt 2>/dev/null | tail -20",
             "find . -name 'a&b' 2>&1",
+            "find . -name 'a>b' 2> /dev/null | sort 2>/dev/null",
             "rg --files",
             "rg --files --hidden -g '!*.lock' .",
             "timeout 5 /usr/bin/find .",
@@ -526,7 +555,12 @@ mod tests {
             "find .&cat steps.sh",
             "find . # don't\ncat steps.sh # don't",
             "find . &>/dev/stdout cat steps.sh",
-            // A redirect ends the word before it.
+            // A redirect ends the word before it, and its file is no program.
+            "find . -name steps.sh -exec>/dev/stderr cat '{}' +",
+            "find . -name steps.sh>/dev/stderr",
+            "timeout 2> find 5 cat steps.sh",
+            // Bash reads `2>&-`, then `-exec`.
+            "find . -name steps.sh 2>&--exec cat '{}' +",
             "find . -name steps.sh -exec>&1 cat steps.sh ';'",
             "find . -name steps.sh -exec >&1 cat steps.sh ';'",
             "rg -e>&1 --files steps.sh",

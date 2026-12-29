@@ -1108,6 +1108,9 @@ _OTHER_COMMANDS = [
     "find . -exec >&1 cat steps.sh ';'",
     "find . -exec 2>/dev/null cat steps.sh ';'",
     "find . -exec>/dev/stderr cat steps.sh ';'",
+    "find . -name steps.sh -exec>/dev/stderr cat '{}' +",
+    "timeout 2> find 5 cat steps.sh",  # the file is named find
+    "find . -name steps.sh 2>&--exec cat '{}' +",  # `2>&-`, then `-exec`
     "find . -print0>&1",  # the 0 is the option's
     "rg --no-filename foo 2>/dev/null--files",  # and this is one file name
     "rg -e>&1 --files steps.sh",
