@@ -35,6 +35,7 @@ from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
     extract_tags,
     invalid_request_body_message,
+    project_key_strategy_from_config,
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
@@ -263,7 +264,11 @@ class GeminiHandlerMixin:
         - executableCode / codeExecutionResult: Gemini code-execution parts,
           echoed back in contents[] on later turns
         - thought / thoughtSignature: thinking parts, which must round-trip intact
+        - toolCall / toolResponse: server-side (built-in) tool parts, which the
+          client echoes back in contents[] on later turns
         - non-string text, which the text round trip cannot rebuild
+        - any part without a ``text`` field: the rebuild only carries text, so
+          a part kind not listed here would otherwise be dropped silently
 
         The REST API accepts both the camelCase JSON names and the snake_case
         proto field names (``inline_data``, ``function_call``, ...), so both
@@ -276,7 +281,7 @@ class GeminiHandlerMixin:
             True if any part contains non-text data.
         """
         for part in self._dict_parts(content):
-            if not isinstance(part.get("text", ""), str) or any(
+            if not isinstance(part.get("text"), str) or any(
                 key in part
                 for key in (
                     "inlineData",
@@ -287,6 +292,8 @@ class GeminiHandlerMixin:
                     "codeExecutionResult",
                     "thought",
                     "thoughtSignature",
+                    "toolCall",
+                    "toolResponse",
                     "inline_data",
                     "file_data",
                     "function_call",
@@ -294,6 +301,8 @@ class GeminiHandlerMixin:
                     "executable_code",
                     "code_execution_result",
                     "thought_signature",
+                    "tool_call",
+                    "tool_response",
                 )
             ):
                 return True
@@ -713,6 +722,7 @@ class GeminiHandlerMixin:
                 project_root_override=(
                     getattr(self.memory_handler.config, "project_root_override", "") or None
                 ),
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
 
         # Canonical memory-injection gate (parallels Anthropic + OpenAI).
@@ -1274,7 +1284,13 @@ class GeminiHandlerMixin:
                     )
                     if usage.get("promptTokenCount") is not None:
                         provider_prompt_tokens = total_input_tokens
-                    output_tokens = _usage_int(usage.get("candidatesTokenCount"), output_tokens)
+                    if (
+                        usage.get("candidatesTokenCount") is not None
+                        or usage.get("thoughtsTokenCount") is not None
+                    ):
+                        output_tokens = gemini_output_tokens(
+                            usage
+                        )  # includes thinking tokens (2.5-family)
                     cache_read_tokens = _usage_int(
                         usage.get("cachedContentTokenCount"), cache_read_tokens
                     )
