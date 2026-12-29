@@ -126,7 +126,7 @@ def unclosed_fence(text: str) -> Token | None:
     return None
 
 
-def _block_shape(text: str) -> list[tuple[str, int | None, str]]:
+def block_shape(text: str) -> list[tuple[str, int | None, str]]:
     return [
         (t.type, t.map[0] if t.map else None, t.content if t.type == "fence" else "")
         for t in MARKDOWN.parse(text + "\n")
@@ -156,7 +156,7 @@ def close_open_fence(text: str, after_paragraph: bool = False) -> str:
     prefix = opener[: opener.index(fence.markup)]
     closer = "".join(c if c in " \t>" else " " for c in prefix) + fence.markup
     closed = f"{text}\n{closer}"
-    if unclosed_fence(lead + closed) is None and _block_shape(lead + closed) == _block_shape(
+    if unclosed_fence(lead + closed) is None and block_shape(lead + closed) == block_shape(
         lead + text
     ):
         return closed
@@ -167,6 +167,7 @@ __all__ = [
     "LINE",
     "MARKDOWN",
     "block_pattern",
+    "block_shape",
     "close_open_fence",
     "find_managed_block",
     "level2_headings",

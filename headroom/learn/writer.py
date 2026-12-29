@@ -20,6 +20,7 @@ from headroom._subprocess import run
 from ..managed_block import (
     LINE,
     MARKDOWN,
+    block_shape,
     close_open_fence,
     find_managed_block,
     sanitize_block_text,
@@ -49,6 +50,7 @@ _LINE = LINE
 # Moved to headroom.managed_block so the memory writers close fences the same way.
 _unclosed_fence = unclosed_fence
 _close_open_fence = close_open_fence
+_block_shape = block_shape
 
 
 def _needs_gap(body: str) -> bool:
