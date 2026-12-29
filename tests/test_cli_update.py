@@ -527,6 +527,38 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
     assert "pull access denied for local-only:dev" in res.output
 
 
+def test_ctrl_c_during_the_longer_start_wait_cancels_the_whole_update(monkeypatch, tmp_path):
+    import headroom.cli.install as install_cli
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    dev = docker_manifest(profile="dev", port=8787)
+    work = docker_manifest(profile="work", port=8788)
+    for manifest in (dev, work):
+        fake.containers[manifest.container_name] = {
+            "env": dict(manifest.base_env),
+            "running": True,
+        }
+
+    def _ctrl_c(manifest, timeout_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(install_cli, "wait_ready", lambda manifest, **kwargs: False)
+    monkeypatch.setattr(install_cli, "runtime_alive", lambda manifest: True)
+    monkeypatch.setattr(install_cli, "wait_ready_while_alive", _ctrl_c)
+    monkeypatch.setattr(up, "list_manifests", lambda: [dev, work])
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 1
+    assert "Aborted!" in res.output
+    assert "Recreating deployment 'dev'" in res.output
+    assert "Recreating deployment 'work'" not in res.output
+    assert "was not updated" not in res.output
+
+
 def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
