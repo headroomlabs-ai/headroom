@@ -557,6 +557,56 @@ def test_refresh_drops_a_rate_upstream_retired(monkeypatch, isolated_catalog):
     assert retired not in litellm.model_cost[NEW_MODEL]
 
 
+def test_refresh_keeps_pricing_a_model_upstream_moved_to_tiered_rates(
+    monkeypatch, isolated_catalog
+):
+    """A row upstream now prices only by tier still has a price, and LiteLLM bills it by tier."""
+    from headroom.pricing.counterfactual import resolve_rates
+
+    model = "dashscope/headroom-test-tiered"
+    chat = {"litellm_provider": "dashscope", "mode": "chat"}
+    low = {
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.2e-06,
+        "cache_read_input_token_cost": 8e-08,
+    }
+    high = {"input_cost_per_token": 1.2e-06, "output_cost_per_token": 3.6e-06}
+    litellm.model_cost[model] = {
+        **chat,
+        "input_cost_per_token": 9e-07,
+        "output_cost_per_token": 2e-06,
+    }
+    table = dict(litellm.model_cost)
+    tiers = [{**high, "range": [256_000, 1_000_000]}, {**low, "range": [0, 256_000]}]
+    table[model] = {**chat, "tiered_pricing": tiers}
+    _serve(monkeypatch, table)
+
+    live_prices.refresh_litellm_prices()
+
+    rates = resolve_rates(model)
+    assert rates is not None
+    assert (rates.uncached, rates.read) == (pytest.approx(4e-07), pytest.approx(8e-08))
+    long_prompt, _ = litellm.cost_per_token(model=model, prompt_tokens=300_000)
+    assert long_prompt == pytest.approx(300_000 * 1.2e-06)
+
+
+@pytest.mark.parametrize("provider_name", ["AnthropicProvider", "OpenAIProvider"])
+def test_refresh_replaces_a_guessed_context_window_but_not_a_configured_one(
+    isolated_catalog, provider_name
+):
+    from headroom import providers
+
+    configured = "claude-headroom-test-configured"
+    provider = getattr(providers, provider_name)(context_limits={configured: 64_000})
+    assert provider.get_context_limit(NEW_MODEL) != 640_000
+
+    row = {**NEW_ROW, "max_input_tokens": 640_000}
+    live_prices.merge_litellm_prices({NEW_MODEL: row, configured: row})
+
+    assert provider.get_context_limit(NEW_MODEL) == 640_000
+    assert provider.get_context_limit(configured) == 64_000
+
+
 def test_refresh_prices_an_alias_at_its_target_rate(monkeypatch, isolated_catalog):
     alias = "claude-headroom-test-latest"
     table = dict(litellm.model_cost)

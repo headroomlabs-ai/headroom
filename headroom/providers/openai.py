@@ -566,18 +566,18 @@ class OpenAIProvider(Provider):
             if model.startswith(prefix):
                 return self._context_limits[prefix]
 
-        # Pattern-based inference
+        # Pattern-based inference. A guess is never stored: _context_limits is
+        # read before LiteLLM, so it would outlive the price refresh that lists
+        # the model.
         family = _infer_model_family(model)
         if family and family in _PATTERN_DEFAULTS:
             limit = cast(int, _PATTERN_DEFAULTS[family]["context"])
             self._warn_unknown_model(model, limit, f"inferred from '{family}' family")
-            self._context_limits[model] = limit
             return limit
 
         # Default for unknown OpenAI models
         limit = cast(int, _UNKNOWN_OPENAI_DEFAULT["context"])
         self._warn_unknown_model(model, limit, "using default limit")
-        self._context_limits[model] = limit
         return limit
 
     def _warn_unknown_model(self, model: str, limit: int, reason: str) -> None:

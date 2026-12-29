@@ -109,6 +109,21 @@ def _clear_price_caches() -> None:
     _resolve_litellm_model.cache_clear()
 
 
+def _with_flat_rates(row: dict[str, Any]) -> dict[str, Any]:
+    """``row`` with its lowest tier's rates also listed flat, if it prices only by tier.
+
+    Headroom reads flat rates, so a model LiteLLM moved to ``tiered_pricing``
+    alone would otherwise lose its price. LiteLLM itself still bills by tier:
+    it reads ``tiered_pricing`` before the flat rates.
+    """
+    # Search models tier by results per query, not by prompt tokens.
+    tiers = [tier for tier in row.get("tiered_pricing") or [] if "input_cost_per_token" in tier]
+    if not tiers or row.get("input_cost_per_token") is not None:
+        return row
+    lowest = min(tiers, key=lambda tier: tier["range"][0])
+    return {**{k: v for k, v in lowest.items() if k != "range"}, **row}
+
+
 def merge_litellm_prices(models: dict[str, Any]) -> int:
     """Merge ``models``, a catalog as LiteLLM publishes it, into LiteLLM's table.
 
@@ -139,7 +154,7 @@ def merge_litellm_prices(models: dict[str, Any]) -> int:
     if litellm is None:
         return 0
     current = litellm.model_cost
-    catalog = {**current, **models}
+    catalog = {**current, **{name: _with_flat_rates(row) for name, row in models.items()}}
     # A bare row Headroom copied from a prefixed one follows that row, until
     # the fetched table lists the bare name itself.
     catalog.update({k: v for k, v in mirrored_aliases(catalog).items() if k not in models})
