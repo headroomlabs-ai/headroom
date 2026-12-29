@@ -224,8 +224,8 @@ class FTS5TextIndex:
         if not fts_query.strip():
             return []
 
-        # Build WHERE clause with filters
-        where_clauses = ["memory_fts MATCH ?"]
+        # Match only the memory text. Identifiers are indexed too, but are not search hits.
+        where_clauses = ["content MATCH ?"]
         params: list = [fts_query]
 
         if filter is not None:
@@ -321,6 +321,22 @@ class FTS5TextIndex:
         with self._get_conn() as conn:
             conn.execute("DELETE FROM memory_fts")
             conn.commit()
+
+    def rebuild_from_memory_store(self) -> int:
+        """Atomically rebuild from active memories in the same SQLite database."""
+        from .sqlite import _utc_timestamp
+
+        with self._get_conn() as conn:
+            conn.create_function("headroom_utc_timestamp", 1, _utc_timestamp, deterministic=True)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM memory_fts")
+            return conn.execute("""
+                INSERT INTO memory_fts (memory_id, content, user_id, session_id, category)
+                SELECT id, content, user_id, COALESCE(session_id, ''), ''
+                FROM memories
+                WHERE valid_until IS NULL
+                ORDER BY headroom_utc_timestamp(created_at)
+            """).rowcount
 
     def count(self) -> int:
         """Get the total number of indexed entries.
