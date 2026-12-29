@@ -30,6 +30,7 @@ from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
     acquire_runtime_start_lock,
+    resolve_docker_evidence_override,
     run_foreground,
     runtime_ownership,
     runtime_status,
@@ -154,6 +155,13 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
+def _validate_deployment_environment(manifest: DeploymentManifest) -> None:
+    try:
+        resolve_docker_evidence_override(manifest)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+
+
 def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool = False) -> None:
     if not assume_start_lock:
         with acquire_runtime_start_lock(manifest.profile) as acquired:
@@ -171,6 +179,7 @@ def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool =
     status = runtime_status(manifest)
     if status == "running" and probe_ready(manifest.health_url):
         return
+    _validate_deployment_environment(manifest)
     if status == "unknown":
         raise click.ClickException(
             f"Cannot start deployment '{manifest.profile}': runtime identity is unavailable."
@@ -576,8 +585,12 @@ def _build_deployment_manifest(
     backend: str,
     anyllm_provider: str | None,
     region: str | None,
-    proxy_mode: str,
+    proxy_mode: str | None,
     memory: bool,
+    learn_enabled: bool | None,
+    memory_storage_mode: str,
+    traffic_learning_min_evidence: int | None,
+    memory_project_root: str,
     telemetry: bool,
     no_telemetry: bool,
     image: str,
@@ -603,11 +616,15 @@ def _build_deployment_manifest(
         anyllm_provider=anyllm_provider,
         region=region,
         proxy_mode=proxy_mode,
-        memory_enabled=memory,
+        memory_enabled=memory or learn_enabled is True,
         # --no-telemetry wins when both are given; neither leaves it unset.
         telemetry_enabled=False if no_telemetry else (True if telemetry else None),
         no_rate_limit=no_rate_limit,
         image=image,
+        learn_enabled=learn_enabled,
+        memory_storage_mode=memory_storage_mode,
+        traffic_learning_min_evidence=traffic_learning_min_evidence,
+        memory_project_root=memory_project_root,
         no_http2=no_http2,
         code_aware=code_aware,
         intercept_tool_results=intercept_tool_results,
@@ -657,6 +674,7 @@ def _capture_passthrough_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def _apply_manifest(manifest: DeploymentManifest) -> None:
+    _validate_deployment_environment(manifest)
     profile = manifest.profile
     recovery_saved = False
     active_persistence_failed = False
@@ -863,11 +881,43 @@ def _echo_installed(manifest: DeploymentManifest, *, prefix: str = "Installed pe
 @click.option(
     "--mode",
     "proxy_mode",
-    default="cache",
-    show_default=True,
-    help="Proxy optimization mode. cache = delta-only compression at ~0 prefix-cache busts.",
+    default=None,
+    help="Proxy optimization mode. Omit to use runtime/settings defaults.",
 )
 @click.option("--memory", is_flag=True, help="Enable persistent memory in the proxy runtime.")
+@click.option(
+    "--learn/--no-learn",
+    "learn_enabled",
+    default=None,
+    help=(
+        "Explicitly enable or disable traffic learning. "
+        "Project-scoped Codex turns currently skip learning to preserve project isolation."
+    ),
+)
+@click.option(
+    "--memory-storage",
+    "memory_storage_mode",
+    type=click.Choice(["project", "user", "global"], case_sensitive=False),
+    default="project",
+    show_default=True,
+    help="Persistent memory storage scope.",
+)
+@click.option(
+    "--min-evidence",
+    "traffic_learning_min_evidence",
+    type=click.IntRange(min=1),
+    default=None,
+    help=(
+        "Evidence count required before learning persists a pattern. "
+        "Omit to use runtime/settings defaults."
+    ),
+)
+@click.option(
+    "--memory-project-root",
+    type=click.Path(path_type=str),
+    default="",
+    help="Override the project root used by project memory storage.",
+)
 @click.option(
     "--telemetry",
     is_flag=True,
@@ -960,8 +1010,12 @@ def install_apply(
     backend: str,
     anyllm_provider: str | None,
     region: str | None,
-    proxy_mode: str,
+    proxy_mode: str | None,
     memory: bool,
+    learn_enabled: bool | None,
+    memory_storage_mode: str,
+    traffic_learning_min_evidence: int | None,
+    memory_project_root: str,
     telemetry: bool,
     no_telemetry: bool,
     no_rate_limit: bool,
@@ -1009,6 +1063,10 @@ def install_apply(
         region=region,
         proxy_mode=proxy_mode,
         memory=memory,
+        learn_enabled=learn_enabled,
+        memory_storage_mode=memory_storage_mode,
+        traffic_learning_min_evidence=traffic_learning_min_evidence,
+        memory_project_root=memory_project_root,
         telemetry=telemetry,
         no_telemetry=no_telemetry,
         no_rate_limit=no_rate_limit,
@@ -1061,9 +1119,8 @@ def install_apply(
 @click.option(
     "--mode",
     "proxy_mode",
-    default="cache",
-    show_default=True,
-    help="Proxy optimization mode. cache = delta-only compression at ~0 prefix-cache busts.",
+    default=None,
+    help="Proxy optimization mode. Omit to use runtime/settings defaults.",
 )
 @click.option(
     "--scope",
@@ -1088,6 +1145,39 @@ def install_apply(
     help="Tool target to configure when --providers manual is used.",
 )
 @click.option("--memory", is_flag=True, help="Enable persistent memory in the proxy runtime.")
+@click.option(
+    "--learn/--no-learn",
+    "learn_enabled",
+    default=None,
+    help=(
+        "Explicitly enable or disable traffic learning. "
+        "Project-scoped Codex turns currently skip learning to preserve project isolation."
+    ),
+)
+@click.option(
+    "--memory-storage",
+    "memory_storage_mode",
+    type=click.Choice(["project", "user", "global"], case_sensitive=False),
+    default="project",
+    show_default=True,
+    help="Persistent memory storage scope.",
+)
+@click.option(
+    "--min-evidence",
+    "traffic_learning_min_evidence",
+    type=click.IntRange(min=1),
+    default=None,
+    help=(
+        "Evidence count required before learning persists a pattern. "
+        "Omit to use runtime/settings defaults."
+    ),
+)
+@click.option(
+    "--memory-project-root",
+    type=click.Path(path_type=str),
+    default="",
+    help="Override the project root used by project memory storage.",
+)
 @click.option(
     "--telemetry",
     is_flag=True,
@@ -1120,11 +1210,15 @@ def deploy(
     backend: str,
     anyllm_provider: str | None,
     region: str | None,
-    proxy_mode: str,
+    proxy_mode: str | None,
     scope: str,
     provider_mode: str,
     targets: tuple[str, ...],
     memory: bool,
+    learn_enabled: bool | None,
+    memory_storage_mode: str,
+    traffic_learning_min_evidence: int | None,
+    memory_project_root: str,
     telemetry: bool,
     no_telemetry: bool,
     image: str,
@@ -1148,6 +1242,10 @@ def deploy(
         region=region,
         proxy_mode=proxy_mode,
         memory=memory,
+        learn_enabled=learn_enabled,
+        memory_storage_mode=memory_storage_mode,
+        traffic_learning_min_evidence=traffic_learning_min_evidence,
+        memory_project_root=memory_project_root,
         telemetry=telemetry,
         no_telemetry=no_telemetry,
         image=image,
@@ -1177,6 +1275,26 @@ def install_status(profile: str) -> None:
     click.echo(f"Runtime:    {manifest.runtime_kind}")
     click.echo(f"Supervisor: {manifest.supervisor_kind}")
     click.echo(f"Scope:      {manifest.scope}")
+    click.echo(f"Mode:       {getattr(manifest, 'proxy_mode', None) or 'runtime default'}")
+    click.echo(
+        f"Memory:     {'enabled' if getattr(manifest, 'memory_enabled', False) else 'disabled'}"
+    )
+    learn_enabled = getattr(manifest, "learn_enabled", None)
+    learning = (
+        "runtime default" if learn_enabled is None else ("enabled" if learn_enabled else "disabled")
+    )
+    click.echo(f"Learning:   {learning}")
+    click.echo(f"Storage:    {getattr(manifest, 'memory_storage_mode', 'project')}")
+    min_evidence = getattr(manifest, "base_env", {}).get("HEADROOM_MIN_EVIDENCE") or getattr(
+        manifest, "traffic_learning_min_evidence", None
+    )
+    evidence_label = (
+        "Min evidence (configured)" if manifest.runtime_kind == "docker" else "Min evidence"
+    )
+    click.echo(
+        f"{evidence_label}: {min_evidence if min_evidence is not None else 'runtime default'}"
+    )
+    click.echo(f"Project root: {getattr(manifest, 'memory_project_root', '') or 'runtime default'}")
     click.echo(f"Port:       {manifest.port}")
     click.echo(f"Status:     {status}")
     click.echo(f"Healthy:    {'yes' if healthy else 'no'}")
@@ -1215,6 +1333,7 @@ def install_start(profile: str) -> None:
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "start")
     if not probe_ready(manifest.health_url):
+        _validate_deployment_environment(manifest)
         _deactivate_deployment_mutations(manifest)
     _start_deployment(manifest)
     # ``not manifest.mutations`` alone skipped activation for every healthy,
@@ -1244,6 +1363,7 @@ def install_restart(profile: str) -> None:
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "restart")
+    _validate_deployment_environment(manifest)
     _deactivate_deployment_mutations(manifest)
     _stop_deployment(manifest)
     _start_deployment(manifest)
@@ -1302,6 +1422,7 @@ def install_agent_ensure(profile: str) -> None:
         if runtime_status(manifest) == "running" and probe_ready(manifest.health_url):
             click.echo(f"Deployment '{profile}' is already healthy.")
             return
+        _validate_deployment_environment(manifest)
         if runtime_status(manifest) == "running":
             # Runtime exists but isn't ready yet — give it a grace period
             # before deciding it's wedged and restarting.
