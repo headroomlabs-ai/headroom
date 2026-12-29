@@ -26,12 +26,15 @@ from headroom.proxy.budget_basis_policy import (
     COST_BASIS_MEASURED,
     DEFAULT_POLICY,
     ENV_VAR,
+    PRICE_BASIS_ESTIMATED,
+    PRICE_BASIS_MEASURED,
     resolve_estimated_basis_policy,
 )
 from headroom.proxy.modes import PROXY_MODE_CACHE
 from headroom.proxy.persistent_metrics import (
     MAX_TRACKED_MODELS,
     OTHER_MODEL,
+    OTHER_PASSTHROUGH_MODEL,
     bounded_model_key,
 )
 
@@ -62,6 +65,42 @@ def _get_litellm_module() -> Any | None:
 
 
 logger = logging.getLogger("headroom.proxy")
+
+# Unknown-model default pricing, USD per 1M tokens. Last resort ONLY: used
+# when LiteLLM can't price a model and the caller supplied no
+# provider-resolved pricing (#3732). This is the one generic fallback
+# selection every mode shares: it mirrors
+# ``GENERIC_FALLBACK_PRICING_PER_1M`` in ``proxy/savings_tracker.py``,
+# which history derives when no ledger booked the request, so the
+# ledger, the cost card, savings, and history all price an unknown
+# model from one pair (#3825). Mirrors
+# ``OpenAIProvider._UNKNOWN_OPENAI_DEFAULT["pricing"]``; every entry booked
+# at this price is stamped PRICE_BASIS_ESTIMATED, never as a real lookup.
+_UNKNOWN_MODEL_DEFAULT_PRICING_PER_1M = (3.00, 10.00)
+
+
+def _fallback_cost_usd(
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    pricing_per_1m: tuple[float, float],
+) -> float:
+    """Cost from per-1M (input, output) prices when LiteLLM can't price a model.
+
+    Mirrors the OpenAI cache convention the default pricing belongs to: cache
+    reads at a 50% discount, cache writes at list (an inferred write is
+    already zeroed by the caller via ``cache_write_tokens``). A guess, but a
+    recorded-and-labelled one (#3825) beats silently booking $0, which left
+    the budget unable to trip on unpriced models.
+    """
+    input_per_1m, output_per_1m = pricing_per_1m
+    read = max(0, cache_read_tokens)
+    write = max(0, cache_write_tokens)
+    uncached = max(0, input_tokens - read - write)
+    prompt_cost = ((uncached + write) + 0.5 * read) * input_per_1m / 1_000_000
+    return prompt_cost + max(0, output_tokens) * output_per_1m / 1_000_000
+
 
 # Pricing-lookup warnings are emitted on the per-request cost path, so an
 # unresolvable model (a custom / OpenAI-compatible name LiteLLM can't price,
@@ -119,11 +158,21 @@ class CostEntry(NamedTuple):
     when it didn't and Headroom's own ``tokens_sent`` stood in for the input
     count. Budget enforcement is a hard control, so the two must stay separable
     in the ledger rather than collapsing into an undifferentiated dollar figure.
+
+    ``price_basis`` is the independent second dimension (#3732): whether the
+    *price* the cost was computed at came from a real lookup
+    (:data:`~headroom.proxy.budget_basis_policy.PRICE_BASIS_MEASURED`) or from
+    the unknown-model default guess
+    (:data:`~headroom.proxy.budget_basis_policy.PRICE_BASIS_ESTIMATED`). A
+    record may carry provider-reported usage priced at a guessed default; the
+    two provenances are reported separately and a record is non-authoritative
+    for budget purposes when either one is estimated.
     """
 
     timestamp: datetime
     cost_usd: float
     basis: str
+    price_basis: str = PRICE_BASIS_MEASURED
 
 
 # Provider-specific cache discount multipliers (what fraction of input price).
@@ -288,6 +337,12 @@ def build_prefix_cache_stats(
         # hardcoded per provider and can't express a model's or context tier's
         # actual published cache rates.
         cache_prices = None
+        # Whether the selected model's price is a fixed (operator/provider-
+        # resolved) rate. Captured WITH the price below: the loop variable
+        # ``model_name`` keeps moving after the winner is chosen, so checking
+        # it after the loop tested whichever model happened to be iterated
+        # last, not the highest-volume one (#3825 re-review).
+        selected_is_fixed = False
         if cost_tracker:
             best_tokens = -1
             for model_name, tokens_sent in cost_tracker._tokens_sent_by_model.items():
@@ -302,8 +357,16 @@ def build_prefix_cache_stats(
                 )
                 if is_match and tokens_sent > best_tokens:
                     price_per_1m = cost_tracker._get_list_price(model_name)
-                    if price_per_1m:
+                    # An explicit $0 selection is a price, not an absence:
+                    # a truthiness check here discarded the highest-volume
+                    # model whenever its configured list price was zero and
+                    # priced its cache reads at the next model's rate
+                    # (#3825 re-review).
+                    if price_per_1m is not None:
                         input_price_per_token = price_per_1m / 1_000_000
+                        selected_is_fixed = model_name in getattr(
+                            cost_tracker, "_fixed_pricing_by_model", {}
+                        )
                         try:
                             from headroom.pricing.counterfactual import resolve_rates
 
@@ -318,7 +381,18 @@ def build_prefix_cache_stats(
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
         pricing_source = "provider_default"
-        if cache_prices and input_price_per_token:
+        if input_price_per_token is not None and selected_is_fixed:
+            # The selected price is a fixed (operator/provider-resolved) rate,
+            # not the catalog's, so the ratios must come from the same source:
+            # booking prices a fixed rate's cache reads at 50% and writes at
+            # list (``_get_cache_prices``). Pairing the fixed rate with the
+            # catalog's native ratios instead (GPT-5's 90% read discount)
+            # overstated the dollars saved against what the ledger booked
+            # (#3825 re-review).
+            read_mult = 0.5
+            write_mult = 1.0
+            pricing_source = "provider_resolved"
+        elif cache_prices and input_price_per_token:
             _cr_price = cache_prices.read
             _cw5_price = cache_prices.write_5m
             _cw1h_price = cache_prices.write_1h
@@ -354,8 +428,9 @@ def build_prefix_cache_stats(
         savings_usd = 0.0
         write_premium_usd = 0.0
 
-        if input_price_per_token:
-            # Savings from reads: tokens * price * (1.0 - read_multiplier)
+        if input_price_per_token is not None:
+            # Savings from reads: tokens * price * (1.0 - read_multiplier).
+            # A selected $0 price lands here too and books exactly $0.
             savings_usd = read_tokens * input_price_per_token * (1.0 - read_mult)
             # Write premium is reported separately and subtracted from net savings.
             if write_mult > 1.0:
@@ -948,31 +1023,51 @@ class CostTracker:
         self._budget_measured_usd = 0.0
         self._budget_estimated_usd = 0.0
         self._budget_estimated_records = 0
+        # Price provenance is the second, independent ledger dimension (#3732):
+        # spend booked at a guessed (unknown-model default) price. Tracked
+        # apart from the usage-estimated bucket above so ``estimated_pct``
+        # keeps its "input count was estimated" meaning.
+        self._budget_price_estimated_usd = 0.0
+        self._budget_price_estimated_records = 0
+        # Union of the two for the enforcement policy: a record is
+        # non-authoritative when EITHER its input count OR its price was
+        # estimated. Tracked as its own aggregate (rather than summing the two
+        # buckets) so a record estimated on both dimensions counts once.
+        self._budget_non_authoritative_usd = 0.0
+        # The ``block`` policy's predicate is this COUNT, not the float above:
+        # repeated add/subtract of the same charges can leave a positive
+        # floating-point residue (~1e-19) after every record has expired,
+        # which kept the budget blocked on an empty ledger (#3825 re-review).
+        self._budget_non_authoritative_records = 0
+        # Authoritative spend maintained directly (the complement of
+        # non-authoritative, updated on the same insert/evict paths) so the
+        # ``ignore`` policy never derives it as total-minus-non-authoritative:
+        # that subtraction rounds authoritative spend DOWN at the exact limit
+        # and reopens an exhausted budget (#3825 re-review).
+        self._budget_authoritative_usd = 0.0
 
         # Token savings per model (exact, no dollar estimation)
         self._tokens_saved_by_model: dict[str, int] = {}
-        # Cache-aware counterfactual buckets for compressed-away message tokens,
-        # the same treatment the deferred tool schemas get below. Floats: shares
-        # of a request's removed tokens, not whole tokens. Keyed by
-        # ``(model, long_context)`` so a >200k-context turn is priced at the tier
-        # the provider actually billed it at rather than the base rate.
-        # Write shares are kept APART BY TTL: a 1h write bills at 2.00x the base
-        # input rate against a 5m write's 1.25x, so one combined bucket charged
-        # every 1h write the 5m rate. The proxy already counted the 5m/1h split
-        # and displayed it; it simply never priced it.
-        self._saved_write_5m_by_tier: dict[tuple[str, bool], float] = {}
-        # Compression replayed from an earlier turn that this request read
-        # from cache (see ``replayed_saved`` on ``record_tokens``).
-        self._saved_read_by_tier: dict[tuple[str, bool], float] = {}
-        self._saved_write_1h_by_tier: dict[tuple[str, bool], float] = {}
-        self._saved_list_by_tier: dict[tuple[str, bool], float] = {}
-        # Forwarded tokens of requests that compression kept under the model's
-        # long-context threshold (their uncompressed prompt would have crossed
-        # it), as [read, write 5m, write 1h, uncached, output]. The provider
-        # re-prices the whole request above the threshold, so these tokens
-        # avoided the long card's premium; stats() prices that premium into
-        # the cache-aware savings.
-        self._tier_crossing_by_model: dict[str, list[float]] = {}
+        self._fixed_pricing_by_model: dict[str, tuple[float, float]] = {}
+        self._input_spend_by_model: dict[str, float] = {}
+        self._output_spend_by_model: dict[str, float] = {}
+        # Compression savings dollars booked AT RECORD TIME, per request, at
+        # that request's selected rates -- the same treatment spend capture
+        # below and the folded path already use. Pricing accumulated saved
+        # tokens at stats() read time repriced every earlier request
+        # whenever a later request overwrote the model's stored fixed price
+        # (#3825: two requests at $100/M then $10/M reported $2 of savings
+        # instead of $11; reversed, $20). Two bases, mirroring the figures
+        # stats() reports: flat list price, and cache-aware (the removed
+        # tokens priced at the cache buckets they would have billed in, at
+        # the savings context tier).
+        self._savings_usd_by_model: dict[str, float] = {}
+        self._cache_aware_savings_usd_by_model: dict[str, float] = {}
+        # The long card's premium that tier-crossing requests' forwarded
+        # tokens avoided, booked per request at that request's selected
+        # rates for the same reason: a later override must not reprice (or
+        # erase) an earlier request's premium.
+        self._tier_crossing_premium_usd = 0.0
         # Tool-schema deferral per model, DISJOINT from _tokens_saved_by_model
         # (deferred schemas are never in the message counts). Tracked separately
         # so the compression-only figure stays available; `stats()` reports both
@@ -1021,12 +1116,18 @@ class CostTracker:
         self._budget_measured_usd = 0.0
         self._budget_estimated_usd = 0.0
         self._budget_estimated_records = 0
+        self._budget_price_estimated_usd = 0.0
+        self._budget_price_estimated_records = 0
+        self._budget_non_authoritative_usd = 0.0
+        self._budget_non_authoritative_records = 0
+        self._budget_authoritative_usd = 0.0
         self._tokens_saved_by_model.clear()
-        self._saved_write_5m_by_tier.clear()
-        self._saved_read_by_tier.clear()
-        self._saved_write_1h_by_tier.clear()
-        self._saved_list_by_tier.clear()
-        self._tier_crossing_by_model.clear()
+        self._fixed_pricing_by_model.clear()
+        self._input_spend_by_model.clear()
+        self._output_spend_by_model.clear()
+        self._savings_usd_by_model.clear()
+        self._cache_aware_savings_usd_by_model.clear()
+        self._tier_crossing_premium_usd = 0.0
         self._tool_saved_by_model.clear()
         self._tool_savings_usd_by_model.clear()
         self._tool_savings_basis = None
@@ -1092,7 +1193,12 @@ class CostTracker:
             )
 
             total_cost = input_cost + output_cost
-            return float(total_cost) if total_cost > 0 else None
+            # A found-but-zero price is a price, not a missing one: a model
+            # LiteLLM prices at $0 is genuinely free, and returning None
+            # here would let the record path invent fallback charges for it
+            # (#3825). Only a negative total -- which cost_per_token cannot
+            # produce for a well-formed call -- still reads as unpriced.
+            return float(total_cost) if total_cost >= 0 else None
 
         except Exception as e:
             _warn_pricing_once("estimate", "Failed to get pricing", model, e)
@@ -1131,10 +1237,13 @@ class CostTracker:
         cache_inferred: bool = False,
         tool_schema_saved: int = 0,
         provider_reported: bool = False,
+        price_basis: str = PRICE_BASIS_MEASURED,
+        pricing: tuple[float, float] | None = None,
+        pricing_override: bool = False,
         provider: str | None = None,
         replayed_saved: int = 0,
         local_tokens: int = 0,
-    ):
+    ) -> tuple[float | None, float | None, float | None]:
         """Record token counts per model and accumulate request cost for budget enforcement.
 
         Args:
@@ -1161,6 +1270,25 @@ class CostTracker:
                 counted both.
             provider_reported: True when ``tokens_sent`` is the provider's own
                 billed input (uncached + cache read + cache write).
+            price_basis: Provenance of the price the cost was computed at
+                (:data:`~headroom.proxy.budget_basis_policy.PRICE_BASIS_MEASURED`
+                or ``PRICE_BASIS_ESTIMATED``). Independent of the usage basis:
+                a record may carry provider-reported usage priced at the
+                unknown-model default guess (#3732). An unrecognized value
+                degrades to measured rather than silently changing enforcement.
+            pricing: Provider-resolved per-1M (input, output) USD for this
+                model, from the provider's own per-lookup resolution (explicit
+                config -> LiteLLM -> built-in table -> unknown default,
+                #3732). Used when ``estimate_cost`` (LiteLLM) can't price
+                the model, so the request books a labelled fallback entry
+                instead of silently recording $0. When None, the generic
+                unknown-model default ($3.00/$10 per 1M) stands in and the
+                entry is stamped PRICE_BASIS_ESTIMATED.
+            pricing_override: Treat supplied rates as the operator-selected fixed price,
+                ahead of LiteLLM. Uses the provider's 50% cache-read convention;
+                catalog pricing otherwise retains native cache/context tiers.
+                The selected price also values this request's tool-schema
+                savings, so spend and savings share one price basis.
             provider: The request's wire provider. It places a model the name
                 does not identify in its cache-pricing family, as for the
                 savings tracker.
@@ -1173,6 +1301,17 @@ class CostTracker:
                 when ``provider_reported``. It takes part in choosing the
                 long-context tier the savings are valued at, exactly as the
                 savings tracker uses it, and never in what was spent.
+
+        Returns:
+            ``(input_usd, cache_read_usd, output_usd)`` — the dollars this
+            request just booked at its selected price, so the outcome funnel
+            can carry the same figures into the savings history instead of
+            letting history reprice the request from its own estimator
+            (#3825: an operator-priced fully-cached request booked $0.50 in
+            the ledger while daily history reported the $1.50 fallback).
+            A component is None when no selected price booked it (e.g.
+            passthrough traffic); callers fall back to their estimator for
+            that component only.
         """
         # Post-guard invariant (all providers): Headroom never forwards a request
         # larger than the original (handlers revert any inflation before sending),
@@ -1215,23 +1354,31 @@ class CostTracker:
         savings_long_context = max(billed_forwarded, local_tokens) > threshold
         # Compression that kept the BILLED prompt under the threshold: the
         # removed tokens would have billed at the long card, and so would
-        # everything forwarded (see `_tier_crossing_by_model`). Decided on the
-        # billed count, because the provider's tier is what the premium is
-        # avoided against; a local count over the cutoff must not rule it out.
+        # everything forwarded. Decided on the billed count, because the
+        # provider's tier is what the premium is avoided against; a local
+        # count over the cutoff must not rule it out. The forwarded tokens
+        # are captured here and priced into the avoided premium once this
+        # request's selected rates are known (see the savings booking below).
         crossed = not long_context and billed_forwarded + tokens_saved > threshold
+        crossing_tokens = [0.0] * 5
         if crossed:
             w1h = min(write_1h_eff, write_eff)
-            row = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)
             if billed_prompt > 0:
-                row[0] += max(0, cache_read_tokens)
-                row[1] += write_eff - w1h
-                row[2] += w1h
-                row[3] += max(0, uncached_tokens)
+                crossing_tokens[0] += max(0, cache_read_tokens)
+                crossing_tokens[1] += write_eff - w1h
+                crossing_tokens[2] += w1h
+                crossing_tokens[3] += max(0, uncached_tokens)
             else:
-                row[3] += max(0, tokens_sent)
-            row[4] += max(0, output_tokens)
+                crossing_tokens[3] += max(0, tokens_sent)
+            crossing_tokens[4] += max(0, output_tokens)
         replayed_saved = min(max(0, replayed_saved), max(0, tokens_saved))
         fresh_saved = tokens_saved - replayed_saved
+        # Cache-bucket shares of this request's removed tokens, priced into
+        # dollars below once the selected rates are resolved. Write shares
+        # are kept APART BY TTL: a 1h write bills at 2.00x the base input
+        # rate against a 5m write's 1.25x, so one combined bucket would
+        # charge every 1h write the 5m rate.
+        fresh_w5m = fresh_w1h = fresh_list = 0.0
         if fresh_saved > 0:
             # Message compression works the LIVE ZONE only: handlers freeze the
             # cached prefix (system + prior turns) byte-for-byte for prefix-cache
@@ -1244,7 +1391,7 @@ class CostTracker:
             # live-zone mix (write + uncached) instead; tool-schema deferral
             # below keeps the full-request mix, because deferred schemas do sit
             # in the cached prefix.
-            _read, c_w5m, c_w1h, c_list = _bucket_by_cache_mix(
+            _read, fresh_w5m, fresh_w1h, fresh_list = _bucket_by_cache_mix(
                 fresh_saved,
                 cache_read_tokens=0,
                 cache_write_tokens=write_eff,
@@ -1253,12 +1400,9 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="live_zone",
             )
-            wkey = (key, savings_long_context or crossed)
-            self._saved_write_5m_by_tier[wkey] = self._saved_write_5m_by_tier.get(wkey, 0.0) + c_w5m
-            self._saved_write_1h_by_tier[wkey] = self._saved_write_1h_by_tier.get(wkey, 0.0) + c_w1h
-            self._saved_list_by_tier[wkey] = self._saved_list_by_tier.get(wkey, 0.0) + c_list
+        replayed_read = replayed_w5m = replayed_w1h = replayed_list = 0.0
         if replayed_saved > 0 and billed_prompt > 0:
-            r_read, r_w5m, r_w1h, r_list = _bucket_by_cache_mix(
+            replayed_read, replayed_w5m, replayed_w1h, replayed_list = _bucket_by_cache_mix(
                 replayed_saved,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=write_eff,
@@ -1267,47 +1411,10 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="history",
             )
-            rkey = (key, savings_long_context or crossed)
-            for bucket, part in (
-                (self._saved_read_by_tier, r_read),
-                (self._saved_write_5m_by_tier, r_w5m),
-                (self._saved_write_1h_by_tier, r_w1h),
-                (self._saved_list_by_tier, r_list),
-            ):
-                bucket[rkey] = bucket.get(rkey, 0.0) + part
-        if tool_schema_saved > 0:
-            # Deferred schemas sit in the cached PREFIX, ahead of every cache
-            # breakpoint, so on a warm turn they are entirely a cache read.
-            # Priced here, per request, by the same call and inputs (provider,
-            # cache mix, fallback rate, billed tier) the savings tracker and the
-            # ledger use, so the session summary cannot disagree with either.
-            from headroom.pricing.counterfactual import (
-                CacheMix,
-                price_deferred_tool_savings,
-                weakest_basis,
-            )
-            from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
-
-            priced = price_deferred_tool_savings(
-                tool_schema_saved,
-                model=model,
-                mix=CacheMix.from_usage(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    cache_write_5m_tokens=cache_write_5m_tokens,
-                    cache_write_1h_tokens=cache_write_1h_tokens,
-                    uncached_input_tokens=uncached_tokens,
-                    cache_inferred=cache_inferred,
-                ),
-                provider=provider,
-                fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
-            )
-            self._tool_savings_usd_by_model[key] = (
-                self._tool_savings_usd_by_model.get(key, 0.0) + priced.usd
-            )
-            self._tool_savings_basis = weakest_basis(self._tool_savings_basis, priced.basis)
-            if priced.usd > 0 and self._get_cache_prices(model) is None:
-                self._savings_outran_spend = True
+        # Tool-schema savings are priced below, once this request's
+        # selected price is resolved: pricing them here valued an
+        # override-priced request's removed schemas at catalog rates
+        # while its spend booked at the override (#3825 re-review).
         self._tokens_sent_by_model[key] = self._tokens_sent_by_model.get(key, 0) + tokens_sent
         if provider_reported:
             self._provider_tokens_sent_by_model[key] = (
@@ -1330,22 +1437,15 @@ class CostTracker:
             self._api_cache_write_1h_by_model.get(key, 0) + write_1h_eff
         )
         self._api_uncached_by_model[key] = self._api_uncached_by_model.get(key, 0) + uncached_tokens
-        if key == OTHER_MODEL and model != OTHER_MODEL:
-            self._book_folded_usd(
-                model,
-                long_context=long_context,
-                savings_long_context=savings_long_context or crossed,
-                tokens_saved=fresh_saved,
-                replayed_saved=replayed_saved,
-                tokens_sent=tokens_sent,
-                cache_read=cache_read_tokens,
-                write=write_eff,
-                write_5m=write_5m_eff,
-                write_1h=write_1h_eff,
-                uncached=uncached_tokens,
-                output=output_tokens,
-            )
-
+        # Resolve the selected price BEFORE folded accounting, so the ledger
+        # entry and a folded ``other`` label book the same dollars once.
+        # Previously the folded path ran first and re-resolved the catalog,
+        # so an override-priced request booked $20.20 in the ledger but
+        # $0.51 on the card, and an unknown model's cache reads booked $1.50
+        # in the ledger but $0.00 in totals() (#3825). The single folded
+        # call therefore lives below, after the selected price is resolved,
+        # and carries main's fresh/replayed split with it.
+        #
         # Populate _costs so check_budget() has real data to enforce against.
         # When the call site had no API usage breakdown (all cache/uncached
         # fields are 0), fall back to tokens_sent so input cost isn't
@@ -1380,18 +1480,295 @@ class CostTracker:
             input_tokens = tokens_sent
             basis = COST_BASIS_ESTIMATED
             _warn_estimated_basis_once(key)
-        cost = self.estimate_cost(
-            model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=effective_cache_write,
-        )
+        cost: float | None
+        fixed_pricing: tuple[float, float] | None = None
+        catalog_prices: tuple[float, float, float, float] | None = None
+        if pricing_override and pricing is not None:
+            # Operator-selected fixed rates beat a successful catalog lookup.
+            # Use the provider's existing 50% cache-read convention for overrides;
+            # ordinary catalog pricing retains native cache and context tiers.
+            cost = _fallback_cost_usd(
+                input_tokens, output_tokens, cache_read_tokens, effective_cache_write, pricing
+            )
+            fixed_pricing = pricing
+        else:
+            cost = self.estimate_cost(
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=effective_cache_write,
+            )
+        entry_price_basis = price_basis
+        if cost is None and not model.startswith("passthrough:"):
+            # LiteLLM can't price this model (unknown to the catalog, or
+            # LiteLLM absent). Book the provider's per-lookup fallback price
+            # instead of recording nothing: an unpriced model previously
+            # contributed $0 to the ledger and the budget could never trip on
+            # it (#3825 review). ``passthrough:`` models genuinely have no
+            # price and keep the old no-entry behaviour.
+            #
+            # The fallback fires only for a model no price source knows.
+            # When the caller supplied no pricing but the catalog DOES price
+            # the model (``_get_cache_prices`` resolves it even though
+            # ``litellm.cost_per_token`` could not -- a valid $0 row, or a
+            # cache-only catalog entry), booking the fallback would invent
+            # charges for valid pricing (#3825): a free catalog model keeps
+            # booking $0, and a cache-sliced model keeps its catalog rates.
+            catalog_prices = (
+                None
+                if pricing is not None
+                else self._get_cache_prices(model, long_context=long_context, include_fixed=False)
+            )
+            if catalog_prices is None:
+                fallback = pricing if pricing is not None else _UNKNOWN_MODEL_DEFAULT_PRICING_PER_1M
+                fixed_pricing = fallback
+                if pricing is None:
+                    # Generic path: LiteLLM already failed, so this is the
+                    # unknown-model default guess, not a lookup.
+                    entry_price_basis = PRICE_BASIS_ESTIMATED
+                computed = _fallback_cost_usd(
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    effective_cache_write,
+                    fallback,
+                )
+                cost = computed if computed > 0 else None
         if cost is not None:
-            entry = CostEntry(datetime.now(), cost, basis)
+            entry = CostEntry(
+                datetime.now(),
+                cost,
+                basis,
+                entry_price_basis
+                if entry_price_basis == PRICE_BASIS_ESTIMATED
+                else PRICE_BASIS_MEASURED,
+            )
             self._costs.append(entry)
             self._record_budget_cost(entry)
             self._prune_old_costs()
+
+        if tool_schema_saved > 0:
+            # Deferred schemas sit in the cached PREFIX, ahead of every cache
+            # breakpoint, so on a warm turn they are entirely a cache read.
+            # Priced per request by the same call and inputs (provider,
+            # cache mix, fallback rate, billed tier) the savings tracker and
+            # the ledger use, so the session summary cannot disagree with
+            # either — and, when this request selected a fixed price, at
+            # that price's bucket rates (the same 50% cache-read
+            # convention spend just used), so the summary never adds
+            # catalog-priced savings to override-priced spend (#3825
+            # re-review). Catalog-priced requests keep the catalog
+            # counterfactual.
+            from headroom.pricing.counterfactual import (
+                CacheMix,
+                fixed_price_rates,
+                price_deferred_tool_savings,
+                weakest_basis,
+            )
+            from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
+
+            # A guessed price (unknown-model default, stamped estimated)
+            # is not a selection: its savings keep the labelled fallback
+            # counterfactual the savings tracker and ledger share, rather
+            # than pricing at the guess as if it were exact.
+            selected_fixed = (
+                fixed_pricing
+                if fixed_pricing is not None and entry_price_basis != PRICE_BASIS_ESTIMATED
+                else None
+            )
+            priced = price_deferred_tool_savings(
+                tool_schema_saved,
+                model=model,
+                mix=CacheMix.from_usage(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    cache_write_5m_tokens=cache_write_5m_tokens,
+                    cache_write_1h_tokens=cache_write_1h_tokens,
+                    uncached_input_tokens=uncached_tokens,
+                    cache_inferred=cache_inferred,
+                ),
+                provider=provider,
+                fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+                fixed_rates=(
+                    fixed_price_rates(selected_fixed[0]) if selected_fixed is not None else None
+                ),
+            )
+            self._tool_savings_usd_by_model[key] = (
+                self._tool_savings_usd_by_model.get(key, 0.0) + priced.usd
+            )
+            self._tool_savings_basis = weakest_basis(self._tool_savings_basis, priced.basis)
+
+        # Spend completeness for the savings rate is decided from THIS
+        # request's selected pricing provenance (#3825): operator-fixed and
+        # catalog pricing (including a free or cache-only catalog row, where
+        # ``cost`` stays None) are authoritative, while the unknown-model
+        # guess and genuinely unpriced traffic are not. Estimated spend
+        # joining a session that has priced tool savings keeps the rate
+        # unavailable, in either request order -- a guessed price stored
+        # for an earlier request is not catalog coverage for this one.
+        spend_is_estimated = entry_price_basis == PRICE_BASIS_ESTIMATED or (
+            cost is None and catalog_prices is None
+        )
+        if spend_is_estimated and self._tool_savings_usd_by_model.get(key, 0.0) > 0:
+            self._savings_outran_spend = True
+
+        booked_usd: tuple[float | None, float | None, float | None] = (None, None, None)
+        if key == OTHER_MODEL and model != OTHER_MODEL:
+            booked_usd = self._book_folded_usd(
+                model,
+                long_context=long_context,
+                savings_long_context=savings_long_context or crossed,
+                tokens_saved=fresh_saved,
+                replayed_saved=replayed_saved,
+                tokens_sent=tokens_sent,
+                cache_read=cache_read_tokens,
+                write=write_eff,
+                write_5m=write_5m_eff,
+                write_1h=write_1h_eff,
+                uncached=uncached_tokens,
+                output=output_tokens,
+                selected_pricing=fixed_pricing,
+            )
+
+        # The selected price and ledger entry are resolved above, before
+        # folded accounting, so a folded label books the same dollars the
+        # ledger just booked instead of re-resolving the catalog (#3825).
+
+        # Capture spend at request time so catalog/override changes cannot
+        # reprice historical traffic. Keyed by the BOUNDED label (``key``),
+        # never the raw client-supplied name, so these maps stay within the
+        # same 201-entry cap as every other per-model map (#3825: 250
+        # supplied names created 250 entries). A request whose label folded
+        # into ``other`` is skipped here: its dollars are priced once by
+        # ``_book_folded_usd`` above, and capturing them again would
+        # double-count them. A request literally NAMED ``other`` is not
+        # folded -- it is a selected request, and its spend is captured here
+        # (#3825 re-review): the folded path above never ran for it, so
+        # skipping it left its dollars in the ledger but $0.00 in totals().
+        # Its price is resolved from the already-selected ``fixed_pricing``
+        # directly and is NOT stored in ``_fixed_pricing_by_model``: that map
+        # is consulted for folded models too, and an ``other`` entry there
+        # would misprice folded traffic -- and double-count folded savings
+        # in stats() -- at this request's rate.
+        if (key != OTHER_MODEL and key != OTHER_PASSTHROUGH_MODEL) or model == OTHER_MODEL:
+            if key != OTHER_MODEL:
+                if fixed_pricing is not None:
+                    self._fixed_pricing_by_model[key] = fixed_pricing
+                else:
+                    self._fixed_pricing_by_model.pop(key, None)
+            if model == OTHER_MODEL and fixed_pricing is not None:
+                input_price = fixed_pricing[0] / 1_000_000
+                rates: tuple[float, float, float, float] | None = (
+                    0.5 * input_price,
+                    input_price,
+                    input_price,
+                    input_price,
+                )
+            else:
+                rates = self._get_cache_prices(model, long_context=long_context)
+            booked_input_usd: float | None = None
+            booked_read_usd: float | None = None
+            booked_output_usd: float | None = None
+            if rates is not None:
+                read_price, write_5m_price, write_1h_price, input_price = rates
+                if cache_read_tokens or write_eff or uncached_tokens:
+                    billed_write_1h = min(write_1h_eff, write_eff)
+                    billed_write_5m = write_eff - billed_write_1h
+                    booked_read_usd = max(0, cache_read_tokens) * read_price
+                    input_spend = (
+                        booked_read_usd
+                        + billed_write_5m * write_5m_price
+                        + billed_write_1h * write_1h_price
+                        + max(0, uncached_tokens) * input_price
+                    )
+                else:
+                    booked_read_usd = 0.0
+                    input_spend = max(0, tokens_sent) * input_price
+                booked_input_usd = input_spend
+                self._input_spend_by_model[key] = (
+                    self._input_spend_by_model.get(key, 0.0) + input_spend
+                )
+            if model == OTHER_MODEL and fixed_pricing is not None:
+                output_price: float | None = fixed_pricing[1] / 1_000_000
+            else:
+                output_price = self._get_output_price(model, long_context=long_context)
+            if output_price is not None:
+                booked_output_usd = max(0, output_tokens) * output_price
+                self._output_spend_by_model[key] = (
+                    self._output_spend_by_model.get(key, 0.0) + booked_output_usd
+                )
+
+            # Book this request's compression savings dollars NOW, at its
+            # selected rates -- the mirror of the spend capture above and of
+            # ``_book_folded_usd`` for folded labels. stats() used to price
+            # the accumulated saved tokens at read time through
+            # ``_get_cache_prices``, which consults ``_fixed_pricing_by_model``
+            # -- the map each request overwrites -- so a later request's rate
+            # repriced every earlier request's savings (#3825: rates 100 then
+            # 10 reported $2 of savings instead of $11; reversed, $20). The
+            # literal name ``other`` books here too, at its selected rate,
+            # without that rate entering the shared overflow label's map
+            # entry: it previously resolved no stored rate at read time and
+            # reported $0 of savings on $10 of spend. ``passthrough:`` models
+            # stay unbooked, matching stats()'s exclusion of them.
+            if not model.startswith("passthrough:"):
+                flat_prices: tuple[float, float, float, float] | None
+                cache_aware_prices: tuple[float, float, float, float] | None
+                if fixed_pricing is not None:
+                    selected_input_price = fixed_pricing[0] / 1_000_000
+                    flat_prices = (
+                        0.5 * selected_input_price,
+                        selected_input_price,
+                        selected_input_price,
+                        selected_input_price,
+                    )
+                    cache_aware_prices = flat_prices
+                else:
+                    flat_prices = self._get_cache_prices(model)
+                    cache_aware_prices = self._get_cache_prices(
+                        model,
+                        long_context=savings_long_context or crossed,
+                        for_billing=False,
+                    )
+                if flat_prices is not None:
+                    self._savings_usd_by_model[key] = (
+                        self._savings_usd_by_model.get(key, 0.0)
+                        + (fresh_saved + replayed_saved) * flat_prices[3]
+                    )
+                if cache_aware_prices is not None:
+                    self._cache_aware_savings_usd_by_model[key] = (
+                        self._cache_aware_savings_usd_by_model.get(key, 0.0)
+                        + fresh_w5m * cache_aware_prices[1]
+                        + fresh_w1h * cache_aware_prices[2]
+                        + fresh_list * cache_aware_prices[3]
+                        + replayed_read * cache_aware_prices[0]
+                        + replayed_w5m * cache_aware_prices[1]
+                        + replayed_w1h * cache_aware_prices[2]
+                        + replayed_list * cache_aware_prices[3]
+                    )
+                if crossed and fixed_pricing is None:
+                    # The long card's premium the forwarded tokens avoided.
+                    # A fixed selected price has no long tier (the convention
+                    # rates are tier-invariant), so its premium is zero by
+                    # construction; catalog premiums book at this request's
+                    # catalog rates so a later override cannot erase them.
+                    long_prices = self._get_cache_prices(model, long_context=True)
+                    base_prices = self._get_cache_prices(model)
+                    if long_prices is not None and base_prices is not None:
+                        premium = sum(
+                            tokens * max(0.0, hi - lo)
+                            for tokens, hi, lo in zip(
+                                crossing_tokens[:4], long_prices, base_prices, strict=True
+                            )
+                        )
+                        long_out = self._get_output_price(model, long_context=True)
+                        base_out = self._get_output_price(model)
+                        if long_out is not None and base_out is not None:
+                            premium += crossing_tokens[4] * max(0.0, long_out - base_out)
+                        self._tier_crossing_premium_usd += premium
+            booked_usd = (booked_input_usd, booked_read_usd, booked_output_usd)
+        return booked_usd
 
     def _period_cutoff(self, now: datetime | None = None) -> datetime:
         """Start of the current budget period."""
@@ -1410,6 +1787,25 @@ class CostTracker:
             self._budget_estimated_records -= 1
         else:
             self._budget_measured_usd -= entry.cost_usd
+        if entry.price_basis == PRICE_BASIS_ESTIMATED:
+            self._budget_price_estimated_usd -= entry.cost_usd
+            self._budget_price_estimated_records -= 1
+        if self._is_non_authoritative(entry):
+            self._budget_non_authoritative_usd -= entry.cost_usd
+            if entry.cost_usd > 0:
+                self._budget_non_authoritative_records -= 1
+        else:
+            self._budget_authoritative_usd -= entry.cost_usd
+
+    @staticmethod
+    def _is_non_authoritative(entry: CostEntry) -> bool:
+        """True when the record is a guess on either provenance dimension.
+
+        Usage-estimated (no provider breakdown) OR price-estimated
+        (unknown-model default price, #3732): both make a budget decision
+        against the record non-authoritative under the estimated-basis policy.
+        """
+        return entry.basis == COST_BASIS_ESTIMATED or entry.price_basis == PRICE_BASIS_ESTIMATED
 
     def _refresh_budget_window(self, now: datetime | None = None) -> None:
         """Evict expired current-period entries, each exactly once."""
@@ -1417,11 +1813,33 @@ class CostTracker:
         while self._budget_costs and self._budget_costs[0].timestamp < cutoff:
             self._subtract_budget_cost(self._budget_costs.popleft())
 
+        if not self._budget_costs:
+            # The window is empty, so every aggregate is zero BY CONSTRUCTION.
+            # Zero them outright instead of only clamping negative residue:
+            # repeated add/subtract of the same charges can also leave a tiny
+            # POSITIVE residue (~1e-19), which the ``block`` policy read as
+            # live guessed spend and kept refusing traffic on an empty ledger
+            # (#3825 re-review).
+            self._budget_measured_usd = 0.0
+            self._budget_estimated_usd = 0.0
+            self._budget_estimated_records = 0
+            self._budget_price_estimated_usd = 0.0
+            self._budget_price_estimated_records = 0
+            self._budget_non_authoritative_usd = 0.0
+            self._budget_non_authoritative_records = 0
+            self._budget_authoritative_usd = 0.0
+            return
+
         # Repeated floating-point additions/subtractions can leave a tiny
         # negative residue after a complete window rollover.
         self._budget_measured_usd = max(0.0, self._budget_measured_usd)
         self._budget_estimated_usd = max(0.0, self._budget_estimated_usd)
         self._budget_estimated_records = max(0, self._budget_estimated_records)
+        self._budget_price_estimated_usd = max(0.0, self._budget_price_estimated_usd)
+        self._budget_price_estimated_records = max(0, self._budget_price_estimated_records)
+        self._budget_non_authoritative_usd = max(0.0, self._budget_non_authoritative_usd)
+        self._budget_non_authoritative_records = max(0, self._budget_non_authoritative_records)
+        self._budget_authoritative_usd = max(0.0, self._budget_authoritative_usd)
 
     def _record_budget_cost(self, entry: CostEntry) -> None:
         """Add one entry to the current-period aggregate in amortized O(1)."""
@@ -1432,6 +1850,15 @@ class CostTracker:
             self._budget_estimated_records += 1
         else:
             self._budget_measured_usd += entry.cost_usd
+        if entry.price_basis == PRICE_BASIS_ESTIMATED:
+            self._budget_price_estimated_usd += entry.cost_usd
+            self._budget_price_estimated_records += 1
+        if self._is_non_authoritative(entry):
+            self._budget_non_authoritative_usd += entry.cost_usd
+            if entry.cost_usd > 0:
+                self._budget_non_authoritative_records += 1
+        else:
+            self._budget_authoritative_usd += entry.cost_usd
 
     def get_period_cost(self, basis: str | None = None) -> float:
         """Get cost for current budget period.
@@ -1456,12 +1883,23 @@ class CostTracker:
         own estimate because the provider returned no usage breakdown. Keeping
         it separable is the point: a budget refusal driven by a guess should be
         distinguishable from one driven by provider-reported usage (#2713).
+
+        ``price_estimated_usd`` is the independent second dimension (#3732):
+        spend computed at a guessed (unknown-model default) price. It is
+        reported apart so ``estimated_pct`` keeps its "input count was
+        estimated" meaning; ``non_authoritative_usd`` is the union the
+        enforcement policy acts on.
         """
         self._refresh_budget_window()
         measured_usd = self._budget_measured_usd
         estimated_usd = self._budget_estimated_usd
         records = len(self._budget_costs)
         estimated_records = self._budget_estimated_records
+        price_estimated_usd = self._budget_price_estimated_usd
+        price_estimated_records = self._budget_price_estimated_records
+        non_authoritative_usd = self._budget_non_authoritative_usd
+        non_authoritative_records = self._budget_non_authoritative_records
+        authoritative_usd = self._budget_authoritative_usd
 
         total_usd = measured_usd + estimated_usd
         return {
@@ -1473,27 +1911,46 @@ class CostTracker:
             "estimated_pct": round(estimated_usd / total_usd * 100, 1) if total_usd > 0 else 0.0,
             "records": records,
             "estimated_records": estimated_records,
+            "price_estimated_usd": price_estimated_usd,
+            "price_estimated_records": price_estimated_records,
+            "non_authoritative_usd": non_authoritative_usd,
+            "non_authoritative_records": non_authoritative_records,
+            "authoritative_usd": authoritative_usd,
         }
 
     def check_budget(self) -> tuple[bool, float]:
         """Check if within budget. Returns (allowed, remaining).
 
-        How estimated-basis spend participates is governed by
+        How non-authoritative spend participates is governed by
         ``estimated_basis_policy``: ``count`` (default) enforces against total
-        spend exactly as before, ``ignore`` enforces against provider-measured
+        spend exactly as before, ``ignore`` enforces against authoritative
         spend only, and ``block`` refuses outright once the period holds any
-        estimated spend rather than enforcing a hard limit against a guess.
+        non-authoritative spend rather than enforcing a hard limit against a
+        guess.
+
+        A record is non-authoritative when EITHER its input count was estimated
+        (no provider usage breakdown, #2713) OR its price came from estimated
+        pricing rather than a configured or catalog rate (#3732) — the two
+        provenance dimensions stay separable in reporting, but the policy
+        treats both as guesses.
         """
         if self.budget_limit_usd is None:
             return True, float("inf")
 
         breakdown = self.period_cost_breakdown()
 
-        if self.estimated_basis_policy == BUDGET_BASIS_BLOCK and breakdown["estimated_usd"] > 0:
+        if (
+            self.estimated_basis_policy == BUDGET_BASIS_BLOCK
+            and breakdown["non_authoritative_records"] > 0
+        ):
             return False, 0.0
 
         if self.estimated_basis_policy == BUDGET_BASIS_IGNORE:
-            period_cost = breakdown["measured_usd"]
+            # Authoritative spend is maintained directly, never derived as
+            # total-minus-non-authoritative: the subtraction can round the
+            # authoritative figure down at the exact limit and admit another
+            # paid request against an exhausted budget (#3825 re-review).
+            period_cost = breakdown["authoritative_usd"]
         else:
             period_cost = breakdown["total_usd"]
 
@@ -1505,30 +1962,59 @@ class CostTracker:
 
         Built here rather than in the handler so the message can name what the
         ledger actually knows — specifically how much of the period's spend was
-        booked from Headroom's own token estimate.
+        booked from Headroom's own token estimate, and how much was priced
+        using estimated pricing. The price-estimated aggregate covers every
+        guessed rate (a family-prefix estimate as well as the unknown-model
+        default), so the message describes it as estimated pricing rather
+        than naming one specific fallback the charge may not have used.
         """
         breakdown = self.period_cost_breakdown()
         estimated_usd = breakdown["estimated_usd"]
+        price_estimated_usd = breakdown["price_estimated_usd"]
 
-        if self.estimated_basis_policy == BUDGET_BASIS_BLOCK and estimated_usd > 0:
+        if (
+            self.estimated_basis_policy == BUDGET_BASIS_BLOCK
+            and breakdown["non_authoritative_records"] > 0
+        ):
+            reasons = []
+            if estimated_usd > 0:
+                reasons.append(
+                    f"${estimated_usd:.4f} was booked from Headroom's own token "
+                    "estimate because the provider returned no usage breakdown"
+                )
+            if price_estimated_usd > 0:
+                reasons.append(
+                    f"${price_estimated_usd:.4f} was priced using estimated pricing "
+                    "because no configured or catalog price exists for the model"
+                )
             return (
                 f"Budget enforcement blocked for {self.budget_period} period: "
-                f"${estimated_usd:.4f} of ${breakdown['total_usd']:.4f} was booked from "
-                "Headroom's own token estimate because the provider returned no usage "
-                f"breakdown, and {ENV_VAR}=block refuses to enforce a budget on an "
-                "estimate. Set it to 'count' or 'ignore' to serve these requests."
+                f"{' and '.join(reasons)} (of ${breakdown['total_usd']:.4f} total), "
+                f"and {ENV_VAR}=block refuses to enforce a budget on an estimate. "
+                "Set it to 'count' or 'ignore' to serve these requests."
             )
 
         detail = f"Budget exceeded for {self.budget_period} period"
+        notes = []
         if estimated_usd > 0:
-            detail += (
-                f" (${estimated_usd:.4f} of ${breakdown['total_usd']:.4f} booked from "
-                f"Headroom token estimates, not provider-reported usage)"
+            notes.append(
+                f"${estimated_usd:.4f} booked from Headroom token estimates, "
+                "not provider-reported usage"
             )
+        if price_estimated_usd > 0:
+            notes.append(
+                f"${price_estimated_usd:.4f} priced using estimated pricing "
+                "(no configured or catalog price for the model)"
+            )
+        if notes:
+            detail += f" ({'; '.join(notes)})"
         return detail
 
     def _get_list_price(self, model: str) -> float | None:
         """Get list input price per 1M tokens for a model."""
+        fixed_key = bounded_model_key(model, self._requests_by_model)
+        if fixed_key in self._fixed_pricing_by_model:
+            return self._fixed_pricing_by_model[fixed_key][0]
         litellm = _get_litellm_module()
         if litellm is None:
             return None
@@ -1538,7 +2024,11 @@ class CostTracker:
             resolved = resolve_litellm_model(model)
             info = litellm.model_cost.get(resolved, {})
             cost_per_token = info.get("input_cost_per_token")
-            return cost_per_token * 1_000_000 if cost_per_token else None
+            # An explicit catalog $0 is a price, not a missing price
+            # (#3825 re-review): only an absent field reads as unpriced.
+            if cost_per_token is None:
+                return None
+            return float(cost_per_token) * 1_000_000
         except Exception as e:
             _warn_pricing_once("list_price", "Failed to get list price", model, e)
             return None
@@ -1548,24 +2038,19 @@ class CostTracker:
 
         ``long_context`` selects the completion rate of the model's
         long-context tier where it publishes one (Sonnet 4.5 above 200K: 1.5x;
-        Haiku 5.5 above 100K: 5x).
+        Haiku 5.5 above 100K: 5x). The catalog read itself is
+        :func:`headroom.pricing.counterfactual.resolve_output_rate`, the
+        selector the savings history shares, so both surfaces price
+        completion tokens in the same tier and an explicit $0 output
+        rate books $0 rather than reading as unpriced (#3825 re-review).
         """
-        litellm = _get_litellm_module()
-        if litellm is None:
-            return None
+        fixed_key = bounded_model_key(model, self._requests_by_model)
+        if fixed_key in self._fixed_pricing_by_model:
+            return self._fixed_pricing_by_model[fixed_key][1] / 1_000_000
         try:
-            from headroom.pricing.litellm_pricing import resolve_litellm_model
+            from headroom.pricing.counterfactual import resolve_output_rate
 
-            resolved = resolve_litellm_model(model)
-            info = litellm.model_cost.get(resolved, {})
-            base = info.get("output_cost_per_token")
-            if long_context:
-                from headroom.pricing.counterfactual import long_context_tier
-
-                tier = long_context_tier(info)
-                if tier:
-                    return info.get(f"output_cost_per_token{tier[1]}") or base or None
-            return base or None
+            return resolve_output_rate(model, long_context=long_context)
         except Exception as e:
             _warn_pricing_once("output_price", "Failed to get output price", model, e)
             return None
@@ -1602,32 +2087,58 @@ class CostTracker:
         write_1h: int,
         uncached: int,
         output: int,
+        selected_pricing: tuple[float, float] | None = None,
         replayed_saved: int = 0,
         savings_long_context: bool = False,
-    ) -> None:
+    ) -> tuple[float | None, float | None, float | None]:
         """Price one request whose label was folded, with the read-time formulas.
+
+        ``selected_pricing`` is the per-1M (input, output) price the ledger
+        just booked for this request (operator override or unknown-model
+        fallback). When set, the folded dollars use it -- the provider's 50%
+        cache-read convention, writes at list -- instead of re-resolving the
+        catalog, so the card and the ledger cannot disagree about a folded
+        label (#3825). When None the request priced from the catalog and the
+        existing catalog lookups below still apply.
 
         ``long_context`` is the tier the request was billed in.
         ``savings_long_context`` is the tier its uncompressed prompt would have
         been billed in, which is the one the removed tokens are valued at.
+        ``replayed_saved`` is the share of the savings an earlier turn already
+        removed; it prices as cached-prefix content instead of live zone.
         """
-        prices = self._get_cache_prices(model)
+        prices: tuple[float, float, float, float] | None
+        out_price: float | None
+        if selected_pricing is not None:
+            input_per_1m, output_per_1m = selected_pricing
+            input_price = input_per_1m / 1_000_000
+            prices = (0.5 * input_price, input_price, input_price, input_price)
+            out_price = output_per_1m / 1_000_000
+        else:
+            prices = self._get_cache_prices(model)
+            out_price = self._get_output_price(model, long_context=long_context)
+        booked_input_usd: float | None = None
+        booked_read_usd: float | None = None
+        booked_output_usd: float | None = None
         if prices:
             cr_price, w5_price, w1h_price, uncached_price = prices
             if cache_read + write + uncached > 0:
                 w1h = min(max(0, write_1h), write)
-                self._folded_input_usd += (
-                    cache_read * cr_price
+                booked_read_usd = cache_read * cr_price
+                booked_input_usd = (
+                    booked_read_usd
                     + (write - w1h) * w5_price
                     + w1h * w1h_price
                     + uncached * uncached_price
                 )
             else:
-                self._folded_input_usd += tokens_sent * uncached_price
+                booked_read_usd = 0.0
+                booked_input_usd = tokens_sent * uncached_price
+            self._folded_input_usd += booked_input_usd
             self._folded_savings_usd += (tokens_saved + replayed_saved) * uncached_price
-        out_price = self._get_output_price(model, long_context=long_context)
         if out_price:
-            self._folded_output_usd += max(0, output) * out_price
+            booked_output_usd = max(0, output) * out_price
+            self._folded_output_usd += booked_output_usd
         # Cache-aware compression savings: same buckets and same price lookups
         # as the record-time maps and stats() use. Tool-schema savings are
         # priced per request in record_tokens, folded or not.
@@ -1641,7 +2152,13 @@ class CostTracker:
                 uncached_tokens=uncached,
                 region="live_zone",
             )
-            ca = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
+            ca = (
+                prices
+                if selected_pricing is not None
+                else self._get_cache_prices(
+                    model, long_context=savings_long_context, for_billing=False
+                )
+            )
             if ca:
                 self._folded_cache_aware_savings_usd += c5 * ca[1] + c1 * ca[2] + cl * ca[3]
         if replayed_saved > 0 and cache_read + write + uncached > 0:
@@ -1654,14 +2171,26 @@ class CostTracker:
                 uncached_tokens=uncached,
                 region="history",
             )
-            rp = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
+            rp = (
+                prices
+                if selected_pricing is not None
+                else self._get_cache_prices(
+                    model, long_context=savings_long_context, for_billing=False
+                )
+            )
             if rp:
                 self._folded_cache_aware_savings_usd += (
                     rd * rp[0] + r5 * rp[1] + r1 * rp[2] + rl * rp[3]
                 )
+        return booked_input_usd, booked_read_usd, booked_output_usd
 
     def _get_cache_prices(
-        self, model: str, *, long_context: bool = False, for_billing: bool = True
+        self,
+        model: str,
+        *,
+        long_context: bool = False,
+        for_billing: bool = True,
+        include_fixed: bool = True,
     ) -> tuple[float, float, float, float] | None:
         """Per-token prices for (cache read, 5m write, 1h write, uncached input).
 
@@ -1674,6 +2203,12 @@ class CostTracker:
         ``for_billing`` resolves missing cache catalog rates through LiteLLM's
         billing calculator. Savings consumers opt out to keep the resolver's
         counterfactual estimates.
+
+        ``include_fixed`` (default True) lets a provider-resolved or fallback
+        price recorded for the model stand in for the catalog. Pass False to
+        ask the catalog alone -- the fallback gate in ``record_tokens`` needs
+        that, so a price recorded for an earlier request cannot make a
+        still-unpriced model look catalog-priced.
 
         The 1h write rate is new: LiteLLM publishes it per model as
         ``cache_creation_input_token_cost_above_1hr`` (Sonnet: 2.00x base), and
@@ -1688,6 +2223,11 @@ class CostTracker:
         Imported at call time: ``headroom.pricing`` eagerly imports litellm
         (~4s) and this module is on the proxy's startup path.
         """
+        fixed_key = bounded_model_key(model, self._requests_by_model)
+        if include_fixed and fixed_key in self._fixed_pricing_by_model:
+            input_price = self._fixed_pricing_by_model[fixed_key][0] / 1_000_000
+            return (0.5 * input_price, input_price, input_price, input_price)
+
         try:
             from headroom.pricing.counterfactual import resolve_rates
 
@@ -1695,7 +2235,12 @@ class CostTracker:
         except Exception as e:
             _warn_pricing_once("cache_rates", "Failed to resolve cache rates", model, e)
             return None
-        if rates is None or not rates.uncached:
+        # ``None`` means the catalog has no row for the model at all. A row
+        # whose input price is legitimately 0.0 (a free model) resolves to
+        # all-zero rates, not None -- collapsing those to None here would
+        # make a free model look unpriced and let the record path invent
+        # fallback charges for it (#3825).
+        if rates is None:
             return None
         return (rates.read, rates.write_5m, rates.write_1h, rates.uncached)
 
@@ -1722,6 +2267,10 @@ class CostTracker:
             cw = self._api_cache_write_by_model.get(model, 0)
             uncached = self._api_uncached_by_model.get(model, 0)
             total_input_tokens += sent
+
+            if model in self._input_spend_by_model:
+                cost_with_headroom += self._input_spend_by_model[model]
+                continue
 
             prices = self._get_cache_prices(model)
             if prices:
@@ -1792,6 +2341,11 @@ class CostTracker:
             uncached = self._api_uncached_by_model.get(model, 0)
             total_input_tokens += sent
 
+            if model in self._input_spend_by_model:
+                cost_with_headroom += self._input_spend_by_model[model]
+                total_billed_input_tokens += cr + cw + uncached or sent
+                continue
+
             prices = self._get_cache_prices(model)
             if prices:
                 cr_price, cw5_price, cw1h_price, uncached_price = prices
@@ -1812,31 +2366,31 @@ class CostTracker:
                 total_billed_input_tokens += billed_tokens
 
         cost_with_headroom += self._folded_input_usd
-        # Compression savings: price saved tokens at the model's list input price.
-        # This is simple, monotonic, and transparent — each saved token is valued
-        # at the published $/token rate for its model. Not affected by cache mix.
-        # Budget enforcement reads this figure, so it stays as-is; the
-        # cache-aware valuation below is reported alongside it.
-        savings_usd = self._folded_savings_usd
-        for model in self._tokens_saved_by_model:
-            if model.startswith("passthrough:"):
-                continue
-            saved = self._tokens_saved_by_model[model]
-            if saved <= 0:
-                continue
-            prices = self._get_cache_prices(model)
-            if prices:
-                _cr_price, _cw5_price, _cw1h_price, uncached_price = prices
-                savings_usd += saved * uncached_price
+        # Compression savings: each request's saved tokens were valued at
+        # record time at that request's selected list input price and booked
+        # into ``_savings_usd_by_model`` (folded labels into
+        # ``_folded_savings_usd``). Simple, monotonic, and transparent — and
+        # immune to later price changes, which read-time pricing was not:
+        # it repriced all accumulated savings at the latest stored rate
+        # (#3825). Budget enforcement reads this figure, so it stays as-is;
+        # the cache-aware valuation below is reported alongside it.
+        savings_usd = self._folded_savings_usd + sum(self._savings_usd_by_model.values())
 
         # Completion spend. The input-only figure above is what a budget and the
         # per-model table want; a card that says "$X spent" has to include the
         # tokens the model emitted, or the spend it shows isn't the bill.
         output_cost_usd = self._folded_output_usd
         for (model, long_context), out_tokens in self._output_tokens_by_tier.items():
+            if model in self._output_spend_by_model:
+                continue
             price = self._get_output_price(model, long_context=long_context)
             if price:
                 output_cost_usd += out_tokens * price
+        # Spend captured at record time (fixed/override/catalog rates) is added
+        # once per model: the tier loop above skips those models, so without
+        # this their completion dollars never reached the card (#3825: the
+        # completion test showed $0 instead of $0.30).
+        output_cost_usd += sum(self._output_spend_by_model.values())
 
         # Compression savings priced at the rate the removed tokens would have
         # been billed at: live-zone content, so the provider's cache-write rate
@@ -1844,42 +2398,14 @@ class CostTracker:
         # the rest, at the context tier the request was billed in. Flat list
         # pricing (``savings_usd``) ignores both. Reported separately so budget
         # enforcement keeps its monotonic list-priced basis; the dashboard's
-        # cost card prefers this one.
-        cache_aware_savings_usd = self._folded_cache_aware_savings_usd
-        for key in (
-            set(self._saved_write_5m_by_tier)
-            | set(self._saved_read_by_tier)
-            | set(self._saved_write_1h_by_tier)
-            | set(self._saved_list_by_tier)
-        ):
-            model, long_context = key
-            prices = self._get_cache_prices(model, long_context=long_context, for_billing=False)
-            if not prices:
-                continue
-            cr_price, cw5_price, cw1h_price, uncached_price = prices
-            cache_aware_savings_usd += (
-                self._saved_read_by_tier.get(key, 0.0) * cr_price
-                + self._saved_write_5m_by_tier.get(key, 0.0) * cw5_price
-                + self._saved_write_1h_by_tier.get(key, 0.0) * cw1h_price
-                + self._saved_list_by_tier.get(key, 0.0) * uncached_price
-            )
-
-        # The long card's premium that tier-crossing requests' forwarded
-        # tokens avoided (see `_tier_crossing_by_model`).
-        for model, crossing in self._tier_crossing_by_model.items():
-            long_prices = self._get_cache_prices(model, long_context=True)
-            base_prices = self._get_cache_prices(model)
-            if not long_prices or not base_prices:
-                continue
-            premium = sum(
-                tokens * max(0.0, hi - lo)
-                for tokens, hi, lo in zip(crossing[:4], long_prices, base_prices, strict=True)
-            )
-            long_out = self._get_output_price(model, long_context=True)
-            base_out = self._get_output_price(model)
-            if long_out and base_out:
-                premium += crossing[4] * max(0.0, long_out - base_out)
-            cache_aware_savings_usd += premium
+        # cost card prefers this one. Booked per request at record time (see
+        # ``_cache_aware_savings_usd_by_model``), plus the tier-crossing
+        # premium booked the same way.
+        cache_aware_savings_usd = (
+            self._folded_cache_aware_savings_usd
+            + sum(self._cache_aware_savings_usd_by_model.values())
+            + self._tier_crossing_premium_usd
+        )
 
         # Tool-schema deferral, priced CACHE-AWARE rather than flat at list:
         # had the schemas shipped they would have been part of the same prefix

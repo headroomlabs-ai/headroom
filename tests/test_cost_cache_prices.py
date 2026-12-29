@@ -17,6 +17,7 @@ import pytest
 from headroom.log_safety import WarnOnce
 from headroom.pricing.counterfactual import resolve_rates
 from headroom.proxy.cost import CostTracker
+from headroom.proxy.persistent_metrics import MAX_TRACKED_MODELS
 
 
 @pytest.fixture(autouse=True)
@@ -455,7 +456,11 @@ def test_session_card_shows_no_savings_rate_when_spend_misses_priced_savings(mon
     cost = build_session_summary(proxy, metrics, {}, total_tokens_before=0)["cost"]
 
     assert cost["total_saved_usd"] == pytest.approx(0.03)
-    assert cost["with_headroom_usd"] == 0.0
+    # The unknown model books estimated spend at the generic fallback
+    # (#3732), stamped price-estimated/non-authoritative in the ledger --
+    # but spend_complete stays False, so no savings percentage is shown
+    # against that guessed baseline.
+    assert cost["with_headroom_usd"] == pytest.approx(0.23)
     assert cost["savings_pct"] == 0.0
     assert cost["savings_pct_available"] is False
 
@@ -501,6 +506,38 @@ def test_unavailable_savings_rate_is_told_apart_from_a_measured_zero(monkeypatch
     assert "rate unavailable" in _format_session_summary({"cost": unpriced}, {})
     assert "(0.0%)" not in _format_session_summary({"cost": unpriced}, {})
     assert "(0.0%)" in _format_session_summary({"cost": zero}, {})
+
+
+@pytest.mark.parametrize("tool_savings_first", [True, False])
+def test_estimated_spend_keeps_savings_rate_unavailable_in_either_order(
+    monkeypatch, tool_savings_first
+):
+    """Completeness comes from the current request's pricing provenance.
+
+    With an empty catalog, two requests for an unknown model book guessed
+    (price-estimated) spend. Recording the tool-savings request second used
+    to show a 6.2% savings rate: the first request had stored its guessed
+    price, and the completeness check mistook that stored guess for catalog
+    coverage. Estimated spend keeps the rate unavailable in either order.
+    """
+    _patch_litellm(monkeypatch, {})
+    tracker = CostTracker()
+    tool_saved_by_request = [100_000, 0] if tool_savings_first else [0, 100_000]
+    for tool_saved in tool_saved_by_request:
+        tracker.record_tokens(
+            "claude-not-yet-in-catalog-9",
+            tokens_saved=0,
+            tokens_sent=150_500,
+            tool_schema_saved=tool_saved,
+            **_WARM,
+        )
+
+    cost = _session_cost(tracker)
+
+    assert cost["with_headroom_usd"] == pytest.approx(0.45)
+    assert cost["total_saved_usd"] == pytest.approx(0.03)
+    assert cost["savings_pct"] == 0.0
+    assert cost["savings_pct_available"] is False
 
 
 def test_session_telemetry_and_ledger_tier_deferred_tools_on_the_billed_count(
@@ -689,3 +726,79 @@ def test_avoided_long_context_premium_follows_the_billed_count(monkeypatch):
     assert telemetry["compression"] == pytest.approx(expected)
     # Spend stays at the base card the provider billed.
     assert stats["cost_with_headroom_usd"] == pytest.approx(198_000 * 3e-6)
+
+
+class TestSavingsRecordTimeBooking:
+    """Compression savings keep each request's selected rate (#3825).
+
+    stats() used to price accumulated saved tokens at read time through
+    the stored fixed price, which every request overwrites: two requests
+    at $100/M then $10/M reported $2 of savings instead of $11 (reversed,
+    $20), and a model literally named ``other`` reported $0. Savings
+    dollars are now booked per request at record time, at that request's
+    selected rates.
+    """
+
+    @staticmethod
+    def _record(tracker: CostTracker, model: str, rate: float) -> None:
+        tracker.record_tokens(
+            model,
+            100000,
+            100000,
+            uncached_tokens=100000,
+            pricing=(rate, 200),
+            pricing_override=True,
+        )
+
+    @pytest.mark.parametrize("rates", [(100, 10), (10, 100)])
+    def test_savings_keep_each_requests_rate(
+        self, monkeypatch: pytest.MonkeyPatch, rates: tuple[float, float]
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        for rate in rates:
+            self._record(tracker, "private-chat", rate)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)
+
+    @pytest.mark.parametrize("rates", [(100, 10), (10, 100)])
+    def test_savings_keep_each_requests_rate_when_folded(
+        self, monkeypatch: pytest.MonkeyPatch, rates: tuple[float, float]
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        for i in range(MAX_TRACKED_MODELS):
+            tracker.record_tokens(f"model-{i}", 0, 0)
+        for rate in rates:
+            self._record(tracker, "private-chat", rate)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)
+
+    def test_literal_other_books_savings_at_its_selected_rate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        self._record(tracker, "other", 100)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(10.0)
+        assert stats["savings_usd"] == pytest.approx(10.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(10.0)
+
+    def test_literal_other_then_folded_request_accumulates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        self._record(tracker, "other", 100)
+        for i in range(MAX_TRACKED_MODELS):
+            tracker.record_tokens(f"model-{i}", 0, 0)
+        self._record(tracker, "private-chat", 10)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)

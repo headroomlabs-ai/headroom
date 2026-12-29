@@ -916,6 +916,22 @@ class PrometheusMetrics:
         # when it is Headroom's local estimate. None (callers predating the
         # split) records nothing in either bucket.
         input_provider_reported: bool | None = None,
+        # The dollars the cost ledger booked for this request at its
+        # selected price (#3825), carried into the savings history so
+        # history and ledger report the same spend. None components fall
+        # back to the selected-price derivation, then the estimator.
+        selected_input_cost_usd: float | None = None,
+        selected_cache_read_cost_usd: float | None = None,
+        selected_output_cost_usd: float | None = None,
+        # Provider-resolved per-1M (input, output) price for this request,
+        # for deriving the selected dollars when no ledger booked them
+        # (``--no-cost``); ``pricing_override`` marks it operator-selected.
+        selected_pricing: tuple[float, float] | None = None,
+        pricing_override: bool = False,
+        # True when ``selected_pricing`` is the unknown-model default
+        # guess: savings keep the labelled fallback counterfactual
+        # instead of pricing at the guess as if it were selected.
+        selected_price_estimated: bool = False,
     ):
         """Record metrics for a request.
 
@@ -971,6 +987,12 @@ class PrometheusMetrics:
             # above-200k price tier when the provider reported no breakdown.
             local_input_tokens=ledger_input_tokens,
             provider=provider,
+            # The request's selected price, so the savings handed to
+            # history price on the same basis as the selected spend
+            # recorded beside them (#3825 re-review).
+            selected_pricing=selected_pricing,
+            pricing_override=pricing_override,
+            selected_price_estimated=selected_price_estimated,
         )
         async with self._lock:
             self.requests_total += 1
@@ -1169,6 +1191,12 @@ class PrometheusMetrics:
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
                 waste_signals=waste_signals,
+                selected_input_cost_usd=selected_input_cost_usd,
+                selected_cache_read_cost_usd=selected_cache_read_cost_usd,
+                selected_output_cost_usd=selected_output_cost_usd,
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
             )
             total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
             self.savings_tracker.record_request(
@@ -1188,10 +1216,18 @@ class PrometheusMetrics:
                 project=project,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
+                cache_write_5m_tokens=cache_write_5m_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
                 total_input_tokens=total_input_tokens,
                 total_input_cost_usd=total_input_cost_usd,
+                selected_input_cost_usd=selected_input_cost_usd,
+                selected_cache_read_cost_usd=selected_cache_read_cost_usd,
+                selected_output_cost_usd=selected_output_cost_usd,
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
                 output_tokens_saved=output_tokens_saved,
                 output_tokens_saved_high=output_tokens_saved_high,
                 output_tokens=output_tokens,
@@ -1282,6 +1318,14 @@ class PrometheusMetrics:
                 # the ledger never divides savings by themselves.
                 new_input_tokens=new_input_tokens if has_new_input else None,
                 deferred_tokens=deferral_saved,
+                # The request's selected price (#3825): the durable
+                # ledger prices both its figures on the same basis as
+                # the session and history recorded above, instead of
+                # re-deriving catalog/fallback dollars for a request
+                # whose spend booked at an override.
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                selected_price_estimated=selected_price_estimated,
             )
 
         otel_metrics = self._get_otel_metrics()

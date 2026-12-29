@@ -24,6 +24,11 @@ produced:
 * ``cache`` — the request's observed read/write/uncached mix.
 * ``cost_effective_usd`` — the cache-aware figure, alongside the unchanged
   list-priced ``cost_usd``.
+* ``sel`` / ``sel_ovr`` / ``sel_est`` — the per-1M price selected for the
+  request and its provenance (#3825). Both figures price at a fixed
+  selection, so the ledger cannot report fallback dollars for a request
+  whose spend booked at an override; absent on older events, which keep
+  their original pricing.
 
 That distinction is what v1 got wrong and could not recover from. v1 stored one
 list-priced dollar and no mix, so its historical numbers were not merely
@@ -201,6 +206,71 @@ def _coerce_split(saved: int, compression: Any, tool_schema: Any) -> tuple[int, 
     return saved - tool, tool
 
 
+def _coerce_selected_pricing(value: Any) -> tuple[float, float] | None:
+    """A per-1M ``(input, output)`` selected price, or ``None``. Never raises.
+
+    An explicit ``(0.0, 0.0)`` is a real (free) selection and survives;
+    only an absent, malformed, negative, or non-finite pair reads as no
+    selection, so an older event without the fields keeps its original
+    pricing exactly.
+    """
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    try:
+        input_per_1m, output_per_1m = value
+        input_rate = float(input_per_1m)
+        output_rate = float(output_per_1m)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(input_per_1m, bool) or isinstance(output_per_1m, bool):
+        return None
+    import math
+
+    if not (math.isfinite(input_rate) and math.isfinite(output_rate)):
+        return None
+    if input_rate < 0 or output_rate < 0:
+        return None
+    return input_rate, output_rate
+
+
+def _selected_fixed_rates(
+    model: str,
+    provider: Any,
+    selected_pricing: tuple[float, float] | None,
+    *,
+    pricing_override: bool,
+    price_estimated: bool,
+    long_context: bool = False,
+) -> Any | None:
+    """Bucket rates for an event's selected fixed price, or ``None``.
+
+    The ledger-side mirror of the selection the session and history
+    make (``_selected_fixed_price`` in ``proxy/savings_tracker``): an
+    operator override always selects its fixed price; a
+    provider-resolved price selects it only when the catalog has no
+    row for the model. A price stamped estimated (the unknown-model
+    default guess) is not a selection — its savings keep the labelled
+    fallback counterfactual, with the guess preserved on the event as
+    provenance rather than dressed up as an exact rate (#3825).
+    """
+    if selected_pricing is None or price_estimated:
+        return None
+    try:
+        from headroom.pricing.counterfactual import fixed_price_rates, resolve_rates
+    except Exception:  # pragma: no cover - defensive; a ledger append must not fail
+        return None
+    if not pricing_override:
+        try:
+            catalog = resolve_rates(
+                model, long_context=long_context, provider=provider, for_billing=True
+            )
+        except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+            catalog = None
+        if catalog is not None:
+            return None
+    return fixed_price_rates(float(selected_pricing[0]))
+
+
 def _price_event(
     event: dict[str, Any],
     *,
@@ -267,6 +337,19 @@ def _price_event(
         would_be_long = billed_long or (
             mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
         )
+        # The price this request selected, when the writer recorded one
+        # (#3825): savings price at that price — effective and list
+        # alike — so the durable ledger cannot report catalog/fallback
+        # dollars for a request whose spend booked at an override.
+        # Absent on every older event, which keeps its original pricing.
+        fixed_rates = _selected_fixed_rates(
+            model,
+            provider,
+            _coerce_selected_pricing(event.get("sel")),
+            pricing_override=bool(event.get("sel_ovr")),
+            price_estimated=bool(event.get("sel_est")),
+            long_context=billed_long,
+        )
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
         for tokens, region, earns in (
@@ -284,6 +367,7 @@ def _price_event(
                     mix=mix,
                     provider=provider,
                     fallback_rate_per_token=fallback_rate,
+                    fixed_rates=fixed_rates,
                 )
             else:
                 priced = price_savings(
@@ -294,6 +378,7 @@ def _price_event(
                     long_context=would_be_long,
                     provider=provider,
                     fallback_rate_per_token=fallback_rate,
+                    fixed_rates=fixed_rates,
                 )
             if earns:
                 total += priced.usd
@@ -340,6 +425,13 @@ def record_savings_event(
     provider: Any = None,
     new_input_tokens: int | None = None,
     deferred_tokens: int = 0,
+    # ── selected price (#3825) ────────────────────────────────────────────
+    # The per-1M (input, output) price selected for this request, with
+    # its provenance. Optional like the v2 shape fields: the MCP path
+    # supplies none and keeps writing exactly the events it always did.
+    selected_pricing: Any = None,
+    pricing_override: Any = False,
+    selected_price_estimated: Any = False,
 ) -> bool:
     """Append one savings event to the durable ledger. Never raises.
 
@@ -365,6 +457,16 @@ def record_savings_event(
     touched, or a 100-saved/100-new turn followed by a 0-saved/10,000-new turn
     reads as 50 percent instead of under 1. Without ``new_input_tokens`` a
     zero-saving request is skipped exactly as before.
+
+    ``selected_pricing`` carries the per-1M price selected for the
+    request (#3825): both ledger figures price at it when it is a fixed
+    selection (an operator override, or a provider price with no
+    catalog row), so the durable ledger agrees with the session and
+    history beside it. ``selected_price_estimated`` marks the
+    unknown-model guess, which keeps the labelled fallback
+    counterfactual instead. The selection is stored on the event, so
+    the figure stays re-derivable; events written before it existed
+    carry no selection and price exactly as they always did.
     """
 
     if _paths.process_is_stateless():
@@ -381,8 +483,26 @@ def record_savings_event(
         return False
 
     model_label = _normalize_model(model)
+    selected = _coerce_selected_pricing(selected_pricing)
     if cost_usd is None:
-        cost = estimate_cost_usd(model_label, saved, fallback_rate=fallback_rate)
+        # A request that selected a fixed price books its list figure at
+        # that price from the start (#3825): the catalog/fallback
+        # estimate would persist dollars the request never saved — a
+        # model configured as free still showed $0.03 of ledger savings
+        # while its session and history reported $0. The pricing pass
+        # below refines both figures from the stored mix; this keeps
+        # even a mix-less or unpriceable event on the selected basis.
+        fixed_rates = _selected_fixed_rates(
+            model_label,
+            provider,
+            selected,
+            pricing_override=bool(pricing_override),
+            price_estimated=bool(selected_price_estimated),
+        )
+        if fixed_rates is not None:
+            cost = round(float(saved) * float(fixed_rates.uncached), 6)
+        else:
+            cost = estimate_cost_usd(model_label, saved, fallback_rate=fallback_rate)
     else:
         try:
             cost = max(float(cost_usd), 0.0)
@@ -438,6 +558,17 @@ def record_savings_event(
         "cw": _nonneg_int(cache_write_tokens),
         "un": _nonneg_int(uncached_input_tokens),
     }
+    # The selected price and its provenance, stored with the mix so the
+    # event stays re-derivable on the basis its spend used (#3825).
+    # Short keys like the mix buckets; the flags are written only when
+    # true, and absence means no selection was recorded — which is how
+    # every older event reads, priced exactly as before.
+    if selected is not None:
+        event["sel"] = [selected[0], selected[1]]
+        if pricing_override:
+            event["sel_ovr"] = True
+        if selected_price_estimated:
+            event["sel_est"] = True
     if any(mix.values()):
         # `cw` is the write TOTAL and is redundant whenever the TTL buckets
         # already account for it, which is the common Anthropic case. It is kept
@@ -448,6 +579,7 @@ def record_savings_event(
         if cache_inferred:
             mix["inf"] = True
         event["cache"] = mix
+    if any(mix.values()) or selected is not None:
         if provider:
             event["provider"] = str(provider)[:64]
         priced = _price_event(event, fallback_rate=fallback_rate)

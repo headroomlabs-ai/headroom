@@ -106,6 +106,10 @@ class Region(str, Enum):
 #: Why a set of rates is what it is, most to least trustworthy. Surfaced on
 #: every priced figure so a reader can tell a measured number from a guess.
 BASIS_CATALOG = "catalog"
+#: The price selected for the request itself (operator override, or the
+#: provider-resolved fixed price standing in for a model the catalog does
+#: not list): exact for that request, so it ranks with the catalog.
+BASIS_SELECTED = "selected"
 BASIS_CATALOG_TTL_RATIO = "catalog+ttl-ratio"
 BASIS_PROVIDER_RATIO = "provider-ratio"
 BASIS_FALLBACK_PROVIDER_RATIO = "fallback+provider-ratio"
@@ -124,6 +128,7 @@ _BASIS_RANK: dict[str, int] = {
     BASIS_PROVIDER_RATIO: 4,
     BASIS_CATALOG_TTL_RATIO: 5,
     BASIS_CATALOG: 6,
+    BASIS_SELECTED: 6,
 }
 
 #: Model-name markers of each cache-pricing family, checked before the wire
@@ -770,6 +775,75 @@ class PricedSavings:
         return self.usd / self.usd_list if self.usd_list else 1.0
 
 
+def fixed_price_rates(input_price_per_1m: float) -> CacheRates:
+    """Bucket rates for a request's selected fixed input price.
+
+    The one convention every selected-price surface shares with spend:
+    cache reads at 50% of the input rate, writes and uncached input at
+    the rate itself (see ``_fallback_cost_usd`` in ``proxy/cost.py``).
+    Savings priced through these rates therefore sit on the same price
+    basis as the spend booked beside them (#3825 re-review).
+    """
+    input_price = float(input_price_per_1m) / 1_000_000
+    return CacheRates(
+        read=0.5 * input_price,
+        write_5m=input_price,
+        write_1h=input_price,
+        uncached=input_price,
+        basis=BASIS_SELECTED,
+        read_is_catalog=False,
+        write_is_catalog=False,
+    )
+
+
+def _valid_rate(value: Any) -> float | None:
+    """A catalog rate as a float, or ``None`` when missing/unusable.
+
+    An explicit ``0.0`` is a real (free) rate and survives; only an
+    absent, non-numeric, negative, or non-finite value reads as missing.
+    """
+    if value is None:
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    return rate if math.isfinite(rate) and rate >= 0 else None
+
+
+def output_rate_from_row(info: dict[str, Any], *, long_context: bool = False) -> float | None:
+    """The completion rate a catalog row publishes for one context tier.
+
+    ``long_context`` picks the row's ``output_cost_per_token_above_<N>k_tokens``
+    rate where it publishes one, so completion tokens price in the same
+    tier as the input buckets beside them (#3825 re-review). An explicit
+    zero rate is returned as ``0.0``; only a missing rate yields ``None``.
+    Split from :func:`resolve_output_rate` so callers that already hold
+    the row (the savings tracker's own LiteLLM seam) share the tier
+    rule without a second lookup.
+    """
+    if long_context:
+        tier = long_context_tier(info)
+        if tier:
+            hi = _valid_rate(info.get(f"output_cost_per_token{tier[1]}"))
+            if hi is not None:
+                return hi
+    return _valid_rate(info.get("output_cost_per_token"))
+
+
+def resolve_output_rate(model: str, *, long_context: bool = False) -> float | None:
+    """The catalog per-token completion rate for ``model``, or ``None``.
+
+    The single output-rate selector the cost ledger and the savings
+    history share (see :func:`output_rate_from_row` for the tier rule).
+    Never raises.
+    """
+    row = _catalog_row(model)
+    if row is None:
+        return None
+    return output_rate_from_row(row[2], long_context=long_context)
+
+
 def price_savings(
     tokens: int,
     *,
@@ -780,6 +854,7 @@ def price_savings(
     local_tokens: int = 0,
     provider: str | None = None,
     fallback_rate_per_token: float | None = None,
+    fixed_rates: CacheRates | None = None,
 ) -> PricedSavings:
     """Price ``tokens`` that Headroom kept out of one request.
 
@@ -790,6 +865,13 @@ def price_savings(
     learns the agent's upstream model, depends on it. With a cache breakdown and
     a recognisable model family, that rate is split by the family's cache ratios
     (:func:`_fallback_cache_rates`) rather than charged flat.
+
+    ``fixed_rates`` carries the request's selected fixed price (see
+    :func:`fixed_price_rates`): when the request was priced at an
+    operator override or a provider-resolved fixed price rather than
+    the catalog, its savings are worth what that price says, bucketed
+    by the same cache split — never the catalog counterfactual, which
+    would mix two price bases in one total (#3825 re-review).
 
     Never raises: a savings figure must not be able to fail a request.
     """
@@ -803,11 +885,14 @@ def price_savings(
             local_tokens=local_tokens, threshold=long_context_threshold(model)
         )
 
-    try:
-        rates = resolve_rates(model, long_context=long_context, provider=provider)
-    except Exception:  # pragma: no cover - defensive; pricing must never raise
-        logger.debug("counterfactual: rate resolution failed for %s", model, exc_info=True)
-        rates = None
+    if fixed_rates is not None:
+        rates: CacheRates | None = fixed_rates
+    else:
+        try:
+            rates = resolve_rates(model, long_context=long_context, provider=provider)
+        except Exception:  # pragma: no cover - defensive; pricing must never raise
+            logger.debug("counterfactual: rate resolution failed for %s", model, exc_info=True)
+            rates = None
 
     if rates is None:
         if fallback_rate_per_token is None:
@@ -848,6 +933,7 @@ def price_deferred_tool_savings(
     mix: CacheMix | None = None,
     provider: str | None = None,
     fallback_rate_per_token: float | None = None,
+    fixed_rates: CacheRates | None = None,
 ) -> PricedSavings:
     """Price deferred tool-schema tokens: the cached prefix, at the billed tier.
 
@@ -857,6 +943,11 @@ def price_deferred_tool_savings(
     count, so any other rule would make ``headroom savings`` disagree with the
     session for the same turn, and changing the ledger's rule would re-price
     every historical event.
+
+    ``fixed_rates`` prices the prefix buckets at the request's selected
+    fixed price instead of the catalog, with the same read/write
+    conventions spend uses, so an override-priced request's tool savings
+    are worth what its spend says the tokens cost (#3825 re-review).
     """
     mix = mix or CacheMix()
     return price_savings(
@@ -867,11 +958,13 @@ def price_deferred_tool_savings(
         long_context=mix.is_long_context(threshold=long_context_threshold(model)),
         provider=provider,
         fallback_rate_per_token=fallback_rate_per_token,
+        fixed_rates=fixed_rates,
     )
 
 
 __all__ = [
     "BASIS_CATALOG",
+    "BASIS_SELECTED",
     "BASIS_CATALOG_TTL_RATIO",
     "BASIS_FALLBACK_PROVIDER_RATIO",
     "BASIS_LIST",
@@ -886,11 +979,14 @@ __all__ = [
     "Region",
     "TokenSplit",
     "long_context_premium_avoided_usd",
+    "output_rate_from_row",
     "long_context_threshold",
     "long_context_tier",
     "catalog_min_cacheable_tokens",
+    "fixed_price_rates",
     "price_deferred_tool_savings",
     "price_savings",
+    "resolve_output_rate",
     "resolve_rates",
     "split_tokens",
     "weakest_basis",
