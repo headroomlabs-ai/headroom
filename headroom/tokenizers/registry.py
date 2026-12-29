@@ -160,6 +160,11 @@ class TokenizerRegistry:
     # malformed; clear_cache() re-reads it.
     _configured_encodings: dict[str, str] | None = None
 
+    # Operator-configured model name/prefix -> local tokenizer file or model
+    # directory, lowercased (top-level ``tokenizers`` in the same sources).
+    # Read in the same pass as the encodings; clear_cache() re-reads it.
+    _configured_tokenizer_files: dict[str, str] | None = None
+
     def __new__(cls) -> TokenizerRegistry:
         """Singleton pattern."""
         if cls._instance is None:
@@ -304,6 +309,11 @@ class TokenizerRegistry:
         registry = cls()
         registry._cache.clear()
         TokenizerRegistry._configured_encodings = None
+        TokenizerRegistry._configured_tokenizer_files = None
+        # A fixed or replaced file must be read again, not served from cache.
+        from .huggingface import _load_local_tokenizer
+
+        _load_local_tokenizer.cache_clear()
 
     def _configured_encoding(self, model: str) -> str | None:
         """Return the operator-configured tiktoken encoding for ``model``, if any.
@@ -317,14 +327,52 @@ class TokenizerRegistry:
         through here, so a malformed ``pricing`` or ``context_limits`` entry
         must not turn Claude or Gemini into the generic estimator.
         """
-        from ..model_limits import configured_encoding, load_openai_encodings
+        from ..model_limits import configured_encoding
 
-        # One read of the class attribute: a concurrent clear_cache() resets it.
-        encodings = TokenizerRegistry._configured_encodings
-        if encodings is None:
-            encodings = load_openai_encodings()
-            TokenizerRegistry._configured_encodings = encodings
+        encodings, _ = self._operator_settings()
         return configured_encoding(model, encodings)
+
+    @staticmethod
+    def _operator_settings() -> tuple[dict[str, str], dict[str, str]]:
+        """The operator's (encodings, tokenizer files), read together once.
+
+        Read on first use, also when empty or malformed; clear_cache() resets
+        both so the next call re-reads the configuration.
+        """
+        # One read of each class attribute: a concurrent clear_cache() resets them.
+        encodings = TokenizerRegistry._configured_encodings
+        files = TokenizerRegistry._configured_tokenizer_files
+        if encodings is None or files is None:
+            from ..model_limits import load_tokenizer_settings
+
+            encodings, files = load_tokenizer_settings()
+            TokenizerRegistry._configured_encodings = encodings
+            TokenizerRegistry._configured_tokenizer_files = files
+        return encodings, files
+
+    def _configured_tokenizer(self, model: str) -> TokenCounter | None:
+        """A counter on the operator's local tokenizer file for ``model``, if any.
+
+        Inference providers serve open models under their own names, which the
+        built-in mapping cannot resolve (and air-gapped hosts cannot download).
+        The operator names the file their serving engine already loads; the
+        request's model name only selects among configured entries, so no
+        request can make Headroom read a path or fetch a repository. A file that
+        cannot be loaded warns once and returns None: the model keeps its
+        built-in counter.
+        """
+        from ..model_limits import configured_tokenizer_file
+
+        _, files = self._operator_settings()
+        path = configured_tokenizer_file(model, files)
+        if path is None:
+            return None
+
+        from .huggingface import HuggingFaceTokenizer, _load_local_tokenizer
+
+        if _load_local_tokenizer(path) is None:
+            return None
+        return HuggingFaceTokenizer(model, tokenizer_file=path)
 
     def _create_tokenizer(
         self,
@@ -341,6 +389,10 @@ class TokenizerRegistry:
             TokenCounter instance.
         """
         if backend is None:
+            # The operator's exact tokenizer beats every inferred one.
+            configured = self._configured_tokenizer(model)
+            if configured is not None:
+                return configured
             backend = self._detect_backend(model)
 
         factory = self._factories.get(backend)
