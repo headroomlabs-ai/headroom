@@ -287,3 +287,9 @@ def test_build_launch_env_applies_project_path_prefix() -> None:
         environ={"OPENAI_API_KEY": "sk-proj-test"},
     )
     assert plain_env["COPILOT_PROVIDER_BASE_URL"] == "http://127.0.0.1:8787/v1"
+
+
+def test_passthrough_supports_openai_responses() -> None:
+    provider = resolve_provider_type(None, "auto", {"HEADROOM_BACKEND": "passthrough"})
+    assert provider == "openai"
+    validate_configuration(provider_type=provider, wire_api="responses", backend="passthrough")

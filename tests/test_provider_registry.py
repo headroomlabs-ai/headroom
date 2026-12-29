@@ -504,3 +504,28 @@ def test_resolve_extra_headers_non_object_raises(monkeypatch) -> None:
 def test_resolve_extra_headers_non_string_value_raises(monkeypatch) -> None:
     with pytest.raises(ValueError):
         resolve_extra_headers('{"Key": 123}', "ANTHROPIC_TARGET_API_HEADERS")
+
+
+def test_passthrough_skips_translator_construction() -> None:
+    def unexpected_translator(**kwargs):
+        pytest.fail(f"unexpected translator: {kwargs}")
+
+    assert (
+        create_proxy_backend(
+            backend="passthrough",
+            anyllm_provider="openai",
+            bedrock_region=None,
+            logger=logging.getLogger(__name__),
+            openai_api_url="https://llm.example/v1",
+            anyllm_backend_cls=unexpected_translator,
+            litellm_backend_cls=unexpected_translator,
+        )
+        is None
+    )
+
+
+def test_passthrough_status_identifies_direct_openai_routing() -> None:
+    assert (
+        format_backend_status(backend="passthrough", anyllm_provider="openai", bedrock_region=None)
+        == "PASSTHROUGH (OpenAI-compatible, direct API)"
+    )

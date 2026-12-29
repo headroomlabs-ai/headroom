@@ -17,6 +17,7 @@ import click
 from headroom import paths as _paths
 from headroom.providers.registry import (
     BackendUnavailableError,
+    is_direct_backend,
     preflight_backend,
     resolve_api_overrides,
     resolve_api_targets,
@@ -1182,7 +1183,8 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
     default="anthropic",
     envvar="HEADROOM_BACKEND",
     help=(
-        "API backend: 'anthropic' (direct), 'bedrock' (AWS), 'openrouter' (OpenRouter), "
+        "API backend: 'anthropic' (direct), 'passthrough' (direct OpenAI-compatible, "
+        "use --openai-api-url to select the upstream), 'bedrock' (AWS), 'openrouter' (OpenRouter), "
         "'anyllm' (any-llm), or 'litellm-<provider>' (e.g., litellm-vertex). "
         "Env: HEADROOM_BACKEND."
     ),
@@ -1882,7 +1884,7 @@ def proxy(
   Set credentials for your provider (e.g., OPENAI_API_KEY, MISTRAL_API_KEY)
   Providers: https://mozilla-ai.github.io/any-llm/providers/
 """
-    elif config.backend != "anthropic":
+    elif not is_direct_backend(config.backend):
         # LiteLLM backend
         from headroom.backends.litellm import get_provider_config
 

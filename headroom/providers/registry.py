@@ -234,6 +234,11 @@ def _litellm_provider(backend: str) -> str:
     return provider
 
 
+def is_direct_backend(backend: str | None) -> bool:
+    """An omitted backend defaults to direct Anthropic routing."""
+    return not backend or backend in ("anthropic", "passthrough")
+
+
 def preflight_backend(backend: str) -> None:
     """Raise ``BackendUnavailableError`` if ``backend``'s optional SDK is missing.
 
@@ -242,7 +247,7 @@ def preflight_backend(backend: str) -> None:
     the cure. The CLI calls this in the parent process too: with ``--workers >1``
     each worker builds its own app and uvicorn would just keep restarting them.
     """
-    if backend == "anthropic" or backend == "anyllm" or backend.startswith("anyllm-"):
+    if is_direct_backend(backend) or backend == "anyllm" or backend.startswith("anyllm-"):
         return
     if _litellm_provider(backend) in ("vertex_ai", "vertex_ai_beta"):
         # Imported locally: headroom.providers.vertex imports this module.
@@ -263,7 +268,7 @@ def create_proxy_backend(
     litellm_backend_cls: Any | None = None,
 ) -> Backend | None:
     """Create the optional translated backend for Anthropic proxy requests."""
-    if backend == "anthropic":
+    if is_direct_backend(backend):
         return None
 
     if backend == "anyllm" or backend.startswith("anyllm-"):
@@ -316,6 +321,8 @@ def format_backend_status(*, backend: str, anyllm_provider: str, bedrock_region:
     """Build the human-readable backend status string shown in CLI/server output."""
     if backend == "anthropic":
         return "ANTHROPIC (direct API)"
+    if backend == "passthrough":
+        return "PASSTHROUGH (OpenAI-compatible, direct API)"
     if backend == "anyllm" or backend.startswith("anyllm-"):
         return f"{anyllm_provider.title()} via any-llm"
 

@@ -237,6 +237,7 @@ from headroom.providers.opencode.runtime import (
     opencode_major_version,
     with_opencode_standalone,
 )
+from headroom.providers.registry import is_direct_backend
 from headroom.providers.wrap_registry import WRAP_TARGETS, WrapTarget
 from headroom.providers.wrap_registry import build_launch_env as _build_registry_launch_env
 from headroom.providers.zcode import (
@@ -5248,6 +5249,8 @@ def _should_use_copilot_oauth(
         return False
 
     effective_backend = backend or os.environ.get("HEADROOM_BACKEND")
+    # An explicit passthrough backend selects BYOK. Do not replace its upstream
+    # with a saved GitHub session unless the caller requested a subscription.
     if effective_backend not in (None, "", "anthropic"):
         return False
 
@@ -7344,7 +7347,7 @@ def copilot(
 
     effective_provider_type = _resolve_copilot_provider_type(effective_backend, provider_type)
     if subscription:
-        if effective_backend not in (None, "", "anthropic"):
+        if not is_direct_backend(effective_backend):
             raise click.ClickException(
                 "--subscription routes to GitHub Copilot's hosted API and cannot be combined "
                 "with translated backends such as anyllm or litellm-*."
@@ -9253,10 +9256,10 @@ def opencode(
                 "the subscription resolves its own upstream."
             )
         effective_backend = backend or os.environ.get("HEADROOM_BACKEND")
-        if effective_backend not in (None, "", "anthropic"):
+        if not is_direct_backend(effective_backend):
             raise click.ClickException(
                 "--copilot-subscription cannot be combined with translated backends "
-                "such as anyllm or litellm-*; use the anthropic backend."
+                "such as anyllm or litellm-*; use anthropic or passthrough."
             )
         if no_proxy:
             raise click.ClickException(

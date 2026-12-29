@@ -346,15 +346,27 @@ def test_upstream_check_falls_back_to_get_when_head_is_dropped(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("openai_url", "anthropic_url", "expected_probe"),
+    ("backend", "openai_url", "anthropic_url", "expected_probe"),
     [
-        (None, None, "https://api.anthropic.com"),
-        ("https://llm.example/v1", None, "https://llm.example"),
-        ("https://llm.example/v1", "https://claude.example/v1", "https://claude.example"),
+        ("passthrough", None, None, "https://api.openai.com"),
+        (
+            "passthrough",
+            "https://llm.example/v1",
+            "https://claude.example/v1",
+            "https://llm.example",
+        ),
+        ("anthropic", None, None, "https://api.anthropic.com"),
+        ("anthropic", "https://llm.example/v1", None, "https://llm.example"),
+        (
+            "anthropic",
+            "https://llm.example/v1",
+            "https://claude.example/v1",
+            "https://claude.example",
+        ),
     ],
 )
 def test_readyz_probes_the_configured_primary_upstream(
-    monkeypatch, openai_url, anthropic_url, expected_probe
+    monkeypatch, backend, openai_url, anthropic_url, expected_probe
 ):
     from unittest.mock import AsyncMock
 
@@ -367,6 +379,7 @@ def test_readyz_probes_the_configured_primary_upstream(
         cache_enabled=False,
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
+        backend=backend,
         openai_api_url=openai_url,
         anthropic_api_url=anthropic_url,
     )

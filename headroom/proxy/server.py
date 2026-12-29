@@ -4685,7 +4685,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         overrides = config.provider_api_overrides
         targets = proxy.provider_runtime.api_targets
         # An OpenAI-compatible gateway may be the only configured upstream.
-        if overrides.openai and not overrides.anthropic:
+        if config.backend == "passthrough" or (overrides.openai and not overrides.anthropic):
             return targets.openai
         return targets.anthropic
 
