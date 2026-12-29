@@ -918,10 +918,20 @@ class StreamingMixin:
             )
             _add_round_usage(stream_state, round_state["usage"])
             logger.info(f"[{request_id}] Memory: Continuation round {rounds} streamed")
-            if response is not None and "thread" in base_body:
+            if (
+                "thread" in base_body
+                and memory_filter.message_id
+                and not memory_filter.hid_tool_calls
+            ):
                 # Now, not at the end: once its message ends, the client may
-                # send the next request at any time.
-                self.latest_replies.remember(headers, shown_id, response.get("id"))
+                # send the next request at any time. The ID is the filter's,
+                # because ``response`` is None for a round over the buffer cap.
+                # A reply with a proxy call is left out: a later round answers
+                # the call, or nobody can, as the client never saw it. The old
+                # ID is better then. The API refuses it with
+                # ``thread_already_continued``, and clients answer that with
+                # the whole conversation.
+                self.latest_replies.remember(headers, shown_id, memory_filter.message_id)
 
     def _note_sse_cache_use(
         self, prefix_tracker: Any, usage_state: dict[str, Any], chunk: bytes

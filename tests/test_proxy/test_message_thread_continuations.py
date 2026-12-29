@@ -34,6 +34,7 @@ from headroom.cache.compression_store import (  # noqa: E402
     reset_compression_store,
 )
 from headroom.ccr.tool_injection import create_ccr_tool_definition  # noqa: E402
+from headroom.proxy import helpers  # noqa: E402
 from headroom.proxy.anthropic_wire import (  # noqa: E402
     LatestReplies,
     build_continuation_body,
@@ -63,6 +64,8 @@ class _ThreadApi:
     def __init__(self, marker: str, *replies: list[str]) -> None:
         self.sent: list[dict[str, Any]] = []
         self.refused: list[str] = []
+        # The text of a reply, by its number, where the default will not do.
+        self.texts: dict[int, str] = {}
         self._marker = marker
         self._replies = list(replies)
         # The tool calls of each stored reply, which its continuation must answer.
@@ -95,7 +98,10 @@ class _ThreadApi:
             "type": "message",
             "role": "assistant",
             "model": "claude-test",
-            "content": [{"type": "text", "text": f"Reply {number}."}, *content],
+            "content": [
+                {"type": "text", "text": self.texts.get(number, f"Reply {number}.")},
+                *content,
+            ],
             "stop_reason": "tool_use" if names else "end_turn",
             "usage": {"input_tokens": 10, "output_tokens": 5},
         }
@@ -338,6 +344,54 @@ def test_the_client_goes_on_after_a_follow_up_inside_its_stream(
     assert _called(reply) == ["Bash"]
     assert reply["id"] == "msg_2"
     assert api.sent[-1]["thread"]["previous_message_id"] == f"msg_{len(replies) + 1}"
+
+
+def test_the_client_goes_on_after_a_follow_up_over_the_buffer_cap(
+    marker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the cap the proxy does not keep the reply, but still needs its ID."""
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 4096)
+    api = _ThreadApi(marker, [MEMORY], [], [])
+    api.texts[2] = "x" * 4096
+    with _proxy_before(api) as client:
+        client.app.state.proxy.memory_handler = _MemoryHandler()
+        reply = _send(client, STORED_REPLY, "remember this", stream=True, tools=TOOLS)
+        _send(client, reply["id"], "go on", stream=True, tools=TOOLS)
+
+    assert api.refused == []
+    assert reply["id"] == "msg_1"
+    assert api.sent[-1]["thread"]["previous_message_id"] == "msg_2"
+
+
+@pytest.mark.parametrize(
+    ("replies", "texts"),
+    [
+        pytest.param([[MEMORY], [MEMORY]], {2: "x" * 4096}, id="over-the-buffer-cap"),
+        pytest.param([[MEMORY], [MEMORY, "Bash"]], {}, id="beside-a-client-tool"),
+        pytest.param([[MEMORY]] * 5, {}, id="round-limit"),
+    ],
+)
+def test_a_follow_up_that_leaves_a_call_open_is_not_remembered(
+    marker: str,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: list[list[str]],
+    texts: dict[int, str],
+) -> None:
+    """The client can't answer a call it never saw.
+
+    With the old ID it gets ``thread_already_continued``, and clients answer
+    that with the whole conversation.
+    """
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 4096)
+    api = _ThreadApi(marker, *replies)
+    api.texts = texts
+    with _proxy_before(api) as client:
+        client.app.state.proxy.memory_handler = _MemoryHandler()
+        reply = _send(client, STORED_REPLY, "remember this", stream=True, tools=TOOLS)
+        _post(client, reply["id"], _results(reply) or "go on", stream=True, tools=TOOLS)
+
+    assert len(api.sent) == len(replies) + 1
+    assert api.refused == ["thread_already_continued"]
 
 
 def test_another_login_does_not_get_the_latest_reply(marker: str) -> None:
