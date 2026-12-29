@@ -205,7 +205,13 @@ class ConversationSavings:
         self._listings: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
 
-    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
+    def novel(
+        self,
+        conversation_key: str | None,
+        cumulative: int | None,
+        baseline: int | None = None,
+        floor: int = 0,
+    ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
         ``cumulative`` is the conversation's running removed-token total as of
@@ -213,14 +219,26 @@ class ConversationSavings:
         conversation key and a total, which means "this path does not
         distinguish" -- the funnel then falls back to ``tokens_saved``, which
         is already novel-only on providers that freeze their cached prefix.
+
+        ``baseline`` is the total the conversation is left at, when that is not
+        ``cumulative``: a response that ends out of send order counts its own
+        removals against the old baseline but must not move it away from a
+        newer transcript's total.
+
+        ``floor`` is the credit the request was sent against
+        (:meth:`credit` when it went out), for a response that ends after a
+        newer, shorter one lowered the baseline: its removals are counted
+        against that credit, not the lowered baseline. It is the request's
+        own, so it never reaches a request sent later.
         """
         if not conversation_key or cumulative is None:
             return None
 
         total = max(0, int(cumulative))
         with self._lock:
-            previous = self._seen.get(conversation_key, 0)
-            self._seen[conversation_key] = total
+            previous = max(self._seen.get(conversation_key, 0), int(floor))
+            left = total if baseline is None else max(0, int(baseline))
+            self._seen[conversation_key] = left
             self._seen.move_to_end(conversation_key)
             while len(self._seen) > self._max:
                 self._seen.popitem(last=False)
@@ -313,6 +331,11 @@ class ConversationSavings:
             if not self._listings[key]:
                 del self._listings[key]
                 self._credits.pop(key, None)
+
+    def credit(self, conversation_key: str | None) -> int:
+        """The conversation's baseline now: what a request sent now is compared with."""
+        with self._lock:
+            return self._seen.get(conversation_key, 0) if conversation_key else 0
 
 
 _default = ConversationSavings()
