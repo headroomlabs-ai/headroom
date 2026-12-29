@@ -52,14 +52,15 @@ def _iter_rows(path: str) -> list[dict[str, Any]]:
     """Parse the observation JSONL, skipping malformed lines (best-effort)."""
     rows: list[dict[str, Any]] = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
+        # Decode one record at a time so a bad byte cannot discard adjacent observations.
+        with open(path, "rb") as f:
+            for raw_line in f:
                 try:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
                     row = json.loads(line)
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if isinstance(row, dict):
                     rows.append(row)

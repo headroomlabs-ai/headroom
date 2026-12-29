@@ -1637,6 +1637,7 @@ def test_init_subcommand_uses_group_options(monkeypatch) -> None:
         "anyllm_provider": None,
         "region": None,
         "memory": True,
+        "claude_routing": True,
     }
 
 
