@@ -4609,3 +4609,17 @@ async def test_ws_without_override_does_not_forward_client_query():
     _, calls = await _run_override_ws({"authorization": "Bearer sk-test"}, query="foo=1")
 
     assert "foo=1" not in calls[0][0][0]
+
+
+@pytest.mark.asyncio
+async def test_ws_forwarded_user_agent_is_not_duplicated(monkeypatch):
+    _patch_public_dns(monkeypatch)
+    _, calls = await _run_override_ws(
+        {
+            "authorization": "Bearer st-test",
+            "user-agent": "client/1",
+            "x-headroom-base-url": "https://opencode.ai",
+        }
+    )
+
+    assert calls[0][1]["user_agent_header"] is None

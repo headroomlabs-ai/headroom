@@ -9332,7 +9332,11 @@ class OpenAIHandlerMixin:
             )
 
             async def _dial_ws(address: str | None, open_timeout: float) -> Any:
-                attempt_kwargs = {"host": address} if address is not None else {}
+                attempt_kwargs: dict[str, Any] = {"host": address} if address is not None else {}
+                # Before websockets 16 the client appends its own User-Agent
+                # next to the forwarded one.
+                if any(name.lower() == "user-agent" for name in upstream_headers):
+                    attempt_kwargs["user_agent_header"] = None
                 return await ws_connect(
                     upstream_url,
                     additional_headers=upstream_headers,
