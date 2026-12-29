@@ -3292,6 +3292,107 @@ class TestPendingStatePersistence:
         "importance": 0.6,
     }
 
+    @pytest.mark.parametrize("delay", ["before_write", "during_write"])
+    def test_shutdown_snapshot_wins_over_older_flush(self, tmp_path, monkeypatch, delay):
+        """A cancelled debounce worker can still have a live filesystem thread."""
+        import json
+        from pathlib import Path
+
+        from headroom.memory import traffic_learner
+
+        db = tmp_path / "memory.db"
+        _init_db(db)
+        learner = TrafficLearner(backend=_FakeBackend(db), min_evidence=3)
+        started = threading.Event()
+        release = threading.Event()
+        write_text = Path.write_text
+        to_thread = asyncio.to_thread
+
+        def hold_first():
+            started.set()
+            assert release.wait(timeout=5)
+
+        def slow_write(path, data, *args, **kwargs):
+            if path == tmp_path / "pending_patterns.json.tmp" and not started.is_set():
+                hold_first()
+            return write_text(path, data, *args, **kwargs)
+
+        async def delayed_dispatch(write):
+            def run():
+                hold_first()
+                write()
+
+            await to_thread(run)
+
+        async def exercise():
+            await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+            # Start at the snapshot step without waiting for the debounce interval.
+            with monkeypatch.context() as gate:
+                if delay == "before_write":
+                    gate.setattr(traffic_learner.asyncio, "to_thread", delayed_dispatch)
+                else:
+                    gate.setattr(Path, "write_text", slow_write)
+                learner._flush_task = asyncio.create_task(learner._save_pending_state())
+                assert await to_thread(started.wait, 5)
+            await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+            shutdown = asyncio.create_task(learner.stop())
+            try:
+                await asyncio.wait([shutdown], timeout=0.2)
+            finally:
+                release.set()
+                await shutdown
+
+        # asyncio.run joins the executor, including the cancelled worker's thread.
+        asyncio.run(exercise())
+        pending = json.loads((tmp_path / "pending_patterns.json").read_text())
+        assert [entry["count"] for entry in pending["patterns"]] == [2]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_queued_shutdown_preserves_older_snapshot(self, tmp_path, monkeypatch):
+        """A queued shutdown write can be cancelled before its thread starts."""
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+
+        db = tmp_path / "memory.db"
+        _init_db(db)
+        learner = TrafficLearner(backend=_FakeBackend(db), min_evidence=3)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        queued = asyncio.Event()
+        release = threading.Event()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+
+            async def dispatch(write):
+                def hold_first():
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(timeout=5)
+                    write()
+
+                if started.is_set():
+                    future = loop.run_in_executor(executor, write)
+                    queued.set()
+                    await future
+                else:
+                    await loop.run_in_executor(executor, hold_first)
+
+            monkeypatch.setattr(asyncio, "to_thread", dispatch)
+            await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+            learner._flush_task = asyncio.create_task(learner._save_pending_state())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+                shutdown = asyncio.create_task(learner.stop())
+                await asyncio.wait_for(queued.wait(), 2)
+                shutdown.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await shutdown
+            finally:
+                release.set()
+
+        pending = json.loads((tmp_path / "pending_patterns.json").read_text())
+        assert [entry["count"] for entry in pending["patterns"]] == [1]
+
     @pytest.mark.asyncio
     async def test_pending_evidence_survives_restart(self, tmp_path):
         """2 sightings before restart + 1 after = saved with evidence_count 3."""
