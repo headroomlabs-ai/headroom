@@ -350,6 +350,14 @@ def test_another_login_does_not_get_the_latest_reply(marker: str) -> None:
     assert api.sent[-1]["thread"]["previous_message_id"] == reply["id"]
 
 
+def test_a_request_with_a_null_thread_goes_out_as_it_is(marker: str) -> None:
+    api = _ThreadApi(marker, [])
+    with _proxy_before(api) as client:
+        _send(client, STORED_REPLY, "hello", thread=None)
+
+    assert api.sent[0]["thread"] is None
+
+
 def test_only_the_last_turns_are_remembered() -> None:
     login = {"x-api-key": "test-key"}
     latest_replies = LatestReplies()
