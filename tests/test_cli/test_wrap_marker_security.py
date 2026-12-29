@@ -1612,8 +1612,9 @@ def test_init_claude_refuses_symlinked_project_settings_only(
         assert _env(outside)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9200"
 
 
-def test_unwrap_claude_keeps_gateway_that_replaced_provider_install_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("over_init", [False, True])
+def test_unwrap_claude_of_provider_install_keeps_gateway_and_knows_init_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over_init: bool
 ) -> None:
     settings = tmp_path / "home" / ".claude" / "settings.json"
     (tmp_path / "repo").mkdir()
@@ -1622,6 +1623,10 @@ def test_unwrap_claude_keeps_gateway_that_replaced_provider_install_route(
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    if over_init:
+        monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+        monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+        init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
     manifest = build_manifest(
         profile="default",
         preset="persistent-task",
@@ -1644,11 +1649,19 @@ def test_unwrap_claude_keeps_gateway_that_replaced_provider_install_route(
     manifest.mutations = [mutation]
     save_manifest(manifest)
     assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9200"
-    _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}})
+    if not over_init:
+        _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}})
     monkeypatch.setattr("headroom.cli.install._stop_deployment", lambda _manifest: None)
 
     result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--port", "9200"])
 
     assert result.exit_code == 0, result.output
     assert "Stopped Claude-owned persistent deployment 'default'" in result.output
-    assert _env(settings) == {"ANTHROPIC_BASE_URL": "https://gateway.example"}
+    if not over_init:
+        assert _env(settings) == {"ANTHROPIC_BASE_URL": "https://gateway.example"}
+        return
+    # Undoing the install restores init's URL; unwrap still knows it is init's.
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+    assert result.exit_code == 0, result.output
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)

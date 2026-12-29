@@ -1645,6 +1645,23 @@ def _payload_has_claude_init_hook(payload: Mapping[str, Any]) -> bool:
     return False
 
 
+def _claude_user_route_records(settings_path: Path, base_url: str) -> list[Path]:
+    """Paths under which global init recorded writing *base_url* to this same file.
+
+    Init records the path it was given; ``CLAUDE_CONFIG_DIR`` can name the
+    default settings through another spelling or a symlink.
+    """
+    from headroom.cli.init import _GLOBAL_PROFILE, _claude_routing_records
+
+    target = os.path.realpath(settings_path)
+    records = _claude_routing_records(_GLOBAL_PROFILE) or {}
+    return [
+        Path(recorded)
+        for recorded, url in records.items()
+        if url == base_url and os.path.realpath(recorded) == target
+    ]
+
+
 def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: int) -> bool:
     """Whether init or a provider-scope install wrote *base_url* to user settings.
 
@@ -1659,14 +1676,14 @@ def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: i
     )
     from headroom.install.state import list_manifests
 
-    records = _claude_routing_records(_GLOBAL_PROFILE)
-    if records is not None and records.get(str(settings_path)) == base_url:
+    if _claude_user_route_records(settings_path, base_url):
         return True
     for manifest in list_manifests():
-        written = manifest.tool_envs.get("claude", {}).get("ANTHROPIC_BASE_URL")
+        tool_env = manifest.tool_envs.get("claude")
+        written = tool_env.get("ANTHROPIC_BASE_URL") if isinstance(tool_env, dict) else None
         if written == base_url and _manifest_owns_claude_settings(manifest, settings_path):
             return True
-    if records is not None:
+    if _claude_routing_records(_GLOBAL_PROFILE) is not None:
         return False
     init_manifest = _load_manifest_quietly(_GLOBAL_PROFILE)
     ports = {port} if init_manifest is None else {port, init_manifest.port}
@@ -1711,7 +1728,8 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
             click.echo(
                 f"  Kept ANTHROPIC_BASE_URL={_url_origin(str(current_url))} in {path}: "
                 "`headroom init` and `headroom install` have no record of writing it. "
-                "If `headroom wrap vscode-claude` set it, run `headroom unwrap vscode-claude`."
+                "If `headroom wrap vscode-claude` set it, run `headroom unwrap vscode-claude`, "
+                "then `headroom unwrap claude` again."
             )
 
     if not _strip_claude_managed_payload(payload, env_keys=env_keys):
@@ -1720,7 +1738,10 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     _write_text(path, json.dumps(payload, indent=2) + "\n")
     _write_claude_init_owned_env(path, {})
     if owns_route:
-        _retire_claude_routing_record(path, _GLOBAL_PROFILE)
+        # Only the record of the URL just removed: reverting a provider install
+        # later in unwrap can restore init's own URL, which must stay recognisable.
+        for recorded in _claude_user_route_records(path, str(current_url)):
+            _retire_claude_routing_record(recorded, _GLOBAL_PROFILE)
     return True
 
 
