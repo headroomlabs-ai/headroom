@@ -89,7 +89,10 @@ V2_TOP = {
     "client_usage",
     "model_usage",
     "client_versions",
+    "credentials",
     "install",
+    "conversations",
+    "launch",
     "images",
 }
 
@@ -143,6 +146,7 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
     S._staged_images.clear()
     yield
     S._staged_strategies.clear()
@@ -150,6 +154,7 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    S._staged_credentials.clear()
     S._staged_images.clear()
 
 
@@ -923,6 +928,15 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
         {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
         for i in range(S.MAX_CLIENT_VERSIONS)
     ]
+    kinds = sorted(S._CREDENTIAL_KINDS)
+    payload["credentials"] = [
+        {"client": names[i // len(kinds)], "kind": kinds[i % len(kinds)], "n": 987_654_321}
+        for i in range(S.MAX_CREDENTIAL_ROWS)
+    ]
+    payload["launch"] = [
+        {"entrypoint": "claude-code-github-action", "workload": "other", **big}
+        for _ in range(S.MAX_LAUNCH_ROWS)
+    ]
     # The images section cannot be shed either: every (media, source, origin)
     # row of its closed vocabulary, and a full compression table.
     images = S._ImageTally()
@@ -1068,6 +1082,67 @@ def test_a_caller_supplied_client_name_never_reaches_the_usage_tables(beacon_on)
     assert payload["client_versions"] == []
 
 
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"authorization": "Bearer sk-ant-oat01-abc"}, "oauth"),
+        ({"authorization": "bearer  aaa.bbb.ccc"}, "oauth"),
+        ({"authorization": "Bearer sk-proj-abc"}, "api_key"),
+        ({"x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({"x-goog-api-key": "abc"}, "api_key"),
+        ({"authorization": "Bearer gateway-token"}, "other"),
+        ({"authorization": "AWS4-HMAC-SHA256 Credential=x"}, "other"),
+        ({"authorization": "Bearer gateway-token", "x-api-key": "sk-ant-api03-abc"}, "api_key"),
+        ({}, "none"),
+    ],
+)
+def test_credential_kind_ignores_the_user_agent(headers, expected):
+    from headroom.proxy.auth_mode import classify_credential
+
+    assert classify_credential({"user-agent": "claude-cli/2.1.311", **headers}) == expected
+
+
+def test_only_a_known_credential_kind_is_staged_and_the_harness_is_pooled(beacon_on):
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("claude-code", "oauth")
+    S.record_credential("acme-corp-billing", "api_key")
+    S.record_credential("claude-code", "sk-ant-api03-abc")
+    payload = emit(Outcome())
+    assert payload["credentials"] == [
+        {"client": "claude_code", "kind": "oauth", "n": 2},
+        {"client": "other", "kind": "api_key", "n": 1},
+    ]
+
+
+def test_a_login_request_the_middleware_stamps_as_codex_is_counted_under_codex(
+    beacon_on, monkeypatch
+):
+    # Codex Desktop's User-Agent names no known harness; the middleware stamps
+    # X-Client: codex on the Responses path. The credential row must use that
+    # identity, not the headers as they arrived.
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app
+
+    async def fake_handle(self, request):  # noqa: ANN001
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_openai_responses", fake_handle)
+    with TestClient(create_app(ProxyConfig())) as client:
+        S._staged_credentials.clear()
+        response = client.post(
+            "/v1/responses",
+            headers={
+                "user-agent": "Codex Desktop/1.2.3",
+                "authorization": "Bearer header.payload.signature",
+            },
+            json={"model": "gpt-5.3-codex"},
+        )
+        assert response.status_code == 200
+        assert dict(S._staged_credentials) == {("codex", "oauth"): 1}
+
+
 def test_the_known_client_list_covers_every_harness_the_proxy_can_name():
     from headroom.proxy.auth_policy import CLIENT_UA_MAP
     from headroom.telemetry.context import _KNOWN_WRAP_AGENTS
@@ -1173,5 +1248,6 @@ def test_the_proxy_reports_the_harness_release_it_was_called_by(beacon_on):
     rows: list[dict[str, Any]] = []
     S.get_session_aggregator().flush_all(emit=rows.append)
     assert rows[-1]["client_versions"] == [{"client": "claude_code", "version": "2.1.311", "n": 1}]
+    assert rows[-1]["credentials"] == [{"client": "claude_code", "kind": "api_key", "n": 1}]
     assert rows[-1]["client_usage"][0]["client"] == "claude_code"
     assert "host-a" not in json.dumps(rows[-1])
