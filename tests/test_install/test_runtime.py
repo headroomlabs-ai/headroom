@@ -26,6 +26,8 @@ from headroom.install.runtime import (
     _write_pid,
     acquire_runtime_start_lock,
     build_runtime_command,
+    capture_persistent_docker_env,
+    pull_persistent_docker_image,
     resolve_headroom_command,
     run_foreground,
     runtime_ownership,
@@ -282,6 +284,197 @@ def test_build_runtime_command_preserves_non_ascii_ambient_token(
     start_persistent_docker(manifest)
     assert captured["container_env"]["HEADROOM_PROXY_TOKEN"] == token
     assert token not in captured["command"]
+
+
+def test_docker_image_refresh_ignores_a_docker_shipped_by_the_checkout(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Pull and inspect run on update/restart; neither may start a repo's ``docker``."""
+    from tests._docker_lifecycle import docker_manifest
+
+    checkout = tmp_path / "checkout"
+    (checkout / "sub").mkdir(parents=True)
+    trusted_dir = tmp_path / "trusted"
+    for directory in (checkout / "bin", trusted_dir):
+        directory.mkdir()
+        exe = directory / ("docker.exe" if os.name == "nt" else "docker")
+        exe.write_text("")
+        exe.chmod(0o755)
+    monkeypatch.chdir(checkout / "sub")
+    monkeypatch.setenv("PATH", os.pathsep.join([os.path.join("..", "bin"), str(trusted_dir)]))
+    started: list[str] = []
+
+    def fake_run(argv, **kwargs):
+        started.append(argv[0])
+        return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    monkeypatch.setattr("headroom.install.runtime.run", fake_run)
+
+    pull_persistent_docker_image(docker_manifest())
+    capture_persistent_docker_env(docker_manifest())
+
+    assert [Path(exe).parent for exe in started] == [trusted_dir, trusted_dir]
+
+
+@pytest.mark.usefixtures("fake_docker")
+def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -> None:
+    monkeypatch.delenv("HEADROOM_PROXY_TOKEN", raising=False)
+    calls: list[list[str]] = []
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["docker", "inspect"]:
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout='["HEADROOM_PROXY_TOKEN=secret-token",'
+                '"HEADROOM_WORKSPACE_DIR=/tmp/headroom-home","PATH=/usr/bin"]',
+                stderr="",
+            )
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_subprocess_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("headroom.install.runtime.run", fake_run)
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", fake_subprocess_run)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset=InstallPreset.PERSISTENT_DOCKER.value,
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+    )
+    monkeypatch.setattr(
+        "headroom.install.runtime.build_runtime_command",
+        lambda m, **kwargs: [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            "headroom-default",
+            "--env",
+            "HEADROOM_WORKSPACE_DIR=/tmp/headroom-home",
+            *[
+                flag
+                for name in kwargs.get("preserved_env", {})
+                if name != "HEADROOM_WORKSPACE_DIR"
+                for flag in ("--env", name)
+            ],
+            m.image,
+            "--host",
+            "0.0.0.0",
+        ],
+    )
+
+    start_persistent_docker(manifest)
+
+    argv = captured["argv"]
+    assert "secret-token" not in " ".join(argv)
+    env_pos = argv.index("HEADROOM_PROXY_TOKEN")
+    assert argv[env_pos - 1] == "--env"
+    assert argv.index(manifest.image) > env_pos
+    # Explicitly passed env and non-prefixed env stay untouched.
+    assert "HEADROOM_WORKSPACE_DIR" not in argv
+    assert "PATH" not in argv
+    assert captured["env"]["HEADROOM_PROXY_TOKEN"] == "secret-token"
+    assert calls[0][:2] == ["docker", "inspect"]
+    assert "--type" in calls[0] and "container" in calls[0]
+    assert calls[1] == ["docker", "rm", "-f", "headroom-default"]
+
+
+def test_start_persistent_docker_replaces_aws_credential_set_without_old_token(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    fake.containers["headroom-default"] = {
+        "env": {
+            "AWS_ACCESS_KEY_ID": "old-key",
+            "AWS_SECRET_ACCESS_KEY": "old-secret",
+            "AWS_SESSION_TOKEN": "old-token",
+        },
+        "running": True,
+    }
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "new-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "new-secret")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    start_persistent_docker(docker_manifest())
+
+    env = fake.containers["headroom-default"]["env"]
+    assert env["AWS_ACCESS_KEY_ID"] == "new-key"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "new-secret"
+    assert "AWS_SESSION_TOKEN" not in env
+
+
+def test_start_persistent_docker_keeps_aws_session_creds_when_shell_has_none(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    fake.containers["headroom-default"] = {
+        "env": {
+            "AWS_ACCESS_KEY_ID": "old-key",
+            "AWS_SECRET_ACCESS_KEY": "old-secret",
+            "AWS_SESSION_TOKEN": "old-token",
+        },
+        "running": True,
+    }
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    start_persistent_docker(docker_manifest())
+
+    env = fake.containers["headroom-default"]["env"]
+    assert env["AWS_ACCESS_KEY_ID"] == "old-key"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "old-secret"
+    assert env["AWS_SESSION_TOKEN"] == "old-token"
+
+
+@pytest.mark.usefixtures("fake_docker")
+def test_build_runtime_command_inserts_preserved_env_before_matching_name_image(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """An image named like the container must still follow the env flags."""
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+        image="headroom-default",
+    )
+
+    command = build_runtime_command(manifest, preserved_env={"HEADROOM_OFFLINE": "1"})
+
+    image_pos = command.index("--host") - 1
+    assert command[image_pos] == "headroom-default"
+    env_pos = command.index("HEADROOM_OFFLINE")
+    assert command[env_pos - 1] == "--env"
+    assert env_pos < image_pos
+    assert "1" not in command  # value only travels via the docker run env
 
 
 @pytest.mark.usefixtures("fake_docker")
@@ -1863,7 +2056,7 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     )
     monkeypatch.setattr(
         "headroom.install.runtime.build_runtime_command",
-        lambda manifest: [
+        lambda manifest, **kwargs: [
             "docker",
             "run",
             "--rm",
@@ -1889,6 +2082,15 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     )
     start_persistent_docker(manifest)
     assert calls == [
+        [
+            "docker",
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{json .Config.Env}}",
+            "headroom-default",
+        ],
         ["docker", "rm", "-f", "headroom-default"],
         [
             "docker",
