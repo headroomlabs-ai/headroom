@@ -196,6 +196,9 @@ redis = ["dep:redis"]
 
 [dev-dependencies]
 proptest = "1"
+# CommonMark reference parser used only as a test oracle for TextCrusher's
+# fence-in-container guard; not linked into the library.
+pulldown-cmark = { version = "0.13", default-features = false }
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 

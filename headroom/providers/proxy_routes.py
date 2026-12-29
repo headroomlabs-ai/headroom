@@ -315,6 +315,7 @@ def _register_openai_responses_subpath_route(
             request,
             _api_target(proxy, "openai"),
             sub_path,
+            config=getattr(proxy, "config", None),
         )
 
     openai_responses_subpath.__name__ = (
@@ -786,6 +787,19 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
             "first_id": page[0] if page else None,
             "last_id": page[-1] if page else None,
         }
+
+    @app.get("/v1/model-catalog")
+    async def model_catalog(request: Request):
+        # Vibe asks its provider's api_base for the model catalog. Route it
+        # through the same upstream selection as /v1/models so the configured
+        # Mistral target (or x-headroom-base-url) serves it unchanged.
+        provider_name, base_url = await _model_metadata_route(request)
+        return await proxy.handle_passthrough(
+            request,
+            base_url,
+            "model-catalog",
+            provider_name,
+        )
 
     @app.get("/v1/models")
     async def list_models(request: Request):

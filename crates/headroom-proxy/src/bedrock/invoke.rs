@@ -704,6 +704,7 @@ mod tests {
         let state = AppState {
             config: std::sync::Arc::new(config),
             client: reqwest::Client::new(),
+            relay_client: reqwest::Client::new(),
             bedrock_credentials: None,
             drift_state: crate::cache_stabilization::drift_detector::DriftState::new(8),
             beta_sticky: crate::cache_stabilization::beta_sticky::BetaStickyState::new(8),
@@ -737,6 +738,7 @@ mod tests {
         let state = AppState {
             config: std::sync::Arc::new(config),
             client: reqwest::Client::new(),
+            relay_client: reqwest::Client::new(),
             bedrock_credentials: None,
             // PR-E6: small capacity is fine — the Bedrock URL builder
             // unit test never observes drift, but `AppState` requires
@@ -775,6 +777,7 @@ mod tests {
         let state = AppState {
             config: std::sync::Arc::new(config),
             client: reqwest::Client::new(),
+            relay_client: reqwest::Client::new(),
             bedrock_credentials: None,
             // PR-E6: see above — drift detector is unused by this
             // test; we just satisfy the struct shape.
