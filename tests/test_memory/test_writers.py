@@ -403,6 +403,22 @@ class TestGenericWriter:
         assert "tox -e build" in text
         assert "make build" not in text
 
+    def test_export_leaves_a_file_whose_open_code_fence_would_hide_the_section(
+        self, tmp_path: Path
+    ):
+        target = tmp_path / "HEADROOM_MEMORY.md"
+        original = "Build example:\n```sh\nmake\n"
+        target.write_text(original, encoding="utf-8")
+        writer = GenericMemoryWriter(project_path=tmp_path)
+        for content in ("Build with make all", "Build with tox -e build"):
+            entry = MemoryEntry(content=content, category="build", created_at=time.time())
+            result = writer.export([entry], dry_run=False)
+            assert result.files_written == []
+            assert result.memories_exported == 0
+            assert len(result.warnings) == 1
+            assert str(target) in result.warnings[0]
+        assert target.read_text(encoding="utf-8") == original
+
     def test_repeated_export_replaces_a_section_with_an_unclosed_code_example(self, tmp_path: Path):
         writer = GenericMemoryWriter(project_path=tmp_path)
         example = MemoryEntry(

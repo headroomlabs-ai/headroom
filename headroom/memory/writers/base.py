@@ -8,6 +8,7 @@ and priority ranking. Subclasses implement format-specific rendering.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
 from abc import ABC, abstractmethod
@@ -30,6 +31,8 @@ from ...managed_block import (
 MARKER_START = "<!-- headroom:memory:start -->"
 MARKER_END = "<!-- headroom:memory:end -->"
 MARKER_PATTERN = block_pattern(MARKER_START, MARKER_END)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -78,6 +81,7 @@ class ExportResult:
     memories_skipped_dedup: int = 0
     memories_skipped_budget: int = 0
     dry_run: bool = True
+    warnings: list[str] = field(default_factory=list)  # files left unchanged, and why
 
 
 def _estimate_tokens(text: str) -> int:
@@ -171,6 +175,19 @@ class AgentWriter(ABC):
 
         # Merge into existing file
         full_content = _merge_section(target, section)
+        span = find_managed_block(full_content, MARKER_START, MARKER_END)
+        if span is None or full_content[span[0] : span[1]] != section:
+            # Raw HTML or a code fence the file leaves open would hide the section: the
+            # next export could not find it and would add another copy every time.
+            warning = (
+                f"Left {target} unchanged: raw HTML or a code fence in it that is never "
+                f"closed (such as <pre> without </pre>, or ``` without its closing fence) "
+                f"would hide the Headroom memory section, so it could be neither found nor "
+                f"replaced. Close or remove it, then export again."
+            )
+            logger.warning("Skipping memory export: %s", warning)
+            result.warnings.append(warning)
+            return result
 
         result.files_written.append(target)
         result.content_by_file[str(target)] = full_content
