@@ -833,6 +833,10 @@ class TestStreamingMemoryContinuation:
 
         finalized = proxy._finalize_stream_response.await_args.kwargs["parsed_response"]
         assert [b.get("text") for b in finalized["content"]] == ["Saving that.", "Saved."]
+        # The turn's usage now sums two model requests; the finalizer is told
+        # how many extra ones so the outcome can say so (`continuation_rounds`).
+        state = proxy._finalize_stream_response.await_args.kwargs["stream_state"]
+        assert state["continuation_rounds"] == 1
 
     @pytest.mark.asyncio
     async def test_client_tool_in_same_round_returns_turn_to_client(self) -> None:
