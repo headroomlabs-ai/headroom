@@ -8192,6 +8192,9 @@ def unwrap_claude(
     _recover_claude_wrap_tool_search(_unwrap_settings_path)
     if _remove_claude_wrap_selfheal_hook(_unwrap_settings_path):
         click.echo("  Removed Headroom wrap self-heal SessionStart hook (issue #2221).")
+    if _managed_local_route is None:
+        # A wrap on another port hid init's route until the restore above.
+        _managed_local_route = _claude_project_managed_route(_unwrap_settings_path, port)
     if _managed_local_route is not None and _remove_claude_project_init_config(
         _unwrap_settings_path, _managed_local_route
     ):

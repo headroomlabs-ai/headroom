@@ -1089,8 +1089,9 @@ def test_wrap_claude_fallback_errors_when_managed_settings_override_route(
 # --- unwrap restores wrap state before stripping local init ---------------
 
 
+@pytest.mark.parametrize("wrap_port", [9200, 9201])
 def test_unwrap_claude_does_not_restore_stopped_init_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrap_port: int
 ) -> None:
     repo = tmp_path / "repo"
     settings = repo / ".claude" / "settings.local.json"
@@ -1105,7 +1106,7 @@ def test_unwrap_claude_does_not_restore_stopped_init_route(
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
     with mock.patch("os.getpid", return_value=999_999_999):
         wrap_cli._write_claude_wrap_base_url(
-            "http://127.0.0.1:9200", settings_path=settings, port=9200
+            f"http://127.0.0.1:{wrap_port}", settings_path=settings, port=wrap_port
         )
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
     monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
@@ -1119,6 +1120,31 @@ def test_unwrap_claude_does_not_restore_stopped_init_route(
     assert final.get("env") == {"KEEP": "1"}
     assert final.get("permissions") == {"allow": ["Read"]}
     assert not wrap_cli._payload_has_claude_init_hook(final)
+
+
+def test_unwrap_claude_restores_gateway_under_other_port_wrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    original = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200", "KEEP": "1"}}
+    _write_json(settings, original)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    with mock.patch("os.getpid", return_value=999_999_999):
+        wrap_cli._write_claude_wrap_base_url(
+            "http://127.0.0.1:9201", settings_path=settings, port=9201
+        )
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", "9200"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8")) == original
 
 
 def test_unwrap_claude_keeps_manual_route_after_no_routing_init(
