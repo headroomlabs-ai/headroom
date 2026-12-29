@@ -253,6 +253,10 @@ reachable via `x-headroom-base-url` through an outbound proxy, name it in
 `HEADROOM_ALLOWED_BASE_URLS` — an explicit operator decision to admit that
 destination by name, which also turns off the resolve-and-pin check for it.
 
+Both knobs that bound this guard — `HEADROOM_ALLOWED_BASE_URLS` and
+`HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S` — are editable from the dashboard settings
+page (`/dashboard/settings`, Advanced → Endpoints), which persists them to
+`settings.json`; they are read at proxy startup, so a restart applies them.
 ## SmartCrusher Configuration
 
 Fine-tune JSON compression behavior:
