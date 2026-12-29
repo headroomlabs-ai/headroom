@@ -849,8 +849,9 @@ def test_untouched_thinking_lets_tool_compaction_reach_the_wire(
     assert "wire_mutations_discarded" not in outcome.tags
 
 
-def _openai_responses_body_bytes(*, stream: bool) -> bytes:
-    payload = {
+def _openai_responses_body_bytes(*, stream: bool, store_false: bool = True) -> bytes:
+    """Without ``store_false`` the field is omitted and ChatGPT auth makes the proxy add it."""
+    payload: dict[str, object] = {
         "model": "gpt-5.5",
         "input": [
             {
@@ -866,6 +867,10 @@ def _openai_responses_body_bytes(*, stream: bool) -> bytes:
         ],
         "stream": stream,
     }
+    if store_false:
+        # ChatGPT rejects anything but store=false, so a request that already
+        # sends it needs no rewrite and can pass through byte-for-byte.
+        payload["store"] = False
     return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -1879,6 +1884,54 @@ def test_openai_responses_codex_desktop_zstd_stream_passthrough_strips_content_e
 
     _assert_openai_responses_encoded_passthrough(transport, decoded_body)
     _assert_outbound_passthrough_log(records, forwarder="streaming")
+
+
+@pytest.mark.parametrize(
+    ("encoding", "stream", "forwarder"),
+    [
+        ("gzip", False, "openai_responses"),
+        ("gzip", True, "streaming"),
+        ("zstd", True, "streaming"),
+    ],
+)
+def test_openai_responses_encoded_request_without_store_forwards_the_store_rewrite(
+    encoding: str, stream: bool, forwarder: str
+) -> None:
+    """ChatGPT auth with ``store`` omitted: the proxy adds store=false, so the
+    decoded body goes out as canonical JSON, never the client's bytes."""
+    decoded_body = _openai_responses_body_bytes(stream=stream, store_false=False)
+    if encoding == "zstd":
+        encoded_body = pytest.importorskip("zstandard").ZstdCompressor().compress(decoded_body)
+    else:
+        encoded_body = gzip.compress(decoded_body)
+    client, transport = _make_no_optimize_app()
+    proxy_logger, handler, prev_level, records = _start_proxy_log_capture()
+
+    try:
+        response = client.post(
+            "/v1/responses",
+            headers=_openai_responses_codex_headers(encoding),
+            content=encoded_body,
+        )
+    finally:
+        _stop_proxy_log_capture(proxy_logger, handler, prev_level)
+
+    assert response.status_code == 200, response.text
+    expected = serialize_body_canonical({**json.loads(decoded_body), "store": False})
+    assert transport.captured_body == expected
+    assert transport.captured_headers is not None
+    captured_headers = {key.lower(): value for key, value in transport.captured_headers.items()}
+    assert "content-encoding" not in captured_headers
+    assert captured_headers.get("content-length") == str(len(expected))
+    messages = [record.getMessage() for record in records]
+    assert any(
+        "event=outbound_request" in message
+        and f"forwarder={forwarder}" in message
+        and "body_mutated=true" in message
+        and "mutation_reasons=chatgpt_store_false" in message
+        and "source=canonical" in message
+        for message in messages
+    ), messages
 
 
 # ---------------------------------------------------------------------------

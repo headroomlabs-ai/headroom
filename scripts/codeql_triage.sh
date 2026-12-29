@@ -127,8 +127,13 @@ fi
   echo
   echo "All open alerts: https://github.com/$REPO/security/code-scanning"
 } > body.md
+# Every open security issue needs a priority label: P1 while critical/high
+# alerts are open, P3 for the record-only review.
+priority=P3
+if [ "$count" -gt 0 ]; then priority=P1; fi
 gh issue create --repo "$REPO" \
   --title "CodeQL triage: week of $week_start ($count critical/high open)" \
   --body-file body.md \
   --assignee "$TRIAGE_ASSIGNEE" \
-  --label security
+  --label security \
+  --label "$priority"

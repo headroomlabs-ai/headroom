@@ -1,0 +1,43 @@
+1→import os
+2→
+3→
+4→def handler_0(value):
+5→    total_0 = value * 0
+6→    total_1 = value * 1
+7→    total_2 = value * 2
+8→    total_3 = value * 3
+9→    total_4 = value * 4
+10→    total_5 = value * 5
+11→    total_6 = value * 6
+12→    total_7 = value * 7
+13→    total_8 = value * 8
+14→    total_9 = value * 9
+15→    return value + 0
+16→
+17→
+18→def handler_1(value):
+19→    total_0 = value * 0
+20→    total_1 = value * 1
+21→    total_2 = value * 2
+22→    total_3 = value * 3
+23→    total_4 = value * 4
+24→    total_5 = value * 5
+25→    total_6 = value * 6
+26→    total_7 = value * 7
+27→    total_8 = value * 8
+28→    total_9 = value * 9
+29→    return value + 1
+30→
+31→
+32→def handler_2(value):
+33→    total_0 = value * 0
+34→    total_1 = value * 1
+35→    total_2 = value * 2
+36→    total_3 = value * 3
+37→    total_4 = value * 4
+38→    total_5 = value * 5
+39→    total_6 = value * 6
+40→    total_7 = value * 7
+41→    total_8 = value * 8
+42→    total_9 = value * 9
+43→    return value + 2
