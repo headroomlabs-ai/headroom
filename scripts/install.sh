@@ -97,7 +97,10 @@ append_passthrough_envs() {
 
   for name in $(compgen -e); do
     case "${name}" in
-      HEADROOM_*|ANTHROPIC_*|OPENAI_*|GEMINI_*|AWS_*|AZURE_*|VERTEX_*|GOOGLE_*|GOOGLE_CLOUD_*|MISTRAL_*|GROQ_*|OPENROUTER_*|XAI_*|TOGETHER_*|COHERE_*|OLLAMA_*|LITELLM_*|OTEL_*|SUPABASE_*|QDRANT_*|NEO4J_*|LANGSMITH_*)
+      # DO_NOT_TRACK is the provider-agnostic opt-out the beacon honours, so it
+      # has no HEADROOM_ prefix to ride in on. Listed verbatim so a host that
+      # set only this preference keeps it inside the container.
+      HEADROOM_*|ANTHROPIC_*|OPENAI_*|GEMINI_*|AWS_*|AZURE_*|VERTEX_*|GOOGLE_*|GOOGLE_CLOUD_*|MISTRAL_*|GROQ_*|OPENROUTER_*|XAI_*|TOGETHER_*|COHERE_*|OLLAMA_*|LITELLM_*|OTEL_*|SUPABASE_*|QDRANT_*|NEO4J_*|LANGSMITH_*|DO_NOT_TRACK)
         ref+=(--env "${name}")
         ;;
     esac

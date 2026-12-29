@@ -610,3 +610,66 @@ def test_coalesced_savings_rows_count_every_event_in_text_and_summary():
     by_source = {row["source"]: row["events"] for row in build_perf_summary(report)["by_source"]}
     assert by_source == {"tool_search": 3, "router": 1}
     assert "tool_search: 3 events" in analyzer.format_report(report)
+
+
+def _report_with_transform_coverage(perf_saved: int, transform_saved: int) -> PerfReport:
+    return PerfReport(
+        perf_records=[
+            PerfRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                request_id="hr_1",
+                tokens_before=perf_saved + 1000,
+                tokens_after=1000,
+                tokens_saved=perf_saved,
+                transforms=["content_router"],
+            )
+        ],
+        transform_records=[
+            TransformRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                name="content_router",
+                tokens_before=perf_saved + 1000,
+                tokens_after=perf_saved + 1000 - transform_saved,
+                tokens_saved=transform_saved,
+            )
+        ],
+    )
+
+
+def test_transform_table_hidden_when_stage_lines_cover_small_share():
+    """#5348: 238K stage-level saved against 10.5M PERF total is a sliver."""
+    out = analyzer.format_report(_report_with_transform_coverage(10_505_768, 237_868))
+    assert "Transform Effectiveness" not in out
+    assert "content_router:" not in out
+
+
+def test_transform_table_shown_when_stage_lines_cover_total():
+    out = analyzer.format_report(_report_with_transform_coverage(1000, 1000))
+    assert "Transform Effectiveness" in out
+    assert "content_router: 50.0% avg reduction, 1 uses, 1,000 saved" in out
+
+
+def test_transform_table_shown_when_perf_total_is_zero():
+    report = PerfReport(
+        perf_records=[
+            PerfRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                request_id="hr_1",
+                tokens_before=1000,
+                tokens_after=1000,
+                tokens_saved=0,
+            )
+        ],
+        transform_records=[
+            TransformRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                name="content_router",
+                tokens_before=1000,
+                tokens_after=600,
+                tokens_saved=400,
+            )
+        ],
+    )
+    out = analyzer.format_report(report)
+    assert "Transform Effectiveness" in out
+    assert "content_router: 40.0% avg reduction, 1 uses, 400 saved" in out
