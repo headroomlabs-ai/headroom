@@ -9,6 +9,7 @@ path-listing and diff folds from matching any line.
 
 from __future__ import annotations
 
+import runpy
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -220,9 +221,15 @@ def test_index_line_in_a_commit_message_stays(patch: str, ending: Callable[[str]
     assert out == patch.replace(ending("index 814f4a4..879de50 100644\n"), "")
 
 
+def test_binary_only_fixture_is_what_its_script_records() -> None:
+    script = Path(__file__).parents[1] / "scripts" / "record_binary_diff_fixture.py"
+
+    assert runpy.run_path(str(script))["record"]() == _fixture("git_diff_binary_only.patch", _lf)
+
+
 @pytest.mark.parametrize("ending", [_lf, _crlf])
 def test_binary_only_diff_passes_the_router_whole(ending: Callable[[str], str]) -> None:
-    # Real ``git diff --binary`` of one image, over the diff compressor's 50-line
+    # Real ``git diff --binary`` of one file, over the diff compressor's 50-line
     # floor. It keeps its index line, so no lossless fold shrinks it, and the
     # diff compressor would drop its payload and its index line.
     patch = _fixture("git_diff_binary_only.patch", ending)
