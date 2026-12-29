@@ -10,12 +10,13 @@ import httpx
 import pytest
 from starlette.datastructures import Headers
 
-from headroom.proxy.auth_mode import classify_client
+from headroom.proxy.auth_mode import AuthMode, classify_client
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 from headroom.proxy.helpers import (
     inject_tool_search_deferral_openai,
     openai_tool_search_client_supported,
 )
+from headroom.transforms.compression_policy import policy_for_mode
 
 TOOL_SEARCH_MODEL = "gpt-5.5"
 
@@ -274,7 +275,9 @@ def test_custom_base_path_excludes_the_reported_harness() -> None:
         )
     )
 
-    assert seen == [{"client": "opencode"}]
+    assert seen == [
+        {"client": "opencode", "compression_policy": policy_for_mode(AuthMode.PAYG)},
+    ]
 
 
 def test_custom_base_path_leaves_other_clients_alone() -> None:
@@ -289,7 +292,9 @@ def test_custom_base_path_leaves_other_clients_alone() -> None:
         )
     )
 
-    assert seen == [{"client": "codex"}]
+    assert seen == [
+        {"client": "codex", "compression_policy": policy_for_mode(AuthMode.SUBSCRIPTION)},
+    ]
 
 
 # --- production route: the native /v1/responses handler -----------------------
@@ -365,8 +370,22 @@ def _responses_body() -> dict[str, object]:
     ("user_agent", "expected"),
     [
         # No conversation id in the body or headers: hooks get no conversation.
-        ("opencode/0.4.2", {"client": "opencode", "conversation": None}),
-        ("codex-cli/1.2.3", {"client": "codex", "conversation": None}),
+        (
+            "opencode/0.4.2",
+            {
+                "client": "opencode",
+                "conversation": None,
+                "compression_policy": policy_for_mode(AuthMode.PAYG),
+            },
+        ),
+        (
+            "codex-cli/1.2.3",
+            {
+                "client": "codex",
+                "conversation": None,
+                "compression_policy": policy_for_mode(AuthMode.SUBSCRIPTION),
+            },
+        ),
     ],
 )
 def test_native_responses_route_carries_the_client_decision(
@@ -414,8 +433,14 @@ def test_native_responses_route_carries_the_client_decision(
 @pytest.mark.parametrize(
     ("user_agent", "expected"),
     [
-        ("opencode/0.4.2", {"client": "opencode"}),
-        ("codex-cli/1.2.3", {"client": "codex"}),
+        (
+            "opencode/0.4.2",
+            {"client": "opencode", "compression_policy": policy_for_mode(AuthMode.PAYG)},
+        ),
+        (
+            "codex-cli/1.2.3",
+            {"client": "codex", "compression_policy": policy_for_mode(AuthMode.SUBSCRIPTION)},
+        ),
     ],
 )
 def test_websocket_route_carries_the_client_decision(

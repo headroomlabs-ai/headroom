@@ -9,12 +9,14 @@ replacements back into their native request shape.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Protocol
+from typing import Any, Protocol
 
 from headroom.ccr_files import FileRetrieval
 
+from .compression_policy import CompressionPolicy
 from .content_router import (
     CompressionStrategy,
     ContentRouter,
@@ -258,6 +260,35 @@ def check_unit_protection(unit: CompressionUnit) -> str | None:
     return None
 
 
+@contextmanager
+def request_router_options(
+    router: ContentRouter,
+    *,
+    target_ratio: float | None = None,
+    compression_policy: CompressionPolicy | None = None,
+) -> Iterator[None]:
+    """Bind one request's router options around a direct ``compress()`` call.
+
+    ``ContentRouter.apply()`` takes these as kwargs. The unit and batch adapters
+    call ``compress()`` instead, so they bind the options here. ``None`` leaves
+    an option as it is. Enter this after ``share_request_deadline``, which
+    replaces the whole per-request state.
+    """
+    options: dict[str, Any] = {
+        "_runtime_target_ratio": target_ratio,
+        "_runtime_compression_policy": compression_policy,
+    }
+    bound = {name: value for name, value in options.items() if value is not None}
+    prior = {name: getattr(router, name, None) for name in bound}
+    for name, value in bound.items():
+        setattr(router, name, value)
+    try:
+        yield
+    finally:
+        for name, value in prior.items():
+            setattr(router, name, value)
+
+
 def compress_unit_with_router(
     unit: CompressionUnit,
     *,
@@ -265,6 +296,7 @@ def compress_unit_with_router(
     tokenizer: TokenCounterLike,
     target_ratio: float | None = None,
     deadline_started_at: float | None = None,
+    compression_policy: CompressionPolicy | None = None,
 ) -> UnitCompressionResult:
     """Compress one safe text unit through ContentRouter.
 
@@ -275,6 +307,9 @@ def compress_unit_with_router(
     belongs to (see ``ContentRouter.share_request_deadline``). Once that
     deadline has passed the unit is returned unchanged without entering the
     router.
+
+    ``compression_policy`` is the request's auth-mode policy, as passed to
+    ``ContentRouter.apply()``.
     """
 
     tokens_before = tokenizer.count_text(unit.text)
@@ -311,18 +346,14 @@ def compress_unit_with_router(
     if deadline_started_at is not None and not router.share_request_deadline(deadline_started_at):
         return _with_reason(reason="deadline_exceeded")
 
-    prior_target_ratio = getattr(router, "_runtime_target_ratio", None)
-    if target_ratio is not None:
-        router._runtime_target_ratio = target_ratio
     if _CCR_MARKER_RE.search(unit.text):
-        try:
+        with request_router_options(
+            router, target_ratio=target_ratio, compression_policy=compression_policy
+        ):
             replacement, marker_transforms, router_result = _compress_live_text_with_markers(
                 unit,
                 router=router,
             )
-        finally:
-            if target_ratio is not None:
-                router._runtime_target_ratio = prior_target_ratio
         if replacement == unit.text:
             return _with_reason(
                 router_result=router_result,
@@ -354,16 +385,15 @@ def compress_unit_with_router(
             reason_category="applied",
         )
 
-    try:
+    with request_router_options(
+        router, target_ratio=target_ratio, compression_policy=compression_policy
+    ):
         router_result = router.compress(
             unit.text,
             context=unit.context,
             question=unit.question,
             bias=unit.bias,
         )
-    finally:
-        if target_ratio is not None:
-            router._runtime_target_ratio = prior_target_ratio
     replacement = _render_tool_retrieval(unit, router, unit.text, router_result.compressed)
     strategy = router_result.strategy_used.value
     if replacement == unit.text:
