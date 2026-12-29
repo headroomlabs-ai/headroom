@@ -95,7 +95,8 @@ class TestCohereProvider:
         """Fallback table: command-light must not be shadowed by command pricing."""
         monkeypatch.setattr("headroom.providers.cohere.LITELLM_AVAILABLE", False)
         cost = provider.estimate_cost(
-            input_tokens=1_000_000, output_tokens=500_000,
+            input_tokens=1_000_000,
+            output_tokens=500_000,
             model="command-light",
         )
         assert cost == pytest.approx(0.60)
