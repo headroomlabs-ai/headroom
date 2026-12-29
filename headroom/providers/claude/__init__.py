@@ -30,6 +30,7 @@ from .runtime import (
     resolve_1m_model,
 )
 from .vscode import (
+    VSCODE_CLAUDE_TOOL_SEARCH,
     claude_user_settings_path,
     configure_vscode_claude_settings,
     remove_vscode_claude_settings,
@@ -47,6 +48,7 @@ __all__ = [
     "resolve_vscode_claude_model",
     "resolve_vscode_claude_model_for_instructions",
     "vscode_claude_proxy_url",
+    "VSCODE_CLAUDE_TOOL_SEARCH",
     "DEFAULT_API_URL",
     "DEFAULT_1M_MODEL",
     "HEADROOM_1M_MODEL_ENV",
