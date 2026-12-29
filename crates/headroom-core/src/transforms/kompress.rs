@@ -873,6 +873,10 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
+/// Characters that may follow a complete field value.
+const TRAILING: [char; 8] = [']', ')', '.', ',', ';', ':', '!', '?'];
+const STRING_PREFIXES: [&str; 8] = ["r", "u", "b", "f", "br", "rb", "fr", "rf"];
+
 /// Whether brackets pair up outside double quotes, ignoring trailing group closers.
 fn brackets_balance(value: &str, suffix_start: usize) -> bool {
     let mut expected = Vec::new();
@@ -945,6 +949,143 @@ fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
         && inner.chars().next_back().is_some_and(py_is_word))
 }
 
+/// Whether an unpaired quote after a word may open a value with spaces, as in r"a b".
+fn may_span_words(before: &str, quote: char) -> bool {
+    if quote == '"' {
+        return !before.ends_with(|c: char| c.is_ascii_digit());
+    }
+    STRING_PREFIXES
+        .iter()
+        .any(|prefix| prefix.eq_ignore_ascii_case(before))
+}
+
+/// Find the closing quote on the same line, as a word index and a byte offset
+/// in that word. `searched` holds the word before which no closing quote
+/// exists, so repeated unpaired quotes do not scan the line again.
+fn find_quote_end(
+    words: &[&str],
+    line_ids: &[usize],
+    (start, offset): (usize, usize),
+    quote: char,
+    windows_path: bool,
+    searched: &mut usize,
+) -> Option<(usize, usize)> {
+    let only_trailing = |text: &str| text.chars().all(|c| TRAILING.contains(&c));
+    let mut fallback = None;
+    let mut last = if start < *searched {
+        start + 1
+    } else {
+        words.len()
+    };
+    for i in start..last {
+        if line_ids[i] != line_ids[start] {
+            last = i;
+            break;
+        }
+        let word = words[i];
+        let from = if i == start { offset } else { 0 };
+        let mut previous = word[..from].chars().next_back();
+        let mut chars = word[from..].char_indices();
+        while let Some((index, ch)) = chars.next() {
+            let index = from + index;
+            let following = word[index + ch.len_utf8()..].chars().next();
+            if ch == '\\' {
+                // A Windows directory may end in a backslash before its quote.
+                if windows_path && following == Some(quote) && only_trailing(&word[index + 2..]) {
+                    return Some((i, index + 1));
+                }
+                previous = chars.next().map(|(_, escaped)| escaped);
+                continue;
+            }
+            if ch == quote {
+                if i != start
+                    && matches!(previous, None | Some('=' | '[' | '('))
+                    && following.is_some_and(|c| !TRAILING.contains(&c))
+                {
+                    // This quote opens another value, so the first one is unpaired.
+                    *searched = i;
+                    return fallback;
+                }
+                if quote == '"'
+                    || !(previous.is_some_and(py_is_word) && following.is_some_and(py_is_word))
+                {
+                    return Some((i, index));
+                }
+                // An apostrophe closes the value only when nothing else does.
+                if i == start && fallback.is_none() {
+                    fallback = Some((i, index));
+                }
+            }
+            previous = Some(ch);
+        }
+    }
+    *searched = last.max(*searched);
+    fallback
+}
+
+/// Track the groups a field value opens and closes. Returns the last word it reaches.
+fn scan_field_value(
+    words: &[&str],
+    line_ids: &[usize],
+    mut word_index: usize,
+    mut offset: usize,
+    closers: &mut Vec<(char, bool)>,
+    searched: &mut [usize; 2],
+) -> usize {
+    let mut windows_path = WINDOWS_FIELD_PATH.is_match(words[word_index]);
+    'words: loop {
+        let value = &words[word_index][offset..];
+        let suffix_start = value.trim_end_matches(TRAILING).len();
+        let balanced = brackets_balance(value, suffix_start);
+        let mut quote_end = None;
+        let mut chars = value.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if quote_end.is_some_and(|end| index <= end) {
+                continue;
+            }
+            match ch {
+                '\\' if !windows_path => {
+                    chars.next();
+                }
+                '"' | '\'' => {
+                    let opens = opens_quote(value, index, ch, balanced);
+                    if !opens && !may_span_words(&value[..index], ch) {
+                        continue;
+                    }
+                    let from = (word_index, offset + index + 1);
+                    let searched = &mut searched[usize::from(ch == '"')];
+                    match find_quote_end(words, line_ids, from, ch, windows_path, searched) {
+                        None if opens => return word_index,
+                        None => {}
+                        Some((word, end)) if word == word_index => quote_end = Some(end - offset),
+                        Some((word, end)) => {
+                            // Continue after the closing quote in a later word.
+                            word_index = word;
+                            offset = end + 1;
+                            windows_path = false;
+                            continue 'words;
+                        }
+                    }
+                }
+                '[' => closers.push((']', false)),
+                '(' => closers.push((')', false)),
+                ']' | ')' => {
+                    if index >= suffix_start {
+                        close_field_group(closers, ch, true);
+                    } else if closers.last().is_some_and(|&(end, _)| end == ch) {
+                        closers.pop();
+                    }
+                    if closers.is_empty() {
+                        return word_index;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return word_index;
+    }
+}
+
 // A lone delimiter value may have closed its group. Prefer a literal value
 // unless a later delimiter needs to close an outer group.
 fn close_field_group(closers: &mut Vec<(char, bool)>, end: char, attached: bool) -> bool {
@@ -972,7 +1113,13 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         return;
     }
     let mut closers = Vec::new();
+    let mut searched = [0; 2];
+    let mut next_word = 0;
     for (i, word) in words.iter().enumerate() {
+        // A quoted value may already have covered this word.
+        if i < next_word {
+            continue;
+        }
         if i > 0 && line_ids[i] != line_ids[i - 1] {
             closers.clear();
         }
@@ -989,7 +1136,8 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
         if is_must_keep(word) {
             kept_ids.insert(i);
         }
-        if closers.is_empty() && !word.starts_with(['[', '(']) {
+        let grouped = !closers.is_empty() || word.starts_with(['[', '(']);
+        if !grouped && !word.contains(['"', '\'']) {
             continue;
         }
         // A retained URL can contain more equals signs in its query.
@@ -1012,35 +1160,15 @@ fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids:
             }
         }
         let value = value.strip_prefix([']', ')']).unwrap_or(value);
-        let windows_path = WINDOWS_FIELD_PATH.is_match(word);
-        let mut quote = None;
-        let suffix_start = value
-            .trim_end_matches([']', ')', '.', ',', ';', ':', '!', '?'])
-            .len();
-        let balanced = brackets_balance(value, suffix_start);
-        let mut chars = value.char_indices();
-        while let Some((index, ch)) = chars.next() {
-            match ch {
-                '\\' if quote.is_some() || !windows_path => {
-                    chars.next();
-                }
-                _ if quote == Some(ch) => quote = None,
-                _ if quote.is_some() => {}
-                '"' | '\'' if opens_quote(value, index, ch, balanced) => quote = Some(ch),
-                '[' => closers.push((']', false)),
-                '(' => closers.push((')', false)),
-                ']' | ')' => {
-                    if index >= suffix_start {
-                        close_field_group(&mut closers, ch, true);
-                    } else if closers.last().is_some_and(|&(end, _)| end == ch) {
-                        closers.pop();
-                    }
-                    if closers.is_empty() {
-                        break;
-                    }
-                }
-                _ => {}
-            }
+        let offset = word.len() - value.len();
+        let last = scan_field_value(words, line_ids, i, offset, &mut closers, &mut searched);
+        if last > i {
+            // Keep a quoted value whole, including its spaces and closing quote.
+            kept_ids.extend(i..=last);
+            next_word = last + 1;
+        }
+        if !grouped {
+            closers.clear();
         }
     }
 }
@@ -2874,6 +3002,86 @@ mod tests {
             (
                 "[pattern=']' status=active ]",
                 "[pattern=']' status=active ]",
+            ),
+            (
+                r#"[status=active message="disk full" ]"#,
+                r#"[status=active message="disk full" ]"#,
+            ),
+            (
+                r#"(status=active message="disk is full" )"#,
+                r#"(status=active message="disk is full" )"#,
+            ),
+            (
+                r#"[status=active (message="disk full") ]"#,
+                r#"[status=active (message="disk full") ]"#,
+            ),
+            (
+                r#"[message="disk full", region=west ]"#,
+                r#"[message="disk full", region=west ]"#,
+            ),
+            (
+                r#"[status=active message='disk full' ]"#,
+                r#"[status=active message='disk full' ]"#,
+            ),
+            (
+                r#"[status=active message='can't open file' ]"#,
+                r#"[status=active message='can't open file' ]"#,
+            ),
+            (
+                r#"[status=active message="a ] b" region=west ]"#,
+                r#"[status=active message="a ] b" region=west ]"#,
+            ),
+            (
+                r#"[status=active message="say \"hi there\" now" ]"#,
+                r#"[status=active message="say \"hi there\" now" ]"#,
+            ),
+            (
+                r#"[status=active pattern=r"a [" ]"#,
+                r#"[status=active pattern=r"a [" ]"#,
+            ),
+            (
+                r#"[status=active pattern=rb'a (' ]"#,
+                r#"[status=active pattern=rb'a (' ]"#,
+            ),
+            (
+                r#"[status=active path="C:\my docs\" region=west ]"#,
+                r#"[status=active path="C:\my docs\" region=west ]"#,
+            ),
+            (
+                r#"[a="x y",b="z w" ]"#,
+                r#"[a="x y",b="z w" ]"#,
+            ),
+            (
+                r#"message="disk full""#,
+                r#"message="disk full""#,
+            ),
+            (
+                r#"message='disk is full',"#,
+                r#"message='disk is full',"#,
+            ),
+            (
+                r#"[status=active message=" disk full " ]"#,
+                r#"[status=active message=" disk full " ]"#,
+            ),
+            (
+                r#"message="disk full"#,
+                r#"message="disk"#,
+            ),
+            (
+                r#"[status=active size=6" free ]"#,
+                r#"[status=active size=6""#,
+            ),
+            (
+                r#"[status=active owner="disk region="west" ]"#,
+                r#"[status=active owner="disk region="west" ]"#,
+            ),
+            (
+                r#"message="disk full" now"#,
+                r#"message="disk full""#,
+            ),
+            (
+                r#"owner=O'Brien met O'Connor"#,
+                r#"owner=O'Brien"#,
             ),
             (
                 r#"[status=active (region=west owner=O'Brien) ]"#,

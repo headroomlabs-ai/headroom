@@ -274,6 +274,21 @@ class TestMustKeepCompression:
             "[status=active (height=6'2\"x(8'1\")) ]",
             '(pattern=v2"abc[" status=active )',
             "[path=O'Connor\"[\"/report[Q1's].txt status=active ]",
+            '[status=active message="disk full" ]',
+            '(status=active message="disk is full" )',
+            '[status=active (message="disk full") ]',
+            '[message="disk full", region=west ]',
+            "[status=active message='disk full' ]",
+            "[status=active message='can't open file' ]",
+            '[status=active message="a ] b" region=west ]',
+            '[status=active message="say \\"hi there\\" now" ]',
+            '[status=active pattern=r"a [" ]',
+            "[status=active pattern=rb'a (' ]",
+            '[status=active path="C:\\my docs\\" region=west ]',
+            '[a="x y",b="z w" ]',
+            'message="disk full"',
+            "message='disk is full',",
+            '[status=active message=" disk full " ]',
         ]:
             kept = set()
             words = group.split()
@@ -295,6 +310,28 @@ class TestMustKeepCompression:
         kept = set()
         kc._add_kompress_must_keep_words(kept, ["[status=items[0]", "];"], 0)
         assert kept == {0, 1}
+
+    def test_quoted_values_end_at_the_matching_quote(self, monkeypatch):
+        monkeypatch.delenv(_KOMPRESS_MUST_KEEP_ENV, raising=False)
+        for text, expected in [
+            ('message="disk full', 'message="disk'),
+            ('[status=active size=6" free ]', '[status=active size=6"'),
+            (
+                '[status=active owner="disk region="west" ]',
+                '[status=active owner="disk region="west" ]',
+            ),
+            ('message="disk full" now', 'message="disk full"'),
+            ("owner=O'Brien met O'Connor", "owner=O'Brien"),
+        ]:
+            kept = set()
+            words = text.split()
+            kc._add_kompress_must_keep_words(kept, words, 0)
+            assert " ".join(words[i] for i in sorted(kept)) == expected
+
+        # The quote closes on another line, so only the first word is a field.
+        kept = set()
+        kc._add_kompress_must_keep_words(kept, ['[message="disk', 'full"', "]"], 0, [0, 1, 1])
+        assert kept == {0}
 
     def test_field_closers_stay_on_their_source_line(self, monkeypatch):
         _install_fake_kompress(monkeypatch)

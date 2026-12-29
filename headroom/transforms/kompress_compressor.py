@@ -64,6 +64,8 @@ _WINDOWS_FIELD_PATH = re.compile(
 _LETTERS = re.compile(r"[^\W0-9]+")
 _DIMENSION_UNITS = {"x", "by", "in", "ft", "yd", "mm", "cm", "m"}
 _DIMENSION_WORDS = _DIMENSION_UNITS | {"w", "h", "d", "l"}
+_TRAILING = "]).,;:!?"
+_STRING_PREFIXES = {"r", "u", "b", "f", "br", "rb", "fr", "rf"}
 _FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
 _FIELD_RE = re.compile(
     # A group may span words. For a word with an opening bracket, a closing
@@ -204,6 +206,111 @@ def _opens_quote(value: str, index: int, balanced: bool) -> bool:
     return not (balanced and _is_word_char(value[index + 1]) and _is_word_char(value[end - 1]))
 
 
+def _may_span_words(value: str, index: int) -> bool:
+    """Whether an unpaired quote after a word may open a value with spaces, as in r"a b"."""
+    if value[index] == '"':
+        return value[index - 1] not in "0123456789"
+    return value[:index].lower() in _STRING_PREFIXES
+
+
+def _find_quote_end(
+    words: list[str],
+    start: int,
+    offset: int,
+    quote: str,
+    line_ids: list[int] | None,
+    windows_path: bool,
+    searched: dict[str, int],
+) -> tuple[int, int] | None:
+    """Find the closing quote on the same line, as a word index and an offset in that word.
+
+    ``searched`` holds, per quote, the word before which no closing quote exists,
+    so repeated unpaired quotes do not scan the line again.
+    """
+    fallback = None
+    last = start + 1 if start < searched.get(quote, 0) else len(words)
+    for i in range(start, last):
+        if line_ids is not None and line_ids[i] != line_ids[start]:
+            last = i
+            break
+        word = words[i]
+        index = offset if i == start else 0
+        while index < len(word):
+            char = word[index]
+            following = word[index + 1 : index + 2]
+            if char == "\\":
+                # A Windows directory may end in a backslash before its quote.
+                if windows_path and following == quote and not word[index + 2 :].strip(_TRAILING):
+                    return i, index + 1
+                index += 2
+                continue
+            if char == quote:
+                previous = word[index - 1 : index]
+                if i != start and previous in ("", "=", "[", "(") and following.strip(_TRAILING):
+                    # This quote opens another value, so the first one is unpaired.
+                    searched[quote] = i
+                    return fallback
+                if quote == '"' or not (_is_word_char(previous) and _is_word_char(following)):
+                    return i, index
+                # An apostrophe closes the value only when nothing else does.
+                if i == start and fallback is None:
+                    fallback = (i, index)
+            index += 1
+    searched[quote] = max(last, searched.get(quote, 0))
+    return fallback
+
+
+def _scan_field_value(
+    words: list[str],
+    word_index: int,
+    value: str,
+    line_ids: list[int] | None,
+    closers: list[tuple[str, bool]],
+    searched: dict[str, int],
+) -> int:
+    """Track the groups a field value opens and closes. Return the last word it reaches."""
+    windows_path = _WINDOWS_FIELD_PATH.search(words[word_index]) is not None
+    index = 0
+    offset = len(words[word_index]) - len(value)
+    suffix_start = len(value.rstrip(_TRAILING))
+    balanced = _brackets_balance(value, suffix_start)
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and not windows_path:
+            index += 1
+        elif char in "\"'":
+            opens = _opens_quote(value, index, balanced)
+            if opens or _may_span_words(value, index):
+                end = _find_quote_end(
+                    words, word_index, offset + index + 1, char, line_ids, windows_path, searched
+                )
+                if end is None:
+                    if opens:
+                        break
+                elif end[0] == word_index:
+                    index = end[1] - offset
+                else:
+                    # Continue after the closing quote in a later word.
+                    word_index, offset = end[0], end[1] + 1
+                    value = words[word_index][offset:]
+                    windows_path = False
+                    suffix_start = len(value.rstrip(_TRAILING))
+                    balanced = _brackets_balance(value, suffix_start)
+                    index = 0
+                    continue
+        elif char in "[(":
+            closers.append(("]" if char == "[" else ")", False))
+        elif char in "])":
+            if index >= suffix_start:
+                _close_field_group(closers, char, attached=True)
+            elif closers and char == closers[-1][0]:
+                closers.pop()
+            if not closers:
+                break
+        index += 1
+    return word_index
+
+
 def _close_field_group(
     closers: list[tuple[str, bool]], end: str, *, attached: bool = False
 ) -> bool:
@@ -234,7 +341,12 @@ def _add_kompress_must_keep_words(
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
     closers: list[tuple[str, bool]] = []
+    searched: dict[str, int] = {}
+    next_word = 0
     for i, word in enumerate(chunk_words):
+        # A quoted value may already have covered this word.
+        if i < next_word:
+            continue
         if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
             closers.clear()
         token = word.rstrip(".,;:!?")
@@ -247,7 +359,8 @@ def _add_kompress_must_keep_words(
             continue
         if _KOMPRESS_MUST_KEEP_RE.search(word):
             kept_ids.add(i + chunk_start)
-        if not closers and not word.startswith(("[", "(")):
+        grouped = bool(closers) or word.startswith(("[", "("))
+        if not grouped and '"' not in word and "'" not in word:
             continue
         # A retained URL can contain more equals signs in its query.
         if not _FIELD_RE.fullmatch(word) and not (
@@ -263,31 +376,13 @@ def _add_kompress_must_keep_words(
             continue
         if value.startswith(("]", ")")):
             value = value[1:]
-        windows_path = _WINDOWS_FIELD_PATH.search(word) is not None
-        quote = ""
-        escaped = False
-        suffix_start = len(value.rstrip("]).,;:!?"))
-        balanced = _brackets_balance(value, suffix_start)
-        for index, char in enumerate(value):
-            if escaped:
-                escaped = False
-            elif char == "\\" and (quote or not windows_path):
-                escaped = True
-            elif quote:
-                if char == quote:
-                    quote = ""
-            elif char in "\"'":
-                if _opens_quote(value, index, balanced):
-                    quote = char
-            elif char in "[(":
-                closers.append(("]" if char == "[" else ")", False))
-            elif char in "])":
-                if index >= suffix_start:
-                    _close_field_group(closers, char, attached=True)
-                elif closers and char == closers[-1][0]:
-                    closers.pop()
-                if not closers:
-                    break
+        last = _scan_field_value(chunk_words, i, value, line_ids, closers, searched)
+        if last > i:
+            # Keep a quoted value whole, including its spaces and closing quote.
+            kept_ids.update(range(i + chunk_start, last + chunk_start + 1))
+            next_word = last + 1
+        if not grouped:
+            closers.clear()
 
 
 _TABULAR_ROW_SPLIT_RE = re.compile(r"\s{2,}")
