@@ -8872,12 +8872,15 @@ class OpenAIHandlerMixin:
         if client_host:
             bind_upstream_client(upstream_client_key(str(client_host)))
 
-        raw_upstream_override = _header_get(ws_headers, _OPENAI_BASE_URL_HEADER)
+        # ChatGPT session auth always routes to chatgpt.com, so an override it
+        # would never use must not be able to reject the handshake.
+        override_headers = {} if _resolve_codex_routing_headers(ws_headers)[1] else ws_headers
+        raw_upstream_override = _header_get(override_headers, _OPENAI_BASE_URL_HEADER)
         has_upstream_override = raw_upstream_override is not None
         try:
             from fastapi import HTTPException
 
-            custom_upstream_base_url = await _resolve_openai_upstream_base_async(ws_headers)
+            custom_upstream_base_url = await _resolve_openai_upstream_base_async(override_headers)
         except ValueError:
             logger.warning(
                 "event=websocket_invalid_base_url request_id=%s session_id=%s path=%s",
@@ -9059,7 +9062,7 @@ class OpenAIHandlerMixin:
             ws_base = re.sub(r"^http(s?)://", r"ws\1://", base)
             upstream_url = build_copilot_upstream_url(ws_base, handler_path)
             ws_query = getattr(_ws_url_obj, "query", "") if _ws_url_obj is not None else ""
-            if ws_query:
+            if ws_query and custom_upstream_base_url is not None:
                 upstream_url = _append_request_query(upstream_url, ws_query)
 
         ws_connect: Any = websockets.connect
@@ -9143,8 +9146,13 @@ class OpenAIHandlerMixin:
                         f"OPENAI_API_KEY not set — upstream will likely reject"
                     )
             else:
-                logger.warning(
-                    f"[{request_id}] WS: no Authorization header from client for custom upstream"
+                # Same scoping as the HTTP path: the env key only reaches a
+                # trusted OpenAI origin, never a client-selected host.
+                upstream_headers = apply_openai_api_key_fallback(
+                    upstream_headers,
+                    upstream_url=custom_upstream_base_url,
+                    config=self.config,
+                    request_id=request_id,
                 )
 
         # Ensure the required beta header is present — OpenAI returns 500 without it.
@@ -9372,8 +9380,19 @@ class OpenAIHandlerMixin:
                 stagger_task: asyncio.Task[Any] | None = None
                 loser_connections: list[Any] = []
                 pin_expired = False
+                failures: Counter[str] = Counter()
 
                 async def _dial_pinned(address: str, serial_attempts_left: int) -> Any:
+                    if failures[address]:
+                        # Back off before redialing an address that just failed
+                        # (429/401 upgrades), leaving the race time to dial.
+                        backoff = jitter_delay_ms(
+                            self.config.retry_base_delay_ms,
+                            self.config.retry_max_delay_ms,
+                            failures[address] - 1,
+                        )
+                        share = (race_deadline - time.monotonic()) / (2 * serial_attempts_left)
+                        await asyncio.sleep(max(0.0, min(backoff / 1000, share)))
                     now = time.monotonic()
                     remaining_pin = ws_pin.expires_at - now
                     if remaining_pin <= 0:
@@ -9447,12 +9466,13 @@ class OpenAIHandlerMixin:
                         dial_done = [task for task in done if task in active]
                         failed_any = False
                         for task in dial_done:
-                            active.pop(task, None)
+                            address = active.pop(task)
                             if task.cancelled():
                                 continue
                             exc = task.exception()
                             if exc is not None:
                                 failed_any = True
+                                failures[address] += 1
                                 if isinstance(exc, _WebSocketPinExpired):
                                     pin_expired = True
                                 else:

@@ -4536,3 +4536,76 @@ async def test_ws_extension_steered_turn_label_does_not_reach_any_turn(monkeypat
     assert len([o for o in outcomes if o.provider_input_tokens > 0]) == 2
     for outcome in outcomes:
         assert "output_shaper:verbosity:L1" not in outcome.transforms_applied
+
+
+async def _run_override_ws(headers, *, query="", connect_error=None, events=(), attempts=None):
+    """Drive the WS handler once; return (client, dial calls)."""
+    calls: list[tuple[tuple, dict]] = []
+    upstream = None if connect_error else _FakeUpstream(list(events))
+    fake_ws_mod = _make_fake_websockets_module(
+        upstream, connect_calls=calls, connect_error=connect_error
+    )
+    client_ws = _FakeWebSocket(frames=[_first_frame()], headers=headers)
+    client_ws.url = SimpleNamespace(path="/v1/responses", query=query)
+    handler = _DummyOpenAIHandler()
+    if attempts is not None:
+        handler.config.retry_max_attempts = attempts
+
+    async def _fallback(*args, **kwargs):
+        return (0, 0, 0, 0, 0, True)
+
+    handler._ws_http_fallback = _fallback  # type: ignore[assignment]
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+    return client_ws, calls
+
+
+@pytest.mark.asyncio
+async def test_ws_override_naming_the_openai_origin_keeps_env_key_fallback(monkeypatch):
+    _patch_public_dns(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    _, calls = await _run_override_ws({"x-headroom-base-url": "https://api.openai.com"})
+
+    assert calls[0][1]["additional_headers"]["Authorization"] == "Bearer sk-env"
+
+
+@pytest.mark.asyncio
+async def test_ws_chatgpt_auth_ignores_unused_base_url_override(monkeypatch):
+    monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "")
+    client_ws, calls = await _run_override_ws(
+        {
+            "authorization": "Bearer chatgpt-session",
+            "chatgpt-account-id": "acct-test",
+            "x-headroom-base-url": "http://192.168.1.5:4000/v1",
+        }
+    )
+
+    assert client_ws.close_reason != "unsafe upstream base URL"
+    assert calls[0][0][0].startswith("wss://chatgpt.com/")
+
+
+@pytest.mark.asyncio
+async def test_ws_pinned_retries_of_one_address_back_off(monkeypatch):
+    _patch_public_dns(monkeypatch)
+    backoffs: list[int] = []
+
+    def _delay(base_ms, max_ms, attempt):
+        backoffs.append(attempt)
+        return 1
+
+    monkeypatch.setattr(openai_module, "jitter_delay_ms", _delay)
+    _, calls = await _run_override_ws(
+        {"authorization": "Bearer st-test", "x-headroom-base-url": "https://opencode.ai"},
+        connect_error=RuntimeError("429"),
+        attempts=3,
+    )
+
+    assert len(calls) == 3
+    assert backoffs == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_ws_without_override_does_not_forward_client_query():
+    _, calls = await _run_override_ws({"authorization": "Bearer sk-test"}, query="foo=1")
+
+    assert "foo=1" not in calls[0][0][0]
