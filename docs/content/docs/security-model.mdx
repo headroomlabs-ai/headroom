@@ -64,7 +64,8 @@ the gateway the client named. `HEADROOM_ALLOWED_BASE_URLS` (comma-separated host
 re-permits specific internal endpoints as an explicit operator choice: a bare host
 permits every safe scheme and port on that host, a full URL permits only its exact
 normalized origin. DNS resolution is bounded by `HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S`
-(3 seconds by default).
+(3 seconds by default) per attempt; a lookup that overruns is retried once against
+the same in-flight resolution, so the worst case is two budgets (6 seconds by default).
 
 **What may ride along with it.** The operator's own `*_extra_headers` secrets — the two
 credential-shaped maps in [the settings store](#the-settings-store) — travel only to a
