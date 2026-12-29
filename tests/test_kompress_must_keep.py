@@ -289,6 +289,10 @@ class TestMustKeepCompression:
             'message="disk full"',
             "message='disk is full',",
             '[status=active message=" disk full " ]',
+            "[owner=R'Kelly pattern=']' ]",
+            '[owner="disk pattern="]" ]',
+            '(owner="disk pattern=")" )',
+            '[message="set a=",b="c d" ]',
         ]:
             kept = set()
             words = group.split()

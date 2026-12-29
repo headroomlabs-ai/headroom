@@ -213,6 +213,19 @@ def _may_span_words(value: str, index: int) -> bool:
     return value[:index].lower() in _STRING_PREFIXES
 
 
+def _starts_value(word: str, index: int) -> bool:
+    """Whether a quote opens a value of its own instead of closing an earlier one."""
+    previous = word[index - 1 : index]
+    if previous not in ("", "=", "[", "("):
+        return False
+    if word[index + 1 : index + 2].strip(_TRAILING):
+        return True
+    # A quoted delimiter is a value (pattern="]"), unless the next quote opens
+    # another field (message="set a=",b="c").
+    end = word.find(word[index], index + 1)
+    return previous == "=" and end != -1 and word[end - 1] != "="
+
+
 def _find_quote_end(
     words: list[str],
     start: int,
@@ -246,7 +259,7 @@ def _find_quote_end(
                 continue
             if char == quote:
                 previous = word[index - 1 : index]
-                if i != start and previous in ("", "=", "[", "(") and following.strip(_TRAILING):
+                if i != start and _starts_value(word, index):
                     # This quote opens another value, so the first one is unpaired.
                     searched[quote] = i
                     return fallback

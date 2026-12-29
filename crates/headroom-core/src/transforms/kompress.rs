@@ -959,6 +959,24 @@ fn may_span_words(before: &str, quote: char) -> bool {
         .any(|prefix| prefix.eq_ignore_ascii_case(before))
 }
 
+/// Whether a quote opens a value of its own instead of closing an earlier one.
+fn starts_value(word: &str, index: usize, quote: char) -> bool {
+    let previous = word[..index].chars().next_back();
+    if !matches!(previous, None | Some('=' | '[' | '(')) {
+        return false;
+    }
+    let rest = &word[index + 1..];
+    if rest.chars().next().is_some_and(|c| !TRAILING.contains(&c)) {
+        return true;
+    }
+    // A quoted delimiter is a value (pattern="]"), unless the next quote opens
+    // another field (message="set a=",b="c").
+    previous == Some('=')
+        && rest
+            .split_once(quote)
+            .is_some_and(|(inner, _)| !inner.ends_with('='))
+}
+
 /// Find the closing quote on the same line, as a word index and a byte offset
 /// in that word. `searched` holds the word before which no closing quote
 /// exists, so repeated unpaired quotes do not scan the line again.
@@ -998,10 +1016,7 @@ fn find_quote_end(
                 continue;
             }
             if ch == quote {
-                if i != start
-                    && matches!(previous, None | Some('=' | '[' | '('))
-                    && following.is_some_and(|c| !TRAILING.contains(&c))
-                {
+                if i != start && starts_value(word, index, quote) {
                     // This quote opens another value, so the first one is unpaired.
                     *searched = i;
                     return fallback;
@@ -3062,6 +3077,22 @@ mod tests {
             (
                 r#"[status=active message=" disk full " ]"#,
                 r#"[status=active message=" disk full " ]"#,
+            ),
+            (
+                r#"[owner=R'Kelly pattern=']' ]"#,
+                r#"[owner=R'Kelly pattern=']' ]"#,
+            ),
+            (
+                r#"[owner="disk pattern="]" ]"#,
+                r#"[owner="disk pattern="]" ]"#,
+            ),
+            (
+                r#"(owner="disk pattern=")" )"#,
+                r#"(owner="disk pattern=")" )"#,
+            ),
+            (
+                r#"[message="set a=",b="c d" ]"#,
+                r#"[message="set a=",b="c d" ]"#,
             ),
             (
                 r#"message="disk full"#,
