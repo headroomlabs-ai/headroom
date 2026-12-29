@@ -43,6 +43,7 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -1030,6 +1031,33 @@ class _SymbolAnalysis:
     ref_counts: dict[str, int] = field(default_factory=dict)
     body_line_counts: dict[str, int] = field(default_factory=dict)
     bare_names: dict[str, str] = field(default_factory=dict)  # qname -> short_name
+    # Short name -> first qualified key in `calls` ending in `.short_name`,
+    # built on first use. `calls` is complete before the analysis is built.
+    _calls_by_short_name: dict[str, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def call_key(self, func_name: str) -> str | None:
+        """The `calls` key for a function: its own name, else the first
+        qualified key ending in `.func_name` (insertion order).
+
+        Scanning every key for each compressed body was quadratic in the
+        number of functions; the index makes it a lookup.
+        """
+        if func_name in self.calls:
+            return func_name
+        if "." in func_name:
+            # Not a bare identifier: keep the plain suffix scan.
+            suffix = f".{func_name}"
+            return next((k for k in self.calls if k.endswith(suffix)), None)
+        index = self._calls_by_short_name
+        if index is None:
+            index = {}
+            for key in self.calls:
+                if "." in key:
+                    index.setdefault(key.rsplit(".", 1)[1], key)
+            self._calls_by_short_name = index
+        return index.get(func_name)
 
 
 class CodeAwareCompressor(Transform):
@@ -1547,28 +1575,48 @@ class CodeAwareCompressor(Transform):
                     syntax_valid=True,
                 )
 
-            # Store in CCR if significant compression
+            # Every cut needs a stored original behind its marker. A cut the
+            # marker eats up, or one the store refuses, sends the code back whole.
             cache_key = None
-            if self.config.enable_ccr and ratio < 0.8:
-                cache_key = self._store_in_ccr(code, compressed, original_tokens)
-                if cache_key:
-                    from .compression_summary import summarize_compressed_code
+            if self.config.enable_ccr and compressed != code:
+                from .compression_summary import summarize_compressed_code
 
-                    code_summary = summarize_compressed_code(
-                        structure.function_bodies,
-                        len(structure.function_bodies),
-                    )
-                    summary_str = f" {code_summary}." if code_summary else ""
+                code_summary = summarize_compressed_code(
+                    structure.function_bodies,
+                    len(structure.function_bodies),
+                )
+                summary_str = f" {code_summary}." if code_summary else ""
+                ttl_min = max(1, self.config.ccr_ttl // 60)
+                comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
 
-                    # Use the actual config attribute (not the wrong name)
-                    ttl_min = max(1, self.config.ccr_ttl // 60)
-                    comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
-                    compressed += (
-                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens compressed."
-                        f"{summary_str}"
-                        f" Retrieve more: hash={cache_key}."
+                def _marker(key: str) -> str:
+                    return (
+                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens"
+                        f" compressed.{summary_str} Retrieve more: hash={key}."
                         f" Expires in {ttl_min}m.]"
                     )
+
+                # The store key is SHA-256(original)[:24], so the final marker
+                # is sized with its real hash before anything is stored: a
+                # stand-in of equal length can tokenize differently.
+                key = hashlib.sha256(code.encode()).hexdigest()[:24]
+                marked_tokens = self._estimate_tokens(compressed + _marker(key), tokenizer)
+                if marked_tokens < original_tokens:
+                    cache_key = self._store_in_ccr(code, compressed, original_tokens)
+                if cache_key != key:
+                    return CodeCompressionResult(
+                        compressed=code,
+                        original=code,
+                        original_tokens=original_tokens,
+                        compressed_tokens=original_tokens,
+                        compression_ratio=1.0,
+                        language=detected_lang,
+                        language_confidence=confidence,
+                        syntax_valid=True,
+                    )
+                compressed += _marker(cache_key)
+                compressed_tokens = marked_tokens
+                ratio = compressed_tokens / max(original_tokens, 1)
 
             return CodeCompressionResult(
                 compressed=compressed,
@@ -1602,6 +1650,26 @@ class CodeAwareCompressor(Transform):
             )
 
     def _compress_with_ast(
+        self,
+        code: str,
+        language: CodeLanguage,
+        context: str,
+        tokenizer: Tokenizer | None = None,
+        recover_invalid_python_nodes: bool = False,
+    ) -> tuple[str, CodeStructure, dict[str, float]]:
+        """`_compress_with_ast_body`, then drop the per-thread source cache.
+
+        `_code_bytes` / `_code_lines` cache the file being compressed; clearing
+        them here keeps an idle worker thread from holding its last file.
+        """
+        try:
+            return self._compress_with_ast_body(
+                code, language, context, tokenizer, recover_invalid_python_nodes
+            )
+        finally:
+            _clear_source_cache()
+
+    def _compress_with_ast_body(
         self,
         code: str,
         language: CodeLanguage,
@@ -1959,8 +2027,9 @@ class CodeAwareCompressor(Transform):
                 for name, length in lengths_before.items():
                     del getattr(structure, name)[length:]
                 del captured_byte_ranges[captured_before:]
-                for start in list(import_entries)[imports_before:]:
-                    del import_entries[start]
+                # Dicts keep insertion order, so the visit's entries are last.
+                while len(import_entries) > imports_before:
+                    import_entries.popitem()
             elif lang_config.source_ordered:
                 # Whatever this root node added to the buckets is its text.
                 for name in list_fields:
@@ -2070,7 +2139,7 @@ class CodeAwareCompressor(Transform):
         # Use line-based slicing from original code (not byte offsets) to
         # preserve indentation. This is critical for nested definitions
         # (methods inside classes).
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
         node_lines = _get_exact_node_lines(node, code_lines, trailing_comments=trailing_comments)
         node_text = "\n".join(node_lines)
@@ -2374,7 +2443,7 @@ class CodeAwareCompressor(Transform):
         the comment and `;` as its children and emits them itself.
         """
         # Use line-based extraction to preserve indentation
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
         node_lines = _get_node_lines(node, code_lines)
 
@@ -2708,10 +2777,10 @@ class CodeAwareCompressor(Transform):
             # leaves them to the wrapper: a held function keeps its own
             # trailing comments (`_get_exact_node_lines`), so appending them
             # here would repeat them.
-            last_line = code.split("\n")[node.end_point[0]]
+            last_line = _code_lines(code)[node.end_point[0]]
             end_col = _char_col(last_line, node.end_point[1])
             suffix += last_line[end_col : _trailing_comment_end(node, last_line, end_col)]
-        first_line = code.split("\n")[node.start_point[0]]
+        first_line = _code_lines(code)[node.start_point[0]]
         indent = first_line[: _char_col(first_line, node.start_point[1])]
         if indent.strip():
             indent = ""
@@ -3000,9 +3069,49 @@ class CodeAwareCompressor(Transform):
 # =========================================================================
 
 
+_source_cache = threading.local()
+
+
+def _code_bytes(code: str) -> bytes:
+    """Return the UTF-8 bytes of ``code``, encoding each source string once.
+
+    Tree-sitter offsets are byte offsets, so every node slice needs the
+    encoded file. Encoding it per slice made extraction quadratic in file
+    size. One entry per thread, keyed on the string's identity (the entry
+    holds the string, so its id can't be reused while cached): a different
+    string, even an equal one, is simply encoded again.
+    """
+    entry: tuple[str, bytes] | None = getattr(_source_cache, "entry", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    encoded = code.encode("utf-8")
+    _source_cache.entry = (code, encoded)
+    return encoded
+
+
+def _clear_source_cache() -> None:
+    """Drop this thread's cached source bytes and lines."""
+    _source_cache.__dict__.clear()
+
+
+def _code_lines(code: str) -> list[str]:
+    """Return ``code.split("\\n")``, splitting each source string once.
+
+    Each function and class body used to split the whole file again, which
+    was quadratic in the number of definitions. Cached like `_code_bytes`.
+    Callers must not modify the list (the line helpers copy before editing).
+    """
+    entry: tuple[str, list[str]] | None = getattr(_source_cache, "lines", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    lines = code.split("\n")
+    _source_cache.lines = (code, lines)
+    return lines
+
+
 def _slice_code_bytes(code: str, start_byte: int, end_byte: int) -> str:
     """Extract source text using tree-sitter UTF-8 byte offsets."""
-    return code.encode("utf-8")[start_byte:end_byte].decode("utf-8")
+    return _code_bytes(code)[start_byte:end_byte].decode("utf-8")
 
 
 def _get_node_text(node: Any, code: str) -> str:
@@ -3318,19 +3427,14 @@ def _make_omitted_comment(
 ) -> str:
     """Build omitted comment with call information from analysis."""
     calls_info = ""
-    if analysis and func_name:
-        for key in (
-            func_name,
-            *(k for k in analysis.calls if k.endswith(f".{func_name}")),
-        ):
-            if key in analysis.calls:
-                called = analysis.calls[key]
-                if called:
-                    sorted_calls = sorted(called)[:5]
-                    calls_info = "; calls: " + ", ".join(sorted_calls)
-                    if len(called) > 5:
-                        calls_info += f" +{len(called) - 5} more"
-                break
+    key = analysis.call_key(func_name) if analysis and func_name else None
+    if analysis and key is not None:
+        called = analysis.calls[key]
+        if called:
+            sorted_calls = sorted(called)[:5]
+            calls_info = "; calls: " + ", ".join(sorted_calls)
+            if len(called) > 5:
+                calls_info += f" +{len(called) - 5} more"
     return f"{indent}{comment_prefix} [{omitted_count} lines omitted{calls_info}]"
 
 
