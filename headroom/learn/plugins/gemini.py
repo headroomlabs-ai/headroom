@@ -304,7 +304,10 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
         app_dir = brain_dir.parent if brain_dir else None
 
         def is_workspace(p: Path) -> bool:
-            return not (app_dir is not None and p.is_relative_to(app_dir)) and path_exists(p)
+            # A relative path would resolve against the directory learn runs in.
+            if not p.is_absolute() or (app_dir is not None and p.is_relative_to(app_dir)):
+                return False
+            return path_exists(p) and p.is_dir()
 
         cwd_counts: Counter[Path] = Counter()
         try:

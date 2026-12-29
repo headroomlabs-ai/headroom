@@ -1618,6 +1618,60 @@ class TestAntigravityProjectDetection:
 
         assert [p.project_path for p in projects] == [workspace]
 
+    @pytest.mark.parametrize("relative", [".", "src", "./src"])
+    @pytest.mark.parametrize("declaration", [None, "Workspace: {path}", "{path} -> App"])
+    def test_relative_path_stays_unmapped_in_unrelated_checkout(
+        self, tmp_path, monkeypatch, relative, declaration
+    ):
+        checkout = tmp_path / "unrelated"
+        (checkout / "src").mkdir(parents=True)
+        monkeypatch.chdir(checkout)
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        steps = [_run_command_step(1, "pytest", relative)]
+        if declaration:
+            steps.insert(0, self._user_step(declaration.format(path=relative)))
+        _write_transcript(logs_dir, steps)
+
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert [p.project_path for p in projects] == [gemini_dir]
+
+    def test_absolute_cwd_wins_over_relative_declaration_and_cwd(self, tmp_path, monkeypatch):
+        checkout = tmp_path / "unrelated"
+        app = tmp_path / "app"
+        checkout.mkdir()
+        app.mkdir()
+        monkeypatch.chdir(checkout)
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        _write_transcript(
+            logs_dir,
+            [
+                self._user_step("Workspace: ."),
+                _run_command_step(1, "pytest", "."),
+                _run_command_step(2, "pytest", "."),
+                _run_command_step(3, "pytest", app),
+            ],
+        )
+
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert [p.project_path for p in projects] == [app]
+
+    def test_declared_file_is_not_a_workspace(self, tmp_path):
+        app = tmp_path / "app"
+        app.mkdir()
+        notes = app / "notes.txt"
+        notes.write_text("x", encoding="utf-8")
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        _write_transcript(
+            logs_dir,
+            [self._user_step(f"Workspace: {notes}"), _run_command_step(1, "pytest", app)],
+        )
+
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert [p.project_path for p in projects] == [app]
+
 
 class TestAntigravityUnmappedTranscripts:
     def test_pathless_transcripts_are_kept_out_of_mapped_projects(self, tmp_path):
