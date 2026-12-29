@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from headroom import paths
+from headroom.cli import init as init_cli
 from headroom.cli import wrap as wrap_cli
 from headroom.cli.main import main
 
@@ -536,3 +537,39 @@ def test_remove_claude_managed_hooks_strips_enable_tool_search(tmp_path: Path) -
 
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert payload["env"] == {"KEEP": "1"}
+
+
+@pytest.mark.parametrize("user_url", ["https://gateway.example/v1?key=hidden", None])
+def test_unwrap_claude_removes_only_headrooms_user_level_route(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    user_url: str | None,
+) -> None:
+    settings = tmp_path / "home" / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+    if user_url is not None:
+        payload = json.loads(settings.read_text(encoding="utf-8"))
+        payload["env"] = {"ANTHROPIC_BASE_URL": user_url, "ENABLE_TOOL_SEARCH": "false"}
+        settings.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    remaining = json.loads(settings.read_text(encoding="utf-8"))
+    if user_url is None:
+        assert remaining == {}
+        assert "Kept ANTHROPIC_BASE_URL" not in result.output
+    else:
+        assert remaining == {"env": {"ANTHROPIC_BASE_URL": user_url, "ENABLE_TOOL_SEARCH": "false"}}
+        assert "Kept ANTHROPIC_BASE_URL=https://gateway.example in" in result.output
+        assert "hidden" not in result.output

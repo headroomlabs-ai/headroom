@@ -242,14 +242,19 @@ def _claude_init_state_path(settings_path: Path) -> Path:
     return settings_path.parent / _CLAUDE_INIT_STATE_FILENAME
 
 
-def _claude_init_state_is_safe(settings_path: Path) -> bool:
+def _claude_init_symlinked_path(settings_path: Path) -> Path | None:
+    """The first of the paths init writes for *settings_path* that is a symlink, if any."""
     for candidate in (settings_path.parent, settings_path, _claude_init_state_path(settings_path)):
         try:
             if stat.S_ISLNK(os.lstat(candidate).st_mode):
-                return False
+                return candidate
         except OSError:
             continue
-    return True
+    return None
+
+
+def _claude_init_state_is_safe(settings_path: Path) -> bool:
+    return _claude_init_symlinked_path(settings_path) is None
 
 
 def _read_claude_init_owned_env(settings_path: Path) -> dict[str, str]:
@@ -1407,6 +1412,17 @@ def _init_openclaw(*, global_scope: bool, port: int) -> None:
         raise SystemExit(result.returncode)
 
 
+def _refuse_symlinked_claude_project_state(settings_path: Path) -> None:
+    """Stop before writing through a symlink that a checkout can point anywhere."""
+    unsafe = _claude_init_symlinked_path(settings_path)
+    if unsafe is not None:
+        raise click.ClickException(
+            f"{unsafe} is a symlink; refusing to write project Claude settings through it. "
+            "Replace it with a regular file or directory, or run `headroom init -g claude` "
+            "to configure your user settings instead."
+        )
+
+
 def _run_init_targets(
     *,
     targets: list[str],
@@ -1426,6 +1442,9 @@ def _run_init_targets(
         backend,
         memory,
     )
+    if "claude" in targets and not global_scope:
+        # Before the manifest changes, so a refusal leaves nothing half set up.
+        _refuse_symlinked_claude_project_state(_claude_scope_path(global_scope))
     runtime_targets = [target for target in targets if target != "openclaw"]
     previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
     # Resolve what hook-only Claude init may remove before anything changes:
