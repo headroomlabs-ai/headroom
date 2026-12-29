@@ -1180,6 +1180,36 @@ def test_unwrap_claude_keeps_manual_route_after_no_routing_init(
     assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {"ANTHROPIC_BASE_URL": url}
 
 
+@pytest.mark.parametrize("port", [8787, 9200])
+@pytest.mark.parametrize("manual_route", [False, True])
+def test_unwrap_claude_removes_hook_only_init_and_keeps_manual_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: int, manual_route: bool
+) -> None:
+    repo = tmp_path / "repo"
+    settings = repo / ".claude" / "settings.local.json"
+    env = {"KEEP": "1"}
+    if manual_route:
+        env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
+    _write_json(settings, {"env": env})
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_remove_claude_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    init_cli._init_claude(
+        global_scope=False, profile=init_cli._local_profile(repo), port=port, routing=False
+    )
+    assert wrap_cli._payload_has_claude_init_hook(json.loads(settings.read_text(encoding="utf-8")))
+
+    result = CliRunner().invoke(
+        main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--port", str(port)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"env": env}
+
+
 # --- unwrap preserves a user's tool-search preference ---------------------
 
 

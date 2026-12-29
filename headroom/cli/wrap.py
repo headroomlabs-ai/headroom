@@ -1772,15 +1772,13 @@ def _claude_managed_env_keys(settings_path: Path, env: Mapping[str, Any]) -> tup
     return tuple(keys)
 
 
-def _clear_claude_init_state(settings_path: Path) -> None:
+def _retire_claude_routing_record(settings_path: Path) -> None:
     from headroom.cli.init import (
         _claude_routing_records,
         _local_profile,
         _record_claude_routing,
-        _write_claude_init_owned_env,
     )
 
-    _write_claude_init_owned_env(settings_path, {})
     profile = _local_profile(settings_path.parent.parent)
     if _claude_routing_records(profile) is None:
         return
@@ -1792,8 +1790,15 @@ def _clear_claude_init_state(settings_path: Path) -> None:
         )
 
 
-def _remove_claude_project_init_config(settings_path: Path, expected_base_url: str) -> bool:
-    """Remove local-scope init hooks/env only while the route still matches."""
+def _remove_claude_project_init_config(settings_path: Path, managed_route: str | None) -> bool:
+    """Remove local-scope init hooks and the env init owns.
+
+    A route that is neither *managed_route* nor disowned by init's records
+    belongs to another deployment, so nothing is removed. A disowned route is
+    the user's: it stays, and only the hook-only setup beside it goes.
+    """
+    from headroom.cli.init import _write_claude_init_owned_env
+
     if not _guard_wrap_state(settings_path):
         return False
     with _wrap_settings_lock(settings_path):
@@ -1810,17 +1815,22 @@ def _remove_claude_project_init_config(settings_path: Path, expected_base_url: s
         env = payload.get("env")
         env_map = env if isinstance(env, dict) else {}
         current_url = env_map.get("ANTHROPIC_BASE_URL")
-        if current_url is None:
+        env_keys = _claude_managed_env_keys(settings_path, env_map)
+        keep_route = current_url is not None and _claude_init_disowns_route(
+            settings_path, current_url
+        )
+        if current_url is None or keep_route:
             if not _payload_has_claude_init_hook(payload):
                 return False
-        elif current_url != expected_base_url:
+            env_keys = tuple(key for key in env_keys if key != "ANTHROPIC_BASE_URL")
+        elif current_url != managed_route:
             return False
-        if not _strip_claude_managed_payload(
-            payload, env_keys=_claude_managed_env_keys(settings_path, env_map)
-        ):
+        if not _strip_claude_managed_payload(payload, env_keys=env_keys):
             return False
         _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
-        _clear_claude_init_state(settings_path)
+        _write_claude_init_owned_env(settings_path, {})
+        if not keep_route:
+            _retire_claude_routing_record(settings_path)
         return True
 
 
@@ -2214,6 +2224,7 @@ def _is_owned_restore_value(
     key: str,
     expected_marker: Mapping[str, Any] | None,
     allowed_route_url: str | None = None,
+    settings_path: Path,
 ) -> bool:
     if not isinstance(current, str):
         return False
@@ -2224,6 +2235,8 @@ def _is_owned_restore_value(
         if isinstance(port, int) and not isinstance(port, bool):
             if current == _expected_wrap_proxy_url(port, key):
                 return True
+    if key == "ANTHROPIC_BASE_URL" and _claude_init_disowns_route(settings_path, current):
+        return False
     return current in _HEADROOM_DEFAULT_PROXY_URLS
 
 
@@ -3272,6 +3285,7 @@ def _restore_claude_wrap_base_url(
                 key=key,
                 expected_marker=_expected_marker,
                 allowed_route_url=_allowed_route_url,
+                settings_path=path,
             ):
                 if key not in env_map:
                     _clear_wrap_marker(path, key=key, expected=_expected_marker)
@@ -8195,12 +8209,8 @@ def unwrap_claude(
     if _managed_local_route is None:
         # A wrap on another port hid init's route until the restore above.
         _managed_local_route = _claude_project_managed_route(_unwrap_settings_path, port)
-    if _managed_local_route is not None and _remove_claude_project_init_config(
-        _unwrap_settings_path, _managed_local_route
-    ):
-        click.echo(
-            "  Removed Headroom-managed init hooks and proxy env from project settings.local.json."
-        )
+    if _remove_claude_project_init_config(_unwrap_settings_path, _managed_local_route):
+        click.echo("  Removed Headroom init configuration from project settings.local.json.")
 
     # Issue #2238: unwrap restores settings.local.json, but a proxy URL that was
     # exported into the live shell (or a persistent profile) survives unwrap and
