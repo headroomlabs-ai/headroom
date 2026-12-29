@@ -435,11 +435,20 @@ class TestTreeSitterContainers:
             assert not any(result.mask.mask[i] for i in range(bstart, bstart + len(body)))
 
     def test_reexport_and_type_export_stay_preserved(self, handler):
-        """Non-body export statements (re-exports, type aliases) remain structural."""
+        """Non-implementation exports (re-exports, types, interfaces, enums, constants) stay intact."""
         code = (
             "export { compute, Service } from './service';\n"
             "export type RecordId = string | number;\n"
             "export const VERSION = '1.0.0';\n"
+            "export interface CompressRequestConfig {\n"
+            "  targetRatio: number;\n"
+            "  protectRecent: boolean;\n"
+            "}\n"
+            "export enum Status {\n"
+            "  Pending = 'pending',\n"
+            "  Completed = 'completed',\n"
+            "}\n"
+            "export const value = build(() => { return 1; }, options);\n"
         )
         result = handler.get_mask(code, language="typescript")
         assert result.metadata["parser"] == "tree-sitter"
@@ -447,9 +456,50 @@ class TestTreeSitterContainers:
             "export { compute, Service } from './service';",
             "export type RecordId = string | number;",
             "export const VERSION = '1.0.0';",
+            "targetRatio: number;",
+            "protectRecent: boolean;",
+            "Pending = 'pending',",
+            "Completed = 'completed',",
+            "export const value = build(() => { return 1; }, options);",
         ):
             start = code.index(line)
-            assert all(result.mask.mask[i] for i in range(start, start + len(line)))
+            assert all(result.mask.mask[i] for i in range(start, start + len(line))), (
+                f"non-implementation export segment {line!r} must stay preserved"
+            )
+
+    def test_grouped_exports_and_default_param_callbacks_keep_all_signatures(self, handler):
+        """Grouped exports protect every binding name and ignore default-param callback blocks."""
+        code = (
+            "export const start = (x: number): number => {\n"
+            "  const a = x + 1;\n"
+            "  return a;\n"
+            "}, stop = (y: number): number => {\n"
+            "  const b = y - 1;\n"
+            "  return b;\n"
+            "};\n\n"
+            "export default function(cb = () => { return 1; }) {\n"
+            "  const inner = cb();\n"
+            "  return inner;\n"
+            "}\n"
+        )
+        result = handler.get_mask(code, language="typescript")
+        assert result.metadata["parser"] == "tree-sitter"
+
+        for sig in (
+            "export const start = (x: number): number =>",
+            "stop = (y: number): number =>",
+            "export default function(cb = () => { return 1; })",
+        ):
+            start = code.index(sig)
+            assert all(result.mask.mask[i] for i in range(start, start + len(sig))), (
+                f"signature {sig!r} must stay preserved"
+            )
+
+        for body in ("const a = x + 1;", "const b = y - 1;", "const inner = cb();"):
+            bstart = code.index(body)
+            assert not any(result.mask.mask[i] for i in range(bstart, bstart + len(body))), (
+                f"body {body!r} must stay compressible"
+            )
 
 
 class TestByteSpanToCharSpan:
