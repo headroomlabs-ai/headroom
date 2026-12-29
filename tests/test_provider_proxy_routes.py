@@ -1441,6 +1441,66 @@ def test_anthropic_messages_strips_ansi_model_id_before_upstream() -> None:
     assert fake_http_client.bodies[0]["model"] == "claude-opus-4-8"
 
 
+def test_model_catalog_route_forwards_to_configured_upstream(monkeypatch) -> None:
+    """Vibe's catalog endpoint reaches the configured Mistral upstream, not a 404."""
+    calls: list[tuple[str, str, str, str, str, str]] = []
+
+    async def fake_passthrough(self, request, base_url, sub_path="", provider_name=""):  # type: ignore[no-untyped-def]
+        calls.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query,
+                base_url,
+                sub_path,
+                provider_name,
+            )
+        )
+        return JSONResponse({"models": []})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_passthrough", fake_passthrough)
+
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            anthropic_api_url="https://api.anthropic.test",
+            openai_api_url="https://api.mistral.ai",
+        )
+    )
+    with TestClient(app) as client:
+        response = client.get(
+            "/v1/model-catalog?surface=vibe-code",
+            headers={"authorization": "Bearer oidc-token"},
+        )
+        prefixed = client.get(
+            "/p/my-project/v1/model-catalog?surface=vibe-code",
+            headers={"authorization": "Bearer oidc-token"},
+        )
+
+    assert response.status_code == 200
+    assert prefixed.status_code == 200
+    assert calls == [
+        (
+            "GET",
+            "/v1/model-catalog",
+            "surface=vibe-code",
+            "https://api.mistral.ai",
+            "model-catalog",
+            "openai",
+        ),
+        (
+            "GET",
+            "/v1/model-catalog",
+            "surface=vibe-code",
+            "https://api.mistral.ai",
+            "model-catalog",
+            "openai",
+        ),
+    ]
+
+
 def test_model_metadata_routes_honor_the_custom_base_url(monkeypatch) -> None:
     # A client that names its own upstream must get its model list from that
     # upstream, not from the proxy's default OpenAI one: the chat and
