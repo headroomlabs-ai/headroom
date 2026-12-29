@@ -2229,3 +2229,13 @@ def test_output_only_request_emits_checkpoint(tmp_path):
     reloaded_history = SavingsTracker(path=path).snapshot()["history"]
     assert len(reloaded_history) == 2
     assert reloaded_history[-1]["output_tokens"] == 500
+
+
+def test_compact_savings_round_trip(tmp_path):
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=str(path))
+    tracker.record_request(model="gpt-4o", input_tokens=123, tokens_saved=45)
+    assert "\n" not in path.read_text()
+    recovered = SavingsTracker(path=str(path))
+    assert recovered._state["lifetime"]["tokens_saved"] == 45
+    assert recovered._state["history"] == tracker._state["history"]

@@ -1,0 +1,307 @@
+{
+ "turn_a": [
+  {
+   "role": "system",
+   "content": "[session fixture]\n\nfatal: path 'CLAUDE.md' exists on disk, but not in 'HEAD'\n\n\n<div align=\"center\">\n\n<img src=\".github/assets/hero.svg\" alt=\"Headroom — the context compression layer for AI agents. A 55,957 token agent prompt compresses to the 24,340 tokens actually sent to the model, and the FATAL line at item 67 survives byte for byte.\" width=\"880\">\n\n<a href=\"https://trendshift.io/repositories/20881\" target=\"_blank\"><img src=\"https://trendshift.io/api/badge/repositories/20881\" alt=\"headroomlabs-ai/headroom | Trendshift — #1 Repository Of The Day\" width=\"250\" height=\"55\"/></a>\n\n<p>\n  <a href=\"https://github.com/headroomlabs-ai/headroom\"><img src=\"https://img.shields.io/github/stars/h"
+  },
+  {
+   "role": "user",
+   "content": "In the proxy, make sure we never send more than 4 cache_control blocks to Anthropic, and keep test ids such as tests/test_proxy_cache_breakpoints.py::test_budget unchanged. Run the tests when you are done."
+  },
+  {
+   "role": "assistant",
+   "content": "Step 1: running Grep.",
+   "tool_calls": [
+    {
+     "id": "call_0001",
+     "type": "function",
+     "function": {
+      "name": "Grep",
+      "arguments": "{\"pattern\": \"cache_control\", \"path\": \"headroom/proxy\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0001",
+   "content": "headroom/proxy/gateway_extension.py:210:            # cache_control budget is a guaranteed 400 on the provider.\nheadroom/proxy/handlers/anthropic.py:693:        Skipped entirely when any tool carries ``cache_control``. A breakpoint on\nheadroom/proxy/handlers/anthropic.py:698:        refuses for the same reason (``any_tool_has_cache_control`` in\nheadroom/proxy/handlers/anthropic.py:707:        marked = sum(1 for t in tools if isinstance(t, dict) and t.get(\"cache_control\"))\nheadroom/proxy/handlers/anthropic.py:823:                    and \"cache_control\" not in block\nheadroom/proxy/handlers/anthropic.py:882:        annotation noise (cache_control moved to the newest block, litellm caller,\nheadr"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 2: running Read.",
+   "tool_calls": [
+    {
+     "id": "call_0002",
+     "type": "function",
+     "function": {
+      "name": "Read",
+      "arguments": "{\"file_path\": \"headroom/proxy/server.py\", \"offset\": 1, \"limit\": 380}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0002",
+   "content": "     1\t\"\"\"Headroom Proxy Server - Production Ready.\n     2\t\n     3\tA full-featured LLM proxy with optimization, caching, rate limiting,\n     4\tand observability.\n     5\t\n     6\tFeatures:\n     7\t- Context optimization (SmartCrusher, CacheAligner — live-zone-only after Phase B)\n     8\t- Semantic caching (save costs on repeated queries)\n     9\t- Rate limiting (token bucket)\n    10\t- Retry with exponential backoff\n    11\t- Cost tracking and budgets\n    12\t- Request tagging and metadata\n    13\t- Provider fallback\n    14\t- Prometheus metrics\n    15\t- Full request/response logging\n    16\t\n    17\tUsage:\n    18\t    python -m headroom.proxy.server --port 8787\n    19\t\n    20\t    # With Claude Code:\n   "
+  },
+  {
+   "role": "assistant",
+   "content": "Step 3: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0003",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"git log --stat -25\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0003",
+   "content": "commit 26975307ee33bf463283dedb46d878c81eb3e0c8\nAuthor: Tejas Chopra <tejas@headroomlabs.ai>\nDate:   Sat Oct 17 10:21:54 2026 -0700\n\n    feat(antigravity): run agy through the proxy in Gemini gateway mode\n    \n    `headroom wrap agy` now launches the Antigravity CLI with\n    AGY_LLM_GATEWAY_URL pointing at the proxy (genai wire protocol), so its\n    model calls get the same compression, tool search, CCR retrieval and\n    savings accounting as Claude Code and Codex.\n    \n    - Gemini handler: move agy's Bearer key to x-goog-api-key (generate and\n      countTokens), drop request fields the public Gemini API rejects, read\n      the system prompt under either spelling, and compress through a\n   "
+  },
+  {
+   "role": "assistant",
+   "content": "Step 4: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0004",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"pytest tests/ -v -x\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0004",
+   "content": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.8, pytest-8.4.1, pluggy-1.6.0\ncollected 900 items\n\ntests/cli/test_memory.py::test_list_all PASSED [  0%]\ntests/cli/test_utils.py::test_list_with_limit PASSED [  0%]\ntests/gateway/test_cache_breakpoint_budget.py::test_list_by_scope PASSED [  0%]\ntests/gateway/test_compress_turn_seam.py::test_list_empty_db PASSED [  0%]\ntests/gateway/test_contract_request_half.py::test_show_by_id PASSED [  0%]\ntests/gateway/test_contract_response_half.py::test_show_by_partial_id PASSED [  0%]\ntests/gateway/test_hook_tool_growth.py::test_show_json_output PASSED [  0%]\ntests/gateway/test_invariants.py:"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 5: running Read.",
+   "tool_calls": [
+    {
+     "id": "call_0005",
+     "type": "function",
+     "function": {
+      "name": "Read",
+      "arguments": "{\"file_path\": \"headroom/transforms/content_router.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0005",
+   "content": "     1\t\"\"\"Content router for intelligent compression strategy selection.\n     2\t\n     3\tThis module provides the ContentRouter, which analyzes content and routes it\n     4\tto the optimal compressor. It handles mixed content by splitting, routing\n     5\teach section to the appropriate compressor, and reassembling.\n     6\t\n     7\tSupported Compressors:\n     8\t- CodeAwareCompressor: Source code (AST-preserving)\n     9\t- SmartCrusher: JSON arrays\n    10\t- SearchCompressor: grep/ripgrep results\n    11\t- LogCompressor: Build/test output\n    12\t- KompressCompressor: Plain text (ML-based)\n    13\t- Kompress: Plain text (ML-based, requires [ml] extra)\n    14\t\n    15\tRouting Strategy:\n    16\t1. Use sou"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 6: running mcp__github__list_issues.",
+   "tool_calls": [
+    {
+     "id": "call_0006",
+     "type": "function",
+     "function": {
+      "name": "mcp__github__list_issues",
+      "arguments": "{\"owner\": \"headroomlabs-ai\", \"repo\": \"headroom\", \"state\": \"all\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0006",
+   "content": "[\n  {\n    \"number\": 4000,\n    \"title\": \"feat(antigravity): run agy through the proxy in Gemini gateway mode\",\n    \"state\": \"closed\",\n    \"user\": {\n      \"login\": \"renovate[bot]\"\n    },\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      }\n    ],\n    \"comments\": 13,\n    \"created_at\": \"2026-10-14T03:52:00Z\",\n    \"body\": \"Seen after upgrading: feat(antigravity): run agy through the proxy in gemini gateway mode. Steps: run the proxy with --mode cache and send 38 turns.\"\n  },\n  {\n    \"number\": 4001,\n    \"title\": \"feat(savings): add the per-request counterfactual savings record (#4236)\",\n    \"state\": \"open\",\n    \"user\": {\n      \"login\": \"sana-r\"\n    },\n    \"labels\": [\n      {\n        \"name\": \"prox"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 7: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0007",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"rg -n 'def ' headroom/cache\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0007",
+   "content": "headroom/cache/__init__.py:133:def __getattr__(name: str) -> object:\nheadroom/cache/__init__.py:148:def __dir__() -> list[str]:\nheadroom/cache/anthropic.py:87:    def __init__(self, config: CacheConfig | None = None):\nheadroom/cache/anthropic.py:95:    def name(self) -> str:\nheadroom/cache/anthropic.py:99:    def provider(self) -> str:\nheadroom/cache/anthropic.py:103:    def strategy(self) -> CacheStrategy:\nheadroom/cache/anthropic.py:106:    def optimize(\nheadroom/cache/anthropic.py:192:    def _analyze_sections(self, messages: list[dict[str, Any]]) -> list[ContentSection]:\nheadroom/cache/anthropic.py:261:    def _assess_cacheability(\nheadroom/cache/anthropic.py:284:    def _has_dynamic_con"
+  }
+ ],
+ "turn_b": [
+  {
+   "role": "system",
+   "content": "[session fixture]\n\nfatal: path 'CLAUDE.md' exists on disk, but not in 'HEAD'\n\n\n<div align=\"center\">\n\n<img src=\".github/assets/hero.svg\" alt=\"Headroom — the context compression layer for AI agents. A 55,957 token agent prompt compresses to the 24,340 tokens actually sent to the model, and the FATAL line at item 67 survives byte for byte.\" width=\"880\">\n\n<a href=\"https://trendshift.io/repositories/20881\" target=\"_blank\"><img src=\"https://trendshift.io/api/badge/repositories/20881\" alt=\"headroomlabs-ai/headroom | Trendshift — #1 Repository Of The Day\" width=\"250\" height=\"55\"/></a>\n\n<p>\n  <a href=\"https://github.com/headroomlabs-ai/headroom\"><img src=\"https://img.shields.io/github/stars/h"
+  },
+  {
+   "role": "user",
+   "content": "In the proxy, make sure we never send more than 4 cache_control blocks to Anthropic, and keep test ids such as tests/test_proxy_cache_breakpoints.py::test_budget unchanged. Run the tests when you are done."
+  },
+  {
+   "role": "assistant",
+   "content": "Step 1: running Grep.",
+   "tool_calls": [
+    {
+     "id": "call_0001",
+     "type": "function",
+     "function": {
+      "name": "Grep",
+      "arguments": "{\"pattern\": \"cache_control\", \"path\": \"headroom/proxy\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0001",
+   "content": "headroom/proxy/gateway_extension.py:210:            # cache_control budget is a guaranteed 400 on the provider.\nheadroom/proxy/handlers/anthropic.py:693:        Skipped entirely when any tool carries ``cache_control``. A breakpoint on\nheadroom/proxy/handlers/anthropic.py:698:        refuses for the same reason (``any_tool_has_cache_control`` in\nheadroom/proxy/handlers/anthropic.py:707:        marked = sum(1 for t in tools if isinstance(t, dict) and t.get(\"cache_control\"))\nheadroom/proxy/handlers/anthropic.py:823:                    and \"cache_control\" not in block\nheadroom/proxy/handlers/anthropic.py:882:        annotation noise (cache_control moved to the newest block, litellm caller,\nheadr"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 2: running Read.",
+   "tool_calls": [
+    {
+     "id": "call_0002",
+     "type": "function",
+     "function": {
+      "name": "Read",
+      "arguments": "{\"file_path\": \"headroom/proxy/server.py\", \"offset\": 1, \"limit\": 380}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0002",
+   "content": "     1\t\"\"\"Headroom Proxy Server - Production Ready.\n     2\t\n     3\tA full-featured LLM proxy with optimization, caching, rate limiting,\n     4\tand observability.\n     5\t\n     6\tFeatures:\n     7\t- Context optimization (SmartCrusher, CacheAligner — live-zone-only after Phase B)\n     8\t- Semantic caching (save costs on repeated queries)\n     9\t- Rate limiting (token bucket)\n    10\t- Retry with exponential backoff\n    11\t- Cost tracking and budgets\n    12\t- Request tagging and metadata\n    13\t- Provider fallback\n    14\t- Prometheus metrics\n    15\t- Full request/response logging\n    16\t\n    17\tUsage:\n    18\t    python -m headroom.proxy.server --port 8787\n    19\t\n    20\t    # With Claude Code:\n   "
+  },
+  {
+   "role": "assistant",
+   "content": "Step 3: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0003",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"git log --stat -25\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0003",
+   "content": "commit 26975307ee33bf463283dedb46d878c81eb3e0c8\nAuthor: Tejas Chopra <tejas@headroomlabs.ai>\nDate:   Sat Oct 17 10:21:54 2026 -0700\n\n    feat(antigravity): run agy through the proxy in Gemini gateway mode\n    \n    `headroom wrap agy` now launches the Antigravity CLI with\n    AGY_LLM_GATEWAY_URL pointing at the proxy (genai wire protocol), so its\n    model calls get the same compression, tool search, CCR retrieval and\n    savings accounting as Claude Code and Codex.\n    \n    - Gemini handler: move agy's Bearer key to x-goog-api-key (generate and\n      countTokens), drop request fields the public Gemini API rejects, read\n      the system prompt under either spelling, and compress through a\n   "
+  },
+  {
+   "role": "assistant",
+   "content": "Step 4: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0004",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"pytest tests/ -v -x\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0004",
+   "content": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.8, pytest-8.4.1, pluggy-1.6.0\ncollected 900 items\n\ntests/cli/test_memory.py::test_list_all PASSED [  0%]\ntests/cli/test_utils.py::test_list_with_limit PASSED [  0%]\ntests/gateway/test_cache_breakpoint_budget.py::test_list_by_scope PASSED [  0%]\ntests/gateway/test_compress_turn_seam.py::test_list_empty_db PASSED [  0%]\ntests/gateway/test_contract_request_half.py::test_show_by_id PASSED [  0%]\ntests/gateway/test_contract_response_half.py::test_show_by_partial_id PASSED [  0%]\ntests/gateway/test_hook_tool_growth.py::test_show_json_output PASSED [  0%]\ntests/gateway/test_invariants.py:"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 5: running Read.",
+   "tool_calls": [
+    {
+     "id": "call_0005",
+     "type": "function",
+     "function": {
+      "name": "Read",
+      "arguments": "{\"file_path\": \"headroom/transforms/content_router.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0005",
+   "content": "     1\t\"\"\"Content router for intelligent compression strategy selection.\n     2\t\n     3\tThis module provides the ContentRouter, which analyzes content and routes it\n     4\tto the optimal compressor. It handles mixed content by splitting, routing\n     5\teach section to the appropriate compressor, and reassembling.\n     6\t\n     7\tSupported Compressors:\n     8\t- CodeAwareCompressor: Source code (AST-preserving)\n     9\t- SmartCrusher: JSON arrays\n    10\t- SearchCompressor: grep/ripgrep results\n    11\t- LogCompressor: Build/test output\n    12\t- KompressCompressor: Plain text (ML-based)\n    13\t- Kompress: Plain text (ML-based, requires [ml] extra)\n    14\t\n    15\tRouting Strategy:\n    16\t1. Use sou"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 6: running mcp__github__list_issues.",
+   "tool_calls": [
+    {
+     "id": "call_0006",
+     "type": "function",
+     "function": {
+      "name": "mcp__github__list_issues",
+      "arguments": "{\"owner\": \"headroomlabs-ai\", \"repo\": \"headroom\", \"state\": \"all\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0006",
+   "content": "[\n  {\n    \"number\": 4000,\n    \"title\": \"feat(antigravity): run agy through the proxy in Gemini gateway mode\",\n    \"state\": \"closed\",\n    \"user\": {\n      \"login\": \"renovate[bot]\"\n    },\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      }\n    ],\n    \"comments\": 13,\n    \"created_at\": \"2026-10-14T03:52:00Z\",\n    \"body\": \"Seen after upgrading: feat(antigravity): run agy through the proxy in gemini gateway mode. Steps: run the proxy with --mode cache and send 38 turns.\"\n  },\n  {\n    \"number\": 4001,\n    \"title\": \"feat(savings): add the per-request counterfactual savings record (#4236)\",\n    \"state\": \"open\",\n    \"user\": {\n      \"login\": \"sana-r\"\n    },\n    \"labels\": [\n      {\n        \"name\": \"prox"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 7: running Bash.",
+   "tool_calls": [
+    {
+     "id": "call_0007",
+     "type": "function",
+     "function": {
+      "name": "Bash",
+      "arguments": "{\"command\": \"rg -n 'def ' headroom/cache\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0007",
+   "content": "headroom/cache/__init__.py:133:def __getattr__(name: str) -> object:\nheadroom/cache/__init__.py:148:def __dir__() -> list[str]:\nheadroom/cache/anthropic.py:87:    def __init__(self, config: CacheConfig | None = None):\nheadroom/cache/anthropic.py:95:    def name(self) -> str:\nheadroom/cache/anthropic.py:99:    def provider(self) -> str:\nheadroom/cache/anthropic.py:103:    def strategy(self) -> CacheStrategy:\nheadroom/cache/anthropic.py:106:    def optimize(\nheadroom/cache/anthropic.py:192:    def _analyze_sections(self, messages: list[dict[str, Any]]) -> list[ContentSection]:\nheadroom/cache/anthropic.py:261:    def _assess_cacheability(\nheadroom/cache/anthropic.py:284:    def _has_dynamic_con"
+  },
+  {
+   "role": "assistant",
+   "content": "Step 8: running Edit.",
+   "tool_calls": [
+    {
+     "id": "call_0008",
+     "type": "function",
+     "function": {
+      "name": "Edit",
+      "arguments": "{\"file_path\": \"headroom/proxy/server.py\", \"old_string\": \"cache_control\", \"new_string\": \"cache_control  # breakpoint budget\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0008",
+   "content": "The file has been updated."
+  }
+ ]
+}
