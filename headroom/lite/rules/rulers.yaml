@@ -1,0 +1,50 @@
+# Decorative rulers in test-runner output: shortened, never removed, so the
+# section titles stay ("=== short test summary info ===").
+domain: rulers
+scope:
+  - '^=+ test session starts =+\s*$'
+  - '^=+ .*\b\d+ (passed|failed|error|errors|skipped)\b.* in [\d.]+s'
+  - '^Ran \d+ tests? in [\d.]+s'
+  - '^test result: (ok|FAILED)\. \d+ passed'
+rules:
+  - id: rulers.titled
+    rewrite: '^([=\-*#])\1{3,} (.{1,160}?) \1{4,}\s*$'
+    to: '\1\1\1 \2 \1\1\1'
+    examples:
+      - in: |
+          =========================== short test summary info ============================
+          === 2 passed in 0.12s ===
+        out: |
+          === short test summary info ===
+          === 2 passed in 0.12s ===
+  - id: rulers.titled-underscore
+    rewrite: '^_{4,} (.{1,160}?) _{4,}\s*$'
+    to: '___ \1 ___'
+    examples:
+      - in: |
+          ______________________________ test_parse_empty ______________________________
+          === 2 passed in 0.12s ===
+        out: |
+          ___ test_parse_empty ___
+          === 2 passed in 0.12s ===
+  - id: rulers.plain
+    # No `~`: three of them open a Markdown code fence.
+    rewrite: '^([=\-*#])\1{9,}\s*$'
+    to: '\1\1\1'
+    examples:
+      - in: |
+          ----------------------------------------------------------------------
+          Ran 3 tests in 0.002s
+        out: |
+          ---
+          Ran 3 tests in 0.002s
+  - id: rulers.spaced-underscore
+    rewrite: '^(_ ){4,}_?\s*$'
+    to: '_ _ _'
+    examples:
+      - in: |
+          _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+          === 2 passed in 0.12s ===
+        out: |
+          _ _ _
+          === 2 passed in 0.12s ===

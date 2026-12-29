@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
 from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
+from headroom.memory.storage_router import ProjectKeyStrategy
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -287,6 +289,43 @@ def get_memory_injection_mode() -> MemoryInjectionMode:
     return memory_injection_mode_policy.resolve_memory_injection_mode(
         os.environ.get(_MEMORY_INJECTION_MODE_ENV)
     )
+
+
+def project_key_strategy_from_config(config: Any) -> ProjectKeyStrategy | None:
+    """Read the memory project-key strategy off a ``ProxyConfig``-like.
+
+    GH #4712: ``--memory-project-key=git`` keys a project on its git
+    repository instead of its directory. Returns ``None`` (meaning the
+    resolver default, ``cwd``) when unset or the config object predates
+    the field — handlers pass this to ``RequestContext`` so CCR scoping,
+    Codex resolution, and the memory router agree on one key.
+    """
+    raw = getattr(config, "memory_project_key_strategy", "") or ""
+    raw = str(raw).strip().lower()
+    if not raw or raw == "cwd":
+        return None
+    return ProjectKeyStrategy(mode=raw)
+
+
+def memory_storage_root_from_config(config: Any) -> str:
+    """Directory that holds the per-project memory stores, or "" for the default.
+
+    ``--memory-storage-root`` wins outright. An explicit ``--memory-db-path`` is
+    also the operator's choice of seed, so derive ``<db_dir>/memories`` from it:
+    git keying used to drop the flag and strand memories in
+    ``~/.headroom/memory`` (GH #4712 review). "" leaves the strategy default,
+    which git mode makes host-wide.
+
+    Paths are taken literally: a configured root or DB path with leading or
+    trailing spaces names that directory, so stripping is never applied here.
+    """
+    explicit = str(getattr(config, "memory_storage_root", "") or "")
+    if explicit:
+        return explicit
+    db_path = str(getattr(config, "memory_db_path", "") or "")
+    if db_path:
+        return str(Path(db_path).resolve().parent / "memories")
+    return ""
 
 
 def hash_query_for_log(query: str) -> str:
@@ -2285,8 +2324,8 @@ def _strip_internal_headers(headers: dict[str, str]) -> dict[str, str]:
     """
     mode = get_strip_internal_headers_mode()
     if mode == "disabled":
-        # Always return a copy so callers can mutate without surprise.
-        return dict(headers)
+        # A copy without the Headroom credentials (NEVER_FORWARDED_HEADERS).
+        return strip_internal_headers(headers, mode=mode)
     from headroom.proxy.tenant_key import (
         DEFAULT_TENANT_KEY_HEADER,
         TENANT_KEY_HEADER_ENV_VAR,
@@ -2342,6 +2381,51 @@ def merge_extra_headers(
     merged = {k: v for k, v in headers.items() if k.lower() not in lowered}
     merged.update(extra)
     return merged
+
+
+@functools.cache
+def _warn_openai_api_key_unset_once() -> None:
+    logger.warning(
+        "OpenAI request has no Authorization or api-key header and OPENAI_API_KEY is "
+        "not set; the upstream will likely reject it with 401. Send a key from the "
+        "client or set OPENAI_API_KEY in the proxy environment."
+    )
+
+
+def apply_openai_api_key_fallback(
+    headers: dict[str, str],
+    *,
+    upstream_url: str | None,
+    config: Any = None,
+    request_id: str | None = None,
+) -> dict[str, str]:
+    """Add the process OpenAI key only for a configured HTTPS OpenAI upstream.
+
+    The WebSocket OpenAI handshake has always used ``OPENAI_API_KEY`` as a
+    fallback. Keep the HTTP behavior aligned, but only send the process key to
+    the configured OpenAI target. A request-controlled custom base URL must not
+    redirect that credential to another provider or a plaintext HTTP endpoint.
+    """
+    if any(key.lower() in {"authorization", "api-key"} for key in headers):
+        return headers
+
+    from headroom.proxy.upstream_trust import is_trusted_openai_upstream
+
+    if not is_trusted_openai_upstream(upstream_url, config):
+        return headers
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        _warn_openai_api_key_unset_once()
+        return headers
+
+    authenticated = dict(headers)
+    authenticated["Authorization"] = f"Bearer {api_key}"
+    logger.debug(
+        "[%s] applied OPENAI_API_KEY fallback for trusted HTTP upstream",
+        request_id or "",
+    )
+    return authenticated
 
 
 def log_outbound_headers(

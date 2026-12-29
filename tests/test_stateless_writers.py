@@ -95,3 +95,14 @@ def test_memory_disabled_under_stateless(tmp_path, monkeypatch):
     proxy = app.state.proxy
     assert proxy.memory_handler is None
     assert not workspace.exists()
+
+
+def test_request_log_file_untouched_when_stateless(tmp_path, monkeypatch):
+    """An explicit request log path (module launch --log-file) creates nothing."""
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "state"))
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    log_file = tmp_path / "logs" / "requests.jsonl"
+    app = create_app(ProxyConfig(stateless=True, log_requests=True, log_file=str(log_file)))
+    assert app.state.proxy.logger.log_file is None
+    assert not log_file.parent.exists()
