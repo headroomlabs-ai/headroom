@@ -131,8 +131,10 @@ def test_neutral_parts_still_let_pasted_code_compress():
         ([ASK, ERROR_CODE], True),
         # The request is typed into the pasted part; the reminder is not user text.
         ([CODE + ASK, "<system-reminder>Be brief.</system-reminder>"], True),
+        # Code in a reminder does not turn the request beside it into source.
+        ([f"<system-reminder>{CODE}</system-reminder>\n{ASK}", CODE, "Thanks!"], True),
     ],
-    ids=["save", "review_last", "review_first", "review_inside_the_paste"],
+    ids=["save", "review_last", "review_first", "review_inside_the_paste", "code_in_reminder"],
 )
 def test_words_inside_a_source_part_are_not_a_review_request(parts, protected):
     result = _apply([_user([_text(part) for part in parts])])

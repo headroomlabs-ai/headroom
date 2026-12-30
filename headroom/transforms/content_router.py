@@ -9641,13 +9641,8 @@ class ContentRouter(Transform):
             return _regex_detect_content_type(content)
         return _detect_content(content)
 
-    def _is_source_part(self, block: Any) -> bool:
-        """True for a text part that reads as source code."""
-        text = block.get("text") if isinstance(block, dict) else None
-        return (
-            isinstance(text, str)
-            and self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
-        )
+    def _reads_as_source(self, text: str) -> bool:
+        return self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
 
     def _process_content_blocks(
         self,
@@ -10237,7 +10232,7 @@ class ContentRouter(Transform):
                             route_counts["already_compressed"] += 1
                         continue
 
-                    if protect_user_code and role == "user" and self._is_source_part(block):
+                    if protect_user_code and role == "user" and self._reads_as_source(text_content):
                         new_blocks.append(block)
                         transforms_applied.append("router:protected:analysis_context")
                         if route_counts is not None:
@@ -10608,9 +10603,9 @@ class ContentRouter(Transform):
         content = message.get("content")
         if not isinstance(content, list):
             return True
-        prose = [block for block in content if not self._is_source_part(block)]
-        rest = extract_user_query([{**message, "content": prose}])
-        return asks(rest) if rest else True
+        typed_parts = [extract_user_query([{**message, "content": [part]}]) for part in content]
+        prose = [text for text in typed_parts if text and not self._reads_as_source(text)]
+        return any(asks(text) for text in prose) if prose else True
 
     def should_apply(
         self,
