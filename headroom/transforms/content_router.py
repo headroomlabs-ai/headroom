@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from ..cache.compression_store import (
     admit_deferred,
@@ -80,7 +80,6 @@ from ..config import (
 )
 from ..log_safety import content_logging_enabled
 from ..offline import OfflineEgressBlocked
-from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
@@ -155,11 +154,25 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # SmartCrusher's row-drop summary and read_lifecycle/read_maturation; the
 # `<<ccr:` form is emitted by the Rust opaque-blob and row-drop paths
 # (`<<ccr:HASH,KIND,SIZE>>`, `<<ccr:HASH N_rows_offloaded>>`, `<<ccr:HASH>>`).
-_ALREADY_COMPRESSED_MARKERS = (
-    "Retrieve more: hash=",
-    "Retrieve original: hash=",
-    "Read full output: ",
-    "<<ccr:",
+# File hints are `Read full output: /<abs path>` (FileRetrieval) or
+# `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
+# (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
+# arbitrary text mentioning `Read full output: x` is still compressed. Hashes
+# accept short legacy keys (min 3 hex; production hashes are 12-24) and must end
+# at a token boundary, so the hex prefix of `hash=badvalue` is not a hash.
+CCR_MARKER_HASH = r"[0-9a-fA-F]{3,64}(?![\w-])"
+_CCR_HASH_MARKER = (
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
+)
+# Decides whether lossy output is recoverable. It must accept no more than
+# _ALREADY_COMPRESSED_MARKER_RE pins, or text that merely quotes a marker phrase
+# could be compressed and then pass as recoverable.
+_CCR_HASH_MARKER_RE = re.compile(_CCR_HASH_MARKER)
+_ALREADY_COMPRESSED_MARKER_RE = re.compile(
+    rf"(?:{_CCR_HASH_MARKER}"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    r")"
 )
 
 _CCR_MARKER_HASH_RE = re.compile(
@@ -180,7 +193,7 @@ def _is_already_compressed(text: str) -> bool:
     ``<<ccr:`` was missing from this check, which is how opaque-blob markers
     (the base64/binary form) leaked back into the compressor.
     """
-    return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
+    return _ALREADY_COMPRESSED_MARKER_RE.search(text) is not None
 
 
 # The hash inside a retrieval marker, in every shape listed above. The lower
@@ -2849,7 +2862,7 @@ class CompressionCache:
         whether it carries a CCR marker."""
         self._drop_locked(key)
         now = time.monotonic()
-        has_marker = CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        has_marker = _CCR_HASH_MARKER_RE.search(compressed) is not None
         self._results[key] = (compressed, ratio, strategy, now, now, has_marker)
         self._bytes += sys.getsizeof(compressed) + _CACHE_ENTRY_OVERHEAD
         # Least recently used first; the entry just added always stays.
@@ -4142,7 +4155,7 @@ class ContentRouter(Transform):
         """
         value = getattr(strategy, "value", strategy)
         lossy_values = {getattr(s, "value", s) for s in self.LOSSY_UNMARKED_STRATEGIES}
-        if value in lossy_values and not CCR_RETRIEVAL_MARKER_RE.search(compressed or ""):
+        if value in lossy_values and not _CCR_HASH_MARKER_RE.search(compressed or ""):
             return False
         return True
 
@@ -5713,7 +5726,7 @@ class ContentRouter(Transform):
                     split,
                     split_tokens,
                     [kind, "relevance_split"],
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
+                    bool(_CCR_HASH_MARKER_RE.search(split)),
                 )
 
         # No relevance split adopted → return the STAGE 0 lossless fold as the
@@ -5791,7 +5804,7 @@ class ContentRouter(Transform):
                     _REVERSIBILITY_GATED.get()
                     and self.config.ccr_inject_marker
                     and strategy in self.LOSSY_UNMARKED_STRATEGIES
-                    and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
+                    and not _CCR_HASH_MARKER_RE.search(lossy[0])
                 )
                 if (
                     not unrecoverable
@@ -5829,7 +5842,7 @@ class ContentRouter(Transform):
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
-                        bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
+                        bool(_CCR_HASH_MARKER_RE.search(_komp)),
                     )
             return fold_result
 
@@ -5848,7 +5861,7 @@ class ContentRouter(Transform):
         # through to the EXISTING built-in dispatch UNCHANGED.
         external = self._try_external_compressor(content, strategy, context, question)
         if external is not None:
-            return (*external, bool(CCR_RETRIEVAL_MARKER_RE.search(external[0])))
+            return (*external, bool(_CCR_HASH_MARKER_RE.search(external[0])))
 
         try:
             if strategy == CompressionStrategy.CODE_AWARE:
@@ -6271,7 +6284,7 @@ class ContentRouter(Transform):
             reversible = (
                 compressed == content
                 or strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]
-                or bool(CCR_RETRIEVAL_MARKER_RE.search(compressed))
+                or bool(_CCR_HASH_MARKER_RE.search(compressed))
             )
             return compressed, compressed_tokens, strategy_chain, reversible
 
@@ -6306,7 +6319,7 @@ class ContentRouter(Transform):
                     elided,
                     elided_tokens,
                     strategy_chain,
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(elided)),
+                    bool(_CCR_HASH_MARKER_RE.search(elided)),
                 )
         strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
         if _router_debug_enabled():
@@ -8922,7 +8935,7 @@ class ContentRouter(Transform):
                             getattr(result, "unrecoverable_sections", False)
                             or (
                                 result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                                and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                                and not _CCR_HASH_MARKER_RE.search(result.compressed)
                             )
                         )
                     ):
@@ -10522,7 +10535,7 @@ class ContentRouter(Transform):
                     getattr(result, "unrecoverable_sections", False)
                     or (
                         result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                        and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                        and not _CCR_HASH_MARKER_RE.search(result.compressed)
                     )
                 )
             ):
