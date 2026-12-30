@@ -2310,3 +2310,334 @@ def test_idle_expiry_applies_to_local_stateless_reads_and_unchanged_file_saves(
     assert reloaded_sessions["sess-active"]["tokens_saved"] == 50
     assert reloaded_sessions["legacy-undated"]["requests"] == 3
     assert reloaded_sessions["legacy-undated"]["last_activity_at"] is None
+
+
+def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    # Sub-case 1: pre-existing worker C and post-flush worker B both buffer continuations.
+    path = tmp_path / "active.json"
+    worker_a = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_c = SavingsTracker(path=str(path), save_flush_every=25)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-active",
+            timestamp=t0,
+        )
+    worker_b = SavingsTracker(path=str(path), save_flush_every=25)
+
+    clock[0] = t0 + timedelta(hours=19)
+    worker_c.record_request(
+        model="gpt-4o",
+        input_tokens=60,
+        local_input_tokens=60,
+        tokens_saved=15,
+        session_id="sess-active",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=80,
+        local_input_tokens=80,
+        tokens_saved=20,
+        session_id="sess-active",
+        timestamp=clock[0],
+    )
+
+    clock[0] = t0 + timedelta(hours=25)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=10,
+            tokens_saved=2,
+            timestamp=clock[0],
+        )
+    assert "sess-active" not in json.loads(path.read_text(encoding="utf-8"))["sessions"]
+
+    clock[0] = t0 + timedelta(hours=26)
+    live_b = worker_b.session_response("sess-active")
+    assert live_b is not None
+    assert live_b["requests"] == 26
+    assert live_b["tokens_saved"] == 270
+    assert "base_snapshot" not in live_b
+
+    worker_b.flush()
+    reloaded_b = SavingsTracker(path=str(path)).session_response("sess-active")
+    assert reloaded_b is not None
+    assert reloaded_b["requests"] == 26
+    assert reloaded_b["tokens_saved"] == 270
+
+    worker_c.flush()
+    reloaded_c = SavingsTracker(path=str(path)).session_response("sess-active")
+    assert reloaded_c is not None
+    assert reloaded_c["requests"] == 27
+    assert reloaded_c["tokens_saved"] == 285
+    assert all(
+        "base_snapshot" not in row
+        for row in json.loads(path.read_text(encoding="utf-8"))["sessions"].values()
+    )
+
+    # Sub-case 2: pruned-then-recreated row preserves base_snapshot bridged by worker B.
+    clock[0] = t0
+    path2 = tmp_path / "recreated.json"
+    a2 = SavingsTracker(path=str(path2), save_flush_every=25)
+    for _ in range(25):
+        a2.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-recreated",
+            timestamp=t0,
+        )
+    b2 = SavingsTracker(path=str(path2), save_flush_every=25)
+    clock[0] = t0 + timedelta(hours=20)
+    b2.record_request(
+        model="gpt-4o",
+        input_tokens=80,
+        local_input_tokens=80,
+        tokens_saved=20,
+        session_id="sess-recreated",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=25)
+    for _ in range(25):
+        a2.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    assert "sess-recreated" not in json.loads(path2.read_text(encoding="utf-8"))["sessions"]
+
+    clock[0] = t0 + timedelta(hours=25, minutes=30)
+    d2 = SavingsTracker(path=str(path2), save_flush_every=1)
+    d2.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=5,
+        session_id="sess-recreated",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=25, minutes=45)
+    b2.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-recreated",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=26)
+    b2.flush()
+    reloaded2 = SavingsTracker(path=str(path2)).session_response("sess-recreated")
+    assert reloaded2 is not None
+    assert reloaded2["requests"] == 28
+    assert reloaded2["tokens_saved"] == 285
+
+    # Sub-case 3: an expired continuation never revives base_snapshot.
+    clock[0] = t0
+    path3 = tmp_path / "idle.json"
+    a3 = SavingsTracker(path=str(path3), save_flush_every=25)
+    for _ in range(25):
+        a3.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-truly-idle",
+            timestamp=t0,
+        )
+    b3 = SavingsTracker(path=str(path3), save_flush_every=25)
+    clock[0] = t0 + timedelta(hours=20)
+    b3.record_request(
+        model="gpt-4o",
+        input_tokens=80,
+        local_input_tokens=80,
+        tokens_saved=20,
+        session_id="sess-truly-idle",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=25)
+    for _ in range(25):
+        a3.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+
+    clock[0] = t0 + timedelta(hours=46)
+    assert b3.session_response("sess-truly-idle") is None
+    b3.flush()
+    assert SavingsTracker(path=str(path3)).session_response("sess-truly-idle") is None
+
+
+def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
+    tmp_path, monkeypatch
+):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+    from headroom.proxy.savings_tracker import SCHEMA_VERSION
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    # Case 1: exact newly-started writer C interleaving from review.
+    path1 = tmp_path / "fresh_writer.json"
+    worker_a = SavingsTracker(path=str(path1), save_flush_every=25)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-fresh-writer",
+            timestamp=t0,
+        )
+    worker_b = SavingsTracker(path=str(path1), save_flush_every=25)
+    clock[0] = t0 + timedelta(hours=20)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-fresh-writer",
+        timestamp=clock[0],
+    )
+
+    clock[0] = t0 + timedelta(hours=25)
+    worker_c = SavingsTracker(path=str(path1), save_flush_every=1)
+    assert worker_c.session_response("sess-fresh-writer") is None
+    assert "sess-fresh-writer" not in worker_c.lifetime_response()["sessions"]
+
+    worker_c.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    assert worker_c.session_response("sess-fresh-writer") is None
+    persisted1 = json.loads(path1.read_text(encoding="utf-8"))
+    assert "sess-fresh-writer" not in persisted1["sessions"]
+    assert "sess-fresh-writer" in persisted1["session_merge_base"]
+
+    worker_b.flush()
+    reloaded1 = SavingsTracker(path=str(path1)).session_response("sess-fresh-writer")
+    assert reloaded1 is not None
+    assert reloaded1["requests"] == 26
+    assert reloaded1["tokens_saved"] == 260
+    persisted1_after = json.loads(path1.read_text(encoding="utf-8"))
+    assert "sess-fresh-writer" not in persisted1_after.get("session_merge_base", {})
+
+    # Case 2: deferred flush on A after B buffered with no disk row yet.
+    clock[0] = t0
+    path2 = tmp_path / "deferred.json"
+    a2 = SavingsTracker(path=str(path2), save_flush_every=25)
+    b2 = SavingsTracker(path=str(path2), save_flush_every=25)
+    for _ in range(10):
+        a2.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-deferred",
+            timestamp=t0,
+        )
+    clock[0] = t0 + timedelta(hours=20)
+    b2.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-deferred",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=21)
+    for _ in range(15):
+        a2.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+
+    clock[0] = t0 + timedelta(hours=25)
+    c2 = SavingsTracker(path=str(path2), save_flush_every=1)
+    c2.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    assert c2.session_response("sess-deferred") is None
+    persisted2 = json.loads(path2.read_text(encoding="utf-8"))
+    assert "sess-deferred" not in persisted2["sessions"]
+    assert "sess-deferred" in persisted2["session_merge_base"]
+
+    clock[0] = t0 + timedelta(hours=26)
+    b2.flush()
+    reloaded2 = SavingsTracker(path=str(path2)).session_response("sess-deferred")
+    assert reloaded2 is not None
+    assert reloaded2["requests"] == 11
+    assert reloaded2["tokens_saved"] == 110
+
+    # Case 3: true idle gap (> 24h) does not merge, and merge base expires after 48h.
+    clock[0] = t0
+    path3 = tmp_path / "true_gap.json"
+    a3 = SavingsTracker(path=str(path3), save_flush_every=25)
+    for _ in range(25):
+        a3.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-true-gap",
+            timestamp=t0,
+        )
+    clock[0] = t0 + timedelta(hours=25)
+    c3 = SavingsTracker(path=str(path3), save_flush_every=1)
+    c3.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    assert c3.session_response("sess-true-gap") is None
+    persisted3 = json.loads(path3.read_text(encoding="utf-8"))
+    assert "sess-true-gap" not in persisted3["sessions"]
+    assert "sess-true-gap" in persisted3["session_merge_base"]
+
+    b3 = SavingsTracker(path=str(path3), save_flush_every=25)
+    b3.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-true-gap",
+        timestamp=clock[0],
+    )
+    b3.flush()
+    reloaded3 = SavingsTracker(path=str(path3)).session_response("sess-true-gap")
+    assert reloaded3 is not None
+    assert reloaded3["requests"] == 1
+    assert reloaded3["tokens_saved"] == 10
+
+    clock[0] = t0 + timedelta(hours=49)
+    c3.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    persisted3_after = json.loads(path3.read_text(encoding="utf-8"))
+    assert "session_merge_base" not in persisted3_after
+
+    # Case 4: session_merge_base is capped at DEFAULT_MAX_SESSIONS.
+    cap_now = t0 + timedelta(hours=25)
+    clock[0] = cap_now
+    cap_path = tmp_path / "merge_base_cap.json"
+    expired_rows = {
+        f"exp-{i:04d}": {
+            "requests": 1,
+            "tokens_saved": 5,
+            "first_activity_at": (t0 + timedelta(seconds=i)).isoformat().replace("+00:00", "Z"),
+            "last_activity_at": (t0 + timedelta(seconds=i)).isoformat().replace("+00:00", "Z"),
+        }
+        for i in range(DEFAULT_MAX_SESSIONS + 5)
+    }
+    cap_path.write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "lifetime": {},
+                "display_session": None,
+                "history": [],
+                "sessions": expired_rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cap_tracker = SavingsTracker(path=str(cap_path), save_flush_every=1)
+    assert cap_tracker.lifetime_response()["sessions"] == {}
+    cap_tracker.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=cap_now)
+    cap_persisted = json.loads(cap_path.read_text(encoding="utf-8"))
+    assert cap_persisted["sessions"] == {}
+    assert len(cap_persisted["session_merge_base"]) == DEFAULT_MAX_SESSIONS
+    assert "exp-0000" not in cap_persisted["session_merge_base"]
+    assert f"exp-{DEFAULT_MAX_SESSIONS + 4:04d}" in cap_persisted["session_merge_base"]
