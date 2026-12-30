@@ -35,11 +35,25 @@ import socket
 import stat
 import sys
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
+from typing import Any
+
+from headroom.fileperms import open_owner_only
+
+# fcntl is Unix-only; on Windows we skip cross-process lifecycle locking.
+fcntl: Any | None = None
+try:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+    _HAS_FCNTL = True
+except ImportError:
+    _HAS_FCNTL = False
 
 __all__ = [
     "SOCKET_MODE",
@@ -236,6 +250,89 @@ def resolve_uds_path(path: str | os.PathLike[str]) -> Path:
     return resolved
 
 
+# Wait briefly when the lifecycle lock is busy so a successor starting during
+# a fast close() succeeds, while a startup paused mid-bind fails promptly.
+_LIFECYCLE_LOCK_TIMEOUT_SECS = 0.25
+_LIFECYCLE_LOCK_POLL_SECS = 0.005
+
+
+def _uds_lock_path(path: Path) -> Path:
+    """Sidecar lock file coordinating stale removal, bind/listen and cleanup.
+
+    Never unlinked: POSIX flock coordinates openers that reference the same
+    inode, and as a regular file it never consumes sockaddr_un.sun_path space.
+    """
+    return path.parent / f".{path.name}.lock"
+
+
+def _acquire_flock(fd_or_handle: Any, *, blocking: bool, timeout: float) -> bool:
+    """Acquire LOCK_EX on *fd_or_handle*; return False if non-blocking wait expires."""
+    assert fcntl is not None
+    if blocking:
+        fcntl.flock(fd_or_handle, fcntl.LOCK_EX)
+        return True
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd_or_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(_LIFECYCLE_LOCK_POLL_SECS, remaining))
+
+
+@contextmanager
+def _uds_lifecycle_lock(
+    path: Path, *, blocking: bool, timeout: float = _LIFECYCLE_LOCK_TIMEOUT_SECS
+) -> Iterator[None]:
+    """Serialize stale removal, bind/chmod/listen and shutdown cleanup for *path*."""
+    if not _HAS_FCNTL or fcntl is None:
+        yield
+        return
+    lock_path = _uds_lock_path(path)
+    try:
+        handle = open_owner_only(lock_path, "a", encoding="utf-8")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UdsError(f"Refusing to use {path}: lock file {lock_path} is a symlink.") from exc
+        raise
+    with handle:
+        if not _acquire_flock(handle, blocking=blocking, timeout=timeout):
+            raise UdsError(
+                f"Another process is already listening on {path}. Stop it, or "
+                "choose a different --uds path."
+            )
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _lock_is_held(path: Path, *, timeout: float = _LIFECYCLE_LOCK_TIMEOUT_SECS) -> bool:
+    """Read-only probe for an active lifecycle lock; never creates any file."""
+    if not _HAS_FCNTL or fcntl is None:
+        return False
+    lock_path = _uds_lock_path(path)
+    if not lock_path.exists() and not lock_path.is_symlink():
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UdsError(f"Refusing to use {path}: lock file {lock_path} is a symlink.") from exc
+        return False
+    try:
+        if not _acquire_flock(fd, blocking=False, timeout=timeout):
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def validate_uds_path(path: str | os.PathLike[str], *, platform: str | None = None) -> Path:
     """Validate *path* read-only and return the resolved absolute path.
 
@@ -257,6 +354,11 @@ def validate_uds_path(path: str | os.PathLike[str], *, platform: str | None = No
 
     if resolved.parent.exists():
         _require_safe_existing_parent(resolved.parent)
+        if _lock_is_held(resolved):
+            raise UdsError(
+                f"Another process is already listening on {resolved}. Stop it, or "
+                "choose a different --uds path."
+            )
 
     if resolved.exists() or resolved.is_symlink():
         mode = resolved.lstat().st_mode
@@ -285,25 +387,26 @@ def prepare_uds_path(path: str | os.PathLike[str], *, platform: str | None = Non
     resolved = validate_uds_path(path, platform=platform)
     _prepare_parent_dir(resolved.parent)
 
-    if resolved.exists() or resolved.is_symlink():
-        try:
-            mode = resolved.lstat().st_mode
-        except FileNotFoundError:
-            return resolved
-        if not stat.S_ISSOCK(mode):
-            raise UdsError(
-                f"Refusing to replace {resolved}: it exists and is not a socket. "
-                "Point --uds at a path Headroom owns."
-            )
-        if _is_live_socket(resolved):
-            raise UdsError(
-                f"Another process is already listening on {resolved}. Stop it, or "
-                "choose a different --uds path."
-            )
-        try:
-            resolved.unlink()
-        except FileNotFoundError:
-            pass
+    with _uds_lifecycle_lock(resolved, blocking=False):
+        if resolved.exists() or resolved.is_symlink():
+            try:
+                mode = resolved.lstat().st_mode
+            except FileNotFoundError:
+                return resolved
+            if not stat.S_ISSOCK(mode):
+                raise UdsError(
+                    f"Refusing to replace {resolved}: it exists and is not a socket. "
+                    "Point --uds at a path Headroom owns."
+                )
+            if _is_live_socket(resolved):
+                raise UdsError(
+                    f"Another process is already listening on {resolved}. Stop it, or "
+                    "choose a different --uds path."
+                )
+            try:
+                resolved.unlink()
+            except FileNotFoundError:
+                pass
 
     return resolved
 
@@ -316,9 +419,12 @@ def remove_uds_path(path: str | os.PathLike[str]) -> None:
     """
     try:
         target = Path(path)
-        if target.is_socket():
-            target.unlink()
-    except OSError:
+        if not target.parent.exists():
+            return
+        with _uds_lifecycle_lock(target, blocking=False):
+            if target.is_socket():
+                target.unlink()
+    except (OSError, UdsError):
         pass
 
 
@@ -338,6 +444,7 @@ class UdsListener:
     device: int
     inode: int
     changed_ns: int
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def close(self) -> None:
         """Close the socket and remove its file if the path still names this socket.
@@ -345,20 +452,30 @@ class UdsListener:
         A successor proxy may have replaced the file once this one stopped
         accepting connections (it then looks stale); that socket is left alone.
         """
-        self.sock.close()
-        try:
-            current = self.path.lstat()
-        except FileNotFoundError:
+        if self._closed:
+            self.sock.close()
             return
-        if (current.st_dev, current.st_ino, current.st_ctime_ns) == (
-            self.device,
-            self.inode,
-            self.changed_ns,
-        ):
+        self._closed = True
+        with ExitStack() as stack:
+            if self.path.parent.exists() and _HAS_FCNTL:
+                try:
+                    stack.enter_context(_uds_lifecycle_lock(self.path, blocking=True))
+                except (OSError, UdsError):
+                    pass
+            self.sock.close()
             try:
-                self.path.unlink()
+                current = self.path.lstat()
             except FileNotFoundError:
-                pass
+                return
+            if (current.st_dev, current.st_ino, current.st_ctime_ns) == (
+                self.device,
+                self.inode,
+                self.changed_ns,
+            ):
+                try:
+                    self.path.unlink()
+                except FileNotFoundError:
+                    pass
 
 
 def bind_uds_listener(path: Path) -> UdsListener:
@@ -367,34 +484,35 @@ def bind_uds_listener(path: Path) -> UdsListener:
     The socket's mode is set to :data:`SOCKET_MODE` and ``listen()`` is called
     immediately afterwards, before this function returns: uvicorn receives the
     descriptor (``fd=``), so no peer can connect while the file still carries
-    the umask-derived mode, and there is no bound-before-listening interval
-    where a second startup probes ``ECONNREFUSED`` and unlinks this startup's
-    socket as stale.
+    the umask-derived mode, and holding the lifecycle lock across bind, chmod
+    and listen prevents a second startup from probing ``ECONNREFUSED`` and
+    unlinking this startup's socket before ``listen()`` completes.
     """
-    sock = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
-    bound_by_us = False
-    try:
+    with _uds_lifecycle_lock(path, blocking=False):
+        sock = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        bound_by_us = False
         try:
-            sock.bind(str(path))
-        except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
-                raise UdsError(
-                    f"Another process is already listening on {path}. Stop it, or "
-                    "choose a different --uds path."
-                ) from exc
-            raise
-        bound_by_us = True
-        os.chmod(path, SOCKET_MODE)
-        sock.listen(_LISTEN_BACKLOG)
-        bound = path.lstat()
-    except BaseException:
-        sock.close()
-        if bound_by_us:
             try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+                sock.bind(str(path))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    raise UdsError(
+                        f"Another process is already listening on {path}. Stop it, or "
+                        "choose a different --uds path."
+                    ) from exc
+                raise
+            bound_by_us = True
+            os.chmod(path, SOCKET_MODE)
+            sock.listen(_LISTEN_BACKLOG)
+            bound = path.lstat()
+        except BaseException:
+            sock.close()
+            if bound_by_us:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
     return UdsListener(
         path=path,
         sock=sock,

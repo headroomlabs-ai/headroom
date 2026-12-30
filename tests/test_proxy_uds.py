@@ -8,6 +8,7 @@ Claude Code's Remote Control (GH #1779).
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import os
 import shutil
@@ -521,6 +522,153 @@ def test_overlapping_startup_is_refused_while_first_listener_is_bound(sock_dir: 
             client.close()
 
     assert not target.exists()
+
+
+@requires_uds
+def test_startup_interleaving_after_chmod_cannot_unlink_or_steal_inode(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pausing startup A right after real chmod must block startup B from unlinking or binding."""
+    import threading
+
+    target = sock_dir / "headroom.sock"
+    real_chmod = os.chmod
+    a_after_chmod = threading.Event()
+    resume_a = threading.Event()
+    result_a: dict[str, object] = {}
+
+    def pausing_chmod(path: os.PathLike[str] | str | int, mode: int, *args, **kwargs):
+        real_chmod(path, mode, *args, **kwargs)
+        if not isinstance(path, int) and Path(path) == target:
+            a_after_chmod.set()
+            assert resume_a.wait(timeout=5.0)
+
+    monkeypatch.setattr("headroom.proxy.uds.os.chmod", pausing_chmod)
+
+    def start_a() -> None:
+        try:
+            resolved = prepare_uds_path(target)
+            result_a["listener"] = bind_uds_listener(resolved)
+        except BaseException as exc:
+            result_a["error"] = exc
+
+    thread_a = threading.Thread(target=start_a)
+    thread_a.start()
+    try:
+        assert a_after_chmod.wait(timeout=5.0)
+        before = target.lstat()
+
+        with pytest.raises(UdsError, match="already listening"):
+            prepare_uds_path(target)
+        with pytest.raises(UdsError, match="already listening"):
+            bind_uds_listener(target)
+
+        after = target.lstat()
+        assert (after.st_dev, after.st_ino, after.st_ctime_ns) == (
+            before.st_dev,
+            before.st_ino,
+            before.st_ctime_ns,
+        )
+    finally:
+        resume_a.set()
+        thread_a.join(timeout=5.0)
+
+    assert "error" not in result_a, result_a.get("error")
+    listener_a = result_a["listener"]
+    assert hasattr(listener_a, "sock")
+    try:
+        # Darwin returns ENOPROTOOPT for SO_ACCEPTCONN on AF_UNIX sockets; Linux checks it directly, and connect()+accept() below covers both.
+        try:
+            assert listener_a.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 0
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raise
+        live = target.lstat()
+        assert (live.st_dev, live.st_ino, live.st_ctime_ns) == (
+            listener_a.device,
+            listener_a.inode,
+            listener_a.changed_ns,
+        )
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(1.0)
+            client.connect(str(target))
+            conn, _ = listener_a.sock.accept()
+            conn.close()
+        finally:
+            client.close()
+    finally:
+        listener_a.close()
+
+    assert not target.exists()
+
+
+@requires_uds
+def test_shutdown_cleanup_coordinates_with_concurrent_startup(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown cleanup holds the lifecycle lock across close/lstat/unlink."""
+    import threading
+    import time
+
+    # Case 1: long pause inside A.close() rejects concurrent startup B without clobbering A.
+    target = sock_dir / "long.sock"
+    listener_a = bind_uds_listener(prepare_uds_path(target))
+    real_lstat = Path.lstat
+    paused = threading.Event()
+    resume = threading.Event()
+
+    def pausing_lstat(self: Path, *args, **kwargs):
+        if self == target and threading.current_thread() is thread_a:
+            paused.set()
+            assert resume.wait(timeout=5.0)
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", pausing_lstat)
+    thread_a = threading.Thread(target=listener_a.close)
+    thread_a.start()
+    try:
+        assert paused.wait(timeout=5.0)
+        with pytest.raises(UdsError, match="already listening"):
+            prepare_uds_path(target)
+        with pytest.raises(UdsError, match="already listening"):
+            bind_uds_listener(target)
+        assert target.is_socket()
+    finally:
+        resume.set()
+        thread_a.join(timeout=5.0)
+    assert not target.exists()
+
+    # Case 2: brief pause (10ms) inside A.close() lets successor B wait and bind cleanly.
+    target_b = sock_dir / "brief.sock"
+    listener_a2 = bind_uds_listener(prepare_uds_path(target_b))
+    paused_b = threading.Event()
+
+    def brief_lstat(self: Path, *args, **kwargs):
+        if self == target_b and threading.current_thread() is thread_a2:
+            paused_b.set()
+            time.sleep(0.01)
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", brief_lstat)
+    thread_a2 = threading.Thread(target=listener_a2.close)
+    thread_a2.start()
+    assert paused_b.wait(timeout=5.0)
+    listener_b = bind_uds_listener(prepare_uds_path(target_b))
+    try:
+        thread_a2.join(timeout=5.0)
+        assert target_b.is_socket()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(1.0)
+            client.connect(str(target_b))
+            conn, _ = listener_b.sock.accept()
+            conn.close()
+        finally:
+            client.close()
+    finally:
+        listener_b.close()
+    assert not target_b.exists()
 
 
 # --------------------------------------------------------------------------
