@@ -134,6 +134,7 @@ from headroom.providers.codex.install import (
     cleanup_codex_auth_helper,
     codex_auth_helper_is_referenced,
     codex_auth_helper_path,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom, retag_to_native
@@ -1710,15 +1711,62 @@ def _payload_has_claude_init_hook(payload: Mapping[str, Any]) -> bool:
     return False
 
 
-def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
+def _claude_user_route_records(settings_path: Path, base_url: str) -> list[Path]:
+    """Paths under which global init recorded writing *base_url* to this same file.
+
+    Init records the path it was given; ``CLAUDE_CONFIG_DIR`` can name the
+    default settings through another spelling or a symlink.
+    """
+    from headroom.cli.init import _GLOBAL_PROFILE, _claude_routing_records
+
+    target = os.path.realpath(settings_path)
+    records = _claude_routing_records(_GLOBAL_PROFILE) or {}
+    return [
+        Path(recorded)
+        for recorded, url in records.items()
+        if url == base_url and os.path.realpath(recorded) == target
+    ]
+
+
+def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: int) -> bool:
+    """Whether init or a provider-scope install wrote *base_url* to user settings.
+
+    An init that predates routing records left no proof of what it wrote, so only
+    the exact URL it writes, for *port* or its saved port, counts as its own.
+    """
+    from headroom.cli.init import (
+        _GLOBAL_PROFILE,
+        _claude_proxy_url,
+        _claude_routing_records,
+        _load_manifest_quietly,
+    )
+    from headroom.install.state import list_manifests
+
+    if _claude_user_route_records(settings_path, base_url):
+        return True
+    for manifest in list_manifests():
+        tool_env = manifest.tool_envs.get("claude")
+        written = tool_env.get("ANTHROPIC_BASE_URL") if isinstance(tool_env, dict) else None
+        if written == base_url and _manifest_owns_claude_settings(manifest, settings_path):
+            return True
+    if _claude_routing_records(_GLOBAL_PROFILE) is not None:
+        return False
+    init_manifest = _load_manifest_quietly(_GLOBAL_PROFILE)
+    ports = {port} if init_manifest is None else {port, init_manifest.port}
+    return base_url in {_claude_proxy_url(known) for known in ports}
+
+
+def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int = 8787) -> bool:
     """Remove Headroom-managed entries from Claude settings.json.
 
     Reverses what ``headroom init claude`` adds:
       * PreToolUse / SessionStart hooks whose command contains a Headroom marker
         (``headroom-init-claude``), and
-      * the ``ANTHROPIC_BASE_URL`` proxy-routing env var.
-    Unrelated settings and user-authored hooks are left untouched.
+      * the ``ANTHROPIC_BASE_URL`` proxy-routing env var, if Headroom wrote it.
+    Unrelated settings and user-authored hooks are left untouched. A base URL
+    Headroom did not write is kept and reported.
     """
+    from headroom.cli.init import _GLOBAL_PROFILE, _url_origin, _write_claude_init_owned_env
 
     path = settings_path or (Path.home() / ".claude" / "settings.json")
     root = _project_state_root(path) if settings_path is not None else None
@@ -1737,10 +1785,35 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None) -> bool:
     if not isinstance(payload, dict):
         return False
 
-    if not _strip_claude_managed_payload(payload):
+    env = payload.get("env")
+    env_map = env if isinstance(env, dict) else {}
+    current_url = env_map.get("ANTHROPIC_BASE_URL")
+    owns_route = isinstance(current_url, str) and _headroom_owns_claude_user_route(
+        path, current_url, port
+    )
+    env_keys: tuple[str, ...] = _HEADROOM_ENV_KEYS
+    if not owns_route:
+        env_keys = tuple(
+            key for key in _claude_managed_env_keys(path, env_map) if key != "ANTHROPIC_BASE_URL"
+        )
+        if current_url:
+            click.echo(
+                f"  Kept ANTHROPIC_BASE_URL={_url_origin(str(current_url))} in {path}: "
+                "`headroom init` and `headroom install` have no record of writing it. "
+                "If `headroom wrap vscode-claude` set it, run `headroom unwrap vscode-claude`, "
+                "then `headroom unwrap claude` again."
+            )
+
+    if not _strip_claude_managed_payload(payload, env_keys=env_keys):
         return False
 
     _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
+    _write_claude_init_owned_env(path, {})
+    if owns_route:
+        # Only the record of the URL just removed: reverting a provider install
+        # later in unwrap can restore init's own URL, which must stay recognisable.
+        for recorded in _claude_user_route_records(path, str(current_url)):
+            _retire_claude_routing_record(recorded, _GLOBAL_PROFILE)
     return True
 
 
@@ -1843,14 +1916,9 @@ def _claude_managed_env_keys(settings_path: Path, env: Mapping[str, Any]) -> tup
     return tuple(keys)
 
 
-def _retire_claude_routing_record(settings_path: Path) -> None:
-    from headroom.cli.init import (
-        _claude_routing_records,
-        _local_profile,
-        _record_claude_routing,
-    )
+def _retire_claude_routing_record(settings_path: Path, profile: str) -> None:
+    from headroom.cli.init import _claude_routing_records, _record_claude_routing
 
-    profile = _local_profile(settings_path.parent.parent)
     if _claude_routing_records(profile) is None:
         return
     try:
@@ -1868,7 +1936,7 @@ def _remove_claude_project_init_config(settings_path: Path, managed_route: str |
     belongs to another deployment, so nothing is removed. A disowned route is
     the user's: it stays, and only the hook-only setup beside it goes.
     """
-    from headroom.cli.init import _write_claude_init_owned_env
+    from headroom.cli.init import _local_profile, _write_claude_init_owned_env
 
     if not _guard_wrap_state(settings_path):
         return False
@@ -1901,7 +1969,9 @@ def _remove_claude_project_init_config(settings_path: Path, managed_route: str |
         _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
         _write_claude_init_owned_env(settings_path, {})
         if not keep_route:
-            _retire_claude_routing_record(settings_path)
+            _retire_claude_routing_record(
+                settings_path, _local_profile(settings_path.parent.parent)
+            )
         return True
 
 
@@ -4449,7 +4519,8 @@ def _codex_session_launch_settings(
         overrides.extend(
             (
                 f"{_codex_dotted_key(*prefix, 'base_url')}={_codex_toml_value(proxy_url)}",
-                f"{_codex_dotted_key(*prefix, 'supports_websockets')}=true",
+                f"{_codex_dotted_key(*prefix, 'supports_websockets')}="
+                f"{str(codex_supports_websockets(environ)).lower()}",
             )
         )
         env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
@@ -4998,7 +5069,7 @@ def _inject_codex_provider_config(port: int) -> str | None:
         "[model_providers.headroom]\n"
         'name = "OpenAI via Headroom proxy"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        f"supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         # Inline table keeps the key inside this section so
@@ -8281,7 +8352,7 @@ def unwrap_claude(
     else:
         click.echo("  Kept Claude MCP registrations (--keep-mcp).")
 
-    if _remove_claude_managed_hooks():
+    if _remove_claude_managed_hooks(port=port):
         click.echo("  Removed Headroom-managed hooks and proxy env from settings.json.")
     else:
         click.echo("  No Headroom-managed hooks found in settings.json.")
@@ -9040,7 +9111,8 @@ def _prepare_codex_wrap_state(
 
     # Inject Headroom provider into Codex config so WebSocket traffic also
     # routes through the proxy.  Codex ignores OPENAI_BASE_URL for its WS
-    # transport unless a custom provider declares supports_websockets = true.
+    # transport unless a custom provider declares supports_websockets = true
+    # (false in stateless mode: see codex_supports_websockets).
     # NOTE: this must run BEFORE _inject_memory_mcp_config because it rewrites
     # the config file.  Re-inject MCP config after if memory is enabled.
     if persistent_routing:
