@@ -394,13 +394,26 @@ class HeadroomAgnoModel(Model):  # type: ignore[misc]
 
         Args:
             messages: The optimized messages in OpenAI dict format
-            original_messages: The original Agno Message objects (for reference)
+            original_messages: The messages they were converted from, in the same
+                order. Attachments, tool_name and other fields that the OpenAI
+                format has no place for are taken from these.
 
         Returns:
             List of Agno Message objects
         """
-        # Reuse the ensure method which handles the conversion
-        return self._ensure_message_objects(messages)
+        restored = self._ensure_message_objects(messages)
+        for i, (message, original) in enumerate(zip(messages, original_messages)):
+            if not hasattr(original, "model_copy"):
+                continue
+            update: dict[str, Any] = {}
+            # A None content became "" on the way in.
+            if message.get("content") != (original.content or ""):
+                update["content"] = message.get("content")
+            if "tool_calls" in message:
+                update["tool_calls"] = message["tool_calls"]
+            # Copy, so that the caller's history keeps the uncompressed content.
+            restored[i] = original.model_copy(update=update)
+        return restored
 
     def _has_thinking_blocks(self, messages: list[dict[str, Any]]) -> bool:
         """Check if any message contains extended thinking content blocks.
@@ -492,6 +505,11 @@ class HeadroomAgnoModel(Model):  # type: ignore[misc]
                 model_limit=model_limit,
             )
             optimized = result.messages
+            # Each result is merged into the message at its position.
+            if [(m.get("role"), m.get("tool_call_id")) for m in optimized] != [
+                (m.get("role"), m.get("tool_call_id")) for m in openai_messages
+            ]:
+                raise ValueError("pipeline changed the order or number of messages")
             tokens_before = result.tokens_before
             tokens_after = result.tokens_after
             transforms_applied = result.transforms_applied

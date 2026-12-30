@@ -316,6 +316,118 @@ class TestHeadroomAgnoModel:
         assert tool_calls[0]["function"]["name"] == "dummy_tool"
         assert tool_calls[0]["function"]["arguments"] == '{"query": "test"}'
 
+    def test_optimized_messages_keep_agno_fields(self, mock_agno_model):
+        """Fields the OpenAI format has no place for survive optimization."""
+        from agno.media import Audio, File, Image
+        from agno.models.message import Message
+
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        log = "\n".join(f"INFO step {i} ok" for i in range(3000))
+        tool_call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read_log", "arguments": "{}"},
+        }
+        messages = [
+            Message(
+                role="user",
+                name="ada",
+                content="What is in these?",
+                images=[Image(content=b"png")],
+                files=[File(content=b"%PDF-1.4", mime_type="application/pdf")],
+                audio=[Audio(content=b"RIFF", format="wav")],
+            ),
+            Message(role="assistant", tool_calls=[tool_call]),
+            Message(
+                role="tool",
+                content=log,
+                tool_call_id="call_1",
+                tool_name="read_log",
+                tool_call_error=True,
+            ),
+        ]
+
+        model = HeadroomAgnoModel(wrapped_model=mock_agno_model)
+        optimized, metrics = model._optimize_messages(messages)
+
+        assert metrics.tokens_saved > 0
+        assert len(optimized[2].content) < len(log)
+        for before, after in zip(messages, optimized):
+            changed = {"content"} if before.role == "tool" else set()
+            assert after.model_dump(exclude=changed) == before.model_dump(exclude=changed)
+        # The caller's own history stays uncompressed.
+        assert messages[2].content == log
+
+    def test_extended_thinking_messages_keep_agno_fields(self, mock_agno_model):
+        """Messages that skip optimization keep their attachments too."""
+        from agno.media import Image
+        from agno.models.message import Message
+
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        messages = [
+            Message(role="user", content="Look", images=[Image(content=b"png")]),
+            Message(role="assistant", content="ok", reasoning_content="hm"),
+        ]
+        model = HeadroomAgnoModel(wrapped_model=mock_agno_model)
+        optimized, metrics = model._optimize_messages(messages)
+
+        assert metrics.transforms_applied == ["skipped:extended_thinking"]
+        assert [m.model_dump() for m in optimized] == [m.model_dump() for m in messages]
+
+    def test_restored_tool_calls_stay_plain_dicts(self, mock_agno_model):
+        """The original message must not bring back SDK objects (issue #1312)."""
+        from types import SimpleNamespace
+
+        from agno.models.message import Message
+
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        message = Message(role="assistant")
+        message.tool_calls = [
+            SimpleNamespace(
+                id="call_1",
+                type="function",
+                function=SimpleNamespace(name="lookup", arguments="{}"),
+            )
+        ]
+        model = HeadroomAgnoModel(wrapped_model=mock_agno_model)
+        optimized, _ = model._optimize_messages([message])
+
+        assert isinstance(optimized[0].tool_calls[0], dict)
+        assert optimized[0].content is None
+
+    @pytest.mark.parametrize("order", [[0, 2, 1], [0, 2]], ids=["reordered", "dropped"])
+    def test_misaligned_result_falls_back_to_originals(self, mock_agno_model, order):
+        """Compressed content is never attached to another message."""
+        from agno.media import Image
+        from agno.models.message import Message
+
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        messages = [
+            Message(role="user", content="Look", images=[Image(content=b"png")]),
+            Message(role="tool", content="A", tool_call_id="a", tool_name="get_a"),
+            Message(role="tool", content="B", tool_call_id="b", tool_name="get_b"),
+        ]
+        model = HeadroomAgnoModel(wrapped_model=mock_agno_model)
+
+        def apply(messages, **kwargs):
+            return MagicMock(
+                messages=[messages[i] for i in order],
+                tokens_before=5,
+                tokens_after=1,
+                transforms_applied=["test"],
+            )
+
+        with patch.object(model.pipeline, "apply", side_effect=apply):
+            optimized, metrics = model._optimize_messages(messages)
+
+        assert [m.model_dump() for m in optimized] == [m.model_dump() for m in messages]
+        assert metrics.transforms_applied == ["fallback:error"]
+        assert metrics.tokens_saved == 0
+
     def test_response_applies_optimization(self, mock_agno_model, sample_messages):
         """response() applies Headroom optimization."""
         from headroom.integrations.agno import HeadroomAgnoModel
