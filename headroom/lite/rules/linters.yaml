@@ -1,0 +1,13 @@
+# Type-checker and linter boilerplate that repeats on every run.
+domain: linters
+scope:
+  - ': note: By default the bodies of untyped functions are not checked'
+rules:
+  - id: mypy.annotation-unchecked-note
+    drop: ': note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  \[annotation-unchecked\]\s*$'
+    examples:
+      - in: |
+          app.py:10: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+          Success: no issues found in 3 source files
+        out: |
+          Success: no issues found in 3 source files

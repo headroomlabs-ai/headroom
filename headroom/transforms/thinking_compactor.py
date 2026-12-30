@@ -95,6 +95,10 @@ def _memo_compact(text: str, kompress: Any) -> str | None:
         return None
     if not isinstance(compacted, str) or not compacted:
         return None
+    from headroom.paths import retains_content
+
+    if not retains_content():
+        return compacted  # HEADROOM_STATE=none: memoize no content
     try:
         compressor_ref = weakref.ref(kompress)
     except TypeError:
