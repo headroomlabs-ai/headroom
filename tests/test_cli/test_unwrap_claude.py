@@ -679,3 +679,238 @@ def test_remove_claude_managed_hooks_preserves_user_gateway_in_relocated_profile
         "ENABLE_TOOL_SEARCH": "false",
         "KEEP": "1",
     }
+
+
+def test_unwrap_claude_uses_recorded_init_port_without_explicit_port(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Seed settings directly instead of invoking `init -g claude` so the test
+    # neither depends on `claude` in PATH nor on sys.modules import order.
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    settings = claude_dir / "settings.json"
+    from headroom.cli.init import _GLOBAL_PROFILE, _record_claude_routing
+
+    _record_claude_routing(_GLOBAL_PROFILE, settings, "http://127.0.0.1:9200")
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"},
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "headroom init hook ensure --marker headroom-init-claude",
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_stop_local_proxy_for_unwrap",
+        lambda port: stopped.append(port) or "stopped",
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert stopped == [9200]
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert "hooks" not in payload
+    assert "env" not in payload
+
+
+def test_unwrap_claude_explicit_stop_port_still_clears_saved_init_route(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    settings = claude_dir / "settings.json"
+    from headroom.cli.init import _GLOBAL_PROFILE, _record_claude_routing
+
+    _record_claude_routing(_GLOBAL_PROFILE, settings, "http://127.0.0.1:9200")
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"},
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "headroom init hook ensure --marker headroom-init-claude",
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_stop_local_proxy_for_unwrap",
+        lambda port: stopped.append(port) or "stopped",
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--port", "8787", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert stopped == [8787]
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert "hooks" not in payload
+    assert "env" not in payload
+
+
+def test_unwrap_claude_ignores_project_scoped_vscode_url_for_stop_port(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    settings = claude_dir / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8788/p/repo"},
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "headroom init hook ensure --marker headroom-init-claude",
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_stop_local_proxy_for_unwrap",
+        lambda port: stopped.append(port) or "stopped",
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert stopped == [8787]
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8788/p/repo"}
+
+
+def test_remove_claude_managed_hooks_preserves_preexisting_tool_search_in_relocated_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from headroom.cli import init as init_cli
+
+    relocated = tmp_path / "work-profile"
+    relocated.mkdir()
+    settings = relocated / "settings.json"
+    settings.write_text(
+        json.dumps({"env": {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    monkeypatch.setattr(init_cli, "resolve_headroom_command", lambda: ["headroom"])
+    init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+
+    assert wrap_cli._remove_claude_managed_hooks() is True
+
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert "hooks" not in payload
+    assert payload["env"] == {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}
+
+
+def test_unwrap_claude_does_not_self_confirm_loopback_gateway_ownership(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A bare loopback URL on a non-default port with init hooks must not prove
+    # its own ownership just because unwrap derived that port from it.
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    settings = claude_dir / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:11434", "KEEP": "1"},
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "headroom init hook ensure --marker headroom-init-claude",
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        wrap_cli,
+        "_stop_local_proxy_for_unwrap",
+        lambda port: "not_running",
+    )
+    from headroom.cli.init import _GLOBAL_PROFILE, _record_claude_routing
+
+    _record_claude_routing(_GLOBAL_PROFILE, settings, None)
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload["env"] == {
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:11434",
+        "KEEP": "1",
+    }
