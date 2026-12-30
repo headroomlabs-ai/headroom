@@ -374,26 +374,29 @@ def test_a_read_result_keeps_its_bytes_because_the_tool_name_is_seen(headroom_cl
     assert data["body"][native] == sent[native]
 
 
-def test_a_paste_keeps_its_bytes_after_a_model_turn_with_no_view_content(make_headroom_client):
+def test_a_later_review_does_not_reach_a_paste_before_a_model_turn_with_no_view_content(
+    make_headroom_client,
+):
     """An image-only reply is not in the view, yet it ended the turn before it."""
-    client = make_headroom_client(code_aware_enabled=True, disable_kompress=True)
-    paste = "\n\n".join(
-        f'def step_{i}(values):\n    """Step {i}."""\n'
-        + "\n".join(f"    value_{j} = sum(values) * {j} + {i}" for j in range(12))
-        + "\n    return value_11"
-        for i in range(20)
+    client = make_headroom_client(disable_kompress=True)
+    # Search output that reads as code, so it needs no optional parser to compress.
+    paste = "Look at this output:\n" + "\n".join(
+        f"pkg/module_{i // 8}.py:{i}:    def step_{i}(self, values):" for i in range(200)
     )
     image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
     first = {"role": "user", "parts": [{"text": paste}]}
-    later = [
-        first,
-        {"role": "model", "parts": [image]},
-        {"role": "user", "parts": [{"text": "Review this code"}]},
-    ]
-    config = {"mode": None, "compress_user_messages": True, "protect_recent": 0}
-    sent = {"model": "gemini-2.5-pro", "contents": [first]}
-    before = _compress(client, sent, **config)["body"]["contents"]
-    after = _compress(client, {**sent, "contents": later}, **config)["body"]["contents"]
+    review = {"role": "user", "parts": [{"text": "Review this code"}]}
 
-    assert len(before[0]["parts"][0]["text"]) < len(paste)
-    assert after[0] == before[0]
+    def judged_as_review(*contents):
+        data = _compress(
+            client,
+            {"model": "gemini-2.5-pro", "contents": list(contents)},
+            mode=None,
+            compress_user_messages=True,
+            protect_recent=0,
+        )
+        return any("analysis_context" in t for t in data["transforms_applied"])
+
+    assert judged_as_review(first, review)
+    assert not judged_as_review(first)
+    assert not judged_as_review(first, {"role": "model", "parts": [image]}, review)

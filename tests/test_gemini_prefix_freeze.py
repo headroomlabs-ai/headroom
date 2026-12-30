@@ -37,6 +37,7 @@ httpx = pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from headroom.transforms.code_compressor import _check_tree_sitter_available  # noqa: E402
 
 SESSION_ID = "gemini-prefix-freeze-test"
 MODEL = "gemini-2.5-flash"
@@ -351,6 +352,7 @@ def test_gemini_code_reply_survives_an_image_only_follow_up() -> None:
     assert sent[1]["contents"][:3] == sent[0]["contents"]
 
 
+@pytest.mark.skipif(not _check_tree_sitter_available(), reason="tree-sitter not installed")
 def test_gemini_paste_keeps_its_bytes_when_the_model_turn_has_no_text() -> None:
     """The router never sees a function-call turn, yet it ended the turn before it."""
     paste = "\n\n".join(
