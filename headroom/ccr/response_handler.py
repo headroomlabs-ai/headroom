@@ -142,7 +142,8 @@ def _history_miss(history: HistoryIndex | None) -> dict[str, str]:
     return {
         "history": (
             "The original is no longer in this conversation's history (the client "
-            "dropped or changed it), so it is no longer available."
+            "dropped or changed it), so it is no longer available. No text was returned; "
+            "run the original tool again if you need it."
         )
     }
 

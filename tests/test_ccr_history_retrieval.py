@@ -8,9 +8,12 @@ empties the store between compression and retrieval.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import re
+import weakref
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -25,6 +28,7 @@ from headroom.cache.compression_store import (  # noqa: E402
     get_compression_store,
     reset_compression_store,
 )
+from headroom.ccr.history_index import HistoryIndex  # noqa: E402
 from headroom.ccr.response_handler import CCRResponseHandler  # noqa: E402
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
 
@@ -596,3 +600,97 @@ def test_pre_forward_ownership_check_runs_off_the_event_loop(
 
     assert turn2.status_code == 200, turn2.text
     assert on_loop and not any(on_loop), on_loop
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda blob: {"page": {"data": blob}},
+        lambda blob: {"stdout": json.dumps([{"data": blob}])},
+    ],
+    ids=["in-object", "in-nested-json-string"],
+)
+def test_history_finds_an_offloaded_string(wrap: Any) -> None:
+    blob = "A1b2" * 200
+    history = [{"role": "user", "content": [{"type": "text", "text": json.dumps(wrap(blob))}]}]
+    key = hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+    assert HistoryIndex(history).contains(key)
+    assert HistoryIndex(history).get(key) == blob
+
+
+def test_a_short_key_two_originals_share_answers_neither(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    first, second = "a" * 300, "b" * 300
+    texts = [json.dumps({"v": first}), json.dumps({"v": second})]
+    monkeypatch.setattr(
+        history_index,
+        "_text_entries",
+        lambda text: {"0" * 12: first if first in text else second},
+    )
+    monkeypatch.setattr(
+        history_index, "_ids_of", lambda text: frozenset({history_index._keyed(b"0" * 12)})
+    )
+
+    assert history_index.HistoryIndex(texts).get("0" * 12) is None
+    assert history_index.HistoryIndex(texts[:1]).get("0" * 12) == first
+
+
+def test_a_later_request_hashes_only_new_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    old = "an earlier tool result\n" * 50
+    HistoryIndex([old]).contains("0" * 24)
+    hashed: list[str] = []
+    real = history_index._text_entries
+    monkeypatch.setattr(
+        history_index, "_text_entries", lambda text: hashed.append(text) or real(text)
+    )
+
+    index = HistoryIndex([old, "a new turn"])
+    assert index.contains(hashlib.sha256(old.encode()).hexdigest()[:24])
+    assert hashed == ["a new turn"]
+
+
+class _Tracked(str):
+    """A str that can be weak-referenced."""
+
+
+def _held_strings(root: Any) -> Iterator[str]:
+    """Every str reachable from ``root`` through containers."""
+    stack, seen = [root], set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif id(item) not in seen:
+            seen.add(id(item))
+            stack.extend(gc.get_referents(item))
+
+
+@pytest.mark.parametrize("level", ["full", "no_content", "none"])
+def test_nothing_of_the_request_outlives_it(monkeypatch: pytest.MonkeyPatch, level: str) -> None:
+    from headroom.ccr import history_index
+    from headroom.transforms import mixed_content, tag_protector
+
+    monkeypatch.setenv("HEADROOM_STATE", level)
+    history_index._hash_cache.clear()
+    canary = f"zq-canary-{level}"
+    blob = canary * 40
+    text = _Tracked(json.dumps({"rows": [blob, blob], "note": f"<x>{canary}</x>\n" * 5}))
+    alive = weakref.ref(text)
+    index = HistoryIndex([text])
+    key = hashlib.sha256(blob.encode()).hexdigest()[:12]
+    assert index.get(key) == blob
+
+    del index, text
+    gc.collect()
+
+    assert alive() is None
+    for module in (history_index, mixed_content, tag_protector):
+        state = [v for k, v in vars(module).items() if not k.startswith("__")]
+        state = [v for v in state if isinstance(v, (str, dict, list, set, tuple))]
+        assert not [s for s in _held_strings(state) if canary in s], module.__name__
+    assert key.encode() not in {k for ids in history_index._hash_cache.values() for k in ids}
+    assert bool(history_index._hash_cache) == (level != "none")
