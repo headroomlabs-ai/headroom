@@ -1,7 +1,7 @@
 """Unix-domain-socket transport for the Headroom proxy.
 
 ``headroom proxy --uds PATH`` serves the same ASGI app over an ``AF_UNIX``
-socket instead of a TCP port. Nothing about request handling changes — this is
+socket instead of a TCP port. Nothing about request handling changes; this is
 purely the transport shell.
 
 Why a socket at all, when a loopback port already works: no port to collide
@@ -14,39 +14,53 @@ Remote Control. ``ANTHROPIC_UNIX_SOCKET`` does satisfy that feature's
 ``api.anthropic.com`` host check, but it is reserved for ``claude ssh``, where
 the process on the other end of the socket supplies credentials. Setting it
 makes Claude Code classify the session as API-key auth, and Remote Control
-separately requires claude.ai subscription auth — so the same variable opens one
+separately requires claude.ai subscription auth, so the same variable opens one
 gate and closes the other. Verified on Claude Code 2.1.198; see
 ``docs/content/docs/troubleshooting.mdx``.
 
-Access control is filesystem permissions. A socket inherits no credentials of
-its own, so the mode of the directory holding it *is* the security boundary.
-A parent this module creates is made ``0700``; a parent that already exists is
-never modified, only checked, since something else owns its policy.
+Access control is filesystem permissions, in two layers. The socket itself is
+created ``0600`` (connecting needs write permission on it), so only the proxy's
+own user can connect even when the parent directory is ``0755`` or a sticky
+``/tmp``-style directory. The parent directory guards the socket against being
+replaced: a parent this module creates is made ``0700``; a parent that already
+exists is never modified, only checked, since something else owns its policy.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import signal
 import socket
 import stat
 import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 
 __all__ = [
+    "SOCKET_MODE",
     "UDS_SUPPORTED",
     "UdsError",
-    "socket_usage_lines",
+    "UdsListener",
+    "bind_uds_listener",
     "max_uds_path_length",
     "prepare_uds_path",
     "remove_uds_path",
     "require_uds_support",
+    "resolve_uds_path",
+    "serving_uds",
+    "socket_usage_lines",
+    "validate_uds_path",
 ]
 
 # ``AF_UNIX`` is absent from CPython on Windows even where the OS supports the
 # address family, and asyncio has no Windows UDS transport either. Reading the
-# constant through getattr keeps this module importable — and type-checkable —
-# on Windows, where every call site is already behind UDS_SUPPORTED.
+# constant through getattr keeps this module importable and type-checkable on
+# Windows, where every call site is already behind UDS_SUPPORTED.
 _AF_UNIX: int = getattr(socket, "AF_UNIX", -1)
 
 #: The single capability check the rest of the module keys off.
@@ -57,6 +71,16 @@ UDS_SUPPORTED = _AF_UNIX != -1
 # that says nothing about which path was too long, so check it up front.
 _SUN_PATH_MAX_LINUX = 108
 _SUN_PATH_MAX_BSD = 104
+
+# Root may unlink anything anyway, so a root-owned parent adds no exposure.
+_ROOT_UID = 0
+
+# Matches uvicorn's default listen backlog when handing it a pre-bound socket.
+_LISTEN_BACKLOG = 2048
+
+#: Owner read and write. Connecting to a Unix socket needs write permission on it,
+#: so this mode admits only the proxy's own user, whatever the parent's mode.
+SOCKET_MODE = stat.S_IRUSR | stat.S_IWUSR
 
 
 class UdsError(RuntimeError):
@@ -146,17 +170,33 @@ def _require_safe_existing_parent(parent: Path) -> None:
     """Reject a pre-existing parent that lets other users swap the socket.
 
     Deliberately does not repair the mode. The directory predates this call, so
-    something else owns its policy — silently tightening a shared directory
+    something else owns its policy; silently tightening a shared directory
     would lock out whatever put it there.
+
+    The parent must be owned by the effective user or by root. A directory's
+    owner can unlink or rename any entry in it, sticky bit or not, so another
+    user's directory lets that user swap the socket whatever its mode. Root is
+    accepted because root can do that to any directory anyway, and shared roots
+    such as ``/tmp`` and ``/run`` are root-owned.
 
     Group/world-writable is tolerated when the sticky bit is set, which is the
     ``/tmp`` case: others may create their own entries but cannot unlink or
     rename ours, so the socket cannot be swapped out from under us.
     """
     try:
-        mode = parent.stat().st_mode
+        parent_stat = parent.stat()
     except OSError:
         return  # unreadable; bind() will produce the authoritative error
+
+    euid = os.geteuid()
+    if parent_stat.st_uid not in (euid, _ROOT_UID):
+        raise UdsError(
+            f"{parent} is owned by uid {parent_stat.st_uid}, not by you (uid {euid}) or "
+            "root, so its owner could replace the socket inside it. Point --uds at a "
+            "directory you own."
+        )
+
+    mode = parent_stat.st_mode
 
     if not mode & (stat.S_IWGRP | stat.S_IWOTH):
         return
@@ -180,7 +220,7 @@ def _prepare_parent_dir(parent: Path) -> None:
 
     parent.mkdir(parents=True, exist_ok=True)
     for created in to_create:
-        # mkdir's mode is masked by the process umask, so set it explicitly --
+        # mkdir's mode is masked by the process umask, so set it explicitly,
         # but only on the directories this call brought into existence.
         try:
             created.chmod(0o700)
@@ -188,36 +228,35 @@ def _prepare_parent_dir(parent: Path) -> None:
             pass
 
 
-def prepare_uds_path(path: str | os.PathLike[str], *, platform: str | None = None) -> Path:
-    """Validate *path*, create its parent ``0700``, and clear a stale socket.
-
-    Returns the resolved path, ready to hand to uvicorn's ``uds=``.
-
-    The parent is created ``0700`` when it does not exist. An existing parent is
-    left exactly as it is -- see :func:`_require_safe_existing_parent`.
-
-    Raises :class:`UdsError` when the platform has no Unix sockets, the path is
-    too long for ``sun_path``, an existing parent directory is writable by other
-    users, something is already listening there, or the path exists as anything
-    other than a socket. That last case matters: a regular file at the target is
-    far more likely to be a typo'd argument pointing at real data than a
-    leftover, so it is never removed.
-    """
-    require_uds_support(platform)
-
+def resolve_uds_path(path: str | os.PathLike[str]) -> Path:
+    """The absolute form of a ``--uds`` argument: ``~`` expanded, relative anchored at cwd."""
     resolved = Path(path).expanduser()
     if not resolved.is_absolute():
         resolved = (Path.cwd() / resolved).resolve()
+    return resolved
+
+
+def validate_uds_path(path: str | os.PathLike[str], *, platform: str | None = None) -> Path:
+    """Validate *path* read-only and return the resolved absolute path.
+
+    Creates no directories and unlinks nothing, so the CLI and ``run_server``
+    can reject unusable paths before printing the banner without mutating disk.
+    """
+    require_uds_support(platform)
+
+    resolved = resolve_uds_path(path)
 
     limit = max_uds_path_length(platform)
     encoded = len(str(resolved).encode("utf-8")) + 1  # + trailing NUL
     if encoded > limit:
         raise UdsError(
             f"Socket path is {encoded} bytes, over this platform's {limit}-byte "
-            f"sun_path limit: {resolved}. Use a shorter path, e.g. under $TMPDIR."
+            f"sun_path limit: {resolved}. Use a shorter path, e.g. a private "
+            "directory under /tmp (on macOS $TMPDIR is itself too deep to fit)."
         )
 
-    _prepare_parent_dir(resolved.parent)
+    if resolved.parent.exists():
+        _require_safe_existing_parent(resolved.parent)
 
     if resolved.exists() or resolved.is_symlink():
         mode = resolved.lstat().st_mode
@@ -231,7 +270,40 @@ def prepare_uds_path(path: str | os.PathLike[str], *, platform: str | None = Non
                 f"Another process is already listening on {resolved}. Stop it, or "
                 "choose a different --uds path."
             )
-        resolved.unlink()
+
+    return resolved
+
+
+def prepare_uds_path(path: str | os.PathLike[str], *, platform: str | None = None) -> Path:
+    """Validate *path*, create its parent ``0700``, and clear a stale socket.
+
+    Returns the resolved path, ready for :func:`bind_uds_listener`.
+
+    The parent is created ``0700`` when it does not exist. An existing parent is
+    left exactly as it is; see :func:`_require_safe_existing_parent`.
+    """
+    resolved = validate_uds_path(path, platform=platform)
+    _prepare_parent_dir(resolved.parent)
+
+    if resolved.exists() or resolved.is_symlink():
+        try:
+            mode = resolved.lstat().st_mode
+        except FileNotFoundError:
+            return resolved
+        if not stat.S_ISSOCK(mode):
+            raise UdsError(
+                f"Refusing to replace {resolved}: it exists and is not a socket. "
+                "Point --uds at a path Headroom owns."
+            )
+        if _is_live_socket(resolved):
+            raise UdsError(
+                f"Another process is already listening on {resolved}. Stop it, or "
+                "choose a different --uds path."
+            )
+        try:
+            resolved.unlink()
+        except FileNotFoundError:
+            pass
 
     return resolved
 
@@ -239,8 +311,8 @@ def prepare_uds_path(path: str | os.PathLike[str], *, platform: str | None = Non
 def remove_uds_path(path: str | os.PathLike[str]) -> None:
     """Unlink *path* if it is still a socket. Never raises.
 
-    uvicorn removes its own socket on a clean shutdown; this covers the paths
-    where it does not get the chance.
+    Kept for compatibility; :func:`serving_uds` uses inode-aware cleanup via
+    :meth:`UdsListener.close` so a stopping proxy never unlinks a successor.
     """
     try:
         target = Path(path)
@@ -248,3 +320,116 @@ def remove_uds_path(path: str | os.PathLike[str]) -> None:
             target.unlink()
     except OSError:
         pass
+
+
+@dataclass
+class UdsListener:
+    """A bound and listening stream socket at *path* with mode :data:`SOCKET_MODE`.
+
+    *device* and *inode* identify the socket file this listener created, so
+    :meth:`close` can tell it apart from a successor's socket at the same path.
+    """
+
+    path: Path
+    sock: socket.socket
+    device: int
+    inode: int
+
+    def close(self) -> None:
+        """Close the socket and remove its file if the path still names this socket.
+
+        A successor proxy may have replaced the file once this one stopped
+        accepting connections (it then looks stale); that socket is left alone.
+        """
+        self.sock.close()
+        try:
+            current = self.path.lstat()
+        except FileNotFoundError:
+            return
+        if (current.st_dev, current.st_ino) == (self.device, self.inode):
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def bind_uds_listener(path: Path) -> UdsListener:
+    """Bind and listen on a stream socket at *path*, as returned by :func:`prepare_uds_path`.
+
+    The socket's mode is set to :data:`SOCKET_MODE` and ``listen()`` is called
+    immediately afterwards, before this function returns: uvicorn receives the
+    descriptor (``fd=``), so no peer can connect while the file still carries
+    the umask-derived mode, and there is no bound-before-listening interval
+    where a second startup probes ``ECONNREFUSED`` and unlinks this startup's
+    socket as stale.
+    """
+    sock = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+    bound_by_us = False
+    try:
+        try:
+            sock.bind(str(path))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise UdsError(
+                    f"Another process is already listening on {path}. Stop it, or "
+                    "choose a different --uds path."
+                ) from exc
+            raise
+        bound_by_us = True
+        os.chmod(path, SOCKET_MODE)
+        sock.listen(_LISTEN_BACKLOG)
+        bound = path.lstat()
+    except BaseException:
+        sock.close()
+        if bound_by_us:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return UdsListener(path=path, sock=sock, device=bound.st_dev, inode=bound.st_ino)
+
+
+class _Terminated(BaseException):
+    """Raised by the SIGTERM handler; a BaseException so ``except Exception`` cannot swallow it."""
+
+
+def _raise_terminated(signum: int, frame: FrameType | None) -> None:
+    raise _Terminated
+
+
+@contextmanager
+def serving_uds(path: Path) -> Iterator[UdsListener]:
+    """Bind *path* for the duration of the block and remove the socket file when it exits.
+
+    uvicorn (0.29 and later) finishes a graceful shutdown on SIGTERM and then
+    re-raises the signal with the previous handler restored. Under the default
+    handler that kills the process before any ``finally`` runs, leaving the
+    socket file behind. So on the main thread this installs a SIGTERM handler
+    that unwinds the block instead, removes the file, and then re-raises SIGTERM
+    under the handler that was in place before, so the process still ends the
+    way it would have (exit status 143 under the default handler). Off the main
+    thread ``signal.signal`` is unavailable and uvicorn neither captures nor
+    re-raises signals, so no handler is installed there.
+
+    With more than one worker, uvicorn's supervisor replaces this handler with its
+    own when it starts. On SIGTERM or SIGINT it stops every worker and returns
+    without re-raising, so the block exits normally, the file is still removed,
+    and the process exits 0, as a multi-worker proxy on a TCP port does. This
+    process keeps the listening descriptor open for the whole block, so a worker
+    the supervisor restarts inherits the same socket.
+    """
+    listener = bind_uds_listener(path)
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, _raise_terminated) if on_main_thread else None
+    terminated = False
+    try:
+        yield listener
+    except _Terminated:
+        terminated = True
+    finally:
+        if on_main_thread:
+            signal.signal(signal.SIGTERM, previous)
+        listener.close()
+    if terminated:
+        signal.raise_signal(signal.SIGTERM)

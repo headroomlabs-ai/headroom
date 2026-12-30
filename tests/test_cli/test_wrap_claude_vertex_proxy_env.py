@@ -984,3 +984,26 @@ def test_wrap_claude_bedrock_credential_cleared_by_settings_still_gets_the_place
     assert "ANTHROPIC_API_KEY" not in sees
     assert "ANTHROPIC_API_KEY" not in captured["child_env"]
     _assert_routed_override(captured, placeholder=True)
+
+
+def test_start_proxy_does_not_pass_headroom_uds_to_its_tcp_proxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """wrap launches the proxy with --port and polls TCP; an inherited HEADROOM_UDS would conflict."""
+    fake_proc = _FakeProxyProcess()
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setenv("HEADROOM_UDS", str(tmp_path / "proxy.sock"))
+    monkeypatch.setattr(wrap_mod, "_get_log_path", lambda port=None: tmp_path / "proxy.log")
+    monkeypatch.setattr(wrap_mod, "_check_proxy", lambda _port: True)
+    monkeypatch.setattr(wrap_mod.time, "sleep", lambda _seconds: None)
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeProxyProcess:
+        captured["kwargs"] = kwargs
+        return fake_proc
+
+    monkeypatch.setattr(wrap_mod.subprocess, "Popen", fake_popen)
+
+    wrap_mod._start_proxy(8787, agent_type="claude")
+
+    assert "HEADROOM_UDS" not in captured["kwargs"]["env"]
