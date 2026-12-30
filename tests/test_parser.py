@@ -10,6 +10,7 @@ Tests all parsing and analysis functions:
 - get_message_content_text: Content extraction
 """
 
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -269,7 +270,7 @@ class TestDetectWasteSignals:
         assert signals.json_bloat_tokens == 0
 
     def test_html_comment_counted_once(self, mock_tokenizer):
-        """A comment matches both HTML_TAG_PATTERN and HTML_COMMENT_PATTERN;
+        """A comment matches both the tag and comment scanners;
         it must contribute its token count once, not twice."""
         comment = "<!--" + "x" * 600 + "-->"
         text = "before " + comment + " after"
@@ -1430,3 +1431,155 @@ class TestCallArgMatchReread:
         o_key = [b for b in o_blocks if b.kind == "tool_call"][0].flags["call_key"]
         a_key = [b for b in a_blocks if b.kind == "tool_call"][0].flags["call_key"]
         assert o_key == a_key
+
+
+# --- A10-1: linear waste scanners and per-message byte cap ---
+
+
+class TestWasteScannerBounds:
+    """A10-1: crafted comment/tag/brace runs must scan linearly and be capped."""
+
+    def test_crafted_unterminated_scanner_inputs_scale_linearly(self, mock_tokenizer):
+        cases = [
+            ("comment", lambda n: "<!--" * n, 1000),
+            ("tag", lambda n: "<a" * n, 10_000),
+            ("brace", lambda n: "{" * n, 5_000),
+        ]
+        for name, build, n in cases:
+            small = build(n)
+            large = build(n * 4)
+
+            start = time.process_time()
+            assert detect_waste_signals(small, mock_tokenizer).total() == 0
+            t_small = time.process_time() - start
+            start = time.process_time()
+            assert detect_waste_signals(large, mock_tokenizer).total() == 0
+            t_large = time.process_time() - start
+
+            assert t_large < 0.5, f"{name} scan took {t_large:.2f}s"
+            assert t_large < 10 * max(t_small, 0.003), (
+                f"{name} scan grew superlinearly: {t_small:.4f}s -> {t_large:.4f}s"
+            )
+
+    def test_unclosed_markers_are_not_waste(self, mock_tokenizer):
+        assert detect_waste_signals("<!--" + "x" * 600, mock_tokenizer).html_noise_tokens == 0
+        assert detect_waste_signals("<div" + "x" * 600, mock_tokenizer).html_noise_tokens == 0
+        assert detect_waste_signals("{" + "x" * 600, mock_tokenizer).json_bloat_tokens == 0
+
+    def test_linear_scanners_match_regex_equivalence_cases(self, mock_tokenizer):
+        # Multiple comments, tags first as before.
+        signals = detect_waste_signals("a<!--one-->b<!--two-->c", mock_tokenizer)
+        expected = "<!--one--><!--two-->"
+        assert signals.html_noise_tokens == (len(expected) // 4 + 1)
+
+        # Tags inside a comment are not counted; plain tags are.
+        comment = "<!-- <span>x</span> -->"
+        signals = detect_waste_signals(f"<div>{comment}</div>", mock_tokenizer)
+        expected = "<div></div>" + comment
+        assert signals.html_noise_tokens == (len(expected) // 4 + 1)
+
+        # Unclosed opener is not a comment; the tag scanner still follows the
+        # original <[^>]+> span from that opener to the first '>'.
+        text = "<!-- x <b>bold</b>"
+        signals = detect_waste_signals(text, mock_tokenizer)
+        expected = "<!-- x <b>" + "</b>"
+        assert signals.html_noise_tokens == (len(expected) // 4 + 1)
+
+        # Adjacent and nested large brace blocks match greedily as before.
+        mock_tokenizer.count_text = Mock(side_effect=lambda text: len(text))
+        nested = "{" + "x" * 300 + "{" + "y" * 300 + "}}"
+        assert detect_waste_signals(nested, mock_tokenizer).json_bloat_tokens == len(nested)
+        adjacent = "{" + "x" * 600 + "}{" + "y" * 600 + "}"
+        assert detect_waste_signals(adjacent, mock_tokenizer).json_bloat_tokens == len(adjacent)
+
+    def test_detect_waste_signals_caps_bytes_per_message(self):
+        from headroom.parser import MAX_WASTE_SIGNAL_BYTES
+
+        seen_bytes: list[int] = []
+
+        def _count(text: str) -> int:
+            seen_bytes.append(len(text.encode("utf-8")))
+            return len(text) // 4 + 1
+
+        tokenizer = Mock()
+        tokenizer.count_text = Mock(side_effect=_count)
+        text = "<div>" + "x" * 1_000_000 + "</div>"
+
+        detect_waste_signals(text, tokenizer)
+
+        assert seen_bytes
+        assert max(seen_bytes) <= MAX_WASTE_SIGNAL_BYTES
+
+    def test_detect_waste_signals_caps_multibyte_matched_bytes(self):
+        from headroom.parser import MAX_WASTE_SIGNAL_BYTES
+
+        seen_bytes: list[int] = []
+
+        def _count(text: str) -> int:
+            seen_bytes.append(len(text.encode("utf-8")))
+            return len(text) // 4 + 1
+
+        tokenizer = Mock()
+        tokenizer.count_text = Mock(side_effect=_count)
+        text = "<" + "é" * 200_000 + ">"
+
+        signals = detect_waste_signals(text, tokenizer)
+
+        assert signals.html_noise_tokens > 0
+        assert seen_bytes
+        assert max(seen_bytes) <= MAX_WASTE_SIGNAL_BYTES
+
+    def test_large_json_block_beyond_cap_still_reports_bloat(self):
+        from headroom.parser import MAX_WASTE_SIGNAL_BYTES
+
+        seen_bytes: list[int] = []
+
+        def _count(text: str) -> int:
+            seen_bytes.append(len(text.encode("utf-8")))
+            return len(text) // 4 + 1
+
+        tokenizer = Mock()
+        tokenizer.count_text = Mock(side_effect=_count)
+        blob = "{" + "x" * (MAX_WASTE_SIGNAL_BYTES + 5_000) + "}"
+
+        signals = detect_waste_signals(blob, tokenizer)
+
+        assert signals.json_bloat_tokens > 0
+        assert seen_bytes
+        assert max(seen_bytes) <= MAX_WASTE_SIGNAL_BYTES
+
+    def test_large_html_comment_beyond_cap_still_counts(self, mock_tokenizer):
+        from headroom.parser import MAX_WASTE_SIGNAL_BYTES
+
+        comment = "<!--" + "x" * (MAX_WASTE_SIGNAL_BYTES + 5_000) + "-->"
+
+        signals = detect_waste_signals(comment, mock_tokenizer)
+
+        assert signals.html_noise_tokens > 0
+
+
+class TestCcrRetrievalMarkerRegex:
+    """A10-1: the CCR retrieval-marker regex must stay linear on untrusted text."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Retrieve more: hash=0123456789abcdef01234567",
+            "Retrieve original: hash=0123456789abcdef01234567",
+            "<<ccr:0123456789abcdef>>",
+            "<<ccr:deadbeefdead,string,2.3KB>>",
+            "<<ccr:e21a26620105 988_rows_offloaded>>",
+        ],
+    )
+    def test_marker_formats_match(self, text):
+        from headroom.parser import CCR_RETRIEVAL_MARKER_RE
+
+        assert CCR_RETRIEVAL_MARKER_RE.search(text) is not None
+
+    def test_repeated_open_markers_are_fast(self):
+        from headroom.parser import CCR_RETRIEVAL_MARKER_RE
+
+        text = "<<ccr:" * 40_000
+        start = time.perf_counter()
+        assert CCR_RETRIEVAL_MARKER_RE.search(text) is None
+        assert time.perf_counter() - start < 0.5
