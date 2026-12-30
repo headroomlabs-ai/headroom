@@ -19,7 +19,8 @@ from headroom.ccr.tool_calls import client_retrieval_tool_name, extract_tool_nam
 logger = logging.getLogger(__name__)
 
 
-def _marker_probe() -> Any:
+def marker_probe() -> Any:
+    """A scanner whose ``marker_hashes`` finds CCR markers by shape alone."""
     from headroom.ccr.tool_injection import CCRToolInjector
 
     return CCRToolInjector(provider="openai", inject_tool=False, inject_system_instructions=False)
@@ -55,8 +56,10 @@ def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
     if kind == "allowed_tools":
         spec = tool_choice.get("allowed_tools")
         listed = (spec if isinstance(spec, dict) else tool_choice).get("tools")
+        if not isinstance(listed, list):
+            return set()  # malformed: the provider's to reject
         # A hosted MCP entry names a tool on that server, never a declared function.
-        return set(_tool_names([t for t in listed or () if not _is_hosted_mcp(t)]))
+        return set(_tool_names([t for t in listed if not _is_hosted_mcp(t)]))
     if kind == "mcp":
         return set()  # only a hosted server's tool, even one sharing a declared function's name
     function = tool_choice.get("function")
@@ -100,7 +103,7 @@ def restore_unredeemable_markers(
     """
     if not isinstance(originals, list):
         return sent
-    probe = _marker_probe()
+    probe = marker_probe()
 
     def hashes(item: Any) -> set[str]:
         return set(probe.marker_hashes(json.dumps(item, ensure_ascii=False)))

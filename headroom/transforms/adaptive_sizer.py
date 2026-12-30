@@ -40,14 +40,15 @@ def compute_optimal_k(
     Args:
         items: Sequence of string representations of items (in importance order).
         bias: Multiplier on the knee point. >1 = keep more, <1 = keep fewer.
-        min_k: Never return fewer than this.
-        max_k: Never return more than this (None = no cap).
+        min_k: Never return fewer than this, unless ``max_k`` is smaller.
+        max_k: Never return more than this, whatever ``min_k`` is (None = no cap).
 
     Returns:
         Optimal number of items to keep.
     """
     n = len(items)
     effective_max = max_k if max_k is not None else n
+    min_k = min(min_k, effective_max)
 
     # Tier 1: Fast path
     if n <= 8:

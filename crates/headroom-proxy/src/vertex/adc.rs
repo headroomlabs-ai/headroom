@@ -217,18 +217,14 @@ impl TokenSource for GcpAdcTokenSource {
             .await
             .map_err(|e| TokenSourceError::Fetch(e.to_string()))?;
         let token_str = token.as_str().to_string();
-        // `gcp_auth::Token::expires_at()` returns a `chrono::DateTime<Utc>`.
-        // Convert to `SystemTime` via the UNIX timestamp; `chrono` clamps
-        // to its valid range so this never panics. Negative timestamps
-        // (pre-epoch) are not legal for token expiries; if encountered we
-        // treat the token as already expired so the next call refreshes.
+        // Cache whole seconds and treat pre-epoch token expiries as expired.
         let expires_at = {
             let dt = token.expires_at();
-            let unix_ts = dt.timestamp();
-            if unix_ts < 0 {
+            let unix_ts = dt.as_second();
+            if dt.as_nanosecond() < 0 {
                 tracing::warn!(
                     event = "vertex_adc_token_negative_expiry",
-                    expires_at_unix = unix_ts,
+                    expires_at = %dt,
                     "gcp_auth token expires_at is pre-epoch; treating as already-expired"
                 );
                 SystemTime::UNIX_EPOCH
