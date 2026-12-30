@@ -1257,6 +1257,17 @@ class GeminiHandlerMixin:
         if "key" in query_params and not upstream_base_url:
             url += f"?key={query_params['key']}"
 
+        _gemini_session_local_input: int | None
+        if not body.get("tools"):
+            _gemini_session_local_input = optimized_tokens
+        else:
+            try:
+                _gemini_session_local_input = optimized_tokens + tokenizer.count_text(
+                    json.dumps(body["tools"], default=str)
+                )
+            except Exception:
+                _gemini_session_local_input = None
+
         try:
             if is_streaming:
                 # For streaming, use streamGenerateContent endpoint
@@ -1286,6 +1297,7 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    session_local_input_tokens=_gemini_session_local_input,
                     serve_ccr_retrieval=retrieval_tool_injected,
                 )
             else:
@@ -1496,6 +1508,7 @@ class GeminiHandlerMixin:
                     status_code=response.status_code,
                     original_tokens=effective_original_tokens,
                     optimized_tokens=total_input_tokens,
+                    session_local_input_tokens=_gemini_session_local_input,
                     # Gemini's own promptTokenCount (inclusive of cached content).
                     provider_input_tokens=provider_prompt_tokens,
                     output_tokens=output_tokens,

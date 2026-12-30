@@ -659,6 +659,7 @@ def test_session_savings_percent_uses_local_forwarded_tokens_not_billed_input(
             original_tokens=1000,
             optimized_tokens=600,
             provider_input_tokens=800,
+            session_local_input_tokens=600,
             output_tokens=20,
             tokens_saved=400,
             attempted_input_tokens=1000,
@@ -670,6 +671,26 @@ def test_session_savings_percent_uses_local_forwarded_tokens_not_billed_input(
         assert out_row["total_input_tokens"] == 800
         assert out_row["savings_percent"] == pytest.approx(40.0)
         assert out_row["savings_percent_basis"] == "local"
+
+        # Omitting session_local_input_tokens leaves the row on estimated basis.
+        estimated = RequestOutcome(
+            request_id="req-estimated",
+            provider="openai",
+            model="gpt-4o",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=800,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "outcome-estimated"},
+        )
+        asyncio.run(emit_request_outcome(proxy, estimated))
+        est_row = proxy.metrics.savings_tracker.session_response("outcome-estimated")
+        assert est_row is not None
+        assert est_row["total_input_tokens"] == 800
+        assert est_row["savings_percent"] == pytest.approx(33.33)
+        assert est_row["savings_percent_basis"] == "estimated"
 
 
 def test_legacy_session_without_local_input_tokens_stays_estimated(tmp_path):
@@ -1046,3 +1067,96 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     assert gap_reloaded is not None
     assert gap_reloaded["requests"] == 1
     assert gap_reloaded["tokens_saved"] == 25
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+def test_streaming_finalizer_keeps_local_session_basis_separate_from_provider_usage(
+    tmp_path, monkeypatch, provider
+):
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / f"{provider}.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        session_id = f"stream-{provider}"
+        stream_state = {
+            "input_tokens": 800,
+            "output_tokens": 25,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "ttfb_ms": 10.0,
+            "total_bytes": 120,
+        }
+        body = (
+            {"messages": [{"role": "user", "content": "hi"}]}
+            if provider == "openai"
+            else {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        )
+        asyncio.run(
+            proxy._finalize_stream_response(
+                body=body,
+                provider=provider,
+                model="gpt-4o" if provider == "openai" else "gemini-2.5-pro",
+                request_id=f"req-stream-{provider}",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                session_local_input_tokens=600,
+                transforms_applied=[],
+                optimization_latency=1.0,
+                stream_state=stream_state,
+                start_time=0.0,
+                tags={SESSION_TAG: session_id},
+            )
+        )
+        row = proxy.metrics.savings_tracker.session_response(session_id)
+        assert row is not None
+        assert row["total_input_tokens"] == 800
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"
+
+
+def test_anthropic_session_local_input_includes_unchanged_system_and_tools(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.anthropic import _complete_anthropic_local_input_tokens
+
+    class _StubTokenizer:
+        def count_text(self, text: str) -> int:
+            assert "deferred_tool" not in text
+            return 400 if text == "SYS" else 600 if "eager_tool" in text else 999
+
+    body = {
+        "system": [{"type": "text", "text": "SYS"}],
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"name": "eager_tool", "description": "kept"},
+            {"name": "deferred_tool", "description": "skipped", "defer_loading": True},
+        ],
+    }
+    complete = _complete_anthropic_local_input_tokens(_StubTokenizer(), 600, body)
+    assert complete == 1600
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "anthropic.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        outcome = RequestOutcome(
+            request_id="req-anth",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=1600,
+            session_local_input_tokens=complete,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "anth-sess"},
+        )
+        asyncio.run(emit_request_outcome(proxy, outcome))
+        row = proxy.metrics.savings_tracker.session_response("anth-sess")
+        assert row is not None
+        assert row["savings_percent"] == pytest.approx(20.0)
+        assert row["savings_percent_basis"] == "local"

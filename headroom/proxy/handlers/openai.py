@@ -6024,6 +6024,16 @@ class OpenAIHandlerMixin:
         chat_conversation_saved = (
             max(0, original_tokens - optimized_tokens) if _decision.should_compress else None
         )
+        _openai_session_local_input: int | None
+        if not body.get("tools"):
+            _openai_session_local_input = optimized_tokens
+        else:
+            try:
+                _openai_session_local_input = tokenizer.count_messages(
+                    body.get("messages", [])
+                ) + tokenizer.count_text(json.dumps(body["tools"], default=str))
+            except Exception:
+                _openai_session_local_input = None
 
         # Compatibility shim: GPT-5 / o-series chat models REJECT the legacy
         # `max_tokens` ("Unsupported parameter … Use 'max_completion_tokens'
@@ -6422,6 +6432,7 @@ class OpenAIHandlerMixin:
                             # provider's own number rides along separately for
                             # billing — see RequestOutcome's field docs.
                             optimized_tokens=optimized_tokens,
+                            session_local_input_tokens=_openai_session_local_input,
                             provider_input_tokens=total_input_tokens,
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
@@ -6539,6 +6550,7 @@ class OpenAIHandlerMixin:
                     outcome_provider=openai_chat_outcome_provider,
                     conversation_key=chat_conversation_key,
                     conversation_tokens_saved=chat_conversation_saved,
+                    session_local_input_tokens=_openai_session_local_input,
                     # The proxy's own headroom_retrieve is withheld from the
                     # client and answered in a continuation round, on every
                     # turn it is declared: a model may call it for a marker
@@ -7105,6 +7117,7 @@ class OpenAIHandlerMixin:
                         original_tokens=original_tokens,
                         # Same-tokenizer pair; provider count carried separately.
                         optimized_tokens=optimized_tokens,
+                        session_local_input_tokens=_openai_session_local_input,
                         provider_input_tokens=total_input_tokens,
                         output_tokens=output_tokens,
                         thinking_tokens=_thinking.tokens,

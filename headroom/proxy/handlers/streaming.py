@@ -1088,6 +1088,7 @@ class StreamingMixin:
         # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
@@ -1330,6 +1331,7 @@ class StreamingMixin:
             original_tokens=effective_original_tokens,
             optimized_tokens=effective_optimized_tokens,
             provider_input_tokens=billed_provider_input,
+            session_local_input_tokens=session_local_input_tokens,
             output_tokens=output_tokens,
             tokens_saved=tokens_saved,
             transforms_applied=transforms_applied,
@@ -1383,6 +1385,7 @@ class StreamingMixin:
         session_key: str | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1435,6 +1438,7 @@ class StreamingMixin:
                 session_key=session_key,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
+                session_local_input_tokens=session_local_input_tokens,
                 savings_measure=savings_measure,
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
@@ -1474,6 +1478,7 @@ class StreamingMixin:
         session_key: str,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1939,6 +1944,7 @@ class StreamingMixin:
                 status_code=upstream_response.status_code,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
+                session_local_input_tokens=session_local_input_tokens,
                 savings_measure=savings_measure,
             )
             self._cleanup_mid_turn_stream(session_key)
@@ -2420,6 +2426,7 @@ class StreamingMixin:
                     ),
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    session_local_input_tokens=session_local_input_tokens,
                     savings_measure=savings_measure,
                 )
                 # A next turn naming this response keeps this request's arm.

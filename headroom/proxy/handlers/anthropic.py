@@ -13,7 +13,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from functools import lru_cache, partial
 from pathlib import Path
@@ -555,6 +555,46 @@ def _dump_prefix_mismatch(request_id: str, current: list, previous: list) -> Non
             dump_dir,
             describe_exception(e),
         )
+
+
+def _count_system_tokens(tokenizer: Any, system_val: object) -> int:
+    """Count Anthropic top-level system prompt tokens using *tokenizer*."""
+    if not system_val:
+        return 0
+    if isinstance(system_val, str):
+        return int(tokenizer.count_text(system_val))
+    if isinstance(system_val, list):
+        total = 0
+        for block in system_val:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                total += int(tokenizer.count_text(block["text"]))
+            else:
+                total += int(tokenizer.count_text(json.dumps(block, default=str)))
+        return total
+    return int(tokenizer.count_text(json.dumps(system_val, default=str)))
+
+
+def _complete_anthropic_local_input_tokens(
+    tokenizer: Any,
+    msg_tokens_after: int,
+    body: Mapping[str, Any],
+    *,
+    deferred_billed_eagerly: bool = False,
+) -> int:
+    """Sum forwarded messages, system prompt, and non-deferred tool schemas locally."""
+    system_tokens = _count_system_tokens(tokenizer, body.get("system"))
+    raw_tools = body.get("tools")
+    tools_for_billing = (
+        raw_tools
+        if deferred_billed_eagerly
+        else billed_tools(raw_tools, body.get("messages") or [])
+    )
+    tool_tokens = (
+        int(tokenizer.count_text(json.dumps(tools_for_billing, default=str)))
+        if tools_for_billing
+        else 0
+    )
+    return msg_tokens_after + system_tokens + tool_tokens
 
 
 class AnthropicHandlerMixin:
@@ -4359,16 +4399,16 @@ class AnthropicHandlerMixin:
             _conversation_key = (
                 f"anthropic:{_savings_key}" if isinstance(_savings_key, str) else None
             )
+            _msg_tokens_after: int | None = None
+            _session_local_input_tokens: int | None = None
             try:
                 _orig_snapshot = original_client_messages  # noqa: F821 (bound at request start)
-                # Off the event loop (#2810): both passes are CPU-bound real BPE
-                # since #2543, and running them inline stalled every other
-                # in-flight request on the same process (~1s on a 2.3 MB body).
-                # Same tokenizer instance, so the reported values are unchanged.
+                # Off the event loop (#2810): both passes are CPU-bound real BPE since #2543, and running them inline stalled every other in-flight request on the same process (~1s on a 2.3 MB body). Same tokenizer instance, so the reported values are unchanged.
                 original_tokens = await asyncio.to_thread(tokenizer.count_messages, _orig_snapshot)
-                optimized_tokens = await asyncio.to_thread(
+                _msg_tokens_after = await asyncio.to_thread(
                     tokenizer.count_messages, optimized_messages
                 )
+                optimized_tokens = _msg_tokens_after
                 # Fold the tool-schema/desc compaction delta into BOTH endpoints so
                 # tok_before - tok_after == tok_saved stays coherent in the PERF line
                 # (count_messages never sees tool bytes). Same shape as the OpenAI chat
@@ -4542,6 +4582,23 @@ class AnthropicHandlerMixin:
                     "top-level system parameter (Anthropic wire-contract guard, issue #765)",
                     request_id,
                 )
+
+            if _msg_tokens_after is not None:
+                try:
+                    _final_msg_tokens = (
+                        await asyncio.to_thread(tokenizer.count_messages, body["messages"])
+                        if system_relocated
+                        else _msg_tokens_after
+                    )
+                    _session_local_input_tokens = await asyncio.to_thread(
+                        _complete_anthropic_local_input_tokens,
+                        tokenizer,
+                        _final_msg_tokens,
+                        body,
+                        deferred_billed_eagerly=_deferred_billed_eagerly,
+                    )
+                except Exception:
+                    _session_local_input_tokens = None
 
             # Byte-faithful forwarder support (PR-A3, fixes P0-2). At this
             # point body has been through every transform (image, compression,
@@ -4829,6 +4886,7 @@ class AnthropicHandlerMixin:
                                 model=model,
                                 original_tokens=original_tokens,
                                 optimized_tokens=optimized_tokens,
+                                session_local_input_tokens=_session_local_input_tokens,
                                 output_tokens=output_tokens,
                                 tokens_saved=tokens_saved,
                                 conversation_key=_conversation_key,
@@ -5187,6 +5245,7 @@ class AnthropicHandlerMixin:
                         original_messages=original_client_messages,
                         conversation_key=_conversation_key,
                         conversation_tokens_saved=_conversation_saved,
+                        session_local_input_tokens=_session_local_input_tokens,
                         original_body_bytes=original_body_bytes,
                         body_mutated=body_mutation_tracker.mutated,
                         mutation_reasons=body_mutation_tracker.reasons,
@@ -6184,6 +6243,7 @@ class AnthropicHandlerMixin:
                                 status_code=response.status_code,
                                 original_tokens=original_tokens,
                                 optimized_tokens=optimized_tokens,
+                                session_local_input_tokens=_session_local_input_tokens,
                                 provider_input_tokens=(
                                     uncached_input_tokens + cr_tokens + cw_tokens
                                 ),
