@@ -6,7 +6,7 @@ ARG PYTHON_VERSION=3.13
 ARG PYTHON_SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/site-packages
 
 # ---- Build stage: compile native extensions, build wheel ----
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS builder
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS builder
 
 ARG PYTHON_VERSION
 RUN actual="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" && \
@@ -177,7 +177,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/headroom-proxy /usr/local/bin/headroom-proxy
 
 # ---- Runtime stage (python-slim): supports root/nonroot via build arg ----
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS runtime-slim-base
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS runtime-slim-base
 
 ARG RUNTIME_USER=nonroot
 ARG RUNTIME_HOME=/home/nonroot
@@ -230,7 +230,7 @@ ENTRYPOINT ["headroom", "proxy"]
 
 # Distroless has no shell, so the ~/.headroom state directory cannot be made
 # with RUN there. Build it here and COPY it in with the right owner (#4443).
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS runtime-slim-state
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS runtime-slim-state
 RUN mkdir -p /state/.headroom
 
 FROM gcr.io/distroless/python3-debian13@sha256:d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d AS runtime-slim
