@@ -1683,6 +1683,36 @@ def _recorded_claude_init_port(settings_path: Path | None = None) -> int | None:
     return port
 
 
+def _pending_claude_route_port() -> int | None:
+    """Port of a deferred (pending-confirmation) route still present in user settings."""
+    from headroom.cli.init import (
+        _GLOBAL_PROFILE,
+        _LEGACY_ROUTING_PENDING,
+        _claude_proxy_url,
+        _claude_routing_evidence,
+        _claude_routing_records,
+    )
+    from headroom.cli.port_discovery import loopback_port
+
+    path = claude_user_settings_path()
+    payload = _read_settings_dict(path)
+    if payload is None:
+        return None
+    env = payload.get("env")
+    url = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    if not isinstance(url, str):
+        return None
+    records = _claude_routing_records(_GLOBAL_PROFILE)
+    kind, recorded = _claude_routing_evidence(records, path)
+    if kind != "canonical" or not recorded or not recorded.startswith(_LEGACY_ROUTING_PENDING):
+        return None
+    deferred = recorded[len(_LEGACY_ROUTING_PENDING) :]
+    port = loopback_port(deferred)
+    if deferred != url or port is None or deferred != _claude_proxy_url(port):
+        return None
+    return port
+
+
 def _strip_claude_managed_payload(
     payload: dict[str, Any], *, env_keys: tuple[str, ...] = _HEADROOM_ENV_KEYS
 ) -> bool:
@@ -8566,7 +8596,7 @@ def unwrap_claude(
     # derives its route from Claude's saved init URL.
     explicit_port = ctx.get_parameter_source("port") is not ParameterSource.DEFAULT
     if not explicit_port:
-        port = _recorded_claude_init_port() or port
+        port = _recorded_claude_init_port() or _pending_claude_route_port() or port
     click.echo()
     click.echo("  ╔═══════════════════════════════════════════════╗")
     click.echo("  ║          HEADROOM UNWRAP: CLAUDE              ║")

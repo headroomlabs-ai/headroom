@@ -528,7 +528,12 @@ def _claude_owned_routing(
     if kind == "canonical" and pending is None:
         return _ClaudeRoutingOwnership(base_url=recorded)
     if kind == "conflict":
-        return _ClaudeRoutingOwnership()
+        canonical = records.get(_claude_routing_key(settings_path)) if records else None
+        env = _json_file(settings_path).get("env")
+        current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+        if not canonical or canonical != current:
+            return _ClaudeRoutingOwnership()
+        return _legacy_loopback_ownership(current, settings_path, None)
     if kind == "alias_only":
         if recorded is None or pending is not None:
             return _ClaudeRoutingOwnership()

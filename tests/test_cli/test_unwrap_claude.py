@@ -1012,23 +1012,27 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
         lambda url, path: (offers.append(url), confirmed)[1],
     )
 
-    # Non-interactive first run: keeps URL, writes pending record.
-    result = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli, "_stop_local_proxy_for_unwrap", lambda p: stopped.append(p) or "stopped"
+    )
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
 
     assert result.exit_code == 0, result.output
     assert offers == []
+    assert stopped == []
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert "hooks" not in payload
     assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"}
     assert "interactive terminal to confirm removal" in result.output
 
-    # Interactive retry offers the pending URL even with hooks already gone.
     offers.clear()
     _make_stdin_interactive(monkeypatch)
-    retry = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
+    retry = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
 
     assert retry.exit_code == 0, retry.output
     assert offers == ["http://127.0.0.1:9200"]
+    assert stopped == ([9200] if confirmed else [])
     payload = json.loads(settings.read_text(encoding="utf-8"))
     if confirmed:
         assert "env" not in payload
@@ -1746,3 +1750,138 @@ def test_conflicting_direct_url_and_alias_null_records_preserve_gateway(
     assert result.exit_code == 0, result.output
     assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
     assert stopped == []
+
+
+def test_init_no_routing_conflict_with_null_alias_preserves_evidence_for_confirmation(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    from contextlib import chdir
+
+    url = "http://127.0.0.1:8787"
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    settings = work_dir / "settings.json"
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}}), encoding="utf-8"
+    )
+    current_link = tmp_path / "current"
+    current_link.symlink_to(other_dir, target_is_directory=True)
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work_dir))
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
+    monkeypatch.setattr(live_init_cli, "_load_manifest_quietly", lambda profile: None)
+    monkeypatch.setattr(live_init_cli, "_install_claude_marketplace", lambda *a, **k: None)
+    monkeypatch.setattr(live_init_cli, "detect_claude_code_version", lambda: "1.0.0")
+
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, url)
+    rpath = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    saved = json.loads(rpath.read_text(encoding="utf-8"))
+    saved[str(current_link / "settings.json")] = None
+    rpath.write_text(json.dumps(saved), encoding="utf-8")
+    current_link.unlink()
+    current_link.symlink_to(work_dir, target_is_directory=True)
+
+    with chdir(tmp_path):
+        first = runner.invoke(main, ["init", "--global", "claude", "--no-routing"])
+
+    assert first.exit_code == 0, first.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+    records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
+    assert records == {str(settings.resolve()): f"{live_init_cli._LEGACY_ROUTING_PENDING}{url}"}
+
+    asked: list[str] = []
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (asked.append(u), False)[1],
+    )
+    with chdir(tmp_path):
+        second = runner.invoke(main, ["init", "--global", "claude", "--no-routing"])
+    assert second.exit_code == 0, second.output
+    assert asked == [url]
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+
+    asked.clear()
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (asked.append(u), True)[1],
+    )
+    with chdir(tmp_path):
+        third = runner.invoke(main, ["init", "--global", "claude", "--no-routing"])
+    assert third.exit_code == 0, third.output
+    assert asked == [url]
+    assert "ANTHROPIC_BASE_URL" not in json.loads(settings.read_text(encoding="utf-8")).get(
+        "env", {}
+    )
+
+
+def test_init_no_routing_conflict_with_unmatched_canonical_keeps_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    settings = tmp_path / "work" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}), encoding="utf-8"
+    )
+    alias = tmp_path / "current" / "settings.json"
+    alias.parent.mkdir()
+    alias.symlink_to(settings.parent, target_is_directory=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(settings.parent))
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
+    monkeypatch.setattr(live_init_cli, "_load_manifest_quietly", lambda profile: None)
+    rpath = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(
+        json.dumps(
+            {
+                str(settings): "http://127.0.0.1:9300",
+                str(alias / "settings.json"): "http://127.0.0.1:9200",
+            }
+        ),
+        encoding="utf-8",
+    )
+    asked: list[str] = []
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (asked.append(u), True)[1],
+    )
+    ownership = live_init_cli._claude_owned_routing(live_init_cli._GLOBAL_PROFILE, None, settings)
+    assert asked == []
+    assert ownership.base_url is None
+    assert ownership.pending_url is None
+
+
+def test_unwrap_claude_explicit_port_overrides_pending_route_port(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload("http://127.0.0.1:9200")
+    )
+    live_init_cli._record_claude_routing(
+        live_init_cli._GLOBAL_PROFILE,
+        settings,
+        f"{live_init_cli._LEGACY_ROUTING_PENDING}http://127.0.0.1:9200",
+    )
+    stopped: list[int] = []
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+    monkeypatch.setattr(
+        wrap_cli, "_stop_local_proxy_for_unwrap", lambda p: stopped.append(p) or "stopped"
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--port", "9300", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert stopped == [9300]
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == (
+        "http://127.0.0.1:9200"
+    )
