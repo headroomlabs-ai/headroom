@@ -200,14 +200,20 @@ def create_streamable_http_app(
     middleware = (
         [Middleware(_HTTPAuthMiddleware, token=auth_token)] if auth_token is not None else []
     )
+    # Serve both slash variants. Starlette's slash redirect builds its Location
+    # from the backend's own scheme, so behind a TLS-terminating proxy it would
+    # send clients, and their bearer token, to a plain http:// URL.
+    route_path = _normalize_path(path)
+    route_paths = [route_path] if route_path == "/" else [route_path, f"{route_path}/"]
     return Starlette(
         debug=debug,
         routes=[
             Route(
-                _normalize_path(path),
+                route,
                 endpoint=streamable_http_app,
                 methods=["GET", "POST", "DELETE", "OPTIONS"],
             )
+            for route in route_paths
         ],
         middleware=middleware,
         lifespan=lambda app: session_manager.run(),

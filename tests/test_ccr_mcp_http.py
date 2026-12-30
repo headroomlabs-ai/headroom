@@ -84,12 +84,13 @@ async def _post_initialize(
     headers: dict[str, str] | list[tuple[bytes, bytes]],
     *,
     client: tuple[str, int] | None = ("127.0.0.1", 123),
+    path: str = "/mcp",
 ) -> httpx2.Response:
     transport = httpx2.ASGITransport(app=app, client=client)  # type: ignore[arg-type]
     merged = httpx2.Headers({"Accept": "application/json, text/event-stream"})
     merged.update(headers)
     async with httpx2.AsyncClient(transport=transport, base_url=base_url) as http_client:
-        return await http_client.post("/mcp", json=_INITIALIZE, headers=merged)
+        return await http_client.post(path, json=_INITIALIZE, headers=merged)
 
 
 @pytest.mark.parametrize(
@@ -375,3 +376,35 @@ async def test_env_token_protects_non_loopback_peer_and_keeps_host_origin_check(
     assert missing.status_code == 401
     assert accepted.status_code == 200, accepted.text
     assert foreign_origin.status_code == 403
+
+
+@pytest.mark.parametrize("configured_path", ["/mcp", "/mcp/"])
+@pytest.mark.parametrize("request_path", ["/mcp", "/mcp/"])
+async def test_both_slash_variants_are_served_behind_tls_termination(
+    monkeypatch: pytest.MonkeyPatch, configured_path: str, request_path: str
+) -> None:
+    """A slash redirect would name the backend's http:// scheme and leak the token."""
+    monkeypatch.setenv("HEADROOM_MCP_ALLOWED_HOSTS", "mcp.example")
+    session_manager = create_streamable_http_session_manager(
+        create_ccr_mcp_server(), host="0.0.0.0", port=8788, token=MCP_TOKEN
+    )
+    app = create_streamable_http_app(session_manager, path=configured_path)
+    # The proxy's own address is the peer; the forwarded loopback is not trusted.
+    proxy = ("10.0.0.5", 4321)
+    forwarded = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1"}
+
+    async with session_manager.run():
+        missing = await _post_initialize(
+            app, "http://mcp.example", forwarded, client=proxy, path=request_path
+        )
+        accepted = await _post_initialize(
+            app,
+            "http://mcp.example",
+            {**forwarded, "Authorization": f"Bearer {MCP_TOKEN}"},
+            client=proxy,
+            path=request_path,
+        )
+
+    assert missing.status_code == 401
+    assert accepted.status_code == 200, (accepted.status_code, accepted.headers.get("location"))
+    assert "mcp-session-id" in accepted.headers
