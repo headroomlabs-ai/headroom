@@ -806,6 +806,10 @@ struct Node<'a> {
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     refusal: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
+    stdout: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    stderr: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
     thinking: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     signature: Option<Cow<'a, str>>,
@@ -1311,7 +1315,14 @@ impl Walk {
     /// Record one tool output: its tokens everywhere, and its identity when
     /// it arrived after the last assistant turn.
     fn tool_result(&mut self, content: &Content<'_>, call: &Option<Cow<'_, str>>, is_new: bool) {
-        let tokens = self.content_text_tokens(content);
+        let tokens = self.content_text_tokens(content)
+            + content
+                .nodes()
+                .iter()
+                .flat_map(|node| [node.stdout.as_deref(), node.stderr.as_deref()])
+                .flatten()
+                .map(|text| self.estimate(text))
+                .sum::<u64>();
         self.features.context.tool_result += tokens;
         self.count_media(content);
         if !is_new {
@@ -1341,6 +1352,15 @@ impl Walk {
                 push_markers(text, &mut markers);
             }
             Content::Nodes(nodes) => {
+                for node in nodes {
+                    for (stream, text) in [("stdout", &node.stdout), ("stderr", &node.stderr)] {
+                        if let Some(text) = text {
+                            stream.hash(&mut hasher);
+                            text.hash(&mut hasher);
+                            push_markers(text, &mut markers);
+                        }
+                    }
+                }
                 for text in nodes.iter().filter_map(Node::part_text) {
                     text.hash(&mut hasher);
                     push_markers(text, &mut markers);
@@ -1950,6 +1970,39 @@ mod tests {
         assert_eq!(found.new_tool_results.len(), 2);
         assert_eq!(found.context.media_blocks, 1);
         assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn openai_responses_counts_each_shell_output_stream() {
+        let shell_output = |stdout: &str, stderr: &str| {
+            features(
+                json!({"input": [{
+                    "type": "shell_call_output",
+                    "call_id": "c",
+                    "output": [{"stdout": stdout, "stderr": stderr,
+                                "outcome": {"type": "exit", "exit_code": 0}}]
+                }]}),
+                Dialect::OpenAiResponses,
+            )
+        };
+        let baseline = shell_output("hello", "warning");
+        let marker = "more output. Retrieve more: hash=0123456789ab";
+        assert!(baseline.context.tool_result > 0);
+        for changed in [
+            shell_output(marker, "warning"),
+            shell_output("hello", marker),
+        ] {
+            assert!(changed.context.tool_result > baseline.context.tool_result);
+            assert_ne!(
+                changed.new_tool_results[0].digest,
+                baseline.new_tool_results[0].digest
+            );
+            assert_eq!(changed.new_tool_results[0].markers, ["0123456789ab"]);
+        }
+        assert_ne!(
+            shell_output("hello", "warning").new_tool_results[0].digest,
+            shell_output("warning", "hello").new_tool_results[0].digest
+        );
     }
 
     #[test]
