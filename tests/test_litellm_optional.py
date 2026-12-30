@@ -3,7 +3,9 @@
 litellm below 1.93 declared requires-python <3.14 (GH #956), and 1.92 to 1.96.0
 shipped wheels for only some platforms, so pip fell back to a Rust source build.
 1.96.2 is the first release with prebuilt wheels for Python 3.10 to 3.14 on
-Linux, macOS and Windows, so litellm is required everywhere from that floor.
+Linux, macOS and Windows, so litellm is required everywhere. The floor is now
+1.114.2, past the December 2026 LiteLLM proxy advisories (GHSA-6g5v-v6mm-qqfv
+and related, fixed in 1.114.1).
 
 watchdog 6.0.0 publishes no macOS wheel for Python 3.14. It only powers the
 optional code graph watcher, so it is skipped there and the proxy must start
@@ -28,7 +30,8 @@ from packaging.version import Version
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 SUPPORTED_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 PLATFORMS = ("linux", "darwin", "win32")
-LITELLM_FLOOR = Version("1.96.2")
+LITELLM_FLOOR = Version("1.114.2")
+LAST_UNPATCHED_LITELLM = "1.114.0"
 
 
 def _requirements(name: str) -> list[Requirement]:
@@ -60,6 +63,13 @@ def test_litellm_floor_has_wheels_for_python_314() -> None:
     for r in _requirements("litellm"):
         assert not r.specifier.contains("1.96.1"), f"{r}: allows litellm without 3.14 wheels"
         assert r.specifier.contains(str(LITELLM_FLOOR)), f"{r}: excludes {LITELLM_FLOOR}"
+
+
+def test_litellm_floor_excludes_releases_without_the_proxy_security_fixes() -> None:
+    for r in _requirements("litellm"):
+        assert not r.specifier.contains(LAST_UNPATCHED_LITELLM), (
+            f"{r}: allows litellm without the December 2026 proxy security fixes"
+        )
 
 
 def test_watchdog_is_skipped_only_where_it_has_no_wheel() -> None:

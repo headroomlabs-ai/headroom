@@ -371,7 +371,36 @@ def dashboard(port: int | None, no_open: bool) -> None:
             pass
 
 
+def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    """Fill in --preset / HEADROOM_PRESET before Click reads other options' env vars.
+
+    Validation waits for the resolved flags (--no-telemetry, --stateless) in
+    the proxy command, before any startup work.
+    """
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    if value:
+        os.environ[presets.PRESET_ENV] = value
+    try:
+        presets.fill_preset()
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
+
+
 @main.command()
+@click.option(
+    "--preset",
+    envvar="HEADROOM_PRESET",
+    is_eager=True,
+    expose_value=False,
+    callback=_apply_preset_option,
+    help=(
+        "Configure Headroom for a deployment type: laptop, provider, provider-zdr or "
+        "gateway-stateless. Explicit settings win, except values provider-zdr refuses "
+        "(env: HEADROOM_PRESET)"
+    ),
+)
 @click.option(
     "--headroom-deployment-profile",
     hidden=True,
@@ -1027,6 +1056,20 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-storage-root",
+    default="",
+    envvar="HEADROOM_MEMORY_STORAGE_ROOT",
+    help=(
+        "Directory holding the per-project memory stores (one subdirectory per "
+        "project). Used in --memory-storage=project/user; wins over "
+        "--memory-db-path. Default: the directory of an explicit "
+        "--memory-db-path, else ~/.headroom/memory in --memory-project-key=git "
+        "and {cwd}/.headroom/memories otherwise. Ignored in "
+        "--memory-storage=global, which uses the DB path itself. "
+        "Env: HEADROOM_MEMORY_STORAGE_ROOT."
+    ),
+)
+@click.option(
     "--memory-storage",
     type=click.Choice(["project", "user", "global"], case_sensitive=False),
     default="project",
@@ -1048,6 +1091,24 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "client doesn't put a cwd in the system prompt or you want to force a specific "
         "workspace. Takes effect after the x-headroom-project-id and x-headroom-cwd "
         "headers. Env: HEADROOM_MEMORY_PROJECT_ROOT."
+    ),
+)
+@click.option(
+    "--memory-project-key",
+    type=click.Choice(["cwd", "git"], case_sensitive=False),
+    default="cwd",
+    show_default=True,
+    envvar="HEADROOM_MEMORY_PROJECT_KEY",
+    help=(
+        "How a resolved cwd becomes the per-project memory key (GH #4712). "
+        "cwd (default): key on the directory itself — two sessions in different "
+        "directories of one repo get different DBs. git: key on the repository's "
+        "common git dir, so the main checkout, linked worktrees, and subdirectories "
+        "share one DB per repo; non-git and non-local paths fall back to the cwd key. "
+        "In git mode per-project stores live under ~/.headroom/memory unless "
+        "--memory-storage-root names a directory (or --memory-db-path seeds one), "
+        "so every launch from any worktree reaches the same store. "
+        "Env: HEADROOM_MEMORY_PROJECT_KEY."
     ),
 )
 @click.option(
@@ -1359,8 +1420,10 @@ def proxy(
     read_maturation_min_size_bytes: int,
     memory: bool,
     memory_db_path: str,
+    memory_storage_root: str,
     memory_storage: str,
     memory_project_root: str,
+    memory_project_key: str,
     no_memory_tools: bool,
     memory_tool_receipts: str,
     no_memory_context: bool,
@@ -1560,13 +1623,14 @@ def proxy(
         mode or os.environ.get("HEADROOM_MODE") or PROXY_MODE_CACHE
     )
 
-    # Stateless mode: CLI flag or env var
-    is_stateless = stateless or os.environ.get("HEADROOM_STATELESS", "").lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
-    )
+    # Stateless mode: CLI flag or env var. HEADROOM_STATE=none implies it.
+    from headroom.exceptions import ConfigurationError
+
+    try:
+        _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    is_stateless = stateless or _paths.process_is_stateless()
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
     # forces it off. If both are passed, the explicit opt-out wins (fail-closed).
@@ -1580,6 +1644,22 @@ def proxy(
         os.environ["HEADROOM_CODEX_WIRE_DEBUG_DIR"] = codex_wire_debug_dir or str(
             _paths.codex_wire_debug_dir()
         )
+
+    # provider-zdr also refuses the content-keeping CLI flags (--telemetry
+    # and --codex-wire-debug wrote their env vars just above).
+    from headroom import presets
+
+    # Only the --stateless flag overrides HEADROOM_STATELESS here: a state
+    # level that implies stateless mode must not hide an exported opt-out.
+    resolved_flags = {
+        **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {}),
+        **({"HEADROOM_STATELESS": "1"} if stateless else {}),
+    }
+    try:
+        presets.refuse_loosening({**os.environ, **resolved_flags})
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    presets.log_active_preset()
 
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and
@@ -1627,7 +1707,7 @@ def proxy(
         omlx_target_api_url=resolve_omlx_target_api_url(omlx_api_url, os.environ),
         mode=effective_mode,
         optimize=not no_optimize,
-        cache_enabled=not no_cache,
+        cache_enabled=not no_cache and _paths.state_level() == "full",
         rate_limit_enabled=not no_rate_limit,
         rate_limit_requests_per_minute=rpm if rpm is not None else 60,
         rate_limit_tokens_per_minute=tpm,
@@ -1757,8 +1837,10 @@ def proxy(
         # Stateless mode disables memory (requires SQLite on disk)
         memory_enabled=False if is_stateless else (memory or (learn and not no_learn)),
         memory_db_path=memory_db_path,
+        memory_storage_root=memory_storage_root,
         memory_storage_mode=cast(Literal["project", "user", "global"], memory_storage.lower()),
         memory_project_root_override=memory_project_root,
+        memory_project_key_strategy=cast(Literal["cwd", "git"], memory_project_key.lower()),
         memory_inject_tools=not no_memory_tools,
         memory_tool_receipts=cast(Literal["off", "text"], memory_tool_receipts.lower()),
         memory_inject_context=not no_memory_context,
