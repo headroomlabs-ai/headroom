@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +11,8 @@ from click.testing import CliRunner
 
 from headroom.cli import wrap as wrap_mod
 from headroom.cli.main import main
+
+_HERMES_BIN = str(Path(sys.executable).parent / "hermes")
 
 
 @pytest.fixture
@@ -28,7 +32,7 @@ def test_wrap_hermes_sets_provider_envs(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="hermes"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_HERMES_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(
                 main, ["wrap", "hermes", "--port", "9000", "--", "--provider", "anthropic"]
@@ -86,7 +90,7 @@ def test_wrap_hermes_rejects_unrouted_provider_before_launch(
     hermes_args: tuple[str, ...],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with patch.object(wrap_mod.shutil, "which", return_value="hermes"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_HERMES_BIN):
         with patch.object(wrap_mod, "_launch_tool") as launch:
             result = runner.invoke(main, ["wrap", "hermes", "--", *hermes_args])
 
@@ -104,7 +108,7 @@ def test_wrap_hermes_launches_routed_provider(
     provider: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with patch.object(wrap_mod.shutil, "which", return_value="hermes"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_HERMES_BIN):
         with patch.object(wrap_mod, "_launch_tool") as launch:
             result = runner.invoke(main, ["wrap", "hermes", "--", "--provider", provider])
 

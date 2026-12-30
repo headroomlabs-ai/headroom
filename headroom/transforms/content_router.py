@@ -49,7 +49,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from ..cache.compression_store import (
     admit_deferred,
@@ -79,8 +79,8 @@ from ..config import (
     unwrap_tool_call,
 )
 from ..log_safety import content_logging_enabled
+from ..name_selection import normalize_names
 from ..offline import OfflineEgressBlocked
-from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
@@ -155,11 +155,25 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # SmartCrusher's row-drop summary and read_lifecycle/read_maturation; the
 # `<<ccr:` form is emitted by the Rust opaque-blob and row-drop paths
 # (`<<ccr:HASH,KIND,SIZE>>`, `<<ccr:HASH N_rows_offloaded>>`, `<<ccr:HASH>>`).
-_ALREADY_COMPRESSED_MARKERS = (
-    "Retrieve more: hash=",
-    "Retrieve original: hash=",
-    "Read full output: ",
-    "<<ccr:",
+# File hints are `Read full output: /<abs path>` (FileRetrieval) or
+# `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
+# (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
+# arbitrary text mentioning `Read full output: x` is still compressed. Hashes
+# accept short legacy keys (min 3 hex; production hashes are 12-24) and must end
+# at a token boundary, so the hex prefix of `hash=badvalue` is not a hash.
+CCR_MARKER_HASH = r"[0-9a-fA-F]{3,64}(?![\w-])"
+_CCR_HASH_MARKER = (
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
+)
+# Decides whether lossy output is recoverable. It must accept no more than
+# _ALREADY_COMPRESSED_MARKER_RE pins, or text that merely quotes a marker phrase
+# could be compressed and then pass as recoverable.
+_CCR_HASH_MARKER_RE = re.compile(_CCR_HASH_MARKER)
+_ALREADY_COMPRESSED_MARKER_RE = re.compile(
+    rf"(?:{_CCR_HASH_MARKER}"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    r")"
 )
 
 _CCR_MARKER_HASH_RE = re.compile(
@@ -180,7 +194,7 @@ def _is_already_compressed(text: str) -> bool:
     ``<<ccr:`` was missing from this check, which is how opaque-blob markers
     (the base64/binary form) leaked back into the compressor.
     """
-    return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
+    return _ALREADY_COMPRESSED_MARKER_RE.search(text) is not None
 
 
 # The hash inside a retrieval marker, in every shape listed above. The lower
@@ -612,26 +626,33 @@ class _BuiltinCompressorEntry:
         )
 
 
-def _build_compressor_registry(router: ContentRouter | None = None) -> CompressorRegistry:
-    """Build the router's compressor registry: built-in adapters + discovery.
+def _build_compressor_registry(
+    router: ContentRouter | None = None,
+    external_compressors: Iterable[str] | None = None,
+) -> CompressorRegistry:
+    """Build the router's compressor registry: built-in adapters + opt-in discovery.
 
     Registers a delegating adapter for each built-in (bound to ``router`` so
     ``compress`` runs the built-in through the router's own getter), then runs
-    opt-in discovery of ``headroom.compressor`` entry points. Discovery never
-    invokes ``compress`` and is fail-open (a broken third-party package is logged
-    and skipped). Building the registry has no side effects: adapters instantiate
-    nothing until ``compress`` is called, and the router still dispatches built-
-    ins via its own if/elif, so constructing this registry cannot change request
-    handling. When ``router`` is ``None`` the adapters have nothing to delegate to
-    and ``compress`` is an inert passthrough.
+    opt-in discovery of ``headroom.compressor`` entry points, loading only the
+    names in ``external_compressors``. ``"*"`` loads every installed entry point;
+    ``None`` or empty loads none, so no third-party module is imported and its
+    compressor class is never instantiated. Discovery never invokes ``compress``
+    and is fail-open (a broken third-party package is logged and skipped).
+    Building the registry has no side effects of its own: built-in adapters
+    instantiate nothing until ``compress`` is called, and the router still
+    dispatches built-ins via its own if/elif, so constructing this registry
+    cannot change request handling. When ``router`` is ``None`` the adapters have
+    nothing to delegate to and ``compress`` is an inert passthrough.
     """
     registry = CompressorRegistry()
     for descriptor in _BUILTIN_COMPRESSOR_DESCRIPTORS:
         registry.register(_BuiltinCompressorEntry(descriptor, router))
     # External compressors register under distinct names; a name collision with
     # a built-in is skipped fail-open (replace=False) so a third-party package
-    # can never shadow a built-in's inventory entry.
-    registry.discover()
+    # can never shadow a built-in's inventory entry. Only selected entry points
+    # are loaded — unselected plugins are never imported or instantiated.
+    registry.discover(external_compressors)
     return registry
 
 
@@ -2849,7 +2870,7 @@ class CompressionCache:
         whether it carries a CCR marker."""
         self._drop_locked(key)
         now = time.monotonic()
-        has_marker = CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        has_marker = _CCR_HASH_MARKER_RE.search(compressed) is not None
         self._results[key] = (compressed, ratio, strategy, now, now, has_marker)
         self._bytes += sys.getsizeof(compressed) + _CACHE_ENTRY_OVERHEAD
         # Least recently used first; the entry just added always stays.
@@ -3305,16 +3326,19 @@ class ContentRouterConfig:
     # Tool exclusion (Read/Glob/...) and reversibility gates still apply.
     force_kompress_all: bool = False
 
-    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` names to
-    # route real traffic through. `None`/empty (the default) means the external-
-    # dispatch branch in `_apply_strategy_to_content` is inert and the request
-    # path is byte-identical to today. Built-in names are NOT put here — they are
-    # selected via the `enable_*` flags above (see the proxy's
-    # `_apply_compressor_selection`). `"*"` activates every discovered external
-    # compressor. The router resolves these names against `compressor_registry`
-    # and, when a block's detected content type matches an active external
-    # compressor's declared `content_types`, runs it via the registry contract
-    # instead of the built-in if/elif — fail-open back to the built-in path.
+    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` entry
+    # points to route real traffic through. Values are raw entry-point names:
+    # the proxy's `--compressor entrypoint:<entry-point-name>` syntax is parsed
+    # into these by `_external_compressor_selection`. `None`/empty (the default)
+    # means the external-dispatch branch in `_apply_strategy_to_content` is
+    # inert and the request path is byte-identical to today. Built-in names are
+    # NOT put here — they are selected via the `enable_*` flags above (see the
+    # proxy's `_apply_compressor_selection`). `"*"` activates every discovered
+    # external compressor. The router resolves these names against
+    # `compressor_registry` and, when a block's detected content type matches an
+    # active external compressor's declared `content_types`, runs it via the
+    # registry contract instead of the built-in if/elif — fail-open back to the
+    # built-in path.
     active_external_compressors: list[str] | None = None
 
     # No-CCR lossless mode. When True the router compresses LOG/SEARCH/DIFF
@@ -3757,13 +3781,17 @@ class ContentRouter(Transform):
         self._observer = observer
 
         # Name-addressable compressor inventory: built-in metadata + opt-in
-        # discovery of `headroom.compressor` entry points. Inventory only —
-        # built-ins are still constructed and dispatched by the if/elif below,
-        # so this changes no routing. Exposed for selection/routing wiring in a
-        # follow-up. Failure to build it must never break the router, so it is
-        # fail-open to an empty registry.
+        # discovery of `headroom.compressor` entry points selected by
+        # `config.active_external_compressors`. Inventory only — built-ins are
+        # still constructed and dispatched by the if/elif below, so this changes
+        # no routing. Exposed for selection/routing wiring in a follow-up. Only
+        # selected entry points are loaded; with no selection no third-party
+        # module is imported. Failure to build it must never break the router,
+        # so it is fail-open to an empty registry.
         try:
-            self.compressor_registry: CompressorRegistry = _build_compressor_registry(self)
+            self.compressor_registry: CompressorRegistry = _build_compressor_registry(
+                self, self.config.active_external_compressors
+            )
         except Exception as exc:  # noqa: BLE001 - inventory is non-critical
             logger.debug("compressor registry unavailable: %s", exc)
             self.compressor_registry = CompressorRegistry()
@@ -3771,10 +3799,11 @@ class ContentRouter(Transform):
         # Resolve the opt-in EXTERNAL compressor selection ONCE — the registry
         # and `config.active_external_compressors` are both fixed after
         # construction. Empty unless the operator selected a non-built-in
-        # compressor (via `--compressor`), so the external-dispatch branch in
-        # `_apply_strategy_to_content` is a single cheap guard and the default
-        # request path stays byte-identical. Built-in registry entries are
-        # filtered out here so they are only ever dispatched by the if/elif.
+        # compressor (via `--compressor entrypoint:<entry-point-name>`), so the
+        # external-dispatch branch in `_apply_strategy_to_content` is a single
+        # cheap guard and the default request path stays byte-identical.
+        # Built-in registry entries are filtered out here so they are only ever
+        # dispatched by the if/elif.
         self._active_external_compressors: list[Any] = self._resolve_active_external_compressors()
 
         # Lazy-loaded compressors
@@ -4142,7 +4171,7 @@ class ContentRouter(Transform):
         """
         value = getattr(strategy, "value", strategy)
         lossy_values = {getattr(s, "value", s) for s in self.LOSSY_UNMARKED_STRATEGIES}
-        if value in lossy_values and not CCR_RETRIEVAL_MARKER_RE.search(compressed or ""):
+        if value in lossy_values and not _CCR_HASH_MARKER_RE.search(compressed or ""):
             return False
         return True
 
@@ -5292,7 +5321,7 @@ class ContentRouter(Transform):
         if not selection:
             return []
         try:
-            active = self.compressor_registry.active(set(selection))
+            active = self.compressor_registry.active(normalize_names(selection))
         except Exception as exc:  # noqa: BLE001 - selection is non-critical
             logger.debug("external compressor resolution failed: %s", exc)
             return []
@@ -5713,7 +5742,7 @@ class ContentRouter(Transform):
                     split,
                     split_tokens,
                     [kind, "relevance_split"],
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
+                    bool(_CCR_HASH_MARKER_RE.search(split)),
                 )
 
         # No relevance split adopted → return the STAGE 0 lossless fold as the
@@ -5791,7 +5820,7 @@ class ContentRouter(Transform):
                     _REVERSIBILITY_GATED.get()
                     and self.config.ccr_inject_marker
                     and strategy in self.LOSSY_UNMARKED_STRATEGIES
-                    and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
+                    and not _CCR_HASH_MARKER_RE.search(lossy[0])
                 )
                 if (
                     not unrecoverable
@@ -5829,7 +5858,7 @@ class ContentRouter(Transform):
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
-                        bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
+                        bool(_CCR_HASH_MARKER_RE.search(_komp)),
                     )
             return fold_result
 
@@ -5848,7 +5877,7 @@ class ContentRouter(Transform):
         # through to the EXISTING built-in dispatch UNCHANGED.
         external = self._try_external_compressor(content, strategy, context, question)
         if external is not None:
-            return (*external, bool(CCR_RETRIEVAL_MARKER_RE.search(external[0])))
+            return (*external, bool(_CCR_HASH_MARKER_RE.search(external[0])))
 
         try:
             if strategy == CompressionStrategy.CODE_AWARE:
@@ -6271,7 +6300,7 @@ class ContentRouter(Transform):
             reversible = (
                 compressed == content
                 or strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]
-                or bool(CCR_RETRIEVAL_MARKER_RE.search(compressed))
+                or bool(_CCR_HASH_MARKER_RE.search(compressed))
             )
             return compressed, compressed_tokens, strategy_chain, reversible
 
@@ -6306,7 +6335,7 @@ class ContentRouter(Transform):
                     elided,
                     elided_tokens,
                     strategy_chain,
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(elided)),
+                    bool(_CCR_HASH_MARKER_RE.search(elided)),
                 )
         strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
         if _router_debug_enabled():
@@ -8922,7 +8951,7 @@ class ContentRouter(Transform):
                             getattr(result, "unrecoverable_sections", False)
                             or (
                                 result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                                and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                                and not _CCR_HASH_MARKER_RE.search(result.compressed)
                             )
                         )
                     ):
@@ -10522,7 +10551,7 @@ class ContentRouter(Transform):
                     getattr(result, "unrecoverable_sections", False)
                     or (
                         result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                        and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                        and not _CCR_HASH_MARKER_RE.search(result.compressed)
                     )
                 )
             ):

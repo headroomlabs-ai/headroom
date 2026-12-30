@@ -37,7 +37,15 @@ def _quiet(monkeypatch):
     monkeypatch.setattr(wrap_cli, "_inject_serena_instructions", lambda *args, **kwargs: None)
     monkeypatch.setattr(wrap_cli, "_serena_project_skip_reason", lambda root: "test")
     monkeypatch.setattr(wrap_cli, "_index_serena_project", lambda **kwargs: None)
-    monkeypatch.setattr(wrap_cli.shutil, "which", lambda name: "uvx" if name == "uvx" else None)
+    monkeypatch.setattr(
+        wrap_cli.shutil,
+        "which",
+        lambda name: (
+            str(__import__("pathlib").Path(__import__("sys").executable).parent / "uvx")
+            if name == "uvx"
+            else None
+        ),
+    )
 
 
 def test_automatic_wrap_migrates_owned_drift_and_recurs_to_noop(

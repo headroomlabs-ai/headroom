@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from headroom._subprocess import run
+from headroom._subprocess import python_child_env, run
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,7 @@ def run_lm_eval(
     # Build command
     cmd = [
         sys.executable,
+        "-P",
         "-m",
         "lm_eval",
         "--model",
@@ -251,7 +252,7 @@ def run_lm_eval(
     # Run lm-eval
     start_time = time.time()
     env = {
-        **os.environ,
+        **python_child_env(),
         "TOKENIZERS_PARALLELISM": "false",
         "HF_ALLOW_CODE_EVAL": "1",  # Required for humaneval/mbpp tasks
     }

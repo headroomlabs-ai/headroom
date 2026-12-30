@@ -5,6 +5,7 @@ or the benchmark silently runs against the wrong endpoint/credentials.
 """
 
 import logging
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -61,3 +62,30 @@ def test_no_model_args_logs_no_placeholder(monkeypatch, caplog, tmp_path):
 
     assert "--model_args" not in caplog.text
     assert "--model_args" not in calls[0]
+
+
+@pytest.mark.parametrize("kept_entry", ["absolute", "none"])
+def test_run_lm_eval_sanitizes_child_environment(monkeypatch, tmp_path, kept_entry):
+    captured: list[dict[str, str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(kwargs["env"])
+        return SimpleNamespace(returncode=1, stdout="", stderr="stopped by test")
+
+    absolute = str(tmp_path / "plugin")
+    raw_path = os.pathsep.join([".", absolute, ""]) if kept_entry == "absolute" else ".:relative:"
+    monkeypatch.setenv("PYTHONPATH", raw_path)
+    monkeypatch.setenv("HEADROOM_TEST_CHILD_ENV", "keep")
+    monkeypatch.setattr(comprehensive_benchmark, "run", fake_run)
+
+    with pytest.raises(RuntimeError):
+        comprehensive_benchmark.run_lm_eval(tasks=["arc_easy"], output_path=str(tmp_path))
+
+    env = captured[0]
+    if kept_entry == "absolute":
+        assert env["PYTHONPATH"] == absolute
+    else:
+        assert "PYTHONPATH" not in env
+    assert env["TOKENIZERS_PARALLELISM"] == "false"
+    assert env["HF_ALLOW_CODE_EVAL"] == "1"
+    assert env["HEADROOM_TEST_CHILD_ENV"] == "keep"
