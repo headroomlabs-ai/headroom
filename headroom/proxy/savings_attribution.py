@@ -331,16 +331,21 @@ def public_tags(tags: MutableMapping[str, Any] | None) -> dict[str, Any]:
     outcome funnel from every handler; letting them through to ``RequestLog``
     would put a list and a dict into a string-keyed label store.
 
-    Credential-shaped keys are dropped here as well. :func:`helpers.extract_tags`
-    already refuses them at the source; this is the last gate before the
-    request log for tags a hook or extension added by hand.
+    Credential-shaped keys and per-run session identifiers are dropped here as
+    well. :func:`helpers.extract_tags` already refuses credentials at the
+    source; this is the last gate before the request log for tags a hook or
+    extension added by hand and for ``x-headroom-session-id`` (extracted as
+    ``session-id``), which would otherwise cardinality-explode filter facets.
     """
     from headroom.proxy.internal_header_policy import is_credential_tag_key
+    from headroom.proxy.session_policy import is_session_tag_key
 
     return {
         key: value
         for key, value in (tags or {}).items()
-        if key not in _INTERNAL_TAGS and not is_credential_tag_key(str(key))
+        if key not in _INTERNAL_TAGS
+        and not is_credential_tag_key(str(key))
+        and not is_session_tag_key(str(key))
     }
 
 

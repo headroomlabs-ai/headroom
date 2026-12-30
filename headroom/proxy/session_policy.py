@@ -1,0 +1,118 @@
+"""Session attribution policy for proxy savings.
+
+Claude Code stamps every request with ``x-claude-code-session-id`` (one UUID
+per interactive session, present on every POST), and ``headroom wrap`` can
+inject the transport-neutral ``x-headroom-session-id`` for harnesses that have
+no session header of their own. Savings attribution takes the first present of
+the two; when neither is sent the request simply stays unattributed. A key is
+never fabricated: the compression session key's md5 fallback identifies a
+conversation, not a client session, and would silently merge distinct sessions'
+savings.
+
+The proxy binds the resolved id at the shared HTTP and WebSocket middleware
+boundaries (mirroring :mod:`headroom.proxy.project_context`), so every handler
+reaches the outcome funnel without per-handler plumbing. Handlers or tests that
+already hold ``tags`` can also stash it under :data:`SESSION_TAG`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import MutableMapping
+from contextvars import ContextVar
+from typing import Any
+
+from headroom.proxy.savings_tracker import sanitize_project_name
+
+#: Harness-native session header (Claude Code sends it on every request).
+CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
+#: Headroom-injected fallback for harnesses with no session header of their own.
+HEADROOM_SESSION_HEADER = "x-headroom-session-id"
+
+#: Tag key produced by ``extract_tags`` from ``x-headroom-session-id``.
+SESSION_HEADER_TAG_KEY = "session-id"
+
+#: Internal ``tags`` key carrying the resolved id to the outcome funnel.
+#: Stripped by :func:`headroom.proxy.savings_attribution.public_tags` so it
+#: never reaches the request log's string-label store.
+SESSION_TAG = "_headroom_session_id"
+
+_current_session: ContextVar[str | None] = ContextVar("headroom_current_session", default=None)
+
+
+def sanitize_session_id(value: Any) -> str | None:
+    """Normalize a client-supplied session id; ``None`` when unusable.
+
+    Same rules as project names (printable characters, length-capped) via the
+    same sanitizer, so a misbehaving client cannot bloat the persisted
+    per-session map or dashboard payloads with arbitrary bytes.
+    """
+    return sanitize_project_name(value)
+
+
+def classify_session(headers: Any) -> str | None:
+    """Extract the savings-attribution session id from request headers, if present.
+
+    ``x-claude-code-session-id`` wins when both are sent: it is the id the
+    harness itself scopes by, so a wrap-injected ``x-headroom-session-id`` must
+    not override it. Header lookup is case-insensitive for plain dicts as well
+    as Starlette ``Headers``.
+    """
+    get = getattr(headers, "get", None)
+    if get is None:
+        return None
+    value = get(CLAUDE_CODE_SESSION_HEADER) or get(HEADROOM_SESSION_HEADER)
+    if not value and hasattr(headers, "items"):
+        lowered = {str(k).lower(): v for k, v in headers.items()}
+        value = lowered.get(CLAUDE_CODE_SESSION_HEADER) or lowered.get(HEADROOM_SESSION_HEADER)
+    return sanitize_session_id(value)
+
+
+def set_current_session(session_id: str | None) -> None:
+    """Bind the active request's session id for downstream outcome recording."""
+    _current_session.set(sanitize_session_id(session_id))
+
+
+def get_current_session() -> str | None:
+    """Session id bound to the current request context, or ``None``."""
+    return _current_session.get()
+
+
+def is_session_tag_key(key: str) -> bool:
+    """True when *key* carries a per-run session identifier and must stay private."""
+    return key == SESSION_TAG or key.strip().lower().replace("_", "-") == SESSION_HEADER_TAG_KEY
+
+
+def bind_session_tag(tags: MutableMapping[str, Any], headers: Any) -> None:
+    """Stash the resolved session id on the per-request ``tags``, when there is one.
+
+    Unattributed requests are left untouched rather than stamped with a sentinel,
+    so the funnel can treat absence as "no session attribution".
+    """
+    session = classify_session(headers)
+    if session is not None:
+        tags[SESSION_TAG] = session
+
+
+def session_from_tags(tags: MutableMapping[str, Any] | None) -> str | None:
+    """Session id bound to this request's tags, or ``None``.
+
+    Re-sanitized rather than trusted: ``tags`` is a plain dict every handler and
+    extension can write to, so the guarantee has to hold at the read.
+    """
+    raw = (tags or {}).get(SESSION_TAG)
+    return sanitize_session_id(raw)
+
+
+__all__ = [
+    "CLAUDE_CODE_SESSION_HEADER",
+    "HEADROOM_SESSION_HEADER",
+    "SESSION_HEADER_TAG_KEY",
+    "SESSION_TAG",
+    "bind_session_tag",
+    "classify_session",
+    "get_current_session",
+    "is_session_tag_key",
+    "sanitize_session_id",
+    "session_from_tags",
+    "set_current_session",
+]

@@ -539,6 +539,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         public_tags,
         timings_from_tags,
     )
+    from headroom.proxy.session_policy import get_current_session, session_from_tags
     from headroom.telemetry.session import record_outcome
 
     # GitHub Copilot: requests routed to the Copilot API travel on the OpenAI or
@@ -645,6 +646,11 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Project attribution: explicit outcome field wins, else the value the
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
+
+    # Session attribution: explicit internal tag wins, else the value the HTTP
+    # middleware / WS accept captured from ``x-claude-code-session-id`` or
+    # ``x-headroom-session-id``. No fallback and no fabricated key.
+    session_id = session_from_tags(outcome.tags) or get_current_session()
 
     # Savings that are new to this conversation: the part of this request's
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
@@ -788,6 +794,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         output_tokens_saved=output_tokens_saved_est,
         output_tokens_saved_high=output_tokens_saved_high_est,
         project=project,
+        session_id=session_id,
         client=outcome.client,
         tool_search_saved=tool_search_saved,
         local_input_tokens=outcome.optimized_tokens,
