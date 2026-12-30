@@ -258,3 +258,151 @@ async fn local_tls_terminator_scheme_and_host_are_relayed_on_websocket() {
     );
     proxy.shutdown().await;
 }
+
+const PROVENANCE: [&str; 6] = [
+    "origin",
+    "referer",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "sec-fetch-user",
+];
+
+/// GET `path` from `peer` through a token-less front with a Python upstream,
+/// returning the headers the upstream received.
+async fn relayed_get(
+    peer: &str,
+    path_: &str,
+    headers: &[(&str, &str)],
+    configure: impl FnOnce(&mut Config),
+) -> http::HeaderMap {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(path_))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+    let mut config = Config::for_test(upstream.uri().parse().unwrap());
+    config.python_upstream = true;
+    // Otherwise the front answers `/dashboard` itself.
+    config.stats = false;
+    configure(&mut config);
+    let app = build_app(AppState::new(config).unwrap());
+    let mut req = Request::builder().uri(path_);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let mut req = req.body(Body::empty()).unwrap();
+    let addr: SocketAddr = peer.parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = upstream.received_requests().await.unwrap();
+    assert_eq!(seen.len(), 1);
+    // Whatever the front decided about the page, the caller stays remote.
+    assert_eq!(
+        seen[0].headers.get("host").unwrap(),
+        "headroom-remote.invalid"
+    );
+    assert_eq!(seen[0].headers.get("x-headroom-front-remote").unwrap(), "1");
+    seen[0].headers.clone()
+}
+
+const REMOTE: &str = "203.0.113.9:40000";
+const SCRIPT: &str = "/dashboard/static/alpine.min.js";
+
+/// The Python half (which shapes load and which are refused) is
+/// `test_rust_front_relay_loads_the_dashboard_and_refuses_unverified_pages`.
+#[tokio::test]
+async fn remote_dashboard_page_and_script_are_relayed_without_verified_provenance() {
+    let navigation = [
+        ("host", "192.0.2.5:8787"),
+        ("sec-fetch-site", "none"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+    // A typed address is not a same-origin claim: passed on as sent.
+    let page = relayed_get(REMOTE, "/dashboard", &navigation, |_| {}).await;
+    assert_eq!(page.get("sec-fetch-mode").unwrap(), "navigate");
+
+    let with_fetch_metadata = [
+        ("host", "192.0.2.5:8787"),
+        ("referer", "http://192.0.2.5:8787/dashboard"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "script"),
+    ];
+    // Browsers omit Sec-Fetch-* on a plain-http page, leaving the Referer.
+    let referer_only = [
+        ("host", "192.0.2.5:8787"),
+        ("referer", "http://192.0.2.5:8787/dashboard"),
+    ];
+    let own_origin = [
+        ("host", "[2001:db8::5]:8787"),
+        ("origin", "http://[2001:db8::5]:8787"),
+    ];
+    for headers in [&with_fetch_metadata[..], &referer_only, &own_origin] {
+        let seen = relayed_get(REMOTE, SCRIPT, headers, |_| {}).await;
+        for name in PROVENANCE {
+            assert!(!seen.contains_key(name), "{name} relayed for {headers:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unverified_page_keeps_its_provenance_for_the_python_gate() {
+    let same_origin = ("sec-fetch-site", "same-origin");
+    let ip = ("host", "192.0.2.5:8787");
+    let cases: [&[(&str, &str)]; 8] = [
+        // DNS rebinding: truly same-origin, under a name nobody listed. The
+        // forged front headers change nothing.
+        &[
+            ("host", "evil.example:8787"),
+            same_origin,
+            ("origin", "http://evil.example:8787"),
+            ("x-headroom-front-proof", "forged"),
+            ("x-headroom-front-remote", "0"),
+        ],
+        &[("host", "headroom-remote.invalid"), same_origin],
+        &[ip, ("sec-fetch-site", "cross-site")],
+        &[ip, ("sec-fetch-site", "same-site")],
+        &[ip, same_origin, ("origin", "http://192.0.2.5:3000")],
+        &[ip, same_origin, ("origin", "https://192.0.2.5:8787")],
+        &[ip, same_origin, ("origin", "null")],
+        // Every copy of a repeated header must match.
+        &[
+            ip,
+            same_origin,
+            ("origin", "http://192.0.2.5:8787"),
+            ("origin", "http://evil.example"),
+        ],
+    ];
+    for headers in cases {
+        let seen = relayed_get(REMOTE, SCRIPT, headers, |_| {}).await;
+        for (name, _) in headers.iter().filter(|(n, _)| PROVENANCE.contains(n)) {
+            assert!(seen.contains_key(*name), "{name} dropped for {headers:?}");
+        }
+        assert!(!seen.contains_key("x-headroom-front-proof"));
+    }
+}
+
+#[tokio::test]
+async fn hostname_dashboard_is_verified_only_when_its_origin_is_listed() {
+    let headers = [
+        ("host", "dash.example"),
+        ("x-forwarded-proto", "https"),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    let seen = |origins: &'static str, cidrs: &'static str| async move {
+        relayed_get(REMOTE, SCRIPT, &headers, |c| {
+            c.trusted_browser_origins = origins.parse().unwrap();
+            c.trusted_gateway_cidrs = cidrs.parse().unwrap();
+        })
+        .await
+        .contains_key("sec-fetch-site")
+    };
+    assert!(!seen("*, https://dash.example", "203.0.113.0/24").await);
+    assert!(seen("*", "203.0.113.0/24").await);
+    assert!(seen("https://other.example", "203.0.113.0/24").await);
+    // The scheme an untrusted peer claims is not the one it is judged by.
+    assert!(seen("https://dash.example", "").await);
+}

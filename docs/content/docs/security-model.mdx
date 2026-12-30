@@ -305,7 +305,9 @@ untrusted for its peer (non-loopback for a local peer, or non-IP-literal for a r
 peer) is refused on every method, including GET, unless the request's own `Host:` origin is
 listed in `HEADROOM_WS_ORIGINS` / `HEADROOM_CORS_ORIGINS` or it is a cross-site/`none`
 top-level navigation. Requests with no browser provenance headers (SDKs, coding agents,
-curl) are unaffected. CORS allows no cross-origin reads by default; set
+curl) are unaffected. Behind the Rust front, set the same `HEADROOM_WS_ORIGINS` /
+`HEADROOM_CORS_ORIGINS` for both processes: the front applies the own-origin rule to remote
+browsers itself, since it replaces their `Host:`. CORS allows no cross-origin reads by default; set
 `HEADROOM_CORS_ORIGINS` to let a page on another loopback port or host read responses.
 
 Before any of that, a loopback peer must name the proxy by a local `Host:`: a loopback

@@ -1,5 +1,6 @@
 //! Configuration for the proxy: CLI flags + env vars.
 
+use crate::browser_origin::TrustedBrowserOrigins;
 use crate::headers::TrustedGatewayCidrs;
 use crate::inbound_auth::ProxyToken;
 use clap::{Parser, ValueEnum};
@@ -349,6 +350,20 @@ pub struct CliArgs {
         default_value = ""
     )]
     pub trusted_gateway_cidrs: TrustedGatewayCidrs,
+
+    /// Comma-separated origins by which browsers reach this proxy under a
+    /// hostname (an IP-literal `Host` needs no entry). Same env var as the
+    /// Python proxy; `*` lists nothing here.
+    #[arg(long = "ws-origins", env = "HEADROOM_WS_ORIGINS", default_value = "")]
+    pub ws_origins: String,
+
+    /// As `--ws-origins`; an origin in either list counts.
+    #[arg(
+        long = "cors-origins",
+        env = "HEADROOM_CORS_ORIGINS",
+        default_value = ""
+    )]
+    pub cors_origins: String,
 
     /// The upstream is the Headroom Python proxy on this machine. Non-local
     /// callers are then relayed under `Host: headroom-remote.invalid` even
@@ -765,6 +780,8 @@ pub struct Config {
     pub python_upstream: bool,
     /// Peer networks whose `X-Forwarded-Proto` is trusted.
     pub trusted_gateway_cidrs: TrustedGatewayCidrs,
+    /// Hostname origins browsers may use for this proxy.
+    pub trusted_browser_origins: TrustedBrowserOrigins,
     pub graceful_shutdown_timeout: Duration,
     /// Master switch for the LLM compression interceptor. When `false`,
     /// the proxy is pure streaming passthrough and never buffers a body.
@@ -887,6 +904,10 @@ impl Config {
             rewrite_host,
             python_upstream: args.python_upstream,
             trusted_gateway_cidrs: args.trusted_gateway_cidrs,
+            trusted_browser_origins: TrustedBrowserOrigins::from_lists(&[
+                &args.ws_origins,
+                &args.cors_origins,
+            ]),
             graceful_shutdown_timeout: args.graceful_shutdown_timeout,
             compression: args.compression,
             compression_max_body_bytes,
@@ -937,6 +958,7 @@ impl Config {
             rewrite_host: true,
             python_upstream: false,
             trusted_gateway_cidrs: TrustedGatewayCidrs::default(),
+            trusted_browser_origins: TrustedBrowserOrigins::default(),
             graceful_shutdown_timeout: Duration::from_secs(5),
             compression: false,
             compression_max_body_bytes: 100 * 1024 * 1024,

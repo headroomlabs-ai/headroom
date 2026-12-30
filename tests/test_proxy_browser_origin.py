@@ -553,6 +553,31 @@ def test_rust_front_relay_without_a_token_anywhere_is_a_remote_caller() -> None:
     assert admin.status_code == 404
 
 
+def test_rust_front_relay_loads_the_dashboard_and_refuses_unverified_pages() -> None:
+    # The front judges the authority the browser addressed and relays a verified
+    # same-origin request without its provenance headers (the Rust half is
+    # integration_browser_origin.rs). What still carries them was not verified,
+    # and no header can claim otherwise.
+    client, _ = _client()
+    relay = {"Host": RELAY_HOST, "X-Headroom-Front-Remote": "1"}
+    script = "/dashboard/static/alpine.min.js"
+    rebound = {**relay, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "no-cors"}
+
+    page = client.get(
+        "/dashboard", headers={**relay, "Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"}
+    )
+    loaded = client.get(script, headers=relay)
+    refused = client.get(script, headers=rebound)
+    forged = client.get(script, headers={**rebound, FRONT_RELAY_PROOF_HEADER: "1"})
+    admin = client.get("/debug/tasks", headers=relay)
+
+    assert page.status_code == 200 and script in page.text
+    assert loaded.status_code == 200
+    assert refused.status_code == 403
+    assert forged.status_code == 403
+    assert admin.status_code == 404
+
+
 @pytest.mark.parametrize(
     ("path", "statuses", "payload_key"),
     [
