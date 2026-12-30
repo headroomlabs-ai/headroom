@@ -525,7 +525,10 @@ Per-session savings for one harness session id, taken from the `x-claude-code-se
 
 ```bash
 curl http://localhost:8787/stats/sessions/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
+curl "http://localhost:8787/stats/sessions?session_id=workspace/run"
 ```
+
+Session ids containing slashes are supported on both `/stats/sessions/{session_id}` (path converter) and `/stats/sessions?session_id=...` (use the query form for ids with `?`, `#`, or `..` segments).
 
 ### `GET /metrics`
 

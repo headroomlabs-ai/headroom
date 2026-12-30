@@ -6874,16 +6874,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         return proxy.metrics.savings_tracker.history_response(history_mode=history_mode)
 
-    @app.get("/stats/sessions/{session_id}", dependencies=[Depends(_require_loopback)])
-    async def stats_session(session_id: str):
-        """Per-session savings row for one harness session id.
-
-        The id is the one the client sent (``x-claude-code-session-id``, else
-        ``x-headroom-session-id``). The row has the same shape as a per-project
-        row from ``/stats-lifetime``. Loopback-only via ``require_loopback``,
-        matching ``/admin`` and ``/debug``: the map keys are client-supplied
-        strings and enumerate an operator's agent runs.
-        """
+    def _lookup_stats_session(session_id: str):
         entry = proxy.metrics.savings_tracker.session_response(session_id)
         if entry is None:
             return JSONResponse(
@@ -6891,6 +6882,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 content={"error": "session_not_found", "session_id": session_id},
             )
         return entry
+
+    @app.get("/stats/sessions", dependencies=[Depends(_require_loopback)])
+    async def stats_session_query(session_id: str):
+        """Query-parameter lookup for session ids containing reserved URL characters."""
+        return _lookup_stats_session(session_id)
+
+    @app.get("/stats/sessions/{session_id:path}", dependencies=[Depends(_require_loopback)])
+    async def stats_session(session_id: str):
+        """Per-session savings row for one harness session id.
+
+        The id is the one the client sent (``x-claude-code-session-id``, else
+        ``x-headroom-session-id``). The row has the same base fields as a
+        per-project row from ``/stats-lifetime`` plus ``savings_percent_basis``.
+        Loopback-only via ``require_loopback``, matching ``/admin`` and
+        ``/debug``: the map keys are client-supplied strings and enumerate an
+        operator's agent runs. Slash-containing ids match the ``:path``
+        converter or ``GET /stats/sessions?session_id=...``.
+        """
+        return _lookup_stats_session(session_id)
 
     @app.get("/transformations/feed", dependencies=[Depends(_require_loopback)])
     async def transformations_feed(limit: int = 20, include_messages: bool = True):

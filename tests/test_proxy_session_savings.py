@@ -780,3 +780,24 @@ def test_stateless_tracker_creates_no_lock_or_savings_file(tmp_path):
     tracker.record_request(model="gpt-4o", input_tokens=200, tokens_saved=50, session_id="s-1")
     tracker.flush()
     assert not target.parent.exists()
+
+
+def test_stats_sessions_supports_slash_containing_ids_and_query_param(tmp_path, monkeypatch):
+    with TestClient(create_app(_make_config(tmp_path, monkeypatch))) as client:
+        proxy = client.app.state.proxy
+        proxy.metrics.savings_tracker.record_request(
+            model="gpt-4o", input_tokens=600, tokens_saved=200, session_id="workspace/run"
+        )
+        loopback = _loopback_client(client.app)
+        for url in (
+            "/stats/sessions/workspace/run",
+            "/stats/sessions/workspace%2Frun",
+            "/stats/sessions?session_id=workspace/run",
+        ):
+            resp = loopback.get(url)
+            assert resp.status_code == 200, (url, resp.text)
+            assert resp.json()["tokens_saved"] == 200
+
+        # Non-loopback callers still get 404 on both route forms.
+        assert client.get("/stats/sessions/workspace/run").status_code == 404
+        assert client.get("/stats/sessions?session_id=workspace/run").status_code == 404
