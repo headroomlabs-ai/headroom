@@ -39,6 +39,10 @@ from headroom.install.runtime import (
     wait_stopped,
 )
 
+# Above Linux's largest possible PID (2**22). The identity reader checks
+# /proc/<pid> first, so a small number can hit a real process on the runner.
+_UNUSED_PID = 2**30
+
 # Stand-in runner for the end-to-end spawn test: records argv it was exec'd with.
 RUNNER_SCRIPT = (
     "import os, pathlib, sys; "
@@ -1488,7 +1492,7 @@ def test_process_identity_uses_macos_ps_fallback_without_psutil(monkeypatch) -> 
         )
 
     monkeypatch.setattr("headroom.install.runtime.run", lambda *a, **k: Result())
-    assert _process_identity(4321, manifest) is True
+    assert _process_identity(_UNUSED_PID, manifest) is True
 
 
 def test_process_identity_uses_windows_wmi_command_line_without_psutil(monkeypatch) -> None:
@@ -1509,7 +1513,7 @@ def test_process_identity_uses_windows_wmi_command_line_without_psutil(monkeypat
         lambda command, **kwargs: calls.append(command) or Result(),
     )
 
-    assert _process_identity(4321, manifest) is True
+    assert _process_identity(_UNUSED_PID, manifest) is True
     assert calls[0][:3] == ["powershell.exe", "-NoProfile", "-NonInteractive"]
 
 
@@ -1518,7 +1522,7 @@ def test_windows_runtime_status_and_stop_use_wmi_identity(monkeypatch, tmp_path:
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "win32")
     monkeypatch.setitem(sys.modules, "psutil", None)
     manifest = _python_service_manifest()
-    _write_pid("default", 4321)
+    _write_pid("default", _UNUSED_PID)
     pid_states = iter([True, True, False, False])
     monkeypatch.setattr("headroom.install.runtime.pid_alive", lambda pid: next(pid_states))
 
@@ -1537,7 +1541,7 @@ def test_windows_runtime_status_and_stop_use_wmi_identity(monkeypatch, tmp_path:
 
     assert runtime_status(manifest) == "running"
     stop_runtime(manifest)
-    assert killed == [(4321, signal.SIGTERM)]
+    assert killed == [(_UNUSED_PID, signal.SIGTERM)]
     assert _read_pid("default") is None
 
 
@@ -1554,18 +1558,18 @@ def test_windows_wmi_same_port_without_deployment_markers_is_unknown_and_safe(
         stdout = '"C:\\Python\\python.exe" -m headroom.cli proxy --port 8787'
 
     monkeypatch.setattr("headroom.install.runtime.run", lambda *a, **k: Result())
-    _write_pid("default", 4321)
+    _write_pid("default", _UNUSED_PID)
     monkeypatch.setattr("headroom.install.runtime.pid_alive", lambda pid: True)
     monkeypatch.setattr(
         "headroom.install.runtime.os.kill",
         lambda *args: pytest.fail("unidentified same-port process must not be signaled"),
     )
 
-    assert _process_identity(4321, manifest) is None
+    assert _process_identity(_UNUSED_PID, manifest) is None
     assert runtime_status(manifest) == "unknown"
     with pytest.raises(RuntimeError, match="identity unknown"):
         stop_runtime(manifest)
-    assert _read_pid("default") == 4321
+    assert _read_pid("default") == _UNUSED_PID
 
 
 def test_process_identity_without_supported_metadata_is_unknown_and_safe(
