@@ -708,3 +708,75 @@ def test_legacy_session_without_local_input_tokens_stays_estimated(tmp_path):
     assert updated is not None
     assert updated["savings_percent_basis"] == "estimated"
     assert updated["savings_percent"] == pytest.approx(33.33)
+
+
+def test_multi_worker_session_deltas_merge_across_saves_and_reads(tmp_path):
+    path = tmp_path / "savings.json"
+    worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=500,
+        local_input_tokens=500,
+        tokens_saved=100,
+        session_id="sess-shared",
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=20,
+        session_id="sess-a",
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=600,
+        local_input_tokens=600,
+        tokens_saved=200,
+        session_id="sess-shared",
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=40,
+        session_id="sess-b",
+    )
+    worker_a.flush()
+    worker_b.flush()
+
+    reloaded = SavingsTracker(path=str(path))
+    for tracker in (reloaded, worker_a):
+        shared = tracker.session_response("sess-shared")
+        assert shared is not None
+        assert shared["requests"] == 2
+        assert shared["tokens_saved"] == 300
+        assert tracker.session_response("sess-a") is not None
+        assert tracker.session_response("sess-b") is not None
+
+    # Unflushed delta on worker A overlays disk cleanly without double-counting on flush.
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=150,
+        local_input_tokens=150,
+        tokens_saved=50,
+        session_id="sess-shared",
+    )
+    overlaid = worker_a.session_response("sess-shared")
+    assert overlaid is not None
+    assert overlaid["requests"] == 3
+    assert overlaid["tokens_saved"] == 350
+    worker_a.flush()
+    final = SavingsTracker(path=str(path)).session_response("sess-shared")
+    assert final is not None
+    assert final["requests"] == 3
+    assert final["tokens_saved"] == 350
+
+
+def test_stateless_tracker_creates_no_lock_or_savings_file(tmp_path):
+    target = tmp_path / "stateless" / "savings.json"
+    tracker = SavingsTracker(path=str(target), stateless=True)
+    tracker.record_request(model="gpt-4o", input_tokens=200, tokens_saved=50, session_id="s-1")
+    tracker.flush()
+    assert not target.parent.exists()

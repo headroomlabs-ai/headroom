@@ -15,7 +15,8 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from csv import DictWriter
 from datetime import datetime, timedelta, timezone
 from io import StringIO
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom import paths as _paths
+from headroom.fileperms import open_owner_only
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.price_table_generation import complete_prices, generation_cached
@@ -32,6 +34,16 @@ from headroom.proxy.persistent_metrics import (
     PersistentMetricsState,
     bounded_model_key,
 )
+
+# fcntl is Unix-only; on Windows we skip cross-process locking.
+fcntl: Any | None = None
+try:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+    _HAS_FCNTL = True
+except ImportError:
+    _HAS_FCNTL = False
 
 PROJECT_NAME_MAX_LENGTH = project_name_policy.PROJECT_NAME_MAX_LENGTH
 sanitize_project_name = project_name_policy.sanitize_project_name
@@ -1009,6 +1021,112 @@ def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stat_token(path: Path) -> tuple[int, int, int, int] | None:
+    """Cheap change detector for a persisted savings file."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize cross-process read-merge-write cycles on POSIX."""
+    if not _HAS_FCNTL or fcntl is None:
+        yield
+        return
+    with open_owner_only(lock_path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _merge_session_deltas(
+    base_sessions: Mapping[str, dict[str, Any]],
+    deltas: Mapping[str, dict[str, Any]],
+    *,
+    reference_time: datetime,
+) -> dict[str, dict[str, Any]]:
+    """Overlay unsaved per-session deltas onto a normalized disk snapshot."""
+    idle_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    for key, entry in base_sessions.items():
+        if key not in deltas:
+            last_activity = entry.get("last_activity_at")
+            if last_activity is not None and last_activity < idle_cutoff_iso:
+                continue
+        merged[key] = dict(entry)
+    for key, delta in deltas.items():
+        if key in merged:
+            entry = merged[key]
+            entry["requests"] = _coerce_int(entry.get("requests")) + _coerce_int(
+                delta.get("requests")
+            )
+            entry["tokens_saved"] = _coerce_int(entry.get("tokens_saved")) + _coerce_int(
+                delta.get("tokens_saved")
+            )
+            entry["compression_savings_usd"] = round(
+                _coerce_signed_float(entry.get("compression_savings_usd"))
+                + _coerce_signed_float(delta.get("compression_savings_usd")),
+                6,
+            )
+            entry["total_input_tokens"] = _coerce_int(
+                entry.get("total_input_tokens")
+            ) + _coerce_int(delta.get("total_input_tokens"))
+            entry["total_input_cost_usd"] = round(
+                _coerce_float(entry.get("total_input_cost_usd"))
+                + _coerce_float(delta.get("total_input_cost_usd")),
+                6,
+            )
+            base_local = entry.get("local_input_tokens")
+            delta_local = delta.get("local_input_tokens")
+            if (
+                base_local is not None
+                and not isinstance(base_local, bool)
+                and delta_local is not None
+                and not isinstance(delta_local, bool)
+            ):
+                entry["local_input_tokens"] = _coerce_int(base_local) + _coerce_int(delta_local)
+            else:
+                entry["local_input_tokens"] = None
+            base_ts = entry.get("last_activity_at")
+            delta_ts = delta.get("last_activity_at")
+            if delta_ts is not None and (base_ts is None or delta_ts > base_ts):
+                entry["last_activity_at"] = delta_ts
+        else:
+            fresh = _empty_session_entry()
+            fresh["requests"] = _coerce_int(delta.get("requests"))
+            fresh["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
+            fresh["compression_savings_usd"] = round(
+                _coerce_signed_float(delta.get("compression_savings_usd")), 6
+            )
+            fresh["total_input_tokens"] = _coerce_int(delta.get("total_input_tokens"))
+            fresh["total_input_cost_usd"] = round(
+                _coerce_float(delta.get("total_input_cost_usd")), 6
+            )
+            delta_local = delta.get("local_input_tokens")
+            fresh["local_input_tokens"] = (
+                None
+                if delta_local is None or isinstance(delta_local, bool)
+                else _coerce_int(delta_local)
+            )
+            fresh["last_activity_at"] = delta.get("last_activity_at")
+            merged[key] = fresh
+    if len(merged) > DEFAULT_MAX_SESSIONS:
+        kept = sorted(
+            merged.items(),
+            key=lambda item: item[1]["last_activity_at"] or "",
+            reverse=True,
+        )[:DEFAULT_MAX_SESSIONS]
+        merged = dict(kept)
+    return merged
+
+
 def _normalize_by_model(raw: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(raw, dict):
         return {}
@@ -1138,7 +1256,14 @@ class SavingsTracker:
         self._persistence_healthy = True
         self._persistence_error: str | None = None
         self._needs_schema_save = False
+        self._pending_session_deltas: dict[str, dict[str, Any]] = {}
+        self._last_disk_stat: tuple[int, int, int, int] | None = None
+        self._disk_sessions_cache: (
+            tuple[tuple[int, int, int, int], dict[str, dict[str, Any]]] | None
+        ) = None
         self._state = self._load_state()
+        if not self._stateless:
+            self._last_disk_stat = _stat_token(self._path)
         self._persistent_metrics = PersistentMetricsState(self._state.pop("lifetime_metrics", None))
         if self._needs_schema_save and not self._stateless:
             with self._lock:
@@ -1835,6 +1960,38 @@ class SavingsTracker:
         else:
             entry["local_input_tokens"] = None
         entry["last_activity_at"] = _to_utc_iso(timestamp_dt)
+        pending = self._pending_session_deltas.get(key)
+        iso_ts = entry["last_activity_at"]
+        if pending is None:
+            self._pending_session_deltas[key] = {
+                "requests": max(requests_delta, 0),
+                "tokens_saved": max(tokens_saved_delta, 0),
+                "compression_savings_usd": round(savings_usd_delta, 6),
+                "total_input_tokens": max(input_tokens_delta, 0),
+                "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
+                "local_input_tokens": local_input_tokens_delta,
+                "last_activity_at": iso_ts,
+            }
+        else:
+            pending["requests"] += max(requests_delta, 0)
+            pending["tokens_saved"] += max(tokens_saved_delta, 0)
+            pending["compression_savings_usd"] = round(
+                pending["compression_savings_usd"] + savings_usd_delta, 6
+            )
+            pending["total_input_tokens"] += max(input_tokens_delta, 0)
+            pending["total_input_cost_usd"] = round(
+                pending["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
+            )
+            if (
+                pending.get("local_input_tokens") is not None
+                and local_input_tokens_delta is not None
+            ):
+                pending["local_input_tokens"] += local_input_tokens_delta
+            else:
+                pending["local_input_tokens"] = None
+            prev_ts = pending.get("last_activity_at")
+            if prev_ts is None or iso_ts > prev_ts:
+                pending["last_activity_at"] = iso_ts
         if len(sessions) > DEFAULT_MAX_SESSIONS:
             # Evict the least recently active session (unstamped entries sort
             # oldest so they remain bounded by the cap).
@@ -1893,9 +2050,43 @@ class SavingsTracker:
             result[name] = view
         return result
 
+    def _effective_sessions_locked(self) -> dict[str, dict[str, Any]]:
+        """Return sessions merged with any newer snapshot written by another worker."""
+        raw_local = self._state.get("sessions")
+        local_sessions: dict[str, dict[str, Any]] = raw_local if isinstance(raw_local, dict) else {}
+        if self._stateless:
+            return local_sessions
+        current_stat = _stat_token(self._path)
+        if current_stat is None or current_stat == self._last_disk_stat:
+            return local_sessions
+        if self._disk_sessions_cache is not None and self._disk_sessions_cache[0] == current_stat:
+            disk_sessions = self._disk_sessions_cache[1]
+        else:
+            try:
+                with open(self._path, encoding="utf-8") as handle:
+                    disk_raw = json.load(handle)
+                if not isinstance(disk_raw, dict):
+                    return local_sessions
+                disk_sessions = _normalize_sessions(disk_raw.get("sessions"))
+            except (OSError, json.JSONDecodeError):
+                return local_sessions
+            self._disk_sessions_cache = (current_stat, disk_sessions)
+        candidates = [
+            parsed
+            for src in (disk_sessions, self._pending_session_deltas)
+            for item in src.values()
+            if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+        ]
+        reference_time = max(candidates) if candidates else _utc_now()
+        return _merge_session_deltas(
+            disk_sessions,
+            self._pending_session_deltas,
+            reference_time=reference_time,
+        )
+
     def _sessions_snapshot_locked(self) -> dict[str, dict[str, Any]]:
         """Per-session stats, same base fields as projects plus ``savings_percent_basis``."""
-        sessions = self._state.get("sessions", {})
+        sessions = self._effective_sessions_locked()
         ranked = sorted(
             sessions.items(),
             key=lambda item: item[1]["tokens_saved"],
@@ -1913,7 +2104,7 @@ class SavingsTracker:
         if key is None:
             return None
         with self._lock:
-            entry = self._state.get("sessions", {}).get(key)
+            entry = self._effective_sessions_locked().get(key)
             if not isinstance(entry, dict):
                 return None
             return _session_view(entry)
@@ -2491,62 +2682,84 @@ class SavingsTracker:
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            saved_at = _to_utc_iso(_utc_now())
-            lifetime_metrics = self._persistent_metrics.to_dict()
-            lifetime_metrics["persistence"]["last_saved_at"] = saved_at
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "lifetime": self._state["lifetime"],
-                "display_session": self._state["display_session"],
-                "history": self._state["history"],
-                "projects": self._state.get("projects", {}),
-                "sessions": self._state.get("sessions", {}),
-                "by_model": self._state.get("by_model", {}),
-                "lifetime_metrics": lifetime_metrics,
-            }
-            json_data = json.dumps(payload, separators=(",", ":"))
+            lock_path = self._path.with_name(f".{self._path.name}.lock")
+            with _exclusive_file_lock(lock_path):
+                sessions_to_write = self._state.get("sessions", {})
+                current_stat = _stat_token(self._path)
+                if current_stat is not None and current_stat != self._last_disk_stat:
+                    try:
+                        with open(self._path, encoding="utf-8") as handle:
+                            disk_raw = json.load(handle)
+                        if isinstance(disk_raw, dict):
+                            disk_sessions = _normalize_sessions(disk_raw.get("sessions"))
+                            delta_times = [
+                                parsed
+                                for item in self._pending_session_deltas.values()
+                                if (parsed := _parse_timestamp(item.get("last_activity_at")))
+                                is not None
+                            ]
+                            ref_time = max(delta_times) if delta_times else _utc_now()
+                            sessions_to_write = _merge_session_deltas(
+                                disk_sessions,
+                                self._pending_session_deltas,
+                                reference_time=ref_time,
+                            )
+                    except (OSError, json.JSONDecodeError):
+                        pass
 
-            fd, tmp_path = tempfile.mkstemp(
-                dir=self._path.parent,
-                prefix=".proxy_savings_",
-                suffix=".tmp",
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(json_data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                Path(tmp_path).replace(self._path)
-            except Exception:
+                saved_at = _to_utc_iso(_utc_now())
+                lifetime_metrics = self._persistent_metrics.to_dict()
+                lifetime_metrics["persistence"]["last_saved_at"] = saved_at
+                payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "lifetime": self._state["lifetime"],
+                    "display_session": self._state["display_session"],
+                    "history": self._state["history"],
+                    "projects": self._state.get("projects", {}),
+                    "sessions": sessions_to_write,
+                    "by_model": self._state.get("by_model", {}),
+                    "lifetime_metrics": lifetime_metrics,
+                }
+                json_data = json.dumps(payload, separators=(",", ":"))
+
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=self._path.parent,
+                    prefix=".proxy_savings_",
+                    suffix=".tmp",
+                )
                 try:
-                    Path(tmp_path).unlink()
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(json_data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    Path(tmp_path).replace(self._path)
+                except Exception:
+                    try:
+                        Path(tmp_path).unlink()
+                    except OSError:
+                        pass
+                    raise
+
+                # Persist the rename itself: the fsync above flushed the file's bytes, but the directory entry needs a directory fsync (POSIX).
+                try:
+                    dir_fd = os.open(self._path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
                 except OSError:
                     pass
-                raise
 
-            # Persist the rename itself — the fsync above flushed the file's
-            # bytes, but the directory entry the rename created isn't durable
-            # until the parent directory is fsynced too (POSIX). Best-effort —
-            # directory fsync is unsupported on Windows and some virtual
-            # filesystems; the file and atomic rename are already durable, so a
-            # failure here only forgoes the last-save crash guarantee, never
-            # correctness. (FP4b)
-            try:
-                dir_fd = os.open(self._path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
-
-            # Reset only after a durable write. A failed save leaves the counter
-            # untouched so the next record retries instead of waiting a full window.
-            self._persistent_metrics.set_last_saved_at(saved_at)
-            self._persistence_healthy = True
-            self._persistence_error = None
-            self._needs_schema_save = False
-            self._since_save = 0
+                # Reset only after a durable write. A failed save leaves the counter and pending deltas untouched so the next record retries.
+                self._state["sessions"] = sessions_to_write
+                self._pending_session_deltas.clear()
+                self._last_disk_stat = _stat_token(self._path)
+                self._disk_sessions_cache = None
+                self._persistent_metrics.set_last_saved_at(saved_at)
+                self._persistence_healthy = True
+                self._persistence_error = None
+                self._needs_schema_save = False
+                self._since_save = 0
         except OSError as e:
             logger.warning("Failed to save savings history to %s: %s", self._path, e)
             self._persistence_healthy = False
