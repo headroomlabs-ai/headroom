@@ -925,26 +925,58 @@ def live_init_cli() -> Any:
     return importlib.import_module("headroom.cli.init")
 
 
+def _init_route_settings_payload(
+    url: str, extra_env: dict[str, str] | None = None
+) -> dict[str, Any]:
+    return {
+        "env": {"ANTHROPIC_BASE_URL": url, **(extra_env or {})},
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "headroom init hook ensure --marker headroom-init-claude",
+                        }
+                    ]
+                }
+            ]
+        },
+    }
+
+
 def _init_route_settings_json(url: str) -> str:
-    return json.dumps(
-        {
-            "env": {"ANTHROPIC_BASE_URL": url},
-            "hooks": {
-                "PreToolUse": [
-                    {
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": (
-                                    "headroom init hook ensure --marker headroom-init-claude"
-                                ),
-                            }
-                        ]
-                    }
-                ]
-            },
-        }
-    )
+    return json.dumps(_init_route_settings_payload(url))
+
+
+def _make_stdin_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``sys.stdin.isatty()`` true inside ``CliRunner.invoke`` and direct calls."""
+    from types import SimpleNamespace
+
+    # CliRunner swaps sys.stdin for its own stream during invoke; direct calls use ours.
+    monkeypatch.setattr("click.testing._NamedTextIOWrapper.isatty", lambda self: True)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+
+def _seed_legacy_claude_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    payload: dict[str, Any],
+) -> Path:
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_USE_FOUNDRY", raising=False)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir(exist_ok=True)
+    settings = claude_dir / "settings.json"
+    settings.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
+    monkeypatch.setattr(live_init_cli, "_load_manifest_quietly", lambda profile: None)
+    return settings
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -957,15 +989,9 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
 ) -> None:
     from types import SimpleNamespace
 
-    home = str(tmp_path)
-    monkeypatch.setenv("HOME", home)
-    monkeypatch.setenv("USERPROFILE", home)
-    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    claude_dir = tmp_path / ".claude"
-    claude_dir.mkdir()
-    settings = claude_dir / "settings.json"
-    settings.write_text(_init_route_settings_json("http://127.0.0.1:9200"), encoding="utf-8")
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload("http://127.0.0.1:9200")
+    )
     # Pre-record global init on 9200, then the shared runtime moves to 9300 and
     # routing records exist without recording this file's 9200 URL.
     live_init_cli._record_claude_routing(
@@ -988,17 +1014,33 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
         lambda url, path: (offers.append(url), confirmed)[1],
     )
 
+    # First run is non-interactive: confirmation cannot happen, hooks are stripped,
+    # and the exact deferred URL must be persisted as a pending record.
     result = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
 
     assert result.exit_code == 0, result.output
-    assert offers == ["http://127.0.0.1:9200"]
+    assert offers == []
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert "hooks" not in payload
+    assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"}
+    assert "interactive terminal to confirm removal" in result.output
+
+    # Retry interactively: pending evidence must let unwrap offer the URL even
+    # though the init hooks are already gone.
+    offers.clear()
+    _make_stdin_interactive(monkeypatch)
+    retry = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
+
+    assert retry.exit_code == 0, retry.output
+    assert offers == ["http://127.0.0.1:9200"]
+    payload = json.loads(settings.read_text(encoding="utf-8"))
     if confirmed:
         assert "env" not in payload
+        records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
+        assert records is not None and records.get(str(settings)) is None
     else:
         assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"}
-        assert "interactive terminal to confirm removal" in result.output
+        assert "interactive terminal to confirm removal" in retry.output
 
 
 def test_unwrap_claude_never_offers_gateway_url_for_confirmation(
@@ -1007,17 +1049,11 @@ def test_unwrap_claude_never_offers_gateway_url_for_confirmation(
     monkeypatch: pytest.MonkeyPatch,
     live_init_cli: Any,
 ) -> None:
-    home = str(tmp_path)
-    monkeypatch.setenv("HOME", home)
-    monkeypatch.setenv("USERPROFILE", home)
-    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    claude_dir = tmp_path / ".claude"
-    claude_dir.mkdir()
-    settings = claude_dir / "settings.json"
-    settings.write_text(_init_route_settings_json("http://127.0.0.1:11434/v1"), encoding="utf-8")
+    url = "http://127.0.0.1:11434/v1"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(url)
+    )
     live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, None)
-    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
     offers: list[str] = []
     monkeypatch.setattr(
         live_init_cli,
@@ -1032,7 +1068,7 @@ def test_unwrap_claude_never_offers_gateway_url_for_confirmation(
     assert "interactive terminal to confirm removal" not in result.output
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert "hooks" not in payload
-    assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:11434/v1"}
+    assert payload["env"] == {"ANTHROPIC_BASE_URL": url}
 
 
 def test_remove_claude_managed_hooks_guards_explicit_project_path_writes(
@@ -1049,3 +1085,159 @@ def test_remove_claude_managed_hooks_guards_explicit_project_path_writes(
 
     assert wrap_cli._remove_claude_managed_hooks(link) is False
     assert json.loads(outside.read_text(encoding="utf-8")) == {"env": {"KEEP": "1"}}
+
+
+@pytest.mark.parametrize(
+    ("url", "recorded"),
+    [
+        # Bare loopback gateway with init hooks from `init --no-routing`.
+        ("http://127.0.0.1:11434", None),
+        # URL replaced since a legacy route was deferred.
+        ("http://127.0.0.1:11434", "deferred"),
+    ],
+)
+def test_unwrap_claude_never_offers_no_routing_or_replaced_gateway(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    url: str,
+    recorded: str | None,
+) -> None:
+    if recorded == "deferred":
+        recorded = f"{live_init_cli._LEGACY_ROUTING_PENDING}http://127.0.0.1:9200"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(url)
+    )
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, recorded)
+    offers: list[str] = []
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (offers.append(u), True)[1],
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert offers == []
+    assert "interactive terminal to confirm removal" not in result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("url_changed_concurrently", [False, True])
+def test_unwrap_claude_legacy_confirmation_preserves_concurrent_edits(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    confirmed: bool,
+    url_changed_concurrently: bool,
+) -> None:
+    offered_url = "http://127.0.0.1:9200"
+    replacement_url = "http://127.0.0.1:11434"
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        _init_route_settings_payload(offered_url, {"KEEP": "1"}),
+    )
+    # Routing records exist, but not for this file (legacy pre-record install).
+    live_init_cli._record_claude_routing(
+        live_init_cli._GLOBAL_PROFILE,
+        tmp_path / "other" / "settings.json",
+        "http://127.0.0.1:9300",
+    )
+
+    def confirm_and_edit_concurrently(url: str, path: Path) -> bool:
+        on_disk = json.loads(path.read_text(encoding="utf-8"))
+        on_disk["permissions"] = {"allow": ["Bash(ls)"]}
+        on_disk["env"]["CONCURRENT"] = "added"
+        if url_changed_concurrently:
+            on_disk["env"]["ANTHROPIC_BASE_URL"] = replacement_url
+        path.write_text(json.dumps(on_disk), encoding="utf-8")
+        return confirmed
+
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(
+        live_init_cli, "_legacy_routing_removal_confirmed", confirm_and_edit_concurrently
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    assert saved["permissions"] == {"allow": ["Bash(ls)"]}
+    assert saved["env"]["CONCURRENT"] == "added"
+    assert saved["env"]["KEEP"] == "1"
+    if url_changed_concurrently:
+        assert saved["env"]["ANTHROPIC_BASE_URL"] == replacement_url
+    elif confirmed:
+        assert "ANTHROPIC_BASE_URL" not in saved["env"]
+    else:
+        assert saved["env"]["ANTHROPIC_BASE_URL"] == offered_url
+
+
+@pytest.mark.parametrize(
+    ("tool_search", "owned", "expect_kept"),
+    [("true", None, True), ("false", "false", False)],
+)
+def test_unwrap_claude_legacy_confirmation_preserves_unrecorded_tool_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    tool_search: str,
+    owned: str | None,
+    expect_kept: bool,
+) -> None:
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        _init_route_settings_payload("http://127.0.0.1:9200", {"ENABLE_TOOL_SEARCH": tool_search}),
+    )
+    if owned is not None:
+        live_init_cli._write_claude_init_owned_env(settings, {"ENABLE_TOOL_SEARCH": owned})
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(live_init_cli, "_legacy_routing_removal_confirmed", lambda url, path: True)
+
+    assert wrap_cli._remove_claude_managed_hooks(settings) is True
+    saved_env = json.loads(settings.read_text(encoding="utf-8")).get("env", {})
+    assert "ANTHROPIC_BASE_URL" not in saved_env
+    if expect_kept:
+        assert saved_env["ENABLE_TOOL_SEARCH"] == tool_search
+    else:
+        assert "ENABLE_TOOL_SEARCH" not in saved_env
+
+
+def test_unwrap_claude_reset_tool_search_clears_legacy_foundry_false(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    # Older Foundry init wrote ENABLE_TOOL_SEARCH=false without an ownership
+    # record. In a shell without CLAUDE_CODE_USE_FOUNDRY, default unwrap must not
+    # guess ownership; --reset-tool-search explicitly clears it.
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        {"env": {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}},
+    )
+
+    first = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+    assert first.exit_code == 0, first.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {
+        "ENABLE_TOOL_SEARCH": "false",
+        "KEEP": "1",
+    }
+    assert "--reset-tool-search" in first.output
+
+    explicit = runner.invoke(
+        main,
+        ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--reset-tool-search"],
+    )
+    assert explicit.exit_code == 0, explicit.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {"KEEP": "1"}
