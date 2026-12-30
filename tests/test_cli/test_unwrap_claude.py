@@ -950,10 +950,9 @@ def _init_route_settings_json(url: str) -> str:
 
 
 def _make_stdin_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``sys.stdin.isatty()`` true inside ``CliRunner.invoke`` and direct calls."""
+    """Make ``sys.stdin.isatty()`` true inside and outside ``CliRunner.invoke``."""
     from types import SimpleNamespace
 
-    # CliRunner swaps sys.stdin for its own stream during invoke; direct calls use ours.
     monkeypatch.setattr("click.testing._NamedTextIOWrapper.isatty", lambda self: True)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
 
@@ -992,8 +991,7 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
     settings = _seed_legacy_claude_profile(
         tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload("http://127.0.0.1:9200")
     )
-    # Pre-record global init on 9200, then the shared runtime moves to 9300 and
-    # routing records exist without recording this file's 9200 URL.
+    # Records exist (for another file), but not for this legacy 9200 install.
     live_init_cli._record_claude_routing(
         live_init_cli._GLOBAL_PROFILE,
         tmp_path / "other" / "settings.json",
@@ -1014,8 +1012,7 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
         lambda url, path: (offers.append(url), confirmed)[1],
     )
 
-    # First run is non-interactive: confirmation cannot happen, hooks are stripped,
-    # and the exact deferred URL must be persisted as a pending record.
+    # Non-interactive first run: keeps URL, writes pending record.
     result = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
 
     assert result.exit_code == 0, result.output
@@ -1025,8 +1022,7 @@ def test_unwrap_claude_legacy_9200_after_shared_manifest_moved(
     assert payload["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"}
     assert "interactive terminal to confirm removal" in result.output
 
-    # Retry interactively: pending evidence must let unwrap offer the URL even
-    # though the init hooks are already gone.
+    # Interactive retry offers the pending URL even with hooks already gone.
     offers.clear()
     _make_stdin_interactive(monkeypatch)
     retry = runner.invoke(main, ["unwrap", "claude", "--port", "9200", "--keep-mcp"])
@@ -1374,3 +1370,74 @@ def test_unwrap_claude_reset_tool_search_follows_user_settings_symlink(
 
     assert result.exit_code == 0, result.output
     assert json.loads((target / "settings.json").read_text(encoding="utf-8")) == {}
+
+
+def test_unwrap_claude_alias_routed_init_then_no_routing_preserves_gateway(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    gateway = "http://127.0.0.1:8787"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(gateway)
+    )
+    alias_path = tmp_path / ".claude" / ".." / ".claude" / "settings.json"
+    # Reverse order: routed init via alias, then --no-routing on direct path.
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, alias_path, gateway)
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, None)
+
+    records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
+    assert records == {str(settings): None}
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == gateway
+
+
+def test_unwrap_claude_preserves_preexisting_conflicting_alias_records(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    url = "http://127.0.0.1:8787"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(url)
+    )
+    alias_path = tmp_path / ".claude" / ".." / ".claude" / "settings.json"
+    # Conflicting records from before alias consolidation.
+    records_file = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    records_file.parent.mkdir(parents=True, exist_ok=True)
+    records_file.write_text(
+        json.dumps({str(settings): None, str(alias_path): url}), encoding="utf-8"
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+
+
+@pytest.mark.parametrize("hookless_port,remove_url", [(9200, True), (8787, False)])
+def test_unwrap_claude_hookless_fallback_uses_selected_port_only(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    hookless_port: int,
+    remove_url: bool,
+) -> None:
+    url = f"http://127.0.0.1:{hookless_port}"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, {"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}}
+    )
+    # No routing records and no manifest: hookless compatibility fallback.
+    result = runner.invoke(
+        main, ["unwrap", "claude", "--port", "9200", "--keep-mcp", "--no-stop-proxy"]
+    )
+
+    assert result.exit_code == 0, result.output
+    saved_env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert saved_env.get("ANTHROPIC_BASE_URL") == (None if remove_url else url)

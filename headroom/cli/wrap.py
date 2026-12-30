@@ -1773,11 +1773,7 @@ def _payload_has_claude_init_hook(payload: Mapping[str, Any]) -> bool:
 def _claude_route_record_items(
     settings_path: Path, records: Mapping[str, str | None]
 ) -> list[tuple[str, str | None]]:
-    """``(key, value)`` entries in *records* naming *settings_path* (alias-safe).
-
-    Init records the path it was given; ``CLAUDE_CONFIG_DIR`` can name the
-    default settings through another spelling or a symlink.
-    """
+    """``(key, value)`` entries naming *settings_path* (alias-safe)."""
     target = os.path.realpath(settings_path)
     return [(key, value) for key, value in records.items() if os.path.realpath(key) == target]
 
@@ -1809,7 +1805,11 @@ def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: i
     from headroom.install.state import list_manifests
 
     records = _claude_routing_records(_GLOBAL_PROFILE)
-    if any(url == base_url for _, url in _claude_route_record_items(settings_path, records or {})):
+    items = _claude_route_record_items(settings_path, records or {})
+    if any(url is None for _, url in items) and any(url is not None for _, url in items):
+        # Pre-consolidation records disagree about this file: keep the route.
+        return False
+    if any(url == base_url for _, url in items):
         return True
     for manifest in list_manifests():
         tool_env = manifest.tool_envs.get("claude")
@@ -1835,13 +1835,7 @@ def _recorded_claude_tool_search_owned(settings_path: Path, env: Mapping[str, An
 
 
 def _owns_claude_tool_search_value(settings_path: Path, env: Mapping[str, Any]) -> bool:
-    """Whether init inserted ``ENABLE_TOOL_SEARCH`` for an already-owned route.
-
-    Only used on the non-legacy owned-route path: profiles set up before
-    ``owned_env`` recording leave no state record, so for those also accept the
-    exact default value. Legacy confirmation and unowned routes only trust
-    ``_recorded_claude_tool_search_owned`` (or ``--reset-tool-search``).
-    """
+    """Fallback for non-legacy owned routes that predate ``owned_env`` records."""
     if _recorded_claude_tool_search_owned(settings_path, env):
         return True
     current = env.get(_TOOL_SEARCH_ENV)
@@ -1856,15 +1850,7 @@ def _owns_claude_tool_search_value(settings_path: Path, env: Mapping[str, Any]) 
 
 
 def _confirm_legacy_claude_route(url: str, path: Path, payload: Mapping[str, Any]) -> bool | None:
-    """Confirm removal of a pre-record Headroom loopback route, if eligible.
-
-    Older ``init claude`` wrote a bare ``http://127.0.0.1:<port>`` URL before
-    per-file routing records existed. Returns ``None`` when *url* is not such
-    a candidate (e.g. a gateway URL, a file with an explicit no-routing or
-    different-URL record, or a file without init hooks or pending evidence);
-    otherwise returns whether the user confirmed removal (``False`` when
-    non-interactive or declined).
-    """
+    """Confirm removal of a pre-record loopback route; ``None`` if not eligible."""
     from headroom.cli.init import (
         _GLOBAL_PROFILE,
         _LEGACY_ROUTING_PENDING,
@@ -1882,8 +1868,7 @@ def _confirm_legacy_claude_route(url: str, path: Path, payload: Mapping[str, Any
     if records is not None:
         items = _claude_route_record_items(path, records)
         if items:
-            # Eligible only if deferred for this exact URL earlier; an explicit
-            # None (--no-routing) or a different recorded URL disowns it here.
+            # Only re-offer the exact URL deferred earlier.
             pending_match = any(
                 bool(
                     recorded
@@ -1943,10 +1928,9 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     env_map = env if isinstance(env, dict) else {}
     current_url = env_map.get("ANTHROPIC_BASE_URL")
     # Ownership must not be checked against a port guessed from the current URL
-    # itself: without routing records that would let any loopback gateway prove
-    # its own ownership. Only consult the default and saved init manifest ports.
+    # itself: only consult the selected/saved proxy port and the init manifest.
     owns_route = isinstance(current_url, str) and _headroom_owns_claude_user_route(
-        path, current_url, _DEFAULT_PROXY_PORT
+        path, current_url, port
     )
     remove_url = owns_route
     legacy_offer: bool | None = None
@@ -1954,8 +1938,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
         offered_url = current_url
         legacy_offer = _confirm_legacy_claude_route(current_url, path, payload)
         if legacy_offer is False:
-            # Keep evidence of the exact deferred URL so an interactive rerun
-            # offers it even after the init hooks are stripped below.
+            # Persist deferred URL so an interactive rerun can offer it.
             from headroom.cli.init import _LEGACY_ROUTING_PENDING, _record_claude_routing
 
             try:
@@ -1967,9 +1950,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
                     f"  Could not record the deferred Claude route for {path}: {exc}", err=True
                 )
         if legacy_offer is not None:
-            # Prompting may have blocked while another process edited settings:
-            # reload and apply changes to that fresh copy, removing the URL only
-            # if it is still the one just offered.
+            # Reload after prompting so concurrent edits survive.
             fresh = _read_settings_dict(path)
             if fresh is None:
                 return False
@@ -1978,8 +1959,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
             current_url = env_map.get("ANTHROPIC_BASE_URL")
             remove_url = legacy_offer is True and current_url == offered_url
 
-    # A confirmed legacy URL prompt asks about the URL only; there (and when the
-    # route is kept) ENABLE_TOOL_SEARCH is removed only by explicit ownership record.
+    # URL confirmation removes only the URL; tool search needs its own record.
     remove_tool_search = (
         _owns_claude_tool_search_value(path, env_map)
         if remove_url and legacy_offer is None
@@ -2016,8 +1996,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
     _write_claude_init_owned_env(path, {})
     if remove_url:
-        # Only records of the route just removed (including its pending record):
-        # reverting a provider install later in unwrap can restore init's own URL.
+        # Retire only records of the route just removed.
         from headroom.cli.init import _LEGACY_ROUTING_PENDING, _claude_routing_records
 
         records = _claude_routing_records(_GLOBAL_PROFILE) or {}
@@ -2029,11 +2008,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
 
 
 def _reset_unrecorded_claude_tool_search() -> None:
-    """Explicitly clear ``ENABLE_TOOL_SEARCH`` from user settings after rollback.
-
-    Run after provider rollback so reverting an install does not restore the
-    saved ``ENABLE_TOOL_SEARCH`` value over the user's reset.
-    """
+    """Clear ``ENABLE_TOOL_SEARCH`` in user settings after provider rollback."""
     path = claude_user_settings_path()
     payload = _read_settings_dict(path)
     if payload is None:

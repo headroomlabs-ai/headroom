@@ -411,6 +411,9 @@ def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
 
 def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
     records = _claude_routing_records(profile) or {}
+    target = os.path.realpath(settings_path)
+    # Drop alias keys for this file so only the latest decision is recorded.
+    records = {key: value for key, value in records.items() if os.path.realpath(key) != target}
     records[str(settings_path)] = base_url
     path = _claude_routing_records_path(profile)
     path.parent.mkdir(parents=True, exist_ok=True)
