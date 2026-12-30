@@ -3086,3 +3086,107 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     assert reloaded_d is not None
     assert reloaded_d["requests"] == 52
     assert reloaded_d["tokens_saved"] == 520
+
+
+def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    path = tmp_path / "reconnect_merge_base.json"
+    sid = "sess-bridge"
+    worker_a = SavingsTracker(path=str(path), save_flush_every=25)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id=sid,
+            timestamp=t0,
+        )
+
+    worker_b = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_c = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_d = SavingsTracker(path=str(path), save_flush_every=25)
+
+    clock[0] = t0 + timedelta(hours=20)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id=sid,
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=21)
+    worker_d.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id=sid,
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=40)
+    worker_c.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id=sid,
+        timestamp=clock[0],
+    )
+
+    clock[0] = t0 + timedelta(hours=46)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    worker_d.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    assert sid in worker_b._pending_expired_deltas
+    assert sid in worker_d._pending_expired_deltas
+
+    worker_c.flush()
+    persisted_after_c = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted_after_c["sessions"][sid]["requests"] == 1
+    assert persisted_after_c["session_merge_base"][sid]["requests"] == 25
+
+    live_b = worker_b.session_response(sid)
+    assert live_b is not None
+    assert live_b["requests"] == 27
+    assert live_b["tokens_saved"] == 270
+
+    worker_b.flush()
+    persisted_after_b = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted_after_b["sessions"][sid]["requests"] == 27
+    assert persisted_after_b["sessions"][sid]["tokens_saved"] == 270
+    assert sid not in persisted_after_b.get("session_merge_base", {})
+
+    reloaded_b = SavingsTracker(path=str(path)).session_response(sid)
+    assert reloaded_b is not None
+    assert reloaded_b["requests"] == 27
+    assert reloaded_b["tokens_saved"] == 270
+
+    # A second sibling flushing its bridged delta afterwards must not double-count the folded base.
+    worker_d.flush()
+    persisted_after_d = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted_after_d["sessions"][sid]["requests"] == 28
+    assert persisted_after_d["sessions"][sid]["tokens_saved"] == 280
+    assert sid not in persisted_after_d.get("session_merge_base", {})
+
+    reloaded_d = SavingsTracker(path=str(path)).session_response(sid)
+    assert reloaded_d is not None
+    assert reloaded_d["requests"] == 28
+    assert reloaded_d["tokens_saved"] == 280

@@ -1227,14 +1227,30 @@ def _apply_expired_deltas_to_merge_state(
             if active_last is None:
                 continue
             active_last_dt = _parse_timestamp(active_last)
-            active_first_dt = _parse_timestamp(active.get("first_activity_at")) or active_last_dt
+            raw_active_first_dt = _parse_timestamp(active.get("first_activity_at"))
+            active_first_dt = raw_active_first_dt or active_last_dt
             if (
                 active_first_dt is not None
                 and active_last_dt is not None
                 and not (active_first_dt - exp_last_dt > window)
                 and not (exp_first_dt - active_last_dt > window)
             ):
-                merged_sessions[key] = _combine_session_entries(active, entry)
+                combined = _combine_session_entries(active, entry)
+                existing_mb = seed_merge_base.get(key)
+                if (
+                    isinstance(existing_mb, Mapping)
+                    and raw_active_first_dt is not None
+                    and _coerce_int(existing_mb.get("requests")) > 0
+                ):
+                    mb_last_dt = _parse_timestamp(existing_mb.get("last_activity_at"))
+                    if (
+                        mb_last_dt is not None
+                        and raw_active_first_dt - mb_last_dt > window
+                        and (exp_first_dt <= mb_last_dt or exp_first_dt - mb_last_dt <= window)
+                    ):
+                        combined = _combine_session_entries(existing_mb, combined)
+                        seed_merge_base.pop(key, None)
+                merged_sessions[key] = combined
                 continue
         existing_mb = seed_merge_base.get(key)
         if existing_mb is None:
@@ -2736,9 +2752,15 @@ class SavingsTracker:
                         merge_cutoff_iso = _to_utc_iso(
                             reference_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
                         )
+                        live_merge_base = _collect_expired_merge_base(
+                            disk_merge_base,
+                            disk_sessions,
+                            idle_cutoff_iso=idle_cutoff_iso,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                        )
                         _apply_expired_deltas_to_merge_state(
                             merged,
-                            {},
+                            live_merge_base,
                             self._pending_expired_deltas,
                             idle_cutoff_iso=idle_cutoff_iso,
                             merge_cutoff_iso=merge_cutoff_iso,
