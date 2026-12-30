@@ -1205,3 +1205,314 @@ def test_anthropic_session_local_input_includes_unchanged_system_and_tools(tmp_p
         assert row is not None
         assert row["savings_percent"] == pytest.approx(20.0)
         assert row["savings_percent_basis"] == "local"
+
+    # Image/document blocks have provider-specific token costs; fall back to estimated.
+    media_body = {
+        "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}]}]
+    }
+    assert _complete_anthropic_local_input_tokens(_StubTokenizer(), 600, media_body) is None
+
+
+def test_openai_chat_session_local_input_skips_recount_and_offloads_tools():
+    from headroom.proxy.handlers.openai import (
+        _complete_openai_chat_local_input_tokens,
+        _openai_chat_has_non_text_media,
+    )
+
+    calls: list[tuple[str, object]] = []
+
+    class _CountingTokenizer:
+        def count_messages(self, messages):
+            calls.append(("messages", messages))
+            return 500
+
+        def count_text(self, text: str) -> int:
+            calls.append(("text", text))
+            return 300 if "lookup" in text else 0
+
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    }
+    assert _complete_openai_chat_local_input_tokens(_CountingTokenizer(), 600, body) == 900
+    assert [kind for kind, _ in calls] == ["text"]
+
+    calls.clear()
+    assert (
+        _complete_openai_chat_local_input_tokens(
+            _CountingTokenizer(), 600, body, recount_messages=True
+        )
+        == 800
+    )
+    assert [kind for kind, _ in calls] == ["messages", "text"]
+
+    media_msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
+    assert _openai_chat_has_non_text_media(media_msgs) is True
+    assert (
+        _complete_openai_chat_local_input_tokens(
+            _CountingTokenizer(), 600, {"messages": media_msgs}
+        )
+        is None
+    )
+
+
+def test_openai_chat_event_loop_skips_sync_recount_and_untagged_tool_count(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "chat.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = False
+
+    event_loop_thread = threading.get_ident()
+    count_calls: list[tuple[str, int]] = []
+
+    class _ThreadCheckingTokenizer:
+        def count_messages(self, _messages):
+            count_calls.append(("messages", threading.get_ident()))
+            return 100
+
+        def count_text(self, text: str) -> int:
+            count_calls.append(("text", threading.get_ident()))
+            return 40 if "lookup" in text else 0
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"r1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":140,"completion_tokens":5}}',
+        json=lambda: {
+            "id": "r1",
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 140, "completion_tokens": 5},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy,
+            "_count_tokens_offloaded",
+            AsyncMock(return_value=(_ThreadCheckingTokenizer(), 100)),
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        payload = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }
+        # Untagged request skips session-only tool schema counting entirely.
+        resp_untagged = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={"authorization": "Bearer sk-test"},
+        )
+        assert resp_untagged.status_code == 200
+        assert not any(kind == "text" for kind, _ in count_calls)
+
+        # Tagged request runs tool counting off the event loop and never calls count_messages inline.
+        count_calls.clear()
+        resp_tagged = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "chat-offload-sess",
+            },
+        )
+        assert resp_tagged.status_code == 200
+        text_threads = [tid for kind, tid in count_calls if kind == "text"]
+        assert text_threads, "expected tool schema count for tagged session"
+        assert all(tid != event_loop_thread for tid in text_threads)
+        msg_threads = [tid for kind, tid in count_calls if kind == "messages"]
+        assert all(tid != event_loop_thread for tid in msg_threads)
+        row = proxy.metrics.savings_tracker.session_response("chat-offload-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "local"
+
+
+def test_gemini_session_local_input_includes_function_responses_and_rejects_binary_or_cached():
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _StubTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            if "functionResponse" in text:
+                return 500
+            if "functionDeclarations" in text:
+                return 200
+            return 0
+
+    body = {
+        "systemInstruction": {"parts": [{"text": "SYS"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "post-comp text"}]},
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "read", "response": {"out": "big"}}}],
+            },
+        ],
+        "tools": [{"functionDeclarations": [{"name": "read"}]}],
+    }
+    expected_text = len("SYS") + len("post-comp text")
+    assert _complete_gemini_local_input_tokens(_StubTokenizer(), body) == expected_text + 500 + 200
+    assert (
+        _complete_gemini_local_input_tokens(
+            _StubTokenizer(), {**body, "cachedContent": "cachedContents/123"}
+        )
+        is None
+    )
+    binary_body = {
+        "contents": [
+            {"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}
+        ]
+    }
+    assert _complete_gemini_local_input_tokens(_StubTokenizer(), binary_body) is None
+
+
+def test_openai_responses_buffered_sets_session_local_input_when_complete(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "responses.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_1","output":[],"usage":{"input_tokens":800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_1",
+            "output": [],
+            "usage": {"input_tokens": 800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    {**b, "input": "short"},
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o", "input": "long text", "stream": False},
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-local-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-local-sess")
+        assert row is not None
+        assert row["total_input_tokens"] == 800
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"
+
+        # Incremental requests with previous_response_id stay on the estimated basis.
+        resp_inc = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-4o",
+                "input": "next",
+                "previous_response_id": "resp_1",
+                "stream": False,
+            },
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-inc-sess",
+            },
+        )
+        assert resp_inc.status_code == 200
+        inc_row = proxy.metrics.savings_tracker.session_response("resp-inc-sess")
+        assert inc_row is not None
+        assert inc_row["savings_percent_basis"] == "estimated"
+
+
+def test_anthropic_bedrock_stream_forwards_session_local_input_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "bedrock.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+
+    from types import SimpleNamespace
+
+    class _FakeBedrockBackend:
+        name = "bedrock"
+
+        async def stream_message(self, _body, _headers):
+            yield SimpleNamespace(
+                event_type="message_start",
+                data={
+                    "message": {
+                        "usage": {
+                            "input_tokens": 800,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                        }
+                    }
+                },
+                raw_sse=None,
+            )
+            yield SimpleNamespace(
+                event_type="message_delta",
+                data={"usage": {"output_tokens": 10}},
+                raw_sse=None,
+            )
+            yield SimpleNamespace(event_type="message_stop", data={}, raw_sse=None)
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+
+        async def _run():
+            resp = await proxy._stream_response_bedrock(
+                body={"messages": [{"role": "user", "content": "hi"}]},
+                headers={},
+                provider="anthropic",
+                model="claude-sonnet-4-5",
+                request_id="req-bedrock",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                transforms_applied=[],
+                tags={SESSION_TAG: "bedrock-sess"},
+                optimization_latency=1.0,
+                backend=_FakeBedrockBackend(),
+                session_local_input_tokens=600,
+            )
+            async for _chunk in resp.body_iterator:
+                pass
+
+        asyncio.run(_run())
+        row = proxy.metrics.savings_tracker.session_response("bedrock-sess")
+        assert row is not None
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"

@@ -2483,6 +2483,7 @@ class StreamingMixin:
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2749,6 +2750,7 @@ class StreamingMixin:
                     request_id=request_id,
                     original_tokens=original_tokens,
                     optimized_tokens=optimized_tokens,
+                    session_local_input_tokens=session_local_input_tokens,
                     provider_input_tokens=(
                         billed_input_for_provider(
                             "anthropic",
@@ -2812,6 +2814,7 @@ class StreamingMixin:
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -3016,6 +3019,7 @@ class StreamingMixin:
                     request_id=request_id,
                     original_tokens=original_tokens,
                     optimized_tokens=optimized_tokens,
+                    session_local_input_tokens=session_local_input_tokens,
                     # OpenAI-shape usage from the backend: the headline figure
                     # already includes cached tokens (cache_write above is
                     # subtracted from it, not added).

@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from headroom.ccr_files import bind_http_file_session
 from headroom.proxy.session_affinity import session_affinity_headers
+from headroom.proxy.session_policy import get_current_session, session_from_tags
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
 from headroom.proxy.tool_schema_savings_policy import (
     TURN_HOOK_SYSTEM_SAVED_TAG,
@@ -574,14 +575,37 @@ def _count_system_tokens(tokenizer: Any, system_val: object) -> int:
     return int(tokenizer.count_text(json.dumps(system_val, default=str)))
 
 
+def _anthropic_has_non_text_media(body: Mapping[str, Any]) -> bool:
+    """Return True when an Anthropic body carries image or document blocks."""
+    for container in (body.get("system"),):
+        if isinstance(container, list):
+            for block in container:
+                if isinstance(block, dict) and block.get("type") in ("image", "document"):
+                    return True
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image", "document"):
+                    return True
+    return False
+
+
 def _complete_anthropic_local_input_tokens(
     tokenizer: Any,
     msg_tokens_after: int,
     body: Mapping[str, Any],
     *,
     deferred_billed_eagerly: bool = False,
-) -> int:
+) -> int | None:
     """Sum forwarded messages, system prompt, and non-deferred tool schemas locally."""
+    if _anthropic_has_non_text_media(body):
+        return None
     system_tokens = _count_system_tokens(tokenizer, body.get("system"))
     raw_tools = body.get("tools")
     tools_for_billing = (
@@ -4583,7 +4607,7 @@ class AnthropicHandlerMixin:
                     request_id,
                 )
 
-            if _msg_tokens_after is not None:
+            if _msg_tokens_after is not None and (session_from_tags(tags) or get_current_session()):
                 try:
                     _final_msg_tokens = (
                         await asyncio.to_thread(tokenizer.count_messages, body["messages"])
@@ -4697,6 +4721,7 @@ class AnthropicHandlerMixin:
                             backend=request_backend,
                             conversation_key=_conversation_key,
                             conversation_tokens_saved=_conversation_saved,
+                            session_local_input_tokens=_session_local_input_tokens,
                         )
                     else:
                         async with stage_timer.measure("upstream_connect"):
@@ -5178,6 +5203,19 @@ class AnthropicHandlerMixin:
                     optimized_tokens = original_tokens
                     tokens_saved = 0
                     _conversation_saved = None
+                    if session_from_tags(tags) or get_current_session():
+                        try:
+                            _session_local_input_tokens = await asyncio.to_thread(
+                                _complete_anthropic_local_input_tokens,
+                                tokenizer,
+                                original_tokens,
+                                wire_body,
+                                deferred_billed_eagerly=_deferred_billed_eagerly,
+                            )
+                        except Exception:
+                            _session_local_input_tokens = None
+                    else:
+                        _session_local_input_tokens = None
                     transforms_applied = []
                     # The restored client body discards the memory append too;
                     # snapshot tracking must not try to strip an edit that was
@@ -6243,7 +6281,9 @@ class AnthropicHandlerMixin:
                                 status_code=response.status_code,
                                 original_tokens=original_tokens,
                                 optimized_tokens=optimized_tokens,
-                                session_local_input_tokens=_session_local_input_tokens,
+                                session_local_input_tokens=(
+                                    None if continuation_rounds > 0 else _session_local_input_tokens
+                                ),
                                 provider_input_tokens=(
                                     uncached_input_tokens + cr_tokens + cw_tokens
                                 ),
