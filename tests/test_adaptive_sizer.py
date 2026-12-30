@@ -209,6 +209,11 @@ class TestBiasAndCaps:
         k_biased = compute_optimal_k(items, bias=0.5)
         assert k_biased <= k_normal
 
+    def test_max_k_wins_over_a_larger_min_k(self):
+        numbered = [f"job {i} finished" for i in range(500)]
+        for items in (numbered[:8], ["done"] * 100, numbered):
+            assert compute_optimal_k(items, bias=0.7, min_k=5, max_k=4) == 4
+
     def test_max_k_cap_respected(self):
         """Even with high diversity, max_k cap is honored."""
         items = _make_unique_items(20)
