@@ -246,11 +246,12 @@ class _ArrayRef(NamedTuple):
 
 def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
     """Strings inside ``text`` (parsed as JSON) long enough to be offloaded."""
-    if len(text) <= MAX_JSON_CHARS:  # read ``{...} {...}`` as SmartCrusher does
-        text = normalize_concatenated_json(text) or text
-    if text.lstrip()[:1] not in ("[", "{") or len(text) > MAX_JSON_CHARS:
+    if len(text) > MAX_JSON_CHARS:
         return
     try:
+        text = normalize_concatenated_json(text) or text  # ``{...} {...}``, as SmartCrusher
+        if text.lstrip()[:1] not in ("[", "{"):
+            return
         stack = [json.loads(text)]
     except (ValueError, RecursionError):
         return

@@ -736,3 +736,9 @@ def test_history_finds_a_blob_in_space_separated_json_objects() -> None:
     index = HistoryIndex([{"role": "user", "content": text}])
 
     assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+
+
+def test_json_nested_past_the_recursion_limit_reads_as_no_strings() -> None:
+    deep = '{"a":' * 100_000 + "1" + "}" * 100_000
+
+    assert HistoryIndex([deep, deep + " " + deep]).get("0" * 12) is None
