@@ -438,7 +438,11 @@ export class HeadroomClient implements HeadroomClientInterface {
     return deepCamelCase<CCRStats>(await resp.json());
   }
 
-  /** Handle an LLM tool call for headroom_retrieve. */
+  /**
+   * Handle an LLM tool call for headroom_retrieve.
+   * `toolResult` has the provider's own shape: an OpenAI tool message or an
+   * Anthropic tool_result block.
+   */
   async handleToolCall(request: {
     toolCall: any;
     provider?: "anthropic" | "openai";
@@ -447,7 +451,10 @@ export class HeadroomClient implements HeadroomClientInterface {
       method: "POST",
       body: JSON.stringify(deepSnakeCase(request)),
     });
-    return deepCamelCase(await resp.json());
+    const data = (await resp.json()) as any;
+    // The proxy formats tool_result for the provider, which only accepts its own
+    // snake_case keys (tool_call_id / tool_use_id), so it is passed on unconverted.
+    return { ...deepCamelCase(data), toolResult: data.tool_result };
   }
 
   // ============================================================
