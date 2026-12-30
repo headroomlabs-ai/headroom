@@ -1578,6 +1578,9 @@ def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
 
 def parse_sse_events_from_byte_buffer(
     buf: bytearray,
+    scan_state: dict[str, Any] | None = None,
+    *,
+    max_event_size: int | None = None,
 ) -> list[tuple[str | None, str]]:
     """Drain complete ``event:`` + ``data:`` events from a bytes buffer.
 
@@ -1592,7 +1595,9 @@ def parse_sse_events_from_byte_buffer(
     ``decode("utf-8", errors="ignore")`` on a partial buffer; UTF-8
     multi-byte characters split across TCP reads will corrupt content.
     """
-    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(buf)
+    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(
+        buf, scan_state, max_event_size=max_event_size
+    )
 
 
 # Maximum message array length (prevents DoS from deeply nested payloads)
@@ -3106,7 +3111,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     """True when the request history already contains a ``headroom_retrieve`` call.
 
     Anthropic emits it as an assistant ``tool_use`` content block; OpenAI as an
-    assistant ``tool_calls[].function.name``. When such a reference is present in
+    assistant ``tool_calls[].function.name``; Responses as a ``function_call``
+    input item. When such a reference is present in
     history but the tool is not re-declared in ``tools``, the provider rejects
     the whole request (``400 Tool reference 'headroom_retrieve' not found``,
     #2440). Used to force sticky re-injection on the sessionless path.
@@ -3118,6 +3124,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        if msg.get("type") == "function_call" and msg.get("name") == CCR_TOOL_NAME:
+            return True
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
@@ -3141,7 +3149,7 @@ def history_references_ccr_tool(messages: Any) -> bool:
 
 def apply_session_sticky_ccr_tool(
     *,
-    provider: Literal["anthropic", "openai", "google"],
+    provider: Literal["anthropic", "openai", "openai_responses", "google"],
     session_id: str | None,
     request_id: str | None,
     existing_tools: list[dict[str, Any]] | None,
@@ -3174,8 +3182,11 @@ def apply_session_sticky_ccr_tool(
     """
     from headroom.ccr.tool_calls import client_retrieval_tool_name
 
-    if provider not in ("anthropic", "openai", "google"):
+    if provider not in ("anthropic", "openai", "openai_responses", "google"):
         raise ValueError(f"unsupported provider: {provider!r}")
+
+    if existing_tools and not isinstance(existing_tools, list):
+        return existing_tools, False  # malformed: the provider's to reject
 
     tools_out: list[dict[str, Any]] = list(existing_tools) if existing_tools else []
     # Only default Headroom aliases claim ownership, not arbitrary MCP servers.

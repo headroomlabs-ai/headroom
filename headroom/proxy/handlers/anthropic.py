@@ -51,6 +51,7 @@ from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
 from headroom.log_safety import describe_exception, safe_id
@@ -96,6 +97,14 @@ from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.model_router import estimate_input_tokens, request_max_tokens
 from headroom.proxy.nonstream_sse_policy import should_recover_sse_reply
 from headroom.proxy.outcome import RequestOutcome
@@ -105,6 +114,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.upstream_trust import operator_upstream_bearer
 from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
 
@@ -218,6 +228,16 @@ def _build_outbound_anthropic_headers(
     )
 
 
+def _leading_system_count(messages: list[Any]) -> int:
+    """How many messages at the start are ``system`` messages Headroom added."""
+    count = 0
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "system"):
+            break
+        count += 1
+    return count
+
+
 def _normalize_omlx_upstream_path(path: str) -> str:
     """Normalize ``/omlx/...`` proxy route prefixes to the upstream Anthropic path."""
     if path.startswith("/omlx"):
@@ -235,6 +255,9 @@ def _notify_subscription_tracker_if_cloud(
     if routed_to_omlx:
         return
     auth_header = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+    minted = operator_upstream_bearer.get()
+    if minted is not None and auth_header == f"Bearer {minted}":
+        return  # minted for the operator's upstream, not a Claude subscription
     if auth_header.startswith("Bearer ") and not auth_header.startswith("Bearer sk-ant-api"):
         from headroom.subscription.tracker import get_subscription_tracker as _get_sub_tracker
 
@@ -1969,6 +1992,17 @@ class AnthropicHandlerMixin:
                 mode_name=get_memory_injection_mode(),
             )
             memory_decision.apply_to_tags(tags)
+            # Memory-affected requests must not share response-cache entries
+            # across scopes: the injected context (or memory-tool answer) is
+            # derived from the caller's memory scope, not the raw request.
+            memory_scope, tracker_partition = resolve_memory_scope(
+                decision=memory_decision,
+                memory_handler=self.memory_handler,
+                user_id=memory_user_id,
+                request_context=memory_request_ctx,
+                mode=getattr(self.config, "mode", None),
+            )
+            memory_context_injectable = tracker_partition is not None
 
             # Snapshot cache-key fields from the request body ONCE here
             # (pre-upstream) and reuse them verbatim at the cache.set site
@@ -2027,7 +2061,9 @@ class AnthropicHandlerMixin:
             # Only resolved when the cache can be used, so streaming and
             # cache-disabled requests never pay for identity resolution.
             cache_partition = (
-                compute_request_cache_partition(request) if self.cache and not stream else None
+                compute_request_cache_partition(request, memory_scope=memory_scope)
+                if self.cache and not stream and not memory_context_injectable
+                else None
             )
             # Check cache (non-streaming only)
             cache_hit = False
@@ -2288,6 +2324,7 @@ class AnthropicHandlerMixin:
                 messages=session_messages,
                 cache_affinity=cache_affinity,
                 cache_ttl_seconds=_cc_ttl,
+                partition=tracker_partition,
             )
             # Snapshot lineage state once.  Reusing the same pair for delta
             # extraction, byte-stable replay, and breakpoint placement keeps
@@ -3528,6 +3565,7 @@ class AnthropicHandlerMixin:
             # Gate both context and tools on request policy and storage scope.
             # Missing scope also blocks replay of previously injected definitions.
             memory_context_injected = False
+            memory_injected_text: InjectedMemory | str | None = None
             memory_tools_injected = False
             # Memory tools this proxy injected and must execute itself; the
             # streaming path withholds their calls from the client.
@@ -3607,6 +3645,9 @@ class AnthropicHandlerMixin:
                                 )
                                 if optimized_messages is not before:
                                     memory_context_injected = True
+                                    memory_injected_text = capture_injected_memory(
+                                        before, optimized_messages, memory_context
+                                    )
                                     log_memory_injection(
                                         request_id=request_id,
                                         session_id=session_id,
@@ -3744,6 +3785,42 @@ class AnthropicHandlerMixin:
             # deterministically to the exact bytes forwarded (and thus recorded as the
             # next prefix), so Anthropic always caches/matches the same stripped prefix.
             _strip_streaming_only_content_fields(optimized_messages)
+            if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+                restored = restore_unredeemable_markers(
+                    optimized_messages,
+                    original_client_messages,
+                    endpoint="/v1/messages",
+                    request_id=request_id,
+                    inserted=self._is_proactive_expansion_block,
+                )
+                if restored is not optimized_messages:
+                    # The restored items carry the client's markers, not the
+                    # breakpoint placed on the cut, so place them again.
+                    # CCR instructions may ride in a leading system message the
+                    # client never sent; align the client's messages and last
+                    # turn's forwarded ones past it, so every client checkpoint
+                    # keeps its own position and TTL and a rewritten tail is
+                    # compared with its own previous message.
+                    aligned_client = original_client_messages
+                    aligned_previous = previous_forwarded_messages
+                    extra = len(restored) - len(original_client_messages)
+                    if extra > 0 and all(m.get("role") == "system" for m in restored[:extra]):
+                        aligned_client = restored[:extra] + original_client_messages
+                        if aligned_previous:
+                            missing = extra - _leading_system_count(aligned_previous)
+                            if missing > 0:
+                                aligned_previous = restored[:missing] + aligned_previous
+                    optimized_messages = normalize_message_cache_control(
+                        restored,
+                        aligned_previous,
+                        client_messages=aligned_client,
+                    )
+                    # Off the event loop: the restored items are the client's
+                    # full outputs, too big for the tokenizer's memo.
+                    optimized_tokens = await asyncio.to_thread(
+                        tokenizer.count_messages, optimized_messages
+                    )
+                    tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body
             body["messages"] = optimized_messages
             if tools or _original_tools is not None:
@@ -4563,6 +4640,7 @@ class AnthropicHandlerMixin:
                             original_messages=original_client_messages,
                             prefix_tracker=prefix_tracker,
                             optimized_messages=optimized_messages,
+                            injected_memory_text=memory_injected_text,
                             backend=request_backend,
                             conversation_key=_conversation_key,
                             conversation_tokens_saved=_conversation_saved,
@@ -4681,8 +4759,22 @@ class AnthropicHandlerMixin:
                         # mode falls back to full unmodified passthrough every
                         # turn instead of compressing the append-only delta.
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
+                        )
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
+                            optimized_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -4691,6 +4783,14 @@ class AnthropicHandlerMixin:
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
                         if hasattr(prefix_tracker, "classify_cache_miss"):
                             miss = prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cr_tokens,
@@ -4714,12 +4814,17 @@ class AnthropicHandlerMixin:
                                 await self.metrics.record_cache_miss_attribution(
                                     provider_name, miss.reason
                                 )
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            original_messages=next_original_messages,
-                        )
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
+                            )
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -5020,6 +5125,10 @@ class AnthropicHandlerMixin:
                     tokens_saved = 0
                     _conversation_saved = None
                     transforms_applied = []
+                    # The restored client body discards the memory append too;
+                    # snapshot tracking must not try to strip an edit that was
+                    # never forwarded.
+                    memory_injected_text = None
 
                 log_cache_breakpoints(
                     request_id=request_id,
@@ -5078,6 +5187,7 @@ class AnthropicHandlerMixin:
                         memory_user_id=memory_user_id,
                         pipeline_timing=pipeline_timing,
                         prefix_tracker=prefix_tracker,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         conversation_key=_conversation_key,
                         conversation_tokens_saved=_conversation_saved,
@@ -5913,14 +6023,36 @@ class AnthropicHandlerMixin:
                         # CCR expansion turn: the client never resends it, so
                         # overlay must replay the pre-injection bytes (#4287).
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
+                        )
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
+                            optimized_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
 
                         # Cache-miss attribution (#1313): when this turn expected a
                         # prompt-cache hit but got cr_tokens == 0, decide whether the
@@ -5957,12 +6089,17 @@ class AnthropicHandlerMixin:
                                     provider_name, miss.reason
                                 )
 
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            original_messages=next_original_messages,
-                        )
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
+                            )
 
                         # Cache response under the SAME key it was looked up by:
                         # cache_lookup_messages is the raw pre-mutation snapshot, not
