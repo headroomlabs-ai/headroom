@@ -188,10 +188,10 @@ pub fn crush_string_array(
         // Every distinct value fits the budget. Keep one row of each before
         // spending the rest on boundary rows: the stride below can step over
         // a value that appears in only a few places.
-        let cap = k_total + keep_indices.len();
+        // Only protected rows and representatives may exceed the budget.
         keep_indices.extend(representatives);
         for i in last.rev().chain(first) {
-            if keep_indices.len() >= cap {
+            if keep_indices.len() >= k_total {
                 break;
             }
             keep_indices.insert(i);
@@ -512,6 +512,57 @@ mod tests {
                 assert_eq!(values, HashSet::from(["ready", "moved", "queue"]));
                 assert_eq!(kept.len(), 3, "n={n} at={at}: {kept:?}");
             }
+        }
+    }
+
+    #[test]
+    fn protected_row_that_represents_its_value_uses_one_slot() {
+        let mut items = vec!["ready"; 4_000];
+        items[100] = "moved";
+        items[101] = "error";
+        let (kept, _) = crush_string_array(&items, &cfg(), 1.0);
+        assert_eq!(kept, ["ready", "moved", "error"]);
+    }
+
+    proptest::proptest! {
+        /// When every distinct value fits the budget, each one is kept, and only
+        /// error rows, length anomalies and those representatives may exceed it.
+        #[test]
+        fn repetitive_string_arrays_keep_every_value_within_budget(
+            n in 9usize..400,
+            rows in proptest::collection::vec((0usize..400, 0usize..8), 0..40),
+        ) {
+            let long = "a much longer status line than all the others ".repeat(6);
+            let values = [
+                "moved", "error", "queue", "failed: disk", "error", "done", long.as_str(), "ready",
+            ];
+            let mut items = vec!["ready"; n];
+            for (at, value) in rows {
+                items[at % n] = values[value];
+            }
+            let k_total = compute_k_split(&items, &cfg(), 1.0).0;
+            let distinct: HashSet<&str> = items.iter().copied().collect();
+            proptest::prop_assume!(distinct.len() <= k_total);
+
+            let (kept, _) = crush_string_array(&items, &cfg(), 1.0);
+            let kept_values: HashSet<&str> = kept.iter().map(|s| s.as_str()).collect();
+            proptest::prop_assert_eq!(&kept_values, &distinct);
+
+            let count = |rows: &[&str], value: &str| rows.iter().filter(|r| **r == value).count();
+            let kept: Vec<&str> = kept.iter().map(|s| s.as_str()).collect();
+            // Every error row survives. Any value but the common one may be
+            // protected as a length anomaly, so all its kept rows may be required.
+            let mut required = 0;
+            for &value in &distinct {
+                if ERROR_KEYWORDS.iter().any(|kw| value.contains(kw)) {
+                    proptest::prop_assert_eq!(count(&kept, value), count(&items, value));
+                }
+                required += if value == "ready" { 1 } else { count(&kept, value) };
+            }
+            proptest::prop_assert!(
+                kept.len() <= k_total.max(required),
+                "kept {} of budget {}, required {}", kept.len(), k_total, required
+            );
         }
     }
 
