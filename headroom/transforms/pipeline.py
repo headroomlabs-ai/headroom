@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..cache.compression_store import pin_request_entries
+from ..cache.prefix_replay import recomputing_earlier_turn
 from ..config import (
     DiffArtifact,
     HeadroomConfig,
@@ -287,13 +288,16 @@ class TransformPipeline:
                 - output_buffer: Output buffer override.
                 - tool_profiles: Per-tool compression profiles.
                 - request_id: Optional request ID for diff artifact.
+                - turn_breaks: Message indexes where a model turn missing from
+                  ``messages`` ended the turn before it.
                 - waste_messages: Optional richer conversion of the same request
                   used for waste-signal detection only (never transformed).
 
         Returns:
             Combined TransformResult.
         """
-        record_metrics = kwargs.pop("record_metrics", True)
+        # A replay recompute of an already-sent turn was counted when it was live.
+        record_metrics = kwargs.pop("record_metrics", True) and not recomputing_earlier_turn()
         waste_messages = kwargs.pop("waste_messages", None)
         waste_signal_token_limit = int(
             kwargs.pop("waste_signal_token_limit", MAX_WASTE_SIGNAL_DETECTION_TOKENS)

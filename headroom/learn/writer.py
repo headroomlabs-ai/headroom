@@ -7,11 +7,13 @@ injection mechanism for each agent system (CLAUDE.md, .cursorrules, etc.).
 from __future__ import annotations
 
 import html
+import os
 import re
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import replace
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -19,6 +21,7 @@ from markdown_it.token import Token
 
 from headroom._subprocess import run
 
+from .. import fsutil
 from ..managed_block import sanitize_block_text
 from ._shared import claude_config_dir
 from .models import (
@@ -94,6 +97,94 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     ):
         return closed
     return text
+
+
+def _needs_gap(body: str) -> bool:
+    """True if *body* must be kept apart from the savings line above it by a blank line.
+
+    The savings line is paragraph text. A body that starts with a block a paragraph
+    absorbs (``2.`` list item, ``---``, an HTML block that cannot interrupt a
+    paragraph) would render differently below it than below its heading. A body that
+    starts with paragraph text continues the savings line as it always has, unless
+    a link reference definition starts it.
+    """
+    alone = _block_shape("# x\n" + body)
+    below = _block_shape("x\n" + body)
+    # the first three tokens are the lead line's open, inline and close tokens
+    if len(alone) > 3 and alone[3][0] != "paragraph_open" and alone[3:] != below[3:]:
+        return True
+    # A link reference definition cannot interrupt a paragraph: right below the
+    # savings line it would become its text, and links using it would break.
+    return _references("# x\n" + body) != _references("x\n" + body)
+
+
+def _references(text: str) -> object:
+    """The link reference definitions *text* makes, by label."""
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(text + "\n", env)
+    return env.get("references")
+
+
+def _after_paragraph(body: str, annotated: bool) -> bool:
+    """True if the writer puts *body* right below paragraph text (the savings line)."""
+    return annotated and not _needs_gap(body)
+
+
+# An empty HTML block renders nothing visible and, after a blank line, ends any list or
+# paragraph, so the next body starts afresh. It defines no link reference label, so it
+# cannot redefine one the file already uses, and sanitize_block_text leaves it as is.
+_BODY_SEPARATOR = "<div></div>"
+
+
+def _body_lines(body: str, annotated: bool) -> list[str]:
+    """Lines ``_build_section`` writes below a heading for *body*."""
+    safe = sanitize_block_text(body)
+    closed = _close_open_fence(safe, _after_paragraph(safe, annotated))
+    lines = []
+    if annotated:
+        lines.append("*~1 tokens/session saved*")
+        if _needs_gap(closed):
+            lines.append("")
+    return [*lines, closed]
+
+
+def _render_body(body: str, annotated: bool) -> str:
+    """HTML of *body* written under a heading, as ``_build_section`` writes it."""
+    html: str = _MARKDOWN.render("\n".join(["### x", *_body_lines(body, annotated), ""]))
+    return html
+
+
+def _defines_reference(body: str) -> bool:
+    """True if *body* holds a link reference definition (fenced code aside)."""
+    return bool(_references(sanitize_block_text(body)))
+
+
+def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
+    """Join two bodies written under one heading so each renders as it does alone.
+
+    The joined body must render, below the heading and the savings line when
+    ``annotated``, as *first* below them followed by *second* below a heading of its
+    own: no list, paragraph or HTML block runs from one into the other. *first* has
+    its open code fence closed. When a blank line alone is not enough (two lists would
+    become one, an ordered list would renumber), an empty HTML block goes between
+    them. Returns None when neither keeps both bodies as they are (raw HTML such as
+    ``<pre>`` left open): they then stay apart.
+
+    A body that defines a link reference is never joined: the first definition of a
+    label wins across the whole file, and the merged section's new place in the
+    savings order could change which one that is for links in other sections.
+    """
+    if _defines_reference(first) or _defines_reference(second):
+        return None
+    above = _render_body(first, annotated)
+    below = _render_body(second, False)[len(_MARKDOWN.render("### x\n")) :]
+    safe = sanitize_block_text(first)
+    closing = _close_open_fence(safe, _after_paragraph(safe, annotated))[len(safe) :]
+    for gap, between in (("\n\n", ""), (f"\n\n{_BODY_SEPARATOR}\n\n", f"{_BODY_SEPARATOR}\n")):
+        joined = f"{first}{closing}{gap}{second}"
+        if _render_body(joined, annotated) == above + between + below:
+            return joined
+    return None
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
@@ -220,26 +311,30 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     """Build the marker-delimited section content from recommendations.
 
     A body that leaves raw HTML open (``<pre>``, ``<script>`` ... with no closing tag)
-    swallows the end marker, and the block could never be found again. Only the ``<``
-    that opens the HTML block holding the end marker is written as ``&lt;``, until the
-    section is found whole; code spans, fences and every other line stay as they are.
-    Escaping the opener can expose a code fence the HTML held, so that one body's fence
-    is balanced again, inside the body, so a later heading never becomes code.
+    swallows the end marker, and the block could never be found again; one closed by a
+    later body's tag swallows the headings between them. An HTML block holding the end
+    marker or a heading is closed at the end of the body that opens it (``</pre>`` ...),
+    so every line it held, a literal ``### `` line included, stays that body's text.
+    A block with no closing tag has its opening ``<`` written as ``&lt;`` instead, and
+    the code fence that can expose is balanced inside the body, so a later heading
+    never becomes code.
     A section that still is not found whole is returned unchanged, and
     ``_merge_into_file`` refuses to write it.
     """
     # Section names and bodies come from transcript-derived analysis (tool
     # output, error text, user messages): they must not close our markers.
     # The annotation line before a body is paragraph text; the heading is not.
+    safe = [sanitize_block_text(r.content) for r in recommendations]
     bodies = [
-        _close_open_fence(sanitize_block_text(r.content), r.estimated_tokens_saved > 0)
-        for r in recommendations
+        _close_open_fence(body, _after_paragraph(body, r.estimated_tokens_saved > 0))
+        for r, body in zip(recommendations, safe)
     ]
-    section, rows = _render_section(recommendations, bodies)
+    section, rows, heads = _render_section(recommendations, bodies)
     for _ in range(section.count("\n")):
-        if _find_managed_block(section) == (0, len(section)):
-            break
         last = len(_LINE.findall(section)) - 1  # the end marker line
+        # Raw HTML a body leaves open hides every line up to a closing tag, which a
+        # later body can supply: then the end marker shows but a heading does not.
+        covered = [*heads, last]
         opener = next(
             (
                 token.map[0]
@@ -247,7 +342,8 @@ def _build_section(recommendations: list[Recommendation]) -> str:
                 if token.type == "html_block"
                 and token.level == 0
                 and token.map is not None
-                and 0 < token.map[0] <= last < token.map[1]
+                and 0 < token.map[0]
+                and any(token.map[0] <= line < token.map[1] for line in covered)
             ),
             None,
         )
@@ -261,13 +357,68 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         line = 2 * (opener - rows[index])
         if line >= len(parts):
             break
-        # An HTML block starts with "<" after at most three spaces: that is its opener.
-        parts[line] = parts[line].replace("<", "&lt;", 1)
-        bodies[index] = _close_open_fence(
-            "".join(parts), recommendations[index].estimated_tokens_saved > 0
-        )
-        section, rows = _render_section(recommendations, bodies)
+        closer = _html_block_closer("".join(parts[line:]))
+        if closer is not None and not bodies[index].endswith(f"\n{closer}"):
+            # Close the block at the end of its own body: every line it held, a literal
+            # "### " line included, stays that body's text.
+            bodies[index] = f"{bodies[index]}\n{closer}"
+        else:
+            # An HTML block starts with "<" after at most three spaces: that is its opener.
+            parts[line] = parts[line].replace("<", "&lt;", 1)
+            escaped = "".join(parts)
+            after = _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
+            bodies[index] = _escape_headings(_close_open_fence(escaped, after), after, line // 2)
+        section, rows, heads = _render_section(recommendations, bodies)
     return section
+
+
+# CommonMark HTML blocks that run past blank lines, and the text that ends each one
+# (comments cannot occur: sanitize_block_text escapes them).
+_HTML_TAG_BLOCK = re.compile(r" {0,3}<(pre|script|style|textarea)(?=[ \t>\r\n]|$)", re.IGNORECASE)
+_HTML_BLOCK_CLOSERS = (
+    (re.compile(r" {0,3}<\?"), "?>"),
+    (re.compile(r" {0,3}<!\[CDATA\["), "]]>"),
+    (re.compile(r" {0,3}<![A-Za-z]"), ">"),
+)
+
+
+class _EndTags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.ends: list[str] = []
+
+    def handle_endtag(self, tag: str) -> None:
+        self.ends.append(tag)
+
+
+def _html_block_closer(block: str) -> str | None:
+    """The line that ends the raw HTML block *block* starts, or None if none does.
+
+    A closing tag counts only if an HTML reader also sees it close the block: after
+    an unfinished attribute such as ``<pre class="x`` it would read the closer, and
+    every rule after it, as attribute text."""
+    match = _HTML_TAG_BLOCK.match(block)
+    if match:
+        closer = f"</{match.group(1).lower()}>"
+        reader = _EndTags()
+        reader.feed(f"{block}\n{closer}")
+        reader.close()
+        return closer if reader.ends[-1:] == [match.group(1).lower()] else None
+    return next((closer for pattern, closer in _HTML_BLOCK_CLOSERS if pattern.match(block)), None)
+
+
+def _escape_headings(body: str, after_paragraph: bool, start: int) -> str:
+    """Write each line from line *start* of *body* that would start a saved rule as
+    ``\\### ``: CommonMark shows it as the same literal text, and it stays in this
+    body instead of splitting off as a rule of its own."""
+    lead = "x\n" if after_paragraph else "# x\n"
+    parts = re.split(r"(\r\n|\r|\n)", body)
+    for token in _MARKDOWN.parse(lead + body):
+        if token.type == "heading_open" and token.level == 0 and token.map is not None:
+            line = 2 * (token.map[0] - 1)
+            if line >= 2 * start and parts[line].startswith("### "):
+                parts[line] = "\\" + parts[line]
+    return "".join(parts)
 
 
 def _one_line(section: str) -> str:
@@ -280,8 +431,9 @@ def _one_line(section: str) -> str:
 
 def _render_section(
     recommendations: list[Recommendation], bodies: list[str]
-) -> tuple[str, list[int]]:
-    """Render the section; also return the line number each body starts on."""
+) -> tuple[str, list[int], list[int]]:
+    """Render the section; also return the line number each body and each heading
+    starts on."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
@@ -290,16 +442,20 @@ def _render_section(
         "",
     ]
     rows: list[int] = []
+    heads: list[int] = []
     for rec, body in zip(recommendations, bodies):
+        heads.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(f"### {sanitize_block_text(_one_line(rec.section))}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
+            if _needs_gap(body):
+                lines.append("")
         rows.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(body)
         lines.append("")
 
     lines.append(_MARKER_END)
-    return "\n".join(lines), rows
+    return "\n".join(lines), rows, heads
 
 
 # Matches the "*~N tokens/session saved*" annotation emitted by _build_section.
@@ -605,13 +761,41 @@ def _merge_into_file(file_path: Path, new_recommendations: list[Recommendation])
     return head + section + tail
 
 
+def _project_write_root(path: Path, project_root: Path) -> Path | None:
+    """Return *project_root* when *path* is a project-controlled target.
+
+    Repository-controlled instruction files live inside the project and must
+    neither follow a committed symlink nor resolve outside the project root.
+    User-global targets (``~/.claude/projects/.../MEMORY.md``,
+    ``~/.codex/instructions.md``) and the home directory acting as a project
+    keep the existing dotfile-symlink behavior.
+    """
+    root = Path(os.path.abspath(project_root))
+    if fsutil.is_home_path(root):
+        return None
+    try:
+        Path(os.path.abspath(path)).relative_to(root)
+    except ValueError:
+        return None
+    return project_root
+
+
 def _write_block(
-    result: WriteResult, path: Path, recommendations: list[Recommendation], dry_run: bool
+    result: WriteResult,
+    path: Path,
+    recommendations: list[Recommendation],
+    dry_run: bool,
+    *,
+    root: Path | None = None,
 ) -> bool:
     """Merge *recommendations* into *path*; a block that would be hidden becomes a warning.
 
-    Returns False when *path* was left unchanged for that reason.
+    Returns False when *path* was left unchanged for that reason. When *root* is
+    given, *path* is project-controlled: a symlinked target or parent, or a
+    target escaping *root*, is refused before the file is read or written.
     """
+    if root is not None:
+        path = fsutil.confined_path(path, root=root)
     try:
         content = _merge_into_file(path, recommendations)
     except _HiddenBlockError as error:
@@ -619,8 +803,12 @@ def _write_block(
         return False
     result.add(path, content)
     if not dry_run:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        if root is not None:
+            fsutil.makedirs_confined(path.parent, root=root)
+            fsutil.write_text(path, content, follow_symlinks=False, root=root)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fsutil.write_text(path, content)
     return True
 
 
@@ -695,15 +883,19 @@ def _ensure_git_ignored(target_path: Path, dry_run: bool) -> str | None:
     # anchoring would need the path relative to the repo root, which differs
     # when the project is a subdirectory of a larger repo.
     # git shares info/exclude across linked worktrees via the common dir.
-    exclude = Path(common_dir.stdout.strip() or ".git")
-    exclude = (repo / exclude / "info" / "exclude").resolve()
+    common = Path(common_dir.stdout.strip() or ".git")
+    git_dir = Path(os.path.abspath(common if common.is_absolute() else repo / common))
+    exclude = git_dir / "info" / "exclude"
     try:
-        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude = fsutil.confined_path(exclude, root=git_dir)
+        fsutil.makedirs_confined(exclude.parent, root=git_dir)
         prior = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
         prefix = "" if not prior or prior.endswith("\n") else "\n"
-        exclude.write_text(
+        fsutil.write_text(
+            exclude,
             f"{prior}{prefix}\n# Personal `headroom learn` output, not team-shared\n{name}\n",
-            encoding="utf-8",
+            follow_symlinks=False,
+            root=git_dir,
         )
     except OSError:
         return None  # read-only .git, exotic setup: the write is best-effort
@@ -754,6 +946,17 @@ class ClaudeCodeWriter(ContextWriter):
 
         if context_recs:
             target_path = self._resolve_context_path(project)
+            root = _project_write_root(target_path, project.project_path)
+            if (
+                root is None
+                and self._context_target is not None
+                and not Path(self._context_target).expanduser().is_absolute()
+                and project.project_path != Path.home()
+            ):
+                # A relative --target must stay inside the project root.
+                root = project.project_path
+            if root is not None:
+                target_path = fsutil.confined_path(target_path, root=root)
             # Only ever auto-ignore a file whose name marks it personal: an
             # explicit --target CLAUDE.md is a deliberate opt-in to the shared
             # file, and ~/.claude/CLAUDE.md may sit in a dotfiles repo.
@@ -769,14 +972,20 @@ class ClaudeCodeWriter(ContextWriter):
             migrated = self._legacy_recommendations(project, target_path)
             new_sections = {_one_line(r.section) for r in context_recs}
             carried = [r for r in migrated or [] if _one_line(r.section) not in new_sections]
-            if _write_block(result, target_path, context_recs + carried, dry_run) and (
+            if _write_block(result, target_path, context_recs + carried, dry_run, root=root) and (
                 migrated is not None
             ):
                 self._strip_legacy_block(project, target_path, result, dry_run)
 
         if memory_recs:
             memory_path = self._resolve_memory_path(project)
-            _write_block(result, memory_path, memory_recs, dry_run)
+            _write_block(
+                result,
+                memory_path,
+                memory_recs,
+                dry_run,
+                root=_project_write_root(memory_path, project.project_path),
+            )
 
         return result
 
@@ -806,6 +1015,10 @@ class ClaudeCodeWriter(ContextWriter):
         legacy_path = project.project_path / "CLAUDE.md"
         if self._context_target is not None or project.project_path == Path.home():
             return None
+        try:
+            legacy_path = fsutil.confined_path(legacy_path, root=project.project_path)
+        except OSError:
+            return None
         if target_path == legacy_path or not legacy_path.exists():
             return None
         legacy_text = _read_text_tolerant(legacy_path)
@@ -830,6 +1043,11 @@ class ClaudeCodeWriter(ContextWriter):
         ``dry_run`` (no writes, warning still set).
         """
         legacy_path = project.project_path / "CLAUDE.md"
+        root = project.project_path
+        try:
+            legacy_path = fsutil.confined_path(legacy_path, root=root)
+        except OSError:
+            return
         cleaned = _strip_marker_block(_read_text_tolerant(legacy_path))
         gitignore_hint = f" Ensure {target_path.name} is in your .gitignore so it stays personal."
         if cleaned:
@@ -841,7 +1059,7 @@ class ClaudeCodeWriter(ContextWriter):
                 f"{target_path.name}. Review the diff before committing.{gitignore_hint}"
             )
             if not dry_run:
-                legacy_path.write_text(cleaned, encoding="utf-8", newline="\n")
+                fsutil.write_text(legacy_path, cleaned, follow_symlinks=False, root=root)
         else:
             # CLAUDE.md held nothing but the Headroom block — remove the husk.
             result.warnings.append(
@@ -879,11 +1097,23 @@ class CodexWriter(ContextWriter):
 
         if context_recs:
             agents_md = project.context_file or (project.project_path / "AGENTS.md")
-            _write_block(result, agents_md, context_recs, dry_run)
+            _write_block(
+                result,
+                agents_md,
+                context_recs,
+                dry_run,
+                root=_project_write_root(agents_md, project.project_path),
+            )
 
         if memory_recs:
             instructions_md = project.memory_file or (project.data_path.parent / "instructions.md")
-            _write_block(result, instructions_md, memory_recs, dry_run)
+            _write_block(
+                result,
+                instructions_md,
+                memory_recs,
+                dry_run,
+                root=_project_write_root(instructions_md, project.project_path),
+            )
 
         return result
 
@@ -909,7 +1139,13 @@ class GeminiWriter(ContextWriter):
             return result
 
         gemini_md = project.context_file or (project.project_path / "GEMINI.md")
-        _write_block(result, gemini_md, recommendations, dry_run)
+        _write_block(
+            result,
+            gemini_md,
+            recommendations,
+            dry_run,
+            root=_project_write_root(gemini_md, project.project_path),
+        )
 
         return result
 
@@ -935,6 +1171,12 @@ class GrokWriter(ContextWriter):
             return result
 
         grok_md = project.context_file or (project.project_path / "GROK.md")
-        _write_block(result, grok_md, recommendations, dry_run)
+        _write_block(
+            result,
+            grok_md,
+            recommendations,
+            dry_run,
+            root=_project_write_root(grok_md, project.project_path),
+        )
 
         return result

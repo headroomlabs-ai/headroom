@@ -1171,9 +1171,9 @@ def test_wrap_claude_foundry_skips_the_url_of_a_sibling_wrap_that_exited(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # Owner A writes the Foundry URL on 8787, owner B rewrites it on 8788, then B
-    # exits while A still runs: the marker moves to A but the settings keep B's
-    # URL. That URL is still wrap's, so a third wrap must select the original
-    # project gateway, not B's stopped proxy.
+    # exits while A still runs: the marker and the settings URL move to A. That
+    # URL is still wrap's, so a third wrap must select the original project
+    # gateway, not a wrap proxy.
     _bedrock_settings(monkeypatch, tmp_path)
     key = "ANTHROPIC_FOUNDRY_BASE_URL"
     real_pid = os.getpid()
@@ -1202,7 +1202,7 @@ def test_wrap_claude_foundry_skips_the_url_of_a_sibling_wrap_that_exited(
         )
         assert wrap_mod._read_wrap_marker(settings)["port"] == 8787
         assert json.loads(settings.read_text(encoding="utf-8"))["env"][key].startswith(
-            "http://127.0.0.1:8788"
+            "http://127.0.0.1:8787"
         )
         pid[0] = real_pid
 
