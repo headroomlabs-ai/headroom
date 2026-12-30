@@ -415,7 +415,7 @@ async def test_response_cache_does_not_share_entries_across_memory_scopes(
 
     proxy._retry_request = _fake_retry
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         resp_a = await client.post(path, headers=_headers(path, user_a, project_a), json=body)
         resp_b = await client.post(path, headers=_headers(path, user_b, project_b), json=body)
 
@@ -445,7 +445,7 @@ async def test_cache_mode_still_caches_without_injecting_memory(tmp_path: Any) -
     proxy._retry_request = _fake_retry
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
     headers = _headers("/v1/messages", "alice", "project-a")
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         first = await client.post("/v1/messages", headers=headers, json=ANTHROPIC_BODY)
         second = await client.post("/v1/messages", headers=headers, json=ANTHROPIC_BODY)
 
@@ -502,7 +502,7 @@ async def test_prefix_replay_never_carries_memory_across_scopes(
     marker_a = _memory_marker("alice", "project-a")
     marker_b = _memory_marker("bob", "project-b")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         first = await client.post(path, headers=_headers(path, "alice", "project-a"), json=body)
         assert first.status_code == 200, first.text
         assert marker_a in json.dumps(forwarded[0])
@@ -616,7 +616,7 @@ async def test_streaming_prefix_replay_never_carries_memory_across_scopes(
     marker_b = _memory_marker("bob", "project-b")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             async with client.stream(
                 "POST",
                 path,
@@ -703,7 +703,7 @@ async def test_hook_mutated_user_text_still_strips_injected_memory(
     proxy._retry_request = _fake_retry
     marker_a = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(path, headers=_headers(path, "alice", "project-a"), json=body)
     assert response.status_code == 200, response.text
     snapshot = json.dumps(trackers[-1].get_last_forwarded_messages())
@@ -757,7 +757,7 @@ async def test_hook_rewritten_prompt_skips_unaccounted_replay_snapshot(
     proxy._retry_request = _fake_retry
     marker_a = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(path, headers=_headers(path, "alice", "project-a"), json=body)
     assert response.status_code == 200, response.text
     sent = json.dumps(forwarded[0])
@@ -813,7 +813,7 @@ async def test_gemini_cache_mode_skips_memory_injection(tmp_path: Any) -> None:
 
     proxy._retry_request = _fake_retry
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             _GEMINI_URL,
             headers=_gemini_headers("alice", "project-a"),
@@ -842,7 +842,7 @@ async def test_gemini_prefix_replay_never_carries_memory_across_scopes(
     marker_a = _memory_marker("alice", "project-a")
     marker_b = _memory_marker("bob", "project-b")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         first = await client.post(
             _GEMINI_URL,
             headers=_gemini_headers("alice", "project-a"),
@@ -921,7 +921,7 @@ async def test_same_scope_repeat_keeps_memory_with_system_only_cache_usage(
     headers = _headers("/v1/messages", "alice", "project-a")
     marker_a = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         first = await client.post("/v1/messages", headers=headers, json=body)
         assert first.status_code == 200, first.text
         assert marker_a in json.dumps(forwarded[0])
@@ -1069,7 +1069,7 @@ async def test_openai_chat_cached_first_block_strips_memory_from_injected_block(
     }
     marker = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/chat/completions",
             headers=_headers("/v1/chat/completions", "alice", "project-a"),
@@ -1144,7 +1144,7 @@ async def test_anthropic_repair_keeps_original_question_and_strips_memory(
     }
     marker = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/messages",
             headers=_headers("/v1/messages", "alice", "project-a"),
@@ -1279,7 +1279,7 @@ async def test_anthropic_cached_quote_keeps_injected_block_targeted(tmp_path: An
     }
     proxy._retry_request = _fake_retry
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/messages",
             headers=_headers("/v1/messages", "alice", "project-a"),
@@ -1367,7 +1367,7 @@ async def test_anthropic_rewritten_target_skips_replay_snapshot(tmp_path: Any) -
         ],
     }
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/messages",
             headers=_headers("/v1/messages", "alice", "project-a"),
@@ -1446,7 +1446,7 @@ async def test_anthropic_swapped_quote_block_skips_replay_snapshot(tmp_path: Any
         ],
     }
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/messages",
             headers=_headers("/v1/messages", "alice", "project-a"),
@@ -1508,7 +1508,7 @@ async def test_anthropic_expansion_before_injection_keeps_client_quote(tmp_path:
         ],
     }
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.post(
             "/v1/messages",
             headers=_headers("/v1/messages", "alice", "project-a"),
@@ -1578,7 +1578,7 @@ async def test_anthropic_streaming_expansion_before_injection_keeps_client_quote
     }
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             async with client.stream(
                 "POST",
                 "/v1/messages",
@@ -1635,7 +1635,7 @@ async def test_anthropic_repeated_prompt_reinjects_memory_after_full_message_cac
     }
     marker = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         first = await client.post(
             "/v1/messages", headers=_headers("/v1/messages", "alice", "project-a"), json=body
         )
@@ -1700,7 +1700,7 @@ async def test_signed_thinking_wire_fallback_refreshes_tracker(
     marker = _memory_marker("alice", "project-a")
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             if stream:
                 async with client.stream(
                     "POST",

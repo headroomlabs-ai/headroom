@@ -42,6 +42,28 @@ def test_codex_provider_section_omits_requires_openai_auth_by_default() -> None:
     assert 'env_key = "OPENAI_API_KEY"' not in section
 
 
+def test_codex_provider_section_follows_the_deployed_proxys_stateless_setting() -> None:
+    # `install apply --env HEADROOM_STATELESS=1` puts the setting in the
+    # deployment, not in the installer's shell; Codex must still post over HTTP.
+    section = build_provider_section(
+        port=8787, name="Headroom persistent proxy", environ={"HEADROOM_STATELESS": "1"}
+    )
+
+    assert "supports_websockets = false" in section
+
+
+def test_codex_provider_section_uses_an_empty_deployment_env_not_the_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A deployment with no stateless setting keeps WebSockets even when the
+    # installer's own shell exports HEADROOM_STATELESS.
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+
+    section = build_provider_section(port=8787, name="Test", environ={})
+
+    assert "supports_websockets = true" in section
+
+
 def test_codex_provider_section_emits_requires_openai_auth_when_flagged() -> None:
     section = build_provider_section(
         port=8787, name="OpenAI via Headroom proxy", requires_openai_auth=True
