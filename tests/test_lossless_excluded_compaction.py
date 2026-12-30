@@ -5,7 +5,7 @@ accuracy. This feature still compacts them by detected shape, using only
 reversible / data-preserving transforms:
 
 * SEARCH (grep)  -> ripgrep --heading fold   [byte-lossless]
-* LOG            -> ANSI strip + run-collapse [byte-lossless modulo ANSI color]
+* LOG            -> run-collapse [byte-lossless, colour codes kept]
 * JSON           -> whitespace-minify         [data-lossless; same object, NOT byte-exact]
 
 Source code and glob path-lists match nothing -> untouched. Always on
@@ -26,7 +26,7 @@ import pytest
 from headroom.providers import OpenAIProvider
 from headroom.tokenizer import Tokenizer
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
-from headroom.transforms.lossless_compaction import expand_runs, search_unheading, strip_ansi
+from headroom.transforms.lossless_compaction import expand_runs, search_unheading
 from headroom.transforms.lossless_provider import (
     get_lossless_provider,
     set_lossless_provider,
@@ -70,11 +70,11 @@ def test_grep_search_fold_is_byte_lossless():
     assert search_unheading(out) == GREP  # byte-exact
 
 
-def test_log_compaction_recovers_modulo_ansi():
+def test_log_compaction_is_byte_exact():
     out, kind = _compact(LOG)
     assert kind == "log"
     assert len(out) < len(LOG)
-    assert expand_runs(out) == strip_ansi(LOG)  # recover the lines (ANSI dropped)
+    assert expand_runs(out) == LOG  # colour codes included
 
 
 def test_json_minify_is_data_lossless():
@@ -121,7 +121,7 @@ def test_pipeline_folds_grep_and_recovers(tokenizer):
 def test_pipeline_compacts_log_from_excluded_tool(tokenizer):
     out, transforms = _run(LOG, "grep", tokenizer)
     assert "router:excluded:lossless_log" in transforms
-    assert expand_runs(out) == strip_ansi(LOG)
+    assert expand_runs(out) == LOG
 
 
 def test_pipeline_minifies_json_from_excluded_tool(tokenizer):
