@@ -591,6 +591,7 @@ def test_gemini_generate_content_resends_previous_turn_bytes(replay_env):
     sent = []
     for name in ("turn_a", "turn_b"):
         body = _gemini(_turns()[name])
+        body["tools"] = [{"functionDeclarations": [_RETRIEVE_TOOL]}]
         out = _forward_once(path, body, {"x-goog-api-key": "k"}, reply, compress_user_messages=True)
         sent.append(out["contents"])
     first, second = sent
