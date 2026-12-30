@@ -1721,3 +1721,69 @@ def test_module_entry_point_refuses_cc_switch_with_uds_and_workers(sock_dir: Pat
     assert "HEADROOM_CC_SWITCH_RECONCILE" in refused.stderr
     assert "Traceback" not in refused.stderr
     assert not target.exists()
+
+
+@requires_uds
+def test_prepare_relative_symlink_to_stale_socket_preserves_both_entries(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative symlink to a stale socket must be rejected without deleting its target."""
+    from headroom.proxy.uds import validate_uds_path
+
+    target = sock_dir / "target"
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dead.bind(str(target))
+    dead.close()
+    assert target.exists()
+
+    alias = sock_dir / "alias"
+    os.symlink("target", alias)
+    (sock_dir / "sub").mkdir()
+    monkeypatch.chdir(sock_dir)
+
+    for spelling in ("alias", "./alias", "sub/../alias"):
+        for fn in (validate_uds_path, prepare_uds_path):
+            with pytest.raises(UdsError, match="is not a socket"):
+                fn(spelling)
+
+    assert alias.is_symlink()
+    assert os.readlink(alias) == "target"
+    assert target.exists()
+    assert stat.S_ISSOCK(target.lstat().st_mode)
+
+
+@requires_core
+def test_explicit_empty_or_whitespace_uds_is_a_usage_error_in_both_launchers() -> None:
+    """Explicit empty or whitespace-only --uds fails with exit 2 in both CLI and module launchers."""
+    import sys
+
+    for args, env in (
+        (["--uds", ""], {}),
+        (["--uds", "   "], {}),
+        (["--uds", "", "--host", "0.0.0.0"], {}),
+        (["--uds", "   ", "--port", "8798"], {}),
+        (["--uds", ""], {"HEADROOM_UDS": "/tmp/hr.sock"}),
+    ):
+        result = CliRunner().invoke(proxy_cmd, args, env=env)
+        assert result.exit_code == 2, (args, env, result.output)
+        assert "non-empty" in result.output
+
+    base_env = {**os.environ, "HEADROOM_OFFLINE": "1", "HEADROOM_HARD_WATCHDOG_SECS": "0"}
+    base_env.pop("HEADROOM_UDS", None)
+    base_env.pop("HEADROOM_HOST", None)
+    base_env.pop("HEADROOM_PORT", None)
+    for args in (
+        ["--uds", ""],
+        ["--uds", "   "],
+        ["--uds", "", "--host", "0.0.0.0"],
+        ["--uds", "   ", "--port", "8798"],
+    ):
+        refused = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "headroom.proxy.server", *args],
+            capture_output=True,
+            text=True,
+            env=base_env,
+            timeout=_SIGTERM_STARTUP_DEADLINE_SECS,
+        )
+        assert refused.returncode == 2, (args, refused.stderr)
+        assert "non-empty" in refused.stderr

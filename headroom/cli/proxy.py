@@ -1503,9 +1503,11 @@ def proxy(
     """
     _reexec_with_malloc_tuning()
 
-    # Empty HEADROOM_UDS suppresses settings.json rehydration in wrap children; treat it as unset.
-    if isinstance(uds, str):
-        uds = uds.strip() or None
+    if isinstance(uds, str) and not uds.strip():
+        if ctx.get_parameter_source("uds") == click.core.ParameterSource.COMMANDLINE:
+            raise click.UsageError("--uds requires a non-empty socket path.")
+        # Empty HEADROOM_UDS suppresses settings.json rehydration in wrap children; treat it as unset.
+        uds = None
 
     # Fail before any dependency loading or config work: an unusable --uds is a
     # typo or an unsupported platform, and both are cheaper to report up front.

@@ -8718,7 +8718,13 @@ if __name__ == "__main__":
     rollout = resolve_rollout()
     # `headroom proxy` reads HEADROOM_UDS through Click; read it here too, so the
     # setting does not silently fall back to TCP when the module is run directly.
-    uds = args.uds if args.uds is not None else (os.environ.get("HEADROOM_UDS") or None)
+    if args.uds is not None:
+        if not args.uds.strip():
+            parser.error("--uds requires a non-empty socket path.")
+        uds: str | None = args.uds
+    else:
+        env_uds = os.environ.get("HEADROOM_UDS")
+        uds = env_uds if env_uds and env_uds.strip() else None
     tcp_address_sources = [
         source
         for source, given in (

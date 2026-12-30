@@ -247,7 +247,11 @@ def resolve_uds_path(path: str | os.PathLike[str]) -> Path:
     """The absolute form of a ``--uds`` argument: ``~`` expanded, relative anchored at cwd."""
     resolved = Path(path).expanduser()
     if not resolved.is_absolute():
-        resolved = (Path.cwd() / resolved).resolve()
+        anchored = Path.cwd() / resolved
+        # Normalize parent segments without following the final component so a relative symlink (e.g. alias -> target) is still rejected by lstat().
+        if anchored.name in ("", ".", ".."):
+            return anchored.resolve()
+        return anchored.parent.resolve() / anchored.name
     return resolved
 
 
