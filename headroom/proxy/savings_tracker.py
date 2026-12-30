@@ -1128,7 +1128,8 @@ def _update_base_snapshot(
     candidate: Mapping[str, Any],
 ) -> None:
     """Record or refresh a delta's contiguous persisted base without discarding a pre-prune snapshot."""
-    if _coerce_int(candidate.get("requests")) <= 0:
+    cand_requests = _coerce_int(candidate.get("requests"))
+    if cand_requests <= 0:
         return
     existing = delta.get("base_snapshot")
     if isinstance(existing, Mapping):
@@ -1141,13 +1142,20 @@ def _update_base_snapshot(
             > timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
         ):
             return
+        if (cand_requests, candidate.get("last_activity_at") or "") < (
+            _coerce_int(existing.get("requests")),
+            existing.get("last_activity_at") or "",
+        ):
+            return
     delta["base_snapshot"] = dict(candidate)
 
 
-def _combine_merge_base_maps(
+def _collect_expired_merge_base(
     *maps: Mapping[str, dict[str, Any]],
+    idle_cutoff_iso: str,
+    merge_cutoff_iso: str,
 ) -> dict[str, dict[str, Any]]:
-    """Combine candidate session rows across maps, keeping the freshest row per key."""
+    """Collect expired candidate rows in [merge_cutoff_iso, idle_cutoff_iso), keeping the most complete per key."""
     combined: dict[str, dict[str, Any]] = {}
     for mapping in maps:
         if not isinstance(mapping, Mapping):
@@ -1155,12 +1163,16 @@ def _combine_merge_base_maps(
         for key, entry in mapping.items():
             last_activity = entry.get("last_activity_at")
             requests = _coerce_int(entry.get("requests"))
-            if not isinstance(last_activity, str) or requests <= 0:
+            if (
+                not isinstance(last_activity, str)
+                or requests <= 0
+                or not (merge_cutoff_iso <= last_activity < idle_cutoff_iso)
+            ):
                 continue
             existing = combined.get(key)
-            if existing is None or (last_activity, requests) > (
-                existing.get("last_activity_at") or "",
+            if existing is None or (requests, last_activity) > (
                 _coerce_int(existing.get("requests")),
+                existing.get("last_activity_at") or "",
             ):
                 combined[key] = dict(entry)
     return combined
@@ -1201,9 +1213,9 @@ def _partition_sessions_for_persistence(
             and last_activity >= merge_cutoff_iso
         ):
             existing = merge_base.get(key)
-            if existing is None or (last_activity, _coerce_int(entry.get("requests"))) > (
-                existing.get("last_activity_at") or "",
+            if existing is None or (_coerce_int(entry.get("requests")), last_activity) > (
                 _coerce_int(existing.get("requests")),
+                existing.get("last_activity_at") or "",
             ):
                 merge_base[key] = dict(entry)
     for key in list(merge_base):
@@ -1242,16 +1254,26 @@ def _select_contiguous_merge_base(
     *,
     merge_cutoff_iso: str,
     window: timedelta,
+    active_base: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the contiguous merge base from disk or in-memory delta snapshot."""
+    active_first_dt: datetime | None = None
+    if active_base is not None:
+        active_first_dt = _parse_timestamp(active_base.get("first_activity_at"))
+        if active_first_dt is None:
+            return None
     delta_first_dt = _parse_timestamp(
         delta.get("first_activity_at") or delta.get("last_activity_at")
     )
 
-    def _is_contiguous(candidate: Mapping[str, Any]) -> bool:
+    def _is_eligible(candidate: Mapping[str, Any]) -> bool:
         if _coerce_int(candidate.get("requests")) <= 0:
             return False
         cand_last_dt = _parse_timestamp(candidate.get("last_activity_at"))
+        if active_first_dt is not None and (
+            cand_last_dt is None or active_first_dt - cand_last_dt <= window
+        ):
+            return False
         return (
             cand_last_dt is None
             or delta_first_dt is None
@@ -1264,13 +1286,13 @@ def _select_contiguous_merge_base(
         isinstance(disk_mb, Mapping)
         and isinstance(disk_mb.get("last_activity_at"), str)
         and disk_mb["last_activity_at"] >= merge_cutoff_iso
-        and _is_contiguous(disk_mb)
+        and _is_eligible(disk_mb)
     ):
         valid_disk = dict(disk_mb)
     raw_delta_mb = delta.get("base_snapshot")
     valid_delta = (
         dict(raw_delta_mb)
-        if isinstance(raw_delta_mb, Mapping) and _is_contiguous(raw_delta_mb)
+        if isinstance(raw_delta_mb, Mapping) and _is_eligible(raw_delta_mb)
         else None
     )
     if valid_disk is None:
@@ -1285,10 +1307,18 @@ def _select_contiguous_merge_base(
         and disk_first_dt - delta_last_dt > window
     ):
         return _combine_session_entries(valid_delta, valid_disk)
-    disk_key = (valid_disk.get("last_activity_at") or "", _coerce_int(valid_disk.get("requests")))
+    delta_first_cand_dt = _parse_timestamp(valid_delta.get("first_activity_at"))
+    disk_last_dt = _parse_timestamp(valid_disk.get("last_activity_at"))
+    if (
+        delta_first_cand_dt is not None
+        and disk_last_dt is not None
+        and delta_first_cand_dt - disk_last_dt > window
+    ):
+        return _combine_session_entries(valid_disk, valid_delta)
+    disk_key = (_coerce_int(valid_disk.get("requests")), valid_disk.get("last_activity_at") or "")
     delta_key = (
-        valid_delta.get("last_activity_at") or "",
         _coerce_int(valid_delta.get("requests")),
+        valid_delta.get("last_activity_at") or "",
     )
     return valid_disk if disk_key >= delta_key else valid_delta
 
@@ -1361,12 +1391,10 @@ def _merge_session_deltas(
                 base_merge_base.get(key) if base_merge_base is not None else None,
                 merge_cutoff_iso=merge_cutoff_iso,
                 window=window,
+                active_base=base,
             )
-            raw_base_first_dt = _parse_timestamp(base.get("first_activity_at"))
-            if saved_base is not None and raw_base_first_dt is not None:
-                sb_last_dt = _parse_timestamp(saved_base.get("last_activity_at"))
-                if sb_last_dt is not None and raw_base_first_dt - sb_last_dt > window:
-                    combined = _combine_session_entries(saved_base, combined)
+            if saved_base is not None:
+                combined = _combine_session_entries(saved_base, combined)
             merged[key] = combined
         elif base is not None:
             last_activity = base.get("last_activity_at")
@@ -2302,27 +2330,31 @@ class SavingsTracker:
         merge_cutoff_iso = _to_utc_iso(
             timestamp_dt - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
         )
-        for idle_key in [
+        idle_keys = [
             existing_key
             for existing_key, entry in sessions.items()
             if existing_key not in bridged_keys
             and entry["last_activity_at"] is not None
             and entry["last_activity_at"] < idle_cutoff_iso
-        ]:
+        ]
+        if not self._stateless and idle_keys and disk_stat is None:
+            disk_stat = _stat_token(self._path)
+        for idle_key in idle_keys:
             expired = sessions.pop(idle_key)
             if (
                 not self._stateless
+                and disk_stat == self._last_disk_stat
                 and _coerce_int(expired.get("requests")) > 0
                 and expired["last_activity_at"] >= merge_cutoff_iso
             ):
                 merge_base = self._state.setdefault("session_merge_base", {})
                 existing_mb = merge_base.get(idle_key)
                 if existing_mb is None or (
-                    expired["last_activity_at"],
                     _coerce_int(expired.get("requests")),
+                    expired["last_activity_at"],
                 ) > (
-                    existing_mb.get("last_activity_at") or "",
                     _coerce_int(existing_mb.get("requests")),
+                    existing_mb.get("last_activity_at") or "",
                 ):
                     merge_base[idle_key] = dict(expired)
         if not self._stateless:
@@ -2429,6 +2461,19 @@ class SavingsTracker:
                 prev_ts = pending.get("last_activity_at")
                 if prev_ts is None or iso_ts > prev_ts:
                     pending["last_activity_at"] = iso_ts
+                if disk_merge_base is not None:
+                    disk_mb_row = disk_merge_base.get(key)
+                    if isinstance(disk_mb_row, Mapping):
+                        pending_first_dt = _parse_timestamp(pending.get("first_activity_at"))
+                        mb_last_dt = _parse_timestamp(disk_mb_row.get("last_activity_at"))
+                        if (
+                            pending_first_dt is None
+                            or mb_last_dt is None
+                            or pending_first_dt <= mb_last_dt
+                            or pending_first_dt - mb_last_dt
+                            <= timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                        ):
+                            _update_base_snapshot(pending, disk_mb_row)
                 if prior_saved is not None:
                     prior_last = prior_saved.get("last_activity_at")
                     if (
@@ -3194,10 +3239,17 @@ class SavingsTracker:
                                 reference_time=ref_time,
                                 base_merge_base=disk_merge_base,
                             )
-                            seed_merge_base = _combine_merge_base_maps(
-                                self._state.get("session_merge_base", {}),
+                            idle_cutoff_iso = _to_utc_iso(
+                                ref_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                            )
+                            merge_cutoff_iso = _to_utc_iso(
+                                ref_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+                            )
+                            seed_merge_base = _collect_expired_merge_base(
                                 disk_merge_base,
                                 disk_sessions,
+                                idle_cutoff_iso=idle_cutoff_iso,
+                                merge_cutoff_iso=merge_cutoff_iso,
                             )
                             sessions_to_write, merge_base_to_write = (
                                 _partition_sessions_for_persistence(

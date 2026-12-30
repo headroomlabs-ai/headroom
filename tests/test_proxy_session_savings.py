@@ -2641,3 +2641,222 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
     assert len(cap_persisted["session_merge_base"]) == DEFAULT_MAX_SESSIONS
     assert "exp-0000" not in cap_persisted["session_merge_base"]
     assert f"exp-{DEFAULT_MAX_SESSIONS + 4:04d}" in cap_persisted["session_merge_base"]
+
+
+def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+    from headroom.proxy.savings_tracker import _merge_session_deltas
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    # Finding 1: stale local worker expiry never overrides authoritative disk totals.
+    path1 = tmp_path / "stale_worker.json"
+    worker_a = SavingsTracker(path=str(path1), save_flush_every=25)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-three",
+            timestamp=t0,
+        )
+    worker_b = SavingsTracker(path=str(path1), save_flush_every=25)
+    worker_c = SavingsTracker(path=str(path1), save_flush_every=25)
+
+    clock[0] = t0 + timedelta(hours=1)
+    for _ in range(25):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-three",
+            timestamp=clock[0],
+        )
+    clock[0] = t0 + timedelta(hours=2)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-three",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    worker_c.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-three",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=27)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    worker_b.flush()
+    persisted1 = json.loads(path1.read_text(encoding="utf-8"))
+    assert persisted1["session_merge_base"]["sess-three"]["requests"] == 50
+    assert persisted1["session_merge_base"]["sess-three"]["tokens_saved"] == 500
+
+    worker_c.flush()
+    reloaded1 = SavingsTracker(path=str(path1)).session_response("sess-three")
+    assert reloaded1 is not None
+    assert reloaded1["requests"] == 51
+    assert reloaded1["tokens_saved"] == 510
+
+    # Finding 2: unrelated save from an older worker keeps expired epoch alongside active epoch.
+    clock[0] = t0
+    path2 = tmp_path / "dual_epoch.json"
+    a2 = SavingsTracker(path=str(path2), save_flush_every=26)
+    b2 = SavingsTracker(path=str(path2), save_flush_every=25)
+    for _ in range(25):
+        a2.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-dual",
+            timestamp=t0,
+        )
+    clock[0] = t0 + timedelta(hours=20)
+    b2.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-dual",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=21)
+    a2.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    d2 = SavingsTracker(path=str(path2), save_flush_every=1)
+
+    clock[0] = t0 + timedelta(hours=25)
+    a2.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-dual",
+        timestamp=clock[0],
+    )
+    a2.flush()
+
+    clock[0] = t0 + timedelta(hours=26)
+    d2.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    persisted2 = json.loads(path2.read_text(encoding="utf-8"))
+    assert persisted2["sessions"]["sess-dual"]["requests"] == 1
+    assert persisted2["session_merge_base"]["sess-dual"]["requests"] == 25
+
+    b2.flush()
+    reloaded2 = SavingsTracker(path=str(path2)).session_response("sess-dual")
+    assert reloaded2 is not None
+    assert reloaded2["requests"] == 27
+    assert reloaded2["tokens_saved"] == 270
+
+    # Finding 3: continuation recording a 2nd request after recreation cannot mask expired base.
+    clock[0] = t0
+    path3 = tmp_path / "masked_epoch.json"
+    a3 = SavingsTracker(path=str(path3), save_flush_every=26)
+    b3 = SavingsTracker(path=str(path3), save_flush_every=25)
+    for _ in range(25):
+        a3.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-masked",
+            timestamp=t0,
+        )
+    clock[0] = t0 + timedelta(hours=20)
+    b3.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-masked",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=21)
+    a3.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+
+    clock[0] = t0 + timedelta(hours=25)
+    a3.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-masked",
+        timestamp=clock[0],
+    )
+    a3.flush()
+
+    clock[0] = t0 + timedelta(hours=26)
+    b3.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-masked",
+        timestamp=clock[0],
+    )
+    b3.flush()
+    reloaded3 = SavingsTracker(path=str(path3)).session_response("sess-masked")
+    assert reloaded3 is not None
+    assert reloaded3["requests"] == 28
+    assert reloaded3["tokens_saved"] == 280
+
+    # Direct _merge_session_deltas check when base_snapshot explicitly equals recreated active row.
+    t0_iso = t0.isoformat().replace("+00:00", "Z")
+    t20_iso = (t0 + timedelta(hours=20)).isoformat().replace("+00:00", "Z")
+    t25_iso = (t0 + timedelta(hours=25)).isoformat().replace("+00:00", "Z")
+    t26_iso = (t0 + timedelta(hours=26)).isoformat().replace("+00:00", "Z")
+    active_row = {
+        "requests": 1,
+        "tokens_saved": 10,
+        "compression_savings_usd": 0.0,
+        "total_input_tokens": 40,
+        "total_input_cost_usd": 0.0,
+        "local_input_tokens": 40,
+        "first_activity_at": t25_iso,
+        "last_activity_at": t25_iso,
+    }
+    expired_row = {
+        "requests": 25,
+        "tokens_saved": 250,
+        "compression_savings_usd": 0.0,
+        "total_input_tokens": 1000,
+        "total_input_cost_usd": 0.0,
+        "local_input_tokens": 1000,
+        "first_activity_at": t0_iso,
+        "last_activity_at": t0_iso,
+    }
+    direct_merged = _merge_session_deltas(
+        {"sess-masked": active_row},
+        {
+            "sess-masked": {
+                "requests": 2,
+                "tokens_saved": 20,
+                "compression_savings_usd": 0.0,
+                "total_input_tokens": 80,
+                "total_input_cost_usd": 0.0,
+                "local_input_tokens": 80,
+                "first_activity_at": t20_iso,
+                "last_activity_at": t26_iso,
+                "base_snapshot": dict(active_row),
+            }
+        },
+        reference_time=t0 + timedelta(hours=26),
+        base_merge_base={"sess-masked": expired_row},
+    )
+    assert direct_merged["sess-masked"]["requests"] == 28
+    assert direct_merged["sess-masked"]["tokens_saved"] == 280
