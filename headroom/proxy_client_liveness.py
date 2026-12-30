@@ -59,14 +59,19 @@ def identity_mismatch(src: Any, recorded: Any, pid: int) -> bool:
         not isinstance(src, str)
         or isinstance(recorded, bool)
         or not isinstance(recorded, int | float)
-        or not math.isfinite(recorded)
     ):
         return False  # legacy / identity-less / corrupt record -- can't tell
+    try:
+        recorded_value = float(recorded)
+    except OverflowError:
+        return False
+    if not math.isfinite(recorded_value):
+        return False
     ident = proc_identity(pid)
     if ident is None or ident[0] != src:
         return False  # can't compare like-for-like -- don't claim mismatch
     # Start times are stable per process; >1s apart means a different process.
-    return abs(ident[1] - float(recorded)) > 1.0
+    return abs(ident[1] - recorded_value) > 1.0
 
 
 def marker_pid_reused(marker: Path, pid: int) -> bool:
