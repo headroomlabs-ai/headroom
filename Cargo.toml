@@ -125,6 +125,13 @@ codegen-units = 1
 [profile.release.package.headroom-proxy]
 overflow-checks = true
 
+# The `_core` Python extension is stripped by the linker instead, from
+# `crates/headroom-py/build.rs`. On macOS rustc strips with `rust-objcopy`,
+# which can leave the Mach-O string table 4-byte aligned; recent dyld refuses
+# to load that ("mis-aligned LINKEDIT string pool").
+[profile.release.package.headroom-py]
+strip = false
+
 # Fast-to-compile profile for CI test wheels. The shipped wheel uses
 # `release` (lto + codegen-units=1) for runtime/size; CI only needs a working
 # extension, so trade runtime perf for ~parallel, lto-free compilation. Used

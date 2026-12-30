@@ -730,7 +730,8 @@ a_file.py:1:content
 m_file.py:1:content
 z_file.py:2:later content
 """
-        compressor = SearchCompressor()
+        # With CCR on, an unmarked regrouping goes back verbatim.
+        compressor = SearchCompressor(SearchCompressorConfig(enable_ccr=False))
         result = compressor.compress(content)
 
         lines = [
