@@ -8167,26 +8167,41 @@ class OpenAIHandlerMixin:
         # Waste-signal detection for the Responses path (#820). The transform
         # pipeline never runs here (compression goes through CompressionUnits),
         # so parse a telemetry-only message conversion directly, behind the
-        # same >100 saved-token gate as TransformPipeline.apply.
+        # same >100 saved-token gate as TransformPipeline.apply and the same
+        # 100k-token limit, plus a body-byte cap: this text is untrusted and
+        # the parse must stay bounded however large the request is.
         #
-        # Off the event loop: parse_messages tokenizes, regex-scans and hashes
-        # the whole re-sent conversation (~40 ms/MB), and Codex re-sends
-        # multi-MB inputs every turn. Inline, that stalled every other
-        # in-flight request on the process for the duration of a statistic.
+        # Off the event loop: parse_messages tokenizes, scans and hashes the
+        # whole re-sent conversation (~40 ms/MB), and Codex re-sends multi-MB
+        # inputs every turn. Inline, that stalled every other in-flight
+        # request on the process for the duration of a statistic.
         waste_signals_dict: dict[str, int] | None = None
         if tokens_saved > 100:
             try:
-                from headroom.parser import parse_messages
+                from headroom.parser import MAX_WASTE_SIGNAL_BODY_BYTES, parse_messages
+                from headroom.transforms.pipeline import MAX_WASTE_SIGNAL_DETECTION_TOKENS
 
-                _, _, _waste = await asyncio.to_thread(
-                    parse_messages,
-                    _responses_input_to_waste_messages(instructions, input_data),
-                    tokenizer,
+                if len(original_body_bytes) <= MAX_WASTE_SIGNAL_BODY_BYTES:
+
+                    def _responses_waste_signals() -> dict[str, int] | None:
+                        waste_messages = _responses_input_to_waste_messages(
+                            instructions, input_data
+                        )
+                        if (
+                            tokenizer.count_messages(waste_messages)
+                            > MAX_WASTE_SIGNAL_DETECTION_TOKENS
+                        ):
+                            return None
+                        _, _, _waste = parse_messages(waste_messages, tokenizer)
+                        return _waste.to_dict() if _waste.total() > 0 else None
+
+                    waste_signals_dict = await asyncio.to_thread(_responses_waste_signals)
+            except Exception as exc:
+                logger.debug(
+                    "[%s] /v1/responses waste-signal detection skipped: %s",
+                    request_id,
+                    describe_exception(exc),
                 )
-                if _waste.total() > 0:
-                    waste_signals_dict = _waste.to_dict()
-            except Exception:
-                pass
 
         client_response_tools = body.get("tools")
         responses_retrieval_eligible = not _bypass and _adds_retrieval_tool(body)
@@ -13061,6 +13076,10 @@ class OpenAIHandlerMixin:
                 pipeline_kwargs["protect_recent"] = view_recent(body, int(protect_recent))
             if protect_analysis_context is not None:
                 pipeline_kwargs["protect_analysis_context"] = bool(protect_analysis_context)
+            # A native model message with no view content still ends a turn.
+            turn_breaks = view_breaks(body)
+            if turn_breaks:
+                pipeline_kwargs["turn_breaks"] = turn_breaks
             if frozen_message_count is not None:
                 frozen_message_count = view_count(body, frozen_message_count)
                 pipeline_kwargs["frozen_message_count"] = frozen_message_count
@@ -13288,7 +13307,13 @@ class OpenAIHandlerMixin:
                 # are recomputed from the request (headroom.cache.prefix_replay).
                 # An explicit frozen_message_count is ignored: a frozen message
                 # would go out raw where an earlier turn sent it compressed.
-                kwargs = {k: v for k, v in pipeline_kwargs.items() if k != "frozen_message_count"}
+                # The breaks grow every turn, so they stay out of the memo scope;
+                # the memo key already follows the tail boundaries they set.
+                kwargs = {
+                    k: v
+                    for k, v in pipeline_kwargs.items()
+                    if k not in ("frozen_message_count", "turn_breaks")
+                }
                 kwargs["prefix_replay_guaranteed"] = True
                 # A native body's protect_recent counts native messages: each
                 # earlier turn gets the view window it had when it was latest.
@@ -13297,7 +13322,7 @@ class OpenAIHandlerMixin:
                 )
 
                 def apply(msgs, frozen):  # noqa: ANN001, ANN202
-                    call = dict(kwargs)
+                    call = {**kwargs, "turn_breaks": turn_breaks}
                     if native_recent is not None:
                         call["protect_recent"] = view_recent_at(body, native_recent, len(msgs))
                     return pipeline.apply(
@@ -13314,8 +13339,7 @@ class OpenAIHandlerMixin:
                     # The window depends on native boundaries the memo key
                     # (view messages only) cannot see.
                     use_memo=native_recent is None,
-                    # A native model message with no view content still ends a turn.
-                    breaks=view_breaks(body),
+                    breaks=turn_breaks,
                 )
                 final = result.messages
                 if _turn is not None:
