@@ -119,7 +119,9 @@ ignored and the proxy starts without the middleware, as it did before #4737.
   regional hosts of the default Vertex target). On a mismatch it restores the client's own
   `Authorization`. The bearer may have been minted by then, but it is not sent. The check before
   routing still runs first and avoids that mint when headers or path already decide the host.
-  LiteLLM/any-llm backends use their own HTTP clients and send to the operator's backend only.
+  LiteLLM/any-llm backends use their own HTTP clients. The operator's `--backend` gets the bearer; a
+  backend that a routing extension's `RouteAdvice` picks does not, and uses that provider's own key.
+  The Claude subscription poller never adopts the minted bearer.
 - Static `HEADROOM_OAUTH2_HEADERS` are installed on LiteLLM's backend headers only, so they are
   never attached to a client-chosen `x-headroom-base-url` host.
 

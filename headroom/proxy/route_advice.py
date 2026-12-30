@@ -190,7 +190,9 @@ class BackendResolver:
         try:
             from headroom.backends.litellm import LiteLLMBackend
 
-            return LiteLLMBackend(provider=provider)
+            backend = LiteLLMBackend(provider=provider)
+            backend.from_route_advice = True
+            return backend
         except Exception as exc:  # noqa: BLE001 - never fail a request for this
             log.warning(
                 "route advice: cannot build a backend for %r (%s); "

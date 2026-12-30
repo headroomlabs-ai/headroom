@@ -72,6 +72,11 @@ from headroom.proxy.project_policy import split_project_path
 
 from .provider import OAuth2Error
 
+try:
+    from headroom.proxy.upstream_trust import operator_upstream_bearer
+except ImportError:  # older core: nothing reads it there
+    operator_upstream_bearer = ContextVar("headroom_operator_upstream_bearer", default=None)
+
 log = logging.getLogger("headroom_oauth2")
 
 _BASE_URL_HEADER = b"x-headroom-base-url"
@@ -79,6 +84,16 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _CLOUDCODE_STREAM_PATH = "/v1internal:streamGenerateContent"
 
 Origin = tuple[str, str, int]
+
+
+def _idna_host(host: str) -> str | None:
+    """The ASCII form httpx dials for an internationalized ``host``."""
+    import httpx
+
+    try:
+        return httpx.URL(scheme="https", host=host).raw_host.decode("ascii")
+    except httpx.InvalidURL:
+        return None
 
 
 def _origin(value: str | None, *, require_scheme: bool = False) -> Origin | None:
@@ -101,6 +116,8 @@ def _origin(value: str | None, *, require_scheme: bool = False) -> Origin | None
             return None
         host = parsed.hostname
         port = parsed.port
+        if host and not host.isascii():
+            host = _idna_host(host)
     except ValueError:
         return None
     if not host:
@@ -536,9 +553,11 @@ class OAuth2Middleware:
         injected = _injected_bearer.set(
             _InjectedBearer(token, _header_map(scope).get("authorization"), self.upstream_origins)
         )
+        operator_bearer = operator_upstream_bearer.set(token)
         try:
             await self.app(dict(scope, headers=headers), receive, send)
         finally:
+            operator_upstream_bearer.reset(operator_bearer)
             _injected_bearer.reset(injected)
 
     @staticmethod

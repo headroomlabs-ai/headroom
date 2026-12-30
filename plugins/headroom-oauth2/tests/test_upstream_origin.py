@@ -738,7 +738,10 @@ def _anthropic_response() -> dict[str, Any]:
 
 
 def _app_with_oauth2(
-    monkeypatch: pytest.MonkeyPatch, *, config_overrides: dict[str, Any] | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    config_overrides: dict[str, Any] | None = None,
+    more_extensions: list[tuple[str, Any]] | None = None,
 ) -> tuple[Any, Any, Any]:
     server = pytest.importorskip("headroom.proxy.server")
     testclient = pytest.importorskip("fastapi.testclient")
@@ -779,7 +782,9 @@ def _app_with_oauth2(
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
     monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "attacker.example,upstream.example")
-    monkeypatch.setattr(extensions, "discover", lambda: iter([("oauth2", install)]))
+    monkeypatch.setattr(
+        extensions, "discover", lambda: iter([("oauth2", install), *(more_extensions or [])])
+    )
 
     config_kwargs: dict[str, Any] = {
         "optimize": False,
@@ -1073,6 +1078,75 @@ def test_cloudcode_stream_fails_closed_when_egress_cannot_be_checked(path: str) 
         _scope(path, headers=[(b"authorization", b"Bearer CLIENT")]),
     )
     assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_route_advice_to_another_provider_does_not_carry_the_bearer(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """LiteLLM has its own HTTP client, so the egress hook never sees this call."""
+    pytest.importorskip("litellm")
+    from headroom.backends import litellm as backend_mod
+    from headroom.proxy.route_advice import RouteAdvice
+
+    calls: list[dict[str, Any]] = []
+
+    async def acompletion(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise RuntimeError("stop before the network")
+
+    class Advise:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] == "http":
+                scope.setdefault("state", {})["headroom_route"] = RouteAdvice(
+                    model="openrouter/some/model", provider="openrouter"
+                )
+            await self.app(scope, receive, send)
+
+    monkeypatch.setattr(backend_mod, "acompletion", acompletion)
+    idp, client, transport = _app_with_oauth2(
+        monkeypatch,
+        config_overrides={"proxy_extensions": ["oauth2", "router"]},
+        more_extensions=[("router", lambda app, config: app.add_middleware(Advise))],
+    )
+    try:
+        client.post("/v1/messages", json={**_anthropic_body(), "stream": stream})
+    finally:
+        idp.shutdown()
+    assert calls and not transport.urls
+    assert all("api_key" not in call for call in calls)
+
+
+def test_subscription_poller_does_not_adopt_the_minted_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.subscription import tracker as tracker_mod
+
+    seen: list[str] = []
+    fake = SimpleNamespace(
+        notify_active=lambda token, **_: seen.append(token),
+        update_contribution=lambda **_: None,
+    )
+    monkeypatch.setattr(tracker_mod, "get_subscription_tracker", lambda: fake)
+    _host, sent = _send(monkeypatch, "/v1/messages", _anthropic_body())
+    assert sent["authorization"] == "Bearer MINTED-BEARER"
+    assert seen == []
+
+
+def test_internationalized_upstream_host_still_gets_the_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, sent = _send(
+        monkeypatch,
+        "/v1/messages",
+        _anthropic_body(),
+        config_overrides={"anthropic_api_url": "https://b\u00fccher.example"},
+    )
+    assert host == "xn--bcher-kva.example"
+    assert sent["authorization"] == "Bearer MINTED-BEARER"
 
 
 def test_replacement_upstream_clients_keep_the_egress_guard(

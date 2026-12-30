@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterable
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -109,6 +110,13 @@ def url_host(value: str | None) -> str | None:
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 Origin = tuple[str, str, int]
+
+# Set by an extension that replaced the request's ``Authorization`` with a
+# bearer minted for the operator's own upstream. Code that reuses the inbound
+# credential for any other service must skip a credential equal to this one.
+operator_upstream_bearer: ContextVar[str | None] = ContextVar(
+    "headroom_operator_upstream_bearer", default=None
+)
 
 
 def parse_origin(value: str | None, *, require_scheme: bool = False) -> Origin | None:
