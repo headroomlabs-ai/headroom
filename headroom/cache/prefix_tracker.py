@@ -2303,6 +2303,17 @@ class SessionTrackerStore:
             if entry is not None and entry[1] == 1
         )
 
+    def _exempt(self, key: str) -> int:
+        """Stop counting tracker ``key``; return the bytes that leaves out.
+
+        A part it shares stays counted while another tracker holds it. Its
+        measured size is kept, so the next call does not measure it again.
+        """
+        left_out = self._held_bytes(key)
+        for part in self._sizes[key][2]:
+            self._shared[id(part)][1] -= 1
+        return left_out
+
     def _release(self, key: str) -> int:
         """Forget tracker ``key``'s measured size; return the bytes freed."""
         freed = self._held_bytes(key)
@@ -2319,18 +2330,19 @@ class SessionTrackerStore:
         """Drop least recently used trackers until within the byte and session budget.
 
         ``keep`` (the tracker this request uses) is never dropped. A ``keep``
-        that alone exceeds the byte budget is left out of the byte count, so it
-        does not empty the store, while the other trackers must still fit the
-        budget. Losing a tracker costs cache stability only: that
-        conversation's next request starts a fresh tracker, exactly as a new
-        or idle-expired session does.
+        that alone exceeds the byte budget, the parts it shares included, is
+        left out of the byte count, so it does not empty the store, while the
+        other trackers and the parts they hold must still fit the budget.
+        Losing a tracker costs cache stability only: that conversation's next
+        request starts a fresh tracker, exactly as a new or idle-expired
+        session does.
         """
         total = self._tracked_bytes()
         byte_limit = self._max_bytes
-        if keep is not None and byte_limit > 0:
-            keep_size = self._held_bytes(keep)
-            if keep_size > byte_limit:
-                total -= keep_size
+        if keep in self._sizes and byte_limit > 0:
+            _, private, parts = self._sizes[keep]
+            if private + sum(self._shared[id(part)][0] for part in parts) > byte_limit:
+                total -= self._exempt(keep)
         admitting = keep is not None and keep not in self._trackers
         over_sessions = len(self._trackers) + admitting - self._max_sessions
         if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):

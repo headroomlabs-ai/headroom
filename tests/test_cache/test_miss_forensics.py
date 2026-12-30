@@ -1343,6 +1343,57 @@ class TestFingerprintMemory:
         tools = {id(t._last_key_fingerprint.tools) for t in store._trackers.values()}
         assert len(tools) == 2
 
+    @staticmethod
+    def _oversized_store(private_kib: dict[str, int], sharing: tuple[str, ...]):
+        """A store with a 1 MiB budget, trackers of about ``private_kib`` each
+        (least recently used first) and one catalogue held by ``sharing``."""
+        tools = [_tool(f"shared_{i}") for i in range(180)]
+        store = SessionTrackerStore()
+        for n, (key, kib) in enumerate(private_kib.items()):
+            tracker = store.get_or_create(key, "anthropic")
+            tracker._last_activity = time.time() - 100 + n
+            tracker._last_original_messages = [{"role": "user", "content": "x" * (kib * 1024)}]
+            if key in sharing:
+                tracker._last_key_fingerprint = RequestKeyFingerprint.from_request(
+                    {"model": "m", "tools": copy.deepcopy(tools)}
+                )
+        store._max_bytes = 1024 * 1024
+        catalogue = _fingerprints_size(store._trackers[sharing[0]]._last_key_fingerprint.tools)
+        assert 24 * 1024 < catalogue < 64 * 1024
+        return store, catalogue
+
+    def test_oversized_active_session_keeps_a_warm_one_sharing_its_catalogue(self):
+        """The active tracker exceeds the budget only with the shared catalogue."""
+        store, catalogue = self._oversized_store({"warm": 4, "active": 1008}, ("warm", "active"))
+        private = store._held_bytes("active") if store._tracked_bytes() else 0
+        assert private < store._max_bytes < private + catalogue
+        for _ in range(2):  # the exemption must not skew the next measurement
+            store.get_or_create("active", "anthropic")
+            assert set(store._trackers) == {"warm", "active"}
+        assert store._budget_evictions == 0
+
+    def test_shared_catalogue_counts_for_the_sessions_beside_an_oversized_one(self):
+        """Others fit on their own bytes, but not with the catalogue they hold."""
+        store, catalogue = self._oversized_store(
+            {"old": 505, "new": 505, "active": 1100}, ("old", "new", "active")
+        )
+        store._tracked_bytes()
+        others = store._held_bytes("old") + store._held_bytes("new")
+        assert others < store._max_bytes < others + catalogue
+        store.get_or_create("active", "anthropic")
+        assert set(store._trackers) == {"new", "active"}
+
+    def test_catalogue_held_only_by_the_oversized_session_is_not_charged(self):
+        store, _ = self._oversized_store({"warm": 1010, "active": 1008}, ("active",))
+        store.get_or_create("active", "anthropic")
+        assert set(store._trackers) == {"warm", "active"}
+
+    def test_active_session_within_the_budget_still_counts(self):
+        store, _ = self._oversized_store({"warm": 600, "active": 600}, ("warm", "active"))
+        store.get_or_create("active", "anthropic")
+        assert set(store._trackers) == {"active"}
+        assert store._tracked_bytes() <= store._max_bytes
+
     def test_eviction_releases_a_catalogue_with_its_last_holder(self):
         groups = [(f"a{i}", "a") for i in range(3)] + [("b", "b")]
         store, _, _ = self._catalogue_store(groups)
