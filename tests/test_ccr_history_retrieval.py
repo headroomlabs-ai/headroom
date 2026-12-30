@@ -670,7 +670,9 @@ def _held_strings(root: Any) -> Iterator[str]:
 
 
 @pytest.mark.parametrize("level", ["full", "no_content", "none"])
-def test_nothing_of_the_request_outlives_it(monkeypatch: pytest.MonkeyPatch, level: str) -> None:
+def test_nothing_of_the_request_outlives_it(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, level: str
+) -> None:
     from headroom.ccr import history_index
     from headroom.transforms import mixed_content, tag_protector
 
@@ -680,12 +682,13 @@ def test_nothing_of_the_request_outlives_it(monkeypatch: pytest.MonkeyPatch, lev
     blob = canary * 40
     text = _Tracked(json.dumps({"rows": [blob, blob], "note": f"<x>{canary}</x>\n" * 5}))
     alive = weakref.ref(text)
+    gc.disable()  # freed by reference counting alone, not by a later collection
+    request.addfinalizer(gc.enable)
     index = HistoryIndex([text])
     key = hashlib.sha256(blob.encode()).hexdigest()[:12]
     assert index.get(key) == blob
 
     del index, text
-    gc.collect()
 
     assert alive() is None
     for module in (history_index, mixed_content, tag_protector):
@@ -694,3 +697,16 @@ def test_nothing_of_the_request_outlives_it(monkeypatch: pytest.MonkeyPatch, lev
         assert not [s for s in _held_strings(state) if canary in s], module.__name__
     assert key.encode() not in {k for ids in history_index._hash_cache.values() for k in ids}
     assert bool(history_index._hash_cache) == (level != "none")
+
+
+def test_row_arrays_do_not_keep_nested_json_strings_alive() -> None:
+    from headroom.ccr import history_index
+
+    inner = json.dumps(["S" * 600])
+    list(history_index._json_arrays(json.dumps({"a": [inner]})))
+
+    assert not [
+        o
+        for o in gc.get_objects()
+        if type(o) is list and any("S" * 600 in x for x in o if type(x) is str)
+    ]

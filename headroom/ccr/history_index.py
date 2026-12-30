@@ -216,10 +216,14 @@ def _json_arrays(text: str) -> Iterator[str]:
 
     try:
         yield from discover(doc)
+        for inner in nested:
+            yield from _json_arrays(inner)
     except RecursionError:
         return
-    for inner in nested:
-        yield from _json_arrays(inner)
+    finally:
+        # ``write`` refers to itself, so it and ``nested`` wait for the cycle
+        # collector: drop the request's strings now.
+        nested.clear()
 
 
 class _ArrayRef(NamedTuple):
@@ -382,10 +386,12 @@ class HistoryIndex:
             owners = self._texts_by_id().get(_keyed(key.encode()), [])
             found: set[str | None] = set()
             # A 12-char key must agree across every text that answers it.
-            for text in owners if len(key) == _ROW_HASH_CHARS else owners[:1]:
+            for text in dict.fromkeys(owners) if len(key) == _ROW_HASH_CHARS else owners[:1]:
                 value = _text_entries(text).get(key)
                 if value is not None:
                     found.add(None if value == _AMBIGUOUS else _resolve(value))
+                if len(found) > 1:
+                    break
             self._found[key] = found.pop() if len(found) == 1 else None
         return self._found[key]
 
