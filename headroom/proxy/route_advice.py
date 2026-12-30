@@ -190,6 +190,9 @@ class BackendResolver:
         try:
             from headroom.backends.litellm import LiteLLMBackend
 
+            if isinstance(self._default, LiteLLMBackend) and self._default.provider == provider:
+                # Same provider, so the operator's own backend and credentials.
+                return self._default
             backend = LiteLLMBackend(provider=provider)
             backend.from_route_advice = True
             return backend

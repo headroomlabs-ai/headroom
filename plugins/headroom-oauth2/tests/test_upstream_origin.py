@@ -1080,11 +1080,15 @@ def test_cloudcode_stream_fails_closed_when_egress_cannot_be_checked(path: str) 
     assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_route_advice_to_another_provider_does_not_carry_the_bearer(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    """LiteLLM has its own HTTP client, so the egress hook never sees this call."""
+def _advised_litellm_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    *,
+    stream: bool = False,
+    config_overrides: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """LiteLLM calls for a ``/v1/messages`` request that a routing extension advised."""
     pytest.importorskip("litellm")
     from headroom.backends import litellm as backend_mod
     from headroom.proxy.route_advice import RouteAdvice
@@ -1102,14 +1106,14 @@ def test_route_advice_to_another_provider_does_not_carry_the_bearer(
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
             if scope["type"] == "http":
                 scope.setdefault("state", {})["headroom_route"] = RouteAdvice(
-                    model="openrouter/some/model", provider="openrouter"
+                    model=model, provider=provider
                 )
             await self.app(scope, receive, send)
 
     monkeypatch.setattr(backend_mod, "acompletion", acompletion)
     idp, client, transport = _app_with_oauth2(
         monkeypatch,
-        config_overrides={"proxy_extensions": ["oauth2", "router"]},
+        config_overrides={"proxy_extensions": ["oauth2", "router"], **(config_overrides or {})},
         more_extensions=[("router", lambda app, config: app.add_middleware(Advise))],
     )
     try:
@@ -1117,7 +1121,33 @@ def test_route_advice_to_another_provider_does_not_carry_the_bearer(
     finally:
         idp.shutdown()
     assert calls and not transport.urls
+    return calls
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_route_advice_to_another_provider_does_not_carry_the_bearer(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """LiteLLM has its own HTTP client, so the egress hook never sees this call."""
+    calls = _advised_litellm_calls(
+        monkeypatch, "openrouter", "openrouter/some/model", stream=stream
+    )
     assert all("api_key" not in call for call in calls)
+
+
+def test_route_advice_within_the_operator_backend_keeps_the_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    calls = _advised_litellm_calls(
+        monkeypatch,
+        "openai",
+        "openai/gpt-5-mini",
+        config_overrides={"backend": "litellm-openai"},
+    )
+    assert {(call["model"], call.get("api_key")) for call in calls} == {
+        ("openai/gpt-5-mini", "MINTED-BEARER")
+    }
 
 
 def test_subscription_poller_does_not_adopt_the_minted_bearer(
