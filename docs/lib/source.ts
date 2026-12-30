@@ -1,5 +1,13 @@
 import { loader } from 'fumadocs-core/source';
-import { docs } from '../.source/server';
+import { defineDocs } from 'fumadocs-mdx/macro' with { type: 'macro' };
+
+const docs = defineDocs({
+  dir: 'content/docs',
+  docs: {
+    async: false,
+    postprocess: { includeProcessedMarkdown: true },
+  },
+});
 
 export const source = loader({
   baseUrl: '/docs',

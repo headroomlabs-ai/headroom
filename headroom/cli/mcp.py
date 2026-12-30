@@ -7,6 +7,13 @@ needing API key access.
 
 import click
 
+from headroom.exceptions import ConfigurationError
+from headroom.proxy.bind_policy import (
+    MCP_TOKEN_ENV,
+    effective_mcp_http_host,
+    enforce_mcp_http_bind_policy,
+)
+
 from .main import main
 
 DEFAULT_PROXY_URL = "http://127.0.0.1:8787"
@@ -337,6 +344,15 @@ def mcp_status() -> None:
     help="HTTP endpoint path",
 )
 @click.option(
+    "--token",
+    default=None,
+    envvar=MCP_TOKEN_ENV,
+    help=(
+        "Bearer token required from non-loopback HTTP clients "
+        "(prefer HEADROOM_MCP_TOKEN; --token is visible in process listings)"
+    ),
+)
+@click.option(
     "--direct",
     is_flag=True,
     help="(Deprecated, ignored) Direct CompressionStore access is no longer supported",
@@ -352,6 +368,7 @@ def mcp_serve(
     host: str,
     port: int,
     path: str,
+    token: str | None,
     direct: bool,
     debug: bool,
 ) -> None:
@@ -392,6 +409,17 @@ def mcp_serve(
 
     transport = transport.lower()
 
+    resolved_token: str | None = None
+    effective_host = host
+    if transport == "http":
+        effective_host = effective_mcp_http_host(host)
+        try:
+            resolved_token = enforce_mcp_http_bind_policy(
+                effective_host, token, warn_open_bind=False
+            )
+        except ConfigurationError as exc:
+            raise click.ClickException(str(exc)) from None
+
     # Use default if not specified
     effective_proxy_url = proxy_url or DEFAULT_PROXY_URL
 
@@ -406,7 +434,13 @@ def mcp_serve(
     async def run() -> None:
         try:
             if transport == "http":
-                await server.run_streamable_http(host=host, port=port, path=path, debug=debug)
+                await server.run_streamable_http(
+                    host=effective_host,
+                    port=port,
+                    path=path,
+                    debug=debug,
+                    token=resolved_token,
+                )
             else:
                 await server.run_stdio()
         finally:

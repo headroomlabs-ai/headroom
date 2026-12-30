@@ -2009,16 +2009,11 @@ impl LogCompressor {
         // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
         // "permission denied"). Keep the unclassified lines that stand out.
         let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
-        let mut line_cap = adaptive_max;
         if selected.is_empty() {
-            // `compute_optimal_k` never goes below its minimum of 10, even
-            // when `max_total_lines` is smaller. Lines kept by the fallback
-            // were not kept before, so they honour the configured cap.
-            line_cap = adaptive_max.min(self.config.max_total_lines);
             // Cap here, while candidates are still ranked by rarity: the
             // global cap below orders reserved lines by position, so more
             // reserved lines than it keeps would lose the rarest one.
-            let cap = self.config.max_errors.min(line_cap);
+            let cap = self.config.max_errors.min(adaptive_max);
             for line in self.select_unclassified_outliers(log_lines, cap) {
                 fallback_numbers.insert(line.line_number);
                 selected.insert(line);
@@ -2050,7 +2045,7 @@ impl LogCompressor {
         }
 
         let mut ordered: Vec<LogLine> = selected.into_iter().collect();
-        if ordered.len() > line_cap {
+        if ordered.len() > adaptive_max {
             let mut reserved =
                 if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
                     pytest_cap_reserve(log_lines, &short_summary)
@@ -2071,8 +2066,8 @@ impl LogCompressor {
                     ordered.push(line.clone());
                 }
             }
-            stats.lines_dropped_by_global_cap += ordered.len() - line_cap;
-            // Sort reserved lines first, then by score desc; take top line_cap,
+            stats.lines_dropped_by_global_cap += ordered.len() - adaptive_max;
+            // Sort reserved lines first, then by score desc; take top adaptive_max,
             // restore line order.
             ordered.sort_by(|a, b| {
                 reserved
@@ -2094,7 +2089,7 @@ impl LogCompressor {
                     })
                     .then_with(|| a.line_number.cmp(&b.line_number))
             });
-            ordered.truncate(line_cap);
+            ordered.truncate(adaptive_max);
             ordered.sort_by_key(|l| l.line_number);
         }
         ordered
@@ -4099,8 +4094,7 @@ mod tests {
 
     #[test]
     fn fallback_honours_a_line_cap_below_ten() {
-        // compute_optimal_k never returns less than 10 for diverse input;
-        // the fallback must still stay within max_total_lines.
+        // max_total_lines wins over the usual minimum of 10 lines.
         let words = [
             "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
         ];
