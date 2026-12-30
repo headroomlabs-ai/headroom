@@ -35,7 +35,7 @@ from typing import Any
 from headroom.log_safety import describe_exception, log_token
 from headroom.proxy.condense_outcomes import get_condense_outcomes
 from headroom.proxy.conversation_savings import get_conversation_savings
-from headroom.proxy.row_write import commit_row
+from headroom.proxy.row_write import commit_row, stop_if_withdrawn
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
     headline_tokens_saved,
@@ -678,6 +678,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     )
     from headroom.telemetry.session import record_outcome
 
+    stop_if_withdrawn()
+
     # GitHub Copilot: requests routed to the Copilot API travel on the OpenAI or
     # Anthropic wire, so the handlers stamp the wire provider. Relabel to
     # "copilot" here — the single outcome funnel — so the dashboard shows the
@@ -786,6 +788,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                 outcome.request_id,
                 describe_exception(exc),
             )
+
+    stop_if_withdrawn()  # the row went to another replica during that await
 
     # Project attribution: explicit outcome field wins, else the value the
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.

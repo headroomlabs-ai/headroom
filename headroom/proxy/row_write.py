@@ -27,12 +27,16 @@ class RowWrite:
 ROW_WRITE: ContextVar[RowWrite | None] = ContextVar("headroom_row_write", default=None)
 
 
-def commit_row() -> None:
-    """Call right before a row's first lasting effect, with no await between.
-    Ends the write, as a cancel would, when its caller withdrew the row."""
+def stop_if_withdrawn() -> None:
+    """End the write, as a cancel would, when its caller withdrew the row."""
     row = ROW_WRITE.get()
-    if row is None:
-        return
-    if row.withdrawn:
+    if row is not None and row.withdrawn:
         raise asyncio.CancelledError
-    row.committed = True
+
+
+def commit_row() -> None:
+    """Call right before a row joins the totals, with no await between."""
+    stop_if_withdrawn()
+    row = ROW_WRITE.get()
+    if row is not None:
+        row.committed = True

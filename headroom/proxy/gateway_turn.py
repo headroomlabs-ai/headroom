@@ -1401,7 +1401,9 @@ async def book_left_over(proxy: Any, turn_id: str | None = None) -> tuple[bool, 
     another booking of them is still running."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     booked = retry = False
-    for name in shared.left_over(turn_id) if shared is not None else ():
+    if shared is None:
+        return booked, retry
+    for name in shared.left_over(turn_id):
         record = shared.take_left(name)
         if not isinstance(record, dict):
             retry = retry or record is CLAIMED or record is UNAVAILABLE
@@ -3048,9 +3050,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             return await book_claimed_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
-        if left_booked and (forwarded is None or forwarded.status_code == 404):
-            return _late_answer(turn_id, usage)
-        if reason is not None:
+        if reason is not None and not left_booked:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(
                 "gateway turn %s: answering unknown_turn, no shared record here; owner "
@@ -3059,7 +3059,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 owner_of(turn_id),
                 reason,
             )
-        if forwarded is not None:
+        if forwarded is not None and not (left_booked and forwarded.status_code == 404):
             return forwarded
         if claim_unsettled or late_unsettled or left_unsettled:
             # The shared record may be claimed with nobody booking it yet (a
@@ -3069,6 +3069,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 "shared_store_unavailable",
                 f"Turn {turn_id!r} cannot be confirmed as booked yet; retry the same relay.",
             )
+        if left_booked:  # and nothing else is owed for the turn
+            return _late_answer(turn_id, usage)
         return _error(
             404,
             "unknown_turn",

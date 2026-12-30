@@ -2640,3 +2640,33 @@ def test_an_expiry_cut_short_by_shutdown_is_booked_elsewhere(three_ledgers, monk
     b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
     b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
     assert [ledger.output for ledger in ledgers] == [0, 5, 0]
+
+
+def test_a_relay_is_told_to_retry_when_its_own_correction_is_unreachable(
+    three_ledgers, monkeypatch
+):
+    """A's expiry was cut short by its shutdown, and B books the row it left.
+    B then cannot read the tombstone for the relay's own usage: it must answer
+    retry, not done, and the retry books that usage."""
+    from headroom.proxy import gateway_turn
+
+    (a, b, _), ledgers = three_ledgers
+    clock = FakeClock(monkeypatch, [a, b])
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-left-estimate")).json()["turn_id"]
+    _block_row(monkeypatch, proxy, 1, "before")
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+
+    async def expire_then_shut_down() -> None:
+        proxy.gateway_turns.sweep()
+        await gateway_turn.drain_bookings(0.05)
+
+    a.portal.call(expire_then_shut_down)
+    shared = b.app.state.proxy.gateway_shared_turns
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "dig_up", lambda *args: (gateway_turn.UNAVAILABLE, False))
+        assert _relay(b, turn_id).status_code == 503
+    assert ledgers[1].spend > 0  # the estimate A left
+    assert _relay(b, turn_id).json()["status"] == "late"
+    assert _relay(b, turn_id).status_code == 404
+    assert [ledger.output for ledger in ledgers] == [0, 7, 0]
