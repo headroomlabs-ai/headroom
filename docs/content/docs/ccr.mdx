@@ -214,6 +214,7 @@ HEADROOM_CCR_RETRIEVAL=context headroom proxy
 - A Headroom marker whose original is no longer in the request (the client compacted or cleared it) is replaced by `[full output no longer available; rerun the tool if needed]`. A bare hex ID is left alone.
 - Requests that rely on server-side history (`previous_response_id`) are not shortened.
 - `HEADROOM_CCR_COPY=late` also keeps a copy in memory of an original that is about to be lost: the model wrote its ID, or the client will not resend it. Capped by `HEADROOM_CCR_COPY_MAX_BYTES` (256 MB) and `HEADROOM_CCR_COPY_TTL_SECONDS` (1800). Never written to disk, and off under `HEADROOM_STATE=none`.
+- Only proxied HTTP requests are shortened this way. WebSocket traffic, and the SDK or MCP server used without the proxy, forward originals.
 - `HEADROOM_CCR_BACKEND` and `HEADROOM_COMPRESS_SESSION_STORE` win: with either set, context mode stays off.
 
 Limits:

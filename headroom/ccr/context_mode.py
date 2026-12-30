@@ -164,14 +164,10 @@ class ContextBackend:
     #: The store neither caps nor sweeps this backend; it bounds itself.
     expires_entries = True
 
-    def __init__(self) -> None:
-        # A library or MCP server process has no requests to read from.
-        self._unscoped: dict[str, CompressionEntry] = {}
-
     def get(self, hash_key: str) -> CompressionEntry | None:
         state = current()
         if state is None:
-            return self._unscoped.get(hash_key) or SAVED.get(hash_key)
+            return SAVED.get(hash_key)
         entry = state.entries.get(hash_key)
         if entry is not None:
             return entry
@@ -197,11 +193,8 @@ class ContextBackend:
     def set(self, hash_key: str, entry: CompressionEntry) -> bool:
         """False makes the caller keep the original instead of cutting it."""
         state = current()
-        if state is None:
-            if ContextMiddleware.serving:
-                return False
-            self._unscoped[hash_key] = entry
-            return True
+        if state is None:  # no request to read it back from
+            return False
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
         if state.no_resend and not late_copy():
@@ -211,8 +204,7 @@ class ContextBackend:
 
     def delete(self, hash_key: str) -> bool:
         state = current()
-        entries = state.entries if state else self._unscoped
-        found = entries.pop(hash_key, None) is not None
+        found = bool(state and state.entries.pop(hash_key, None))
         SAVED.delete(hash_key)
         return found
 
@@ -220,13 +212,11 @@ class ContextBackend:
         return self.get(hash_key) is not None
 
     def clear(self) -> None:
-        self._unscoped.clear()
         SAVED.clear()
 
     def keys(self) -> list[str]:
         state = current()
-        mine = state.entries if state else self._unscoped
-        return list(dict.fromkeys([*mine, *SAVED.keys()]))
+        return list(dict.fromkeys([*(state.entries if state else ()), *SAVED.keys()]))
 
     def count(self) -> int:
         return len(self.keys())
@@ -293,9 +283,6 @@ def _model_text(node: Any, key: str = "") -> list[str]:
 class ContextMiddleware:
     """One :class:`RequestState` per request; watches the reply for written IDs."""
 
-    #: Set once a proxy serves requests: from then on an original needs one.
-    serving = False
-
     def __init__(self, app: Any) -> None:
         self.app = app
 
@@ -303,7 +290,6 @@ class ContextMiddleware:
         if scope["type"] not in ("http", "websocket") or not context_mode():
             await self.app(scope, receive, send)
             return
-        type(self).serving = True
         state = RequestState()
         token = _state.set(state)
         watch: _OutputWatch | None = None

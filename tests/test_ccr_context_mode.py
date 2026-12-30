@@ -35,7 +35,6 @@ def _marker(key: str) -> str:
 @pytest.fixture(autouse=True)
 def _context_mode(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "context")
-    monkeypatch.setattr(context_mode.ContextMiddleware, "serving", False)
     reset_compression_store()
     context_mode.SAVED.clear()
     yield
@@ -141,3 +140,8 @@ def test_decisions_do_not_change_as_the_history_grows() -> None:
     assert [m["content"] for m in seen] == [NOTICE, ORIGINAL, _marker(KEY)]
     server_side = {"previous_response_id": "r", "input": [{"content": _marker(DEAD)}]}
     assert drop_dead_references(server_side) == 0
+
+
+def test_without_a_request_nothing_is_cut() -> None:
+    with pytest.raises(StorageError):
+        get_compression_store().store(ORIGINAL, "short")
