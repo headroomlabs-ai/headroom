@@ -777,3 +777,21 @@ async def test_no_usage_estimate_falls_back_to_bytes_when_an_event_was_dropped(
 
     assert outcome.output_tokens == sum(map(len, chunks)) // 40
     assert outcome.tags["output_tokens_source"] == "estimated_bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [["max_tokens"], {"reason": "max_tokens"}])
+async def test_malformed_stop_reason_does_not_end_the_client_stream(reason: object) -> None:
+    delta = {
+        "type": "message_delta",
+        "delta": {"stop_reason": reason},
+        "usage": {"output_tokens": 7},
+    }
+    proxy = _make_direct_proxy([_data_frame(delta), _STOP_FRAME], finalize_mock=False)
+    proxy._record_request_outcome = AsyncMock(return_value=None)
+
+    raw = await _consume_direct(proxy, prefix_tracker=None)
+
+    assert raw == _data_frame(delta) + _STOP_FRAME
+    outcome = proxy._record_request_outcome.await_args.args[0]
+    assert (outcome.output_tokens, outcome.status_code) == (7, 200)

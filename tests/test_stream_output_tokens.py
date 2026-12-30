@@ -333,3 +333,27 @@ def test_boolean_ceiling_is_not_mistaken_for_a_token_count() -> None:
         sse_text=sse, total_bytes=len(sse.encode()), body={"max_tokens": True}
     )
     assert source == "estimated_text"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"choices": [{"delta": {}, "finish_reason": ["length"]}]},
+        {"response": {"incomplete_details": {"reason": {"max_output_tokens": 1}}}},
+    ],
+)
+def test_malformed_stop_reasons_are_ignored(event: dict) -> None:
+    assert _counted(_sse(event)).hit_ceiling is False
+
+
+def test_a_per_choice_ceiling_is_not_the_total_of_several_choices() -> None:
+    """``max_completion_tokens`` limits each choice; usage covers all of them."""
+    sse = _sse(
+        {"choices": [{"index": 0, "delta": {"content": "a" * 400}, "finish_reason": "length"}]},
+        {"choices": [{"index": 1, "delta": {"content": "b" * 400}, "finish_reason": "length"}]},
+    )
+    body = {"max_completion_tokens": 100, "n": 2}
+    assert estimate_output_tokens(sse_text=sse, total_bytes=len(sse), body=body) == (
+        200,
+        "estimated_text",
+    )

@@ -95,25 +95,31 @@ _CEILING_STOP_REASONS = frozenset({"max_tokens", "length", "max_output_tokens"})
 _CEILING_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
 
+def _is_ceiling_reason(reason: Any) -> bool:
+    # Runs while the client is being served, so a malformed (unhashable)
+    # reason must not raise.
+    return isinstance(reason, str) and reason in _CEILING_STOP_REASONS
+
+
 def _hit_output_ceiling(obj: dict[str, Any]) -> bool:
     """Whether this event says the turn ended at the request's output ceiling."""
     # OpenAI chat completions — choices[].finish_reason
     choices = obj.get("choices")
     if isinstance(choices, list):
         return any(
-            isinstance(choice, dict) and choice.get("finish_reason") in _CEILING_STOP_REASONS
+            isinstance(choice, dict) and _is_ceiling_reason(choice.get("finish_reason"))
             for choice in choices
         )
 
     # Anthropic messages — message_delta.delta.stop_reason
     delta = obj.get("delta")
-    if isinstance(delta, dict) and delta.get("stop_reason") in _CEILING_STOP_REASONS:
+    if isinstance(delta, dict) and _is_ceiling_reason(delta.get("stop_reason")):
         return True
 
     # OpenAI responses — response.incomplete_details.reason
     response = obj.get("response")
     details = response.get("incomplete_details") if isinstance(response, dict) else None
-    return isinstance(details, dict) and details.get("reason") in _CEILING_STOP_REASONS
+    return isinstance(details, dict) and _is_ceiling_reason(details.get("reason"))
 
 
 class StreamOutputCounter:
@@ -135,6 +141,9 @@ class StreamOutputCounter:
 def _requested_ceiling(body: Any) -> int | None:
     """The output-token ceiling the request asked for, or ``None``."""
     if not isinstance(body, dict):
+        return None
+    if body.get("n") not in (None, 1):
+        # The ceiling applies to each choice, not to their total.
         return None
     for field in _CEILING_FIELDS:
         value = body.get(field)
