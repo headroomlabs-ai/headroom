@@ -1780,7 +1780,7 @@ def _claude_route_record_items(
     return [
         (key, value)
         for key, value in records.items()
-        if key == target or os.path.realpath(key) == target
+        if key == target or (not Path(key).parent.is_symlink() and os.path.realpath(key) == target)
     ]
 
 

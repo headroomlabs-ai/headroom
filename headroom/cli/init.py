@@ -423,7 +423,9 @@ def _claude_recorded_for_file(records: dict[str, str | None], settings_path: Pat
     items = [
         value
         for key, value in records.items()
-        if key == direct or key == str(settings_path) or os.path.realpath(key) == direct
+        if key == direct
+        or (key == str(settings_path) or not Path(key).parent.is_symlink())
+        and os.path.realpath(key) == direct
     ]
     unique = set(items)
     return next(iter(unique)) if len(unique) == 1 else None

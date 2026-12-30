@@ -1548,3 +1548,49 @@ def test_unwrap_claude_inferred_port_gateway_is_kept_pending_confirmation(
             found, recorded = True, v
     assert found
     assert recorded == f"{live_init_cli._LEGACY_ROUTING_PENDING}{url}"
+
+
+def test_no_routing_init_does_not_claim_legacy_symlink_record_after_repoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    url = "http://127.0.0.1:8787"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    work_dir = tmp_path / "profiles" / "work"
+    personal_dir = tmp_path / "profiles" / "personal"
+    link_dir = tmp_path / "profiles" / "current"
+    work_dir.mkdir(parents=True)
+    personal_dir.mkdir(parents=True)
+    (personal_dir / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}}), encoding="utf-8"
+    )
+
+    # Legacy record stored under a symlink spelling that used to point to work.
+    link_dir.symlink_to(work_dir, target_is_directory=True)
+    rpath = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(json.dumps({str(link_dir / "settings.json"): url}), encoding="utf-8")
+
+    # Repoint symlink to personal, then run no-routing init on personal directly.
+    link_dir.unlink()
+    link_dir.symlink_to(personal_dir, target_is_directory=True)
+    monkeypatch.setattr(live_init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(live_init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    monkeypatch.setattr(live_init_cli, "resolve_headroom_command", lambda: ["headroom"])
+    profile = live_init_cli._runtime_profile(True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(personal_dir))
+    ownership = live_init_cli._claude_owned_routing(
+        profile,
+        live_init_cli._load_manifest_quietly(profile),
+        live_init_cli._claude_scope_path(True),
+    )
+    live_init_cli._init_claude(
+        global_scope=True,
+        profile=profile,
+        port=8787,
+        routing=False,
+        ownership=ownership,
+    )
+
+    saved = json.loads((personal_dir / "settings.json").read_text(encoding="utf-8"))
+    assert saved["env"]["ANTHROPIC_BASE_URL"] == url
