@@ -73,7 +73,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote
 
 #: Mode for every runtime file Headroom creates that may hold request content.
 OWNER_ONLY_MODE = 0o600
@@ -347,14 +347,16 @@ def _sqlite_file_path(path: str | os.PathLike[str], *, uri: bool) -> str | None:
         # No mode bits to set (module docstring), and Windows URIs carry a
         # drive letter sqlite strips its own way: pass them through.
         return None
-    parts = urlsplit(text)
-    # surrogateescape keeps an undecodable %XX byte as that raw byte, which is
-    # the name sqlite opens; the default "replace" would secure a different one.
-    file_path = unquote(parts.path, errors="surrogateescape")
-    mode = parse_qs(parts.query).get("mode", [""])[-1]
+    # By hand, not urlsplit: it deletes tab/newline/CR anywhere in the URI,
+    # so a file named with one would have its lookup land on a sibling.
+    uri_path, _, query = text[len("file:"):].split("#", 1)[0].partition("?")
+    auth, sep, tail = uri_path[2:].partition("/") if uri_path.startswith("//") else ("", "", "")
+    uri_path = sep + tail if uri_path.startswith("//") else uri_path
+    file_path = unquote(uri_path, errors="surrogateescape")
+    mode = parse_qs(query).get("mode", [""])[-1]
     if file_path in ("", ":memory:") or mode == "memory":
         return None
-    if parts.netloc.lower() not in ("", "localhost"):
+    if auth.lower() not in ("", "localhost"):
         raise PermissionError(f"refusing SQLite URI with a remote authority: {text}")
     if mode in ("ro", "rw") and not os.path.lexists(file_path):
         return None
