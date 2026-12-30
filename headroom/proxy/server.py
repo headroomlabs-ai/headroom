@@ -1972,6 +1972,8 @@ class HeadroomProxy(
 
         # Memory Handler (persistent user memory)
         self.memory_handler: MemoryHandler | None = None
+        # Memory was requested but its store path is unusable, so it is off.
+        self.memory_store_refused = False
         if config.memory_enabled and config.stateless:
             # Persistent memory writes a SQLite DB + markdown files to disk,
             # which stateless mode forbids. Memory is cross-session learning and
@@ -2010,77 +2012,100 @@ class HeadroomProxy(
                     if _mem_storage_root and _routed
                     else Path.cwd() / ".headroom"
                 )
-                _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
+
+            # The local backend's SQLite store may sit in the project, so a
+            # symlinked or unusable one is refused with a warning (memory
+            # disabled for this launch, never opened unguarded) and the proxy
+            # still serves model traffic. Remote Qdrant
+            # stores are never gated on a local filesystem path.
+            if config.memory_backend == "local":
+                from headroom.memory.storage_paths import guard_memory_db_path
+
+                try:
+                    _mem_db_path = str(
+                        guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Memory: refusing local memory store %s (%s); continuing "
+                        "without memory for this launch",
+                        _mem_db_path,
+                        exc,
+                    )
+                    self.memory_store_refused = True
+            if not self.memory_store_refused:
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
-            # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
-            # into the typed ``MemoryMode`` enum. Unknown values raise
-            # loudly per the no-silent-fallback policy.
-            from headroom.proxy.memory_handler import MemoryMode
+                # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
+                # into the typed ``MemoryMode`` enum. Unknown values raise
+                # loudly per the no-silent-fallback policy.
+                from headroom.proxy.memory_handler import MemoryMode
 
-            try:
-                _memory_mode = MemoryMode(config.memory_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_mode={config.memory_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryMode]}"
-                ) from exc
+                try:
+                    _memory_mode = MemoryMode(config.memory_mode)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid memory_mode={config.memory_mode!r}; "
+                        f"expected one of {[m.value for m in MemoryMode]}"
+                    ) from exc
 
-            memory_config = MemoryConfig(
-                enabled=True,
-                backend=config.memory_backend,
-                db_path=_mem_db_path,
-                storage_root=memory_storage_root_from_config(config),
-                inject_tools=config.memory_inject_tools,
-                use_native_tool=config.memory_use_native_tool,
-                inject_context=config.memory_inject_context,
-                top_k=config.memory_top_k,
-                min_similarity=config.memory_min_similarity,
-                mode=_memory_mode,
-                storage_mode=_storage_mode,
-                project_root_override=config.memory_project_root_override,
-                project_key_strategy=ProjectKeyStrategy(mode=config.memory_project_key_strategy),
-                qdrant_url=config.memory_qdrant_url,
-                qdrant_host=config.memory_qdrant_host,
-                qdrant_port=config.memory_qdrant_port,
-                qdrant_api_key=config.memory_qdrant_api_key,
-                neo4j_uri=config.memory_neo4j_uri,
-                neo4j_user=config.memory_neo4j_user,
-                neo4j_password=config.memory_neo4j_password,
-                bridge_enabled=config.memory_bridge_enabled,
-                bridge_md_paths=config.memory_bridge_md_paths,
-                bridge_md_format=config.memory_bridge_md_format,
-                bridge_auto_import=config.memory_bridge_auto_import,
-                bridge_export_path=config.memory_bridge_export_path,
-            )
-            self.memory_handler = MemoryHandler(
-                memory_config,
-                agent_type=config.traffic_learning_agent_type,
-            )
-
-            # Migration UX (GH #462). When the user is on the new
-            # project-scoped default but a legacy single-file DB exists
-            # with prior memories, surface that clearly so it doesn't
-            # look like an upgrade ate their data.
-            if _storage_mode is MemoryStorageMode.PROJECT:
-                _legacy_path = Path(_mem_db_path)
-                if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
-                    logger.info(
-                        "event=memory_storage_legacy_detected path=%s mode=project "
-                        "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
-                        _legacy_path,
-                    )
-
-            # The Memory Bridge binds to the single legacy backend at
-            # init time; it doesn't (yet) follow per-project routing.
-            # Warn so users running bridge + project mode aren't
-            # surprised that only the legacy DB syncs with markdown.
-            if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
-                logger.warning(
-                    "event=memory_bridge_global_only mode=project "
-                    "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                memory_config = MemoryConfig(
+                    enabled=True,
+                    backend=config.memory_backend,
+                    db_path=_mem_db_path,
+                    storage_root=memory_storage_root_from_config(config),
+                    inject_tools=config.memory_inject_tools,
+                    use_native_tool=config.memory_use_native_tool,
+                    inject_context=config.memory_inject_context,
+                    top_k=config.memory_top_k,
+                    min_similarity=config.memory_min_similarity,
+                    mode=_memory_mode,
+                    storage_mode=_storage_mode,
+                    project_root_override=config.memory_project_root_override,
+                    project_key_strategy=ProjectKeyStrategy(
+                        mode=config.memory_project_key_strategy
+                    ),
+                    qdrant_url=config.memory_qdrant_url,
+                    qdrant_host=config.memory_qdrant_host,
+                    qdrant_port=config.memory_qdrant_port,
+                    qdrant_api_key=config.memory_qdrant_api_key,
+                    neo4j_uri=config.memory_neo4j_uri,
+                    neo4j_user=config.memory_neo4j_user,
+                    neo4j_password=config.memory_neo4j_password,
+                    bridge_enabled=config.memory_bridge_enabled,
+                    bridge_md_paths=config.memory_bridge_md_paths,
+                    bridge_md_format=config.memory_bridge_md_format,
+                    bridge_auto_import=config.memory_bridge_auto_import,
+                    bridge_export_path=config.memory_bridge_export_path,
                 )
+                self.memory_handler = MemoryHandler(
+                    memory_config,
+                    agent_type=config.traffic_learning_agent_type,
+                )
+
+                # Migration UX (GH #462). When the user is on the new
+                # project-scoped default but a legacy single-file DB exists
+                # with prior memories, surface that clearly so it doesn't
+                # look like an upgrade ate their data.
+                if _storage_mode is MemoryStorageMode.PROJECT:
+                    _legacy_path = Path(_mem_db_path)
+                    if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
+                        logger.info(
+                            "event=memory_storage_legacy_detected path=%s mode=project "
+                            "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
+                            _legacy_path,
+                        )
+
+                # The Memory Bridge binds to the single legacy backend at
+                # init time; it doesn't (yet) follow per-project routing.
+                # Warn so users running bridge + project mode aren't
+                # surprised that only the legacy DB syncs with markdown.
+                if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
+                    logger.warning(
+                        "event=memory_bridge_global_only mode=project "
+                        "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                    )
 
         # Usage Reporter (licence validation + phone-home for managed deployments).
         # Explicit opt-in only: a licence being present must not start outbound
@@ -4825,7 +4850,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "disable_kompress_fallback": config.disable_kompress_fallback,
                 "disable_kompress_anthropic": config.disable_kompress_anthropic,
                 "disable_kompress_openai": config.disable_kompress_openai,
-                "memory": config.memory_enabled,
+                # False when the store was refused, so `wrap --memory` does not
+                # take this proxy for one with working memory.
+                "memory": config.memory_enabled and not proxy.memory_store_refused,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
                 "anthropic_api_url": config.anthropic_api_url,
