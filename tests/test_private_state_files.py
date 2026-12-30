@@ -707,33 +707,44 @@ def test_uri_authority_localhost_case_insensitive(tmp_path, authority):
     assert _mode(wal) == 0o600
 
 
-def test_uri_authority_canonicalization_preserves_literal_tab(tmp_path):
-    tab_db = tmp_path / "a\tb.db"
+@pytest.mark.parametrize("char", ["\t", "\n", "\r"])
+def test_uri_path_preserves_literal_whitespace(tmp_path, char):
+    char_db = tmp_path / f"a{char}b.db"
     plain_db = tmp_path / "ab.db"
-    for db, marker in ((tab_db, "tab"), (plain_db, "plain")):
+    for db, marker in ((char_db, "char"), (plain_db, "plain")):
         seed = sqlite3.connect(db)
         seed.execute("CREATE TABLE t(x)")
         seed.execute("INSERT INTO t VALUES (?)", (marker,))
         seed.commit()
         seed.close()
-    uri = f"file://LocalHost{tab_db}?mode=rw"
-    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == f"file://localhost{tab_db}?mode=rw"
+    char_wal = tmp_path / f"a{char}b.db-wal"
+    plain_wal = tmp_path / "ab.db-wal"
+    char_wal.write_bytes(b"")
+    plain_wal.write_bytes(b"")
+    for p in (char_db, plain_db, char_wal, plain_wal):
+        p.chmod(0o644)
+    uri = f"file://LocalHost{char_db}?mode=rw"
+    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == f"file://localhost{char_db}?mode=rw"
     conn = fileperms.connect_private_sqlite(uri, uri=True)
     conn.execute("INSERT INTO t VALUES ('new')")
     conn.commit()
     conn.close()
-    tab_conn = sqlite3.connect(tab_db)
+    assert _mode(char_db) == 0o600
+    assert _mode(char_wal) == 0o600
+    assert _mode(plain_db) == 0o644
+    assert _mode(plain_wal) == 0o644
+    char_conn = sqlite3.connect(char_db)
     plain_conn = sqlite3.connect(plain_db)
     try:
-        assert tab_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
-            ("tab",),
+        assert char_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
+            ("char",),
             ("new",),
         ]
         assert plain_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
             ("plain",),
         ]
     finally:
-        tab_conn.close()
+        char_conn.close()
         plain_conn.close()
 
 
