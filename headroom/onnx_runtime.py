@@ -6,9 +6,15 @@ import ctypes
 import logging
 import os
 import sys
+import weakref
 from typing import Any
 
-from headroom.offline import guard_egress
+from headroom.offline import (
+    guard_egress,
+    hf_cache_only,
+    is_offline,
+    pin_hf_hub_telemetry_off,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +22,9 @@ logger = logging.getLogger(__name__)
 # arena ON, "0"/"false" forces it OFF, unset/"auto" uses the platform default.
 ONNX_CPU_ARENA_ENV = "HEADROOM_ONNX_CPU_ARENA"
 ONNX_ALLOW_SPINNING_ENV = "HEADROOM_ONNX_ALLOW_SPINNING"
+# Override for where ``shrink_cpu_arena_after_each_run`` applies: "1" arms it on
+# every platform, "0" turns it off, unset/"auto" uses the platform default.
+ONNX_ARENA_SHRINK_ENV = "HEADROOM_ONNX_ARENA_SHRINK"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -63,6 +72,56 @@ def onnx_thread_spinning_enabled() -> bool:
     if override is not None:
         return override
     return False
+
+
+def shrink_cpu_arena_after_each_run(session: Any) -> None:
+    """Have ORT hand a session's free CPU arena regions back after every run.
+
+    An arena never shrinks: a long-lived session keeps the largest working set
+    it ever needed. With ``memory.enable_memory_arena_shrinkage`` the arena
+    keeps its speed inside a run and frees its idle regions after it. A
+    caller's own ``run_options`` still win. Applied where the arena is on:
+
+    * Windows, where ``cpu_arena_enabled`` keeps it on for every model: after
+      parallel embedding + Kompress bursts a proxy held ~2.1 GB, ~20 MB with
+      this, same speed.
+    * macOS under ``MallocLargeCache=0`` (the proxy CLI's malloc re-exec sets
+      it), for fastembed's own session. With libmalloc's large cache on, the
+      freed regions stay dirty and shrinking re-grows the arena (~3.8 GB).
+
+    Linux is unmeasured. ``HEADROOM_ONNX_ARENA_SHRINK`` overrides the platform
+    default. A session built with the arena off is always skipped: ORT fails
+    its every run with this option (INVALID_ARGUMENT).
+    """
+    override = _env_flag(ONNX_ARENA_SHRINK_ENV)
+    if override is None:
+        override = sys.platform == "win32" or (
+            sys.platform == "darwin" and os.environ.get("MallocLargeCache") == "0"
+        )
+    if not override:
+        return
+    try:
+        if not session.get_session_options().enable_cpu_mem_arena:
+            return
+        import onnxruntime as ort
+
+        options = ort.RunOptions()
+        options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+        run = session.run
+        func = getattr(run, "__func__", None)
+        if func is None:  # shortcut: a plain function cannot be held weakly, so it keeps a cycle
+            session.run = lambda names, feed, run_options=None: run(
+                names, feed, options if run_options is None else run_options
+            )
+        else:
+            # A bound `run` captured here would make session -> run -> session a
+            # cycle, so a dropped session would live until the cyclic GC ran.
+            ref = weakref.ref(session)
+            session.run = lambda names, feed, run_options=None: func(
+                ref(), names, feed, options if run_options is None else run_options
+            )
+    except Exception as exc:  # noqa: BLE001 - memory only, the arena keeps its high-water mark
+        logger.debug("ORT arena shrinkage unavailable: %s", exc)
 
 
 # Pin model artifacts to immutable commit SHAs so a changed or compromised
@@ -171,9 +230,11 @@ def hf_hub_download_local_first(
     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
     revision = _resolve_revision(repo_id, revision)
+    pin_hf_hub_telemetry_off()  # even a cache hit can otherwise open a socket
 
     try:
-        return str(hf_hub_download(repo_id, filename, revision=revision, local_files_only=True))
+        with hf_cache_only():
+            return str(hf_hub_download(repo_id, filename, revision=revision, local_files_only=True))
     except (LocalEntryNotFoundError, EntryNotFoundError, OSError):
         if not allow_network:
             raise
@@ -254,6 +315,10 @@ def hf_from_pretrained_local_first(
     ``from_pretrained`` downloads. ``HEADROOM_OFFLINE`` is the master switch;
     this guard is what makes it one for model loaders.
 
+    Also turns off Transformers' automatic Hub kernel loading for the process
+    (``USE_HUB_KERNELS=NO``) unless the operator set the variable themselves;
+    under ``HEADROOM_OFFLINE`` it is turned off regardless.
+
     Args:
         loader: The ``from_pretrained``-style callable.
         name_or_path: Hub repo id or local directory.
@@ -275,13 +340,22 @@ def hf_from_pretrained_local_first(
         ``False``, when ``name_or_path`` is a local directory (nothing remote
         to fall back to), or when the remote attempt itself fails.
     """
+    # transformers>=5.25 otherwise fetches native "Hub kernels" at load time,
+    # outside this pin and the egress guard (even on a warm weight cache). An
+    # explicit USE_HUB_KERNELS wins, except over HEADROOM_OFFLINE.
+    if is_offline():
+        os.environ["USE_HUB_KERNELS"] = "NO"
+    else:
+        os.environ.setdefault("USE_HUB_KERNELS", "NO")
+    pin_hf_hub_telemetry_off()  # even a cache hit can otherwise open a socket
     kwargs.pop("local_files_only", None)
     # Local directories have no revision to pin — passing `revision=` to a
     # loader pointed at a path is, at best, ignored and at worst an error.
     if not os.path.isdir(name_or_path):
         kwargs["revision"] = _resolve_revision(name_or_path, revision)
     try:
-        return loader(name_or_path, local_files_only=True, **kwargs)
+        with hf_cache_only():
+            return loader(name_or_path, local_files_only=True, **kwargs)
     except _hf_not_cached_errors():
         # A local directory that failed to load has no remote to fall back to;
         # surface the real error rather than a download attempt or a refusal.

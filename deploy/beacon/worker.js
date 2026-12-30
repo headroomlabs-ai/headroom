@@ -109,9 +109,24 @@ const ALLOWED_KEYS = [
   'model_usage',
   // The harness's own release, numeric parts only.
   'client_versions',
+  // Requests by harness and kind of credential: login, API key, other, none.
+  'credentials',
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
+  // Turns and tokens split between a harness's main conversation and the
+  // helper (sub-agent) conversations it started, with each conversation's
+  // opening size and call count as histograms. Counts only: the ids that group
+  // requests into a conversation never leave the client.
+  'conversations',
+  // Turns and tokens by how Claude Code says it was started: interactive,
+  // headless or by a scheduled task. Two short labels per row; no other part
+  // of the line they come from is sent.
+  'launch',
+  // Images through the proxy: for each image a turn added, its type, source kind, origin (message or tool result), byte
+  // size and pixel-size buckets, plus the image-compression technique used. Facts only --
+  // no pixels, hashes or URLs. See headroom/telemetry/images.py.
+  'images',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -144,6 +159,11 @@ const nums = (...keys) => Object.fromEntries(keys.map((k) => [k, 'num']));
 // A harness name: the client only sends ones from a closed list, so hold the
 // field to that shape instead of the wider 'str'.
 const SLUG = /^[a-z][a-z0-9_]{0,31}$/;
+// `cc_entrypoint` / `cc_workload` values the client sends as they are, or its
+// own `none` / `other`: _LAUNCH_ENTRYPOINTS and _LAUNCH_WORKLOADS in session.py.
+// Closed lists: a short identifier could still be a project or customer name.
+const LAUNCH_ENTRYPOINT = /^(cli|sdk-cli|sdk-ts|sdk-py|claude-vscode|claude-code-github-action|none|other)$/;
+const LAUNCH_WORKLOAD = /^(cron|none|other)$/;
 // One turn-and-token row of `client_usage` / `model_usage`: _USAGE_FIELDS in
 // session.py.
 const USAGE = nums(
@@ -211,7 +231,38 @@ const NESTED = {
   client_usage: [{ client: SLUG, ...USAGE }],
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
+  credentials: [{ client: SLUG, kind: /^(?:oauth|api_key|other|none)$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
+  conversations: {
+    by_role: [{
+      role: /^(?:main|helper|unknown)$/,
+      ...USAGE,
+      ...nums('conversations', 'started_alongside', 'joined_midway', 'start_tokens_sum'),
+      start_tokens: ['num'],
+      calls: ['num'],
+    }],
+    start_token_edges: ['num'],
+    call_edges: ['num'],
+    untracked_turns: 'num',
+    unkeyed_turns: 'num',
+    truncated: 'bool',
+  },
+  launch: [{ entrypoint: LAUNCH_ENTRYPOINT, workload: LAUNCH_WORKLOAD, ...USAGE }],
+  images: {
+    ...nums('requests', 'new', 'max_per_request'),
+    by_kind: [{
+      media: /^(?:png|jpeg|gif|webp|other)$/,
+      source: /^(?:base64|url|file|other)$/,
+      origin: /^(?:message|tool_result)$/,
+      ...nums('n', 'bytes'),
+    }],
+    // Named, not mapOf: these two are the only histograms the client sends.
+    hist: {
+      bytes: { edges: ['num'], counts: ['num'] },
+      long_side_px: { edges: ['num'], counts: ['num'] },
+    },
+    compression: [{ technique: SLUG, n: 'num' }],
+  },
 };
 
 // A key allowed at the top but given no shape would be dropped in full. Fail
