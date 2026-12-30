@@ -22,6 +22,13 @@ from headroom.mcp_registry.base import ServerSpec
 from headroom.mcp_registry.ledger import record_install
 
 
+@pytest.fixture(autouse=True)
+def _installed_uvx(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd", lambda name: Path("/usr/bin/uvx")
+    )
+
+
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()

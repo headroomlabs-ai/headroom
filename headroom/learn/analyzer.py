@@ -178,8 +178,8 @@ def _resolve_cli_command(cmd: list[str]) -> list[str]:
     """Resolve ``cmd[0]`` to an absolute executable outside the cwd.
 
     A hit that exists only in the current directory (or via a relative PATH
-    entry) is refused rather than executed. If nothing is found at all, the
-    bare command is returned so the caller's existing not-found handling runs.
+    entry) is refused rather than executed. A bare name is never returned:
+    process creation searches the cwd (Windows) and relative PATH entries again.
     """
     found = which_outside_cwd(cmd[0])
     if found is not None:
@@ -189,7 +189,10 @@ def _resolve_cli_command(cmd: list[str]) -> list[str]:
             f"`{cmd[0]}` resolves only through the current directory or a relative "
             "PATH entry; refusing to run it."
         )
-    return cmd
+    raise RuntimeError(
+        f"`{cmd[0]}` not found in PATH. Install it or use a different backend "
+        "with --model <litellm-model-name>."
+    )
 
 
 def _resolve_windows_cli_shim(cmd: list[str]) -> list[str] | None:

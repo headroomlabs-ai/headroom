@@ -10062,10 +10062,10 @@ def openclaw(
     else:
         click.echo(f"  Plugin source: npm ({plugin_spec})")
 
-    if local_source_mode and not skip_build:
+    if local_source_mode and not skip_build and npm_bin:
         click.echo("  Building OpenClaw plugin (npm install + npm run build)...")
-        _run_checked([npm_bin or "npm", "install"], cwd=plugin_dir, action="npm install")
-        _run_checked([npm_bin or "npm", "run", "build"], cwd=plugin_dir, action="npm run build")
+        _run_checked([npm_bin, "install"], cwd=plugin_dir, action="npm install")
+        _run_checked([npm_bin, "run", "build"], cwd=plugin_dir, action="npm run build")
     elif not local_source_mode and skip_build:
         click.echo("  Skipping build: npm install mode does not build local source.")
 
