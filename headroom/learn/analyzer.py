@@ -24,10 +24,18 @@ import subprocess
 import threading
 import time
 import typing
+from dataclasses import replace
+from pathlib import Path
 
 from headroom._subprocess import Popen, run
 from headroom.offline import pin_litellm_cost_map_local
 
+from .lookups import (
+    RepeatedLookup,
+    detect_repeated_lookups,
+    format_lookups_for_digest,
+    measure_orientation,
+)
 from .loops import LoopPattern, apply_loop_weighting, detect_loops, format_loops_for_digest
 from .models import (
     AnalysisResult,
@@ -38,7 +46,7 @@ from .models import (
     SessionEvent,
     ToolCall,
 )
-from .writer import extract_marker_block
+from .writer import extract_marker_block, join_bodies
 
 logger = logging.getLogger(__name__)
 
@@ -299,8 +307,10 @@ class SessionAnalyzer:
         # to analyze — otherwise the guard below would skip the most expensive
         # waste pattern whenever a session has no failures and no events.
         loops = detect_loops(sessions)
+        # Likewise lookups repeated across sessions: none fails, none loops.
+        lookups = detect_repeated_lookups(sessions, _project_roots(project))
 
-        if not failed_calls and not loops and not any(s.events for s in sessions):
+        if not failed_calls and not loops and not lookups and not any(s.events for s in sessions):
             return result
 
         # Resolve model (auto-detect if not specified)
@@ -314,7 +324,9 @@ class SessionAnalyzer:
         budget = _MAX_DIGEST_TOKENS
         while True:
             # Build compact digest of all sessions, leading with detected loops.
-            digest = _build_digest(project, sessions, loops=loops, max_tokens=budget)
+            digest = _build_digest(
+                project, sessions, loops=loops, lookups=lookups, max_tokens=budget
+            )
             try:
                 raw = _call_llm(digest, model, on_progress=on_progress)
                 result.recommendations = _parse_llm_response(raw)
@@ -404,27 +416,36 @@ def _is_prompt_too_long(exc: Exception) -> bool:
     )
 
 
+def _project_roots(project: ProjectInfo) -> tuple[Path, ...]:
+    """The project and its worktrees: the roots lookup paths are made relative to."""
+    return (project.project_path, *project.worktree_paths)
+
+
 def _build_digest(
     project: ProjectInfo,
     sessions: list[SessionData],
     loops: list[LoopPattern] | None = None,
     max_tokens: int = _MAX_DIGEST_TOKENS,
+    lookups: list[RepeatedLookup] | None = None,
 ) -> str:
     """Build a token-efficient text digest of all session events.
 
     The digest includes:
     - Project context
     - Detected loops (highest priority) — repeated patterns + measured waste
+    - Lookups repeated across sessions, and the cost of orientation
     - Prior learned patterns (if any) from CLAUDE.md / MEMORY.md
     - Per-session summaries with condensed event streams
     - Error outputs (truncated), success indicators, user messages
 
     ``loops`` is computed by the caller (``SessionAnalyzer.analyze``) and passed
     in to avoid detecting twice; when omitted it is detected here so callers
-    that build a digest directly still surface loops.
+    that build a digest directly still surface loops. ``lookups`` likewise.
     """
     if loops is None:
         loops = detect_loops(sessions)
+    if lookups is None:
+        lookups = detect_repeated_lookups(sessions, _project_roots(project))
 
     lines: list[str] = []
 
@@ -473,6 +494,16 @@ def _build_digest(
     )
     if loop_section:
         lines.append(loop_section)
+    # Repeated lookups next, capped like the loops: an eighth of the budget.
+    pre_event_chars = sum(len(ln) + 1 for ln in lines) + len(prior_section) + 2
+    lookup_section = format_lookups_for_digest(
+        lookups,
+        measure_orientation(sessions, _project_roots(project)),
+        max_chars=min(char_budget // 8, room - pre_event_chars),
+        roots=_project_roots(project),
+    )
+    if lookup_section:
+        lines.append(lookup_section)
     if prior_section:
         lines.append(prior_section)
 
@@ -602,12 +633,20 @@ Focus on (in priority order):
    loops: a command whose output was truncated, so the agent re-ran variants of
    it to fetch more. The fix names the command and prescribes getting the full
    output up front (e.g., "read the whole file" / "raise the output limit for X").
-2. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
-3. **File structure facts** — known large files, correct paths, search scopes
-4. **User preferences** — things the user corrected, rejected, or explicitly requested
-5. **Failure patterns** — repeated failures that could be prevented with upfront knowledge
-6. **Workflow rules** — subagent guidance, command execution preferences
-7. **Token waste hotspots** — patterns that waste the most tokens (re-reads, wrong paths, retries)
+2. **Repeated lookups → a repo map** — if the digest has a "Repeated Lookups Across
+   Sessions" section, those files, searches and listings were looked up again in
+   many separate sessions: each new session rediscovered where things live. Write
+   a short map for the costliest ones as one context_file_rules entry with section
+   "Repo Map": one bullet per file or directory saying what it owns, with its path
+   relative to the project root, plus where its tests live and whether it is too
+   large to read whole (this entry may run past 3 bullets). Pointers, not
+   contents: never paste code or describe what a function returns.
+3. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
+4. **File structure facts** — known large files, correct paths, search scopes
+5. **User preferences** — things the user corrected, rejected, or explicitly requested
+6. **Failure patterns** — repeated failures that could be prevented with upfront knowledge
+7. **Workflow rules** — subagent guidance, command execution preferences
+8. **Token waste hotspots** — patterns that waste the most tokens (re-reads, wrong paths, retries)
 
 Rules:
 - A loop in the "Detected Loops" section is sufficient evidence on its own — emit
@@ -622,6 +661,15 @@ Rules:
 - Keep recommendations concise — each should be 1-3 lines of markdown
 - Do NOT produce tautological rules (e.g., "use python3 not python3")
 - Do NOT produce rules about things that only happened once (transient errors)
+- Write rules that hold for the next task, not facts about past ones: no session
+  ids, dates, branch or ticket names, and no lists of tests that failed in some
+  run. Those go stale and mislead the next session.
+- Faster, not lazier: a rule names the quicker way to do the same work (the right
+  command, path or flag). Never tell the agent to skip, silence or stop
+  investigating tests, checks or errors.
+- Pointers, not contents: say where a thing lives, with its path relative to the
+  project root; do not paste code, file contents or what a function returns.
+- One entry per section heading: put everything for a heading in that one entry.
 
 Prior Learned Patterns:
 - The input may contain a "Prior Learned Patterns" section showing what is
@@ -646,7 +694,7 @@ Return ONLY valid JSON matching this schema — no other text:
   "context_file_rules": [
     {
       "section": "string — section heading (e.g., 'Environment', 'File Paths', 'Commands')",
-      "content": "string — markdown content, 1-3 bullet points",
+      "content": "string — markdown content, 1-3 bullet points (a Repo Map may have more)",
       "estimated_tokens_saved": "integer — tokens saved per session if rule existed",
       "evidence_count": "integer — number of occurrences supporting this rule"
     }
@@ -1320,10 +1368,53 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
             )
         )
 
+    recommendations = _merge_same_section(recommendations)
     # Sort by estimated token savings
     recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
 
     return recommendations
+
+
+def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
+    """One recommendation per target and heading, in first-seen order.
+
+    A merged entry stays at its heading's first index; an entry that could not be
+    joined stays at its own index.
+
+    The model sometimes splits a section into two entries with the same
+    heading, which wrote that heading twice into the file. Their bodies are
+    joined under it (see ``join_bodies``); evidence and savings add up. A body
+    that cannot be joined without changing how the other renders stays a
+    separate entry. Headings that differ in any way (``Environment``,
+    ``environment``) stay separate sections, as the writer matches saved
+    headings exactly.
+    """
+    result: list[Recommendation] = []
+    # (target, heading) -> index in `result` of the entry later bodies join.
+    first_at: dict[tuple[RecommendationTarget, str], int] = {}
+    for rec in recommendations:
+        key = (rec.target, rec.section)
+        index = first_at.get(key)
+        if index is None:
+            first_at[key] = len(result)
+            result.append(rec)
+            continue
+        first = result[index]
+        saved = first.estimated_tokens_saved + rec.estimated_tokens_saved
+        # The writer puts a savings line, which is paragraph text, before the body.
+        content = join_bodies(first.content, rec.content, annotated=saved > 0)
+        if content is None:
+            # Kept in place: the savings sort is stable, so on a tie its position
+            # decides which definition of a link label comes first in the file.
+            result.append(rec)
+            continue
+        result[index] = replace(
+            first,
+            content=content,
+            evidence_count=first.evidence_count + rec.evidence_count,
+            estimated_tokens_saved=saved,
+        )
+    return result
 
 
 def _as_str(val: object) -> str:

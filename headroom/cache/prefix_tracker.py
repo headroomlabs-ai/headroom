@@ -29,7 +29,14 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
+
+if TYPE_CHECKING:
+    from headroom.memory.tracker import ComponentStats
+
+from .prefix_replay import prefix_replay_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +88,14 @@ _PREFIX_STATE_VERSION = 1
 # Newest trackers first; whatever does not fit starts cold, as all did before.
 _PREFIX_STATE_MAX_TRACKERS = 256
 _PREFIX_STATE_MAX_BYTES = 64 * 1024 * 1024
+# In-memory budget for live trackers: approximate bytes of each tracker's last
+# original + forwarded messages, and a session count. Over either, the least
+# recently used trackers are dropped (their next request starts cold: a cache
+# re-write upstream, never a wrong answer).
+SESSION_TRACKER_MAX_MB_ENV = "HEADROOM_SESSION_TRACKER_MAX_MB"
+SESSION_TRACKER_MAX_SESSIONS_ENV = "HEADROOM_SESSION_TRACKER_MAX_SESSIONS"
+DEFAULT_SESSION_TRACKER_MAX_MB = 1024
+DEFAULT_SESSION_TRACKER_MAX_SESSIONS = 2048
 # Any CCR reference in saved messages: ``hash=<hex>`` markers (Retrieve
 # more/original, compressed-item counts) and SmartCrusher's ``<<ccr:<hex>``.
 # Keep the whole reference: explicit producer hashes can exceed the store's
@@ -583,6 +598,29 @@ def cache_key_tools(tools: Any) -> Any:
 
 # Claude Code's per-request attribution block, sent as the first ``system`` text block.
 _CLAUDE_CODE_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
+# The line is about a hundred characters; a longer one is not read past this.
+_CLAUDE_CODE_ATTRIBUTION_CHARS = 512
+
+
+def _claude_code_attribution(system: Any) -> str | None:
+    """The fields of Claude Code's attribution block, or None when there is none.
+
+    Only the leading ``system`` block counts, and only when it is a text block
+    that starts with the header: a later block with the same text is part of
+    the prompt itself.
+    """
+    if not isinstance(system, list) or not system:
+        return None
+    first = system[0]
+    if (
+        isinstance(first, dict)
+        and first.get("type") == "text"
+        and isinstance(first.get("text"), str)
+        and first["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+    ):
+        start = len(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+        return str(first["text"][start : start + _CLAUDE_CODE_ATTRIBUTION_CHARS])
+    return None
 
 
 def session_key_system(system: Any) -> Any:
@@ -600,17 +638,27 @@ def session_key_system(system: Any) -> Any:
     block that starts with that header: a later block with the same text is
     part of the prompt itself, and a string ``system`` and every other block still count.
     """
-    if not isinstance(system, list) or not system:
-        return system
-    first = system[0]
-    if (
-        isinstance(first, dict)
-        and first.get("type") == "text"
-        and isinstance(first.get("text"), str)
-        and first["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
-    ):
-        return system[1:]
-    return system
+    return system[1:] if _claude_code_attribution(system) is not None else system
+
+
+def claude_code_launch(system: Any) -> tuple[str | None, str | None]:
+    """How Claude Code says it was started, from its attribution block.
+
+    Returns the block's ``cc_entrypoint`` and ``cc_workload`` values as sent
+    (``cli`` for an interactive session, ``sdk-cli`` for a headless one,
+    ``cron`` on a turn a scheduled task started), each None when the field or
+    the whole block is absent. Nothing else on the line is returned. The values
+    are the caller's own text: validate them before storing or sending.
+    """
+    line = _claude_code_attribution(system)
+    if line is None:
+        return None, None
+    fields: dict[str, str] = {}
+    for part in line.split(";"):
+        name, sep, value = part.partition("=")
+        if sep:
+            fields.setdefault(name.strip(), value.strip())
+    return fields.get("cc_entrypoint"), fields.get("cc_workload")
 
 
 def segment_fingerprint(value: Any) -> str:
@@ -994,6 +1042,46 @@ def _client_marker_positions(
     return positions
 
 
+def _nested_sub_blocks(
+    messages: list[dict[str, Any]],
+) -> list[tuple[int, int, Any, list[Any]]]:
+    """(message, block, tool_use_id, sub-blocks) of every block with list content."""
+    found = []
+    for mi, msg in enumerate(messages):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for bi, b in enumerate(content):
+            inner = b.get("content") if isinstance(b, dict) else None
+            if isinstance(inner, list):
+                found.append((mi, bi, b.get("tool_use_id"), inner))
+    return found
+
+
+def _client_nested_checkpoint_survives(
+    client_messages: list[dict[str, Any]], out: list[dict[str, Any]]
+) -> bool:
+    """True when a client marker inside a tool result is still on its sub-block outbound.
+
+    A sub-block that compression merged away maps to the last surviving one,
+    where the merge and ``prefix_replay._restore_cache_control`` both put its
+    marker. A marker the prefix replay restored on another sub-block of the
+    same result is an earlier turn's, not the client's current checkpoint.
+    """
+    # Keyed by position only: a malformed tool_use_id may be an unhashable list.
+    outbound = {(mi, bi): (tid, inner) for mi, bi, tid, inner in _nested_sub_blocks(out)}
+    for mi, bi, tid, inner in _nested_sub_blocks(client_messages):
+        o_tid, o_inner = outbound.get((mi, bi), (None, None))
+        if tid != o_tid or not o_inner:
+            continue
+        for si, sub in enumerate(inner):
+            if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
+                target = o_inner[min(si, len(o_inner) - 1)]
+                if isinstance(target, dict) and isinstance(target.get("cache_control"), dict):
+                    return True
+    return False
+
+
 def normalize_message_cache_control(
     messages: list[dict[str, Any]],
     previous_forwarded_messages: list[dict[str, Any]] | None = None,
@@ -1075,6 +1163,7 @@ def normalize_message_cache_control(
         *,
         anchor: bool,
         block_idx: int | None = None,
+        anchor_floor: int = -1,
     ) -> bool:
         msg = out[target_idx]
         content = msg.get("content")
@@ -1091,6 +1180,11 @@ def normalize_message_cache_control(
             breakpoint_index = _breakpoint_index(
                 content, msg, target_idx, previous_forwarded_messages
             )
+            if breakpoint_index <= anchor_floor:
+                # Re-anchoring would land on or before an earlier client
+                # checkpoint in this message, overwriting its TTL and leaving
+                # the final block unmarked: keep the client's final block.
+                breakpoint_index = len(content) - 1
         else:
             breakpoint_index = len(content) - 1
         # Anthropic content blocks are dictionaries, but callers can still
@@ -1101,6 +1195,11 @@ def normalize_message_cache_control(
             breakpoint_index = len(content) - 1
         if not isinstance(content[breakpoint_index], dict):
             return False
+        if "cache_control" in content[breakpoint_index]:
+            # A client checkpoint was already placed on this block this pass
+            # (markers were stripped above); a re-anchored breakpoint landing
+            # on it must not overwrite that checkpoint or its TTL.
+            return True
         content[breakpoint_index] = {**content[breakpoint_index], "cache_control": dict(marker)}
         out[target_idx] = {**msg, "content": content}
         return True
@@ -1125,7 +1224,10 @@ def normalize_message_cache_control(
             for mi, bi, marker in positions:
                 is_newest = (mi, bi) == (newest_mi, newest_bi)
                 if is_newest and newest_on_final_block:
-                    placed = _place(mi, marker, anchor=True)
+                    earlier_in_message = [b for m, b, _ in positions[:-1] if m == mi]
+                    placed = _place(
+                        mi, marker, anchor=True, anchor_floor=max(earlier_in_message, default=-1)
+                    )
                 else:
                     placed = _place(mi, marker, anchor=False, block_idx=bi)
                 placed_any = placed or placed_any
@@ -1133,7 +1235,19 @@ def normalize_message_cache_control(
                 return out
             return messages
 
-    if not place_unmarked and client_messages is not None and not positions:
+    if (
+        client_messages is not None
+        and not positions
+        and (not place_unmarked or _client_nested_checkpoint_survives(client_messages, out))
+    ):
+        # A checkpoint the client put inside a tool_result is still the
+        # client's message breakpoint: adding a generated one on top can push
+        # the request past the four-breakpoint budget, and the budget guard
+        # would then drop the client's nested checkpoint instead. Only while
+        # it survives on the same sub-block outbound: a path that
+        # stripped it (the cache-mode delta) still needs the generated
+        # breakpoint, and a nested marker replayed from an earlier turn's
+        # prefix is not the client's current checkpoint.
         return out if changed else messages
 
     # Legacy: re-place exactly one breakpoint on the last block-style message.
@@ -1347,6 +1461,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        max_frozen_messages: int | None = None,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1359,11 +1474,14 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            max_frozen_messages: Optional upper bound on frozen leading
+                messages. Memory-injected turns pass the injected message's
+                index so a stripped memory suffix cannot freeze the live user
+                message and suppress re-injection on a repeated prompt.
         """
         self._last_activity = time.time()
         self._turn_number += 1
-        self._last_original_messages = copy.deepcopy(original_messages or messages)
-        self._last_forwarded_messages = copy.deepcopy(messages)
+        self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)
         total_cached = cache_read_tokens + cache_write_tokens
@@ -1388,6 +1506,8 @@ class PrefixCacheTracker:
                 frozen_count = i + 1
             else:
                 break
+        if max_frozen_messages is not None:
+            frozen_count = min(frozen_count, max(int(max_frozen_messages), 0))
 
         self._cached_token_count = total_cached
         self._cached_message_count = frozen_count
@@ -1504,8 +1624,22 @@ class PrefixCacheTracker:
         (``update_from_response``), or stay at their conservative local value.
         """
         self._last_activity = time.time()
-        self._last_original_messages = copy.deepcopy(original_messages)
-        self._last_forwarded_messages = copy.deepcopy(returned_messages)
+        self._remember_messages(original_messages, returned_messages)
+
+    def _remember_messages(
+        self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
+    ) -> None:
+        """Keep this turn's messages for next turn's replay; no copy is kept in
+        replay mode (``HEADROOM_PREFIX_MODE=replay``), which recomputes them, or
+        in ``HEADROOM_STATE=none``."""
+        from headroom.paths import retains_content
+
+        if prefix_replay_enabled() or not retains_content():
+            self._last_original_messages = []
+            self._last_forwarded_messages = []
+            return
+        self._last_original_messages = copy.deepcopy(original)
+        self._last_forwarded_messages = copy.deepcopy(forwarded)
 
     def resolved_cache_ttl_seconds(self) -> int:
         """Effective prompt-cache lifetime for this session's provider."""
@@ -1856,6 +1990,14 @@ class SessionTrackerStore:
         # snapshot is the one in ``_lineages``.
         self._lineage_history: dict[str, deque[tuple[list[Any], int]]] = {}
         self._turn_counter = itertools.count(1)
+        self._max_bytes = budget_bytes(SESSION_TRACKER_MAX_MB_ENV, DEFAULT_SESSION_TRACKER_MAX_MB)
+        self._max_sessions = count_limit(
+            SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
+        )
+        # tracker key -> (ids of the message lists it holds, approx bytes): a
+        # tracker is re-measured only after those lists change.
+        self._sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        self._budget_evictions = 0
 
     def peek(self, session_id: str) -> PrefixCacheTracker | None:
         """Return the live tracker for ``session_id``, else None.
@@ -1894,13 +2036,94 @@ class SessionTrackerStore:
             # Snapshot idle-since-last-response BEFORE bumping the access clock.
             tracker._idle_seconds_at_fetch = max(0.0, time.time() - tracker._last_activity)
             tracker._last_activity = time.time()
+            self._enforce_budget(keep=session_id)
             return tracker
 
+        self._enforce_budget(keep=session_id)
         tracker = PrefixCacheTracker(provider, self._default_config)
         tracker.observe_cache_ttl(cache_ttl_seconds)
         tracker._idle_seconds_at_fetch = 0.0
         self._trackers[session_id] = tracker
         return tracker
+
+    def _tracked_bytes(self) -> int:
+        """Approximate bytes the live trackers hold; refreshes ``_sizes``.
+
+        Counts each tracker's latest original/forwarded messages, the older
+        turns it keeps for forks (``_turn_states``) and its lineage snapshots,
+        each list once.
+        """
+        sizes: dict[str, tuple[tuple[int, ...], int]] = {}
+        for key, tracker in self._trackers.items():
+            lists = {
+                id(messages): messages
+                for state in (tracker._turn_state(), *tracker._turn_states.values())
+                if state is not None
+                for messages in (state[3], state[4])
+            }
+            for snapshot, _ in self._lineage_history.get(key, ()):
+                lists[id(snapshot)] = snapshot
+            ids = tuple(lists)
+            cached = self._sizes.get(key)
+            if cached is None or cached[0] != ids:
+                cached = (ids, sum(approx_bytes(messages) for messages in lists.values()))
+            sizes[key] = cached
+        self._sizes = sizes
+        return sum(size for _, size in sizes.values())
+
+    def _enforce_budget(self, keep: str | None) -> None:
+        """Drop least recently used trackers until within the byte and session budget.
+
+        ``keep`` (the tracker this request uses) is never dropped. A ``keep``
+        that alone exceeds the byte budget is left out of the byte count, so it
+        does not empty the store, while the other trackers must still fit the
+        budget. Losing a tracker costs cache stability only: that
+        conversation's next request starts a fresh tracker, exactly as a new
+        or idle-expired session does.
+        """
+        total = self._tracked_bytes()
+        byte_limit = self._max_bytes
+        if keep is not None and byte_limit > 0:
+            keep_size = self._sizes.get(keep, ((), 0))[1]
+            if keep_size > byte_limit:
+                total -= keep_size
+        admitting = keep is not None and keep not in self._trackers
+        over_sessions = len(self._trackers) + admitting - self._max_sessions
+        if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
+            return
+        victims = sorted(
+            (tracker._last_activity, key) for key, tracker in self._trackers.items() if key != keep
+        )
+        evicted = 0
+        for _, key in victims:
+            if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
+                break
+            total -= self._sizes.pop(key, ((), 0))[1]
+            self._discard_tracker(key)
+            over_sessions -= 1
+            evicted += 1
+        self._budget_evictions += evicted
+        logger.debug(
+            "SessionTrackerStore: evicted %d trackers to stay within %d sessions / %d bytes "
+            "(%d trackers, ~%d bytes left)",
+            evicted,
+            self._max_sessions,
+            self._max_bytes,
+            len(self._trackers),
+            total,
+        )
+
+    def memory_stats(self) -> ComponentStats:
+        """Entry count and approximate bytes for ``/debug/memory``."""
+        from headroom.memory.tracker import ComponentStats
+
+        return ComponentStats(
+            name="session_tracker",
+            entry_count=len(self._trackers),
+            size_bytes=self._tracked_bytes(),
+            budget_bytes=self._max_bytes or None,
+            evictions=self._budget_evictions,
+        )
 
     def _discard_tracker(self, tracker_key: str) -> None:
         """Remove a tracker and any lineage indexes that point to it."""
@@ -1919,6 +2142,7 @@ class SessionTrackerStore:
         messages: list[dict[str, Any]] | None = None,
         cache_affinity: str | None = None,
         cache_ttl_seconds: int | None = None,
+        partition: str | None = None,
     ) -> PrefixCacheTracker:
         """Resolve the tracker for THIS conversation within a session id (#2085).
 
@@ -1963,12 +2187,30 @@ class SessionTrackerStore:
             cache_ttl_seconds: Resolved provider cache lifetime for this
                 request. It extends this lineage's cleanup retention before
                 the periodic sweep.
+            partition: Optional per-request scope (e.g. a memory scope digest)
+                that the forwarded bytes depend on. Trackers and lineages are
+                namespaced by it so two scopes never share replay state; the
+                caller's session id stays untouched for session-sticky state.
 
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
-        if not messages or not self._default_config.enabled:
-            # No lineage signal, or freeze disabled: use the session tracker.
+        from headroom.paths import retains_content
+
+        if partition:
+            # NUL cannot appear in an HTTP header, so the synthetic namespace
+            # cannot collide with a client-supplied session id.
+            session_id = f"{session_id}\x00p:{partition}"
+
+        if (
+            not messages
+            or not self._default_config.enabled
+            or prefix_replay_enabled()
+            or not retains_content()
+        ):
+            # No lineage signal, freeze disabled, replay mode (which keeps no
+            # message snapshots) or HEADROOM_STATE=none (a lineage snapshot is
+            # the transcript): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing
@@ -2366,6 +2608,7 @@ class SessionTrackerStore:
             os.remove(path)
         except OSError as exc:
             logger.warning("SessionTrackerStore: could not remove %s: %s", path, exc)
+        self._enforce_budget(keep=None)  # a smaller budget than the saving run had
         logger.info(
             "SessionTrackerStore: restored %d of %d prefix trackers from %s",
             restored,
@@ -2422,10 +2665,29 @@ class SessionTrackerStore:
         return self._decode_tracker({"meta": meta, "messages": messages}, now)
 
     def install(self, key: str, tracker: PrefixCacheTracker) -> None:
-        """Make ``tracker`` the one under ``key``. Call on the event loop, or
-        from a worker thread only for a key already present (replacing a value
-        does not resize the dict the loop may be iterating)."""
+        """Make ``tracker`` the one under ``key``. Call on the event loop, which
+        owns admission and eviction (see :meth:`install_if_current`). A new key is
+        admitted with its own messages counted, so an incoming tracker that
+        tips the store over budget evicts older ones, never itself."""
+        admitting = key not in self._trackers
         self._trackers[key] = tracker
+        if admitting:
+            self._enforce_budget(keep=key)
+
+    def install_if_current(
+        self, key: str, expected: PrefixCacheTracker, tracker: PrefixCacheTracker
+    ) -> bool:
+        """Replace ``expected`` under ``key`` with ``tracker``; on the event loop.
+
+        Does nothing, and returns False, when ``key`` no longer maps to
+        ``expected``: the session was evicted or replaced since the caller
+        read it, and a stale publication must neither re-admit it nor evict
+        the trackers admitted since.
+        """
+        if self._trackers.get(key) is not expected:
+            return False
+        self._trackers[key] = tracker
+        return True
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

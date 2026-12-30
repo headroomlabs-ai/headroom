@@ -21,6 +21,7 @@ from headroom.proxy.helpers import (
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
     _path_for_log,
+    apply_openai_api_key_fallback,
     jitter_delay_ms,
     overload_retry_is_futile,
     parse_sse_events_from_byte_buffer,
@@ -45,6 +46,12 @@ import httpx
 from headroom.copilot_auth import apply_copilot_api_auth
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
@@ -519,6 +526,7 @@ class StreamingMixin:
         stream_state: dict[str, Any],
         request_id: str,
         serve_retrieval: bool = False,
+        history: Any = None,
     ) -> AsyncIterator[bytes]:
         """Execute withheld proxy tool calls and stream continuation rounds.
 
@@ -536,6 +544,8 @@ class StreamingMixin:
         round that retrieved alongside a client tool is continued without the
         unrun client calls, for the model to re-issue with the content in
         hand. That is what the buffered path does with the same round.
+        ``history`` is the client's original messages, which retrieval
+        falls back to when the store misses.
         """
         from headroom.ccr.tool_injection import CCR_TOOL_NAME
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
@@ -664,7 +674,10 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(retrieval_calls)
+                # Off the event loop: a store miss hashes the request's history.
+                retrieval_results = await asyncio.to_thread(
+                    ccr_handler.serve_withheld_retrievals, retrieval_calls, history=history
+                )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(
                     f"[{request_id}] CCR: Served {len(retrieval_results)}/"
@@ -741,6 +754,7 @@ class StreamingMixin:
             )
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
+            stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
@@ -928,6 +942,7 @@ class StreamingMixin:
         pipeline_timing: dict[str, float] | None = None,
         prefix_tracker: Any | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         full_sse_data: str = "",
         parsed_response: dict[str, Any] | None = None,
         client: str | None = None,
@@ -992,6 +1007,11 @@ class StreamingMixin:
 
         outcome_tags = dict(tags or {})
         outcome_tags["output_tokens_source"] = output_tokens_source
+        # Extra model requests the proxy made inside this turn. Their usage is
+        # already summed into the turn's (see _add_round_usage), so a reader
+        # that wants one request's size or a call count needs to know.
+        if stream_state.get("continuation_rounds"):
+            outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
@@ -1049,8 +1069,7 @@ class StreamingMixin:
 
             forwarded_messages = body.get("messages", [])
             strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-            if callable(strip_expansion) and provider == "anthropic":
-                forwarded_messages = strip_expansion(forwarded_messages)
+            apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
             if not forwarded_messages and provider == "gemini":
                 # Gemini bodies carry contents[] rather than messages[] (Cloud
                 # Code Assist nests the payload under body["request"]).
@@ -1061,8 +1080,25 @@ class StreamingMixin:
                     _gemini_payload.get("contents", []),
                     _gemini_payload.get("systemInstruction"),
                 )
+            # Strip memory before removing Anthropic expansion blocks: the
+            # verified injection location is against the forwarded messages,
+            # and expansion removal can shift indices onto a later client quote.
+            forwarded_for_counts = (
+                strip_expansion(forwarded_messages) if apply_expansion_strip else forwarded_messages
+            )
+            stripped_forwarded = strip_injected_memory_for_snapshot(
+                forwarded_messages, injected_memory_text
+            )
+            snapshot_ambiguous = stripped_forwarded is None
+            if snapshot_ambiguous:
+                forwarded_messages = forwarded_for_counts
+            elif apply_expansion_strip:
+                forwarded_messages = strip_expansion(stripped_forwarded)
+            else:
+                forwarded_messages = stripped_forwarded
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
+            assistant_messages: list[dict[str, Any]] = []
 
             if full_sse_data and provider == "anthropic":
                 _parsed = (
@@ -1073,6 +1109,7 @@ class StreamingMixin:
                 if _parsed:
                     asst_msg = self._assistant_message_from_response_json(_parsed)
                     if asst_msg is not None:
+                        assistant_messages.append(asst_msg)
                         next_forwarded.append(_copy.deepcopy(asst_msg))
                         next_original.append(_copy.deepcopy(asst_msg))
 
@@ -1107,12 +1144,23 @@ class StreamingMixin:
                 # cache-write concept (#3394).
                 tracker_cache_write = max(effective_optimized_tokens - cache_read_tokens, 0)
 
-            prefix_tracker.update_from_response(
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=tracker_cache_write,
-                messages=next_forwarded,
-                original_messages=next_original,
-            )
+            if not snapshot_ambiguous:
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    prefix_tracker,
+                    forwarded_for_counts,
+                    injected_memory_text,
+                    extra_messages=tuple(assistant_messages),
+                )
+                prefix_tracker.update_from_response(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=tracker_cache_write,
+                    messages=next_forwarded,
+                    message_token_counts=message_token_counts,
+                    original_messages=next_original,
+                    max_frozen_messages=max_frozen_messages_for_injected_memory(
+                        injected_memory_text
+                    ),
+                )
 
         # Active-compression denominator (``attempted_input_tokens``) is
         # derived inside ``RequestOutcome.from_stream`` as
@@ -1193,6 +1241,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None = None,
         body_mutated: bool = True,
         mutation_reasons: list[str] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         memory_request_ctx: Any | None = None,
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
@@ -1244,6 +1293,7 @@ class StreamingMixin:
                 original_body_bytes=original_body_bytes,
                 body_mutated=body_mutated,
                 mutation_reasons=mutation_reasons,
+                injected_memory_text=injected_memory_text,
                 memory_request_ctx=memory_request_ctx,
                 outcome_provider=outcome_provider,
                 waste_signals=waste_signals,
@@ -1282,6 +1332,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None,
         body_mutated: bool,
         mutation_reasons: list[str] | None,
+        injected_memory_text: InjectedMemory | str | None,
         memory_request_ctx: Any | None,
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
@@ -1318,6 +1369,13 @@ class StreamingMixin:
         # Before the guard: its learned-limit lookup is keyed on the credential
         # actually sent, the same one the 400 learning below keys on.
         headers = await apply_copilot_api_auth(headers, url=url)
+        if provider == "openai":
+            headers = apply_openai_api_key_fallback(
+                headers,
+                upstream_url=url,
+                config=self.config,
+                request_id=request_id,
+            )
 
         # Context-limit guard (see headroom/proxy/context_guard.py): rewrites
         # only the client-bound message_start bytes when the forwarded request
@@ -1739,6 +1797,7 @@ class StreamingMixin:
                 pipeline_timing=pipeline_timing,
                 prefix_tracker=prefix_tracker,
                 original_messages=original_messages,
+                injected_memory_text=injected_memory_text,
                 client=client,
                 waste_signals=waste_signals,
                 status_code=upstream_response.status_code,
@@ -2010,6 +2069,7 @@ class StreamingMixin:
                             stream_state=stream_state,
                             request_id=request_id,
                             serve_retrieval=serve_ccr_retrieval,
+                            history=original_messages,
                         ):
                             guarded_frame = _client_frame(frame)
                             if guarded_frame:
@@ -2034,6 +2094,7 @@ class StreamingMixin:
                         stream_state=stream_state,
                         request_id=request_id,
                         serve_retrieval=serve_ccr_retrieval,
+                        history=original_messages,
                     ):
                         guarded_frame = _client_frame(frame)
                         if guarded_frame:
@@ -2094,7 +2155,7 @@ class StreamingMixin:
                 )
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-                logger.error(f"[{request_id}] Connection error to upstream API: {e}")
+                logger.error(f"[{request_id}] Connection error to upstream API: {e!r}")
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail
@@ -2180,6 +2241,7 @@ class StreamingMixin:
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=prefix_tracker,
                     original_messages=original_messages,
+                    injected_memory_text=injected_memory_text,
                     full_sse_data=_final_full_sse_data,
                     parsed_response=parsed_response,
                     client=client,
@@ -2242,6 +2304,7 @@ class StreamingMixin:
         original_messages: list[dict] | None = None,
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
@@ -2429,16 +2492,36 @@ class StreamingMixin:
                         else body.get("messages", [])
                     )
                     strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-                    if callable(strip_expansion) and provider == "anthropic":
-                        tracker_messages = strip_expansion(tracker_messages)
+                    apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
+                    # Strip memory before removing Anthropic expansion blocks:
+                    # the verified injection location is against the forwarded
+                    # messages, and expansion removal can shift indices onto a
+                    # later client quote.
+                    forwarded_for_counts = (
+                        strip_expansion(tracker_messages)
+                        if apply_expansion_strip
+                        else tracker_messages
+                    )
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
+                    )
+                    snapshot_ambiguous = stripped_tracker_messages is None
+                    if snapshot_ambiguous:
+                        tracker_messages = forwarded_for_counts
+                    elif apply_expansion_strip:
+                        tracker_messages = strip_expansion(stripped_tracker_messages)
+                    else:
+                        tracker_messages = stripped_tracker_messages
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
+                    assistant_messages: list[dict[str, Any]] = []
                     if full_sse_bytes:
                         parsed = self._parse_sse_to_response(
                             full_sse_bytes.decode("utf-8", errors="replace"), provider
                         )
                         asst_msg = self._assistant_message_from_response_json(parsed)
                         if asst_msg is not None:
+                            assistant_messages.append(asst_msg)
                             next_forwarded.append(_copy.deepcopy(asst_msg))
                             next_original.append(_copy.deepcopy(asst_msg))
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
@@ -2457,12 +2540,23 @@ class StreamingMixin:
                                 f"ttl_exceeded={miss.ttl_exceeded}"
                             )
                             await self.metrics.record_cache_miss_attribution(provider, miss.reason)
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=next_forwarded,
-                        original_messages=next_original,
-                    )
+                    if not snapshot_ambiguous:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            injected_memory_text,
+                            extra_messages=tuple(assistant_messages),
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=next_forwarded,
+                            message_token_counts=message_token_counts,
+                            original_messages=next_original,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
+                        )
 
                 # Active-compression denominator derived inside
                 # ``from_stream`` as ``optimized + saved``. Bedrock
@@ -2539,6 +2633,7 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
@@ -2699,12 +2794,24 @@ class StreamingMixin:
                         if optimized_messages is not None
                         else body.get("messages", [])
                     )
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=tracker_messages,
-                        original_messages=original_messages,
+                    forwarded_for_counts = tracker_messages
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
                     )
+                    if stripped_tracker_messages is not None:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker, forwarded_for_counts, injected_memory_text
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=stripped_tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
+                        )
 
                 # CCR Feedback: record headroom_retrieve tool calls so
                 # TOIN learns which fields matter. Streaming path can't

@@ -23,6 +23,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     refuse_if_over_budget,
+    upstream_text_for_log,
 )
 from headroom.proxy.outcome import RequestOutcome
 
@@ -1134,7 +1135,10 @@ class BatchHandlerMixin:
                 result = response.json()
                 file_id: str | None = result.get("id")
                 return file_id
-            logger.error(f"Failed to upload file: {response.status_code} - {response.text}")
+            logger.error(
+                f"Failed to upload file: {response.status_code} - "
+                f"{upstream_text_for_log(response.text)}"
+            )
             return None
         except Exception as e:
             logger.error(f"Error uploading file: {e}")
