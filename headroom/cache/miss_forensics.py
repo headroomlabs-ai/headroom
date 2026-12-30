@@ -702,19 +702,23 @@ class RequestKeyFingerprint:
             + [_message_ttl(raw) for raw in messages if isinstance(raw, dict)]
         )
 
-    def _checkpoint_ttls(self, messages: list[Any] | None) -> dict[str, str]:
+    def _checkpoint_ttls(
+        self, messages: list[Any] | None, *, deferred_keyed: bool = False
+    ) -> dict[str, str]:
         """Each ``cache_control`` checkpoint's TTL, keyed by where it sits.
 
         ``messages`` (when given) supplies the message segment from the raw
-        list, reading only the markers.
+        list, reading only the markers. A tool's position is its index among
+        the tools that key the cache (:func:`_keyed_tools`), so repeated names
+        keep separate checkpoints and a deferred tool does not shift them.
         """
         out: dict[str, str] = {}
         for index, block in enumerate(self.system):
             if block.ttl:
                 out[f"system[{index}]"] = block.ttl
-        for tool in self.tools:
+        for index, tool in enumerate(_keyed_tools(self.tools, deferred_keyed)):
             if tool.ttl:
-                out[f"tool:{tool.name}"] = tool.ttl
+                out[f"tool:{tool.name}@{index}"] = tool.ttl
         if messages is not None:
             per_message: Any = (_message_checkpoints(raw) for raw in messages)
         else:
@@ -782,18 +786,25 @@ def _multiset_minus(left: list[str], right: list[str]) -> list[str]:
     return out
 
 
+def _keyed_tools(tools: tuple[ToolDigest, ...], deferred_keyed: bool) -> list[ToolDigest]:
+    """The tools that key the cache.
+
+    On a first-party upstream a deferred tool stays out of the prompt until
+    the model loads it (see prefix_tracker.cache_key_tools), so only the
+    loaded view keys the cache. Where deferred tools are sent eagerly, every
+    tool keys it.
+    """
+    return [t for t in tools if deferred_keyed or not t.deferred]
+
+
 def _diff_tools(
     prev: tuple[ToolDigest, ...],
     cur: tuple[ToolDigest, ...],
     *,
     deferred_keyed: bool = False,
 ) -> tuple[str, str] | None:
-    # On a first-party upstream a deferred tool stays out of the prompt until
-    # the model loads it (see prefix_tracker.cache_key_tools), so only the
-    # loaded view keys the cache. Where deferred tools are sent eagerly, every
-    # tool keys it.
-    prev_key = [t for t in prev if deferred_keyed or not t.deferred]
-    cur_key = [t for t in cur if deferred_keyed or not t.deferred]
+    prev_key = _keyed_tools(prev, deferred_keyed)
+    cur_key = _keyed_tools(cur, deferred_keyed)
     if [(t.name, t.digest) for t in prev_key] == [(t.name, t.digest) for t in cur_key]:
         return None
     prev_names = [t.name for t in prev_key]
@@ -802,11 +813,15 @@ def _diff_tools(
     # does not reject them) may repeat a tool name.
     added = _multiset_minus(cur_names, prev_names)
     removed = _multiset_minus(prev_names, cur_names)
-    prev_deferred = {t.name for t in prev if t.deferred}
-    cur_deferred = {t.name for t in cur if t.deferred}
-    toggled = [n for n in added if n in prev_deferred] + [n for n in removed if n in cur_deferred]
-    if toggled:
-        return "tool_defer_toggled", _name_list("tool", toggled)
+    # Where deferred tools key the cache, toggling the flag moves no name in or
+    # out of the key: a repeated name was added or removed.
+    if not deferred_keyed:
+        prev_deferred = {t.name for t in prev if t.deferred}
+        cur_deferred = {t.name for t in cur if t.deferred}
+        toggled = [n for n in added if n in prev_deferred]
+        toggled += [n for n in removed if n in cur_deferred]
+        if toggled:
+            return "tool_defer_toggled", _name_list("tool", toggled)
     if added:
         return "tools_added", _name_list("tool", added)
     if removed:
@@ -817,7 +832,8 @@ def _diff_tools(
             0,
         )
         name = cur_names[moved]
-        return "tools_reordered", f"tool:{name}@{prev_names.index(name)}->{moved}"
+        # Positions before ``moved`` match, so a repeated name came from after it.
+        return "tools_reordered", f"tool:{name}@{prev_names.index(name, moved)}->{moved}"
     changed = [p.name for p, c in zip(prev_key, cur_key, strict=False) if p.digest != c.digest]
     return "tool_schema_changed", _name_list("tool", changed or [cur_names[0]])
 
@@ -918,8 +934,8 @@ def _diff_ttl(
 ) -> tuple[str, str] | None:
     """A checkpoint that now asks for a shorter TTL than it did last turn.
 
-    Checkpoints are matched by position (``system[i]``, ``tool:<name>``,
-    ``msg[k]``, ``msg[k].block[i]``), so one marker moved from 1h to 5m is
+    Checkpoints are matched by position (``system[i]``,
+    ``tool:<name>@<i>``, ``msg[k]``, ``msg[k].block[i]``), so one marker moved from 1h to 5m is
     found even when another still asks for 1h. A breakpoint that moved to a
     new position falls back to comparing the longest TTL either request
     asked for.
@@ -1008,8 +1024,8 @@ def diagnose(
 
         def diff_ttl() -> tuple[str, str] | None:
             return _diff_ttl(
-                p._checkpoint_ttls(previous_messages),
-                c._checkpoint_ttls(current_messages),
+                p._checkpoint_ttls(previous_messages, deferred_keyed=c.deferred_tools_keyed),
+                c._checkpoint_ttls(current_messages, deferred_keyed=c.deferred_tools_keyed),
                 p._max_ttl_with(previous_messages),
                 c._max_ttl_with(current_messages),
             )

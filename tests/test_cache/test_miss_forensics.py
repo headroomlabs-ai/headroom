@@ -316,6 +316,61 @@ class TestCauses:
         )
         assert (raw.cause, raw.detail) == (cause.cause, cause.detail)
 
+    @staticmethod
+    def _marked(name: str, ttl: str | None, **extra) -> dict:
+        tool = {**_tool(name), **extra}
+        if ttl:
+            tool["cache_control"] = {"type": "ephemeral", "ttl": ttl}
+        return tool
+
+    def test_repeated_tool_names_keep_separate_checkpoints(self):
+        """The second ``Read`` must not hide the first one's TTL."""
+
+        def fp(first_read: str) -> RequestKeyFingerprint:
+            tools = [
+                self._marked("Other", "1h"),
+                self._marked("Read", first_read),
+                self._marked("Read", "5m"),
+            ]
+            return RequestKeyFingerprint.from_request(_body(tools=tools), deferred_tools_keyed=True)
+
+        cause = diagnose(fp("1h"), fp("5m"))
+        assert (cause.cause, cause.segment) == ("ttl_downgraded", "ttl")
+        assert cause.detail == "ttl:tool:Read@1:1h->5m"
+        assert diagnose(fp("5m"), fp("1h")).cause == "unknown"
+        assert diagnose(fp("1h"), fp("1h")).cause == "unknown"
+
+    def test_unkeyed_deferred_tool_does_not_shift_tool_checkpoints(self):
+        def body(ttl: str, *leading: dict) -> dict:
+            tools = [*leading, self._marked("Read", ttl), self._marked("Edit", "1h")]
+            return _body(tools=tools)
+
+        prev = body("1h")
+        cur = body("5m", _tool("Read", deferred=True), _tool("Glob", deferred=True))
+        cause = _diagnose(prev, cur)
+        assert (cause.cause, cause.detail) == ("ttl_downgraded", "ttl:tool:Read@0:1h->5m")
+        same = body("1h", _tool("Glob", deferred=True))
+        assert _diagnose(prev, same).cause == "unknown"
+
+    @pytest.mark.parametrize("grow", [True, False])
+    def test_repeated_name_beside_an_eager_deferred_tool(self, grow: bool):
+        """Deferred tools key the cache here, so this is an add, not a toggle."""
+        one = [_tool("Read", deferred=True)]
+        two = [*one, _tool("Read")]
+        before, after = (one, two) if grow else (two, one)
+        cause = diagnose(
+            RequestKeyFingerprint.from_request(_body(tools=before), deferred_tools_keyed=True),
+            RequestKeyFingerprint.from_request(_body(tools=after), deferred_tools_keyed=True),
+        )
+        assert cause.cause == ("tools_added" if grow else "tools_removed")
+        assert cause.detail == "tool:Read"
+
+    def test_reordered_repeated_name_reports_the_one_that_moved(self):
+        prev = _body(tools=[_tool("Read"), _tool("Edit"), _tool("Read")])
+        cur = _body(tools=[_tool("Read"), _tool("Read"), _tool("Edit")])
+        cause = _diagnose(prev, cur)
+        assert (cause.cause, cause.detail) == ("tools_reordered", "tool:Read@2->1")
+
     def test_ttl_upgrade_is_not_reported(self):
         cur = _body()
         cur["system"][1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
