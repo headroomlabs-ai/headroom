@@ -233,7 +233,7 @@ ENTRYPOINT ["headroom", "proxy"]
 FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS runtime-slim-state
 RUN mkdir -p /state/.headroom
 
-FROM gcr.io/distroless/python3-debian13@sha256:60faad2efce94a847f32e2adbcaefeb2e4fd3e3a78075a3abb600904a5e010e9 AS runtime-slim
+FROM gcr.io/distroless/python3-debian13@sha256:d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d AS runtime-slim
 
 ARG RUNTIME_USER=nonroot
 ARG RUNTIME_HOME=/home/nonroot
