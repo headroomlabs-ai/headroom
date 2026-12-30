@@ -1123,6 +1123,26 @@ def _combine_session_entries(
     return entry
 
 
+def _delta_to_session_entry(delta: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a clean session row from a pending delta without internal metadata."""
+    delta_last = delta.get("last_activity_at")
+    entry = _empty_session_entry()
+    entry["requests"] = _coerce_int(delta.get("requests"))
+    entry["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
+    entry["compression_savings_usd"] = round(
+        _coerce_signed_float(delta.get("compression_savings_usd")), 6
+    )
+    entry["total_input_tokens"] = _coerce_int(delta.get("total_input_tokens"))
+    entry["total_input_cost_usd"] = round(_coerce_float(delta.get("total_input_cost_usd")), 6)
+    delta_local = delta.get("local_input_tokens")
+    entry["local_input_tokens"] = (
+        None if delta_local is None or isinstance(delta_local, bool) else _coerce_int(delta_local)
+    )
+    entry["first_activity_at"] = delta.get("first_activity_at") or delta_last
+    entry["last_activity_at"] = delta_last
+    return entry
+
+
 def _update_base_snapshot(
     delta: dict[str, Any],
     candidate: Mapping[str, Any],
@@ -1176,6 +1196,58 @@ def _collect_expired_merge_base(
             ):
                 combined[key] = dict(entry)
     return combined
+
+
+def _apply_expired_deltas_to_merge_state(
+    merged_sessions: dict[str, dict[str, Any]],
+    seed_merge_base: dict[str, dict[str, Any]],
+    expired_deltas: Mapping[str, Mapping[str, Any]],
+    *,
+    idle_cutoff_iso: str,
+    merge_cutoff_iso: str,
+    window: timedelta,
+) -> None:
+    """Fold unsaved expired local deltas into contiguous active rows or the expired merge base."""
+    for key, raw_delta in expired_deltas.items():
+        entry = _delta_to_session_entry(raw_delta)
+        exp_last = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) <= 0
+            or not isinstance(exp_last, str)
+            or not (merge_cutoff_iso <= exp_last < idle_cutoff_iso)
+        ):
+            continue
+        exp_first_dt = _parse_timestamp(entry.get("first_activity_at") or exp_last)
+        exp_last_dt = _parse_timestamp(exp_last)
+        if exp_first_dt is None or exp_last_dt is None:
+            continue
+        active = merged_sessions.get(key)
+        if active is not None:
+            active_last = active.get("last_activity_at")
+            if active_last is None:
+                continue
+            active_last_dt = _parse_timestamp(active_last)
+            active_first_dt = _parse_timestamp(active.get("first_activity_at")) or active_last_dt
+            if (
+                active_first_dt is not None
+                and active_last_dt is not None
+                and not (active_first_dt - exp_last_dt > window)
+                and not (exp_first_dt - active_last_dt > window)
+            ):
+                merged_sessions[key] = _combine_session_entries(active, entry)
+                continue
+        existing_mb = seed_merge_base.get(key)
+        if existing_mb is None:
+            seed_merge_base[key] = entry
+            continue
+        mb_last_dt = _parse_timestamp(existing_mb.get("last_activity_at"))
+        mb_first_dt = _parse_timestamp(existing_mb.get("first_activity_at")) or mb_last_dt
+        if mb_first_dt is None or mb_last_dt is None:
+            seed_merge_base[key] = entry
+        elif not (exp_first_dt - mb_last_dt > window) and not (mb_first_dt - exp_last_dt > window):
+            seed_merge_base[key] = _combine_session_entries(existing_mb, entry)
+        elif exp_last_dt > mb_last_dt:
+            seed_merge_base[key] = entry
 
 
 def _partition_sessions_for_persistence(
@@ -1329,6 +1401,7 @@ def _merge_session_deltas(
     *,
     reference_time: datetime,
     base_merge_base: Mapping[str, dict[str, Any]] | None = None,
+    unmerged_expired_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Overlay unsaved per-session deltas onto a normalized disk snapshot."""
     idle_cutoff_iso = _to_utc_iso(
@@ -1339,6 +1412,19 @@ def _merge_session_deltas(
     )
     merged: dict[str, dict[str, Any]] = {}
     window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+
+    def _record_unmerged_expired(key_name: str, dropped_delta: Mapping[str, Any]) -> None:
+        if unmerged_expired_out is None:
+            return
+        entry = _delta_to_session_entry(dropped_delta)
+        last_ts = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) > 0
+            and isinstance(last_ts, str)
+            and merge_cutoff_iso <= last_ts < idle_cutoff_iso
+        ):
+            unmerged_expired_out[key_name] = entry
+
     for key in dict.fromkeys([*base_sessions.keys(), *deltas.keys()]):
         base = base_sessions.get(key)
         delta = deltas.get(key)
@@ -1353,6 +1439,7 @@ def _merge_session_deltas(
             if combined_last is not None and combined_last < idle_cutoff_iso:
                 if base_last is not None:
                     base = None
+                _record_unmerged_expired(key, delta)
                 delta = None
             else:
                 base_last_dt = _parse_timestamp(base_last)
@@ -1383,6 +1470,7 @@ def _merge_session_deltas(
                     and delta_bridge_end_dt is not None
                     and delta_bridge_end_dt < base_first_dt
                 ) and base_first_dt - delta_bridge_end_dt > window:
+                    _record_unmerged_expired(key, delta)
                     delta = None
         if base is not None and delta is not None:
             combined = _combine_session_entries(base, delta)
@@ -1403,6 +1491,7 @@ def _merge_session_deltas(
         elif delta is not None:
             delta_last = delta.get("last_activity_at")
             if delta_last is not None and delta_last < idle_cutoff_iso:
+                _record_unmerged_expired(key, delta)
                 continue
             saved_base = _select_contiguous_merge_base(
                 delta,
@@ -1413,25 +1502,7 @@ def _merge_session_deltas(
             if saved_base is not None:
                 merged[key] = _combine_session_entries(saved_base, delta)
                 continue
-            fresh = _empty_session_entry()
-            fresh["requests"] = _coerce_int(delta.get("requests"))
-            fresh["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
-            fresh["compression_savings_usd"] = round(
-                _coerce_signed_float(delta.get("compression_savings_usd")), 6
-            )
-            fresh["total_input_tokens"] = _coerce_int(delta.get("total_input_tokens"))
-            fresh["total_input_cost_usd"] = round(
-                _coerce_float(delta.get("total_input_cost_usd")), 6
-            )
-            delta_local = delta.get("local_input_tokens")
-            fresh["local_input_tokens"] = (
-                None
-                if delta_local is None or isinstance(delta_local, bool)
-                else _coerce_int(delta_local)
-            )
-            fresh["first_activity_at"] = delta.get("first_activity_at") or delta_last
-            fresh["last_activity_at"] = delta_last
-            merged[key] = fresh
+            merged[key] = _delta_to_session_entry(delta)
     if len(merged) > DEFAULT_MAX_SESSIONS:
         kept = sorted(
             merged.items(),
@@ -1603,6 +1674,7 @@ class SavingsTracker:
         self._persistence_error: str | None = None
         self._needs_schema_save = False
         self._pending_session_deltas: dict[str, dict[str, Any]] = {}
+        self._pending_expired_deltas: dict[str, dict[str, Any]] = {}
         self._last_disk_stat: tuple[int, int, int, int] | None = None
         self._disk_sessions_cache: (
             tuple[
@@ -2254,6 +2326,63 @@ class SavingsTracker:
             )
             del projects[evict]
 
+    def _archive_pending_expired_delta_locked(
+        self,
+        key: str,
+        delta: Mapping[str, Any],
+        *,
+        merge_cutoff_iso: str,
+    ) -> None:
+        """Retain an unsaved expired local delta in memory until the next durable merge."""
+        entry = _delta_to_session_entry(delta)
+        last_ts = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) <= 0
+            or not isinstance(last_ts, str)
+            or last_ts < merge_cutoff_iso
+        ):
+            return
+        prev = self._pending_expired_deltas.get(key)
+        if prev is None:
+            self._pending_expired_deltas[key] = entry
+            return
+        prev_first_dt = _parse_timestamp(
+            prev.get("first_activity_at") or prev.get("last_activity_at")
+        )
+        prev_last_dt = _parse_timestamp(prev.get("last_activity_at"))
+        entry_first_dt = _parse_timestamp(entry.get("first_activity_at") or last_ts)
+        entry_last_dt = _parse_timestamp(last_ts)
+        window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+        if (
+            prev_first_dt is not None
+            and prev_last_dt is not None
+            and entry_first_dt is not None
+            and entry_last_dt is not None
+            and not (entry_first_dt - prev_last_dt > window)
+            and not (prev_first_dt - entry_last_dt > window)
+        ):
+            self._pending_expired_deltas[key] = _combine_session_entries(prev, entry)
+        elif last_ts > (prev.get("last_activity_at") or ""):
+            self._pending_expired_deltas[key] = entry
+
+    def _prune_pending_expired_deltas_locked(self, *, merge_cutoff_iso: str) -> None:
+        """Bound in-memory expired deltas by age and session cardinality."""
+        kept = {
+            key: entry
+            for key, entry in self._pending_expired_deltas.items()
+            if isinstance(entry.get("last_activity_at"), str)
+            and entry["last_activity_at"] >= merge_cutoff_iso
+        }
+        if len(kept) > DEFAULT_MAX_SESSIONS:
+            kept = dict(
+                sorted(
+                    kept.items(),
+                    key=lambda item: item[1]["last_activity_at"] or "",
+                    reverse=True,
+                )[:DEFAULT_MAX_SESSIONS]
+            )
+        self._pending_expired_deltas = kept
+
     def _record_session_locked(
         self,
         session_id: str | None,
@@ -2284,6 +2413,9 @@ class SavingsTracker:
         # evicted by the recency cap, matching _normalize_sessions.
         idle_cutoff_iso = _to_utc_iso(
             timestamp_dt - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+        )
+        merge_cutoff_iso = _to_utc_iso(
+            timestamp_dt - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
         )
         pre_sweep_raw = sessions.get(key)
         pre_sweep_entry = dict(pre_sweep_raw) if isinstance(pre_sweep_raw, dict) else None
@@ -2323,13 +2455,22 @@ class SavingsTracker:
                                     _update_base_snapshot(delta, disk_row)
                                 bridged_keys.add(existing_key)
                             else:
-                                del self._pending_session_deltas[existing_key]
+                                stale_delta = self._pending_session_deltas.pop(existing_key)
+                                self._archive_pending_expired_delta_locked(
+                                    existing_key,
+                                    stale_delta,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                )
                 else:
                     for existing_key in stale_pending_keys:
-                        del self._pending_session_deltas[existing_key]
-        merge_cutoff_iso = _to_utc_iso(
-            timestamp_dt - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
-        )
+                        stale_delta = self._pending_session_deltas.pop(existing_key)
+                        self._archive_pending_expired_delta_locked(
+                            existing_key,
+                            stale_delta,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                        )
+            if self._pending_expired_deltas:
+                self._prune_pending_expired_deltas_locked(merge_cutoff_iso=merge_cutoff_iso)
         idle_keys = [
             existing_key
             for existing_key, entry in sessions.items()
@@ -2582,12 +2723,28 @@ class SavingsTracker:
                         if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
                     ]
                     reference_time = max([_utc_now(), *candidates])
-                    return _merge_session_deltas(
+                    merged = _merge_session_deltas(
                         disk_sessions,
                         self._pending_session_deltas,
                         reference_time=reference_time,
                         base_merge_base=disk_merge_base,
                     )
+                    if self._pending_expired_deltas:
+                        idle_cutoff_iso = _to_utc_iso(
+                            reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                        )
+                        merge_cutoff_iso = _to_utc_iso(
+                            reference_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+                        )
+                        _apply_expired_deltas_to_merge_state(
+                            merged,
+                            {},
+                            self._pending_expired_deltas,
+                            idle_cutoff_iso=idle_cutoff_iso,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                            window=timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS),
+                        )
+                    return merged
         candidates = [
             parsed
             for item in local_sessions.values()
@@ -3233,11 +3390,13 @@ class SavingsTracker:
                                 is not None
                             ]
                             ref_time = max([_utc_now(), *candidates])
+                            unmerged_expired: dict[str, dict[str, Any]] = {}
                             merged_sessions = _merge_session_deltas(
                                 disk_sessions,
                                 self._pending_session_deltas,
                                 reference_time=ref_time,
                                 base_merge_base=disk_merge_base,
+                                unmerged_expired_out=unmerged_expired,
                             )
                             idle_cutoff_iso = _to_utc_iso(
                                 ref_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
@@ -3251,6 +3410,25 @@ class SavingsTracker:
                                 idle_cutoff_iso=idle_cutoff_iso,
                                 merge_cutoff_iso=merge_cutoff_iso,
                             )
+                            window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                            if self._pending_expired_deltas:
+                                _apply_expired_deltas_to_merge_state(
+                                    merged_sessions,
+                                    seed_merge_base,
+                                    self._pending_expired_deltas,
+                                    idle_cutoff_iso=idle_cutoff_iso,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                    window=window,
+                                )
+                            if unmerged_expired:
+                                _apply_expired_deltas_to_merge_state(
+                                    merged_sessions,
+                                    seed_merge_base,
+                                    unmerged_expired,
+                                    idle_cutoff_iso=idle_cutoff_iso,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                    window=window,
+                                )
                             sessions_to_write, merge_base_to_write = (
                                 _partition_sessions_for_persistence(
                                     merged_sessions,
@@ -3324,6 +3502,7 @@ class SavingsTracker:
                 self._state["sessions"] = sessions_to_write
                 self._state["session_merge_base"] = merge_base_to_write
                 self._pending_session_deltas.clear()
+                self._pending_expired_deltas.clear()
                 self._last_disk_stat = written_stat
                 self._disk_sessions_cache = None
                 self._persistent_metrics.set_last_saved_at(saved_at)

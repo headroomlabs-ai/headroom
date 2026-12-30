@@ -2704,14 +2704,14 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     )
     worker_b.flush()
     persisted1 = json.loads(path1.read_text(encoding="utf-8"))
-    assert persisted1["session_merge_base"]["sess-three"]["requests"] == 50
-    assert persisted1["session_merge_base"]["sess-three"]["tokens_saved"] == 500
+    assert persisted1["session_merge_base"]["sess-three"]["requests"] == 51
+    assert persisted1["session_merge_base"]["sess-three"]["tokens_saved"] == 510
 
     worker_c.flush()
     reloaded1 = SavingsTracker(path=str(path1)).session_response("sess-three")
     assert reloaded1 is not None
-    assert reloaded1["requests"] == 51
-    assert reloaded1["tokens_saved"] == 510
+    assert reloaded1["requests"] == 52
+    assert reloaded1["tokens_saved"] == 520
 
     # Finding 2: unrelated save from an older worker keeps expired epoch alongside active epoch.
     clock[0] = t0
@@ -2860,3 +2860,229 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     )
     assert direct_merged["sess-masked"]["requests"] == 28
     assert direct_merged["sess-masked"]["tokens_saved"] == 280
+
+
+def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
+    tmp_path, monkeypatch
+):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    # Sub-case A: unrelated writer saves before B's local sweep and flush.
+    path_a = tmp_path / "unrelated_before_sweep.json"
+    a = SavingsTracker(path=str(path_a), save_flush_every=25)
+    for _ in range(25):
+        a.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-a",
+            timestamp=t0,
+        )
+    b = SavingsTracker(path=str(path_a), save_flush_every=25)
+    c = SavingsTracker(path=str(path_a), save_flush_every=25)
+    d = SavingsTracker(path=str(path_a), save_flush_every=1)
+    clock[0] = t0 + timedelta(hours=1)
+    d.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    clock[0] = t0 + timedelta(hours=2)
+    b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-a",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    c.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-a",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=27)
+    b.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    b.flush()
+    persisted_a = json.loads(path_a.read_text(encoding="utf-8"))
+    assert persisted_a["session_merge_base"]["sess-a"]["requests"] == 26
+    assert persisted_a["session_merge_base"]["sess-a"]["tokens_saved"] == 260
+    c.flush()
+    reloaded_a = SavingsTracker(path=str(path_a)).session_response("sess-a")
+    assert reloaded_a is not None
+    assert reloaded_a["requests"] == 27
+    assert reloaded_a["tokens_saved"] == 270
+
+    # Sub-case B: unrelated writer saves after B's local sweep, before B flushes.
+    clock[0] = t0
+    path_b = tmp_path / "unrelated_after_sweep.json"
+    a_b = SavingsTracker(path=str(path_b), save_flush_every=25)
+    for _ in range(25):
+        a_b.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-b",
+            timestamp=t0,
+        )
+    b_b = SavingsTracker(path=str(path_b), save_flush_every=25)
+    c_b = SavingsTracker(path=str(path_b), save_flush_every=25)
+    d_b = SavingsTracker(path=str(path_b), save_flush_every=1)
+    clock[0] = t0 + timedelta(hours=2)
+    b_b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-b",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    c_b.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-b",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=27)
+    b_b.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    d_b.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    b_b.flush()
+    persisted_b = json.loads(path_b.read_text(encoding="utf-8"))
+    assert persisted_b["session_merge_base"]["sess-b"]["requests"] == 26
+    assert persisted_b["session_merge_base"]["sess-b"]["tokens_saved"] == 260
+    c_b.flush()
+    reloaded_b = SavingsTracker(path=str(path_b)).session_response("sess-b")
+    assert reloaded_b is not None
+    assert reloaded_b["requests"] == 27
+    assert reloaded_b["tokens_saved"] == 270
+
+    # Sub-case C: untagged save on B with expired delta still in _pending_session_deltas.
+    clock[0] = t0
+    path_c = tmp_path / "untagged_save_on_b.json"
+    a_c = SavingsTracker(path=str(path_c), save_flush_every=25)
+    for _ in range(25):
+        a_c.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-c",
+            timestamp=t0,
+        )
+    b_c = SavingsTracker(path=str(path_c), save_flush_every=25)
+    c_c = SavingsTracker(path=str(path_c), save_flush_every=25)
+    d_c = SavingsTracker(path=str(path_c), save_flush_every=1)
+    clock[0] = t0 + timedelta(hours=2)
+    b_c.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-c",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    c_c.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-c",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=25)
+    d_c.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    clock[0] = t0 + timedelta(hours=27)
+    b_c.record_request(model="gpt-4o", input_tokens=10, tokens_saved=2, timestamp=clock[0])
+    b_c.flush()
+    persisted_c = json.loads(path_c.read_text(encoding="utf-8"))
+    assert persisted_c["session_merge_base"]["sess-c"]["requests"] == 26
+    assert persisted_c["session_merge_base"]["sess-c"]["tokens_saved"] == 260
+    c_c.flush()
+    reloaded_c = SavingsTracker(path=str(path_c)).session_response("sess-c")
+    assert reloaded_c is not None
+    assert reloaded_c["requests"] == 27
+    assert reloaded_c["tokens_saved"] == 270
+
+    # Sub-case D: reversed flush order (C flushes before B) preserves all 52 requests.
+    clock[0] = t0
+    path_d = tmp_path / "reversed_flush_order.json"
+    a_d = SavingsTracker(path=str(path_d), save_flush_every=25)
+    for _ in range(25):
+        a_d.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-rev",
+            timestamp=t0,
+        )
+    b_d = SavingsTracker(path=str(path_d), save_flush_every=25)
+    c_d = SavingsTracker(path=str(path_d), save_flush_every=25)
+    clock[0] = t0 + timedelta(hours=1)
+    for _ in range(25):
+        a_d.record_request(
+            model="gpt-4o",
+            input_tokens=40,
+            local_input_tokens=40,
+            tokens_saved=10,
+            session_id="sess-rev",
+            timestamp=clock[0],
+        )
+    clock[0] = t0 + timedelta(hours=2)
+    b_d.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-rev",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=20)
+    c_d.record_request(
+        model="gpt-4o",
+        input_tokens=40,
+        local_input_tokens=40,
+        tokens_saved=10,
+        session_id="sess-rev",
+        timestamp=clock[0],
+    )
+    clock[0] = t0 + timedelta(hours=27)
+    b_d.record_request(
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=2,
+        session_id="sess-other",
+        timestamp=clock[0],
+    )
+    c_d.flush()
+    live_b_d = b_d.session_response("sess-rev")
+    assert live_b_d is not None
+    assert live_b_d["requests"] == 52
+    assert live_b_d["tokens_saved"] == 520
+    b_d.flush()
+    reloaded_d = SavingsTracker(path=str(path_d)).session_response("sess-rev")
+    assert reloaded_d is not None
+    assert reloaded_d["requests"] == 52
+    assert reloaded_d["tokens_saved"] == 520
