@@ -163,7 +163,8 @@ class IndexedMemoryMetadata:
             content=memory.content,
             created_at=memory.created_at,
             importance=memory.importance,
-            metadata=memory.metadata.copy() if memory.metadata else None,
+            # The store accepts any JSON value here; one bad row must not fail its batch.
+            metadata=memory.metadata.copy() if isinstance(memory.metadata, dict) else None,
         )
 
     def to_memory(self, embedding: np.ndarray | None = None) -> Memory:

@@ -422,8 +422,14 @@ class TestCreateMemorySystem:
         )
         store = _create_store(config)
         query = np.ones(4, dtype=np.float32)
-        # The newest two cannot be indexed and must not count towards the limit.
-        saved = {"old": query, "new": query, "text only": None, "other size": np.ones(8)}
+        # The newest three cannot be indexed and must not count towards the limit.
+        saved = {
+            "old": query,
+            "new": query,
+            "text only": None,
+            "other size": np.ones(8),
+            "no direction": np.full(4, np.nan),
+        }
         for day, (content, embedding) in enumerate(saved.items(), start=1):
             created = datetime(2026, 1, day)
             await store.save(
@@ -434,6 +440,24 @@ class TestCreateMemorySystem:
 
         found = await vector.search(VectorFilter(query_vector=query, top_k=5, user_id="u"))
         assert {result.memory.content for result in found} == expected
+
+    @pytest.mark.asyncio
+    async def test_hnsw_starts_when_stored_metadata_is_not_an_object(self, tmp_path):
+        """The store accepts any JSON there, and one such row must not stop the runtime."""
+        config = MemoryConfig(
+            db_path=tmp_path / "test.db", vector_backend=VectorBackend.HNSW, vector_dimension=4
+        )
+        query = np.ones(4, dtype=np.float32)
+        await _create_store(config).save(
+            Memory(content="odd", user_id="u", embedding=query, metadata="not an object")
+        )
+
+        _store, vector, *_rest = await create_memory_system(config)
+
+        found = await vector.search(VectorFilter(query_vector=query, top_k=5, user_id="u"))
+        assert [(result.memory.content, result.memory.metadata) for result in found] == [
+            ("odd", {})
+        ]
 
     @pytest.mark.asyncio
     async def test_creates_components_with_none_config(self):

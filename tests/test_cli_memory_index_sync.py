@@ -346,10 +346,11 @@ def _export_then_import(tmp_path: Path, db_path: Path, memories: list[Memory]):
     )
 
 
-def _import_records(tmp_path: Path, db_path: Path, memories: list[Memory]):
-    """Import a backup holding *memories* in exactly this order."""
+def _import_records(tmp_path: Path, db_path: Path, records: list[Memory | dict]):
+    """Import a backup holding *records* in exactly this order."""
     backup = tmp_path / "backup.json"
-    backup.write_text(json.dumps([memory.to_dict() for memory in memories]), encoding="utf-8")
+    data = [record if isinstance(record, dict) else record.to_dict() for record in records]
+    backup.write_text(json.dumps(data), encoding="utf-8")
     return CliRunner().invoke(
         main, ["memory", "import", str(backup), "--force", "--db-path", str(db_path)]
     )
@@ -433,9 +434,12 @@ def test_import_command_reaches_hnsw_when_the_runtime_uses_it(tmp_path, monkeypa
 
     changed = _embedded_memory("m1", "uses pnpm now")
     superseded = _embedded_memory("m2", "old staging host", valid_until=datetime(2026, 1, 1))
-    result = _import_records(tmp_path, db_path, [changed, superseded])
+    for memory in (changed, superseded):
+        result = _import_records(tmp_path, db_path, [memory])
 
-    assert result.exit_code == 0, result.output
+        assert result.exit_code == 0, result.output
+        # A running proxy still holds what either import replaced.
+        assert "Restart a running Headroom proxy" in result.output
     assert runtime_search(changed, *before) == {"uses pnpm now"}
 
 
@@ -478,9 +482,62 @@ def test_import_command_indexes_only_embeddings_that_fit(
     result = _import_records(tmp_path, db_path, memories[:: -1 if other_size_first else 1])
 
     assert result.exit_code == 1
-    assert "1 embedding(s) do not have the 384 dimensions" in " ".join(result.output.split())
+    assert "1 embedding(s) are not valid vectors with the 384 dimensions" in " ".join(
+        result.output.split()
+    )
     assert _vector_ids(db_path) == ({"m0", "m1"} if existing_index else {"m1"})
     assert _fts_ids(db_path) >= {"m1", "m2"}
+
+
+@requires_sqlite_vec
+@pytest.mark.parametrize("malformed_first", [False, True])
+@pytest.mark.parametrize(
+    "embedding",
+    [1.0, [[0.5]] * 384, [0.5] * 383 + [None], [1e39] * 384, [0.0] * 384],
+    ids=["number", "nested", "null inside", "too large", "all zero"],
+)
+def test_import_command_reports_a_malformed_embedding_and_indexes_the_rest(
+    tmp_path, embedding, malformed_first
+):
+    """One unusable vector must not cost the valid memories beside it their search."""
+    db_path = tmp_path / "memory.db"
+    before = [_embedded_memory("m1", "uses npm"), _embedded_memory("m2", "old staging host")]
+    _seed_embedded(db_path, before)
+    valid = _embedded_memory("m1", "uses pnpm now")
+    malformed = {**_embedded_memory("m2", "new staging host").to_dict(), "embedding": embedding}
+
+    result = _import_records(
+        tmp_path, db_path, [malformed, valid] if malformed_first else [valid, malformed]
+    )
+
+    assert result.exit_code == 1
+    assert "1 embedding(s) are not valid vectors" in " ".join(result.output.split())
+    assert _vector_ids(db_path) == {"m1"}
+    assert _vector_search(db_path, valid) == ["uses pnpm now"]
+    assert {row[0] for row in _fts_rows(db_path).values()} == {"uses pnpm now", "new staging host"}
+
+
+@requires_sqlite_vec
+@pytest.mark.parametrize(
+    ("field", "value", "indexed"),
+    [
+        ("id", None, {"m1"}),
+        ("id", 5, {"m1", "5"}),
+        ("importance", None, {"m1"}),
+        ("metadata", "not an object", {"m1", "m2"}),
+    ],
+)
+def test_import_command_indexes_the_rest_beside_a_malformed_field(tmp_path, field, value, indexed):
+    db_path = tmp_path / "memory.db"
+    valid = _embedded_memory("m1", "uses pnpm")
+    odd = {**_embedded_memory("m2", "staging on 5433").to_dict(), field: value}
+
+    result = _import_records(tmp_path, db_path, [odd, valid])
+
+    assert result.exit_code == 0, result.output
+    assert ("Skipped 1 malformed" in result.output) == (len(indexed) == 1)
+    assert _vector_ids(db_path) == _fts_ids(db_path) == indexed
+    assert _vector_search(db_path, valid) == ["uses pnpm"]
 
 
 @requires_sqlite_vec

@@ -126,7 +126,7 @@ async def create_memory_system(
         fitting = [
             memory
             for memory in await store.query(MemoryFilter())
-            if memory.embedding is not None and len(memory.embedding) == config.vector_dimension
+            if memory.has_searchable_embedding(config.vector_dimension)
         ]
         await vector_index.index_batch(fitting[: config.hnsw_max_entries])
 

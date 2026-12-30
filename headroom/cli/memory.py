@@ -259,6 +259,12 @@ def _index_imported_memories(db_path: str, memories: list[Memory]) -> bool:
             "so semantic search cannot find them."
         )
 
+    uses_hnsw = bool(by_id) and _uses_hnsw()
+    if uses_hnsw:
+        # Built in memory from the primary store whenever Headroom starts, so a running
+        # proxy also keeps what this import replaced or superseded.
+        click.echo("Restart a running Headroom proxy so its search matches this import.")
+
     ok = True
     indexed_ids: set[str] = set()
     if embedded:
@@ -269,11 +275,8 @@ def _index_imported_memories(db_path: str, memories: list[Memory]) -> bool:
             # the destination: a new index sized by another embedding model's backup
             # would make every later save and search fail.
             dimension = _vector_index_dimension(vector_db)
-            fitting = [memory for memory in embedded if len(memory.embedding) == dimension]
-            if fitting and _uses_hnsw():
-                # Built in memory from the primary store whenever Headroom starts.
-                click.echo("Restart a running Headroom proxy to search the imported memories.")
-            elif fitting:
+            fitting = [memory for memory in embedded if memory.has_searchable_embedding(dimension)]
+            if fitting and not uses_hnsw:
                 from ..memory.adapters.sqlite_vector import SQLiteVectorIndex
 
                 index = SQLiteVectorIndex(dimension=dimension, db_path=vector_db)
@@ -284,8 +287,8 @@ def _index_imported_memories(db_path: str, memories: list[Memory]) -> bool:
                 indexed_ids = {memory.id for memory in fitting}
             if len(fitting) < len(embedded):
                 raise ValueError(
-                    f"{len(embedded) - len(fitting)} embedding(s) do not have "
-                    f"the {dimension} dimensions this index uses"
+                    f"{len(embedded) - len(fitting)} embedding(s) are not valid vectors "
+                    f"with the {dimension} dimensions this index uses"
                 )
         except Exception as exc:
             print_warning(f"Vector index update incomplete: {exc}")
@@ -494,6 +497,11 @@ def _import_memories(store: SQLiteMemoryStore, memories: list[Any]) -> list[Memo
                     for value in row.values()
                 ):
                     continue
+                # The primary store accepts these (NaN as NULL), the search indexes do not.
+                if any(value is None or value != value for value in (memory.id, memory.importance)):
+                    continue
+                # SQLite returns IDs as text, so a numeric one must match that everywhere.
+                memory.id = row["id"] = str(memory.id)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO memories (
