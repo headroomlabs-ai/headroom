@@ -3,14 +3,13 @@
 	"version": "0.0.0",
 	"private": true,
 	"engines": {
-		"node": ">=22"
+		"node": "^22.15.0 || >=23.5.0"
 	},
 	"scripts": {
 		"build": "next build",
 		"dev": "next dev",
 		"start": "next start",
-		"types:check": "fumadocs-mdx && next typegen && tsc --noEmit",
-		"postinstall": "fumadocs-mdx"
+		"types:check": "next typegen && tsc --noEmit"
 	},
 	"dependencies": {
 		"@radix-ui/react-slot": "1.5.5",
@@ -18,7 +17,7 @@
 		"clsx": "2.1.1",
 		"dotted-map": "^3.1.0",
 		"fumadocs-core": "16.20.4",
-		"fumadocs-mdx": "15.6.4",
+		"fumadocs-mdx": "16.1.2",
 		"fumadocs-twoslash": "^4.0.8",
 		"fumadocs-typescript": "^5.6.5",
 		"fumadocs-ui": "16.20.4",
