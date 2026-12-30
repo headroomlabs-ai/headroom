@@ -1599,6 +1599,22 @@ def _responses_has_non_text_media(body: Mapping[str, Any]) -> bool:
     return False
 
 
+def _responses_has_encrypted_reasoning(body: Mapping[str, Any]) -> bool:
+    """Return True when a Responses payload replays opaque encrypted reasoning items."""
+    for key in ("input", "messages"):
+        raw = body.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "reasoning"
+                and item.get("encrypted_content") is not None
+            ):
+                return True
+    return False
+
+
 def _complete_openai_responses_local_input_tokens(
     tokenizer: Any,
     body: Mapping[str, Any],
@@ -1608,7 +1624,7 @@ def _complete_openai_responses_local_input_tokens(
     include_tools: bool,
 ) -> int | None:
     """Compute complete local forwarded input tokens for a Responses API request."""
-    if _responses_has_non_text_media(body):
+    if _responses_has_non_text_media(body) or _responses_has_encrypted_reasoning(body):
         return None
     msg_tokens = (
         int(
@@ -8439,6 +8455,7 @@ class OpenAIHandlerMixin:
             (session_from_tags(tags) or get_current_session())
             and not (body.get("previous_response_id") or body.get("conversation"))
             and not _responses_has_non_text_media(body)
+            and not _responses_has_encrypted_reasoning(body)
         ):
             if isinstance(body.get("input"), list):
                 _responses_session_local_input = (

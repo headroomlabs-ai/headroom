@@ -1059,24 +1059,32 @@ def _merge_session_deltas(
         reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
     )
     merged: dict[str, dict[str, Any]] = {}
+    window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
     for key in dict.fromkeys([*base_sessions.keys(), *deltas.keys()]):
         base = base_sessions.get(key)
         delta = deltas.get(key)
-        if delta is not None:
-            delta_ts = delta.get("last_activity_at")
-            if delta_ts is not None and delta_ts < idle_cutoff_iso:
-                delta = None
         if base is not None and delta is not None:
             base_last = base.get("last_activity_at")
-            bridge_ts = _parse_timestamp(
-                delta.get("first_activity_at") or delta.get("last_activity_at")
+            delta_last = delta.get("last_activity_at")
+            combined_last = (
+                max(base_last, delta_last)
+                if base_last is not None and delta_last is not None
+                else (base_last if base_last is not None else delta_last)
             )
-            if base_last is not None and bridge_ts is not None:
-                bridge_cutoff = _to_utc_iso(
-                    bridge_ts - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
-                )
-                if base_last < bridge_cutoff:
-                    base = None
+            if combined_last is not None and combined_last < idle_cutoff_iso:
+                base = None
+                delta = None
+            else:
+                base_dt = _parse_timestamp(base_last)
+                delta_first_dt = _parse_timestamp(delta.get("first_activity_at") or delta_last)
+                delta_last_dt = _parse_timestamp(delta_last)
+                if base_dt is not None and delta_first_dt is not None and base_dt < delta_first_dt:
+                    if delta_first_dt - base_dt > window:
+                        base = None
+                elif (
+                    base_dt is not None and delta_last_dt is not None and delta_last_dt < base_dt
+                ) and base_dt - delta_last_dt > window:
+                    delta = None
         if base is not None and delta is not None:
             entry = dict(base)
             entry["requests"] = _coerce_int(entry.get("requests")) + _coerce_int(
@@ -1119,6 +1127,9 @@ def _merge_session_deltas(
             if last_activity is None or last_activity >= idle_cutoff_iso:
                 merged[key] = dict(base)
         elif delta is not None:
+            delta_last = delta.get("last_activity_at")
+            if delta_last is not None and delta_last < idle_cutoff_iso:
+                continue
             fresh = _empty_session_entry()
             fresh["requests"] = _coerce_int(delta.get("requests"))
             fresh["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
@@ -1961,13 +1972,24 @@ class SavingsTracker:
         ]:
             del sessions[idle_key]
         if not self._stateless:
-            for idle_key in [
-                existing_key
-                for existing_key, delta in self._pending_session_deltas.items()
-                if delta.get("last_activity_at") is not None
+            has_stale_pending = any(
+                delta.get("last_activity_at") is not None
                 and delta["last_activity_at"] < idle_cutoff_iso
-            ]:
-                del self._pending_session_deltas[idle_key]
+                for delta in self._pending_session_deltas.values()
+            )
+            disk_stat = _stat_token(self._path) if has_stale_pending else None
+            if has_stale_pending and disk_stat not in (None, self._last_disk_stat):
+                # Merge pending deltas against the newer sibling snapshot before dropping anything so a sibling that kept the session active preserves them.
+                self._save_locked(reference_time=timestamp_dt)
+                sessions = self._state.setdefault("sessions", {})
+            elif has_stale_pending:
+                for idle_key in [
+                    existing_key
+                    for existing_key, delta in self._pending_session_deltas.items()
+                    if delta.get("last_activity_at") is not None
+                    and delta["last_activity_at"] < idle_cutoff_iso
+                ]:
+                    del self._pending_session_deltas[idle_key]
         is_new = key not in sessions or sessions[key]["requests"] == 0
         entry = sessions.setdefault(key, _empty_session_entry())
         entry["requests"] += max(requests_delta, 0)
@@ -2705,7 +2727,7 @@ class SavingsTracker:
         if self._since_save >= self._save_flush_every:
             self._save_locked()
 
-    def _save_locked(self) -> None:
+    def _save_locked(self, *, reference_time: datetime | None = None) -> None:
         if self._stateless:
             # Stateless mode: live counters stay in memory; nothing is persisted.
             self._since_save = 0
@@ -2732,7 +2754,13 @@ class SavingsTracker:
                                 if (parsed := _parse_timestamp(item.get("last_activity_at")))
                                 is not None
                             ]
-                            ref_time = max([_utc_now(), *candidates])
+                            ref_time = max(
+                                [
+                                    _utc_now(),
+                                    *([reference_time] if reference_time is not None else []),
+                                    *candidates,
+                                ]
+                            )
                             sessions_to_write = _merge_session_deltas(
                                 disk_sessions,
                                 self._pending_session_deltas,

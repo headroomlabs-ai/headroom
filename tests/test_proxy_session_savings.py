@@ -1516,3 +1516,175 @@ def test_anthropic_bedrock_stream_forwards_session_local_input_tokens(tmp_path, 
         assert row is not None
         assert row["savings_percent"] == pytest.approx(40.0)
         assert row["savings_percent_basis"] == "local"
+
+
+def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(tmp_path):
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t_a = now - timedelta(hours=25)
+    t_b = now - timedelta(hours=12)
+    t_gap_a = now - timedelta(hours=30)
+    t_gap_b = now - timedelta(hours=1)
+    t_idle_a = now - timedelta(hours=40)
+    t_idle_b = now - timedelta(hours=26)
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
+
+    # Worker A buffers hour 0 (25h ago) without flushing.
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-active",
+        timestamp=t_a,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=80,
+        session_id="sess-gap-b",
+        timestamp=t_gap_a,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=60,
+        session_id="sess-idle-both",
+        timestamp=t_idle_a,
+    )
+
+    # Worker B persists newer turns: continuous for sess-active, >24h gap for sess-gap-b, stale for sess-idle-both.
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-active",
+        timestamp=t_b,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=40,
+        session_id="sess-gap-b",
+        timestamp=t_gap_b,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=30,
+        session_id="sess-idle-both",
+        timestamp=t_idle_b,
+    )
+    worker_b.flush()
+
+    live_active = worker_a.session_response("sess-active")
+    assert live_active is not None
+    assert live_active["requests"] == 2
+    assert live_active["tokens_saved"] == 150
+
+    live_gap = worker_a.session_response("sess-gap-b")
+    assert live_gap is not None
+    assert live_gap["requests"] == 1
+    assert live_gap["tokens_saved"] == 40
+
+    assert worker_a.session_response("sess-idle-both") is None
+
+    worker_a.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_active = reloaded.session_response("sess-active")
+    assert reloaded_active is not None
+    assert reloaded_active["requests"] == 2
+    assert reloaded_active["tokens_saved"] == 150
+
+    reloaded_gap = reloaded.session_response("sess-gap-b")
+    assert reloaded_gap is not None
+    assert reloaded_gap["requests"] == 1
+    assert reloaded_gap["tokens_saved"] == 40
+
+    assert reloaded.session_response("sess-idle-both") is None
+
+
+def test_openai_responses_encrypted_reasoning_uses_estimated_basis(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from headroom.proxy.handlers.openai import _responses_has_encrypted_reasoning
+
+    body = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "reasoning", "encrypted_content": "gAAAAA-opaque-ciphertext"},
+            {"role": "user", "content": "hi"},
+        ],
+        "stream": False,
+    }
+    assert _responses_has_encrypted_reasoning(body) is True
+    assert (
+        _responses_has_encrypted_reasoning({"input": [{"role": "user", "content": "hi"}]}) is False
+    )
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "resp-enc.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_enc","output":[],"usage":{"input_tokens":1800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_enc",
+            "output": [],
+            "usage": {"input_tokens": 1800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    b,
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json=body,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-enc-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-enc-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "estimated"
