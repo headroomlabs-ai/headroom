@@ -941,3 +941,16 @@ def test_same_session_id_expires_after_inactivity_window_and_preserves_unstamped
     assert stamped["requests"] == 4
     assert stamped["tokens_saved"] == 110
     assert stamped["last_activity_at"] is not None
+
+
+def test_stateless_tracker_does_not_accumulate_pending_session_deltas(tmp_path):
+    tracker = SavingsTracker(path=str(tmp_path / "s.json"), stateless=True)
+    for idx in range(DEFAULT_MAX_SESSIONS + 50):
+        tracker.record_request(
+            model="gpt-4o",
+            input_tokens=100,
+            tokens_saved=10,
+            session_id=f"stateless-{idx}",
+        )
+    assert len(tracker.lifetime_response()["sessions"]) == DEFAULT_MAX_SESSIONS
+    assert tracker._pending_session_deltas == {}

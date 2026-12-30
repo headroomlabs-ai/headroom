@@ -1942,13 +1942,14 @@ class SavingsTracker:
             if entry["last_activity_at"] is not None and entry["last_activity_at"] < idle_cutoff_iso
         ]:
             del sessions[idle_key]
-        for idle_key in [
-            existing_key
-            for existing_key, delta in self._pending_session_deltas.items()
-            if delta.get("last_activity_at") is not None
-            and delta["last_activity_at"] < idle_cutoff_iso
-        ]:
-            del self._pending_session_deltas[idle_key]
+        if not self._stateless:
+            for idle_key in [
+                existing_key
+                for existing_key, delta in self._pending_session_deltas.items()
+                if delta.get("last_activity_at") is not None
+                and delta["last_activity_at"] < idle_cutoff_iso
+            ]:
+                del self._pending_session_deltas[idle_key]
         is_new = key not in sessions or sessions[key]["requests"] == 0
         entry = sessions.setdefault(key, _empty_session_entry())
         entry["requests"] += max(requests_delta, 0)
@@ -1967,38 +1968,39 @@ class SavingsTracker:
         else:
             entry["local_input_tokens"] = None
         entry["last_activity_at"] = _to_utc_iso(timestamp_dt)
-        pending = self._pending_session_deltas.get(key)
-        iso_ts = entry["last_activity_at"]
-        if pending is None:
-            self._pending_session_deltas[key] = {
-                "requests": max(requests_delta, 0),
-                "tokens_saved": max(tokens_saved_delta, 0),
-                "compression_savings_usd": round(savings_usd_delta, 6),
-                "total_input_tokens": max(input_tokens_delta, 0),
-                "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
-                "local_input_tokens": local_input_tokens_delta,
-                "last_activity_at": iso_ts,
-            }
-        else:
-            pending["requests"] += max(requests_delta, 0)
-            pending["tokens_saved"] += max(tokens_saved_delta, 0)
-            pending["compression_savings_usd"] = round(
-                pending["compression_savings_usd"] + savings_usd_delta, 6
-            )
-            pending["total_input_tokens"] += max(input_tokens_delta, 0)
-            pending["total_input_cost_usd"] = round(
-                pending["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
-            )
-            if (
-                pending.get("local_input_tokens") is not None
-                and local_input_tokens_delta is not None
-            ):
-                pending["local_input_tokens"] += local_input_tokens_delta
+        if not self._stateless:
+            pending = self._pending_session_deltas.get(key)
+            iso_ts = entry["last_activity_at"]
+            if pending is None:
+                self._pending_session_deltas[key] = {
+                    "requests": max(requests_delta, 0),
+                    "tokens_saved": max(tokens_saved_delta, 0),
+                    "compression_savings_usd": round(savings_usd_delta, 6),
+                    "total_input_tokens": max(input_tokens_delta, 0),
+                    "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
+                    "local_input_tokens": local_input_tokens_delta,
+                    "last_activity_at": iso_ts,
+                }
             else:
-                pending["local_input_tokens"] = None
-            prev_ts = pending.get("last_activity_at")
-            if prev_ts is None or iso_ts > prev_ts:
-                pending["last_activity_at"] = iso_ts
+                pending["requests"] += max(requests_delta, 0)
+                pending["tokens_saved"] += max(tokens_saved_delta, 0)
+                pending["compression_savings_usd"] = round(
+                    pending["compression_savings_usd"] + savings_usd_delta, 6
+                )
+                pending["total_input_tokens"] += max(input_tokens_delta, 0)
+                pending["total_input_cost_usd"] = round(
+                    pending["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
+                )
+                if (
+                    pending.get("local_input_tokens") is not None
+                    and local_input_tokens_delta is not None
+                ):
+                    pending["local_input_tokens"] += local_input_tokens_delta
+                else:
+                    pending["local_input_tokens"] = None
+                prev_ts = pending.get("last_activity_at")
+                if prev_ts is None or iso_ts > prev_ts:
+                    pending["last_activity_at"] = iso_ts
         if len(sessions) > DEFAULT_MAX_SESSIONS:
             # Evict the least recently active session (unstamped entries sort
             # oldest so they remain bounded by the cap).
