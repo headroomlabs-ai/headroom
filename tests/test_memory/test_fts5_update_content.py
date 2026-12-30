@@ -56,3 +56,32 @@ async def test_update_content_uses_single_connection_and_preserves_metadata(
 async def test_update_content_returns_false_for_missing_id(tmp_path: Path) -> None:
     index = FTS5TextIndex(tmp_path / "memory.db")
     assert await index.update_content("missing", "new content") is False
+
+
+async def test_update_content_begins_immediate_before_lookup(tmp_path: Path) -> None:
+    index = FTS5TextIndex(tmp_path / "memory.db")
+    index.index_raw("m1", "initial content", {"user_id": "u1", "session_id": "s1"})
+    statements: list[str] = []
+    original_get_conn = index._get_conn
+
+    @contextlib.contextmanager
+    def tracing_get_conn():
+        with original_get_conn() as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    index._get_conn = tracing_get_conn  # type: ignore[method-assign]
+
+    assert await index.update_content("m1", "updated content") is True
+
+    normalized = [statement.strip().upper() for statement in statements]
+    begin = normalized.index("BEGIN IMMEDIATE")
+    select = next(
+        i for i, statement in enumerate(normalized) if statement.startswith("SELECT USER_ID")
+    )
+    delete = next(
+        i
+        for i, statement in enumerate(normalized)
+        if statement.startswith("DELETE FROM MEMORY_FTS")
+    )
+    assert begin < select < delete
