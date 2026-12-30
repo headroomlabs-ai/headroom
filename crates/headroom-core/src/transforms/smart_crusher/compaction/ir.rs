@@ -88,20 +88,68 @@ pub enum CellValue {
     Missing,
 }
 
-/// A row of a tabular compaction. Order and length match the parent
-/// table's [`Schema::fields`].
-#[derive(Debug, Clone)]
-pub struct Row(pub Vec<CellValue>);
+/// A row of a tabular compaction, stored sparsely as `(column, value)`
+/// pairs in ascending column order. Columns absent from the list are
+/// [`CellValue::Missing`], so a sparse row costs only the cells it holds
+/// instead of a dense `rows × columns` matrix.
+///
+/// Invariant (maintained by the constructors and the compactor): column
+/// indices are strictly increasing, in range for the parent table's
+/// [`Schema::fields`], and no entry is [`CellValue::Missing`].
+#[derive(Debug, Clone, Default)]
+pub struct Row(pub Vec<(usize, CellValue)>);
 
 impl Row {
+    /// Build a row from one cell per column, in column order; a
+    /// `Missing` cell leaves its column absent.
     pub fn new(cells: Vec<CellValue>) -> Self {
+        let cells = cells
+            .into_iter()
+            .enumerate()
+            .filter(|(_, cell)| !matches!(cell, CellValue::Missing))
+            .collect();
         Self(cells)
     }
+
+    /// Build a sparse row from `(column, value)` pairs, dropping any
+    /// `Missing` entries and sorting by column. Duplicate columns violate
+    /// the [`Row`] invariant.
+    pub fn from_sparse(mut cells: Vec<(usize, CellValue)>) -> Self {
+        cells.retain(|(_, cell)| !matches!(cell, CellValue::Missing));
+        cells.sort_by_key(|(column, _)| *column);
+        debug_assert!(
+            cells.windows(2).all(|w| w[0].0 < w[1].0),
+            "Row columns must be unique: {cells:?}"
+        );
+        Self(cells)
+    }
+
+    /// Number of present cells in the row.
     pub fn len(&self) -> usize {
         self.0.len()
     }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The cell at `col`, or `None` when the column is absent
+    /// ([`CellValue::Missing`]).
+    pub fn get(&self, col: usize) -> Option<&CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(&self.0[i].1)
+    }
+
+    /// Mutable access to the cell at `col`, if present.
+    pub fn get_mut(&mut self, col: usize) -> Option<&mut CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(&mut self.0[i].1)
+    }
+
+    /// Remove and return the cell at `col`, if present.
+    pub fn remove(&mut self, col: usize) -> Option<CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(self.0.remove(i).1)
     }
 }
 
@@ -174,7 +222,7 @@ impl Compaction {
                 }
                 Compaction::Untouched(_) => continue,
             };
-            for cell in rows.flat_map(|r| r.0.iter()) {
+            for (_, cell) in rows.flat_map(|r| r.0.iter()) {
                 match cell {
                     CellValue::OpaqueRef { ccr_hash, .. } => {
                         out.insert(ccr_hash.as_str());
