@@ -332,7 +332,16 @@ class FileRetrieval:
             except (OSError, ValueError):
                 # Unreadable storage, or pinned files leave no room for this one.
                 return original
-        rendered = _MARKER.sub(lambda _: self._hint(path), compressed)
+        hint = self._hint(path)
+
+        def replace(marker: re.Match[str]) -> str:
+            # Keep a bare path apart from the marker's closing `]`, quote or
+            # full stop, which a reader would take as part of the file name.
+            following = marker.string[marker.end() : marker.end() + 1]
+            glued = hint.endswith(path.name) and following and not following.isspace()
+            return hint + " " if glued else hint
+
+        rendered = _MARKER.sub(replace, compressed)
         return rendered if len(rendered) < len(original) else original
 
     def message(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
