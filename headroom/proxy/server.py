@@ -99,6 +99,7 @@ from headroom.log_safety import (
     redact_url,
     safe_id,
 )
+from headroom.name_selection import normalize_names
 from headroom.observability import (
     LangfuseTracingConfig,
     OTelMetricsConfig,
@@ -1395,7 +1396,7 @@ def _apply_compressor_selection(
     """
     if compressors is None:
         return
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return
     select_all = "*" in selected
@@ -1449,7 +1450,7 @@ def _external_compressor_selection(compressors: set[str] | None) -> list[str] | 
     """
     if not compressors:
         return None
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return None
     external: set[str] = set()
@@ -4900,7 +4901,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 # Enabled extension names only (no plugin state): `headroom
                 # wrap` carries them over when it has to start a dedicated
                 # proxy beside this one, so an enterprise sink is not lost.
-                "proxy_extensions": sorted(config.proxy_extensions or []),
+                "proxy_extensions": sorted(normalize_names(config.proxy_extensions)),
                 "target_ratio": effective_target_ratio,
                 "target_savings_percent": (
                     round(max(0.0, min(1.0, 1.0 - float(effective_target_ratio))) * 100, 1)

@@ -79,6 +79,7 @@ from ..config import (
     unwrap_tool_call,
 )
 from ..log_safety import content_logging_enabled
+from ..name_selection import normalize_names
 from ..offline import OfflineEgressBlocked
 from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
@@ -5307,7 +5308,7 @@ class ContentRouter(Transform):
         if not selection:
             return []
         try:
-            active = self.compressor_registry.active(set(selection))
+            active = self.compressor_registry.active(normalize_names(selection))
         except Exception as exc:  # noqa: BLE001 - selection is non-critical
             logger.debug("external compressor resolution failed: %s", exc)
             return []

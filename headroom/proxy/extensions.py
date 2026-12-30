@@ -130,6 +130,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from headroom.log_safety import describe_exception
+from headroom.name_selection import normalize_names
 
 log = logging.getLogger(__name__)
 
@@ -235,17 +236,9 @@ def _resolve_enabled(enabled: Iterable[str] | None) -> set[str]:
     env var > empty (no extensions). Empty strings and whitespace are
     stripped. The literal ``*`` enables all discovered extensions.
     """
-    raw: Iterable[str]
-    if enabled is not None:
-        raw = enabled
-    else:
-        raw = (os.environ.get(ENV_VAR) or "").split(",")
-    out: set[str] = set()
-    for n in raw:
-        n = n.strip()
-        if n:
-            out.add(n)
-    return out
+    if enabled is None:
+        enabled = (os.environ.get(ENV_VAR) or "").split(",")
+    return normalize_names(enabled)
 
 
 def install_all(

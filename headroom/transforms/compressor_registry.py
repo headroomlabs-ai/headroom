@@ -55,6 +55,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from headroom.name_selection import normalize_names
+
 log = logging.getLogger(__name__)
 
 ENTRY_POINT_GROUP = "headroom.compressor"
@@ -259,7 +261,7 @@ class CompressorRegistry:
             The list of newly registered compressor names.
         """
         discovered: list[str] = []
-        requested = self._resolve_selection(names)
+        requested = normalize_names(names)
         if not requested:
             return discovered
         try:
@@ -309,13 +311,6 @@ class CompressorRegistry:
 
         return discovered
 
-    @staticmethod
-    def _resolve_selection(names: Iterable[str] | None) -> set[str]:
-        """Normalize a requested selection: strip whitespace, drop empties."""
-        if not names:
-            return set()
-        return {stripped for n in names if (stripped := n.strip())}
-
     def select(self, names: set[str] | None) -> set[str]:
         """Resolve an opt-in selection to the set of *active* registered names.
 
@@ -334,7 +329,7 @@ class CompressorRegistry:
         Discovery is never triggered here and ``compress`` is never invoked;
         this only decides which already-registered compressors are active.
         """
-        requested = self._resolve_selection(names)
+        requested = normalize_names(names)
         registered = set(self._compressors)
 
         if not requested:
