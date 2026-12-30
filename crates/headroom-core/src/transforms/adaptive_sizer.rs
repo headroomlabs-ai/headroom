@@ -67,11 +67,13 @@ const MAX_SIMHASH_ITEM_BYTES: usize = 8 * 1024;
 /// - `items`: string representations of items in importance order.
 /// - `bias`: multiplier on the knee point (>1 = keep more, <1 = compress
 ///   harder).
-/// - `min_k`: lower bound on the return value.
-/// - `max_k`: upper bound; `None` means "no cap" (i.e. up to `items.len()`).
+/// - `min_k`: lower bound on the return value, unless `max_k` is smaller.
+/// - `max_k`: hard upper bound, also over `min_k`; `None` means "no cap"
+///   (i.e. up to `items.len()`).
 pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<usize>) -> usize {
     let n = items.len();
     let effective_max = max_k.unwrap_or(n);
+    let min_k = min_k.min(effective_max);
 
     // Tier 1: fast path.
     if n <= 8 {
@@ -967,6 +969,10 @@ mod tests {
     fn uncapped_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<usize>) -> usize {
         let n = items.len();
         let effective_max = max_k.unwrap_or(n);
+        let min_k = min_k.min(effective_max);
+        if n <= 8 {
+            return n.min(effective_max);
+        }
         let unique = reference_unique_count(items, 3);
         if unique <= 3 {
             return min_k.max(unique).min(effective_max);
@@ -1018,6 +1024,26 @@ mod tests {
         let expected = uncapped_optimal_k(&items, 1.0, 3, None);
         assert!(expected > 3);
         assert_eq!(compute_optimal_k(&items, 1.0, 3, None), expected);
+    }
+
+    #[test]
+    fn the_callers_cap_wins_over_a_larger_minimum_on_every_path() {
+        let numbered: Vec<String> = (0..=MAX_CLUSTER_ITEMS)
+            .map(|i| format!("job {i} finished"))
+            .collect();
+        let numbered: Vec<&str> = numbered.iter().map(|s| s.as_str()).collect();
+        let paths = [
+            ("few items", numbered[..8].to_vec()),
+            ("near-duplicates", vec!["done"; 100]),
+            ("knee", numbered[..500].to_vec()),
+            ("over the item cap", numbered.clone()),
+        ];
+        for (path, items) in &paths {
+            assert_eq!(compute_optimal_k(items, 0.7, 5, Some(4)), 4, "{path}");
+            assert_eq!(uncapped_optimal_k(items, 0.7, 5, Some(4)), 4, "{path}");
+        }
+        // With no cap the list itself is the limit.
+        assert_eq!(compute_optimal_k(&numbered[..9], 1.0, 10, None), 9);
     }
 
     proptest::proptest! {

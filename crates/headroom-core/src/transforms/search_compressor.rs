@@ -1945,10 +1945,6 @@ src/main.py-44-context line";
 
     #[test]
     fn select_respects_per_file_cap_and_global_cap() {
-        // Note: compute_optimal_k enforces a hard `min_k=5` floor, so
-        // `max_total_matches` is a soft cap
-        // that bites only above that floor. Configure 6 here to exercise
-        // the cap path.
         let compressor = SearchCompressor::new(SearchCompressorConfig {
             max_matches_per_file: 2,
             max_total_matches: 6,
