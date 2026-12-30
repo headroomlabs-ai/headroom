@@ -3,7 +3,7 @@ from __future__ import annotations
 import builtins
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +11,7 @@ import pytest
 import headroom.reporting as reporting
 from headroom.models.registry import ModelRegistry
 from headroom.reporting import generator
+from headroom.storage import JSONLStorage
 from headroom.utils import format_cost
 
 
@@ -370,3 +371,73 @@ def test_generate_report_closes_storage_when_render_fails(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError, match="boom"):
         generator.generate_report("sqlite:///demo.db", output_path=str(tmp_path / "report.html"))
     assert storage.closed is True
+
+
+# format_timestamp() before #3116 wrote isoformat() + "Z" for aware datetimes.
+_LEGACY_OFFSET_ROW = (
+    '{"id":"legacy-aware","timestamp":"2026-01-02T00:00:00+00:00Z","model":"gpt-4o",'
+    '"stream":false,"mode":"audit","tokens_input_before":1000,'
+    '"tokens_input_after":800,"waste_signals":{"json_bloat":50}}\n'
+)
+_AWARE_BOUNDS = [
+    pytest.param({"start_time": datetime(2026, 1, 1, tzinfo=timezone.utc)}, id="aware-start"),
+    pytest.param({"end_time": datetime(2026, 1, 3, tzinfo=timezone.utc)}, id="aware-end"),
+]
+
+
+@pytest.mark.parametrize("bounds", _AWARE_BOUNDS)
+def test_report_builders_accept_aware_bounds_over_legacy_offset_rows(bounds, tmp_path) -> None:
+    """Legacy offset rows read back naive UTC, so aware bounds must be normalized too."""
+    path = tmp_path / "metrics.jsonl"
+    path.write_text(_LEGACY_OFFSET_ROW)
+    with JSONLStorage(str(path)) as storage:
+        histogram = generator._build_waste_histogram(
+            storage, bounds.get("start_time"), bounds.get("end_time")
+        )
+        top_requests = generator._get_top_waste_requests(
+            storage, bounds.get("start_time"), bounds.get("end_time")
+        )
+
+    assert any(item["label"] == "Tool JSON Bloat" and item["tokens"] == 50 for item in histogram)
+    assert [req["request_id"] for req in top_requests] == ["legacy-aware"]
+
+
+def test_report_builders_apply_aware_bounds_in_utc(tmp_path) -> None:
+    """An aware bound in another zone is compared as the same instant in UTC."""
+    path = tmp_path / "metrics.jsonl"
+    path.write_text(_LEGACY_OFFSET_ROW)
+    plus_five = timezone(timedelta(hours=5))
+    with JSONLStorage(str(path)) as storage:
+        # 2026-01-02T04:00+05:00 is 2026-01-01T23:00Z, before the row.
+        assert (
+            generator._get_top_waste_requests(
+                storage, datetime(2026, 1, 2, 4, tzinfo=plus_five), None
+            )
+            != []
+        )
+        # 2026-01-02T06:00+05:00 is 2026-01-02T01:00Z, after the row.
+        assert (
+            generator._get_top_waste_requests(
+                storage, datetime(2026, 1, 2, 6, tzinfo=plus_five), None
+            )
+            == []
+        )
+
+
+def test_generate_report_with_aware_bounds_over_legacy_offset_rows(tmp_path) -> None:
+    pytest.importorskip("jinja2")
+    path = tmp_path / "metrics.jsonl"
+    path.write_text(_LEGACY_OFFSET_ROW)
+    output = tmp_path / "report.html"
+
+    generator.generate_report(
+        f"jsonl://{path}",
+        output_path=str(output),
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime(2026, 1, 3, tzinfo=timezone.utc),
+    )
+
+    html = output.read_text()
+    # The displayed period still uses the bounds as given.
+    assert "Period: 2026-01-01 to 2026-01-03" in html
+    assert "legacy-a..." in html

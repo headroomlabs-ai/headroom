@@ -153,6 +153,7 @@ class GatewayCapabilities:
     # only the ones Headroom merges into the ``headers`` it hands back
     # (``anthropic-beta`` today). Never forwarded anywhere by Headroom.
     request_headers: dict[str, str] = field(default_factory=dict)
+    compact_response: bool = False
 
     @property
     def redrive_allowed(self) -> bool:
@@ -167,12 +168,14 @@ class GatewayCapabilities:
         return {
             "can_redrive": self.can_redrive,
             "can_relay_response": self.can_relay_response,
+            **({"compact_response": True} if self.compact_response else {}),
             "session_affinity": self.session_affinity,
         }
 
 
 _BOOL_FIELDS: tuple[tuple[str, bool], ...] = (
     ("can_redrive", False),
+    ("compact_response", False),
     ("can_relay_response", False),
     ("session_affinity", True),
 )

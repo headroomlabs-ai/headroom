@@ -49,7 +49,7 @@ def verify_hf_cache(
 
     Exits non-zero and prints MISSING for each artifact the target would lack.
     """
-    from ..hf_cache_verify import check
+    from ..hf_cache_verify import check, local_tokenizer
 
     if require_kompress and not model and not tokenizer_repo:
         # `--no-kompress` with no target asks for nothing, which would print OK
@@ -74,6 +74,13 @@ def verify_hf_cache(
     missing = check(
         cache, model=model, tokenizer_repo=tokenizer_repo, require_kompress=not require_kompress
     )
+    local = local_tokenizer(model) if model else None
+    if local is not None:
+        # Satisfied outside the cache, so copying the cache does not ship it.
+        click.echo(
+            f"NOTE {model} counts with the local tokenizer {local}, which is not "
+            "in this cache: the target host needs it at the same path."
+        )
     if not missing:
         click.echo(f"OK: pinned artifacts present in {cache}")
         return

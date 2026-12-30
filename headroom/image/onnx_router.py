@@ -23,7 +23,11 @@ import numpy as np
 
 from headroom.image.image_types import ImageMemo, ImageSignals, RouteDecision, Technique
 from headroom.offline import OFFLINE_ENV, OfflineEgressBlocked
-from headroom.onnx_runtime import create_cpu_session_options, hf_hub_download_local_first
+from headroom.onnx_runtime import (
+    create_cpu_session_options,
+    hf_hub_download_local_first,
+    shrink_cpu_arena_after_each_run,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +139,7 @@ class OnnxTechniqueRouter:
             ),
             providers=["CPUExecutionProvider"],
         )
+        shrink_cpu_arena_after_each_run(session)
 
         tokenizer = Tokenizer.from_file(tokenizer_path)
         tokenizer.enable_truncation(max_length=64)
@@ -172,6 +177,7 @@ class OnnxTechniqueRouter:
             create_cpu_session_options(ort),
             providers=["CPUExecutionProvider"],
         )
+        shrink_cpu_arena_after_each_run(session)
         loaded = np.load(embeddings_path)
         self._text_embeddings = {k: loaded[k] for k in loaded.files}
         self._siglip_session = session
