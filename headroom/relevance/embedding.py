@@ -31,14 +31,17 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from headroom.offline import OfflineEgressBlocked, guard_egress
-from headroom.onnx_runtime import _resolve_revision, hf_hub_download_local_first
+from headroom.onnx_runtime import (
+    _resolve_revision,
+    hf_hub_download_local_first,
+    shrink_cpu_arena_after_each_run,
+)
 
 from .base import RelevanceScore, RelevanceScorer
 
@@ -50,28 +53,16 @@ EMBED_BATCH_SIZE = 16
 
 
 def _shrink_arena_after_each_run(model: Any) -> None:  # reaches into fastembed internals
-    """Have ORT hand its free CPU arena regions back after every run.
+    """Have ORT hand fastembed's free CPU arena regions back after every run.
 
     The batch cap bounds one run, but concurrent relevance splits share the
     session and still stack its arena: ~2.2 GB retained after four parallel
     128-record splits in a macOS proxy, ~80 MB with arena shrinkage, same speed.
-    Only on macOS under ``MallocLargeCache=0``, which the proxy CLI's malloc
-    re-exec sets: with libmalloc's large cache on, the freed regions stay dirty
-    and shrinking re-grows the arena (~3.8 GB). Other platforms are unmeasured.
+    ``shrink_cpu_arena_after_each_run`` decides where it applies.
     """
     model._headroom_arena_shrink_checked = True
-    if sys.platform != "darwin" or os.environ.get("MallocLargeCache") != "0":
-        return
-    try:
-        import onnxruntime as ort
-
-        session = model.model.model  # TextEmbedding -> OnnxTextEmbedding -> InferenceSession
-        options = ort.RunOptions()
-        options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
-        run = session.run
-        session.run = lambda names, feed, run_options=None: run(names, feed, run_options or options)
-    except Exception as exc:  # noqa: BLE001 - memory only, the arena keeps its high-water mark
-        logger.debug("ORT arena shrinkage unavailable: %s", exc)
+    # TextEmbedding -> OnnxTextEmbedding -> InferenceSession
+    shrink_cpu_arena_after_each_run(getattr(getattr(model, "model", None), "model", None))
 
 
 # numpy is an optional dependency - import lazily
