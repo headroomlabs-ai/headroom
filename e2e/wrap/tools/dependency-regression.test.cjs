@@ -94,63 +94,34 @@ if (process.argv[2] === '--serve') {
     );
   });
 
-  test('tar preserves the stream and entry APIs used by OpenClaw archive readers', async () => {
+  test('OpenClaw reads and extracts a gzip tar archive', async () => {
     const os = require('node:os');
-    const { pipeline } = require('node:stream/promises');
-    const fromOpenclaw = createRequire(path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'));
-    const tar = fromOpenclaw('tar');
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-stream-'));
-    const source = path.join(directory, 'manifest.json');
+    const { execFileSync } = require('node:child_process');
+    const { pathToFileURL } = require('node:url');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-openclaw-archive-'));
     const archive = path.join(directory, 'archive.tgz');
-    fs.writeFileSync(source, '{"version":1}');
+    const extracted = path.join(directory, 'extracted');
     try {
-      await tar.create({ cwd: directory, file: archive, gzip: true }, ['manifest.json']);
-      const entries = [];
-      const reader = tar.list({ onReadEntry(entry) {
-        entries.push(entry.concat().then((data) => [entry.path, data.toString()]));
-      } });
-      // Worker archive readers pipe into list(); backup verification uses concat().
-      await pipeline(fs.createReadStream(archive), reader);
-      assert.deepEqual(await Promise.all(entries), [['manifest.json', '{"version":1}']]);
-      // Invoke the pinned CLI's actual worker archive reader as well.
+      // GNU tar pads its output. Give gzip enough non-repeating data to stay
+      // below OpenClaw's expansion limit on both GNU tar and bsdtar.
+      const { randomBytes } = require('node:crypto');
+      const manifestText = JSON.stringify({ version: 1, fixture: randomBytes(512).toString('base64') });
+      fs.writeFileSync(path.join(directory, 'manifest.json'), manifestText);
+      fs.mkdirSync(extracted);
+      execFileSync('tar', ['-czf', archive, '-C', directory, 'manifest.json']);
       const dist = path.join(process.cwd(), 'node_modules', 'openclaw', 'dist');
       const workerModule = fs.readdirSync(dist).find((name) => name.startsWith('worker-bundle-archive-') && name.endsWith('.mjs'));
       assert.ok(workerModule, 'installed OpenClaw worker archive module is missing');
-      const { pathToFileURL } = require('node:url');
       const { n: readWorkerBundleArchiveManifest } = await import(pathToFileURL(path.join(dist, workerModule)).href);
       const manifest = await readWorkerBundleArchiveManifest(archive, { maxEntries: 10, maxExpandedBytes: 1024 });
       assert.equal(manifest.length, 1);
       assert.equal(manifest[0].path, 'manifest.json');
-      assert.equal(manifest[0].size, 13);
+      assert.equal(manifest[0].size, Buffer.byteLength(manifestText));
+      const { extractArchive } = await import('openclaw/plugin-sdk/archive');
+      await extractArchive({ archivePath: archive, destDir: extracted, timeoutMs: 5000 });
+      assert.equal(fs.readFileSync(path.join(extracted, 'manifest.json'), 'utf8'), manifestText);
     } finally {
-      if (fs.existsSync(archive)) fs.unlinkSync(archive);
-      fs.unlinkSync(source);
-      fs.rmdirSync(directory);
-    }
-  });
-
-  test('tar preserves the file-based extraction API used by OpenClaw', async () => {
-    const os = require('node:os');
-    const fromOpenclaw = createRequire(path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'));
-    const tar = fromOpenclaw('tar');
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-api-'));
-    const packageRoot = path.join(directory, 'package');
-    const extracted = path.join(directory, 'extracted');
-    const archive = path.join(directory, 'package.tgz');
-    fs.mkdirSync(packageRoot);
-    fs.mkdirSync(extracted);
-    fs.writeFileSync(path.join(packageRoot, 'index.js'), 'module.exports = 42;');
-    try {
-      await tar.create({ cwd: directory, file: archive, gzip: true }, ['package/index.js']);
-      await tar.extract({ cwd: extracted, file: archive, preservePaths: false, strict: true, strip: 1 });
-      assert.equal(fs.readFileSync(path.join(extracted, 'index.js'), 'utf8'), 'module.exports = 42;');
-    } finally {
-      for (const file of [path.join(extracted, 'index.js'), archive, path.join(packageRoot, 'index.js')]) {
-        if (fs.existsSync(file)) fs.unlinkSync(file);
-      }
-      fs.rmdirSync(extracted);
-      fs.rmdirSync(packageRoot);
-      fs.rmdirSync(directory);
+      fs.rmSync(directory, { recursive: true, force: true });
     }
   });
 

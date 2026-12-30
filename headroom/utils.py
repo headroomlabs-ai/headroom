@@ -139,6 +139,19 @@ def _is_tool_search_load(content: list[Any]) -> bool:
     )
 
 
+def typed_text_parts(content: list[Any]) -> list[str]:
+    """What the user typed in each text part, without tool results and harness text."""
+    # Drop only the ToolSearch note; other text in that turn still counts.
+    load_note = _TOOL_LOADED_NOTE if _is_tool_search_load(content) else None
+    return [
+        text
+        for block in content
+        if isinstance(block, dict) and block.get("type") in ("text", "input_text")
+        for text in (_strip_system_reminders(str(block.get("text", ""))),)
+        if text and text != load_note
+    ]
+
+
 def extract_user_query(
     messages: list[dict[str, Any]], *, latest_user_turn_only: bool = False
 ) -> str:
@@ -165,15 +178,7 @@ def extract_user_query(
                 if user_text:
                     return user_text
             if isinstance(content, list):
-                # Drop only the ToolSearch note; other text in that turn still counts.
-                load_note = _TOOL_LOADED_NOTE if _is_tool_search_load(content) else None
-                user_text = "\n".join(
-                    text
-                    for block in content
-                    if isinstance(block, dict) and block.get("type") == "text"
-                    for text in (_strip_system_reminders(str(block.get("text", ""))),)
-                    if text and text != load_note
-                )
+                user_text = "\n".join(typed_text_parts(content))
                 if user_text:
                     return user_text
             if latest_user_turn_only:
