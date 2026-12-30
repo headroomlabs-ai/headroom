@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from headroom.proxy.gateway_native import apply_view, attach_view, native_shape
+from headroom.transforms.code_compressor import _check_tree_sitter_available
 from tests.gateway.samples import anthropic_tool_history
 
 GREP = "\n".join(
@@ -372,3 +373,75 @@ def test_a_read_result_keeps_its_bytes_because_the_tool_name_is_seen(headroom_cl
 
     native = "contents" if "contents" in sent else "messages"
     assert data["body"][native] == sent[native]
+
+
+def test_a_later_review_does_not_reach_a_paste_before_a_model_turn_with_no_view_content(
+    make_headroom_client,
+):
+    """An image-only reply is not in the view, yet it ended the turn before it."""
+    client = make_headroom_client(disable_kompress=True)
+    paste = "def step(x):\n    return x * 2\n" * 100
+    image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    first = {"role": "user", "parts": [{"text": paste}]}
+    review = {"role": "user", "parts": [{"text": "Review this code"}]}
+
+    def judged_as_review(*contents):
+        data = _compress(
+            client,
+            {"model": "gemini-2.5-pro", "contents": list(contents)},
+            mode=None,
+            compress_user_messages=True,
+            protect_recent=0,
+        )
+        return any("analysis_context" in t for t in data["transforms_applied"])
+
+    assert judged_as_review(first, review)
+    assert not judged_as_review(first)
+    assert not judged_as_review(first, {"role": "model", "parts": [image]}, review)
+
+
+@pytest.mark.skipif(not _check_tree_sitter_available(), reason="tree-sitter not installed")
+@pytest.mark.parametrize("path", ["stateless", "session", "replay"])
+def test_tool_output_keeps_its_analysis_verdict_on_later_turns(
+    make_headroom_client, monkeypatch, path
+):
+    """Tool output that reads as code goes out with the same bytes on every
+    later turn, whichever /v1/compress path runs, though a later turn, after a
+    reply the view leaves out, asks for a review."""
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay" if path == "replay" else "track")
+    client = make_headroom_client(disable_kompress=True, code_aware_enabled=True)
+    code = "\n\n".join(
+        f'def step_{i}(values):\n    """Step {i}."""\n'
+        + "\n".join(f"    value_{j} = sum(values) * {j} + {i}" for j in range(12))
+        + "\n    return value_11"
+        for i in range(20)
+    )
+    call = {"name": "fetch", "args": {}}
+    answer = {"name": "fetch", "response": {"result": code}}
+    image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    turns = [
+        {"role": "user", "parts": [{"text": "Load the module."}]},
+        {"role": "model", "parts": [{"functionCall": call}]},
+        {"role": "user", "parts": [{"functionResponse": answer}]},
+        {"role": "model", "parts": [image]},
+        {"role": "user", "parts": [{"text": "Review this code"}]},
+        {"role": "model", "parts": [{"text": "Looks fine."}]},
+        {"role": "user", "parts": [{"text": "Thanks, what next?"}]},
+    ]
+    sent = []
+    for upto in (3, 5, 7):
+        config = {"protect_recent": 0}
+        if path == "session":
+            config["session_id"] = "conv-verdict"
+        body = {
+            "model": "gemini-2.5-pro",
+            "contents": turns[:upto],
+            "config": config,
+            "gateway": {"can_relay_response": True},
+        }
+        resp = client.post("/v1/compress", json=body)
+        assert resp.status_code == 200, resp.text
+        sent.append(resp.json()["body"]["contents"][2])
+    assert sent[0] != turns[2], "nothing was compressed, so the test proves nothing"
+    assert sent[1] == sent[0]
+    assert sent[2] == sent[0]
