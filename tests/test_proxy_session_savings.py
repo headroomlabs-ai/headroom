@@ -986,8 +986,9 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     t_mid = now - timedelta(hours=10)
     t1 = now - timedelta(hours=13)
 
-    # Seed saved sessions at t0 via worker A and flush.
+    # Two sibling workers start together before hour 0 saves.
     worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
@@ -1007,7 +1008,6 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.flush()
 
     # Worker B saves unrelated traffic at t_mid so disk stat changes while t0 rows remain.
-    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
