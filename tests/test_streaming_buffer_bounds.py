@@ -547,6 +547,47 @@ async def test_bedrock_stream_bounds_full_sse_mirror(
     handler._record_request_outcome.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_truncated_bedrock_stream_still_strips_injected_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dropped response mirror must not put recalled memory in the replay snapshot."""
+    import headroom.proxy.helpers as helpers
+    from headroom.proxy.memory_scope import capture_injected_memory
+
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 128)
+    handler = _Handler()
+    handler._extract_anthropic_cache_ttl_metrics = lambda usage: (0, 0)
+    handler._record_request_outcome = AsyncMock(return_value=None)
+    tracker = _RecordingTracker()
+    client_messages = [{"role": "user", "content": "hi"}]
+    forwarded = [{"role": "user", "content": "hi\n\nRECALLED_MEMORY"}]
+
+    response = await handler._stream_response_bedrock(
+        body={"messages": forwarded},
+        headers={},
+        provider="anthropic",
+        model="m",
+        request_id="rid-bedrock-memory",
+        original_tokens=0,
+        optimized_tokens=0,
+        tokens_saved=0,
+        transforms_applied=[],
+        tags={},
+        optimization_latency=0.0,
+        backend=_BedrockBackend(_bedrock_events()),
+        prefix_tracker=tracker,
+        original_messages=client_messages,
+        injected_memory_text=capture_injected_memory(client_messages, forwarded, "RECALLED_MEMORY"),
+    )
+    async for _ in response.body_iterator:
+        pass
+
+    assert len(tracker.calls) == 1
+    assert tracker.calls[0]["messages"] == client_messages
+    assert tracker.calls[0]["original_messages"] == client_messages
+
+
 class _OpenAIBackend:
     name = "openai"
 
