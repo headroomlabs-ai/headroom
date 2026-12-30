@@ -102,6 +102,16 @@ def main() -> int:
     state = cleanup_dead(load_state())
     command = args[0]
 
+    # FAKE_DOCKER_FAIL=daemon: the daemon is unreachable. FAKE_DOCKER_FAIL=rm:
+    # only `rm` errors, as older Docker does for a container that is gone.
+    fail = os.environ.get("FAKE_DOCKER_FAIL", "")
+    if fail == "daemon" and command in ("stop", "rm", "ps"):
+        print("Cannot connect to the Docker daemon. Is the docker daemon running?", file=sys.stderr)
+        return 1
+    if fail == "rm" and command == "rm":
+        print("Error response from daemon: No such container", file=sys.stderr)
+        return 1
+
     if command == "pull":
         return 0
 
@@ -150,7 +160,9 @@ def main() -> int:
         return 0
 
     if command == "ps":
-        names = sorted(state["containers"])
+        # FAKE_DOCKER_EXTRA_NAMES: comma-separated names of unrelated containers.
+        extra = [n for n in os.environ.get("FAKE_DOCKER_EXTRA_NAMES", "").split(",") if n]
+        names = sorted([*state["containers"], *extra])
         if "--format" in args:
             print("\n".join(names))
         return 0
@@ -242,6 +254,12 @@ def _build_env(home: Path, tmp_path: Path) -> dict[str, str]:
     # redirect. Keep the PATH update ephemeral (Process scope) so running these
     # tests never leaks the throwaway shim dir into the developer's real PATH.
     env["HEADROOM_INSTALL_PATH_SCOPE"] = "Process"
+    # The PowerShell installer's Ensure-ProfileBlock appends a PATH block to
+    # $PROFILE, which PowerShell resolves from the Documents known folder (often
+    # OneDrive-redirected), not from HOME/USERPROFILE, and `-NoProfile` does not
+    # change it. Point it at a throwaway file so these tests never edit the
+    # developer's real PowerShell profile.
+    env["HEADROOM_INSTALL_PROFILE_PATH"] = str(tmp_path / "profile" / "profile.ps1")
     return env
 
 
@@ -341,6 +359,83 @@ def _exercise_dashboard_gateway_overrides(wrapper_command: list[str], env: dict[
     finally:
         env.pop(trusted_cidrs, None)
         env.pop("FAKE_DOCKER_GATEWAY", None)
+
+
+def _exercise_persistent_removal_failures(
+    wrapper_command: list[str], env: dict[str, str], home: Path
+) -> None:
+    """Issue #5129: a failed container removal must not be reported as done."""
+    profile_root = home / ".headroom" / "deploy" / "broken"
+    _run(
+        [*wrapper_command, "install", "apply", "--profile", "broken", "--port", str(_free_port())],
+        env=env,
+    )
+    assert profile_root.is_dir()
+
+    env["FAKE_DOCKER_FAIL"] = "daemon"
+    try:
+        for action in ("stop", "remove"):
+            failed = _run(
+                [*wrapper_command, "install", action, "--profile", "broken"],
+                env=env,
+                check=False,
+            )
+            assert failed.returncode != 0, action
+            assert "Could not remove container 'headroom-broken'" in failed.stderr, action
+            assert "docker-native persistent deployment" not in failed.stdout, action
+            # The profile is what a retry reads the container name from.
+            assert any(profile_root.iterdir()), action
+
+        # A container that is already gone stays a quiet success: `stop`
+        # removes it, so `rm` errors and `ps` confirms it is absent. Names are
+        # case-sensitive, so an unrelated 'headroom-Broken' does not count.
+        env["FAKE_DOCKER_FAIL"] = "rm"
+        env["FAKE_DOCKER_EXTRA_NAMES"] = "headroom-Broken"
+        removed = _run([*wrapper_command, "install", "remove", "--profile", "broken"], env=env)
+        assert "Removed docker-native persistent deployment 'broken'." in removed.stdout
+        assert removed.stderr.strip() == ""
+        assert not profile_root.exists()
+    finally:
+        env.pop("FAKE_DOCKER_FAIL", None)
+        env.pop("FAKE_DOCKER_EXTRA_NAMES", None)
+
+
+def _exercise_failed_name_lookup(
+    wrapper_command: list[str], env: dict[str, str], home: Path, shim_dir: Path
+) -> None:
+    """A name lookup that errors must not be read as "the container is gone"."""
+    profile_root = home / ".headroom" / "deploy" / "broken"
+    _run(
+        [*wrapper_command, "install", "apply", "--profile", "broken", "--port", str(_free_port())],
+        env=env,
+    )
+    shim_dir.mkdir()
+    grep_shim = shim_dir / "grep"
+    grep_shim.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+    grep_shim.chmod(0o755)
+    failing_env = {
+        **env,
+        "PATH": f"{shim_dir}{os.pathsep}{env['PATH']}",
+        "FAKE_DOCKER_FAIL": "rm",
+        "FAKE_DOCKER_EXTRA_NAMES": "alpha,headroom-broken,zulu",
+    }
+
+    results = {
+        action: _run(
+            [*wrapper_command, "install", action, "--profile", "broken"],
+            env=failing_env,
+            check=False,
+        )
+        for action in ("stop", "remove")
+    }
+
+    assert {action: r.returncode != 0 for action, r in results.items()} == {
+        "stop": True,
+        "remove": True,
+    }
+    for action, result in results.items():
+        assert "Could not remove container 'headroom-broken'" in result.stderr, action
+    assert (profile_root / "docker-native.env").is_file()
 
 
 def _run(
@@ -659,8 +754,30 @@ def test_bash_native_installer_supports_persistent_docker_lifecycle(tmp_path: Pa
         assert "does not support provider/user/system mutation flags" in rejected.stderr
 
         _run([str(wrapper), "install", "restart", "--profile", "smoke"], env=env)
+        assert ["pull", "fake/headroom:test"] not in _read_fake_docker_log(env)
+        _run([str(wrapper), "install", "restart", "--profile", "smoke", "--pull"], env=env)
+        assert ["pull", "fake/headroom:test"] in _read_fake_docker_log(env)
         _run([str(wrapper), "install", "remove", "--profile", "smoke"], env=env)
         assert not manifest_path.parent.exists()
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None or not _bash_supports_4_3(),
+    reason="installer requires bash >= 4.3 (macOS system bash is 3.2)",
+)
+def test_bash_persistent_removal_reports_docker_failures(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(["bash", str(REPO_ROOT / "scripts" / "install.sh")], env=env, cwd=REPO_ROOT)
+        wrapper = home / ".local" / "bin" / "headroom"
+        _exercise_persistent_removal_failures([str(wrapper)], env, home)
+        _exercise_failed_name_lookup([str(wrapper)], env, home, tmp_path / "grep-shim")
     finally:
         _cleanup_fake_docker(env)
 
@@ -708,6 +825,94 @@ def test_bash_native_wrapper_supports_opencode(tmp_path: Path) -> None:
         assert "ARGS=--help" in opencode_output
         docker_state = json.loads(Path(env["FAKE_DOCKER_STATE"]).read_text(encoding="utf-8"))
         assert docker_state["containers"] == {}
+    finally:
+        _cleanup_fake_docker(env)
+
+
+def _proxy_env_names(
+    wrapper: list[str], env: dict[str, str], extra_env: dict[str, str]
+) -> set[str]:
+    """Return env var names the wrapper forwarded to the proxy container."""
+    scoped = dict(env)
+    for name in ("DO_NOT_TRACK",):
+        scoped.pop(name, None)
+    scoped.update(extra_env)
+    _run([*wrapper, "proxy", "--help"], env=scoped)
+    call = next(
+        call
+        for call in reversed(_read_fake_docker_log(scoped))
+        if call[:2] == ["run", "--rm"] and "-p" in call and "proxy" in call and "--help" in call
+    )
+    return {call[i + 1] for i, arg in enumerate(call) if arg == "--env"}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None or not _bash_supports_4_3(),
+    reason="installer requires bash >= 4.3 (macOS system bash is 3.2)",
+)
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_bash_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
+    """#5128: a host that only sets DO_NOT_TRACK must keep the opt-out in the container."""
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(["bash", str(REPO_ROOT / "scripts" / "install.sh")], env=env, cwd=REPO_ROOT)
+        wrapper = [str(home / ".local" / "bin" / "headroom")]
+
+        with_track = _proxy_env_names(wrapper, env, {"DO_NOT_TRACK": value})
+        assert "DO_NOT_TRACK" in with_track
+
+        without_track = _proxy_env_names(wrapper, env, {})
+        assert "DO_NOT_TRACK" not in without_track
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_powershell_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
+    """#5128: a host that only sets DO_NOT_TRACK must keep the opt-out in the container."""
+    # Skip before the availability assertion: on Linux without pwsh the assert
+    # would fail instead of skipping. A decorator cannot be used because
+    # _powershell_executable is defined further down the module.
+    powershell = _powershell_executable()
+    if os.name != "nt" or powershell is None:
+        pytest.skip("Windows PowerShell coverage runs on Windows hosts only")
+
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(REPO_ROOT / "scripts" / "install.ps1"),
+            ],
+            env=env,
+            cwd=REPO_ROOT,
+        )
+        wrapper = [
+            powershell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(home / ".local" / "bin" / "headroom.ps1"),
+        ]
+
+        with_track = _proxy_env_names(wrapper, env, {"DO_NOT_TRACK": value})
+        assert "DO_NOT_TRACK" in with_track
+
+        without_track = _proxy_env_names(wrapper, env, {})
+        assert "DO_NOT_TRACK" not in without_track
     finally:
         _cleanup_fake_docker(env)
 
@@ -801,6 +1006,142 @@ def test_powershell_installer_does_not_leak_into_user_path(tmp_path: Path) -> No
         # that a failing test cannot leave the developer's PATH polluted.
         if _read_user_path_entry() != before:
             _restore_user_path_entry(before)
+
+
+def _run_installer_with_profile(
+    powershell: str, env: dict[str, str], profile: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run install.ps1 with ``$PROFILE`` set to a disposable file.
+
+    ``$PROFILE`` is resolved from the Documents known folder, which no HOME/USERPROFILE
+    override redirects, so the test sets it in the installer's own process instead. The
+    developer's real profile is then never read, written or restored by the test.
+    """
+    run_env = {
+        **env,
+        "HEADROOM_TEST_PROFILE": str(profile),
+        "HEADROOM_TEST_INSTALLER": str(REPO_ROOT / "scripts" / "install.ps1"),
+    }
+    return _run(
+        [
+            powershell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$global:PROFILE = $env:HEADROOM_TEST_PROFILE; & $env:HEADROOM_TEST_INSTALLER",
+        ],
+        env=run_env,
+        cwd=REPO_ROOT,
+    )
+
+
+def _profile_puts_on_path(powershell: str, profile: Path, entry: Path) -> bool:
+    """Parse and run ``profile`` in a fresh shell; report whether it adds ``entry`` to PATH."""
+    env = {
+        **os.environ,
+        "HEADROOM_TEST_PROFILE": str(profile),
+        "HEADROOM_TEST_ENTRY": str(entry),
+    }
+    result = _run(
+        [
+            powershell,
+            "-NoProfile",
+            "-Command",
+            # Parsing the file (not dot-sourcing a path) keeps [ ] in the name literal and
+            # turns a quoting bug in the generated block into a parse error, not a pass.
+            ". ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:HEADROOM_TEST_PROFILE)));"
+            " ($env:Path -split ';') -contains $env:HEADROOM_TEST_ENTRY",
+        ],
+        env=env,
+    )
+    return result.stdout.strip() == "True"
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or _powershell_executable() is None,
+    reason="Windows PowerShell coverage runs on Windows hosts only",
+)
+@pytest.mark.parametrize("use_override", [True, False], ids=["override", "default-profile"])
+def test_powershell_installer_writes_only_the_chosen_profile(
+    tmp_path: Path, use_override: bool
+) -> None:
+    """The PATH block lands in exactly one profile and loads cleanly from it.
+
+    With ``HEADROOM_INSTALL_PROFILE_PATH`` set (as ``_build_env`` does for every installer
+    test) the block goes to that file and ``$PROFILE`` stays untouched; without it, the block
+    goes to ``$PROFILE``. Both profiles are disposable. The home holds a typographic
+    apostrophe and the profile name holds wildcard brackets, so quoting and ``-LiteralPath``
+    regressions surface here, and the profile is first created empty (first install).
+    """
+    powershell = _powershell_executable()
+    assert powershell is not None
+
+    home = tmp_path / "O’Connor"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+    default_profile = tmp_path / "default" / "profile[dev].ps1"
+    override_profile = tmp_path / "override" / "profile[dev].ps1"
+    if use_override:
+        env["HEADROOM_INSTALL_PROFILE_PATH"] = str(override_profile)
+        written, untouched = override_profile, default_profile
+    else:
+        env.pop("HEADROOM_INSTALL_PROFILE_PATH")
+        written, untouched = default_profile, override_profile
+
+    try:
+        _run_installer_with_profile(powershell, env, default_profile)
+    finally:
+        _cleanup_fake_docker(env)
+
+    assert not untouched.exists(), f"installer wrote the wrong profile: {untouched}"
+    assert written.exists(), f"installer did not write the profile: {written}"
+    # Bytes: Windows PowerShell 5.1 writes the profile in the ANSI code page, pwsh in UTF-8.
+    assert written.read_bytes().count(b"# >>> headroom docker-native >>>") == 1
+    assert _profile_puts_on_path(powershell, written, home / ".local" / "bin")
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or _powershell_executable() is None,
+    reason="Windows PowerShell coverage runs on Windows hosts only",
+)
+def test_powershell_installer_accepts_bare_filename_profile_override(tmp_path: Path) -> None:
+    """A filename-only override (``profile.ps1``) has an empty parent and must still work.
+
+    ``Split-Path -Parent`` returns an empty string for it, which ``New-Item`` rejects; the
+    profile belongs in the current directory.
+    """
+    powershell = _powershell_executable()
+    assert powershell is not None
+
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+    env["HEADROOM_INSTALL_PROFILE_PATH"] = "profile.ps1"
+
+    try:
+        _run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(REPO_ROOT / "scripts" / "install.ps1"),
+            ],
+            env=env,
+            cwd=workdir,
+        )
+    finally:
+        _cleanup_fake_docker(env)
+
+    profile = workdir / "profile.ps1"
+    assert profile.exists(), "installer did not write profile.ps1 in the current directory"
+    assert profile.read_bytes().count(b"# >>> headroom docker-native >>>") == 1
 
 
 @pytest.mark.skipif(
@@ -1416,5 +1757,27 @@ def test_powershell_native_installer_supports_persistent_docker_lifecycle(tmp_pa
             env=env,
         )
         assert not manifest_path.parent.exists()
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or _powershell_executable() is None,
+    reason="Windows PowerShell coverage runs on Windows hosts only",
+)
+def test_powershell_persistent_removal_reports_docker_failures(tmp_path: Path) -> None:
+    powershell = _powershell_executable()
+    assert powershell is not None
+    run_file = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run([*run_file, str(REPO_ROOT / "scripts" / "install.ps1")], env=env, cwd=REPO_ROOT)
+        wrapper = home / ".local" / "bin" / "headroom.ps1"
+        _exercise_persistent_removal_failures([*run_file, str(wrapper)], env, home)
     finally:
         _cleanup_fake_docker(env)

@@ -242,6 +242,21 @@ def test_timestamp_marker_and_json_helpers() -> None:
     assert utils.parse_timestamp("2026-04-23T06:00:00") == datetime(2026, 4, 23, 6, 0, 0)
 
 
+def test_parse_timestamp_normalizes_offset_timestamps_to_naive_utc() -> None:
+    # Rows written before format_timestamp normalised aware datetimes carry an
+    # explicit offset ("...+00:00Z"). Reading them back must yield the same
+    # naive-UTC shape as every other stored timestamp, so comparisons work.
+    legacy_utc = utils.parse_timestamp("2026-04-23T06:00:00+00:00Z")
+    assert legacy_utc == datetime(2026, 4, 23, 6, 0, 0)
+    assert legacy_utc.tzinfo is None
+
+    legacy_east = utils.parse_timestamp("2026-04-23T06:00:00+05:00Z")
+    assert legacy_east == datetime(2026, 4, 23, 1, 0, 0)
+    assert legacy_east.tzinfo is None
+
+    assert utils.parse_timestamp("2026-04-23T06:00:00+00:00") == datetime(2026, 4, 23, 6, 0, 0)
+
+
 def test_format_timestamp_normalizes_aware_datetimes() -> None:
     # Shipped integrations pass datetime.now(timezone.utc) (aware). Appending a
     # bare "Z" to an aware isoformat used to emit "...+00:00Z" — invalid ISO

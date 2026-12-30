@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,8 @@ from click.testing import CliRunner, Result
 from headroom.cli import wrap as wrap_mod
 from headroom.cli.main import main
 from headroom.copilot_auth import CopilotSubscriptionTokenResolution
+
+_OPENCODE_BIN = str(Path(sys.executable).parent / "opencode")
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +103,7 @@ def test_wrap_opencode_copilot_subscription_honours_advertised_enterprise_host_a
         captured["launch"] = kwargs
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch(
             "headroom.copilot_auth.iter_oauth_token_candidates",
             return_value=[
@@ -265,7 +268,7 @@ def test_wrap_opencode_copilot_subscription_cleans_up_proxy_on_config_failure(
     proxy = _FakeProxy()
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(
             wrap_mod,
             "_require_copilot_subscription_resolution",
@@ -334,7 +337,7 @@ def test_wrap_opencode_cleans_up_proxy_when_tool_launch_fails(
             raise SystemExit(1) from error
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", return_value=(proxy, 9010)),
         patch.object(wrap_mod, "_register_proxy_client"),
         patch.object(wrap_mod, "_unregister_proxy_client"),
@@ -375,7 +378,7 @@ def test_wrap_opencode_leaves_started_proxy_to_watchdog_after_normal_exit(
     proxy = _FakeProxy()
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", return_value=(proxy, 9010)),
         patch.object(wrap_mod, "_register_proxy_client"),
         patch.object(wrap_mod, "_unregister_proxy_client"),
@@ -409,7 +412,7 @@ def test_wrap_opencode_sets_config_content_env(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(
                 main,
@@ -458,7 +461,7 @@ def test_wrap_opencode_adds_standalone_on_v2(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--no-mcp", "--", *args])
 
@@ -483,7 +486,7 @@ def test_wrap_opencode_does_not_add_base_url_env_vars(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -549,7 +552,7 @@ def test_wrap_opencode_prepare_only_injects_config(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--prepare-only"])
 
     assert result.exit_code == 0, result.output
@@ -570,7 +573,7 @@ def test_wrap_opencode_extra_model_flag_injects_config(
     monkeypatch.delenv("HEADROOM_OPENCODE_EXTRA_MODELS", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         result = runner.invoke(
             main,
             [
@@ -605,7 +608,7 @@ def test_wrap_opencode_extra_models_env_var(
     monkeypatch.setenv("HEADROOM_OPENCODE_EXTRA_MODELS", "deepseek-chat=DeepSeek Chat=65536")
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         result = runner.invoke(main, ["wrap", "opencode", "--prepare-only"])
 
     assert result.exit_code == 0, result.output
@@ -630,7 +633,7 @@ def test_wrap_opencode_extra_model_flag_in_launch_env(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(
                 main,
@@ -671,7 +674,7 @@ def test_wrap_opencode_extra_models_env_var_in_launch_env(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -711,7 +714,7 @@ def test_wrap_opencode_extra_model_overrides_kept_user_entry(
         encoding="utf-8",
     )
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         result = runner.invoke(
             main,
             [
@@ -742,7 +745,7 @@ def test_wrap_opencode_extra_model_invalid_spec_errors(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         result = runner.invoke(
             main,
             ["wrap", "opencode", "--prepare-only", "--extra-model", "bad=name=abc"],
@@ -787,7 +790,7 @@ def test_wrap_opencode_prepare_only_registers_serena_with_agent_context(
         record_install("opencode", OpencodeRegistrar(config_path=config_file).get_server("serena"))
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_index_serena_project"),
     ):
         result = runner.invoke(
@@ -818,7 +821,7 @@ def test_wrap_opencode_no_mcp_skips_mcp_injection(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -846,9 +849,15 @@ def test_wrap_opencode_injects_mcp_by_default(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
-        with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
-            result = runner.invoke(main, ["wrap", "opencode", "--port", "9000"])
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
+        patch(
+            "headroom.install.runtime.resolve_headroom_command",
+            lambda: ["/opt/headroom/bin/headroom"],
+        ),
+        patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool),
+    ):
+        result = runner.invoke(main, ["wrap", "opencode", "--port", "9000"])
 
     assert result.exit_code == 0, result.output
     env = captured["env"]
@@ -856,7 +865,7 @@ def test_wrap_opencode_injects_mcp_by_default(
     assert "mcp" in config
     assert config["mcp"]["headroom"] == {
         "type": "local",
-        "command": ["headroom", "mcp", "serve"],
+        "command": ["/opt/headroom/bin/headroom", "mcp", "serve"],
         "enabled": True,
         "environment": {"HEADROOM_PROXY_URL": "http://127.0.0.1:9000"},
     }
@@ -969,7 +978,7 @@ def test_wrap_opencode_preserves_existing_user_providers(
     config_file.parent.mkdir(parents=True, exist_ok=True)
     config_file.write_text('{"provider": {"openai": {"models": {"gpt-4o": {"name": "GPT-4o"}}}}}')
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -989,7 +998,7 @@ def test_wrap_opencode_port_change_updates_existing_config(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
             runner.invoke(main, ["wrap", "opencode", "--port", "9001", "--no-mcp"])
@@ -1015,7 +1024,7 @@ def test_wrap_opencode_handles_malformed_config_file(
     config_file.write_text(malformed)
     backup_file = config_file.with_suffix(".json.headroom-backup")
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1043,7 +1052,7 @@ def test_wrap_opencode_handles_empty_config_file(
     config_file.parent.mkdir(parents=True, exist_ok=True)
     config_file.write_text("")
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1065,7 +1074,7 @@ def test_wrap_opencode_handles_config_dir_missing(
     config_dir = tmp_path / ".config" / "opencode"
     assert not config_dir.exists()
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1087,7 +1096,7 @@ def test_wrap_opencode_leaves_agents_md_untouched(
     existing_content = "# My custom rules\nUse spaces, not tabs."
     (tmp_path / "AGENTS.md").write_text(existing_content)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1109,7 +1118,7 @@ def test_wrap_opencode_respects_opencode_config_env(
     custom_config = tmp_path / "custom" / "config.json"
     monkeypatch.setenv("OPENCODE_CONFIG", str(custom_config))
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1139,7 +1148,7 @@ def test_wrap_opencode_headroom_project_from_cwd(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1164,7 +1173,7 @@ def test_wrap_opencode_respects_existing_headroom_project(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1187,7 +1196,7 @@ def test_wrap_opencode_config_merges_existing_model(
     config_file.parent.mkdir(parents=True, exist_ok=True)
     config_file.write_text('{"model": "openai/gpt-4o"}')
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1279,7 +1288,7 @@ def test_wrap_unwrap_rewrap_is_idempotent(
     config_file.write_text(user_config)
 
     # First wrap
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1293,7 +1302,7 @@ def test_wrap_unwrap_rewrap_is_idempotent(
     assert "headroom" not in after_unwrap.get("provider", {})
 
     # Re-wrap
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             runner.invoke(main, ["wrap", "opencode", "--port", "9001", "--no-mcp"])
 
@@ -1342,7 +1351,7 @@ def test_wrap_opencode_no_arguments_is_valid(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "opencode", "--no-mcp"])
 
@@ -1361,7 +1370,7 @@ def test_wrap_opencode_with_memory_flag(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(
                 main, ["wrap", "opencode", "--port", "9000", "--memory", "--no-mcp"]
@@ -1380,7 +1389,7 @@ def test_wrap_opencode_with_backend_and_anyllm_provider(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(
                 main,
@@ -1410,7 +1419,7 @@ def test_wrap_opencode_with_no_proxy(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(
                 main, ["wrap", "opencode", "--port", "9000", "--no-proxy", "--no-mcp"]
@@ -1429,7 +1438,7 @@ def test_wrap_opencode_with_verbose_flag(
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(
                 main, ["wrap", "opencode", "--port", "9000", "--verbose", "--no-mcp"]
@@ -1450,7 +1459,7 @@ def test_wrap_opencode_respects_opencode_home_env(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OPENCODE_HOME", custom_home)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=SystemExit(0)):
             result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
 
@@ -1522,7 +1531,7 @@ def _capture_ensure_proxy_kwargs(
         return None, port
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", side_effect=fake_ensure_proxy),
         patch.object(wrap_mod, "_launch_tool"),
     ):
@@ -1837,7 +1846,7 @@ def test_wrap_opencode_no_proxy_rejects_a_mismatched_upstream_before_editing_con
     monkeypatch.setattr(wrap_mod, "_register_proxy_client", registered.append)
 
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", side_effect=AssertionError("must not be reached")),
         patch.object(wrap_mod, "_launch_tool"),
     ):
@@ -1989,7 +1998,7 @@ def test_wrap_opencode_session_token_matches_registration(
     def spying_register(port, **kwargs):  # noqa: ANN001, ANN003
         register_calls.append(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_register_proxy_client", side_effect=spying_register):
                 result = runner.invoke(main, ["wrap", "opencode", "--port", "9000", "--no-mcp"])
@@ -2035,7 +2044,7 @@ def test_unwrap_opencode_removes_a_freshly_wrapped_config(
 
     config_file = tmp_path / ".config" / "opencode" / "opencode.json"
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         wrapped = _prepare_only_wrap(runner, ["--extra-model", "my-model=My Model"])
     assert wrapped.exit_code == 0, wrapped.output
     assert config_file.exists()
@@ -2062,7 +2071,7 @@ def test_unwrap_opencode_removes_a_freshly_wrapped_config_with_mcp(
 
     config_file = tmp_path / ".config" / "opencode" / "opencode.json"
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         wrapped = runner.invoke(main, ["wrap", "opencode", "--prepare-only", "--no-serena"])
     assert wrapped.exit_code == 0, wrapped.output
     assert "headroom" in json.loads(config_file.read_text(encoding="utf-8"))["mcp"]
@@ -2111,7 +2120,7 @@ def test_unwrap_opencode_keeps_a_falsy_user_setting(
 
     config_file = tmp_path / ".config" / "opencode" / "opencode.json"
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         wrapped = _prepare_only_wrap(runner)
     assert wrapped.exit_code == 0, wrapped.output
 
@@ -2140,7 +2149,7 @@ def test_unwrap_opencode_keeps_user_content_added_after_a_fresh_wrap(
 
     config_file = tmp_path / ".config" / "opencode" / "opencode.json"
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         wrapped = _prepare_only_wrap(runner, ["--extra-model", "my-model=My Model"])
     assert wrapped.exit_code == 0, wrapped.output
 
@@ -2176,13 +2185,13 @@ def test_rewrap_without_the_extra_model_drops_the_stale_extra(
     config_file = tmp_path / ".config" / "opencode" / "opencode.json"
     upstream = ["--openai-api-url", "https://api.deepseek.com/v1"]
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         wrapped = _prepare_only_wrap(runner, [*upstream, "--extra-model", "my-model=My Model"])
     assert wrapped.exit_code == 0, wrapped.output
     models = json.loads(config_file.read_text(encoding="utf-8"))["provider"]["headroom"]["models"]
     assert "my-model" in models
 
-    with patch.object(wrap_mod.shutil, "which", return_value="opencode"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
         rewrapped = _prepare_only_wrap(runner, upstream)
     assert rewrapped.exit_code == 0, rewrapped.output
     models = json.loads(config_file.read_text(encoding="utf-8"))["provider"]["headroom"]["models"]
@@ -2202,7 +2211,7 @@ def test_file_mode_temporary_port_is_launch_only(
         json.dumps({"provider": {"headroom": {"options": {"headers": {}, "timeout": 1000}}}})
     )
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
         patch.object(wrap_mod, "_register_proxy_client"),
         patch.object(wrap_mod, "_unregister_proxy_client"),
@@ -2226,7 +2235,7 @@ def test_file_mode_does_not_merge_saved_upstream_credentials(
     saved = json.dumps({"provider": {"headroom": {"options": {"apiKey": "test-placeholder"}}}})
     config.write_text(saved)
     with (
-        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
         patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
         patch.object(wrap_mod, "_register_proxy_client"),
         patch.object(wrap_mod, "_unregister_proxy_client"),

@@ -27,6 +27,7 @@ from typing import Any, Literal, cast
 
 from headroom._subprocess import run as subprocess_run
 from headroom.config import HeadroomConfig, HeadroomMode
+from headroom.name_selection import normalize_names
 from headroom.proxy.models import ProxyConfig, redact_proxy_config_secrets
 
 ConfigCallback = Callable[["Configurator"], None]
@@ -772,10 +773,7 @@ class Headroom:
             self._proxy_config.lossless = lossless
             self._headroom_config.smart_crusher.lossless_only = lossless
         if compressors is not None:
-            if compressors == "*":
-                self._proxy_config.compressors = {"*"}
-            else:
-                self._proxy_config.compressors = set(compressors)
+            self._proxy_config.compressors = normalize_names(compressors)
         if min_tokens is not None:
             self._proxy_config.min_tokens_to_crush = min_tokens
             self._headroom_config.smart_crusher.min_tokens_to_crush = min_tokens

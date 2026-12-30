@@ -76,6 +76,7 @@ from mcp.client.stdio import stdio_client  # noqa: E402
 from strands.tools.mcp import MCPClient  # noqa: E402
 
 from headroom import HeadroomConfig
+from headroom.exceptions import ConfigurationError
 from headroom.mcp_registry.enola import build_enola_spec
 from headroom.mcp_registry.install import (
     DEFAULT_PROXY_URL,
@@ -122,7 +123,8 @@ class HeadroomBundle:
         serena_context: Serena context label. Default ``"ide-assistant"``.
         enable_headroom_mcp: Include the Headroom MCP server. Default True.
         enable_serena_mcp: Include the Serena MCP server — the coding-task
-            compressor. Default True. Adds a ``uvx`` first-launch download.
+            compressor. Default True. Adds a ``uvx`` first-launch download;
+            skipped with a warning when no trusted ``uvx`` is on PATH.
         enable_hooks: Include :class:`HeadroomHookProvider` for in-place
             tool-output compression. Default True.
         config: Optional :class:`HeadroomConfig` passed to
@@ -175,11 +177,15 @@ class HeadroomBundle:
         if selection == "enola":
             self._enola_mcp = _client_for(build_enola_spec())
         elif selection == "serena":
-            self._serena_mcp = _make_serena_client(self.serena_context)
-            logger.info(
-                "HeadroomBundle: Serena MCP client constructed (code memory, context=%s)",
-                self.serena_context,
-            )
+            try:
+                self._serena_mcp = _make_serena_client(self.serena_context)
+            except ConfigurationError as exc:
+                logger.warning("HeadroomBundle: continuing without Serena MCP: %s", exc)
+            else:
+                logger.info(
+                    "HeadroomBundle: Serena MCP client constructed (code memory, context=%s)",
+                    self.serena_context,
+                )
         if self.enable_hooks:
             self._hook = HeadroomHookProvider(config=self.config)
             logger.info("HeadroomBundle: HeadroomHookProvider attached")

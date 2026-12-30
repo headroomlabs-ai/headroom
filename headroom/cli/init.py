@@ -8,16 +8,21 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from headroom import fsutil
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 
 try:
     import tomllib
@@ -30,16 +35,24 @@ from click.core import ParameterSource
 from headroom.cli.port_discovery import (
     DEFAULT_PROXY_PORT,
     env_port,
+    loopback_port,
     reconcile_default_port,
     warn_codex_provider_port_change,
 )
-from headroom.install.models import ConfigScope, InstallPreset, RuntimeKind, SupervisorKind
+from headroom.install.models import (
+    ConfigScope,
+    DeploymentManifest,
+    InstallPreset,
+    RuntimeKind,
+    SupervisorKind,
+)
 from headroom.install.paths import (
     claude_settings_path,
     codex_config_path,
     codex_home_dir,
     codex_hooks_path,
     codex_project_config_path,
+    profile_root,
     validate_profile_name,
 )
 from headroom.install.planner import build_manifest
@@ -57,7 +70,15 @@ from headroom.install.runtime import (
 from headroom.install.state import ManifestError, load_manifest, save_manifest
 from headroom.install.supervisors import start_supervisor
 from headroom.providers.claude import TOOL_SEARCH_DEFAULT, TOOL_SEARCH_ENV
-from headroom.providers.claude.runtime import TOOL_SEARCH_FOUNDRY_DEFAULT
+from headroom.providers.claude.runtime import (
+    REMOTE_CONTROL_BASE_URL_ENV,
+    TOOL_SEARCH_FOUNDRY_DEFAULT,
+    detect_claude_code_version,
+    is_custom_anthropic_base_url,
+    remote_control_applies_to_auth,
+    remote_control_gate_active,
+    remote_control_gate_message,
+)
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
     root_assignment_lines,
@@ -66,9 +87,11 @@ from headroom.providers.codex.config_toml import (
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
     build_codex_auth_config,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom
+from headroom.providers.registry import _litellm_provider
 
 from .main import main
 
@@ -209,29 +232,333 @@ def _json_file(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+_UNSET = object()
+_SCOPE_PROJECT_ROOT: ContextVar[Any] = ContextVar("init_scope_project_root", default=_UNSET)
+
+
+@contextmanager
+def _project_scope(root: Path | None) -> Iterator[None]:
+    """Bind the explicit project root (or None for user scope) for init writes."""
+    token = _SCOPE_PROJECT_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _SCOPE_PROJECT_ROOT.reset(token)
+
+
+def _is_known_global_config(path: Path) -> bool:
+    target = Path(os.path.abspath(path))
+    candidates = (
+        claude_settings_path(),
+        codex_config_path(),
+        codex_hooks_path(),
+        _copilot_config_path(),
+    )
+    return any(target == Path(os.path.abspath(candidate)) for candidate in candidates)
+
+
+def _check_project_write(path: Path, *, project_root: Any = _UNSET) -> Path | None:
+    """Refuse a symlinked project-scope target before reading or writing it.
+
+    Callers that know the scope pass ``project_root=Path.cwd()`` for local
+    scope or ``project_root=None`` for user scope (so global config dirs under
+    ``CLAUDE_CONFIG_DIR``/``CODEX_HOME`` keep dotfile symlinks). Direct helper
+    calls without an explicit scope fall back to cwd containment, then to the
+    nearest existing ancestor unless the path is a known user-global config.
+    """
+    if project_root is _UNSET:
+        project_root = _SCOPE_PROJECT_ROOT.get()
+    if project_root is _UNSET:
+        root = fsutil.project_root_for(path)
+        if (
+            root is None
+            and not fsutil.is_home_path(Path.cwd())
+            and not _is_known_global_config(path)
+        ):
+            candidate = fsutil.nearest_existing_dir(path.parent)
+            root = None if fsutil.is_home_path(candidate) else candidate
+    else:
+        root = project_root  # type: ignore[assignment]
+        if root is not None and fsutil.is_home_path(root):
+            root = None
+    if root is not None:
+        fsutil.check_write_path(path, root=root)
+    return root
+
+
+def _write_text(path: Path, content: str, *, project_root: Any = _UNSET) -> None:
+    """Write *path*, refusing symlinks and confining project-scope targets."""
+    root = _check_project_write(path, project_root=project_root)
+    if root is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fsutil.write_text(path, content)
+    else:
+        fsutil.makedirs_confined(path.parent, root=root)
+        fsutil.write_text(path, content, follow_symlinks=False, root=root)
+
+
+def _write_json(path: Path, payload: dict[str, Any], *, project_root: Any = _UNSET) -> None:
     logger.debug("write json: %s (keys=%s)", path, sorted(payload.keys()))
+    _write_text(path, json.dumps(payload, indent=2) + "\n", project_root=project_root)
+
+
+_CLAUDE_INIT_STATE_FILENAME = ".headroom_init_state.json"
+
+
+def _claude_init_state_path(settings_path: Path) -> Path:
+    return settings_path.parent / _CLAUDE_INIT_STATE_FILENAME
+
+
+def _claude_init_symlinked_path(settings_path: Path) -> Path | None:
+    """The first of the paths init writes for *settings_path* that is a symlink, if any."""
+    for candidate in (settings_path.parent, settings_path, _claude_init_state_path(settings_path)):
+        try:
+            if stat.S_ISLNK(os.lstat(candidate).st_mode):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _claude_init_state_is_safe(settings_path: Path) -> bool:
+    return _claude_init_symlinked_path(settings_path) is None
+
+
+def _read_claude_init_owned_env(settings_path: Path) -> dict[str, str]:
+    """Env keys local init inserted into *settings_path*, with the values it wrote."""
+    if not _claude_init_state_is_safe(settings_path):
+        return {}
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not stat.S_ISREG(os.lstat(state_path).st_mode):
+            return {}
+        payload = json.loads(fsutil.read_text(state_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    owned = payload.get("owned_env")
+    if not isinstance(owned, dict):
+        return {}
+    return {
+        key: value
+        for key, value in owned.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _write_claude_init_owned_env(
+    settings_path: Path, owned: dict[str, str], *, project_root: Any = _UNSET
+) -> None:
+    if not _claude_init_state_is_safe(settings_path):
+        return
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not owned:
+            state_path.unlink(missing_ok=True)
+            return
+        _write_text(
+            state_path,
+            json.dumps({"version": 1, "owned_env": owned}, indent=2) + "\n",
+            project_root=project_root,
+        )
+    except OSError:
+        # Best effort: without the record, unwrap preserves an existing pref.
+        logger.debug("could not record Claude init env ownership at %s", state_path)
+
+
+def _claude_proxy_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+# Which ANTHROPIC_BASE_URL `init claude` wrote into which Claude settings file
+# (#4950), kept in its own file beside the profile's manifest:
+# {"<settings path>": "<url>" | null}. Null after a `--no-routing` init: init
+# owns no routing in that file. Not a manifest mutation: those are replayed by
+# `install stop`/`remove` through the Claude reverter, which would read this
+# record as saved settings to restore and delete the user's own values.
+_CLAUDE_ROUTING_FILE = "claude-routing.json"
+
+
+def _load_manifest_quietly(profile: str) -> DeploymentManifest | None:
+    try:
+        return load_manifest(profile)
+    except ManifestError:
+        return None
+
+
+def _claude_routing_records_path(profile: str) -> Path:
+    return profile_root(profile) / _CLAUDE_ROUTING_FILE
+
+
+def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
+    """Recorded routing per settings file, or None for a profile without records.
+
+    None means the profile predates ownership records (or never set up
+    Claude): the caller cannot tell what init wrote. A file that exists but
+    cannot be read is treated as empty, so nothing is claimed from it.
+    """
+    path = _claude_routing_records_path(profile)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {str(key): (str(value) if value else None) for key, value in payload.items()}
+
+
+def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
+    records = _claude_routing_records(profile) or {}
+    records[str(settings_path)] = base_url
+    path = _claude_routing_records_path(profile)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
+    fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
 
 
-def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
-    logger.debug("ensure claude hooks: %s (profile=%s, port=%s)", path, profile, port)
+def _url_origin(url: str) -> str:
+    """``scheme://host[:port]`` of ``url``: no userinfo, path or query, which can hold credentials."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "(unparseable URL)"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{port}' if port is not None else ''}"
+
+
+def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> bool:
+    """Ask before removing routing from an install that predates ownership records.
+
+    Such an install did write a loopback URL, but the scope's shared runtime
+    port may have moved since (another agent's init updates it), so the URL
+    cannot be matched safely. Only an interactive user can confirm it, and
+    only for the bare ``http://127.0.0.1:<port>`` that init writes.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    return bool(
+        click.confirm(
+            f"{settings_path} has ANTHROPIC_BASE_URL={_url_origin(base_url)}, most likely "
+            "written by an "
+            "earlier `headroom init claude` before init recorded what it writes. Remove it?",
+            default=False,
+        )
+    )
+
+
+# Prefix of the record for a settings file whose pre-record routing URL could
+# not be confirmed (no terminal), followed by that exact URL. It grants no
+# ownership; a later interactive run asks only while the file still holds
+# that same URL, so a value another tool wrote since is never offered.
+_LEGACY_ROUTING_PENDING = "legacy-unconfirmed:"
+
+
+@dataclass(frozen=True)
+class _ClaudeRoutingOwnership:
+    """What a ``--no-routing`` init may remove from one Claude settings file."""
+
+    base_url: str | None = None
+    # The pre-record loopback URL that is present but was not confirmed.
+    pending_url: str | None = None
+
+
+def _claude_owned_routing(
+    profile: str,
+    previous: DeploymentManifest | None,
+    settings_path: Path,
+) -> _ClaudeRoutingOwnership:
+    """The ANTHROPIC_BASE_URL in ``settings_path`` that init may remove, if any.
+
+    With ownership records, only the URL recorded for this exact file: a
+    record for another settings file (another ``CLAUDE_CONFIG_DIR``) or none
+    at all authorises nothing. A profile from before the records existed is
+    resolved explicitly: a loopback URL in a scope where Claude was set up
+    before is removed only if the user confirms it. Without a terminal it is
+    kept and stays pending, so a later interactive run still asks.
+
+    Called before the runtime manifest changes, so cancelling the question
+    leaves the deployment and the settings as they were.
+    """
+    records = _claude_routing_records(profile)
+    recorded = records.get(str(settings_path)) if records is not None else None
+    pending = (
+        recorded[len(_LEGACY_ROUTING_PENDING) :]
+        if recorded and recorded.startswith(_LEGACY_ROUTING_PENDING)
+        else None
+    )
+    if records is not None and pending is None:
+        return _ClaudeRoutingOwnership(base_url=recorded)
+    if pending is None and (previous is None or "claude" not in previous.targets):
+        return _ClaudeRoutingOwnership()
+    env = _json_file(settings_path).get("env")
+    current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    port = loopback_port(str(current)) if current else None
+    if port is None or str(current) != _claude_proxy_url(port):
+        # Init only ever wrote the bare ``http://127.0.0.1:<port>``. A path,
+        # query or userinfo means another tool wrote it (e.g. the
+        # `wrap vscode-claude` project route): keep it, never offer it.
+        return _ClaudeRoutingOwnership()
+    current = str(current)
+    if pending is not None and current != pending:
+        # Replaced since it was deferred: not the URL the old init wrote.
+        return _ClaudeRoutingOwnership()
+    if _legacy_routing_removal_confirmed(current, settings_path):
+        return _ClaudeRoutingOwnership(base_url=current)
+    return _ClaudeRoutingOwnership(pending_url=current)
+
+
+def _ensure_claude_hooks(
+    path: Path,
+    profile: str,
+    port: int,
+    *,
+    routing: bool = True,
+    owned_base_url: str | None = None,
+    project_root: Any = _UNSET,
+) -> str | None:
+    """Write Headroom's Claude Code hooks, and its provider routing unless ``routing`` is off.
+
+    Without routing (#4950) Claude Code keeps talking to api.anthropic.com, so
+    Remote Control stays available; the hooks still keep the proxy running for
+    the MCP tools. ``ANTHROPIC_BASE_URL`` is removed only when it still equals
+    ``owned_base_url``, the value an earlier ``init`` wrote. Returns the
+    ``ANTHROPIC_BASE_URL`` left in place, if any, when routing is off.
+    """
+    logger.debug(
+        "ensure claude hooks: %s (profile=%s, port=%s, routing=%s)", path, profile, port, routing
+    )
+    _check_project_write(path, project_root=project_root)
     payload = _json_file(path)
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-    env_map["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
-    # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
-    # Claude Code stops deferring MCP/system tool schemas and materializes them
-    # all into its context window — overflowing it (breaks sub-agent spawns,
-    # forces constant compaction). Keep deferral on; respect a user-set value.
-    # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
-    tool_search_default = (
-        TOOL_SEARCH_FOUNDRY_DEFAULT
-        if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
-        else TOOL_SEARCH_DEFAULT
-    )
-    env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
-    payload["env"] = env_map
+    owned_env = _read_claude_init_owned_env(path)
+    if routing:
+        env_map["ANTHROPIC_BASE_URL"] = _claude_proxy_url(port)
+        # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
+        # Claude Code stops deferring MCP/system tool schemas and materializes them
+        # all into its context window — overflowing it (breaks sub-agent spawns,
+        # forces constant compaction). Keep deferral on; respect a user-set value.
+        # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
+        tool_search_default = (
+            TOOL_SEARCH_FOUNDRY_DEFAULT
+            if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
+            else TOOL_SEARCH_DEFAULT
+        )
+        if TOOL_SEARCH_ENV not in env_map:
+            env_map[TOOL_SEARCH_ENV] = tool_search_default
+            owned_env[TOOL_SEARCH_ENV] = tool_search_default
+    elif owned_base_url and env_map.get("ANTHROPIC_BASE_URL") == owned_base_url:
+        del env_map["ANTHROPIC_BASE_URL"]
+    if env_map.get(TOOL_SEARCH_ENV) != owned_env.get(TOOL_SEARCH_ENV):
+        # The user replaced or removed the value init inserted: theirs now.
+        owned_env.pop(TOOL_SEARCH_ENV, None)
+    if env_map or "env" in payload:
+        payload["env"] = env_map
+    retained_base_url = None if routing else env_map.get("ANTHROPIC_BASE_URL")
 
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
     command = _hook_command("--profile", profile)
@@ -271,10 +598,12 @@ def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
+    _write_claude_init_owned_env(path, owned_env, project_root=project_root)
+    return retained_base_url
 
 
-def _ensure_copilot_hooks(path: Path, profile: str) -> None:
+def _ensure_copilot_hooks(path: Path, profile: str, *, project_root: Any = _UNSET) -> None:
     logger.debug("ensure copilot hooks: %s (profile=%s)", path, profile)
     payload = _json_file(path)
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
@@ -298,7 +627,7 @@ def _ensure_copilot_hooks(path: Path, profile: str) -> None:
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
 
 
 def _replace_marker_block(
@@ -399,10 +728,11 @@ def _strip_codex_init_block(content: str, *, restore_provider: bool = True) -> s
     return content.lstrip("\n").rstrip() + "\n" if content.strip() else ""
 
 
-def _ensure_codex_provider(path: Path, port: int) -> None:
+def _ensure_codex_provider(path: Path, port: int, *, project_root: Any = _UNSET) -> None:
     import re
 
     logger.debug("ensure codex provider block: %s (port=%s)", path, port)
+    _check_project_write(path, project_root=project_root)
     warn_codex_provider_port_change(path, port)
     auth_path = codex_home_dir() / "auth.json"
     # Emit requires_openai_auth only for ChatGPT-OAuth users (restores the
@@ -425,7 +755,7 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
         # use the built-in OpenAI name so the capability is preserved.
         'name = "OpenAI"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        "supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         f"{_CODEX_PROVIDER_MARKER_END}"
@@ -495,9 +825,8 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
     content = _replace_marker_block(
         content, _CODEX_PROVIDER_MARKER_START, _CODEX_PROVIDER_MARKER_END, block, at_root=True
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
     loads_codex_config(content)
-    fsutil.write_text(path, content)
+    _write_text(path, content, project_root=project_root)
     # Codex filters its history menu by the active model_provider, so existing
     # native threads vanish once we switch to "headroom". Retag them to match the
     # active provider so the history stays whole (#961), mirroring the install
@@ -572,7 +901,7 @@ def _strip_codex_legacy_feature_flag(content: str) -> str:
     return "".join(retained)
 
 
-def _ensure_codex_feature_flag(path: Path) -> None:
+def _ensure_codex_feature_flag(path: Path, *, project_root: Any = _UNSET) -> None:
     """Ensure Codex's ``[features].hooks`` flag is enabled in config.toml.
 
     ``hooks`` is the canonical key. ``codex_hooks`` was the original key name and
@@ -583,6 +912,7 @@ def _ensure_codex_feature_flag(path: Path) -> None:
     collides with a duplicate ``hooks`` key. A user-managed ``hooks`` value
     outside our marker block is left untouched.
     """
+    _check_project_write(path, project_root=project_root)
     content = path.read_text(encoding="utf-8") if path.exists() else ""
     # Drop the deprecated alias key from [features]. Mirrors the top-level key
     # cleanup in _ensure_codex_provider (#260) so re-running init migrates a
@@ -626,12 +956,12 @@ def _ensure_codex_feature_flag(path: Path) -> None:
             content = (
                 content.rstrip() + "\n\n[features]\n\n" + _codex_feature_block() + "\n"
             ).lstrip()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fsutil.write_text(path, content)
+    _write_text(path, content, project_root=project_root)
 
 
-def _ensure_codex_hooks(path: Path, profile: str) -> None:
+def _ensure_codex_hooks(path: Path, profile: str, *, project_root: Any = _UNSET) -> None:
     logger.debug("ensure codex hooks: %s (profile=%s)", path, profile)
+    _check_project_write(path, project_root=project_root)
     command = f"{_hook_command('--profile', profile)} --marker {_CODEX_HOOK_MARKER}"
     # Read-merge-write rather than overwrite: the previous version wrote a fresh
     # payload wholesale, destroying any user-managed hooks (and other top-level
@@ -675,7 +1005,7 @@ def _ensure_codex_hooks(path: Path, profile: str) -> None:
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
 
 
 def _manifest_changed(
@@ -831,9 +1161,10 @@ def _run_checked(command: list[str], *, action: str) -> None:
 
 
 def _install_claude_marketplace(scope: str) -> None:
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
+    found = which_outside_cwd("claude")
+    if not found:
         raise click.ClickException("'claude' not found in PATH. Install Claude Code first.")
+    claude_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [claude_bin, "plugin", "marketplace", "add", source], action="claude marketplace add"
@@ -845,9 +1176,10 @@ def _install_claude_marketplace(scope: str) -> None:
 
 
 def _install_copilot_marketplace() -> None:
-    copilot_bin = shutil.which("copilot")
-    if not copilot_bin:
+    found = which_outside_cwd("copilot")
+    if not found:
         raise click.ClickException("'copilot' not found in PATH. Install GitHub Copilot CLI first.")
+    copilot_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [copilot_bin, "plugin", "marketplace", "add", source],
@@ -1004,10 +1336,113 @@ def _format_empty_detection_error(global_scope: bool) -> str:
     return "\n".join(lines)
 
 
-def _init_claude(*, global_scope: bool, profile: str, port: int) -> None:
-    _ensure_claude_hooks(_claude_scope_path(global_scope), profile, port)
-    _install_claude_marketplace("user" if global_scope else "local")
-    click.echo(f"Configured Claude Code ({'user' if global_scope else 'local'} scope).")
+def _claude_remote_control_warning(settings_path: Path, port: int) -> str | None:
+    """Remote Control notice for a Claude Code that ``init`` just routed (#4950).
+
+    Same rules as ``wrap`` and ``doctor`` (#1779): only for an auth mode that
+    has Remote Control (no API key or cloud IAM, read from the shell over the
+    settings ``env`` just written) and a Claude Code at or past the gated
+    version, or one whose version is unknown.
+    """
+    settings_env = _json_file(settings_path).get("env")
+    effective_env: dict[str, object] = {
+        **(settings_env if isinstance(settings_env, dict) else {}),
+        **os.environ,
+    }
+    if not remote_control_applies_to_auth(effective_env):
+        return None
+    base_url = _claude_proxy_url(port)
+    version = detect_claude_code_version()
+    if not remote_control_gate_active(base_url, effective_env, version):
+        return None
+    return remote_control_gate_message(
+        f"{REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}", version=version
+    )
+
+
+def _init_claude(
+    *,
+    global_scope: bool,
+    profile: str,
+    port: int,
+    routing: bool = True,
+    ownership: _ClaudeRoutingOwnership | None = None,
+) -> None:
+    """Configure Claude Code; ``ownership`` is resolved before the manifest changes."""
+    settings_path = _claude_scope_path(global_scope)
+    scope = "user" if global_scope else "local"
+    project_root = None if global_scope else Path.cwd()
+    if routing:
+        base_url = _claude_proxy_url(port)
+        _ensure_claude_hooks(settings_path, profile, port, project_root=project_root)
+        _record_claude_routing(profile, settings_path, base_url)
+    else:
+        retained = _ensure_claude_hooks(
+            settings_path,
+            profile,
+            port,
+            routing=False,
+            owned_base_url=(ownership or _ClaudeRoutingOwnership()).base_url,
+            project_root=project_root,
+        )
+        pending_url = ownership.pending_url if ownership else None
+        _record_claude_routing(
+            profile,
+            settings_path,
+            f"{_LEGACY_ROUTING_PENDING}{retained}"
+            if pending_url and retained == pending_url
+            else None,
+        )
+    _install_claude_marketplace(scope)
+    if not routing:
+        click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
+        if retained:
+            click.echo(
+                f"Kept ANTHROPIC_BASE_URL in {settings_path}: Headroom has no "
+                "record of writing it, so it was left in place and Claude Code still "
+                "sends its requests there."
+            )
+            if is_custom_anthropic_base_url(retained):
+                click.echo(
+                    "  Remote Control stays off while it names a host other than "
+                    "api.anthropic.com. Remove that entry yourself if you want Remote Control."
+                )
+        else:
+            # Only the edited file is known here: the shell and Claude Code's
+            # other settings files can still name a URL, and are left alone.
+            shell_url = os.environ.get(REMOTE_CONTROL_BASE_URL_ENV)
+            if is_custom_anthropic_base_url(shell_url):
+                click.echo(
+                    f"No {REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}, but your shell "
+                    f"sets {REMOTE_CONTROL_BASE_URL_ENV} to a custom endpoint, so Claude Code "
+                    "started from it still sends its requests there and Remote Control "
+                    "stays off. Unset it in the shell if you want Remote Control."
+                )
+            else:
+                click.echo(
+                    f"No {REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}, so Headroom "
+                    "does not route Claude Code's requests and Remote Control is not "
+                    f"blocked by this file. If it is still off, check "
+                    f"{REMOTE_CONTROL_BASE_URL_ENV} in your shell and in the other "
+                    "Claude Code settings files."
+                )
+            click.echo(
+                "Headroom does not compress Claude Code's requests. The hooks keep the "
+                "proxy running for the Headroom MCP tools."
+            )
+        click.echo("Restart Claude Code to activate Headroom hooks.")
+        return
+    click.echo(f"Configured Claude Code ({scope} scope).")
+    warning = _claude_remote_control_warning(settings_path, port)
+    if warning:
+        options = " -g" if global_scope else ""
+        if port != DEFAULT_PROXY_PORT:
+            options += f" --port {port}"
+        click.echo(f"Warning: {warning}")
+        click.echo(
+            f"  To keep Remote Control, run `headroom init{options} claude --no-routing` "
+            "(hooks and MCP tools only, no compression of Claude Code's requests)."
+        )
     click.echo("Restart Claude Code to activate Headroom hooks and provider routing.")
 
 
@@ -1016,7 +1451,8 @@ def _init_copilot(*, global_scope: bool, profile: str, port: int, backend: str) 
         raise click.ClickException(
             "Copilot durable init currently requires -g (current-user scope)."
         )
-    _ensure_copilot_hooks(_copilot_config_path(), profile)
+    with _project_scope(None):
+        _ensure_copilot_hooks(_copilot_config_path(), profile)
     _apply_user_env(_resolve_copilot_env(port, backend))
     _install_copilot_marketplace()
     click.echo("Configured GitHub Copilot CLI (user scope).")
@@ -1025,9 +1461,15 @@ def _init_copilot(*, global_scope: bool, profile: str, port: int, backend: str) 
 
 def _init_codex(*, global_scope: bool, profile: str, port: int) -> None:
     config_path = _codex_scope_path(global_scope)
-    _ensure_codex_provider(config_path, port)
-    _ensure_codex_feature_flag(config_path)
-    _ensure_codex_hooks(_codex_hooks_path(global_scope), profile)
+    hooks_path = _codex_hooks_path(global_scope)
+    with _project_scope(None if global_scope else Path.cwd()):
+        # Preflight both local Codex paths before rewriting provider config so a
+        # refused hooks file cannot leave the provider rerouted without hooks.
+        _check_project_write(config_path)
+        _check_project_write(hooks_path)
+        _ensure_codex_provider(config_path, port)
+        _ensure_codex_feature_flag(config_path)
+        _ensure_codex_hooks(hooks_path, profile)
     click.echo(f"Configured Codex ({'user' if global_scope else 'local'} scope).")
     if os.name == "nt":
         click.echo(
@@ -1053,6 +1495,31 @@ def _init_openclaw(*, global_scope: bool, port: int) -> None:
         raise SystemExit(result.returncode)
 
 
+def _refuse_symlinked_claude_project_state(settings_path: Path) -> None:
+    """Stop before writing through a symlink that a checkout can point anywhere."""
+    unsafe = _claude_init_symlinked_path(settings_path)
+    if unsafe is not None:
+        raise click.ClickException(
+            f"{unsafe} is a symlink; refusing to write project Claude settings through it. "
+            "Replace it with a regular file or directory, or run `headroom init -g claude` "
+            "to configure your user settings instead."
+        )
+
+
+def _preflight_project_configs(targets: list[str]) -> None:
+    """Stop with a clear error when a local config path is a symlink or is blocked by a file."""
+    paths = {
+        "claude": [_claude_scope_path(False)],
+        "codex": [_codex_scope_path(False), _codex_hooks_path(False)],
+    }
+    for target in targets:
+        for path in paths.get(target, []):
+            try:
+                _check_project_write(path, project_root=Path.cwd())
+            except OSError as exc:
+                raise click.ClickException(f"cannot write {path}: {exc}") from exc
+
+
 def _run_init_targets(
     *,
     targets: list[str],
@@ -1062,6 +1529,7 @@ def _run_init_targets(
     anyllm_provider: str | None,
     region: str | None,
     memory: bool,
+    claude_routing: bool = True,
 ) -> None:
     logger.debug(
         "run_init_targets: targets=%s global_scope=%s port=%s backend=%s memory=%s",
@@ -1071,7 +1539,24 @@ def _run_init_targets(
         backend,
         memory,
     )
+    if "claude" in targets and not global_scope:
+        # Before the manifest changes, so a refusal leaves nothing half set up.
+        _refuse_symlinked_claude_project_state(_claude_scope_path(global_scope))
+    if not global_scope:
+        _preflight_project_configs(targets)
     runtime_targets = [target for target in targets if target != "openclaw"]
+    previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
+    # Resolve what hook-only Claude init may remove before anything changes:
+    # it can ask, and cancelling must leave the runtime and settings as they were.
+    claude_ownership = (
+        _claude_owned_routing(
+            _runtime_profile(global_scope),
+            previous_manifest,
+            _claude_scope_path(global_scope),
+        )
+        if "claude" in targets and not claude_routing
+        else None
+    )
     profile = _ensure_runtime_manifest(
         global_scope=global_scope,
         targets=runtime_targets,
@@ -1085,7 +1570,13 @@ def _run_init_targets(
     for target in targets:
         logger.debug("run_init_targets: dispatching -> %s", target)
         if target == "claude":
-            _init_claude(global_scope=global_scope, profile=profile, port=port)
+            _init_claude(
+                global_scope=global_scope,
+                profile=profile,
+                port=port,
+                routing=claude_routing,
+                ownership=claude_ownership,
+            )
         elif target == "copilot":
             _init_copilot(global_scope=global_scope, profile=profile, port=port, backend=backend)
         elif target == "codex":
@@ -1124,9 +1615,11 @@ def _resolve_init_port(ctx: click.Context, port: int) -> int:
     """Honor ``--port``; otherwise ``HEADROOM_PORT``; otherwise reconcile with a live proxy.
 
     Skipped for the internal ``init hook`` group: hooks run non-interactively
-    on every session start and must stay silent and fast.
+    on every session start and must stay silent and fast. Deferred for
+    ``init claude``, which resolves its port after reading ``--no-routing``
+    (see :func:`_claude_init_port`).
     """
-    if ctx.invoked_subcommand == "hook":
+    if ctx.invoked_subcommand in ("hook", "claude"):
         return port
     if ctx.get_parameter_source("port") is not ParameterSource.DEFAULT:
         return port
@@ -1185,15 +1678,16 @@ def init(
         memory,
         ctx.invoked_subcommand,
     )
-    if anyllm_provider and backend != "anyllm":
-        click.echo(
-            f"Warning: --anyllm-provider is ignored unless --backend anyllm "
-            f"(got --backend {backend})."
-        )
     if ctx.invoked_subcommand is not None:
         ctx.obj = {
             "global_scope": global_scope,
             "port": port,
+            "port_flag_given": ctx.get_parameter_source("port") is not ParameterSource.DEFAULT,
+            "runtime_flags_given": frozenset(
+                name
+                for name in _RUNTIME_OPTIONS
+                if ctx.get_parameter_source(name) is not ParameterSource.DEFAULT
+            ),
             "backend": backend,
             "anyllm_provider": anyllm_provider,
             "region": region,
@@ -1202,6 +1696,7 @@ def init(
         }
         return
 
+    _warn_ignored_anyllm_provider(backend, anyllm_provider)
     targets = detect_init_targets(global_scope)
     if not targets:
         logger.debug("init: detect_init_targets returned empty; exiting with guided error")
@@ -1222,18 +1717,155 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
     return (ctx.obj or {}).get(key)
 
 
+# Runtime options of the `init` group that `--no-routing` can take from the
+# saved profile when they are not given (see `_init_runtime_options`).
+_RUNTIME_OPTIONS = ("backend", "anyllm_provider", "region", "memory")
+
+
+def _is_anyllm_backend(backend: str) -> bool:
+    """Whether ``backend`` selects the any-llm adapter, as the proxy decides it.
+
+    ``anyllm`` and every ``anyllm-*`` name select the same adapter
+    (``create_proxy_backend``); the suffix does not pick the upstream, which
+    comes only from ``--anyllm-provider``.
+    """
+    return backend == "anyllm" or backend.startswith("anyllm-")
+
+
+def _region_cloud(backend: str) -> str | None:
+    """The cloud ``--region`` names for ``backend``: ``"aws"``, ``"gcp"`` or None.
+
+    The proxy uses the region only as Bedrock's AWS region or Vertex's Google
+    Cloud location (``LiteLLMBackend``); every other backend ignores it.
+    Backend names are normalized as the proxy does, so ``litellm-vertex`` and
+    ``vertex`` are the same cloud.
+    """
+    if backend == "anthropic" or _is_anyllm_backend(backend):
+        return None
+    provider = _litellm_provider(backend)
+    if provider == "bedrock":
+        return "aws"
+    if provider in ("vertex_ai", "vertex_ai_beta"):
+        return "gcp"
+    return None
+
+
+def _warn_ignored_anyllm_provider(backend: str, anyllm_provider: str | None) -> None:
+    if anyllm_provider and not _is_anyllm_backend(backend):
+        click.echo(
+            f"Warning: --anyllm-provider is ignored unless --backend anyllm "
+            f"(got --backend {backend})."
+        )
+
+
+def _init_runtime_options(
+    ctx: click.Context, *, keep_saved: bool, global_scope: bool
+) -> dict[str, Any]:
+    """``backend``, ``anyllm_provider``, ``region`` and ``memory`` for this init.
+
+    With ``keep_saved`` (``--no-routing``), an option not given on the command
+    line keeps the value the scope's runtime was set up with, instead of the
+    option's default: undoing routing must not switch the shared proxy's
+    backend or turn memory off for the other agents using it. An option that
+    is given still wins.
+
+    The saved region and any-llm provider belong to the saved backend. The
+    region is kept only while the backend stays on the same cloud, and the
+    provider while the backend name is unchanged or both backends select the
+    any-llm adapter (``anyllm`` or any ``anyllm-*`` name); switching to another
+    backend clears it. An unchanged backend keeps every saved value, so a run
+    without options changes nothing and never stops the shared proxy. On a switch to Bedrock or Vertex from any other
+    backend, a saved region may name the wrong cloud and the proxy's default
+    is an AWS region, so ``--region`` is required. On a switch to a backend
+    without a region, the saved one is dropped, so it cannot carry over into
+    a later switch. Raises before anything is changed.
+    """
+    options: dict[str, Any] = {
+        "backend": str(_ctx_value(ctx, "backend") or "anthropic"),
+        "anyllm_provider": _ctx_value(ctx, "anyllm_provider"),
+        "region": _ctx_value(ctx, "region"),
+        "memory": bool(_ctx_value(ctx, "memory")),
+    }
+    previous = _load_manifest_quietly(_runtime_profile(global_scope)) if keep_saved else None
+    if previous is None:
+        return options
+    given = _ctx_value(ctx, "runtime_flags_given") or frozenset()
+    saved_backend = str(previous.backend)
+    if "backend" not in given:
+        options["backend"] = saved_backend
+    if "memory" not in given:
+        options["memory"] = bool(previous.memory_enabled)
+    backend = options["backend"]
+    if "anyllm_provider" not in given:
+        options["anyllm_provider"] = (
+            previous.anyllm_provider
+            if backend == saved_backend
+            or (_is_anyllm_backend(backend) and _is_anyllm_backend(saved_backend))
+            else None
+        )
+    if "region" not in given:
+        cloud = _region_cloud(backend)
+        if backend == saved_backend or (cloud and cloud == _region_cloud(saved_backend)):
+            options["region"] = previous.region
+        elif cloud is None:
+            options["region"] = None
+        else:
+            raise click.ClickException(
+                f"--backend {backend} needs --region: this scope's proxy was set up "
+                f"for --backend {saved_backend}, whose region does not apply. "
+                f"Re-run with --backend {backend} --region <region>."
+            )
+    return options
+
+
+def _claude_init_port(port: int, *, flag_given: bool, no_routing: bool, global_scope: bool) -> int:
+    """Port for ``init claude``: ``--port``, then ``HEADROOM_PORT``, then the rest.
+
+    Undoing routing must not move the proxy, so ``--no-routing`` on a scope
+    that is already set up keeps its saved port and skips live-proxy discovery
+    and its prompt, rather than asking and then overriding the answer.
+    Otherwise this is :func:`_resolve_init_port`'s order.
+    """
+    if flag_given:
+        return port
+    configured = env_port()
+    if configured is not None:
+        return configured
+    if no_routing:
+        previous = _load_manifest_quietly(_runtime_profile(global_scope))
+        if previous is not None:
+            return int(previous.port)
+    return reconcile_default_port(port)
+
+
 @init.command("claude")
+@click.option(
+    "--no-routing",
+    is_flag=True,
+    help=(
+        "Install the hooks and MCP tools without pointing Claude Code at the proxy "
+        "(no ANTHROPIC_BASE_URL). Keeps Remote Control available; Claude Code's "
+        "requests are not compressed."
+    ),
+)
 @click.pass_context
-def init_claude(ctx: click.Context) -> None:
+def init_claude(ctx: click.Context, no_routing: bool) -> None:
     """Install Claude Code durable hooks and provider routing."""
+    global_scope = bool(_ctx_value(ctx, "global_scope"))
+    port = _claude_init_port(
+        int(_ctx_value(ctx, "port") or DEFAULT_PROXY_PORT),
+        flag_given=bool(_ctx_value(ctx, "port_flag_given")),
+        no_routing=no_routing,
+        global_scope=global_scope,
+    )
+    runtime_options = _init_runtime_options(ctx, keep_saved=no_routing, global_scope=global_scope)
+    _warn_ignored_anyllm_provider(runtime_options["backend"], runtime_options["anyllm_provider"])
     _run_init_targets(
+        claude_routing=not no_routing,
         targets=["claude"],
-        global_scope=bool(_ctx_value(ctx, "global_scope")),
-        port=int(_ctx_value(ctx, "port") or 8787),
-        backend=str(_ctx_value(ctx, "backend") or "anthropic"),
-        anyllm_provider=_ctx_value(ctx, "anyllm_provider"),
-        region=_ctx_value(ctx, "region"),
-        memory=bool(_ctx_value(ctx, "memory")),
+        global_scope=global_scope,
+        port=port,
+        **runtime_options,
     )
 
 
@@ -1241,6 +1873,9 @@ def init_claude(ctx: click.Context) -> None:
 @click.pass_context
 def init_copilot(ctx: click.Context) -> None:
     """Install GitHub Copilot CLI durable hooks and provider routing."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["copilot"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
@@ -1256,6 +1891,9 @@ def init_copilot(ctx: click.Context) -> None:
 @click.pass_context
 def init_codex(ctx: click.Context) -> None:
     """Install Codex durable hooks and provider routing."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["codex"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
@@ -1271,6 +1909,9 @@ def init_codex(ctx: click.Context) -> None:
 @click.pass_context
 def init_openclaw(ctx: click.Context) -> None:
     """Install the durable OpenClaw Headroom plugin."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["openclaw"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),

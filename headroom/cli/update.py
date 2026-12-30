@@ -4,9 +4,9 @@ Detects how Headroom was installed and runs the matching upgrade command, or
 refuses with clear guidance when in-tool self-update isn't appropriate (git
 checkout, editable install, Docker image, system package manager).
 
-The upgrade always runs through ``sys.executable -m pip`` for the pip path so
-it can never touch a different interpreter than the one actually running
-Headroom.
+The upgrade always runs through ``sys.executable -P -m pip`` for the pip path
+so it can never touch a different interpreter than the one actually running
+Headroom, and the working directory is never on ``sys.path``.
 """
 
 from __future__ import annotations
@@ -18,11 +18,20 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import click
 
+from headroom._subprocess import python_child_env
 from headroom._subprocess import run as _subprocess_run
+from headroom.binaries import which_outside_cwd
+from headroom.install.runtime import (
+    capture_persistent_docker_env,
+    pull_persistent_docker_image,
+    runtime_ownership,
+    runtime_status,
+)
+from headroom.install.state import list_manifests
 from headroom.update_check import (
     PACKAGE_NAME,
     fetch_latest_version,
@@ -137,12 +146,45 @@ def _windows_pip_update_needs_handoff(method: InstallMethod) -> bool:
     return sys.platform.startswith("win") and method.kind in {"pip", "pip-user"}
 
 
+# After pip replaces the CLI, refresh every managed Docker deployment (pulling
+# stopped ones too) in the new version's code, and only if pip succeeded.
+_WINDOWS_DOCKER_REFRESH_CODE = (
+    "from headroom.cli.update import _update_docker_deployments; "
+    "_update_docker_deployments(check_only=False, assume_yes=True, confirmed=True)"
+)
+
+
 def _build_windows_handoff_argv(argv: list[str]) -> list[str]:
+    # Refresh Docker deployments in the handoff child only: doing it in the
+    # parent would keep headroom.exe alive while pip tries to replace it.
     helper = (
-        "import subprocess,sys,time; time.sleep(1); "
-        "raise SystemExit(subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode)"
+        "import os,subprocess,sys,time; time.sleep(1); "
+        "rc=subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode; "
+        "refresh=os.environ.get('HEADROOM_HANDOFF_DOCKER_REFRESH')=='1'; "
+        "rc==0 and refresh and subprocess.run([sys.executable,'-P','-c',"
+        f"{_WINDOWS_DOCKER_REFRESH_CODE!r}], check=False); "
+        "raise SystemExit(rc)"
     )
-    return [sys.executable, "-c", helper, *argv[1:]]
+    return [sys.executable, "-P", "-c", helper, *argv[1:]]
+
+
+def _resolve_command_argv(argv: list[str]) -> list[str]:
+    """Make a bare ``argv[0]`` absolute outside the cwd; refuse a relative hit."""
+    if not argv:
+        return argv
+    first = argv[0]
+    if os.path.isabs(first) or PureWindowsPath(first).is_absolute():
+        return argv
+    if first == sys.executable and ("/" in first or "\\" in first):
+        return [os.path.abspath(first), *argv[1:]]
+    if "/" in first or "\\" in first:
+        if os.path.exists(first):
+            return [os.path.abspath(first), *argv[1:]]
+        raise FileNotFoundError(first)
+    found = which_outside_cwd(first)
+    if found is None:
+        raise FileNotFoundError(first)
+    return [str(found), *argv[1:]]
 
 
 def _is_externally_managed() -> bool:
@@ -213,13 +255,19 @@ def _restore_backup(pyd_path: Path, backup_path: Path) -> None:
 
 
 def _test_core_integrity() -> bool:
-    """Test if headroom._core can be imported successfully."""
+    """Test if headroom._core can be imported successfully.
+
+    ``-P`` and the filtered env keep the working directory and ``PYTHONPATH``
+    off ``sys.path``, so a repo-planted ``headroom/_core.py`` cannot stand in
+    for the installed extension module.
+    """
     try:
         result = _subprocess_run(
-            [sys.executable, "-c", "from headroom._core import hello"],
+            [sys.executable, "-P", "-c", "from headroom._core import hello"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=python_child_env(strict_pythonpath=True),
         )
         return result.returncode == 0
     except Exception:
@@ -242,14 +290,13 @@ def _installed_version_after_upgrade() -> str | None:
     Returns None when the version cannot be read.
     """
     probe = f"from importlib.metadata import version; print(version({PACKAGE_NAME!r}))"
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     try:
         result = _subprocess_run(
             [sys.executable, "-P", "-c", probe],
             capture_output=True,
             text=True,
             timeout=30,
-            env=env,
+            env=python_child_env(strict_pythonpath=True),
         )
     except Exception:
         return None
@@ -291,7 +338,7 @@ def safe_update(argv: list[str]) -> int:
                     raise click.ClickException(f"Could not back up {core_pyd}: {e}") from None
 
         # Executing the update
-        result = subprocess.run(argv)  # noqa: S603
+        result = subprocess.run(argv, env=python_child_env(strict_pythonpath=True))  # noqa: S603
 
         if result.returncode != 0:
             # Upgrade failed: restore backup if available
@@ -364,11 +411,11 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
       3. explicit HEADROOM_IN_DOCKER → refuse (official image opt-out)
       4. pipx                    → `pipx upgrade`
       5. uv tool                 → `uv tool upgrade`
-      6. venv / virtualenv / conda → `sys.executable -m pip install -U`
-      7. user-site (`pip --user`)  → `sys.executable -m pip install -U --user`
+      6. venv / virtualenv / conda → `sys.executable -P -m pip install -U`
+      7. user-site (`pip --user`)  → `sys.executable -P -m pip install -U --user`
       8. bare /.dockerenv (system interpreter) → refuse (pull a new image)
       9. externally-managed system Python (PEP 668) → refuse with guidance
-     10. writable global Python  → `sys.executable -m pip install -U` (last resort)
+     10. writable global Python  → `sys.executable -P -m pip install -U` (last resort)
     """
     if _is_source_checkout():
         return InstallMethod(
@@ -433,7 +480,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
         return InstallMethod(
             kind="pip",
             can_self_update=True,
-            argv=[sys.executable, "-m", "pip", "install", "-U", _spec(extras)],
+            argv=[sys.executable, "-P", "-m", "pip", "install", "-U", _spec(extras)],
         )
 
     location = _package_location()
@@ -441,7 +488,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
         return InstallMethod(
             kind="pip-user",
             can_self_update=True,
-            argv=[sys.executable, "-m", "pip", "install", "-U", "--user", _spec(extras)],
+            argv=[sys.executable, "-P", "-m", "pip", "install", "-U", "--user", _spec(extras)],
         )
 
     # Bare /.dockerenv with no venv / pipx / uv / user-site owner: the install
@@ -469,8 +516,106 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
     return InstallMethod(
         kind="pip",
         can_self_update=True,
-        argv=[sys.executable, "-m", "pip", "install", "-U", _spec(extras)],
+        argv=[sys.executable, "-P", "-m", "pip", "install", "-U", _spec(extras)],
     )
+
+
+def _docker_deployments() -> list:
+    """Managed persistent-docker deployments whose container image needs updating."""
+
+    return [m for m in list_manifests() if runtime_ownership(m) == "docker-supervisor"]
+
+
+def _docker_update_blocked_reason() -> str | None:
+    """Why this process cannot manage Docker deployments, if it cannot.
+
+    The Docker-native wrapper runs `headroom update` inside a temporary
+    container that has the host workspace (and so the deployment manifest)
+    mounted but no Docker CLI or socket; attempting a host lifecycle there only
+    fails. On the host, a missing `docker` binary is equally unusable.
+    """
+
+    if _in_docker():
+        return (
+            "Running inside a container: update Docker deployments from the host "
+            "with `headroom install restart --pull`."
+        )
+    if which_outside_cwd("docker") is None:
+        return (
+            "Docker CLI not found on PATH: update Docker deployments where Docker is "
+            "available with `headroom install restart --pull`."
+        )
+    return None
+
+
+def _docker_refresh_planned() -> bool:
+    """Whether a managed Docker deployment exists and this process can reach Docker."""
+
+    return bool(_docker_deployments()) and _docker_update_blocked_reason() is None
+
+
+def _update_docker_deployments(
+    *, check_only: bool, assume_yes: bool, confirmed: bool = False
+) -> None:
+    """Pull and recreate managed persistent-docker deployments, if any.
+
+    Upgrading the CLI alone leaves the container on its old local image, and the
+    old `headroom proxy` restart hint would start a second proxy on the host
+    that collides with the container port (#5349).
+    """
+
+    deployments = _docker_deployments()
+    if not deployments:
+        return
+    blocked = _docker_update_blocked_reason()
+    if blocked is not None:
+        click.echo(blocked)
+        return
+    if check_only:
+        for manifest in deployments:
+            click.echo(
+                f"Would pull {manifest.image} and recreate container "
+                f"'{manifest.container_name}' (deployment '{manifest.profile}')."
+            )
+        return
+    if not confirmed and not assume_yes:
+        names = ", ".join(f"'{m.profile}'" for m in deployments)
+        if not click.confirm(
+            f"Pull the image and recreate Docker deployment(s) {names}?", default=True
+        ):
+            return
+
+    from .install import _start_deployment, _stop_deployment
+
+    failures: list[str] = []
+    for manifest in deployments:
+        try:
+            click.echo(f"Pulling {manifest.image} ...")
+            pull_persistent_docker_image(manifest)
+            if runtime_status(manifest) != "running":
+                click.echo(
+                    f"Deployment '{manifest.profile}' is not running; "
+                    "the next start will use the pulled image."
+                )
+                continue
+            click.echo(f"Recreating deployment '{manifest.profile}'...")
+            # Container refresh only: deactivating/activating mutations here
+            # would rewrite shared shell settings, switching client routing to
+            # whichever profile updated last (e.g. after an earlier profile's
+            # pull failed) while the originally configured proxy keeps running.
+            # Snapshot the old container's env before stop removes it, so
+            # restart keeps existing auth/config, not just this shell's env.
+            existing_env = capture_persistent_docker_env(manifest)
+            _stop_deployment(manifest)
+            _start_deployment(manifest, existing_env=existing_env)
+        except Exception as e:
+            # One profile's failure (e.g. a local-only image that cannot be
+            # pulled) must not leave later profiles on stale images.
+            failures.append(f"'{manifest.profile}': {e}")
+            click.echo(f"Docker deployment '{manifest.profile}' was not updated: {e}", err=True)
+            continue
+    if failures:
+        raise click.ClickException("Docker deployment(s) not updated: " + "; ".join(failures))
 
 
 @main.command("update")
@@ -505,6 +650,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         try:
             if Version(latest) <= Version(current):
                 click.echo(f"Headroom is up to date ({current}).")
+                _update_docker_deployments(check_only=check_only, assume_yes=assume_yes)
                 return
         except InvalidVersion:
             pass
@@ -516,6 +662,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
 
     if not method.can_self_update:
         click.echo(method.guidance or "Automatic update is not available for this install.")
+        _update_docker_deployments(check_only=check_only, assume_yes=assume_yes)
         return
 
     assert method.argv is not None
@@ -523,6 +670,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     click.echo(f"Upgrade command: {cmd_str}")
 
     if check_only:
+        _update_docker_deployments(check_only=True, assume_yes=assume_yes)
         return
 
     if not assume_yes and not click.confirm("Proceed with the upgrade?", default=True):
@@ -530,20 +678,39 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         return
 
     click.echo(f"Running: {cmd_str}")
+    try:
+        run_argv = _resolve_command_argv(method.argv)
+    except FileNotFoundError:
+        raise click.ClickException(
+            f"`{method.argv[0]}` was not found on PATH. Install it or upgrade manually: {cmd_str}"
+        ) from None
     if _windows_pip_update_needs_handoff(method):
-        handoff_argv = _build_windows_handoff_argv(method.argv)
+        handoff_argv = _build_windows_handoff_argv(run_argv)
+        # Refresh Docker deployments in the handoff child only: doing it here
+        # would keep headroom.exe alive while pip tries to replace it.
+        deployments = _docker_deployments()
+        refresh = bool(deployments) and _docker_update_blocked_reason() is None
+        handoff_env = python_child_env(strict_pythonpath=True)
+        if refresh:
+            handoff_env["HEADROOM_HANDOFF_DOCKER_REFRESH"] = "1"
         try:
-            subprocess.Popen(handoff_argv)  # noqa: S603 - fixed allowlist plus helper argv
+            subprocess.Popen(handoff_argv, env=handoff_env)  # noqa: S603 - fixed allowlist plus helper argv
         except FileNotFoundError:
             raise click.ClickException(
                 f"`{handoff_argv[0]}` was not found on PATH. Upgrade manually: {cmd_str}"
             ) from None
         click.echo("Upgrade started in a child process so pip can replace headroom.exe.")
         click.echo("Wait for the pip output to finish, then rerun `headroom --version`.")
+        if refresh:
+            click.echo(
+                "Docker deployment(s) "
+                + ", ".join(f"'{m.profile}'" for m in deployments)
+                + " will be pulled and recreated after the upgrade succeeds."
+            )
         return
 
     try:
-        returncode = safe_update(method.argv)
+        returncode = safe_update(run_argv)
     except FileNotFoundError:
         raise click.ClickException(
             f"`{method.argv[0]}` was not found on PATH. Install it or upgrade manually: {cmd_str}"
@@ -557,6 +724,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         click.echo("The upgrade command finished, but the installed version could not be read.")
         click.echo("Run `headroom --version` to confirm it.")
         click.echo("Restart any running `headroom proxy` to pick up the new version.")
+        _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
         return
 
     from packaging.version import InvalidVersion, Version
@@ -575,6 +743,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     # ASCII-only output — emoji can raise UnicodeEncodeError on some Windows consoles.
     click.echo(f"Headroom upgraded to {installed}.")
     click.echo("Restart any running `headroom proxy` to pick up the new version.")
+    _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
 
 
 __all__ = [
