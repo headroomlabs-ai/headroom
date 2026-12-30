@@ -682,7 +682,7 @@ def test_lock_probe_uses_shared_lock_on_readonly_fd(
 
     target = sock_dir / "nfs.sock"
     lock_path = sock_dir / ".nfs.sock.lock"
-    lock_path.write_text("", encoding="utf-8")
+    lock_path.write_bytes(uds._UDS_LOCK_MAGIC)
     seen_ops: list[int] = []
     real_flock = fcntl.flock
 
@@ -702,6 +702,27 @@ def test_lock_probe_uses_shared_lock_on_readonly_fd(
         assert (fcntl.LOCK_SH | fcntl.LOCK_NB) in seen_ops
         assert (fcntl.LOCK_EX | fcntl.LOCK_NB) not in seen_ops
         assert fcntl.LOCK_EX not in seen_ops
+
+
+@requires_uds
+@pytest.mark.parametrize("contents", [b"operator notes\n", b""])
+def test_lock_path_preserves_preexisting_user_file(sock_dir: Path, contents: bytes) -> None:
+    """An unrecognized file at the sidecar lock path must survive untouched."""
+    from headroom.proxy.uds import validate_uds_path
+
+    target = sock_dir / "headroom.sock"
+    lock_path = sock_dir / ".headroom.sock.lock"
+    lock_path.write_bytes(contents)
+    os.chmod(lock_path, 0o644)
+
+    for fn in (validate_uds_path, prepare_uds_path, bind_uds_listener):
+        with pytest.raises(UdsError, match="not a Headroom lock file"):
+            fn(target)
+
+    assert lock_path.exists()
+    assert lock_path.read_bytes() == contents
+    assert stat.S_IMODE(lock_path.lstat().st_mode) == 0o644
+    assert not list(sock_dir.glob("*.tmp"))
 
 
 @requires_uds

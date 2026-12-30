@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import signal
 import socket
 import stat
@@ -256,15 +257,56 @@ _LIFECYCLE_LOCK_TIMEOUT_SECS = 0.25
 _LIFECYCLE_LOCK_POLL_SECS = 0.005
 
 
+_UDS_LOCK_MAGIC = b"headroom-uds-lock-v1\n"
+
+
 def _uds_lock_path(path: Path) -> Path:
     """Sidecar lock file coordinating stale removal, bind/listen and cleanup.
 
-    Unlinked while holding ``LOCK_EX`` on every release so vacant paths in
-    shared directories (and stateless runs) leave no residue; waiters re-verify
-    ``(st_dev, st_ino)`` after acquiring ``LOCK_EX`` and retry if unlinked.
-    As a regular file it never consumes ``sockaddr_un.sun_path`` space.
+    Newly created files are tagged with :data:`_UDS_LOCK_MAGIC` before being
+    published atomically via ``os.link`` while holding ``LOCK_EX``. Unlinked
+    while holding ``LOCK_EX`` on every release so vacant paths in shared
+    directories (and stateless runs) leave no residue; unrecognized pre-existing
+    files are refused untouched. Waiters re-verify ``(st_dev, st_ino)`` after
+    acquiring ``LOCK_EX`` and retry if unlinked. As a regular file it never
+    consumes ``sockaddr_un.sun_path`` space.
     """
     return path.parent / f".{path.name}.lock"
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_lock_magic(fd: int) -> None:
+    view = memoryview(_UDS_LOCK_MAGIC)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write writing UDS lock magic")
+        written += n
+
+
+def _has_lock_magic(fd: int) -> bool:
+    try:
+        data = os.pread(fd, len(_UDS_LOCK_MAGIC) + 1, 0)
+    except OSError:
+        return False
+    return data == _UDS_LOCK_MAGIC
+
+
+def _lock_file_error(path: Path, lock_path: Path, exc: OSError) -> UdsError | None:
+    if exc.errno == errno.ELOOP:
+        return UdsError(f"Refusing to use {path}: lock file {lock_path} is a symlink.")
+    if exc.errno in (errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+        return UdsError(f"Refusing to use {path}: lock file {lock_path} is not a regular file.")
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return UdsError(f"Refusing to use {path}: cannot access lock file {lock_path}.")
+    return None
 
 
 def _acquire_flock(fd: int, *, lock_op: int, blocking: bool, deadline: float | None) -> bool:
@@ -296,25 +338,89 @@ def _uds_lifecycle_lock(
         return
     lock_path = _uds_lock_path(path)
     deadline = None if blocking else time.monotonic() + timeout
-    # O_RDWR ensures LOCK_EX works on Linux NFS with server-side locking;
-    # O_NOFOLLOW refuses symlinks and O_NONBLOCK avoids hanging on a FIFO.
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    # O_RDWR ensures LOCK_EX works on Linux NFS with server-side locking; O_NOFOLLOW refuses symlinks and O_NONBLOCK avoids hanging on a FIFO.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | nonblock
+    open_flags = os.O_RDWR | nofollow | nonblock
+    unrecognized_msg = (
+        f"Refusing to use {path}: lock file {lock_path} already exists "
+        "and is not a Headroom lock file."
+    )
+    busy_msg = (
+        f"Another process is already listening on {path}. Stop it, or "
+        "choose a different --uds path."
+    )
     while True:
+        # Publish new lockfiles atomically with mode 0600, magic bytes, and LOCK_EX already held so no peer ever sees an untagged file and no unrecognized pre-existing file is ever modified or deleted.
+        tmp_path = (
+            lock_path.parent
+            / f".{path.name}.lock.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        )
         try:
-            fd = os.open(lock_path, flags, OWNER_ONLY_MODE)
+            fd = os.open(tmp_path, create_flags, OWNER_ONLY_MODE)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise UdsError(
-                    f"Refusing to use {path}: lock file {lock_path} is a symlink."
-                ) from exc
-            if exc.errno in (errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
-                raise UdsError(
-                    f"Refusing to use {path}: lock file {lock_path} is not a regular file."
-                ) from exc
-            if exc.errno in (errno.EACCES, errno.EPERM):
-                raise UdsError(
-                    f"Refusing to use {path}: cannot access lock file {lock_path}."
-                ) from exc
+            err = _lock_file_error(path, lock_path, exc)
+            if err is not None:
+                raise err from exc
+            raise
+        link_result = "ok"
+        try:
+            restrict_fd_to_owner(fd)
+            _write_lock_magic(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            st_fd = os.fstat(fd)
+            try:
+                os.link(tmp_path, lock_path)
+            except FileExistsError:
+                link_result = "exists"
+            except OSError as exc:
+                if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                    link_result = "unsupported"
+                else:
+                    raise
+            finally:
+                _unlink_quiet(tmp_path)
+            if link_result == "ok":
+                break
+        except BaseException:
+            os.close(fd)
+            _unlink_quiet(tmp_path)
+            raise
+        os.close(fd)
+
+        if link_result == "unsupported":
+            try:
+                fd = os.open(lock_path, create_flags, OWNER_ONLY_MODE)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                err = _lock_file_error(path, lock_path, exc)
+                if err is not None:
+                    raise err from exc
+                raise
+            else:
+                try:
+                    restrict_fd_to_owner(fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    _write_lock_magic(fd)
+                    st_fd = os.fstat(fd)
+                    break
+                except BaseException:
+                    os.close(fd)
+                    _unlink_quiet(lock_path)
+                    raise
+
+        try:
+            fd = os.open(lock_path, open_flags)
+        except FileNotFoundError:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise UdsError(busy_msg) from None
+            continue
+        except OSError as exc:
+            err = _lock_file_error(path, lock_path, exc)
+            if err is not None:
+                raise err from exc
             raise
         try:
             st_fd = os.fstat(fd)
@@ -326,31 +432,27 @@ def _uds_lifecycle_lock(
                 raise UdsError(
                     f"Refusing to use {path}: lock file {lock_path} is owned by uid {st_fd.st_uid}."
                 )
-            restrict_fd_to_owner(fd)
+            # Refuse unrecognized files before touching permissions or locking.
+            if not _has_lock_magic(fd):
+                raise UdsError(unrecognized_msg)
             if not _acquire_flock(fd, lock_op=fcntl.LOCK_EX, blocking=blocking, deadline=deadline):
-                raise UdsError(
-                    f"Another process is already listening on {path}. Stop it, or "
-                    "choose a different --uds path."
-                )
+                raise UdsError(busy_msg)
             # Re-verify via os.lstat (not Path.lstat, which tests patch for sockets) that lock_path still names this exact inode after acquiring LOCK_EX.
             try:
                 st_path = os.lstat(lock_path)
             except FileNotFoundError:
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise UdsError(
-                        f"Another process is already listening on {path}. Stop it, or "
-                        "choose a different --uds path."
-                    ) from None
+                    raise UdsError(busy_msg) from None
                 os.close(fd)
                 continue
             if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise UdsError(
-                        f"Another process is already listening on {path}. Stop it, or "
-                        "choose a different --uds path."
-                    ) from None
+                    raise UdsError(busy_msg) from None
                 os.close(fd)
                 continue
+            if not _has_lock_magic(fd):
+                raise UdsError(unrecognized_msg)
+            restrict_fd_to_owner(fd)
             break
         except BaseException:
             os.close(fd)
@@ -383,18 +485,9 @@ def _lock_is_held(path: Path, *, timeout: float = _LIFECYCLE_LOCK_TIMEOUT_SECS) 
         except FileNotFoundError:
             return False
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise UdsError(
-                    f"Refusing to use {path}: lock file {lock_path} is a symlink."
-                ) from exc
-            if exc.errno in (errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
-                raise UdsError(
-                    f"Refusing to use {path}: lock file {lock_path} is not a regular file."
-                ) from exc
-            if exc.errno in (errno.EACCES, errno.EPERM):
-                raise UdsError(
-                    f"Refusing to use {path}: cannot access lock file {lock_path}."
-                ) from exc
+            err = _lock_file_error(path, lock_path, exc)
+            if err is not None:
+                raise err from exc
             return False
         try:
             st_fd = os.fstat(fd)
@@ -405,6 +498,11 @@ def _lock_is_held(path: Path, *, timeout: float = _LIFECYCLE_LOCK_TIMEOUT_SECS) 
             if st_fd.st_uid != os.geteuid():
                 raise UdsError(
                     f"Refusing to use {path}: lock file {lock_path} is owned by uid {st_fd.st_uid}."
+                )
+            if not _has_lock_magic(fd):
+                raise UdsError(
+                    f"Refusing to use {path}: lock file {lock_path} already exists "
+                    "and is not a Headroom lock file."
                 )
             # LOCK_SH works on O_RDONLY descriptors on Linux NFS with server-side locking and still conflicts with the exclusive lifecycle lock.
             if not _acquire_flock(fd, lock_op=fcntl.LOCK_SH, blocking=False, deadline=deadline):
