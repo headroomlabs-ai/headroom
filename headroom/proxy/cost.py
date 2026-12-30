@@ -20,6 +20,7 @@ from headroom.cache_economics import CACHE_ECONOMICS as _CACHE_ECONOMICS
 from headroom.cache_economics import cache_read_multiplier
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.price_table_generation import complete_prices
 from headroom.proxy.budget_basis_policy import (
     BUDGET_BASIS_BLOCK,
     BUDGET_BASIS_IGNORE,
@@ -1056,6 +1057,7 @@ class CostTracker:
         self._folded_cache_aware_savings_usd = 0.0
         self._savings_outran_spend = False
 
+    @complete_prices()
     def estimate_cost(
         self,
         model: str,
@@ -1087,13 +1089,14 @@ class CostTracker:
             return None
 
         try:
-            from headroom.pricing.litellm_pricing import resolve_litellm_model
+            from headroom.pricing.litellm_pricing import call_litellm, resolve_litellm_model
 
             resolved_model = resolve_litellm_model(model)
 
             # litellm.cost_per_token handles all token types natively:
             # prompt_tokens at input rate, cache_read at ~10%, cache_creation at ~125%
-            input_cost, output_cost = litellm.cost_per_token(
+            input_cost, output_cost = call_litellm(
+                litellm.cost_per_token,
                 model=resolved_model,
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
@@ -1127,6 +1130,7 @@ class CostTracker:
         while self._costs and self._costs[0].timestamp < cutoff:
             self._costs.popleft()
 
+    @complete_prices()
     def record_tokens(
         self,
         model: str,
@@ -1537,6 +1541,7 @@ class CostTracker:
             )
         return detail
 
+    @complete_prices()
     def _get_list_price(self, model: str) -> float | None:
         """Get list input price per 1M tokens for a model."""
         litellm = _get_litellm_module()
@@ -1553,6 +1558,7 @@ class CostTracker:
             _warn_pricing_once("list_price", "Failed to get list price", model, e)
             return None
 
+    @complete_prices()
     def _get_output_price(self, model: str, *, long_context: bool = False) -> float | None:
         """Get the per-token completion price for a model, or None if unpriced.
 
@@ -1670,6 +1676,7 @@ class CostTracker:
                     rd * rp[0] + r5 * rp[1] + r1 * rp[2] + rl * rp[3]
                 )
 
+    @complete_prices()
     def _get_cache_prices(
         self, model: str, *, long_context: bool = False, for_billing: bool = True
     ) -> tuple[float, float, float, float] | None:
