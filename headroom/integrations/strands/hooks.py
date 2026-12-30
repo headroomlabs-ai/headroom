@@ -28,8 +28,11 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from strands.types.tools import ToolResultContent
 
 # Strands imports - these are optional dependencies
 try:
@@ -239,71 +242,31 @@ class HeadroomHookProvider(HookProvider):  # type: ignore[misc]
         # ~4 characters per token is a reasonable estimate
         return len(text) // 4
 
-    def _extract_text_content(self, result: ToolResult) -> str:
-        """Extract text content from a ToolResult.
-
-        Handles both text and JSON content types in the result.
-
-        Args:
-            result: The ToolResult to extract content from.
-
-        Returns:
-            String representation of the content.
-        """
-        content = result.get("content", [])
-        if not content:
-            return ""
-
-        text_parts = []
-        for item in content:
+    def _extract_text_blocks(self, result: ToolResult) -> list[tuple[int, str]]:
+        """Extract text and serialized JSON with their original block positions."""
+        text_blocks = []
+        for index, item in enumerate(result.get("content", [])):
             if isinstance(item, dict):
                 if "text" in item:
-                    text_parts.append(str(item["text"]))
+                    text_blocks.append((index, str(item["text"])))
                 elif "json" in item:
                     try:
-                        text_parts.append(json.dumps(item["json"], indent=None))
+                        text = json.dumps(item["json"], indent=None)
                     except (TypeError, ValueError):
-                        text_parts.append(str(item["json"]))
+                        text = str(item["json"])
+                    text_blocks.append((index, text))
             elif isinstance(item, str):
-                text_parts.append(item)
+                text_blocks.append((index, item))
+        return text_blocks
 
-        return "\n".join(text_parts)
-
-    def _update_result_content(self, result: ToolResult, compressed_text: str) -> None:
-        """Update the result content with compressed text.
-
-        Modifies the result in place, preserving the original content structure
-        (text vs json) where possible.
-
-        Args:
-            result: The ToolResult to update (modified in place).
-            compressed_text: The compressed content to set.
-        """
-        content = result.get("content", [])
-
-        if not content:
-            # No existing content, create text content
-            result["content"] = [{"text": compressed_text}]
-            return
-
-        # Try to preserve original structure
-        first_item = content[0] if content else None
-
-        if isinstance(first_item, dict):
-            if "json" in first_item:
-                # Try to parse compressed text back to JSON
-                try:
-                    parsed = json.loads(compressed_text)
-                    result["content"] = [{"json": parsed}]
-                except (json.JSONDecodeError, ValueError):
-                    # Fall back to text if not valid JSON
-                    result["content"] = [{"text": compressed_text}]
-            else:
-                # Text content
-                result["content"] = [{"text": compressed_text}]
-        else:
-            # Unknown structure, use text
-            result["content"] = [{"text": compressed_text}]
+    def _format_compressed_block(self, original: object, compressed_text: str) -> ToolResultContent:
+        """Keep a JSON block when compression produces valid JSON."""
+        if isinstance(original, dict) and "json" in original:
+            try:
+                return {"json": json.loads(compressed_text)}
+            except ValueError:
+                pass
+        return {"text": compressed_text}
 
     def _compress_tool_result(self, event: AfterToolCallEvent) -> None:
         """Compress tool result content if it exceeds the token threshold.
@@ -340,9 +303,13 @@ class HeadroomHookProvider(HookProvider):  # type: ignore[misc]
             )
             return
 
-        # Extract content and estimate tokens
-        original_text = self._extract_text_content(result)
-        tokens_before = self._estimate_tokens(original_text)
+        content = result["content"]
+        text_blocks = self._extract_text_blocks(result)
+        has_other_blocks = len(text_blocks) != len(content)
+        # Keep the combined compression path when all blocks are text or JSON.
+        if not has_other_blocks:
+            text_blocks = [(0, "\n".join(text for _, text in text_blocks))]
+        tokens_before = sum(self._estimate_tokens(text) for _, text in text_blocks)
 
         # Check minimum token threshold
         if tokens_before < self.min_tokens_to_compress:
@@ -363,11 +330,20 @@ class HeadroomHookProvider(HookProvider):  # type: ignore[misc]
             )
             return
 
-        # Apply compression
+        updated_content = content.copy()
+        tokens_after = tokens_before
         try:
-            crush_result = self.crusher.crush(content=original_text, query="")
-            compressed_text = crush_result.compressed
-            was_modified = crush_result.was_modified
+            for index, text in text_blocks:
+                block_tokens = self._estimate_tokens(text)
+                if block_tokens < self.min_tokens_to_compress:
+                    continue
+                crush_result = self.crusher.crush(content=text, query="")
+                compressed_tokens = self._estimate_tokens(crush_result.compressed)
+                if crush_result.was_modified and compressed_tokens < block_tokens:
+                    updated_content[index] = self._format_compressed_block(
+                        content[index], crush_result.compressed
+                    )
+                    tokens_after -= block_tokens - compressed_tokens
         except Exception as e:
             # Compression failed, keep original
             logger.warning(
@@ -387,11 +363,8 @@ class HeadroomHookProvider(HookProvider):  # type: ignore[misc]
             )
             return
 
-        tokens_after = self._estimate_tokens(compressed_text)
-
-        # Only update if compression actually reduced tokens
-        if was_modified and tokens_after < tokens_before:
-            self._update_result_content(result, compressed_text)
+        if tokens_after < tokens_before:
+            result["content"] = updated_content if has_other_blocks else updated_content[:1]
             tokens_saved = tokens_before - tokens_after
 
             self._record_metrics(
