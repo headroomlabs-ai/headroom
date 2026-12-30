@@ -2680,21 +2680,24 @@ def test_a_relay_is_told_to_retry_when_its_own_correction_is_unreachable(
     assert [ledger.output for ledger in ledgers] == [0, 7, 0]
 
 
-@pytest.mark.parametrize("recovery", ["finished", "running"])
+@pytest.mark.parametrize("recovery", ["finished", "running", "evicted"])
 def test_a_failed_call_clears_an_estimate_recovered_from_a_shutdown(
     three_ledgers, monkeypatch, recovery
 ):
     """B books the estimate A left, then a relay reports that the call failed:
     nothing was billed, so B's budget ends empty. A relay that comes while B is
-    still booking the estimate waits for it."""
+    still booking the estimate waits for it. An estimate the capped cost history
+    dropped is still in the budget, so it is cleared too."""
     from headroom.proxy import gateway_turn
 
     (a, b, c), ledgers = three_ledgers
     turn_id = _shut_down_mid_expiry(a, monkeypatch, FakeClock(monkeypatch, [a, b, c]))
     failed = {"turn_id": turn_id, "status": 429}
     proxy = b.app.state.proxy
-    if recovery == "finished":
+    if recovery != "running":
         b.portal.call(gateway_turn.book_left_over, proxy)
+        if recovery == "evicted":
+            proxy.cost_tracker._costs.clear()
     else:
         go, suspended = _block_row(monkeypatch, proxy, 1, "before")
         sweep = b.portal.start_task_soon(gateway_turn.book_left_over, proxy)
