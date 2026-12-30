@@ -16,6 +16,7 @@ from typing import Protocol
 from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from .content_router import (
+    CCR_MARKER_HASH,
     CompressionStrategy,
     ContentRouter,
     RouterCompressionResult,
@@ -117,14 +118,13 @@ class RoutedCompressionUnit:
 # literal phrase. File hints are concrete: FileRetrieval emits
 # "Read full output: /<abs path>" and GatewayRetrieval emits
 # "Read full output: GET https?://<gateway>/v1/ccr/<handle> ...". The hash
-# accepts short legacy keys too (min 3 hex; production hashes are 12-24). The
-# suffix/path parts are bounded or fixed-prefix matches so matching stays
-# linear on attacker-controlled lines.
-_CCR_HASH = r"[0-9a-fA-F]{3,64}(?![0-9a-fA-F])"
+# shape is shared with the router's already-compressed check. The suffix/path
+# parts are bounded or fixed-prefix matches so matching stays linear on
+# attacker-controlled lines.
 _CCR_MARKER_RE = re.compile(
     rf"(?m)^.*(?:"
-    rf"Retrieve (?:more|original): hash={_CCR_HASH}"
-    rf"|<<ccr:{_CCR_HASH}[^<>\n]{{0,64}}>>"
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
     rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
     rf").*$"
 )

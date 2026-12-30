@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from headroom.transforms.compression_units import (
     CompressionUnit,
     RoutedCompressionUnit,
@@ -11,6 +13,7 @@ from headroom.transforms.compression_units import (
 from headroom.transforms.content_router import (
     CompressionStrategy,
     RouterCompressionResult,
+    _is_already_compressed,
 )
 
 
@@ -351,7 +354,10 @@ def test_literal_marker_phrases_without_hash_do_not_take_marker_path() -> None:
         "Read full output: x",
         "Retrieve more: hash=",
         "Retrieve original: hash=",
+        "Retrieve more: hash=badvalue",
+        "Retrieve original: hash=dead-letter",
         "<<ccr:...>>",
+        "<<ccr:badvalue>>",
     ):
         text = f"alpha beta gamma delta epsilon\n{phrase}"
         result = compress_unit_with_router(
@@ -369,6 +375,40 @@ def test_literal_marker_phrases_without_hash_do_not_take_marker_path() -> None:
 
         assert result.strategy != "ccr_marker_preserving", phrase
         assert result.compressed == "short"
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "[100 items compressed to 10. Retrieve more: hash={h}]",
+        "# [90 tokens compressed. Retrieve more: hash={h}. Expires in 5m.]",
+        "Retrieve original: hash={h}",
+        "Retrieve more: hash={h} lines 10-20",
+        "Retrieve more: hash={h}:10-20",
+        "<<ccr:{h}>>",
+        "<<ccr:{h},base64,2.0KB>>",
+        "<<ccr:{h} 12_rows_offloaded>>",
+    ],
+)
+@pytest.mark.parametrize("hash_length", [12, 24, 64])
+def test_real_marker_forms_are_protected(marker: str, hash_length: int) -> None:
+    line = marker.format(h=("abcdef0123456789" * 4)[:hash_length])
+    result = compress_unit_with_router(
+        CompressionUnit(
+            text=f"alpha beta gamma delta epsilon\n{line}",
+            provider="openai",
+            endpoint="responses",
+            role="tool",
+            item_type="function_call_output",
+            min_bytes=1,
+        ),
+        router=Router("short"),
+        tokenizer=TokenCounter(),
+    )
+
+    assert result.strategy == "ccr_marker_preserving"
+    assert result.compressed == f"short\n{line}"
+    assert _is_already_compressed(line)
 
 
 def test_long_whitespace_run_with_literal_marker_phrase_stays_linear() -> None:

@@ -1911,7 +1911,10 @@ def test_pinning_skips_already_compressed(monkeypatch: pytest.MonkeyPatch) -> No
         "Read full output: x " + "x" * 1000,
         "Retrieve more: hash= " + "x" * 1000,
         "Retrieve original: hash=nothex " + "x" * 1000,
+        "Retrieve more: hash=badvalue " + "x" * 1000,
+        "Retrieve original: hash=dead-letter " + "x" * 1000,
         "<<ccr:...>> " + "x" * 1000,
+        "<<ccr:badvalue>> " + "x" * 1000,
     ],
 )
 def test_pinning_ignores_literal_marker_phrases_without_shape(

@@ -158,11 +158,13 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
 # (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
 # arbitrary text mentioning `Read full output: x` is still compressed. Hashes
-# accept short legacy keys (min 3 hex; production hashes are 12-24).
+# accept short legacy keys (min 3 hex; production hashes are 12-24) and must end
+# at a token boundary, so the hex prefix of `hash=badvalue` is not a hash.
+CCR_MARKER_HASH = r"[0-9a-fA-F]{3,64}(?![\w-])"
 _ALREADY_COMPRESSED_MARKER_RE = re.compile(
     r"(?:"
-    r"Retrieve (?:more|original): hash=[0-9a-fA-F]{3,64}(?![0-9a-fA-F])"
-    r"|<<ccr:[0-9a-fA-F]{3,64}(?![0-9a-fA-F])[^<>\n]{0,64}>>"
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
     rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
     r")"
 )
