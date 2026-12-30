@@ -5841,6 +5841,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             schema["supervised"] = False
         return JSONResponse(status_code=200, content=schema)
 
+    def _supervised_settings_rejection(values: dict[str, Any]) -> JSONResponse | None:
+        """Reject persisting listener settings unsupported on supervised installs."""
+        try:
+            from headroom.install import runtime as install_runtime
+
+            _manifest, mode = install_runtime.detect_current_deployment()
+        # Fail open like settings_schema.
+        except Exception:  # noqa: BLE001
+            mode = "foreground"
+        if mode == "foreground":
+            return None
+        errs = settings_store.supervised_unsupported_errors(values)
+        if not errs:
+            return None
+        return JSONResponse(
+            status_code=422,
+            content={"error": "invalid settings value(s)", "field_errors": errs},
+        )
+
     @app.get("/settings", dependencies=[Depends(_require_loopback_or_trusted_dashboard_client)])
     async def settings_get(_request: Request):
         """Return stored (file) values only; secret fields masked."""
@@ -5870,6 +5889,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 content={"error": "expected a JSON object with a `values` object"},
             )
         values = body["values"]
+        rejected = _supervised_settings_rejection(values)
+        if rejected is not None:
+            return rejected
         before = settings_store.load()
         try:
             settings_store.save(values)
@@ -5924,6 +5946,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         # `values` is optional — the UI may have already saved via POST /settings.
         # When present, persist it under the same validation contract.
         if isinstance(body, dict) and isinstance(body.get("values"), dict):
+            rejected = _supervised_settings_rejection(body["values"])
+            if rejected is not None:
+                return rejected
             try:
                 settings_store.save(body["values"])
             except settings_store.SettingsValidationError as exc:

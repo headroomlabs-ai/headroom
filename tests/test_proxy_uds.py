@@ -751,12 +751,66 @@ def test_uds_with_an_explicit_tcp_address_is_a_usage_error(
 
 
 def test_headroom_uds_is_not_claimed_by_the_install_manifest() -> None:
-    """No install manifest sets HEADROOM_UDS, so marking it manifest-managed misdescribed it."""
+    """No install manifest sets HEADROOM_UDS, and supervised installs reject persisting it."""
     from headroom.settings_store import SETTINGS
 
     (field,) = [f for f in SETTINGS if f.env == "HEADROOM_UDS"]
     assert not field.manifest_managed
+    assert field.supervised_unsupported is True
     assert "manifest" not in field.help
+    assert "supervised" in field.help
+
+
+@requires_core
+@pytest.mark.parametrize("mode", ["service", "docker"])
+def test_supervised_install_rejects_persisting_uds_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Supervised TCP deployments must reject non-empty uds writes so restarts stay healthy."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom import settings_store
+    from headroom.install import runtime as install_runtime
+    from headroom.proxy.models import ProxyConfig
+    from headroom.proxy.server import create_app
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.delenv("HEADROOM_SETTINGS_PATH", raising=False)
+    monkeypatch.setattr(install_runtime, "detect_current_deployment", lambda: (object(), mode))
+    app = create_app(ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False))
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+
+    schema = client.get("/settings/schema")
+    assert schema.status_code == 200
+    (uds_field,) = [f for f in schema.json()["fields"] if f["key"] == "uds"]
+    assert uds_field["supervised_unsupported"] is True
+
+    for endpoint, payload in [
+        ("/settings", {"values": {"uds": "/tmp/hr.sock"}}),
+        ("/settings", {"values": {"HEADROOM_UDS": "/tmp/hr.sock"}}),
+        ("/settings/apply", {"values": {"uds": "/tmp/hr.sock"}}),
+    ]:
+        resp = client.post(endpoint, json=payload)
+        assert resp.status_code == 422, (endpoint, payload, resp.text)
+        assert "uds" in resp.json()["field_errors"]
+    assert settings_store.load() == {}
+
+    cleared = client.post("/settings", json={"values": {"uds": None}})
+    assert cleared.status_code == 200, cleared.text
+
+    monkeypatch.setattr(install_runtime, "detect_current_deployment", lambda: (None, "foreground"))
+    fg = client.post("/settings", json={"values": {"uds": "/tmp/hr.sock"}})
+    assert fg.status_code == 200, fg.text
+    assert settings_store.load() == {"uds": "/tmp/hr.sock"}
+
+
+def test_settings_template_locks_supervised_unsupported_fields() -> None:
+    html = (
+        Path(__file__).resolve().parents[1] / "headroom/dashboard/templates/settings.html"
+    ).read_text(encoding="utf-8")
+    assert "field.supervised_unsupported" in html
+    assert "Unsupported on supervised docker/service installs" in html
 
 
 # --------------------------------------------------------------------------
