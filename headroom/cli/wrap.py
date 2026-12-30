@@ -8525,6 +8525,16 @@ def claude(
 # ======================================================================
 
 
+def _other_profile_manifest_on_port(port: int) -> bool:
+    """True when a persistent manifest for a non-user profile occupies *port*."""
+    from headroom.cli.init import _GLOBAL_PROFILE
+
+    manifest = _find_persistent_manifest(port)
+    if manifest is None:
+        return False
+    return str(getattr(manifest, "profile", "") or "") not in {_GLOBAL_PROFILE, "default"}
+
+
 def _claude_user_route_points_to_port(port: int) -> bool:
     """True when user settings still hold a bare loopback route to *port*."""
     from headroom.cli.init import _claude_proxy_url
@@ -8595,8 +8605,13 @@ def unwrap_claude(
     # The explicit --port names the proxy to stop; settings cleanup always
     # derives its route from Claude's saved init URL.
     explicit_port = ctx.get_parameter_source("port") is not ParameterSource.DEFAULT
-    if not explicit_port:
-        port = _recorded_claude_init_port() or _pending_claude_route_port() or port
+    recorded_init_port = None if explicit_port else _recorded_claude_init_port()
+    if not explicit_port and recorded_init_port is not None:
+        port = recorded_init_port
+    deferred_port = (
+        None if (explicit_port or recorded_init_port is not None) else _pending_claude_route_port()
+    )
+    stop_port = deferred_port or port
     click.echo()
     click.echo("  ╔═══════════════════════════════════════════════╗")
     click.echo("  ║          HEADROOM UNWRAP: CLAUDE              ║")
@@ -8693,14 +8708,22 @@ def unwrap_claude(
     if no_stop_proxy:
         click.echo("  Kept proxy stop disabled (--no-stop-proxy).")
         clean_unwrap = False
-    elif _claude_user_route_points_to_port(port):
+    elif _claude_user_route_points_to_port(stop_port):
         click.echo(
-            f"  Kept local proxy on port {port} running: user settings still route to "
+            f"  Kept local proxy on port {stop_port} running: user settings still route to "
             "it (pending route confirmation)."
         )
         clean_unwrap = False
+    elif deferred_port is not None and _other_profile_manifest_on_port(stop_port):
+        click.echo(
+            f"  Kept local proxy on port {stop_port} running: a deployment for another "
+            "profile is listening on it."
+        )
+        clean_unwrap = False
     else:
-        clean_unwrap = _echo_claude_unwrap_route_cleanup(_unwrap_claude_route_cleanup(port), port)
+        clean_unwrap = _echo_claude_unwrap_route_cleanup(
+            _unwrap_claude_route_cleanup(stop_port), stop_port
+        )
     if reset_tool_search:
         _reset_unrecorded_claude_tool_search()
     if clean_unwrap:

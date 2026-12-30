@@ -1885,3 +1885,99 @@ def test_unwrap_claude_explicit_port_overrides_pending_route_port(
     assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == (
         "http://127.0.0.1:9200"
     )
+
+
+def test_unwrap_claude_pending_route_confirmation_keeps_other_profiles_proxy(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    from types import SimpleNamespace
+
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9200"}},
+    )
+    live_init_cli._record_claude_routing(
+        live_init_cli._GLOBAL_PROFILE,
+        settings,
+        f"{live_init_cli._LEGACY_ROUTING_PENDING}http://127.0.0.1:9200",
+    )
+    other_manifest = SimpleNamespace(
+        profile="init-other-123",
+        port=9200,
+        targets=["claude"],
+        supervisor_kind="none",
+        mutations=[],
+    )
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: other_manifest)
+    stopped_calls: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_unwrap_claude_route_cleanup",
+        lambda port: (
+            stopped_calls.append(port) or {"kind": "local", "status": "stopped", "env_keys": []}
+        ),
+    )
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(live_init_cli, "_legacy_routing_removal_confirmed", lambda u, path: True)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert "ANTHROPIC_BASE_URL" not in json.loads(settings.read_text(encoding="utf-8")).get(
+        "env", {}
+    )
+    assert stopped_calls == []
+
+
+def test_unwrap_claude_pending_user_route_does_not_change_project_cleanup_port(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    user_dir = tmp_path / "user_claude"
+    user_dir.mkdir()
+    user_settings = user_dir / "settings.json"
+    user_url = "http://127.0.0.1:9200"
+    user_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": user_url}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_dir))
+    live_init_cli._record_claude_routing(
+        live_init_cli._GLOBAL_PROFILE,
+        user_settings,
+        f"{live_init_cli._LEGACY_ROUTING_PENDING}{user_url}",
+    )
+    monkeypatch.setattr(live_init_cli, "_legacy_routing_removal_confirmed", lambda u, path: False)
+
+    project = tmp_path / "project"
+    project_claude = project / ".claude"
+    project_claude.mkdir(parents=True)
+    local_settings = project_claude / "settings.local.json"
+    local_url = "http://127.0.0.1:8787"
+    local_settings.write_text(json.dumps(_init_route_settings_payload(local_url)), encoding="utf-8")
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+    monkeypatch.setattr(live_init_cli, "_load_manifest_quietly", lambda profile: None)
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [])
+    project_ports: list[int] = []
+    orig_managed_route = wrap_cli._claude_project_managed_route
+    monkeypatch.setattr(
+        wrap_cli,
+        "_claude_project_managed_route",
+        lambda path, port: (project_ports.append(port), orig_managed_route(path, port))[1],
+    )
+
+    from contextlib import chdir
+
+    with chdir(project):
+        result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        json.loads(user_settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"]
+        == user_url
+    )
+    assert project_ports and set(project_ports) == {8787}
