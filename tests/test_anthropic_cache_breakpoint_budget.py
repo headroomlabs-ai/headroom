@@ -189,7 +189,8 @@ def test_replay_mode_merged_checkpoint_is_kept_over_a_generated_one(
         {"type": "text", "text": f"System section {i}. " * 80, "cache_control": dict(one_hour)}
         for i in range(3)
     ]
-    build = "\n".join(f"\x1b[32mline {i}: build step ok\x1b[0m" for i in range(400))
+    rulers = "\n".join(f"{'=' * 27} step {i} {'=' * 28}" for i in range(400))
+    build = f"{rulers}\n=== 400 passed in 0.12s ==="  # Kompress-lite shortens the rulers
     body = {
         "model": MODEL,
         "max_tokens": 64,
