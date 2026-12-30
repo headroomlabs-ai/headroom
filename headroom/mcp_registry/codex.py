@@ -430,14 +430,26 @@ def _without_outside_options(spec: ServerSpec, content: str) -> ServerSpec:
     start, end = _marker_start(spec.name), _marker_end(spec.name)
     if start in content and end in content:
         i, j = content.index(start), content.index(end) + len(end)
-        content = content[:i] + content[j:]
+        # Bare assignments after the end marker belong to the table that closed
+        # the block; keep a header there so they parse as part of it.
+        root = ["mcp_servers", spec.name]
+        header = (
+            f"[mcp_servers.{spec.name}]\n"
+            if _trailing_assignment_table(content, spec.name) == root
+            else ""
+        )
+        content = content[:i] + header + content[j:]
     try:
         outside = loads_codex_config(content).get("mcp_servers", {}).get(spec.name, {})
     except tomllib.TOMLDecodeError:
         return spec
     if not isinstance(outside, dict):
         return spec
-    return replace(spec, extra=_subtract_options(spec.extra, outside))
+    # ``enabled`` is a field of the spec, not part of ``extra``, so an
+    # ``enabled = ...`` the user wrote after the end marker would be rendered a
+    # second time inside the block. Leave it where the user put it.
+    enabled = True if "enabled" in outside else spec.enabled
+    return replace(spec, enabled=enabled, extra=_subtract_options(spec.extra, outside))
 
 
 def _subtract_options(extra: dict[str, Any], outside: dict[str, Any]) -> dict[str, Any]:

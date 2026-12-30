@@ -935,3 +935,28 @@ def test_enola_refresh_over_crlf_config_writes_lf_and_keeps_user_tables(
     assert data["mcp_servers"]["other"]["command"] == "other"
     assert data["mcp_servers"]["enola"]["command"] == "/bin/enola"
     assert writes
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+def test_refresh_does_not_redeclare_enabled_set_after_the_end_marker(tmp_path, kind):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    old = ServerSpec(name="headroom", command="/old/python", args=_RESOLVED_ARGS)
+    assert registrar.register_server(old).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace(end, end + "\nenabled = false", 1), encoding="utf-8", newline="\n"
+    )
+    assert registrar.get_server("headroom").enabled is False
+
+    new = ServerSpec(name="headroom", command="/new/python", args=_RESOLVED_ARGS)
+    result = registrar.register_server(registrar.prepare_refresh(new), force=True)
+
+    assert result.ok, result.detail
+    data = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]
+    assert data["command"] == "/new/python"
+    assert data["enabled"] is False
+    assert config.read_text(encoding="utf-8").count("enabled") == 1
