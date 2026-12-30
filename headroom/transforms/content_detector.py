@@ -254,7 +254,7 @@ def detect_content_type(content: str) -> DetectionResult:
 
     # 9. Check for source code
     code_result = _try_detect_code(content)
-    if code_result and code_result.confidence >= 0.5:
+    if code_result and code_result.confidence >= _CODE_MIN_CONFIDENCE:
         return code_result
 
     # 10. Space-aligned command output is last, only claims what would
@@ -1018,6 +1018,10 @@ def _try_detect_structured_config(content: str) -> DetectionResult | None:
         min(0.9, 0.55 + share * 0.35),
         {"flavor": "yaml", "keys": yaml_keys, "list_items": yaml_lists},
     )
+
+
+# Confidence at which the regex chain accepts a ``_try_detect_code`` verdict.
+_CODE_MIN_CONFIDENCE = 0.5
 
 
 def _try_detect_code(content: str) -> DetectionResult | None:

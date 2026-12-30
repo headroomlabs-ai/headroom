@@ -107,6 +107,28 @@ def classify_auth_signals(signals: AuthSignals) -> AuthMode:
     return AuthMode.PAYG
 
 
+def credential_kind(signals: AuthSignals) -> str:
+    """Which kind of credential a request carries: ``oauth``, ``api_key``, ``other`` or ``none``.
+
+    Unlike :func:`classify_auth_signals` this ignores the User-Agent, so a
+    Claude Code request on an API key reads ``api_key`` and one on a Claude
+    login reads ``oauth``. Only the credential's public prefix or shape is
+    looked at; nothing of its value is returned.
+    """
+    scheme, sep, credentials = signals.authorization.partition(" ")
+    if sep and scheme.lower() == "bearer":
+        token = credentials.lstrip(" ")
+        if token.startswith("sk-ant-oat"):
+            return "oauth"
+        if token.startswith("sk-"):
+            return "api_key"
+        if len(token.split(".")) >= 3:
+            return "oauth"
+    if signals.x_api_key or signals.x_goog_api_key:
+        return "api_key"
+    return "other" if signals.authorization else "none"
+
+
 def classify_client_signals(signals: AuthSignals, *, default: str | None = None) -> str | None:
     """Identify the client harness from normalized client signals."""
     explicit = signals.x_client.strip().lower()

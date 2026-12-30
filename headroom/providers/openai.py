@@ -14,7 +14,11 @@ from functools import lru_cache
 from typing import Any, cast
 
 from headroom.log_safety import describe_exception, safe_id
-from headroom.model_limits import configured_encoding, load_openai_encodings
+from headroom.model_limits import (
+    configured_encoding,
+    configured_tokenizer_file,
+    load_tokenizer_settings,
+)
 from headroom.model_limits import load_openai_model_config as _load_custom_model_config
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.pricing.litellm_pricing import estimate_cost_from_tokens
@@ -425,7 +429,10 @@ class OpenAIProvider(Provider):
         # Encodings come from the encodings-only loader the tokenizer registry
         # reads, so a malformed pricing or context-limit section cannot drop
         # the mapping here while the registry keeps it (two rulers).
-        self._encodings.update(load_openai_encodings())
+        # Models with an operator-configured tokenizer file are counted by the
+        # tokenizer registry, which owns that mapping. One read for both.
+        encodings, self._tokenizer_files = load_tokenizer_settings()
+        self._encodings.update(encodings)
 
         # Handle pricing (can be tuple or list from JSON). Tracked separately as
         # well: an explicitly configured price is a user decision and must beat
@@ -478,7 +485,10 @@ class OpenAIProvider(Provider):
         timeout; the cached fallback prevents subsequent requests from blocking.
         """
         if model not in self._token_counters:
-            if _lookup_encoding_name(model, self._encodings) is None:
+            if (
+                configured_tokenizer_file(model, self._tokenizer_files) is not None
+                or _lookup_encoding_name(model, self._encodings) is None
+            ):
                 from headroom.tokenizers import get_tokenizer
 
                 self._token_counters[model] = cast(Any, get_tokenizer(model))
@@ -529,7 +539,9 @@ class OpenAIProvider(Provider):
         litellm = _get_litellm_module()
         if litellm is not None:
             try:
-                info = litellm.get_model_info(model)
+                from headroom.pricing.litellm_pricing import call_litellm, catalog_key
+
+                info = call_litellm(litellm.get_model_info, catalog_key(model) or model)
                 if info and "max_input_tokens" in info:
                     max_tokens = info["max_input_tokens"]
                     if max_tokens is not None:
@@ -554,18 +566,18 @@ class OpenAIProvider(Provider):
             if model.startswith(prefix):
                 return self._context_limits[prefix]
 
-        # Pattern-based inference
+        # Pattern-based inference. A guess is never stored: _context_limits is
+        # read before LiteLLM, so it would outlive the price refresh that lists
+        # the model.
         family = _infer_model_family(model)
         if family and family in _PATTERN_DEFAULTS:
             limit = cast(int, _PATTERN_DEFAULTS[family]["context"])
             self._warn_unknown_model(model, limit, f"inferred from '{family}' family")
-            self._context_limits[model] = limit
             return limit
 
         # Default for unknown OpenAI models
         limit = cast(int, _UNKNOWN_OPENAI_DEFAULT["context"])
         self._warn_unknown_model(model, limit, "using default limit")
-        self._context_limits[model] = limit
         return limit
 
     def _warn_unknown_model(self, model: str, limit: int, reason: str) -> None:
