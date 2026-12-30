@@ -137,15 +137,14 @@ Python proxy trusts loopback callers (no token needed, and access to
   reverse proxy that keeps the public `Host`, or a browser page whose
   hostname was pointed at 127.0.0.1) needs the token too; with no token
   configured it gets `403`.
-- With `--python-upstream`, a caller that presented the token is
-  forwarded with `X-Headroom-Front-Proof`, a value derived from the token
+- With `--python-upstream`, a caller that presented the token (a local one
+  too: a client inside a front's container reaches the Python proxy on the
+  host from the bridge gateway) is forwarded with `X-Headroom-Front-Proof`, a value derived from the token
   (never the token itself), and only when `--upstream` is a loopback
   address, `localhost`, or a container host alias (`host.docker.internal`,
   `host.containers.internal`, for a front in a container). Python proxies that verify the proof accept it
-  in place of the token the front strips; that verification ships in the
-  Python security-gate change that follows this one. Until then the
-  Python proxy ignores the header and never forwards it upstream, in any
-  `HEADROOM_STRIP_INTERNAL_HEADERS` mode. **Set the same
+  in place of the token the front strips, and never forward it upstream, in
+  any `HEADROOM_STRIP_INTERNAL_HEADERS` mode. **Set the same
   `HEADROOM_PROXY_TOKEN` for both processes** when the front serves
   non-local callers: a verifying Python proxy refuses what the front
   relays for them otherwise (`403`). The front drops any
@@ -265,7 +264,11 @@ Python proxy trusts loopback callers (no token needed, and access to
   handshake (loopback peer, loopback upstream `Host`) as local. The front
   has already required the token from that caller, but the Python side
   grants it local treatment, so upgrade the Python proxy first when
-  WebSocket clients reach the front remotely.
+  WebSocket clients reach the front remotely. Upgrade Python first only
+  together with the front: a front without relay-proof support sends the
+  reserved `Host` but no proof, so an upgraded Python proxy that has a
+  token configured answers its remote HTTP callers 403 until the front is
+  upgraded too. Do both in one maintenance window.
 - A non-loopback `--listen` with no token refuses to start. Set
   `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` only when something else
   already restricts who can reach the port.
