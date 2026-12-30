@@ -131,7 +131,7 @@ def test_session_entry_shape_matches_project_entry(tmp_path):
     session_row = tracker.session_response("s")
     assert session_row is not None
     project_row = tracker.lifetime_response()["projects"]["p"]
-    assert set(session_row) == set(project_row)
+    assert set(session_row) == set(project_row) | {"savings_percent_basis"}
 
 
 def test_tracker_evicts_sessions_idle_beyond_inactivity_window(tmp_path):
@@ -622,3 +622,89 @@ def test_tracker_includes_tool_deferral_tokens_in_session_totals(tmp_path):
     assert listed["tokens_saved"] == 400
     assert listed["savings_percent"] == pytest.approx(40.0)
     assert listed["compression_savings_usd"] == pytest.approx(0.004)
+
+
+def test_session_savings_percent_uses_local_forwarded_tokens_not_billed_input(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=str(path))
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=800,
+        local_input_tokens=600,
+        tokens_saved=400,
+        session_id="local-ruler",
+    )
+    row = tracker.session_response("local-ruler")
+    assert row is not None
+    assert row["total_input_tokens"] == 800
+    assert row["savings_percent"] == pytest.approx(40.0)
+    assert row["savings_percent_basis"] == "local"
+    assert tracker.lifetime_response()["sessions"]["local-ruler"] == row
+
+    # End-to-end through emit_request_outcome with differing provider and local counts.
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "outcome.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        outcome = RequestOutcome(
+            request_id="req-ruler",
+            provider="openai",
+            model="gpt-4o",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=800,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "outcome-ruler"},
+        )
+        asyncio.run(emit_request_outcome(proxy, outcome))
+        out_row = proxy.metrics.savings_tracker.session_response("outcome-ruler")
+        assert out_row is not None
+        assert out_row["total_input_tokens"] == 800
+        assert out_row["savings_percent"] == pytest.approx(40.0)
+        assert out_row["savings_percent_basis"] == "local"
+
+
+def test_legacy_session_without_local_input_tokens_stays_estimated(tmp_path):
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "lifetime": {},
+                "display_session": None,
+                "history": [],
+                "sessions": {
+                    "legacy-row": {
+                        "requests": 1,
+                        "tokens_saved": 400,
+                        "total_input_tokens": 800,
+                        "last_activity_at": now.isoformat(),
+                    }
+                },
+            }
+        )
+    )
+    tracker = SavingsTracker(path=str(path))
+    row = tracker.session_response("legacy-row")
+    assert row is not None
+    assert row["savings_percent"] == pytest.approx(33.33)
+    assert row["savings_percent_basis"] == "estimated"
+
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=800,
+        local_input_tokens=600,
+        tokens_saved=400,
+        session_id="legacy-row",
+        timestamp=now + timedelta(seconds=1),
+    )
+    updated = tracker.session_response("legacy-row")
+    assert updated is not None
+    assert updated["savings_percent_basis"] == "estimated"
+    assert updated["savings_percent"] == pytest.approx(33.33)

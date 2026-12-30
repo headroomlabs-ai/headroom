@@ -1177,6 +1177,7 @@ class PrometheusMetrics:
             self.savings_tracker.record_request(
                 model=model,
                 input_tokens=input_tokens,
+                local_input_tokens=local_input_tokens,
                 tokens_saved=tokens_saved,
                 # ``tokens_saved`` is message-only; deferral rides separately and
                 # the two are disjoint. This argument was the missing link: the

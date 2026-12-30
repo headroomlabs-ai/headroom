@@ -929,10 +929,10 @@ def _normalize_projects(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def _empty_session_entry() -> dict[str, Any]:
-    # Deliberately the project entry's shape (see _empty_project_entry) so a
-    # /stats/sessions/<id> row and a per-project row are interchangeable for
-    # dashboard consumers; delegating keeps the two from drifting apart.
-    return _empty_project_entry()
+    # Deliberately extends the project entry's shape (see _empty_project_entry)
+    # with an internal local_input_tokens counter so savings_percent stays on
+    # the same tokenizer scale as tokens_saved.
+    return {**_empty_project_entry(), "local_input_tokens": None}
 
 
 def _normalize_sessions(raw: Any) -> dict[str, dict[str, Any]]:
@@ -962,6 +962,10 @@ def _normalize_sessions(raw: Any) -> dict[str, dict[str, Any]]:
         normalized["total_input_cost_usd"] = round(
             _coerce_float(entry.get("total_input_cost_usd")), 6
         )
+        raw_local = entry.get("local_input_tokens")
+        normalized["local_input_tokens"] = (
+            None if raw_local is None or isinstance(raw_local, bool) else _coerce_int(raw_local)
+        )
         last_activity = _parse_timestamp(entry.get("last_activity_at"))
         normalized["last_activity_at"] = _to_utc_iso(last_activity) if last_activity else None
         if (
@@ -978,6 +982,31 @@ def _normalize_sessions(raw: Any) -> dict[str, dict[str, Any]]:
         )[:DEFAULT_MAX_SESSIONS]
         sessions = dict(kept)
     return sessions
+
+
+def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
+    """Build the public response row for one session entry."""
+    local_input = entry.get("local_input_tokens")
+    if local_input is not None and not isinstance(local_input, bool):
+        denom_input = _coerce_int(local_input)
+        basis = "local"
+    else:
+        denom_input = _coerce_int(entry.get("total_input_tokens"))
+        basis = "estimated"
+    tokens_saved = _coerce_int(entry.get("tokens_saved"))
+    total_before = tokens_saved + denom_input
+    return {
+        "requests": _coerce_int(entry.get("requests")),
+        "tokens_saved": tokens_saved,
+        "compression_savings_usd": entry.get("compression_savings_usd", 0.0),
+        "total_input_tokens": _coerce_int(entry.get("total_input_tokens")),
+        "total_input_cost_usd": entry.get("total_input_cost_usd", 0.0),
+        "last_activity_at": entry.get("last_activity_at"),
+        "savings_percent": round(
+            (tokens_saved / total_before * 100) if total_before > 0 else 0.0, 2
+        ),
+        "savings_percent_basis": basis,
+    }
 
 
 def _normalize_by_model(raw: Any) -> dict[str, dict[str, Any]]:
@@ -1241,6 +1270,7 @@ class SavingsTracker:
         *,
         model: str,
         input_tokens: int,
+        local_input_tokens: int | None = None,
         tokens_saved: int,
         # Tool-schema deferral for this request, DISJOINT from ``tokens_saved``
         # (which is the bare message figure). The caller has always had this
@@ -1293,6 +1323,9 @@ class SavingsTracker:
         delta_tokens_saved = _coerce_int(tokens_saved)
         delta_tool_tokens_saved = max(_coerce_int(tool_search_saved), 0)
         delta_input_tokens = _coerce_int(input_tokens)
+        delta_local_input_tokens = (
+            None if local_input_tokens is None else max(_coerce_int(local_input_tokens), 0)
+        )
         delta_output_tokens_saved = max(_coerce_int(output_tokens_saved), 0)
         delta_output_tokens_saved_high = (
             delta_output_tokens_saved
@@ -1556,6 +1589,7 @@ class SavingsTracker:
                 savings_usd_delta=delta_savings_usd,
                 input_tokens_delta=delta_input_tokens,
                 input_cost_usd_delta=delta_input_cost_usd,
+                local_input_tokens_delta=delta_local_input_tokens,
             )
 
             # In --mode cache, headroom's own compression (tokens_saved) is
@@ -1754,6 +1788,7 @@ class SavingsTracker:
         savings_usd_delta: float = 0.0,
         input_tokens_delta: int = 0,
         input_cost_usd_delta: float = 0.0,
+        local_input_tokens_delta: int | None = None,
     ) -> None:
         """Accumulate per-session savings. Caller must hold ``self._lock``.
 
@@ -1782,6 +1817,7 @@ class SavingsTracker:
             and entry["last_activity_at"] < idle_cutoff_iso
         ]:
             del sessions[idle_key]
+        is_new = key not in sessions or sessions[key]["requests"] == 0
         entry = sessions.setdefault(key, _empty_session_entry())
         entry["requests"] += max(requests_delta, 0)
         entry["tokens_saved"] += max(tokens_saved_delta, 0)
@@ -1792,6 +1828,12 @@ class SavingsTracker:
         entry["total_input_cost_usd"] = round(
             entry["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
         )
+        if is_new:
+            entry["local_input_tokens"] = local_input_tokens_delta
+        elif entry.get("local_input_tokens") is not None and local_input_tokens_delta is not None:
+            entry["local_input_tokens"] += local_input_tokens_delta
+        else:
+            entry["local_input_tokens"] = None
         entry["last_activity_at"] = _to_utc_iso(timestamp_dt)
         if len(sessions) > DEFAULT_MAX_SESSIONS:
             # Evict the least recently active session (unstamped entries sort
@@ -1852,30 +1894,20 @@ class SavingsTracker:
         return result
 
     def _sessions_snapshot_locked(self) -> dict[str, dict[str, Any]]:
-        """Per-session stats, same row shape and derivation as the projects snapshot."""
+        """Per-session stats, same base fields as projects plus ``savings_percent_basis``."""
         sessions = self._state.get("sessions", {})
         ranked = sorted(
             sessions.items(),
             key=lambda item: item[1]["tokens_saved"],
             reverse=True,
         )
-        result: dict[str, dict[str, Any]] = {}
-        for session_id, entry in ranked:
-            view = dict(entry)
-            total_before = entry["tokens_saved"] + entry["total_input_tokens"]
-            view["savings_percent"] = round(
-                (entry["tokens_saved"] / total_before * 100) if total_before > 0 else 0.0,
-                2,
-            )
-            result[session_id] = view
-        return result
+        return {session_id: _session_view(entry) for session_id, entry in ranked}
 
     def session_response(self, session_id: str) -> dict[str, Any] | None:
         """One session's stats row for ``GET /stats/sessions/<id>``.
 
-        Returns the same view as a ``_sessions_snapshot_locked`` row (and
-        therefore the same shape as a per-project row), or ``None`` when the
-        session id is unknown or unusable.
+        Returns the same view as a ``_sessions_snapshot_locked`` row, or
+        ``None`` when the session id is unknown or unusable.
         """
         key = sanitize_project_name(session_id)
         if key is None:
@@ -1884,13 +1916,7 @@ class SavingsTracker:
             entry = self._state.get("sessions", {}).get(key)
             if not isinstance(entry, dict):
                 return None
-            view = dict(entry)
-            total_before = entry["tokens_saved"] + entry["total_input_tokens"]
-            view["savings_percent"] = round(
-                (entry["tokens_saved"] / total_before * 100) if total_before > 0 else 0.0,
-                2,
-            )
-            return view
+            return _session_view(entry)
 
     def _by_model_snapshot_locked(self) -> dict[str, dict[str, Any]]:
         """Per-model stats ranked by savings."""
