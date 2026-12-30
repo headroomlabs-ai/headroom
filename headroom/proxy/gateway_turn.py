@@ -80,6 +80,7 @@ from headroom.proxy.gateway_shared_turns import (
     encode_outcome,
 )
 from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.row_write import ROW_WRITE, RowWrite
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
     hook_tool_counts,
@@ -1173,7 +1174,7 @@ async def _shielded(coro: Any) -> Any:
 async def drain_bookings(timeout: float) -> None:
     """At shutdown, before the shared store closes: let the bookings still
     running on this loop finish. One still waiting after ``timeout`` seconds is
-    cancelled, so a late relay that wrote nothing hands its claim back."""
+    cancelled: it leaves the rows it had not written to another replica."""
     loop = asyncio.get_running_loop()
     tasks = {t for t in _BACKGROUND_TASKS if t.get_loop() is loop}
     if not tasks:
@@ -1186,12 +1187,16 @@ async def drain_bookings(timeout: float) -> None:
         await asyncio.gather(*unfinished, return_exceptions=True)
 
 
-async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: float) -> None:
+async def sweep_turns_periodically(
+    proxy: Any, registry: PendingTurnRegistry, interval: float
+) -> None:
     """Expire pending turns on a timer, so a turn whose relay never comes is
-    booked even when no later request runs the lazy sweep."""
+    booked even when no later request runs the lazy sweep, and book the rows
+    another replica's shutdown left."""
     while True:
         await asyncio.sleep(interval)
         registry.sweep()
+        await book_left_over(proxy)
 
 
 def start_gateway_tasks(proxy: Any) -> list[asyncio.Task[Any]]:
@@ -1203,7 +1208,7 @@ def start_gateway_tasks(proxy: Any) -> list[asyncio.Task[Any]]:
     registry = getattr(proxy, "gateway_turns", None)
     interval = _env_float(TURN_SWEEP_ENV, DEFAULT_TURN_SWEEP_SECONDS)
     if registry is not None and interval > 0:
-        sweep = sweep_turns_periodically(registry, interval)
+        sweep = sweep_turns_periodically(proxy, registry, interval)
         tasks.append(loop.create_task(sweep, name="headroom-gateway-turn-sweeper"))
     directory = getattr(proxy, "gateway_replica", None)
     if directory is not None and directory.url is not None:
@@ -1350,28 +1355,101 @@ def turn_bookings(
     return [outcome, *later]
 
 
-async def book_turn(proxy: Any, turn: PendingTurn, bookings: list[RequestOutcome]) -> None:
-    """Write ``bookings`` in order, then settle ``turn``'s claim and let a retry
-    in. Run as its own task: a handler cancelled between two writes must not
-    drop the rest. A write that fails does not drop the ones after it; the
-    first failure is raised once all have been tried."""
+async def book_rows(proxy: Any, turn_id: str, rows: list[RequestOutcome]) -> None:
+    """Write ``rows`` in order. A write that fails does not drop the ones after
+    it; the first failure is raised once all have been tried. Cancelled
+    (shutdown), the rows not written go to the shared store for another replica
+    (:func:`book_left_over`)."""
     failed: Exception | None = None
-    try:
-        for outcome in bookings:
-            try:
-                await proxy._record_request_outcome(outcome)
-            except Exception as exc:
-                logger.exception(
-                    "gateway turn %s: booking %s failed", turn.turn_id, outcome.request_id
-                )
-                failed = failed or exc
-    finally:
-        # A write that failed or was cut short may have run in part, so the
-        # claim is settled whatever happened, never handed out again.
-        settle_claim(proxy, turn)
-        turn.in_flight = False
+    for n, outcome in enumerate(rows):
+        row = RowWrite()
+        token = ROW_WRITE.set(row)
+        try:
+            await proxy._record_request_outcome(outcome)
+        except asyncio.CancelledError:
+            leave_rows(proxy, turn_id, rows[n:] if row.withdraw() else rows[n + 1 :])
+            raise
+        except Exception as exc:
+            logger.exception("gateway turn %s: booking %s failed", turn_id, outcome.request_id)
+            failed = failed or exc
+        finally:
+            ROW_WRITE.reset(token)
     if failed is not None:
         raise failed
+
+
+def leave_rows(proxy: Any, turn_id: str, rows: list[RequestOutcome]) -> None:
+    """Hand ``rows``, not written here, to whichever replica books them next."""
+    if not rows:
+        return
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    # The budget holding an expiry's estimate ends with this process: the next
+    # one books what the bill adds to that estimate, as any other replica does.
+    records = [encode_outcome(dataclasses.replace(r, expiry_estimate_ref=None)) for r in rows]
+    if shared is None or not shared.leave(turn_id, records):
+        logger.error(
+            "gateway turn %s: %d usage row(s) not booked before shutdown are lost: %s",
+            turn_id,
+            len(rows),
+            "no shared session store" if shared is None else "the shared store did not take them",
+        )
+
+
+async def book_left_over(proxy: Any, turn_id: str | None = None) -> tuple[bool, bool]:
+    """Book the rows a shut-down replica left, for ``turn_id`` or for every
+    turn. ``(booked, retry)``: whether any were booked here, and whether
+    another booking of them is still running."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    booked = retry = False
+    for name in shared.left_over(turn_id) if shared is not None else ():
+        record = shared.take_left(name)
+        if not isinstance(record, dict):
+            retry = retry or record is CLAIMED or record is UNAVAILABLE
+            continue
+        try:
+            rows = [decode_outcome(row) for row in record["rows"]]
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("gateway turns: left rows %s unusable here (%s)", name, exc)
+            shared.release_left(name)  # a replica of the version that wrote them can
+            continue
+        try:
+            await book_rows(proxy, str(record["turn_id"]), rows)
+        except Exception:  # logged by book_rows; what failed may have run in part
+            logger.warning("gateway turns: left rows %s were not all booked", name)
+        finally:
+            shared.settle_left(name)
+        booked = True
+    return booked, retry
+
+
+async def book_turn(proxy: Any, turn: PendingTurn, bookings: list[RequestOutcome]) -> None:
+    """:func:`book_rows`, then settle ``turn``'s claim and let a retry in. Run
+    as its own task: a handler cancelled between two writes must not drop the
+    rest."""
+    try:
+        await book_rows(proxy, turn.turn_id, bookings)
+    finally:
+        # A write that failed may have run in part, and rows cut short were
+        # handed over by themselves: the claim is never handed out again.
+        settle_claim(proxy, turn)
+        turn.in_flight = False
+
+
+def _late_answer(turn_id: str, usage: NormalizedUsage | None) -> Any:
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        {
+            "action": "done",
+            "status": "late",
+            "turn_id": turn_id,
+            "response": None,
+            "frozen_message_count": None,
+            "usage_applied": False,
+            "rounds": 0,
+            "billed_usage": usage.as_anthropic() if usage is not None else None,
+        }
+    )
 
 
 async def book_late_relay(
@@ -1386,8 +1464,6 @@ async def book_late_relay(
     """Answer a relay for a turn already booked on expiry. Its usage is booked
     as a correction (``usage_correction``): tokens and cost only, never a
     second request, failure or saving, because the expiry booked those."""
-    from fastapi.responses import JSONResponse
-
     failed = status >= 400
     # A failed call is billed nothing, usage or not: settle the estimate to that.
     booking = NormalizedUsage() if usage is None and failed else usage
@@ -1406,26 +1482,14 @@ async def book_late_relay(
         # prompt's cost; an explicit 0, or a failed call, replaces it.
         input_reported = booking.input_tokens is not None or failed
         here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
-        await proxy._record_request_outcome(
-            dataclasses.replace(
-                completed,
-                expiry_booked_input_tokens=booked,
-                expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
-            )
+        correction = dataclasses.replace(
+            completed,
+            expiry_booked_input_tokens=booked,
+            expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
         )
+        await book_rows(proxy, turn_id, [correction])
     logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
-    return JSONResponse(
-        {
-            "action": "done",
-            "status": "late",
-            "turn_id": turn_id,
-            "response": None,
-            "frozen_message_count": None,
-            "usage_applied": False,
-            "rounds": 0,
-            "billed_usage": usage.as_anthropic() if usage is not None else None,
-        }
-    )
+    return _late_answer(turn_id, usage)
 
 
 async def book_claimed_late_relay(
@@ -1526,21 +1590,21 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
             unclaim_turn(proxy, turn)  # nothing booked: a relay elsewhere may
             raise
         settle_claim(proxy, turn)
-    to_record: list[RequestOutcome] = []
+    waiting = list(orphans) if orphans else []
     if orphans:
-        to_record.extend(orphans)
         orphans.clear()
-    to_record.extend(bookings)
-    for outcome in to_record:
-        task = _spawn(proxy._record_request_outcome(outcome))
-        if task is not None and outcome is draft and registry is not None:
+    for rows in (waiting, bookings):
+        if not rows:
+            continue
+        task = _spawn(book_rows(proxy, turn.turn_id, rows))
+        if task is not None and rows is bookings and registry is not None:
             registry.expiry_bookings[turn.turn_id] = task
             task.add_done_callback(
                 functools.partial(_forget_booking, registry.expiry_bookings, turn.turn_id)
             )
         if task is None:
             if orphans is not None:
-                orphans.append(outcome)
+                orphans.extend(rows)
             logger.warning(
                 "gateway turn %s expired outside an event loop; outcome deferred",
                 turn.turn_id,
@@ -2964,6 +3028,9 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         # only once nothing below can reject the call, or the turn is lost.
         turn, claim_unsettled = turn_from_shared_store(proxy, turn_id)
     if turn is None:
+        # Rows a shut-down replica left of this turn. The relay goes on below:
+        # they may be the expiry's, with this relay's usage still to be booked.
+        left_booked, left_unsettled = await _shielded(book_left_over(proxy, turn_id))
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
         tombstone, consumed, late_unsettled = (
@@ -2981,6 +3048,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             return await book_claimed_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
+        if left_booked and (forwarded is None or forwarded.status_code == 404):
+            return _late_answer(turn_id, usage)
         if reason is not None:
             # Another replica's turn that nobody answers: its usage is lost.
             logger.warning(
@@ -2992,7 +3061,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             )
         if forwarded is not None:
             return forwarded
-        if claim_unsettled or late_unsettled:
+        if claim_unsettled or late_unsettled or left_unsettled:
             # The shared record may be claimed with nobody booking it yet (a
             # claim whose reply was lost): a retry recovers or takes it over.
             return _error(
@@ -3050,6 +3119,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     if not claimed:
         if registry is not None:
             registry.pop(turn_id)
+        if (await _shielded(book_left_over(proxy, turn_id)))[0]:
+            return _late_answer(turn_id, usage)
         return _error(
             404, "unknown_turn", f"Turn {turn_id!r} was already finished on another replica."
         )

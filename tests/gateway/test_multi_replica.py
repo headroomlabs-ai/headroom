@@ -2440,3 +2440,203 @@ def test_a_turn_evicted_under_its_hook_is_not_sent_a_re_drive(make_headroom_clie
     assert (answer["action"], answer["rounds"]) == ("done", 0), answer
     assert proxy.metrics.tokens_output_total == output_before + 5
     assert _relay_round(client, turn_id, 0, first).status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Shutdown in the middle of a batch: the rows left are booked elsewhere, once  #
+# --------------------------------------------------------------------------- #
+
+
+class _Ledger:
+    """What reached one replica's real cost tracker and token totals."""
+
+    def __init__(self, client: Any) -> None:
+        self.proxy = client.app.state.proxy
+        self.output_before = self.proxy.metrics.tokens_output_total
+
+    @property
+    def spend(self) -> float:
+        return float(self.proxy.cost_tracker.get_period_cost())
+
+    @property
+    def output(self) -> int:
+        return int(self.proxy.metrics.tokens_output_total - self.output_before)
+
+
+def _bill(client: Any, *calls: tuple[int, int]) -> float:
+    price = client.app.state.proxy.cost_tracker.estimate_cost
+    return sum(price(model="gpt-4o", input_tokens=p, output_tokens=o) for p, o in calls)
+
+
+def _block_row(
+    monkeypatch: pytest.MonkeyPatch, proxy: Any, row: int, where: str
+) -> tuple[threading.Event, threading.Event]:
+    """Suspend ``proxy``'s ``row``-th booking ``before`` its write, or ``after`` its
+    totals were written. Returns the event that lets it go on, and the one set
+    once it is suspended."""
+    from headroom.proxy import outcome as outcome_module
+
+    go, suspended = threading.Event(), threading.Event()
+    started, emit = [0], outcome_module.emit_request_outcome
+
+    async def write(handler: Any, outcome: Any) -> None:
+        if handler is not proxy:
+            return await emit(handler, outcome)
+        started[0] += 1
+        if started[0] != row:
+            return await emit(handler, outcome)
+        if where == "after":
+            await emit(handler, outcome)
+        suspended.set()
+        await _until(go.is_set, timeout=60)
+        if where == "before":
+            await emit(handler, outcome)
+
+    monkeypatch.setattr(outcome_module, "emit_request_outcome", write)
+    return go, suspended
+
+
+def _shut_down_mid_batch(
+    client: Any, monkeypatch: pytest.MonkeyPatch, *, row: int, where: str = "before"
+) -> tuple[str, dict[str, Any], threading.Event]:
+    """Relay both rounds of a two-call turn and shut the replica down while its
+    ``row``-th row is being written, past what the drain waits for."""
+    from headroom.proxy import server
+
+    monkeypatch.setattr(server, "SHUTDOWN_CLOSE_TIMEOUT_SECONDS", 0.05)
+    proxy = client.app.state.proxy
+    turn_id = _open_redrive_turn(client)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, first).json()["action"] == "redrive"
+    final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
+    go, suspended = _block_row(monkeypatch, proxy, row, where)
+    relay = threading.Thread(
+        target=lambda: _cancelled_relay(lambda: _relay_round(client, turn_id, 1, final))
+    )
+    relay.start()
+    assert suspended.wait(10)
+    client.portal.call(proxy.shutdown)
+    relay.join(10)
+    assert proxy.shared_compress_sessions is None, "the store is still open"
+    return turn_id, final, go
+
+
+@pytest.fixture
+def three_ledgers(shared_redis, make_headroom_client):
+    clients = [make_headroom_client(cost_tracking_enabled=True) for _ in range(3)]
+    return clients, [_Ledger(c) for c in clients]
+
+
+@pytest.mark.parametrize("recovered_by", ["retry", "sweep"])
+@pytest.mark.parametrize(
+    ("row", "where", "on_a", "on_b"),
+    [
+        (1, "before", [], [(900, 5), (1200, 7)]),
+        (1, "after", [(900, 5)], [(1200, 7)]),
+        (2, "before", [(900, 5)], [(1200, 7)]),
+        (2, "after", [(900, 5), (1200, 7)], []),
+    ],
+)
+def test_a_batch_cut_short_by_shutdown_is_finished_on_another_replica(
+    three_ledgers, monkeypatch, row, where, on_a, on_b, recovered_by
+):
+    """A shuts down between or inside the rows of a two-call turn. Another
+    replica books exactly the rows A did not, on a retry or on its own sweep;
+    the write A had suspended adds nothing when it wakes."""
+    from headroom.proxy import gateway_turn
+
+    (a, b, c), ledgers = three_ledgers
+    turn_id, final, go = _shut_down_mid_batch(a, monkeypatch, row=row, where=where)
+    if recovered_by == "sweep":
+        b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+    else:
+        answer = _relay_round(b, turn_id, 1, final)
+        assert answer.status_code == (200 if on_b else 404), answer.text
+        if on_b:
+            assert answer.json()["status"] == "late"
+    go.set()
+    a.portal.call(_until, lambda: not _writes_running(a))
+    for replica in (b, c):
+        assert _relay_round(replica, turn_id, 1, final).status_code == 404
+        replica.portal.call(gateway_turn.book_left_over, replica.app.state.proxy)
+    assert [ledger.output for ledger in ledgers] == [
+        sum(o for _, o in on_a),
+        sum(o for _, o in on_b),
+        0,
+    ]
+    assert ledgers[0].spend == pytest.approx(_bill(a, *on_a))
+    assert ledgers[1].spend == pytest.approx(_bill(a, *on_b))
+
+
+def _writes_running(client: Any) -> bool:
+    import asyncio
+
+    tasks = asyncio.all_tasks(asyncio.get_running_loop())
+    return any(t.get_coro().__name__ == "write" for t in tasks)
+
+
+def test_a_restarted_replica_finishes_its_own_batch(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """One replica, restarted after the shutdown closed its store: the
+    new process, with nothing in memory, books the row the old one had not."""
+    from headroom.proxy import gateway_turn
+
+    old = make_headroom_client(cost_tracking_enabled=True)
+    before = _Ledger(old)
+    turn_id, final, _ = _shut_down_mid_batch(old, monkeypatch, row=2)
+
+    new = make_headroom_client(cost_tracking_enabled=True)
+    after = _Ledger(new)
+    assert _relay_round(new, turn_id, 1, final).json()["status"] == "late"
+    assert _relay_round(new, turn_id, 1, final).status_code == 404
+    new.portal.call(gateway_turn.book_left_over, new.app.state.proxy)
+    assert (before.output, after.output) == (5, 7)
+    assert before.spend + after.spend == pytest.approx(_bill(new, (900, 5), (1200, 7)))
+
+
+def test_a_replica_finishing_a_batch_can_itself_be_shut_down(three_ledgers, monkeypatch):
+    """B takes A's rows and is shut down before writing any: C books them."""
+    from headroom.proxy import gateway_turn
+
+    (a, b, c), ledgers = three_ledgers
+    turn_id, final, _ = _shut_down_mid_batch(a, monkeypatch, row=1)
+    _block_row(monkeypatch, b.app.state.proxy, 1, "before")
+
+    async def recover_then_shut_down() -> None:
+        import asyncio
+
+        sweep = asyncio.ensure_future(gateway_turn.book_left_over(b.app.state.proxy))
+        await asyncio.sleep(0.05)
+        assert not sweep.done()
+        sweep.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sweep
+
+    b.portal.call(recover_then_shut_down)
+    assert _relay_round(c, turn_id, 1, final).json()["status"] == "late"
+    assert [ledger.output for ledger in ledgers] == [0, 0, 12]
+
+
+def test_an_expiry_cut_short_by_shutdown_is_booked_elsewhere(three_ledgers, monkeypatch):
+    """A's sweep expires a turn with one billed call and A is shut down before
+    that row is written. No relay is owed for it, so B's sweep books it."""
+    from headroom.proxy import gateway_turn
+
+    (a, b, _), ledgers = three_ledgers
+    clock = FakeClock(monkeypatch, [a, b])
+    proxy = a.app.state.proxy
+    turn_id = _open_redrive_turn(a)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(a, turn_id, 0, first).json()["action"] == "redrive"
+    _block_row(monkeypatch, proxy, 1, "before")
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+
+    async def expire_then_shut_down() -> None:
+        proxy.gateway_turns.sweep()
+        await gateway_turn.drain_bookings(0.05)
+
+    a.portal.call(expire_then_shut_down)
+    b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+    b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+    assert [ledger.output for ledger in ledgers] == [0, 5, 0]

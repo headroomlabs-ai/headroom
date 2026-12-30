@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from headroom import savings_ledger
 from headroom.observability import get_otel_metrics
+from headroom.proxy.row_write import commit_row
 from headroom.proxy.savings_attribution import UNFOLDED_SOURCES, event_count
 from headroom.proxy.savings_tracker import SavingsTracker, estimate_request_savings_usd
 
@@ -898,6 +899,7 @@ class PrometheusMetrics:
         events, and a correction saves nothing."""
         billed_write_tokens = 0 if cache_inferred else cache_write_tokens
         async with self._lock:
+            commit_row()
             self.tokens_input_total += input_tokens
             if input_provider_reported:
                 self.tokens_input_provider_reported_total += input_tokens
@@ -1043,6 +1045,7 @@ class PrometheusMetrics:
             provider=provider,
         )
         async with self._lock:
+            commit_row()
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -1528,6 +1531,7 @@ class PrometheusMetrics:
         """
         source = _rate_limit_source(source)
         async with self._lock:
+            commit_row()
             self.requests_rate_limited += 1
             self.requests_rate_limited_by_source[source] = (
                 self.requests_rate_limited_by_source.get(source, 0) + 1
@@ -1541,6 +1545,7 @@ class PrometheusMetrics:
 
     async def record_failed(self, *, provider: str | None = None, model: str | None = None):
         async with self._lock:
+            commit_row()
             self.requests_failed += 1
             self.requests_failed_by_provider[provider or _PROVIDER_UNKNOWN] += 1
         self.savings_tracker.record_lifetime_failed(provider=provider, model=model)

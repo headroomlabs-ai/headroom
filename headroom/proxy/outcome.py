@@ -35,6 +35,7 @@ from typing import Any
 from headroom.log_safety import describe_exception, log_token
 from headroom.proxy.condense_outcomes import get_condense_outcomes
 from headroom.proxy.conversation_savings import get_conversation_savings
+from headroom.proxy.row_write import commit_row
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
     headline_tokens_saved,
@@ -560,6 +561,7 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
         if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
             # A failed call is billed nothing: the estimate goes, not to zero
             # spend for the request (calls already billed keep their entries).
+            commit_row()
             cost_tracker.settle_estimate(relayed.expiry_estimate_ref, relayed.model, 0)
         return
     outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)

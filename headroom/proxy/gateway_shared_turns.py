@@ -41,6 +41,11 @@ settle), so its correction is booked once: a claim whose reply was lost is
 retried at once, and recovered by a later delivery to the same replica; a
 delivery that overlaps an unsettled claim gets a retryable answer.
 
+A replica shut down in the middle of booking a turn leaves the rows it had not
+written under ``<prefix>:turn:left:{turn_id}:{id}``, for :data:`LEFT_SECONDS`,
+with the name in the set ``<prefix>:turn:left``. The next relay of that turn, or
+any replica's sweep, claims them as it claims a turn's record and books them.
+
 A write whose reply was lost (a connection or timeout error) may have run in
 Redis: :meth:`SharedTurns.put` then answers :data:`AMBIGUOUS`, and the owner
 asks Redis before booking the turn, counting it when Redis cannot answer.
@@ -67,6 +72,8 @@ logger = logging.getLogger(__name__)
 GRACE_SECONDS = 600.0
 #: How long a turn booked on expiry still accepts its late usage relay.
 TOMBSTONE_SECONDS = 3600.0
+#: How long rows a shutdown left unwritten wait for a replica to book them.
+LEFT_SECONDS = 86400.0
 #: Returned by :meth:`SharedTurns.take` when Redis could not be asked.
 UNAVAILABLE = object()
 #: Returned by :meth:`SharedTurns.put` when the write's reply was lost: the
@@ -195,6 +202,7 @@ class SharedTurns:
         # Errors after which Redis may have run the command: its reply was lost.
         self._lost_reply = (redis.ConnectionError, redis.TimeoutError)
         self._prefix = f"{key_prefix()}:turn:"
+        self._left = f"{self._prefix}left"
         self._take_script = client.register_script(_TAKE)
         self._discard_script = client.register_script(_DISCARD)
         self._settle_script = client.register_script(_SETTLE)
@@ -295,7 +303,8 @@ class SharedTurns:
         if self._settle(turn_id):
             self._booked.pop(turn_id, None)
             return True
-        self._booked[turn_id] = time.monotonic() + TOMBSTONE_SECONDS
+        # Longer than any marker it could still find unsettled.
+        self._booked[turn_id] = time.monotonic() + LEFT_SECONDS + TOMBSTONE_SECONDS
         logger.warning(
             "gateway turns: could not settle the booked claim on turn %s; "
             "this replica keeps it as booked",
@@ -361,6 +370,39 @@ class SharedTurns:
         tombstone back, if it holds one, to a retry on any replica."""
         if f"done:{turn_id}" in self._in_flight:
             self._unclaim(f"done:{turn_id}", int(CLAIM_LEASE_SECONDS * 1000))
+
+    def leave(self, turn_id: str, rows: list[dict[str, Any]]) -> bool:
+        """Keep ``rows`` this replica did not write for another to book."""
+        name = f"left:{turn_id}:{uuid.uuid4().hex}"
+        record = {"turn_id": turn_id, "rows": rows}
+        if self._put(self._prefix + name, record, LEFT_SECONDS) is not True:
+            return False
+        return (
+            self._guard.call("write", lambda: self._client.sadd(self._left, name), None) is not None
+        )
+
+    def left_over(self, turn_id: str | None = None) -> list[str]:
+        """Names of the records :meth:`leave` kept, for ``turn_id`` or for all."""
+        found: Any = self._guard.call("read", lambda: self._client.smembers(self._left), None)
+        prefix = "left:" if turn_id is None else f"left:{turn_id}:"
+        return sorted(name for name in map(_text, found or ()) if name.startswith(prefix))
+
+    def take_left(self, name: str) -> Any:
+        """The record under ``name``, claimed: see :meth:`_claim`."""
+        found = self._claim(name, int(CLAIM_LEASE_SECONDS * 1000), attempts=1)
+        if found is None or found is MINE or found is TAKEN:
+            self._forget_left(name)  # expired, or booked
+        return found
+
+    def settle_left(self, name: str) -> None:
+        self.settle(name)
+        self._forget_left(name)
+
+    def release_left(self, name: str) -> None:
+        self._unclaim(name, int(CLAIM_LEASE_SECONDS * 1000))
+
+    def _forget_left(self, name: str) -> None:
+        self._guard.call("write", lambda: self._client.srem(self._left, name), None)
 
     def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> Any:
         try:
