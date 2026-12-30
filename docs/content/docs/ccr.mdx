@@ -67,7 +67,9 @@ What the agent fetches is not compressed again. Headroom recognizes a tool
 result as a fetched original when its tool call names a
 `<base URL>/v1/ccr/<handle>` link in an argument, such as a URL or a `curl`
 command. A call that builds the link from a shell variable is not recognized.
-Send the tool call and its result together in the history, as usual.
+Send the tool call and its result together in the history, as usual. The rule
+reads only the call, so any result whose call mentions such a link is kept as
+returned.
 
 ### Gateway adapters
 

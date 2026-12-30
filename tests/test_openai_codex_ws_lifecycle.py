@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 
 import headroom.proxy.handlers.openai as openai_module
+from headroom.ccr_files import FileRetrieval
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 from headroom.proxy.ws_session_registry import WebSocketSessionRegistry
 
@@ -439,6 +440,21 @@ async def test_ws_delta_retrieval_outputs_and_retries_stay_verbatim():
     assert len(forwarded) == 2
     assert forwarded == [frame["response"] for frame in deltas]
     assert all(frame["input"][0]["output"] == original for frame in forwarded)
+
+
+@pytest.mark.asyncio
+async def test_ws_delta_fetched_original_stays_verbatim(tmp_path):
+    handler = _delta_compression_handler()
+    handler.file_retrieval = FileRetrieval(tmp_path, tmp_path)
+    call = {
+        "type": "local_shell_call",
+        "call_id": "call_cat",
+        "action": {"command": ["cat", str(tmp_path / f"{'a' * 64}.txt")]},
+    }
+
+    original, _deltas, forwarded = await _relay_delta_outputs(handler, [call], ["call_cat"])
+
+    assert forwarded[0]["input"][0]["output"] == original
 
 
 @pytest.mark.asyncio

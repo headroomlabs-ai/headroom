@@ -14,7 +14,10 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from headroom.ccr_files import FileRetrieval
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +191,7 @@ class CompressionCache:
     when the cache exceeds max_entries.
     """
 
-    def __init__(self, max_entries: int = 10000, files: Any = None) -> None:
+    def __init__(self, max_entries: int = 10000, files: FileRetrieval | None = None) -> None:
         self.max_entries = max_entries
         # ``FileRetrieval`` or None: see its ``fetched_call_ids``.
         self.files = files

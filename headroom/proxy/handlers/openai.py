@@ -9637,21 +9637,24 @@ class OpenAIHandlerMixin:
                 nonlocal ws_tool_context_exhausted
                 if ws_tool_context_exhausted or not isinstance(item, dict):
                     return
-                if item.get("type") not in {"function_call", "custom_tool_call"}:
-                    return
-                call_id = item.get("call_id")
-                name = item.get("name")
-                if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
-                    return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
-                name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
                 files = getattr(self, "file_retrieval", None)
                 if files is not None and files.fetched_call_ids([item]):
-                    name = "headroom_retrieve"  # its output is exempt the same way
-                elif not is_tool_excluded(name, ("headroom_retrieve",)):
-                    ws_tool_names_by_call_id.pop(call_id, None)
-                    return
+                    # A fetched original: exempt the same way. Includes
+                    # local_shell_call, which carries no tool name.
+                    call_id, name = item.get("call_id"), "headroom_retrieve"
+                else:
+                    if item.get("type") not in {"function_call", "custom_tool_call"}:
+                        return
+                    call_id = item.get("call_id")
+                    name = item.get("name")
+                    if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
+                        return
+                    name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
+                    if not is_tool_excluded(name, ("headroom_retrieve",)):
+                        ws_tool_names_by_call_id.pop(call_id, None)
+                        return
                 if (
                     call_id not in ws_tool_names_by_call_id
                     and len(ws_tool_names_by_call_id) >= _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT

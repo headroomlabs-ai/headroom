@@ -512,3 +512,18 @@ def test_only_the_call_naming_this_gateway_is_exempt(gateway, shape):
         *compressed, fetched = _compress(client, shape, history)
     assert fetched == other
     assert all(URL.search(text) and len(text) < len(other) for text in compressed)
+
+
+def test_native_local_shell_fetch_is_not_compressed_again(gateway):
+    with TestClient(app()) as client:
+        history = _turn("responses", "c1", {"cmd": "worker-log"}, _log())
+        (hint,) = _compress(client, "responses", history, session_id="s1")
+        url = URL.search(hint)
+        assert url, hint[-300:]
+        call = {
+            "type": "local_shell_call",
+            "call_id": "c2",
+            "action": {"type": "exec", "command": ["curl", url[0]]},
+        }
+        history += [call, {"type": "function_call_output", "call_id": "c2", "output": _log()}]
+        assert _compress(client, "responses", history, session_id="s1") == [hint, _log()]
