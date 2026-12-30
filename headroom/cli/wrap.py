@@ -4933,6 +4933,38 @@ def _codex_config_has_headroom_markers(content: str) -> bool:
     return any(marker in content for marker in managed_markers)
 
 
+def _read_codex_config(path: Path) -> str:
+    """Read a Codex config without a leading byte-order mark.
+
+    Some editors add one on save. It would hide a marker on the first line, which
+    is where init's provider block starts when init created the file.
+    """
+    return _read_text(path).removeprefix("\ufeff")
+
+
+def _refuse_broken_codex_config() -> None:
+    """Stop unwrap when a typo hides Headroom's blocks in the file it would clean.
+
+    Codex cannot load such a file either. Changing nothing keeps the hooks and
+    the routing together until the user has fixed it.
+    """
+    from headroom.providers.codex.config_toml import broken_value_hiding_marker
+
+    config_file, backup_file = _codex_config_paths()
+    source = backup_file if backup_file.exists() else config_file
+    if not source.exists():
+        return
+    hiding = broken_value_hiding_marker(_read_codex_config(source))
+    if hiding is not None:
+        line, error = hiding
+        raise click.ClickException(
+            f"{source} is not valid TOML ({error}). A line that marks Headroom's settings is "
+            f"inside the value that starts on line {line}, so they cannot be told apart from "
+            "yours. Nothing was changed. Look for a missing quote or bracket on or above that "
+            "line, then run `headroom unwrap codex` again."
+        )
+
+
 def _codex_config_is_routed(content: str) -> bool:
     """True when wrap, not just an MCP install, pointed this config at the proxy."""
     if _CODEX_TOP_LEVEL_MARKER in content or _CODEX_END_MARKER in content:
@@ -5415,7 +5447,9 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
     if backup_file.exists():
         try:
             helper_was_preexisting = (
-                codex_auth_helper_is_referenced(_read_text(backup_file), str(helper_path.resolve()))
+                codex_auth_helper_is_referenced(
+                    _read_codex_config(backup_file), str(helper_path.resolve())
+                )
                 is not False
             )
         except OSError:
@@ -5426,7 +5460,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         # routing block; restoring it verbatim would leave Codex pinned to the
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
-        snapshot = _read_text(backup_file)
+        snapshot = _read_codex_config(backup_file)
         if has_marker_line(snapshot, _CODEX_PROVIDER_MARKER_START) or _has_feature_block(snapshot):
             cleaned = _strip_init(snapshot)
             if not cleaned.strip():
@@ -5447,7 +5481,7 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
 
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
-        original = _read_text(config_file)
+        original = _read_codex_config(config_file)
         has_provider_block = has_marker_line(original, _CODEX_PROVIDER_MARKER_START)
         has_wrap_markers = _codex_config_has_headroom_markers(original)
         if has_provider_block or has_wrap_markers or _has_feature_block(original):
@@ -11198,6 +11232,11 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     click.echo()
 
     from headroom.cli.init import _codex_hooks_path
+
+    try:
+        _refuse_broken_codex_config()
+    except OSError as e:
+        raise click.ClickException(f"could not unwrap Codex config: {e}") from e
 
     # `headroom init codex` also adds hooks that start the proxy on every Codex
     # session. Remove them first: whether other hooks remain decides if init's

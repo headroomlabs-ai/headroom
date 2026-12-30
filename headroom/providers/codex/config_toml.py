@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Collection, Iterator
 from typing import Any, cast
@@ -134,23 +135,33 @@ def table_path(line: str) -> list[str] | None:
     return path
 
 
-def _marker_candidates(content: str) -> dict[int, str]:
-    """Lines that can hold one of our markers, by index.
+def has_marker_line(content: str, marker: str) -> bool:
+    """True when ``marker`` is a comment line of its own, not text in a string."""
+    return any(line.strip() == marker for _, line in top_level_lines(content))
 
-    An unclosed bracket or string hides every line after it from
-    ``top_level_lines``. Nothing in a file that does not parse is known to be
-    inside a string, so there every line counts.
+
+_HEADROOM_MARKER_RE = re.compile(r"# --- (?:end )?Headroom\b.*---")
+
+
+def broken_value_hiding_marker(content: str) -> tuple[int, str] | None:
+    """Find a value that hides a Headroom marker in a file that does not parse.
+
+    A missing quote or bracket makes a value run on over the lines after it, so
+    they cannot be told apart from its text. Returns the line number the value
+    starts on and the parse error. None when every marker line can be trusted;
+    in a file that parses, a marker inside a value really is the user's text.
     """
     try:
         loads_codex_config(content)
-    except ValueError:
-        return dict(enumerate(split_toml_lines(content, keepends=True)))
-    return dict(top_level_lines(content))
-
-
-def has_marker_line(content: str, marker: str) -> bool:
-    """True when ``marker`` is a comment line of its own, not text in a string."""
-    return any(line.strip() == marker for line in _marker_candidates(content).values())
+    except ValueError as exc:
+        top_level = dict(top_level_lines(content))
+        start = 0
+        for index, line in enumerate(split_toml_lines(content)):
+            if index in top_level:
+                start = index
+            elif _HEADROOM_MARKER_RE.fullmatch(line.strip()):
+                return start + 1, str(exc)
+    return None
 
 
 def remove_marked_block(
@@ -171,7 +182,7 @@ def remove_marked_block(
     """
     while True:
         lines = split_toml_lines(content, keepends=True)
-        top_level = _marker_candidates(content)
+        top_level = dict(top_level_lines(content))
         start = next((i for i, line in top_level.items() if line.strip() == start_marker), None)
         end = next(
             (

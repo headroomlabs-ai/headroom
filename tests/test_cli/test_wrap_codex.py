@@ -2987,24 +2987,157 @@ def test_init_then_unwrap_codex_leaves_multiline_strings_alone(
     assert _unwrapped(runner, config_file) == {"developer_instructions": text}
 
 
-@pytest.mark.parametrize("broken", ['notify = ["a", "b"', 'x = """abc'])
-def test_unwrap_codex_removes_routing_from_a_config_that_does_not_parse(
-    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str
+@pytest.mark.parametrize(
+    ("broken", "after"),
+    [
+        ('notify = ["a", "b"', ""),
+        ('x = """abc', ""),
+        # Something after the block closes the value, so the block looks like its text.
+        ('notify = ["a"', "\n]\n"),
+        ('x = """abc', '\ny = """def\n'),
+        ('x = """abc', '\ny = """\ndef\n"""\n'),
+    ],
+)
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_changes_nothing_when_a_typo_hides_its_blocks(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    broken: str,
+    after: str,
+    snapshot: bool,
 ) -> None:
-    """A typo above init's block must not leave Codex routed once it is fixed."""
+    """Codex cannot load such a file either, so ask for a fix instead of guessing."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file, backup_file = wrap_mod._codex_config_paths()
+    hooks_file = config_file.parent / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, hooks_file)
+    routed = config_file.read_text(encoding="utf-8")
+    source = backup_file if snapshot else config_file
+    source.write_text(f'model = "gpt-5"\n{broken}\n{routed}{after}', encoding="utf-8")
+    before = {path: path.read_bytes() for path in config_file.parent.iterdir()}
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1, result.output
+    assert "inside the value that starts on line 2," in " ".join(result.output.split())
+    assert "no longer routed" not in result.output
+    assert {path: path.read_bytes() for path in config_file.parent.iterdir()} == before
+
+    source.write_text(f'model = "gpt-5"\n{routed}', encoding="utf-8")
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "127.0.0.1" not in config_file.read_text(encoding="utf-8")
+    assert not hooks_file.exists()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "# --- Headroom init features ---",
+        "# --- Headroom MCP server ---",
+        "# --- Headroom MCP server: serena ---",
+    ],
+)
+def test_unwrap_codex_changes_nothing_when_a_typo_hides_one_block(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, marker: str
+) -> None:
     _set_test_home(monkeypatch, tmp_path)
     config_file = tmp_path / ".codex" / "config.toml"
     config_file.parent.mkdir(parents=True)
     _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
-    config_file.write_text(f"{broken}\n{config_file.read_text(encoding='utf-8')}", encoding="utf-8")
+    content = config_file.read_text(encoding="utf-8") + (
+        "\n# --- Headroom MCP server: serena ---\n[mcp_servers.serena]\n"
+        'command = "serena"\n# --- end Headroom MCP server: serena ---\n'
+    )
+    assert content.count(f"{marker}\n") == 1
+    before, after = content.split(f"{marker}\n")
+    config_file.write_text(f'{before}typo = ["a"\n{marker}\n{after}', encoding="utf-8")
+    files = {path: path.read_bytes() for path in config_file.parent.iterdir()}
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1, result.output
+    line = before.count("\n") + 1
+    assert f"inside the value that starts on line {line}," in " ".join(result.output.split())
+    assert {path: path.read_bytes() for path in config_file.parent.iterdir()} == files
+
+
+def test_unwrap_codex_keeps_hooks_when_the_config_cannot_be_read(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    (tmp_path / ".codex" / "config.toml").mkdir(parents=True)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    before = hooks_file.read_bytes()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1
+    assert "could not unwrap Codex config" in result.output
+    assert hooks_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_cleans_a_config_saved_with_a_byte_order_mark(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, snapshot: bool
+) -> None:
+    """The mark sits on the first line, right in front of init's start marker."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file, backup_file = wrap_mod._codex_config_paths()
+    hooks_file = config_file.parent / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, hooks_file)
+    content = config_file.read_text(encoding="utf-8")
+    assert content.startswith("# --- Headroom init provider ---\n")
+    if snapshot:
+        # wrap never snapshots a config that has the MCP block.
+        content = content.partition(wrap_mod._CODEX_MCP_MARKER)[0]
+    source = backup_file if snapshot else config_file
+    source.write_text(f'{content}\n[tui]\ntheme = "dark"\n', encoding="utf-8-sig")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == {"tui": {"theme": "dark"}}
+
+
+# An empty typo is a file that parses.
+@pytest.mark.parametrize("typo", ["", "invalid = @", 'late = ["a"'])
+def test_unwrap_codex_cleans_around_a_typo_that_hides_nothing(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, typo: str
+) -> None:
+    """A syntax error elsewhere does not turn text in a closed string into settings."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    content = config_file.read_text(encoding="utf-8")
+    text = (
+        'Route like this:\nmodel_provider = "openai"\n[model_providers.headroom]\n'
+        'base_url = "http://127.0.0.1:9999/v1"\n'
+    )
+    instructions = f"developer_instructions = '''\n{text}'''\n"
+    table = "\n[model_providers.headroom]\n"
+    assert content.count(table) == 1
+    config_file.write_text(
+        content.replace(table, f"{instructions}{table}") + f"\n[tui]\n{typo}\n", encoding="utf-8"
+    )
 
     result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
 
     assert result.exit_code == 0, result.output
     cleaned = config_file.read_text(encoding="utf-8")
-    assert cleaned.startswith(f"{broken}\n")
-    assert "127.0.0.1" not in cleaned
-    assert "model_provider" not in cleaned
+    assert instructions in cleaned
+    assert cleaned.endswith(f"{typo}\n")
+    assert "127.0.0.1:8787" not in cleaned
+    assert 'model_provider = "headroom"' not in cleaned
     assert "mcp_servers" not in cleaned
 
 

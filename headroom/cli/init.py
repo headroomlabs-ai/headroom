@@ -761,6 +761,12 @@ def _strip_codex_init_feature_block(content: str) -> str:
     return _drop_empty_codex_features_table("\n\n".join(part for part in parts if part) + "\n")
 
 
+_CODEX_ORPHAN_PROVIDER_TABLE_RE = re.compile(
+    r"\[model_providers\.headroom\][^\[]*?"
+    r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*'
+)
+
+
 def _strip_codex_init_block(
     content: str, *, restore_provider: bool = True, keep_feature_flag: bool = False
 ) -> str:
@@ -769,8 +775,6 @@ def _strip_codex_init_block(
     ``keep_feature_flag`` leaves init's ``[features].hooks`` block in place, for
     when hooks other than Headroom's still rely on it.
     """
-    import re
-
     provider_snapshot = _codex_init_provider_snapshot(content)
 
     if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
@@ -802,12 +806,12 @@ def _strip_codex_init_block(
     content = _strip_codex_root_routing_orphans(content)
 
     # Strip any orphaned [model_providers.headroom] table that is recognisably ours.
-    orphan_headroom_table = re.compile(
-        r"(?ms)^\[model_providers\.headroom\][^\[]*?"
-        r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*?'
-        r"(?=^\[|\Z)"
-    )
-    content = orphan_headroom_table.sub("", content)
+    lines = split_toml_lines(content, keepends=True)
+    headers = [index for index, line in top_level_lines(content) if line.startswith("[")]
+    for start, end in reversed(list(zip(headers, [*headers[1:], len(lines)]))):
+        if _CODEX_ORPHAN_PROVIDER_TABLE_RE.fullmatch("".join(lines[start:end])):
+            del lines[start:end]
+    content = "".join(lines)
     if restore_provider and provider_snapshot is not None:
         content = content.rstrip() + "\n\n" + provider_snapshot
 
