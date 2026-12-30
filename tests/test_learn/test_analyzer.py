@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from headroom.learn.analyzer import (
+    _SYSTEM_PROMPT,
     SessionAnalyzer,
     _build_digest,
     _call_cli_llm,
@@ -58,6 +59,31 @@ def _tc(
         msg_index=msg_index,
         output_bytes=output_bytes or len(output),
     )
+
+
+class TestSystemPromptContract:
+    def test_prompt_budget(self):
+        # Count the schema too. Every analysis sends the entire system prompt.
+        assert len(_SYSTEM_PROMPT.split()) <= 400
+
+    def test_prompt_names_digest_sections(self):
+        for heading in (
+            "Detected Loops",
+            "Repeated Lookups Across Sessions",
+            "Prior Learned Patterns",
+        ):
+            assert heading in _SYSTEM_PROMPT
+
+    def test_prompt_schema_matches_parser(self):
+        schema = json.loads(_SYSTEM_PROMPT[_SYSTEM_PROMPT.index("{") :])
+        assert set(schema) == {"context_file_rules", "memory_file_rules"}
+        for rules in schema.values():
+            assert set(rules[0]) == {
+                "section",
+                "content",
+                "estimated_tokens_saved",
+                "evidence_count",
+            }
 
 
 # =============================================================================

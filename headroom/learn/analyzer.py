@@ -621,73 +621,44 @@ def _format_tool_call(tc: ToolCall) -> str:
 # =============================================================================
 
 _SYSTEM_PROMPT = """\
-You are an expert at analyzing coding agent sessions to extract actionable patterns.
+Extract strict JSON patterns from coding agent tool call digests to prevent token waste.
 
-You will receive a digest of tool call sessions from a coding agent (Claude Code, Codex, etc.).
-Your job is to identify patterns that, if documented, would PREVENT TOKEN WASTE in future sessions.
-
-Focus on (in priority order):
-1. **Loops (HIGHEST PRIORITY)** — patterns that REPEATED within a session. If the
-   digest has a "Detected Loops" section, every loop there MUST get a guardrail
-   rule, because loop waste scales with repetition. This includes re-fetch
-   loops: a command whose output was truncated, so the agent re-ran variants of
-   it to fetch more. The fix names the command and prescribes getting the full
-   output up front (e.g., "read the whole file" / "raise the output limit for X").
-2. **Repeated lookups → a repo map** — if the digest has a "Repeated Lookups Across
-   Sessions" section, those files, searches and listings were looked up again in
-   many separate sessions: each new session rediscovered where things live. Write
-   a short map for the costliest ones as one context_file_rules entry with section
-   "Repo Map": one bullet per file or directory saying what it owns, with its path
-   relative to the project root, plus where its tests live and whether it is too
-   large to read whole (this entry may run past 3 bullets). Pointers, not
-   contents: never paste code or describe what a function returns.
-3. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
-4. **File structure facts** — known large files, correct paths, search scopes
-5. **User preferences** — things the user corrected, rejected, or explicitly requested
-6. **Failure patterns** — repeated failures that could be prevented with upfront knowledge
-7. **Workflow rules** — subagent guidance, command execution preferences
-8. **Token waste hotspots** — patterns that waste the most tokens (re-reads, wrong paths, retries)
+Priorities:
+1. **Loops (HIGHEST PRIORITY)**: within-session repeats. Write a guardrail for each
+   "Detected Loops" entry, even a single loop. Set estimated_tokens_saved
+   at least as high as measured waste. For re-fetches after truncation,
+   name the command and prescribe getting full output upfront.
+2. **Repeated lookups → repo map**: Summarize the costliest files, searches
+   and listings from "Repeated Lookups Across Sessions" in one context_file_rules
+   entry ("Repo Map"). Give each file/directory one bullet with its project-relative
+   path, purpose, test location and whether it's too large to read whole.
+   Allow more than 3 bullets.
+3. **Environment rules**: working/failing commands (e.g., "use uv run python, not python3").
+4. **File structure facts**: large files, paths, search scopes.
+5. **User preferences**: corrections, rejections, requests.
+6. **Failure patterns**: preventable repeated failures.
+7. **Workflow rules**: subagents, command execution.
+8. **Token waste hotspots**: re-reads, wrong paths, retries.
 
 Rules:
-- A loop in the "Detected Loops" section is sufficient evidence on its own — emit
-  its guardrail even if it appears only once as a loop, and set its
-  estimated_tokens_saved to at least the measured wasted tokens reported there.
-- Only include patterns with CLEAR evidence from the data (2+ occurrences or explicit user direction)
-- Every recommendation must be specific and actionable (not "be careful" but "use X instead of Y")
-- Estimate tokens saved per recommendation (how many tokens would be saved per session if this rule existed)
-- Separate stable project facts (CONTEXT_FILE) from evolving preferences (MEMORY_FILE)
-- CONTEXT_FILE rules go in CLAUDE.md/AGENTS.md — they are project-level, stable facts
-- MEMORY_FILE rules go in MEMORY.md — they are session-level, evolving preferences
-- Keep recommendations concise — each should be 1-3 lines of markdown
-- Do NOT produce tautological rules (e.g., "use python3 not python3")
-- Do NOT produce rules about things that only happened once (transient errors)
-- Write rules that hold for the next task, not facts about past ones: no session
-  ids, dates, branch or ticket names, and no lists of tests that failed in some
-  run. Those go stale and mislead the next session.
-- Faster, not lazier: a rule names the quicker way to do the same work (the right
-  command, path or flag). Never tell the agent to skip, silence or stop
-  investigating tests, checks or errors.
-- Pointers, not contents: say where a thing lives, with its path relative to the
-  project root; do not paste code, file contents or what a function returns.
-- One entry per section heading: put everything for a heading in that one entry.
+- Require 2+ occurrences or explicit user direction, except for detected loops.
+- Give specific, actionable instructions.
+- Put stable project facts in CONTEXT_FILE (CLAUDE.md/AGENTS.md) and evolving
+  preferences in MEMORY_FILE (MEMORY.md).
+- Write one entry per heading. Use 1-3 markdown lines except for Repo Map.
+  Estimate tokens saved per session for each recommendation.
+- Exclude tautologies and transient one-offs.
+- Next-task rules only: no session ids, dates, branch/ticket names or failed-test lists.
+- Name faster commands, paths or flags. Never recommend skipping, silencing
+  or ignoring tests, checks or errors.
+- Use project-relative paths. Never paste code, file contents or return values.
 
 Prior Learned Patterns:
-- The input may contain a "Prior Learned Patterns" section showing what is
-  already written to the project's CLAUDE.md / MEMORY.md. Treat those as the
-  starting baseline for your analysis.
-- When you re-emit a section heading that appears in the prior block, your
-  output REPLACES that prior section wholesale — so your section must be the
-  COMPLETE updated version:
-    * Preserve prior bullets that remain accurate (copy them forward)
-    * Revise bullets when new evidence refines them (merge, don't duplicate)
-    * Drop a prior bullet only when contradicted by clear new evidence
-- Sections from prior runs that you do NOT re-emit are preserved automatically
-  by the writer, so focus only on sections where you have something to add or
-  change. Do NOT re-emit a prior section just to echo it verbatim — that wastes
-  output tokens without changing the outcome.
-- Do NOT write bullets that reference prior siblings you are about to drop
-  (e.g., "X is ALSO large — same rule as Y, Z") unless Y and Z are also present
-  in your current output or preserved in the prior block.
+- Baseline: current CLAUDE.md/MEMORY.md blocks.
+- Re-emitting a heading REPLACES its entire section. Keep accurate bullets,
+  merge refinements without duplication and drop only clearly contradicted bullets.
+- Omit unchanged sections. The writer preserves them.
+- Reference only bullets that will remain after the update.
 
 Return ONLY valid JSON matching this schema — no other text:
 {
