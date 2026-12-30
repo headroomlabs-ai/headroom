@@ -126,7 +126,9 @@ async def test_ccr_continuation_present_null_usage_does_not_502(gemini_request) 
 class _ThinkingContinuationHandler(_CcrHandler):
     """Continuation from a thinking model: thoughts are billed as a separate bucket."""
 
-    async def handle_response(self, resp_json, contents, native_fns, api_call_fn, provider):  # noqa: ANN001, ANN201
+    async def handle_response(
+        self, resp_json, contents, native_fns, api_call_fn, provider, history=None
+    ):  # noqa: ANN001, ANN201
         return {
             "candidates": [{"content": {"parts": [{"text": "resolved"}]}}],
             "usageMetadata": {

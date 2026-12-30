@@ -10,7 +10,11 @@ from __future__ import annotations
 import json
 import time
 
-from headroom.transforms.compaction_codec import expand_compacted, factor_values
+from headroom.transforms.compaction_codec import (
+    MAX_PATH_SEGMENTS,
+    expand_compacted,
+    factor_values,
+)
 from headroom.transforms.smart_crusher import SmartCrusher
 
 
@@ -60,6 +64,32 @@ def test_decoded_output_is_bounded_by_the_text() -> None:
     start = time.perf_counter()
     assert expand_compacted(text) is None
     assert time.perf_counter() - start < 2.0
+
+
+def test_legacy_empty_path_segment_artifacts_still_decode() -> None:
+    # Older SmartCrusher releases emitted ``:int`` / ``meta.:int``; the
+    # decoder still reads them and charges every allocated object.
+    assert expand_compacted("[40]{:int}\n" + "1\n" * 40) == [{"": 1}] * 40
+    assert expand_compacted("[40]{meta.:int}\n" + "1\n" * 40) == [{"meta": {"": 1}}] * 40
+    assert expand_compacted("[1]{a..b:string}\nx\n") == [{"a": {"": {"b": "x"}}}]
+
+
+def test_deep_empty_segment_table_is_charged_per_allocated_object() -> None:
+    # 40 short rows with 64 empty segments each still charge 5 * (1 + 64)
+    # per cell, overflowing the 64x output budget.
+    name = "." * (MAX_PATH_SEGMENTS - 1)
+    text = f"[40]{{{name}:int}}\n" + "1\n" * 40
+    assert expand_compacted(text) is None
+
+
+def test_deep_path_cells_are_charged_per_allocated_object() -> None:
+    # A 64-segment name is legal (see the parity fixtures) and each present
+    # cell allocates 64 nested objects. Charging only path characters let
+    # these 50 short rows stay under the 64x cap; charging the allocated
+    # objects rejects the render. Mirrors the Rust decoder's test.
+    name = ".".join(["a"] * MAX_PATH_SEGMENTS)
+    text = f"[50]{{{name}:string}}\n" + '""\n' * 50
+    assert expand_compacted(text) is None
 
 
 def test_header_and_legend_lines_hold_no_cr() -> None:
