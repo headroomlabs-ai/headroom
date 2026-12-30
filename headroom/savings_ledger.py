@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom import paths as _paths
+from headroom.fileperms import open_owner_only, restrict_fd_to_owner
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 
 # Reuse the proxy tracker's pricing + normalization so MCP and proxy events
@@ -491,7 +492,7 @@ def record_savings_event(
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, separators=(",", ":")) + "\n"
-        with open(target, "a", encoding="utf-8") as handle:
+        with open_owner_only(target, "a", encoding="utf-8") as handle:
             if _HAS_FCNTL and fcntl is not None:
                 fcntl.flock(handle, fcntl.LOCK_EX)
             try:
@@ -823,7 +824,27 @@ def _maybe_compact(target: Path) -> None:
     now = _utc_now()
     cutoff = now - timedelta(days=DEFAULT_RETENTION_DAYS)
     try:
-        with open(target, "r+", encoding="utf-8") as handle:
+        if hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+            fd = os.open(target, flags)
+            try:
+                restrict_fd_to_owner(fd)
+                handle = open(fd, "r+", encoding="utf-8", closefd=True)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    # open() may already have taken and closed fd on failure.
+                    pass
+                raise
+        else:
+            handle = open(target, "r+", encoding="utf-8")
+            try:
+                restrict_fd_to_owner(handle.fileno())
+            except BaseException:
+                handle.close()
+                raise
+        with handle:
             if _HAS_FCNTL and fcntl is not None:
                 fcntl.flock(handle, fcntl.LOCK_EX)
             try:

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +12,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from headroom import savings_ledger as L  # noqa: E402
+from headroom.fileperms import OWNER_ONLY_SUPPORTED  # noqa: E402
 from headroom.proxy.helpers import extract_tags  # noqa: E402
 from headroom.proxy.outcome import RequestOutcome, emit_request_outcome  # noqa: E402
 from headroom.proxy.savings_attribution import public_tags  # noqa: E402
@@ -816,3 +819,46 @@ def test_public_stats_do_not_reveal_queried_session_ids(tmp_path, monkeypatch):
         assert "private-run" not in body
         by_path = stats_resp.json()["proxy_inbound"]["by_path"]
         assert by_path["/stats/sessions/{session_id}"] == 2
+
+
+@pytest.mark.skipif(not OWNER_ONLY_SUPPORTED, reason="POSIX mode bits only")
+def test_savings_ledger_enforces_owner_only_permissions_and_rejects_symlinks(tmp_path, monkeypatch):
+    ledger = tmp_path / "events.jsonl"
+    assert L.record_savings_event(
+        tokens_before=1000,
+        tokens_after=400,
+        session="sess-private",
+        path=ledger,
+    )
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+
+    # Pre-existing world-readable ledger is tightened to 0o600 on next write.
+    os.chmod(ledger, 0o644)
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o644
+    assert L.record_savings_event(
+        tokens_before=800,
+        tokens_after=300,
+        session="sess-private",
+        path=ledger,
+    )
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+
+    # Compaction also tightens legacy permissions and refuses symlinks.
+    monkeypatch.setattr(L, "_compact_min_size", 0)
+    os.chmod(ledger, 0o644)
+    L._maybe_compact(ledger)
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+
+    # Symlink target is refused without creating or writing to the destination.
+    target = tmp_path / "victim.jsonl"
+    target.write_text("", encoding="utf-8")
+    symlink = tmp_path / "link.jsonl"
+    symlink.symlink_to(target)
+    assert not L.record_savings_event(
+        tokens_before=500,
+        tokens_after=200,
+        session="sess-symlink",
+        path=symlink,
+    )
+    L._maybe_compact(symlink)
+    assert target.read_text(encoding="utf-8") == ""
