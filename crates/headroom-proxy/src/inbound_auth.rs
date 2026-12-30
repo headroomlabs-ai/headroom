@@ -180,7 +180,7 @@ fn is_hello_probe(method: &Method, path: &str) -> bool {
 pub struct NonLocalCaller;
 
 /// Request extension: the [`RELAY_PROOF_HEADER`] value to send upstream,
-/// set only for a non-local caller that presented the token here. Sent
+/// set only for a caller that presented the token here, local or not. Sent
 /// only to a loopback upstream (see [`upstream_takes_relay_proof`]).
 #[derive(Clone, Debug)]
 pub struct RelayProof(pub HeaderValue);
@@ -193,19 +193,19 @@ pub const NON_LOCAL_HOST: &str = "headroom-remote.invalid";
 
 /// What the front tells its upstream about a caller it relays, on HTTP and
 /// WebSocket alike: the remote marker for a [`NonLocalCaller`], and, when
-/// that caller presented the token and the upstream is a `--python-upstream`
-/// address that may take it, the relay proof standing in for the stripped
-/// token. A local caller's request is left as it is.
+/// the caller (local or not) presented the token and the upstream is a
+/// `--python-upstream` address that may take it, the relay proof standing in
+/// for the stripped token. A caller local to a containerised front is not
+/// local to a Python proxy on the host, which sees the bridge gateway.
 pub(crate) fn insert_relay_identity(
     headers: &mut HeaderMap,
     extensions: &axum::http::Extensions,
     upstream: &url::Url,
     python_upstream: bool,
 ) {
-    if extensions.get::<NonLocalCaller>().is_none() {
-        return;
+    if extensions.get::<NonLocalCaller>().is_some() {
+        headers.insert(FRONT_REMOTE_HEADER, HeaderValue::from_static("1"));
     }
-    headers.insert(FRONT_REMOTE_HEADER, HeaderValue::from_static("1"));
     if let Some(proof) = extensions.get::<RelayProof>() {
         if python_upstream && upstream_takes_relay_proof(upstream) {
             headers.insert(RELAY_PROOF_HEADER, proof.0.clone());
@@ -317,8 +317,8 @@ fn is_loopback_host_header(value: Option<&str>) -> bool {
 /// loopback is the shape of a browser page whose hostname was pointed at
 /// 127.0.0.1, so it is treated like a remote peer: with a token configured
 /// it must present it (401 otherwise), and without one it is refused (403).
-/// A non-local caller that presented the token is forwarded with a
-/// [`RelayProof`]; the credential itself is removed before forwarding.
+/// Any caller that presented the token is forwarded with a [`RelayProof`];
+/// the credential itself is removed before forwarding.
 pub async fn inbound_gate(
     State(token): State<Option<ProxyToken>>,
     mut req: Request<Body>,
@@ -356,23 +356,21 @@ pub async fn inbound_gate(
         if is_hello_probe(req.method(), req.uri().path()) {
             return StatusCode::OK.into_response();
         }
-        if !local && !is_health_probe(req.method(), req.uri().path()) {
-            let provided = read_proxy_token(req.headers());
-            if !provided.is_some_and(|p| token.matches(p)) {
-                tracing::warn!(
-                    event = "proxy_auth_rejected",
-                    method = %req.method(),
-                    path = req.uri().path(),
-                    peer = ?peer,
-                    reason = if provided.is_none() { "missing_token" } else { "bad_token" },
-                );
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "unauthorized" })),
-                )
-                    .into_response();
-            }
-            authenticated = true;
+        let provided = read_proxy_token(req.headers());
+        authenticated = provided.is_some_and(|p| token.matches(p));
+        if !local && !authenticated && !is_health_probe(req.method(), req.uri().path()) {
+            tracing::warn!(
+                event = "proxy_auth_rejected",
+                method = %req.method(),
+                path = req.uri().path(),
+                peer = ?peer,
+                reason = if provided.is_none() { "missing_token" } else { "bad_token" },
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
         }
         let headers = req.headers_mut();
         headers.remove(PROXY_TOKEN_HEADER);
@@ -396,10 +394,10 @@ pub async fn inbound_gate(
     }
     if !local {
         req.extensions_mut().insert(NonLocalCaller);
-        if let (true, Some(token)) = (authenticated, &token) {
-            if let Ok(proof) = HeaderValue::from_str(&token.relay_proof()) {
-                req.extensions_mut().insert(RelayProof(proof));
-            }
+    }
+    if let (true, Some(token)) = (authenticated, &token) {
+        if let Ok(proof) = HeaderValue::from_str(&token.relay_proof()) {
+            req.extensions_mut().insert(RelayProof(proof));
         }
     }
     next.run(req).await
