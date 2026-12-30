@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from headroom.ccr.tool_injection import CCRToolInjector
 from headroom.proxy.ccr_marker_policy import has_new_ccr_markers
 
@@ -189,3 +191,45 @@ def test_has_new_ccr_markers_returns_false_without_current_hashes() -> None:
         )
         is False
     )
+
+
+@pytest.mark.parametrize("path", ["single", "batch", "remote"])
+def test_kompress_keeps_text_verbatim_when_the_store_refuses_it(monkeypatch, path) -> None:
+    from headroom.transforms.kompress_compressor import KompressCompressor
+    from headroom.transforms.kompress_remote import RemoteKompressCompressor
+
+    text = "line one\nline two\nline three " * 20
+    if path == "remote":
+
+        class _Response:
+            status_code = 200
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"compressed": "short text", "compression_ratio": 0.2}
+
+        class _Client:
+            def post(self, url, headers=None, json=None):  # noqa: A002, ANN001
+                return _Response()
+
+        monkeypatch.setattr(
+            "headroom.transforms.kompress_remote.store_kompress_in_ccr", lambda *a, **k: None
+        )
+        remote = RemoteKompressCompressor("https://ml.example.invalid")
+        remote._client = _Client()
+        remote.config.enable_ccr = True
+        assert remote.compress(text).compressed == text
+        return
+
+    compressor = KompressCompressor()
+    compressor.config.enable_ccr = True
+    monkeypatch.setattr(compressor, "_should_use_sequential_fallback", lambda: False)
+    monkeypatch.setattr(compressor, "_store_in_ccr", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "headroom.transforms.kompress_compressor._load_kompress",
+        lambda *a, **k: (_FakeModel(), _FakeTokenizer(), "onnx"),
+    )
+    result = compressor.compress(text) if path == "single" else compressor.compress_batch([text])[0]
+    assert result.compressed == text

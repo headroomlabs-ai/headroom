@@ -140,6 +140,11 @@ pub struct DiffCompressionResult {
     pub hunks_kept: usize,
     pub hunks_removed: usize,
     pub cache_key: Option<String>,
+    /// True when changed lines were omitted (a collapsed lockfile, files
+    /// past `max_files`, hunks past `max_hunks_per_file`). Such output is
+    /// recoverable only through `cache_key`; context trimming alone does
+    /// not set it.
+    pub changes_dropped: bool,
 }
 
 /// Sidecar stats. Not part of the parity output; surfaced to callers and
@@ -349,20 +354,76 @@ impl DiffCompressor {
         // `max_hunks_per_file` fires).
         score_hunks(&mut diff_files, context);
 
-        // File cap: if too many, sort by total changes (most first) and
-        // keep the top `max_files`. The dropped files' names are kept in
-        // stats for observability — Python silently discards them.
+        // Collapse noisy lockfiles and generated assets before capping files so
+        // they cannot dominate token budgets or crowd out real source diffs.
+        let mut collapsed_any_lockfile = false;
+        for file in diff_files.iter_mut() {
+            let norm_path = normalized_diff_path(file);
+            let old_norm = strip_git_path_decorations(&file.old_file);
+            let new_norm = strip_git_path_decorations(&file.new_file);
+            if is_lockfile_or_generated(&norm_path)
+                || is_lockfile_or_generated(&old_norm)
+                || is_lockfile_or_generated(&new_norm)
+            {
+                let adds = file.total_additions();
+                let dels = file.total_deletions();
+                if adds + dels > 20 {
+                    // Preserve any trailing `git format-patch` email envelope
+                    // (signature `-- ` + next commit headers) attached to the last hunk.
+                    let trailing_envelope = extract_trailing_patch_envelope(&file.hunks);
+                    collapsed_any_lockfile = true;
+                    file.hunks = vec![DiffHunk {
+                        header: format!("{COLLAPSED_HUNK_PREFIX} +{adds} -{dels} lines]"),
+                        lines: trailing_envelope,
+                        additions: adds,
+                        deletions: dels,
+                        context_lines: 0,
+                        score: 0.0,
+                    }];
+                }
+            }
+        }
+
+        // File cap: if too many, prioritize source files over lockfiles/fixtures,
+        // then sort by change volume to SELECT which files survive, and restore
+        // surviving files to original appearance order so multi-commit
+        // `git format-patch` headers stay attached to their own diffs.
+        let mut dropped_file_names: Vec<String> = Vec::new();
+        // Envelopes of dropped files with no surviving file after them.
+        let mut trailing_envelope: Vec<String> = Vec::new();
         if diff_files.len() > self.config.max_files {
-            diff_files.sort_by(|a, b| {
-                let a_changes = a.total_additions() + a.total_deletions();
-                let b_changes = b.total_additions() + b.total_deletions();
-                b_changes.cmp(&a_changes)
+            let mut indexed: Vec<(usize, DiffFile)> = diff_files.into_iter().enumerate().collect();
+            indexed.sort_by(|(_, a), (_, b)| {
+                let a_prio = file_priority_tier(a);
+                let b_prio = file_priority_tier(b);
+                b_prio.cmp(&a_prio).then_with(|| {
+                    let a_changes = a.total_additions() + a.total_deletions();
+                    let b_changes = b.total_additions() + b.total_deletions();
+                    b_changes.cmp(&a_changes)
+                })
             });
-            let dropped: Vec<DiffFile> = diff_files.split_off(self.config.max_files);
+            let mut dropped: Vec<(usize, DiffFile)> = indexed.split_off(self.config.max_files);
+            dropped_file_names = dropped
+                .iter()
+                .map(|(_, f)| normalized_diff_path(f))
+                .collect();
             stats.files_dropped = dropped
                 .iter()
-                .map(|f| format!("{} -> {}", f.old_file, f.new_file))
+                .map(|(_, f)| format!("{} -> {}", f.old_file, f.new_file))
                 .collect();
+            // Restore surviving files to their original order, handing each
+            // dropped file's patch envelope to the next surviving file so
+            // commit subjects stay ahead of their own diffs.
+            indexed.sort_by_key(|(orig_idx, _)| *orig_idx);
+            dropped.sort_by_key(|(orig_idx, _)| *orig_idx);
+            let mut dropped = dropped.into_iter().peekable();
+            for (orig_idx, file) in indexed.iter_mut() {
+                while let Some((_, gone)) = dropped.next_if(|(i, _)| i < orig_idx) {
+                    file.leading_lines.extend(patch_envelope(&gone));
+                }
+            }
+            trailing_envelope = dropped.flat_map(|(_, f)| patch_envelope(&f)).collect();
+            diff_files = indexed.into_iter().map(|(_, f)| f).collect();
         }
         stats.files_kept = diff_files.len();
 
@@ -434,6 +495,10 @@ impl DiffCompressor {
             let selected_count = selected.len();
             let mut compressed_hunks: Vec<DiffHunk> = Vec::with_capacity(selected_count);
             for hunk in selected {
+                if hunk.header.starts_with(COLLAPSED_HUNK_PREFIX) {
+                    compressed_hunks.push(hunk);
+                    continue;
+                }
                 for trimmed in reduce_context(&hunk, self.config.max_context_lines) {
                     if trimmed.lines.len() > largest_kept {
                         largest_kept = trimmed.lines.len();
@@ -467,17 +532,19 @@ impl DiffCompressor {
         let mut compressed_output = format_output(
             &pre_diff_lines,
             &compressed_files,
-            files_affected,
             total_additions,
             total_deletions,
             hunks_removed_total,
+            &dropped_file_names,
+            &trailing_envelope,
         );
         let compressed_line_count = count_split_lines(&compressed_output);
 
         // CCR layer: hash original with MD5[:24], append retrieval marker
-        // *only* if compression met `min_compression_ratio_for_ccr`. Python
-        // hardcodes 0.8 (>20% savings); we expose it as a config knob with
-        // the same default.
+        // if compression met `min_compression_ratio_for_ccr` (Python
+        // hardcodes 0.8, >20% savings) or if any changed lines were
+        // dropped: those are recoverable only through the key, however
+        // little the output saved.
         //
         // CRITICAL: `compressed_line_count` is captured BEFORE the CCR marker
         // is appended, both for the marker's own text ("compressed to N")
@@ -485,10 +552,14 @@ impl DiffCompressor {
         // line than `compressed_line_count` reports, by design — Python
         // does the same. Mismatching this by recounting after the append
         // breaks parity by 1.
+        let changes_dropped =
+            collapsed_any_lockfile || !dropped_file_names.is_empty() || hunks_removed_total > 0;
         let savings_threshold = self.config.min_compression_ratio_for_ccr;
         let mut cache_key: Option<String> = None;
         if self.config.enable_ccr
-            && (compressed_line_count as f64) < (original_line_count as f64) * savings_threshold
+            && (changes_dropped
+                || (compressed_line_count as f64)
+                    < (original_line_count as f64) * savings_threshold)
         {
             let key = md5_hex_24(ccr_source);
             compressed_output.push('\n');
@@ -538,11 +609,15 @@ impl DiffCompressor {
             hunks_kept: hunks_kept_total,
             hunks_removed: hunks_removed_total,
             cache_key,
+            changes_dropped,
         };
 
         (result, emit_span_and_return(stats))
     }
 }
+
+/// Header of the placeholder hunk that replaces a collapsed lockfile diff.
+const COLLAPSED_HUNK_PREFIX: &str = "[generated/lockfile diff collapsed:";
 
 // ─── Internal types ────────────────────────────────────────────────────────
 
@@ -583,6 +658,10 @@ struct DiffFile {
     /// Full original `Binary files X and Y differ` line if present.
     /// Captured so we can detect when emit simplifies to `Binary files differ`.
     original_binary_line: Option<String>,
+    /// `git format-patch` envelopes (signature + next commit headers) taken
+    /// from files the `max_files` cap dropped before this one, emitted
+    /// ahead of this file's header so each commit's subject stays in place.
+    leading_lines: Vec<String>,
 }
 
 impl DiffFile {
@@ -728,6 +807,7 @@ fn parse_diff(lines: &[&str]) -> ParsedDiff {
                 original_new_file_mode_line: None,
                 original_deleted_file_mode_line: None,
                 original_binary_line: None,
+                leading_lines: Vec::new(),
             });
             continue;
         }
@@ -1355,10 +1435,11 @@ fn format_range(sign: char, next_line: usize, count: usize, combined: bool) -> S
 fn format_output(
     pre_diff_lines: &[String],
     files: &[DiffFile],
-    files_affected: usize,
     total_additions: usize,
     total_deletions: usize,
     hunks_removed: usize,
+    dropped_file_names: &[String],
+    trailing_envelope: &[String],
 ) -> String {
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -1369,6 +1450,7 @@ fn format_output(
     }
 
     for f in files {
+        out_lines.extend(f.leading_lines.iter().cloned());
         out_lines.push(f.header.clone());
 
         // Bug-fix: emit rename / similarity / dissimilarity / copy marker
@@ -1381,13 +1463,25 @@ fn format_output(
         }
 
         if f.is_new_file {
-            out_lines.push("new file mode 100644".into());
+            out_lines.push(
+                f.original_new_file_mode_line
+                    .clone()
+                    .unwrap_or_else(|| "new file mode 100644".into()),
+            );
         } else if f.is_deleted_file {
-            out_lines.push("deleted file mode 100644".into());
+            out_lines.push(
+                f.original_deleted_file_mode_line
+                    .clone()
+                    .unwrap_or_else(|| "deleted file mode 100644".into()),
+            );
         }
 
         if f.is_binary {
-            out_lines.push("Binary files differ".into());
+            out_lines.push(
+                f.original_binary_line
+                    .clone()
+                    .unwrap_or_else(|| "Binary files differ".into()),
+            );
             continue;
         }
 
@@ -1406,7 +1500,30 @@ fn format_output(
         }
     }
 
+    out_lines.extend(trailing_envelope.iter().cloned());
+
+    if !dropped_file_names.is_empty() {
+        const MAX_SHOWN: usize = 8;
+        let shown: Vec<&str> = dropped_file_names
+            .iter()
+            .take(MAX_SHOWN)
+            .map(String::as_str)
+            .collect();
+        let more = if dropped_file_names.len() > MAX_SHOWN {
+            format!(", +{} more", dropped_file_names.len() - MAX_SHOWN)
+        } else {
+            String::new()
+        };
+        out_lines.push(format!(
+            "[{} files omitted by max_files: {}{}]",
+            dropped_file_names.len(),
+            shown.join(", "),
+            more
+        ));
+    }
+
     // Summary footer — only when we touched at least one file.
+    let files_affected = files.len();
     if hunks_removed > 0 || files_affected > 0 {
         let mut parts = Vec::with_capacity(3);
         parts.push(format!("{} files changed", files_affected));
@@ -1418,6 +1535,141 @@ fn format_output(
     }
 
     out_lines.join("\n")
+}
+
+fn extract_trailing_patch_envelope(hunks: &[DiffHunk]) -> Vec<String> {
+    let Some(last) = hunks.last() else {
+        return Vec::new();
+    };
+    let parents = hunk_parents(&last.header);
+    let ranges = parse_hunk_ranges(&last.header, parents);
+    let body_len = ranges
+        .as_ref()
+        .map_or(last.lines.len(), |r| hunk_body_len(&last.lines, parents, r));
+    // The envelope starts at the `-- ` signature, or, when Git omitted it
+    // (`--no-signature`), at the next patch's mbox `From <sha> <date>` line.
+    let start = (body_len..last.lines.len())
+        .find(|&i| last.lines[i] == "-- ")
+        .or_else(|| (body_len..last.lines.len()).find(|&i| is_mbox_from_line(&last.lines[i])));
+    start.map_or_else(Vec::new, |i| last.lines[i..].to_vec())
+}
+
+/// `git format-patch` opens every patch with `From <sha> Mon Sep 17 00:00:00 2001`
+/// (a fixed date that marks the line as a format-patch separator).
+fn is_mbox_from_line(line: &str) -> bool {
+    line.starts_with("From ") && line.ends_with(" Mon Sep 17 00:00:00 2001")
+}
+
+/// Every `git format-patch` envelope line a file carries: envelopes it
+/// inherited from earlier dropped files plus its own trailing one. A
+/// collapsed lockfile's placeholder hunk holds only its envelope.
+fn patch_envelope(file: &DiffFile) -> Vec<String> {
+    let mut lines = file.leading_lines.clone();
+    match file.hunks.last() {
+        Some(h) if h.header.starts_with(COLLAPSED_HUNK_PREFIX) => {
+            lines.extend(h.lines.iter().cloned())
+        }
+        _ => lines.extend(extract_trailing_patch_envelope(&file.hunks)),
+    }
+    lines
+}
+
+fn strip_git_path_decorations(raw: &str) -> String {
+    let mut s = raw
+        .strip_prefix("+++ ")
+        .or_else(|| raw.strip_prefix("--- "))
+        .unwrap_or(raw);
+    if let Some((before_tab, _)) = s.split_once('\t') {
+        s = before_tab;
+    }
+    s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+    }
+    if let Some(rest) = s.strip_prefix("b/").or_else(|| s.strip_prefix("a/")) {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Extract a normalized path for a `DiffFile`, falling back to `rename to` or
+/// `diff --git a/... b/...` when textual `---`/`+++` lines are absent (binary,
+/// pure rename, or mode-only sections).
+fn normalized_diff_path(file: &DiffFile) -> String {
+    if !file.new_file.is_empty() && !file.new_file.ends_with("/dev/null") {
+        let p = strip_git_path_decorations(&file.new_file);
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    if !file.old_file.is_empty() && !file.old_file.ends_with("/dev/null") {
+        let p = strip_git_path_decorations(&file.old_file);
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    for rl in &file.rename_lines {
+        if let Some(rest) = rl
+            .strip_prefix("rename to ")
+            .or_else(|| rl.strip_prefix("copy to "))
+        {
+            let p = strip_git_path_decorations(rest);
+            if !p.is_empty() {
+                return p;
+            }
+        }
+    }
+    if let Some(rest) = file.header.strip_prefix("diff --git ") {
+        if let Some((_, rhs)) = rest.rsplit_once(" b/") {
+            return strip_git_path_decorations(rhs);
+        }
+        if let Some(last) = rest.split_whitespace().last() {
+            return strip_git_path_decorations(last);
+        }
+    }
+    file.header.clone()
+}
+
+fn is_lockfile_or_generated(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        basename,
+        "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "cargo.lock"
+            | "uv.lock"
+            | "poetry.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "go.sum"
+            | "bun.lock"
+            | "bun.lockb"
+    ) || basename.ends_with(".min.js")
+        || basename.ends_with(".min.css")
+        || basename.ends_with(".pb.go")
+        || basename.ends_with(".snap")
+}
+
+/// Priority tier for `max_files` ranking:
+/// 2 = application source code / root config, 1 = tests / fixtures / docs, 0 = lockfiles / generated.
+fn file_priority_tier(file: &DiffFile) -> u8 {
+    let p = normalized_diff_path(file).to_ascii_lowercase();
+    if is_lockfile_or_generated(&p) {
+        return 0;
+    }
+    if p.contains("fixtures/")
+        || p.contains("fixture/")
+        || p.contains("__snapshots__/")
+        || p.starts_with("tests/")
+        || p.contains("/tests/")
+        || p.starts_with("docs/")
+        || p.ends_with(".md")
+    {
+        return 1;
+    }
+    2
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -1433,6 +1685,7 @@ fn pass_through_result(content: &str, line_count: usize) -> DiffCompressionResul
         hunks_kept: 0,
         hunks_removed: 0,
         cache_key: None,
+        changes_dropped: false,
     }
 }
 
@@ -2322,5 +2575,273 @@ mod tests {
         assert!(r.compressed.contains("diff --git a/x.py b/x.py"));
         assert!(r.compressed.contains("-a"));
         assert!(r.compressed.contains("+b"));
+    }
+
+    #[test]
+    fn lockfile_collapsed_and_source_prioritized_over_fixtures() {
+        let mut parts = Vec::new();
+        let mut lock_body = String::new();
+        for i in 0..80 {
+            lock_body.push_str(&format!("-old_{i}\n+new_{i}\n"));
+        }
+        parts.push(format!(
+            "diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,80 +1,80 @@\n{lock_body}"
+        ));
+        for i in 0..22 {
+            parts.push(format!(
+                "diff --git a/tests/fixtures/f_{i:02}.json b/tests/fixtures/f_{i:02}.json\nindex 111..222 100644\n--- a/tests/fixtures/f_{i:02}.json\n+++ b/tests/fixtures/f_{i:02}.json\n@@ -1,5 +1,5 @@\n-a\n+b\n-c\n+d\n"
+            ));
+        }
+        parts.push(
+            "diff --git a/src/auth.py b/src/auth.py\nindex 333..444 100644\n--- a/src/auth.py\n+++ b/src/auth.py\n@@ -1,3 +1,3 @@\n-return True\n+return False\n".into()
+        );
+        parts.push(
+            "diff --git a/scripts/deploy.sh b/scripts/deploy.sh\nnew file mode 100755\nindex 000..555\n--- /dev/null\n+++ b/scripts/deploy.sh\n@@ -0,0 +1,2 @@\n+#!/usr/bin/env bash\n+echo ok\n".into()
+        );
+        let input = parts.concat();
+        let r = DiffCompressor::default().compress(&input, "");
+        assert!(r.compressed.contains("src/auth.py"), "source file dropped");
+        assert!(
+            r.compressed.contains("new file mode 100755"),
+            "executable mode lost"
+        );
+        assert!(r.compressed.contains("files omitted by max_files:"));
+    }
+
+    #[test]
+    fn lockfile_with_spaces_collapses_and_emits_ccr_even_under_20pct_savings() {
+        let mut parts = Vec::new();
+        let mut lock_body = String::new();
+        for i in 0..22 {
+            lock_body.push_str(&format!("+dep_{i} = \"1.0\"\n"));
+        }
+        parts.push(format!(
+            "diff --git a/workspace app/Cargo.lock b/workspace app/Cargo.lock\nindex 111..222 100644\n--- a/workspace app/Cargo.lock\t\n+++ b/workspace app/Cargo.lock\t\n@@ -1,1 +1,23 @@\n header\n{lock_body}"
+        ));
+        for i in 0..16 {
+            let mut body = String::new();
+            for j in 0..8 {
+                body.push_str(&format!("-old_{i}_{j}\n+new_{i}_{j}\n"));
+            }
+            parts.push(format!(
+                "diff --git a/src/mod_{i}.py b/src/mod_{i}.py\nindex 111..222 100644\n--- a/src/mod_{i}.py\n+++ b/src/mod_{i}.py\n@@ -1,8 +1,8 @@\n{body}"
+            ));
+        }
+        let input = parts.concat();
+        let r = DiffCompressor::default().compress(&input, "");
+        assert!(r.compressed.contains("[generated/lockfile diff collapsed:"));
+        assert!(
+            r.cache_key.is_some(),
+            "collapsed lockfile must emit CCR key"
+        );
+    }
+
+    #[test]
+    fn lockfile_collapse_preserves_format_patch_envelope() {
+        let mut lock_body = String::new();
+        for i in 0..30 {
+            lock_body.push_str(&format!("-old_{i}\n+new_{i}\n"));
+        }
+        let input = format!(
+            "From 1111111 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/2] bump lock\n\n\
+diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n\
+@@ -1,30 +1,30 @@\n{lock_body}-- \n2.40.0\n\n\
+From 2222222 Mon Sep 17 00:00:00 2001\nAuthor: Alice <a@example.com>\nSubject: [PATCH 2/2] accept older dep\n\n\
+diff --git a/src/lib.rs b/src/lib.rs\nindex 333..444 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+@@ -1,2 +1,2 @@\n-v1\n+v2\n"
+        );
+        let r = DiffCompressor::default().compress(&input, "");
+        assert!(r.compressed.contains("[generated/lockfile diff collapsed:"));
+        assert!(
+            r.compressed
+                .contains("Subject: [PATCH 2/2] accept older dep"),
+            "second commit message lost:\n{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn file_cap_keeps_patch_envelope_of_dropped_lockfile() {
+        let mut lock_body = String::new();
+        for i in 0..40 {
+            lock_body.push_str(&format!("-old_{i}\n+new_{i}\n"));
+        }
+        let mut input = format!(
+            "From 1111111 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/2] bump lock\n\n\
+diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n\
+@@ -1,40 +1,40 @@\n{lock_body}-- \n2.40.0\n\n\
+From 2222222 Mon Sep 17 00:00:00 2001\nAuthor: Alice <a@example.com>\n\
+Subject: [PATCH 2/2] explain compatibility\n\n"
+        );
+        for i in 0..20 {
+            input.push_str(&format!(
+                "diff --git a/src/m{i:02}.rs b/src/m{i:02}.rs\nindex 333..444 100644\n\
+--- a/src/m{i:02}.rs\n+++ b/src/m{i:02}.rs\n@@ -1,1 +1,1 @@\n-v1\n+v2\n"
+            ));
+        }
+        input.push_str("-- \n2.40.0\n");
+        let r = DiffCompressor::default().compress(&input, "");
+        let out = &r.compressed;
+        assert!(
+            out.contains("files omitted by max_files: Cargo.lock"),
+            "{out}"
+        );
+        let subject = out
+            .find("Subject: [PATCH 2/2] explain compatibility")
+            .unwrap_or_else(|| panic!("second patch subject lost:\n{out}"));
+        assert!(out.contains("Author: Alice <a@example.com>"), "{out}");
+        let first_source = out.find("diff --git a/src/m00.rs").expect("source kept");
+        assert!(subject < first_source, "subject after its diffs:\n{out}");
+    }
+
+    /// `git format-patch --stdout --no-signature -2`: no `-- ` line separates
+    /// the lockfile's last hunk from the next patch's mbox headers.
+    #[test]
+    fn file_cap_keeps_next_patch_envelope_without_signature() {
+        let mut lock_body = String::new();
+        for i in 0..40 {
+            lock_body.push_str(&format!("-checksum = \"old{i}\"\n+checksum = \"new{i}\"\n"));
+        }
+        let mut stat = String::new();
+        for i in 0..20 {
+            stat.push_str(&format!(" src/m{i:02}.rs | 2 +-\n"));
+        }
+        let mut input = format!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nSubject: [PATCH 1/2] bump lock\n\n---\n \
+Cargo.lock | 80 +++++++++++-----------\n 1 file changed, 40 insertions(+), 40 deletions(-)\n\n\
+diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n\
+@@ -1,40 +1,40 @@\n{lock_body}\n\
+From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nSubject: [PATCH 2/2] explain compatibility\n\n---\n{stat} \
+20 files changed, 20 insertions(+), 20 deletions(-)\n\n"
+        );
+        for i in 0..20 {
+            input.push_str(&format!(
+                "diff --git a/src/m{i:02}.rs b/src/m{i:02}.rs\nindex 333..444 100644\n\
+--- a/src/m{i:02}.rs\n+++ b/src/m{i:02}.rs\n@@ -1 +1 @@\n-v1\n+v2\n"
+            ));
+        }
+        let r = DiffCompressor::default().compress(&input, "");
+        let out = &r.compressed;
+        assert!(
+            out.contains("files omitted by max_files: Cargo.lock"),
+            "{out}"
+        );
+        let subject = out
+            .find("Subject: [PATCH 2/2] explain compatibility")
+            .unwrap_or_else(|| panic!("second patch subject lost:\n{out}"));
+        let author = out
+            .rfind("From: Alice <a@example.com>")
+            .unwrap_or_else(|| panic!("second patch author lost:\n{out}"));
+        let first_source = out.find("diff --git a/src/m00.rs").expect("source kept");
+        assert!(
+            author < subject && subject < first_source,
+            "envelope out of place:\n{out}"
+        );
+    }
+
+    /// `git format-patch --stdout [--no-signature] -2`: commit 1 edits
+    /// `first` (`first_edits` one-line changes), commit 2 edits `sources`
+    /// source files by one line each, with 2 context lines per side
+    /// (the default `max_context_lines`, so nothing is trimmed).
+    fn patch_series(signature: bool, first: &str, first_edits: usize, sources: usize) -> String {
+        let patch = |n: usize, files: &[(String, usize)]| {
+            let mut p = format!(
+                "From {n}{n}{n}{n}{n}{n}{n}{n}{n}{n} Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nDate: Mon, 14 Dec 2026 10:00:00 +0000\n\
+Subject: [PATCH {n}/2] change {n}\n\n---\n"
+            );
+            for (f, e) in files {
+                p.push_str(&format!(" {f} | {} +-\n", 2 * e));
+            }
+            p.push_str(&format!(" {} files changed\n\n", files.len()));
+            for (f, e) in files {
+                p.push_str(&format!(
+                    "diff --git a/{f} b/{f}\nindex 111..222 100644\n--- a/{f}\n+++ b/{f}\n\
+@@ -1,{0} +1,{0} @@\n ctx1\n ctx2\n",
+                    e + 4
+                ));
+                for i in 0..*e {
+                    p.push_str(&format!("-old {i}\n+new {i}\n"));
+                }
+                p.push_str(" ctx3\n ctx4\n");
+            }
+            p.push_str(if signature { "-- \n2.47.0\n\n" } else { "\n" });
+            p
+        };
+        let srcs: Vec<(String, usize)> = (0..sources)
+            .map(|i| (format!("src/m{i:02}.rs"), 1))
+            .collect();
+        patch(1, &[(first.to_string(), first_edits)]) + &patch(2, &srcs)
+    }
+
+    /// Whenever changed lines are dropped, the output must carry a key that
+    /// recovers the original byte-for-byte, on either side of the savings
+    /// cutoff, with or without a signature, whatever kind of file is dropped.
+    #[test]
+    fn dropped_changes_always_carry_a_recoverable_key() {
+        use crate::ccr::InMemoryCcrStore;
+        // (signature, first file, its edits, source files, changes dropped)
+        let cases = [
+            (false, "tests/fixtures/case.txt", 1, 20, true),
+            (true, "tests/fixtures/case.txt", 1, 20, true),
+            (false, "tests/fixtures/case.txt", 60, 20, true),
+            (false, "src/zz.rs", 1, 20, true),
+            (true, "src/zz.rs", 1, 20, true),
+            (false, "Cargo.lock", 40, 20, true),
+            (true, "Cargo.lock", 40, 1, true),
+            (false, "Cargo.lock", 40, 0, true),
+            (false, "src/zz.rs", 1, 19, false),
+            (true, "tests/fixtures/case.txt", 1, 10, false),
+        ];
+        let mut below_cutoff = [false, false];
+        for (sig, first, edits, sources, dropped) in cases {
+            let input = patch_series(sig, first, edits, sources);
+            let label = format!("sig={sig} first={first} edits={edits} sources={sources}");
+            let r = DiffCompressor::default().compress(&input, "");
+            assert_eq!(r.changes_dropped, dropped, "{label}:\n{}", r.compressed);
+            if dropped {
+                below_cutoff[usize::from(
+                    (r.compressed_line_count as f64) < (r.original_line_count as f64) * 0.8,
+                )] = true;
+            }
+            let store = InMemoryCcrStore::new();
+            let (with_store, _) =
+                DiffCompressor::default().compress_with_store(&input, "", Some(&store));
+            assert_eq!(with_store.compressed, r.compressed, "{label}");
+            if !dropped {
+                continue;
+            }
+            let key = r.cache_key.as_deref().unwrap_or_else(|| {
+                panic!("{label}: changes dropped without a key:\n{}", r.compressed)
+            });
+            assert!(
+                r.compressed
+                    .ends_with(&format!("Retrieve full diff: hash={key}]")),
+                "{label}"
+            );
+            assert_eq!(store.get(key).as_deref(), Some(input.as_str()), "{label}");
+        }
+        assert_eq!(
+            below_cutoff,
+            [true, true],
+            "table must cover both sides of the cutoff"
+        );
+    }
+
+    #[test]
+    fn renamed_generated_file_still_collapses() {
+        let mut body = String::new();
+        for i in 0..30 {
+            body.push_str(&format!("-old_{i}\n+new_{i}\n"));
+        }
+        let input = format!(
+            "diff --git a/proto/widget.pb.go b/proto/widget_gen.go\n\
+similarity index 60%\nrename from proto/widget.pb.go\nrename to proto/widget_gen.go\n\
+--- a/proto/widget.pb.go\n+++ b/proto/widget_gen.go\n@@ -1,30 +1,30 @@\n{body}"
+        );
+        let r = DiffCompressor::default().compress(&input, "");
+        assert!(r.compressed.contains("[generated/lockfile diff collapsed:"));
     }
 }

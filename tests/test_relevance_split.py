@@ -228,7 +228,13 @@ def _router(split_on: bool, *, lossless: bool = True) -> ContentRouter:
     # Inject deterministic scorer + Kompress-tail stub (no model / network).
     r._relevance_scorer = KeywordScorer()
     r._relevance_scorer_tried = True
-    r._try_ml_compressor = lambda text, ctx, question=None: ("[TAIL]", 1)  # type: ignore[assignment]
+    r.tail_origins = []  # type: ignore[attr-defined]
+
+    def kompress_tail(text, ctx, question=None, ccr_original=None):
+        r.tail_origins.append(ccr_original)  # type: ignore[attr-defined]
+        return "[TAIL]", 1
+
+    r._try_ml_compressor = kompress_tail  # type: ignore[assignment]
     return r
 
 
@@ -261,6 +267,8 @@ def test_router_relevance_split_fires_in_ccr_mode():
     assert chain == ["search", "relevance_split"]
     assert "oauth token" in out
     assert "[TAIL]" in out
+    # The tail's marker points at the whole block, not at the tail section.
+    assert r.tail_origins and all(o == _SEARCH for o in r.tail_origins)
 
 
 def test_router_diff_stays_pure_lossless():
