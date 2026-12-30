@@ -595,3 +595,30 @@ def test_ws_middleware_binds_session_context():
     asyncio.run(middleware(scope, None, None))
     assert observed == ["ws-session-1"]
     set_current_session(None)
+
+
+def test_tracker_includes_tool_deferral_tokens_in_session_totals(tmp_path):
+    tracker = SavingsTracker(path=str(tmp_path / "savings.json"))
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=600,
+        tokens_saved=0,
+        tool_search_saved=400,
+        estimated_savings_usd={
+            "compression": 0.0,
+            "tool_schema": 0.004,
+            "compression_list": 0.0,
+            "tool_schema_list": 0.004,
+            "basis": "live",
+        },
+        session_id="defer-only",
+    )
+    row = tracker.session_response("defer-only")
+    assert row is not None
+    assert row["tokens_saved"] == 400
+    assert row["savings_percent"] == pytest.approx(40.0)
+    assert row["compression_savings_usd"] == pytest.approx(0.004)
+    listed = tracker.lifetime_response()["sessions"]["defer-only"]
+    assert listed["tokens_saved"] == 400
+    assert listed["savings_percent"] == pytest.approx(40.0)
+    assert listed["compression_savings_usd"] == pytest.approx(0.004)

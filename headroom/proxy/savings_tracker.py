@@ -1552,7 +1552,7 @@ class SavingsTracker:
                 session_id,
                 timestamp_dt=timestamp_dt,
                 requests_delta=1,
-                tokens_saved_delta=delta_tokens_saved,
+                tokens_saved_delta=delta_tokens_saved + delta_tool_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
                 input_tokens_delta=delta_input_tokens,
                 input_cost_usd_delta=delta_input_cost_usd,
