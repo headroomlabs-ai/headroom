@@ -38,6 +38,10 @@ class _Handler(GeminiHandlerMixin):
         self.memory_handler = None
         self.rate_limiter = None
         self.usage_reporter = None
+        # generateContent adds headroom_retrieve only when a handler answers it.
+        self.ccr_response_handler = SimpleNamespace(
+            config=SimpleNamespace(enabled=True, max_retrieval_rounds=3)
+        )
         self.session_tracker_store = SessionTrackerStore()
         self.config = SimpleNamespace(
             optimize=True,
