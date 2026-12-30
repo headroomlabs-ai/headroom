@@ -242,6 +242,24 @@ def test_memory_tool_stream_filter_scans_incrementally(
     assert starts[1] > 0
 
 
+def test_retrieval_stream_filter_scans_incrementally(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.proxy import retrieval_stream
+
+    starts: list[int] = []
+    original = retrieval_stream.find_sse_event_terminator
+
+    def counting(buf: bytearray, start: int = 0) -> tuple[int, int] | None:
+        starts.append(start)
+        return original(buf, start)
+
+    monkeypatch.setattr(retrieval_stream, "find_sse_event_terminator", counting)
+    filt = retrieval_stream.ChatRetrievalFilter()
+    for _ in range(3):
+        assert filt.feed(b"data: " + b"x" * 1000) == []
+
+    assert starts == [0, 1003, 2009]
+
+
 def test_context_guard_scans_incrementally(monkeypatch: pytest.MonkeyPatch) -> None:
     import headroom.proxy.context_guard as context_guard
 
@@ -700,3 +718,62 @@ async def test_openai_streaming_passthrough_drops_oversized_event_buffer(
     assert max_buffer <= _SCAN_OVERLAP
     outcome = handler._record_request_outcome.await_args.args[0]
     assert (outcome.provider_input_tokens, outcome.output_tokens) == (7, 3)
+
+
+async def _no_usage_outcome(chunks: list[bytes]) -> object:
+    proxy = _make_direct_proxy(chunks, finalize_mock=False)
+    proxy._record_request_outcome = AsyncMock(return_value=None)
+    await _consume_direct(proxy, prefix_tracker=_RecordingTracker())
+    proxy._record_request_outcome.assert_awaited_once()
+    return proxy._record_request_outcome.await_args.args[0]
+
+
+def _data_frame(payload: dict) -> bytes:
+    return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+
+_STOP_FRAME = _data_frame({"type": "message_stop"})
+
+
+@pytest.mark.asyncio
+async def test_no_usage_estimate_counts_deltas_past_the_mirror_cap() -> None:
+    delta = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "abcd"}}
+    wire = _data_frame(delta) * 150_000 + _STOP_FRAME
+    assert len(wire) > 10 * 1024 * 1024
+    chunks = [wire[i : i + 8192] for i in range(0, len(wire), 8192)]
+
+    outcome = await _no_usage_outcome(chunks)
+
+    assert outcome.output_tokens == 150_000
+    assert outcome.tags["output_tokens_source"] == "estimated_text"
+
+
+@pytest.mark.asyncio
+async def test_no_usage_estimate_sees_the_output_ceiling_past_the_mirror_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import headroom.proxy.helpers as helpers
+
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 256)
+    ceiling = _data_frame({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}})
+
+    outcome = await _no_usage_outcome([_delta_event("abcd")] * 10 + [ceiling, _STOP_FRAME])
+
+    # The request in _consume_direct asks for max_tokens=100.
+    assert outcome.output_tokens == 100
+    assert outcome.tags["output_tokens_source"] == "exact_ceiling"
+
+
+@pytest.mark.asyncio
+async def test_no_usage_estimate_falls_back_to_bytes_when_an_event_was_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import headroom.proxy.helpers as helpers
+
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 256)
+    chunks = [_delta_event("abcd"), _delta_event("x", pad=8000), _STOP_FRAME]
+
+    outcome = await _no_usage_outcome(chunks)
+
+    assert outcome.output_tokens == sum(map(len, chunks)) // 40
+    assert outcome.tags["output_tokens_source"] == "estimated_bytes"

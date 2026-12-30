@@ -59,7 +59,7 @@ from headroom.proxy.memory_tool_stream import (
     format_receipt,
 )
 from headroom.proxy.retrieval_stream import RetrievalStreamFilter, retrieval_filter_for
-from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.stream_output_tokens import StreamOutputCounter, estimate_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
@@ -162,14 +162,21 @@ _ROUND_USAGE_KEYS = (
 )
 
 
-def _add_round_usage(stream_state: dict[str, Any], response: dict[str, Any] | None) -> None:
+def _new_round_state(sse_dialect: str) -> dict[str, Any]:
+    """Parser state for one server-side continuation round."""
+    return {
+        "sse_buffer": bytearray(),
+        "sse_dialect": sse_dialect,
+        "gemini_candidate_count": 1,
+        "usage": {},
+    }
+
+
+def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
     """Add a server-side continuation round's usage to the turn's totals."""
-    usage = response.get("usage") if isinstance(response, dict) else None
-    if not isinstance(usage, dict):
-        return
-    for key in _ROUND_USAGE_KEYS:
-        value = usage.get(key)
-        if isinstance(value, int):
+    for key, value in round_usage.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # Gemini may report a counter as null; it adds nothing.
             stream_state[key] = (stream_state.get(key) or 0) + value
 
 
@@ -347,6 +354,10 @@ class StreamingMixin:
             if not isinstance(data, dict):
                 continue
 
+            output_counter = stream_state.get("output_counter")
+            if output_counter is not None:
+                output_counter.add(data)
+
             if provider == "gemini":
                 finished = stream_state.setdefault("gemini_finished_candidates", set())
                 finished.update(_gemini_finished_candidates(data))
@@ -522,6 +533,11 @@ class StreamingMixin:
         from headroom.proxy.anthropic_wire import render_anthropic_sse_response
 
         return render_anthropic_sse_response(response)
+
+    def _absorb_round_chunk(self, round_state: dict[str, Any], chunk: bytes, provider: str) -> None:
+        """Read a continuation round's usage as it streams, whatever its length."""
+        round_state["sse_buffer"].extend(chunk)
+        round_state["usage"].update(self._parse_sse_usage_from_buffer(round_state, provider) or {})
 
     async def _continue_memory_tool_stream(
         self,
@@ -784,6 +800,7 @@ class StreamingMixin:
                 # Same cap as the first round's buffer; past it the round is
                 # still streamed, just not rebuilt for a further continuation.
                 round_bytes: bytearray | None = bytearray()
+                round_state = _new_round_state("anthropic")
                 async for chunk in upstream.aiter_bytes():
                     if round_bytes is not None:
                         round_bytes.extend(chunk)
@@ -795,12 +812,13 @@ class StreamingMixin:
                             round_bytes = None
                     for frame in memory_filter.feed(chunk):
                         yield frame
+                    self._absorb_round_chunk(round_state, chunk, "anthropic")
             response = (
                 self._parse_sse_to_response(round_bytes.decode("utf-8"), "anthropic")
                 if round_bytes is not None
                 else None
             )
-            _add_round_usage(stream_state, response)
+            _add_round_usage(stream_state, round_state["usage"])
             logger.info(f"[{request_id}] Memory: Continuation round {rounds} streamed")
 
     _MEMORY_CONTINUATION_MAX_ROUNDS = 4
@@ -828,7 +846,6 @@ class StreamingMixin:
         usage of every round. ``history`` (the client's original messages,
         or its request bytes) is what retrieval falls back to on a store miss.
         """
-        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
         from headroom.proxy.retrieval_stream import add_counts
 
         try:
@@ -905,7 +922,7 @@ class StreamingMixin:
             )
             rounds += 1
             retrieval_filter = retrieval_filter.next_round()
-            round_bytes = bytearray()
+            round_state = _new_round_state(stream_state["sse_dialect"])
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     await upstream.aread()
@@ -918,22 +935,10 @@ class StreamingMixin:
                     )
                     return
                 async for chunk in upstream.aiter_bytes():
-                    if len(round_bytes) <= MAX_SSE_BUFFER_SIZE:
-                        round_bytes.extend(chunk)
                     for frame in retrieval_filter.feed(chunk):
                         yield frame
-            # The round's usage, read the way the first round's was.
-            round_state: dict[str, Any] = {
-                "sse_buffer": round_bytes,
-                "sse_dialect": stream_state["sse_dialect"],
-                "gemini_candidate_count": 1,
-            }
-            for key, value in (
-                self._parse_sse_usage_from_buffer(round_state, provider) or {}
-            ).items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    # Gemini may report a counter as null; it adds nothing.
-                    stream_state[key] = (stream_state.get(key) or 0) + value
+                    self._absorb_round_chunk(round_state, chunk, provider)
+            _add_round_usage(stream_state, round_state["usage"])
             if round_state.get("response_id"):
                 # The client's response.completed names this round's id.
                 stream_state["response_id"] = round_state["response_id"]
@@ -1127,8 +1132,13 @@ class StreamingMixin:
             # so its error tracked how chattily the answer was chunked instead
             # of how long the answer was. Falls back to the byte heuristic only
             # when no text could be recovered at all.
+            # Counted per event as the stream arrived, never from
+            # ``full_sse_data``, which is cut at the buffer cap.
             output_tokens, output_tokens_source = estimate_output_tokens(
-                sse_text=full_sse_data,
+                stream_state.get("output_counter") or StreamOutputCounter(),
+                events_dropped=bool(
+                    stream_state.get("sse_scan_state", {}).get("oversized_events_dropped")
+                ),
                 total_bytes=stream_state["total_bytes"],
                 # The provider body as sent, so a turn stopped by its output
                 # ceiling can be counted exactly instead of estimated. Matters
@@ -1658,6 +1668,7 @@ class StreamingMixin:
             # found, so multi-byte characters split across TCP reads do
             # not corrupt downstream parsing.
             "sse_buffer": bytearray(),
+            "output_counter": StreamOutputCounter(),
             "ttfb_ms": None,  # Time to first byte from upstream
             "stream_failed": False,
             "stream_terminal": False,
@@ -2310,7 +2321,10 @@ class StreamingMixin:
                         body=_debug_parsed_response,
                         raw_text=full_sse_data,
                         status_code=upstream_response.status_code,
-                        metadata={"total_bytes": stream_state["total_bytes"]},
+                        metadata={
+                            "total_bytes": stream_state["total_bytes"],
+                            "raw_text_truncated": full_sse_truncated,
+                        },
                     )
                 completed_normally = (
                     stream_state["stream_terminal"] and not stream_state["stream_failed"]
