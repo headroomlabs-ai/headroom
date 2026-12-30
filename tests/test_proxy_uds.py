@@ -1314,3 +1314,54 @@ def test_empty_headroom_uds_normalizes_to_none_and_blocks_settings_rehydration(
         assert refused.exit_code == 2, refused.output
         assert "cannot be combined with" in refused.output
         assert "--port" in refused.output
+
+
+@requires_uds
+@requires_core
+def test_run_server_refuses_cc_switch_with_uds_before_binding(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_server refuses cc-switch + --uds before binding the socket or starting workers."""
+    from headroom.proxy import server
+    from headroom.proxy.models import ProxyConfig
+
+    target = sock_dir / "cc-switch-unit.sock"
+    monkeypatch.setenv("HEADROOM_CC_SWITCH_RECONCILE", "1")
+    with (
+        patch("headroom.proxy.uds.serving_uds") as mock_serving,
+        patch("headroom.proxy.server._run_uvicorn") as mock_uvicorn,
+    ):
+        with pytest.raises(ValueError, match="HEADROOM_CC_SWITCH_RECONCILE"):
+            server.run_server(ProxyConfig(uds=str(target)), workers=2, print_banner=False)
+        mock_serving.assert_not_called()
+        mock_uvicorn.assert_not_called()
+    assert not target.exists()
+
+
+@requires_uds
+@requires_core
+def test_module_entry_point_refuses_cc_switch_with_uds_and_workers(sock_dir: Path) -> None:
+    """Multi-worker `python -m headroom.proxy.server --uds` exits promptly without binding."""
+    import sys
+
+    target = sock_dir / "cc-switch-mod.sock"
+    env = {
+        **os.environ,
+        "HEADROOM_CC_SWITCH_RECONCILE": "1",
+        "HEADROOM_OFFLINE": "1",
+        "HEADROOM_HARD_WATCHDOG_SECS": "0",
+    }
+    env.pop("HEADROOM_UDS", None)
+    env.pop("HEADROOM_HOST", None)
+    env.pop("HEADROOM_PORT", None)
+    refused = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "headroom.proxy.server", "--uds", str(target), "--workers", "2"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=_SIGTERM_STARTUP_DEADLINE_SECS,
+    )
+    assert refused.returncode == 1, refused.stderr
+    assert "HEADROOM_CC_SWITCH_RECONCILE" in refused.stderr
+    assert "Traceback" not in refused.stderr
+    assert not target.exists()

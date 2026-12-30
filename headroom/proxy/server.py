@@ -7969,6 +7969,10 @@ def run_server(
     except ConfigurationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
+    # Refuse cc-switch + --uds before binding the socket or spawning workers, otherwise uvicorn forks workers that each fail in create_app.
+    from headroom.proxy.cc_switch_reconciler import refuse_unix_socket_listener
+
+    refuse_unix_socket_listener(config.uds)
     if workers < 1:
         raise ValueError("workers must be >= 1")
     config.worker_processes = workers
@@ -8841,8 +8845,13 @@ if __name__ == "__main__":
     from headroom.paths import process_is_stateless
 
     config.stateless = config.stateless or process_is_stateless()
+    from headroom.proxy.cc_switch_reconciler import refuse_unix_socket_listener
     from headroom.proxy.uds import UdsError
 
+    try:
+        refuse_unix_socket_listener(config.uds)
+    except ValueError as exc:
+        parser.exit(1, f"error: {exc}\n")
     try:
         run_server(config, workers=workers, limit_concurrency=limit_concurrency)
     except UdsError as exc:
