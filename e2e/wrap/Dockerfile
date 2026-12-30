@@ -67,7 +67,7 @@ FROM node:24-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9
 # We need Python 3.11 here (aider-chat==0.86.2 requires Python <3.12).
 # Trixie's default `python3` is 3.13 — too new for aider. python:3.11-slim
 # gives us Python 3.11 + trixie glibc + apt access for installing Node.
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 ENV DEBIAN_FRONTEND=noninteractive \
     AIDER_CHAT_VERSION=0.86.2 \
