@@ -802,6 +802,9 @@ struct Node<'a> {
     name: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     text: Option<Cow<'a, str>>,
+    /// The text of an OpenAI `refusal` part.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    refusal: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     thinking: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
@@ -820,7 +823,7 @@ struct Node<'a> {
     #[serde(borrow, default)]
     content: Content<'a>,
     /// Responses tool output.
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "tool_output")]
     output: Content<'a>,
     /// Responses reasoning summary.
     #[serde(borrow, default)]
@@ -853,6 +856,34 @@ struct Node<'a> {
     function_call: Option<Box<Node<'a>>>,
 }
 
+impl Node<'_> {
+    /// The text of a content part, a refusal's included.
+    fn part_text(&self) -> Option<&str> {
+        self.text.as_deref().or(self.refusal.as_deref())
+    }
+
+    fn is_media(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| MEDIA_PARTS.contains(&kind))
+    }
+}
+
+/// Content parts that carry an image, a file, audio or video, in any dialect.
+const MEDIA_PARTS: [&str; 11] = [
+    "image",
+    "document",
+    "image_url",
+    "input_audio",
+    "file",
+    "video_url",
+    "input_image",
+    "input_file",
+    "input_video",
+    "output_image",
+    "computer_screenshot",
+];
+
 /// A `content`-like value: a string, a list of nodes, or nothing usable.
 #[derive(Default)]
 enum Content<'a> {
@@ -873,65 +904,87 @@ impl<'a> Content<'a> {
 
 impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ContentVisitor<'a>(PhantomData<&'a ()>);
+        deserializer.deserialize_any(ContentVisitor {
+            object_as_node: false,
+            borrow: PhantomData,
+        })
+    }
+}
 
-        impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
-            type Value = Content<'a>;
+/// A Responses tool output, which is a single object for a computer screenshot.
+fn tool_output<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Content<'a>, D::Error> {
+    deserializer.deserialize_any(ContentVisitor {
+        object_as_node: true,
+        borrow: PhantomData,
+    })
+}
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string, a list of objects, or any other value")
-            }
+struct ContentVisitor<'a> {
+    /// Read an object as a list of that one node, instead of as nothing.
+    object_as_node: bool,
+    borrow: PhantomData<&'a ()>,
+}
 
-            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
-                Ok(Content::Text(Cow::Borrowed(value)))
-            }
+impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
+    type Value = Content<'a>;
 
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Content::Text(Cow::Owned(value.to_owned())))
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string, a list of objects, or any other value")
+    }
 
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Content::Text(Cow::Owned(value)))
-            }
+    fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(Content::Text(Cow::Borrowed(value)))
+    }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut nodes = Vec::new();
-                while let Some(element) = seq.next_element::<Element<'a>>()? {
-                    spend_node::<A::Error>()?;
-                    if let Element::Node(node) = element {
-                        nodes.push(*node);
-                    }
-                }
-                Ok(Content::Nodes(nodes))
-            }
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Content::Text(Cow::Owned(value.to_owned())))
+    }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Content::Empty)
-            }
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Content::Text(Cow::Owned(value)))
+    }
 
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Content::Empty)
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Content::Empty)
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Content::Empty)
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Content::Empty)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Content::Empty)
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut nodes = Vec::new();
+        while let Some(element) = seq.next_element::<Element<'a>>()? {
+            spend_node::<A::Error>()?;
+            if let Element::Node(node) = element {
+                nodes.push(*node);
             }
         }
+        Ok(Content::Nodes(nodes))
+    }
 
-        deserializer.deserialize_any(ContentVisitor(PhantomData))
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if self.object_as_node {
+            spend_node::<A::Error>()?;
+            let node = Node::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            return Ok(Content::Nodes(vec![node]));
+        }
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Content::Empty)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Content::Empty)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Content::Empty)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Content::Empty)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Content::Empty)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Content::Empty)
     }
 }
 
@@ -1237,7 +1290,11 @@ impl Walk {
         match content {
             Content::Empty => 0,
             Content::Text(text) => self.estimate(text),
-            Content::Nodes(nodes) => nodes.iter().map(|node| self.estimate_opt(&node.text)).sum(),
+            Content::Nodes(nodes) => nodes
+                .iter()
+                .filter_map(Node::part_text)
+                .map(|text| self.estimate(text))
+                .sum(),
         }
     }
 
@@ -1245,7 +1302,7 @@ impl Walk {
         let media = content
             .nodes()
             .iter()
-            .filter(|node| node.text.is_none() && node.kind.is_some())
+            .filter(|node| node.is_media())
             .count();
         self.features.context.media_blocks += media as u32;
     }
@@ -1283,7 +1340,7 @@ impl Walk {
                 push_markers(text, &mut markers);
             }
             Content::Nodes(nodes) => {
-                for text in nodes.iter().filter_map(|node| node.text.as_deref()) {
+                for text in nodes.iter().filter_map(Node::part_text) {
                     text.hash(&mut hasher);
                     push_markers(text, &mut markers);
                 }
@@ -1321,9 +1378,24 @@ impl Walk {
             .rposition(|message| message.role.as_deref() == Some("assistant"));
         self.features.messages = messages.len() as u32;
         self.features.assistant_index = last_assistant.map(|index| index as u32);
+        // A trailing assistant message of text alone is a prefill, the start of
+        // the next reply: the completed turn is the one before it.
+        let is_prefill = |message: &Node<'_>| match &message.content {
+            Content::Nodes(blocks) => blocks
+                .iter()
+                .all(|block| block.kind.as_deref() == Some("text")),
+            _ => true,
+        };
+        let last_turn = match last_assistant {
+            Some(last) if last + 1 == messages.len() && is_prefill(&messages[last]) => messages
+                [..last]
+                .iter()
+                .rposition(|message| message.role.as_deref() == Some("assistant")),
+            other => other,
+        };
         for (index, message) in messages.iter().enumerate() {
-            let in_last_turn = Some(index) == last_assistant;
-            let after_last_turn = last_assistant.is_some_and(|last| index > last);
+            let in_last_turn = Some(index) == last_turn;
+            let after_last_turn = last_turn.is_some_and(|last| index > last);
             let blocks = match &message.content {
                 Content::Nodes(blocks) => blocks,
                 other => {
@@ -2648,5 +2720,85 @@ mod tests {
         assert_eq!(ToolCategory::of("Reader"), ToolCategory::Other);
         assert_eq!(ToolCategory::of(""), ToolCategory::Other);
         assert_eq!(ToolCategory::Todo as usize + 1, ToolCategory::COUNT);
+    }
+
+    #[test]
+    fn an_anthropic_prefill_does_not_hide_the_tool_turn_before_it() {
+        let turn = |last: Option<serde_json::Value>| {
+            let mut messages = vec![
+                json!({"role": "user", "content": "go"}),
+                json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+                ]}),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a line"},
+                ]}),
+            ];
+            messages.extend(last.map(|content| json!({"role": "assistant", "content": content})));
+            features(json!({"messages": messages}), Dialect::AnthropicMessages)
+        };
+        let plain = turn(None);
+        assert_eq!((plain.tool_calls, plain.new_results), (1, 1));
+
+        for prefill in [json!("{"), json!([{"type": "text", "text": "{"}])] {
+            let found = turn(Some(prefill));
+            assert_eq!((found.tool_calls, found.new_results), (1, 1));
+            assert_eq!(found.new_tool_results.len(), 1);
+            assert!(found.context.text > plain.context.text);
+            // Still the last assistant message: the history check drops a
+            // trailing one by this position.
+            assert_eq!(found.assistant_index, Some(3));
+        }
+
+        // A paused turn sent back to be continued is not a prefill: its calls
+        // and results were counted when the turn began.
+        let paused = turn(Some(json!([
+            {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}},
+        ])));
+        assert_eq!((paused.tool_calls, paused.new_results), (0, 0));
+    }
+
+    #[test]
+    fn a_responses_computer_screenshot_is_one_media_block() {
+        for screenshot in [
+            json!({"type": "computer_screenshot", "file_id": "f2"}),
+            json!({"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"}),
+        ] {
+            let found = features(
+                json!({"input": [
+                    {"type": "computer_call", "call_id": "c1", "action": {"type": "screenshot"}},
+                    {"type": "computer_call_output", "call_id": "c1", "output": screenshot},
+                ]}),
+                Dialect::OpenAiResponses,
+            );
+            assert_eq!(found.new_results, 1);
+            assert_eq!(found.context.media_blocks, 1);
+            assert_eq!(found.context.tool_result, 0);
+        }
+    }
+
+    #[test]
+    fn a_responses_refusal_is_text_and_not_media() {
+        let output = |refusal: &str| {
+            features(
+                json!({"input": [
+                    {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": [
+                        {"type": "output_text", "text": "partial"},
+                        {"type": "refusal", "refusal": refusal},
+                        {"type": "input_image", "file_id": "f1"},
+                    ]},
+                ]}),
+                Dialect::OpenAiResponses,
+            )
+        };
+        let (short, long) = (output("n/a"), output("cannot comply with this request"));
+
+        assert_eq!(short.context.media_blocks, 1);
+        assert!(long.context.tool_result > short.context.tool_result);
+        assert_ne!(
+            short.new_tool_results[0].digest,
+            long.new_tool_results[0].digest
+        );
     }
 }
