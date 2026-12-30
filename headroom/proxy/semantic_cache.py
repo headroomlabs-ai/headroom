@@ -55,6 +55,8 @@ class SemanticCache:
     """
 
     def __init__(self, max_entries: int = 1000, ttl_seconds: int = 3600):
+        if isinstance(max_entries, bool) or max_entries < 1:
+            raise ValueError(f"max_entries must be at least 1, got {max_entries}")
         self.max_entries = max_entries
         self.ttl_seconds = ttl_seconds
         # OrderedDict maintains insertion order and supports O(1) move_to_end/popitem
@@ -130,7 +132,7 @@ class SemanticCache:
                 del self._cache[key]
 
             # Evict oldest entries if at capacity (LRU) - O(1) with popitem
-            while len(self._cache) >= self.max_entries:
+            while self._cache and len(self._cache) >= self.max_entries:
                 self._cache.popitem(last=False)  # Remove oldest (first) entry
 
             self._cache[key] = CacheEntry(

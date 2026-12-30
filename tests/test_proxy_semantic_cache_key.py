@@ -177,3 +177,18 @@ async def test_get_set_collision_prevented():
     hit = await cache.get(MESSAGES, MODEL, partition="p_test", system="Answer only in French.")
     assert hit is not None
     assert hit.response_body == b"french-body"
+
+
+@pytest.mark.parametrize("invalid", [0, -1, False])
+def test_rejects_non_positive_max_entries(invalid):
+    with pytest.raises(ValueError, match="max_entries must be at least 1"):
+        SemanticCache(max_entries=invalid)
+
+
+async def test_set_does_not_raise_if_empty_at_zero_bound():
+    cache = SemanticCache(max_entries=1)
+    cache.max_entries = 0
+    await cache.set(MESSAGES, MODEL, b'{"id": "1"}', {}, partition="p_test")
+    hit = await cache.get(MESSAGES, MODEL, partition="p_test")
+    assert hit is not None
+    assert hit.response_body == b'{"id": "1"}'
