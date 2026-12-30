@@ -38,7 +38,7 @@ RUN /opt/python/cp311-cp311/bin/pip install --require-hashes --only-binary :all:
 # for why we need glibc ≥ 2.38 (the wheel's `_core.so` references C23
 # symbols that bookworm's 2.36 doesn't export). The init e2e harness
 # only needs python (no node) — `headroom init -g <target>` is Python.
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/headroom-venv/bin:${PATH}" \
