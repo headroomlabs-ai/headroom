@@ -134,9 +134,23 @@ def table_path(line: str) -> list[str] | None:
     return path
 
 
+def _marker_candidates(content: str) -> dict[int, str]:
+    """Lines that can hold one of our markers, by index.
+
+    An unclosed bracket or string hides every line after it from
+    ``top_level_lines``. Nothing in a file that does not parse is known to be
+    inside a string, so there every line counts.
+    """
+    try:
+        loads_codex_config(content)
+    except ValueError:
+        return dict(enumerate(split_toml_lines(content, keepends=True)))
+    return dict(top_level_lines(content))
+
+
 def has_marker_line(content: str, marker: str) -> bool:
     """True when ``marker`` is a comment line of its own, not text in a string."""
-    return any(line.strip() == marker for _, line in top_level_lines(content))
+    return any(line.strip() == marker for line in _marker_candidates(content).values())
 
 
 def remove_marked_block(
@@ -157,7 +171,7 @@ def remove_marked_block(
     """
     while True:
         lines = split_toml_lines(content, keepends=True)
-        top_level = dict(top_level_lines(content))
+        top_level = _marker_candidates(content)
         start = next((i for i, line in top_level.items() if line.strip() == start_marker), None)
         end = next(
             (

@@ -776,6 +776,18 @@ def _strip_codex_init_block(
     if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
         content = _strip_codex_init_feature_block(content)
 
+    # init's note about the previous provider goes even when a table Codex added
+    # in front of it stays, or a later unwrap would restore an outdated provider.
+    notes = {
+        index
+        for index, line in top_level_lines(content)
+        if line.startswith(_CODEX_PROVIDER_SNAPSHOT_PREFIX)
+    }
+    content = "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in notes
+    )
     # Settings Codex added inside the block after init are the user's and stay.
     content = remove_marked_block(
         content,

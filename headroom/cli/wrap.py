@@ -3318,7 +3318,8 @@ def _remove_marked_hooks(
         payload["hooks"] = hooks
     else:
         payload.pop("hooks", None)
-    if payload:
+    # Deleting a symlink would only unlink the file that still holds the hooks.
+    if payload or settings_path.is_symlink():
         write(settings_path, json.dumps(payload, indent=2) + "\n")
     else:
         settings_path.unlink(missing_ok=True)
@@ -4939,7 +4940,7 @@ def _codex_config_is_routed(content: str) -> bool:
     try:
         return loads_codex_config(content).get("model_provider") == "headroom"
     except ValueError:
-        return False
+        return re.search(r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"', content) is not None
 
 
 def _snapshot_codex_config_if_unwrapped(config_file: Path, backup_file: Path) -> None:

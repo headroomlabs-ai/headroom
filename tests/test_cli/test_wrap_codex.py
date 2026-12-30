@@ -2987,6 +2987,119 @@ def test_init_then_unwrap_codex_leaves_multiline_strings_alone(
     assert _unwrapped(runner, config_file) == {"developer_instructions": text}
 
 
+@pytest.mark.parametrize("broken", ['notify = ["a", "b"', 'x = """abc'])
+def test_unwrap_codex_removes_routing_from_a_config_that_does_not_parse(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str
+) -> None:
+    """A typo above init's block must not leave Codex routed once it is fixed."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    config_file.write_text(f"{broken}\n{config_file.read_text(encoding='utf-8')}", encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert cleaned.startswith(f"{broken}\n")
+    assert "127.0.0.1" not in cleaned
+    assert "model_provider" not in cleaned
+    assert "mcp_servers" not in cleaned
+
+
+def test_unwrap_codex_removes_duplicate_routing_next_to_headroom_mcp(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A crashed older wrap can leave its routing keys twice, which does not parse."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    routing = 'model_provider = "headroom"\nopenai_base_url = "http://127.0.0.1:8787/v1"\n'
+    mcp = (
+        f"\n{wrap_mod._CODEX_MCP_MARKER}\n[mcp_servers.headroom]\n"
+        f'command = "headroom"\n{wrap_mod._CODEX_MCP_END}\n'
+    )
+    for copies in (1, 2):
+        config_file.write_text(f'model = "gpt-5"\n{routing * copies}{mcp}', encoding="utf-8")
+        assert _unwrapped(runner, config_file) == {"model": "gpt-5"}
+
+
+def test_unwrap_codex_drops_the_provider_note_behind_an_added_table(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = '[model_providers.headroom]\nname = "Mine"\nbase_url = "https://a.example/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_provider(config_file, 8787)
+    note = f"\n{init_cli._CODEX_PROVIDER_SNAPSHOT_PREFIX}"
+    content = config_file.read_text(encoding="utf-8")
+    assert content.count(note) == 1
+    added = '[model_providers.foo]\nname = "Foo"\n'
+    config_file.write_text(content.replace(note, f"\n{added}{note}"), encoding="utf-8")
+
+    providers = _unwrapped(runner, config_file)["model_providers"]
+    assert providers == tomllib.loads(original + added)["model_providers"]
+
+
+def test_unwrap_codex_ignores_markers_quoted_in_a_string(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = (
+        f"notes = '''\n{init_cli._CODEX_PROVIDER_MARKER_START}\nx\n"
+        f"{init_cli._CODEX_PROVIDER_MARKER_END}\n'''\n"
+        'openai_base_url = "http://127.0.0.1:11434/v1"\n'
+    )
+    config_file.write_text(original, encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert config_file.read_text(encoding="utf-8") == original
+
+
+def test_unwrap_codex_removes_a_marker_without_its_partner(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        f'model = "gpt-5"\n{init_cli._CODEX_PROVIDER_MARKER_START}\n[tui]\nx = 1\n',
+        encoding="utf-8",
+    )
+
+    assert _unwrapped(runner, config_file) == {"model": "gpt-5", "tui": {"x": 1}}
+
+
+def test_unwrap_codex_that_only_removes_hooks_does_not_report_nothing_to_undo(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert "found no Headroom wrap markers" not in result.output
+    assert not hooks_file.exists()
+
+
 def test_unwrap_codex_removes_flag_when_its_end_marker_is_gone(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3064,6 +3177,46 @@ def test_unwrap_codex_keeps_feature_flag_for_hooks_in_config_toml(
 )
 def test_codex_config_defines_hooks(content: str, expected: bool) -> None:
     assert wrap_mod._codex_config_defines_hooks(content) is expected
+
+
+def test_remove_codex_managed_hooks_writes_through_a_symlinked_dotfile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """hooks.json is user scope, so a symlink into a dotfiles repo is kept, even
+    when unwrap runs from the directory that holds it."""
+    real = tmp_path / "dotfiles.json"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir()
+    ours = "headroom init hook ensure --profile init-user --marker headroom-init-codex"
+    entries = [{"hooks": [{"type": "command", "command": c}]} for c in (ours, "mine")]
+    real.write_text(json.dumps({"hooks": {"PreToolUse": entries}}), encoding="utf-8")
+    try:
+        hooks_file.symlink_to(real)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+    monkeypatch.chdir(tmp_path)
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert hooks_file.is_symlink()
+    assert json.loads(real.read_text(encoding="utf-8")) == {"hooks": {"PreToolUse": entries[1:]}}
+
+    # With only init's hook left, the target is emptied rather than the link removed.
+    real.write_text(json.dumps({"hooks": {"PreToolUse": entries[:1]}}), encoding="utf-8")
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert hooks_file.is_symlink()
+    assert json.loads(real.read_text(encoding="utf-8")) == {}
+
+
+def test_remove_codex_managed_hooks_only_searches_the_events_init_installs(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    ours = "headroom init hook ensure --profile init-user --marker headroom-init-codex"
+    entry = {"hooks": [{"type": "command", "command": ours}]}
+    hooks_file.write_text(
+        json.dumps({"hooks": {"SessionStart": [entry], "Stop": [entry]}}), encoding="utf-8"
+    )
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {"hooks": {"Stop": [entry]}}
 
 
 def test_remove_codex_managed_hooks_leaves_empty_events_alone(tmp_path: Path) -> None:
@@ -3282,10 +3435,12 @@ def test_is_codex_init_hook_command_matches_what_init_writes(
 
     # Quote as init does on the launcher's own platform, whichever runs the test.
     quote = subprocess.list2cmdline if launcher[0].startswith("C:") else shlex.join
-    monkeypatch.setattr(init_cli, "_command_string", quote)
-    monkeypatch.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
     hooks_file = tmp_path / "hooks.json"
-    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    # Undone before the removal, which must not rely on finding the same launcher.
+    with monkeypatch.context() as patched:
+        patched.setattr(init_cli, "_command_string", quote)
+        patched.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
+        init_cli._ensure_codex_hooks(hooks_file, "init-user")
 
     assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
     assert not hooks_file.exists()
