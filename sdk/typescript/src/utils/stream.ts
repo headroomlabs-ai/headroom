@@ -38,6 +38,9 @@ export async function* parseSSE<T = any>(
       if (done) break;
     }
   } finally {
+    // Releasing a reader alone leaves the HTTP body open on break or [DONE].
+    // Don't let a failed cancellation mask the original stream error.
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

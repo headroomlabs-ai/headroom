@@ -17,6 +17,36 @@ function sseResponse(chunks: string[]): Response {
 }
 
 describe("parseSSE", () => {
+  it.each(["break", "sentinel"])("cancels an open response on %s", async (end) => {
+    let cancelled = false;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const done = end === "sentinel" ? "data: [DONE]\n\n" : "";
+        controller.enqueue(new TextEncoder().encode('data: {"a":1}\n\n' + done));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    }));
+    const events = [];
+    for await (const event of parseSSE(response)) {
+      events.push(event);
+      if (end === "break") break;
+    }
+    expect(events).toEqual([{ a: 1 }]);
+    expect(cancelled).toBe(true);
+    expect(response.body!.locked).toBe(false);
+  });
+
+  it("preserves the original read error and releases the lock", async () => {
+    const failure = new Error("connection interrupted");
+    const response = new Response(new ReadableStream({
+      start(controller) { controller.error(failure); },
+    }));
+    await expect(collectStream(parseSSE(response))).rejects.toBe(failure);
+    expect(response.body!.locked).toBe(false);
+  });
+
   it("accepts JSON data fields and the completion sentinel without a space", async () => {
     const events = await collectStream(
       parseSSE(
