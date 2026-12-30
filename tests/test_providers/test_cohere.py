@@ -91,6 +91,16 @@ class TestCohereProvider:
         # 1M input * $0.15/1M + 0.5M output * $0.60/1M = $0.15 + $0.30 = $0.45
         assert abs(cost - 0.45) < 0.01
 
+    def test_estimate_cost_command_light_uses_own_pricing(self, provider, monkeypatch):
+        """Fallback table: command-light must not be shadowed by command pricing."""
+        monkeypatch.setattr("headroom.providers.cohere.LITELLM_AVAILABLE", False)
+        cost = provider.estimate_cost(
+            input_tokens=1_000_000,
+            output_tokens=500_000,
+            model="command-light",
+        )
+        assert cost == pytest.approx(0.60)
+
     def test_estimate_cost_unknown_model(self, provider):
         """Test cost estimation returns None for unknown model."""
         cost = provider.estimate_cost(

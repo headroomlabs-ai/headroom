@@ -1,0 +1,39 @@
+# cargo progress lines. Warnings, errors, "Finished" and test results are kept.
+domain: rust
+scope:
+  # cargo right-aligns its verbs and names a crate version: `   Compiling serde v1.0.204`.
+  - '^\s+(Compiling|Checking|Downloaded|Fresh|Documenting) \S+ v\d'
+  - 'warning: spurious network error'
+rules:
+  - id: cargo.progress
+    drop: '^\s+((Compiling|Checking|Downloaded|Fresh|Documenting|Packaging|Verifying|Archiving|Adding|Locking) \S+ v\d|Blocking waiting for file lock|Downloading \d+ crates?\b|Locking \d+ packages?\b)'
+    note: '[{n} cargo progress lines]'
+    examples:
+      - in: |
+          $ cargo build
+             Compiling libc v0.2.155
+             Compiling serde v1.0.204
+             Compiling app v0.1.0 (/work/app)
+          warning: unused variable: `x`
+              Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.21s
+        out: |
+          $ cargo build
+          [3 cargo progress lines]
+          warning: unused variable: `x`
+              Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.21s
+  - id: cargo.spurious-network-repeats
+    drop: '^\s*warning: spurious network error \(\d+ tr(y|ies) remaining\)'
+    keep_first: true
+    allow_error: true
+    note: '[{n} more spurious-network retries]'
+    examples:
+      - in: |
+          $ cargo fetch
+            warning: spurious network error (3 tries remaining): [6] Could not resolve hostname
+            warning: spurious network error (2 tries remaining): [6] Could not resolve hostname
+            warning: spurious network error (1 try remaining): [6] Could not resolve hostname
+        out: |
+          $ cargo fetch
+            warning: spurious network error (3 tries remaining): [6] Could not resolve hostname
+          [1 more spurious-network retries]
+            warning: spurious network error (1 try remaining): [6] Could not resolve hostname

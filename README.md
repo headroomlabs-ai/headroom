@@ -505,8 +505,10 @@ Granular extras: `[proxy]`, `[mcp]`, `[ml]` (Kompress-v2-base), `[code]`,
 > separately: `pip install "headroom-ai[langchain]"`, and likewise `[agno]`,
 > `[strands]`, `[anyllm]`, `[bedrock]`.
 
-→ [Installation guide](https://docs.headroomlabs.ai/docs/installation) — Docker
-tags, persistent service, PowerShell, devcontainers.
+→ [Installation guide](https://docs.headroomlabs.ai/docs/installation) — Python,
+npm, Docker tags, PowerShell, and native build prerequisites.
+→ [Persistent installs](https://docs.headroomlabs.ai/docs/persistent-installs) —
+background services, scheduled watchdog tasks, and restartable Docker deployments.
 
 <details>
 <summary><b>uv, pipx, and MCP clients that don't inherit your PATH</b></summary>

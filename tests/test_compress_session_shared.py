@@ -340,3 +340,46 @@ def test_a_session_whose_messages_keep_vanishing_is_not_published(redis_server, 
             b, history2 + [{"role": "user", "content": "z"}], session_id="conv-evict-twice"
         )
         assert turn3["session"]["frozen_message_count"] >= len(turn2["messages"])
+
+
+def test_a_stale_shared_fetch_cannot_evict_a_session_admitted_meanwhile(redis_server, monkeypatch):
+    """A's fetch runs on a worker; B is admitted on the loop while it is paused.
+
+    With room for one tracker, B's admission evicts A. When A's worker resumes
+    with the newer tracker from Redis, publishing it must neither re-admit A
+    nor evict B, and B's next lookup must complete.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "1")
+    history = _big_tool_history()
+    with _replica() as a:
+        _compress(a, history, session_id="conv-a")  # Redis now holds A's state.
+    with _replica() as b:
+        proxy = b.app.state.proxy
+        store = proxy.session_tracker_store
+        shared = proxy.shared_compress_sessions
+        fetching, resume = threading.Event(), threading.Event()
+        real_fetch = shared.fetch
+
+        def paused_fetch(trackers, key, local):
+            if key.endswith("conv-a"):
+                fetching.set()
+                assert resume.wait(10)
+            return real_fetch(trackers, key, local)
+
+        monkeypatch.setattr(shared, "fetch", paused_fetch)
+        with ThreadPoolExecutor(1) as pool:
+            turn_a = pool.submit(
+                _compress, b, history + [{"role": "user", "content": "a"}], session_id="conv-a"
+            )
+            assert fetching.wait(10)
+            _compress(b, history, session_id="conv-b")  # admitted on the loop; evicts A
+            resume.set()
+            turn_a.result(timeout=30)
+
+        assert store.peek("compress\x00conv-b") is not None
+        assert store.peek("compress\x00conv-a") is None
+        assert store.active_sessions == 1
+        _compress(b, history + [{"role": "user", "content": "b"}], session_id="conv-b")
