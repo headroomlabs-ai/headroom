@@ -870,11 +870,12 @@ impl Node<'_> {
 }
 
 /// Content parts that carry an image, a file, audio or video, in any dialect.
-const MEDIA_PARTS: [&str; 11] = [
+const MEDIA_PARTS: [&str; 12] = [
     "image",
     "document",
     "image_url",
     "input_audio",
+    "audio_url",
     "file",
     "video_url",
     "input_image",
@@ -2775,6 +2776,17 @@ mod tests {
             assert_eq!(found.context.media_blocks, 1);
             assert_eq!(found.context.tool_result, 0);
         }
+    }
+
+    #[test]
+    fn every_openai_chat_attachment_type_is_media() {
+        let parts = ["image_url", "input_audio", "audio_url", "video_url", "file"];
+        let content: Vec<_> = parts.iter().map(|kind| json!({"type": kind})).collect();
+        let found = features(
+            json!({"messages": [{"role": "user", "content": content}]}),
+            Dialect::OpenAiChat,
+        );
+        assert_eq!(found.context.media_blocks as usize, parts.len());
     }
 
     #[test]
