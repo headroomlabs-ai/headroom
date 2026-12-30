@@ -710,3 +710,29 @@ def test_row_arrays_do_not_keep_nested_json_strings_alive() -> None:
         for o in gc.get_objects()
         if type(o) is list and any("S" * 600 in x for x in o if type(x) is str)
     ]
+
+
+def test_one_request_builds_each_texts_entries_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    blobs = ["p" * 300, "q" * 300]
+    text = json.dumps(blobs)
+    index = HistoryIndex([text])
+    assert index.contains(hashlib.sha256(blobs[0].encode()).hexdigest()[:12])
+    built: list[str] = []
+    real = history_index._text_entries
+    monkeypatch.setattr(history_index, "_text_entries", lambda t: built.append(t) or real(t))
+
+    for blob in blobs:
+        assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+
+    assert built == [text]
+
+
+def test_history_finds_a_blob_in_space_separated_json_objects() -> None:
+    blob = "s" * 300
+    text = f"{json.dumps({'snippet': blob})} {json.dumps({'snippet': 't' * 300})}"
+
+    index = HistoryIndex([{"role": "user", "content": text}])
+
+    assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob

@@ -31,6 +31,7 @@ from collections.abc import Generator, Iterator
 from typing import Any, NamedTuple
 
 from headroom.paths import state_level
+from headroom.transforms.content_detector import normalize_concatenated_json
 
 #: SmartCrusher row-drop marker hashes are this long (``hash_canonical`` in
 #: crates/headroom-core/src/transforms/smart_crusher/crusher.rs).
@@ -245,6 +246,8 @@ class _ArrayRef(NamedTuple):
 
 def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
     """Strings inside ``text`` (parsed as JSON) long enough to be offloaded."""
+    if len(text) <= MAX_JSON_CHARS:  # read ``{...} {...}`` as SmartCrusher does
+        text = normalize_concatenated_json(text) or text
     if text.lstrip()[:1] not in ("[", "{") or len(text) > MAX_JSON_CHARS:
         return
     try:
@@ -362,6 +365,8 @@ class HistoryIndex:
         self._history = history
         self._owners: dict[bytes, list[str]] | None = None
         self._found: dict[str, str | None] = {}
+        #: Entries of the texts looked into, so one request builds each once.
+        self._entries: dict[str, dict[str, str | _ArrayRef]] = {}
 
     @property
     def searchable(self) -> bool:
@@ -387,7 +392,9 @@ class HistoryIndex:
             found: set[str | None] = set()
             # A 12-char key must agree across every text that answers it.
             for text in dict.fromkeys(owners) if len(key) == _ROW_HASH_CHARS else owners[:1]:
-                value = _text_entries(text).get(key)
+                if text not in self._entries:
+                    self._entries[text] = _text_entries(text)
+                value = self._entries[text].get(key)
                 if value is not None:
                     found.add(None if value == _AMBIGUOUS else _resolve(value))
                 if len(found) > 1:
