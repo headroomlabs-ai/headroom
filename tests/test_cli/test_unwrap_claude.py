@@ -1241,3 +1241,107 @@ def test_unwrap_claude_reset_tool_search_clears_legacy_foundry_false(
     )
     assert explicit.exit_code == 0, explicit.output
     assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {"KEEP": "1"}
+
+
+def test_unwrap_claude_alias_no_routing_record_does_not_hide_routed_init(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload("http://127.0.0.1:8787")
+    )
+    # An earlier --no-routing recorded under the default spelling, then a routed
+    # init recorded under a ``..`` alias of the same directory.
+    alias_path = tmp_path / ".claude" / ".." / ".claude" / "settings.json"
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, None)
+    live_init_cli._record_claude_routing(
+        live_init_cli._GLOBAL_PROFILE, alias_path, "http://127.0.0.1:8787"
+    )
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        json.loads(settings.read_text(encoding="utf-8")).get("env", {}).get("ANTHROPIC_BASE_URL")
+        is None
+    )
+
+
+def test_unwrap_claude_retires_duplicate_alias_route_records(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    url = "http://127.0.0.1:8787"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(url)
+    )
+    alias_path = tmp_path / ".claude" / ".." / ".claude" / "settings.json"
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, url)
+    live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, alias_path, url)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
+    assert records is not None
+    assert records.get(str(settings)) is None
+    assert records.get(str(alias_path)) is None
+
+
+def test_unwrap_claude_reset_tool_search_survives_provider_rollback(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    from headroom.install.models import ConfigScope
+    from headroom.install.paths import manifest_path
+    from headroom.install.state import save_manifest
+    from headroom.providers.claude.install import apply_provider_scope
+
+    # User had ENABLE_TOOL_SEARCH=false before a provider-scope install wrote true.
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        {"env": {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}},
+    )
+    from headroom.install.models import DeploymentManifest
+
+    manifest = DeploymentManifest(
+        profile="provider-claude",
+        preset="provider",
+        runtime_kind="local",
+        supervisor_kind="none",
+        scope=ConfigScope.PROVIDER.value,
+        provider_mode="none",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        tool_envs={"claude": {"ENABLE_TOOL_SEARCH": "true"}},
+    )
+    mutation = apply_provider_scope(manifest)
+    assert mutation is not None
+    manifest.mutations = [mutation]
+    manifest_path(manifest.profile).parent.mkdir(parents=True, exist_ok=True)
+    save_manifest(manifest)
+
+    monkeypatch.setattr("headroom.cli.install._stop_deployment", lambda m: None)
+    monkeypatch.setattr("headroom.install.state.list_manifests", lambda: [manifest])
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: manifest)
+
+    result = runner.invoke(
+        main,
+        ["unwrap", "claude", "--keep-mcp", "--reset-tool-search"],
+    )
+
+    assert result.exit_code == 0, result.output
+    # Provider rollback ran (its other saved keys revert) but ENABLE_TOOL_SEARCH stays reset.
+    saved_env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert "ENABLE_TOOL_SEARCH" not in saved_env
+    assert saved_env["KEEP"] == "1"

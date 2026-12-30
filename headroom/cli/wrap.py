@@ -1778,9 +1778,6 @@ def _claude_route_record_items(
     Init records the path it was given; ``CLAUDE_CONFIG_DIR`` can name the
     default settings through another spelling or a symlink.
     """
-    direct = str(settings_path)
-    if direct in records:
-        return [(direct, records[direct])]
     target = os.path.realpath(settings_path)
     return [(key, value) for key, value in records.items() if os.path.realpath(key) == target]
 
@@ -1885,13 +1882,15 @@ def _confirm_legacy_claude_route(url: str, path: Path, payload: Mapping[str, Any
     if records is not None:
         items = _claude_route_record_items(path, records)
         if items:
-            recorded = items[0][1]
             # Eligible only if deferred for this exact URL earlier; an explicit
             # None (--no-routing) or a different recorded URL disowns it here.
-            pending_match = bool(
-                recorded
-                and recorded.startswith(_LEGACY_ROUTING_PENDING)
-                and recorded.removeprefix(_LEGACY_ROUTING_PENDING) == url
+            pending_match = any(
+                bool(
+                    recorded
+                    and recorded.startswith(_LEGACY_ROUTING_PENDING)
+                    and recorded.removeprefix(_LEGACY_ROUTING_PENDING) == url
+                )
+                for _, recorded in items
             )
             if not pending_match:
                 return None
@@ -1910,12 +1909,7 @@ def _read_settings_dict(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _remove_claude_managed_hooks(
-    settings_path: Path | None = None,
-    *,
-    port: int = 8787,
-    reset_tool_search: bool = False,
-) -> bool:
+def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int = 8787) -> bool:
     """Remove Headroom-managed entries from Claude settings.json.
 
     Reverses what ``headroom init claude`` adds:
@@ -1923,9 +1917,7 @@ def _remove_claude_managed_hooks(
         (``headroom-init-claude``), and
       * the ``ANTHROPIC_BASE_URL`` proxy-routing env var, if Headroom wrote it.
     Unrelated settings and user-authored hooks are left untouched. A base URL
-    Headroom did not write is kept and reported. ``reset_tool_search`` also
-    removes an unrecorded ``ENABLE_TOOL_SEARCH`` (explicit cleanup for legacy
-    installs that wrote one before ownership records existed).
+    Headroom did not write is kept and reported.
     """
     from headroom.cli.init import (
         _GLOBAL_PROFILE,
@@ -1987,15 +1979,11 @@ def _remove_claude_managed_hooks(
             remove_url = legacy_offer is True and current_url == offered_url
 
     # A confirmed legacy URL prompt asks about the URL only; there (and when the
-    # route is kept) ENABLE_TOOL_SEARCH is removed only by explicit ownership
-    # record. --reset-tool-search explicitly clears an unrecorded value.
-    tool_search_owned = (
+    # route is kept) ENABLE_TOOL_SEARCH is removed only by explicit ownership record.
+    remove_tool_search = (
         _owns_claude_tool_search_value(path, env_map)
         if remove_url and legacy_offer is None
         else _recorded_claude_tool_search_owned(path, env_map)
-    )
-    remove_tool_search = tool_search_owned or (
-        reset_tool_search and isinstance(env_map.get(_TOOL_SEARCH_ENV), str)
     )
     env_keys = tuple(
         (["ANTHROPIC_BASE_URL"] if remove_url else [])
@@ -2038,6 +2026,27 @@ def _remove_claude_managed_hooks(
             if recorded and recorded in (current_url, pending_url):
                 _retire_claude_routing_record(Path(key), _GLOBAL_PROFILE)
     return True
+
+
+def _reset_unrecorded_claude_tool_search() -> None:
+    """Explicitly clear ``ENABLE_TOOL_SEARCH`` from user settings after rollback.
+
+    Run after provider rollback so reverting an install does not restore the
+    saved ``ENABLE_TOOL_SEARCH`` value over the user's reset.
+    """
+    path = claude_user_settings_path()
+    payload = _read_settings_dict(path)
+    if payload is None:
+        return
+    env = payload.get("env")
+    if not isinstance(env, dict) or _TOOL_SEARCH_ENV not in env:
+        return
+    env.pop(_TOOL_SEARCH_ENV)
+    if env:
+        payload["env"] = env
+    else:
+        payload.pop("env", None)
+    _write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def _manifest_owns_claude_settings(manifest: Any, settings_path: Path) -> bool:
@@ -8591,7 +8600,7 @@ def unwrap_claude(
     else:
         click.echo("  Kept Claude MCP registrations (--keep-mcp).")
 
-    if _remove_claude_managed_hooks(port=port, reset_tool_search=reset_tool_search):
+    if _remove_claude_managed_hooks(port=port):
         click.echo("  Removed Headroom-managed hooks and proxy env from settings.json.")
     else:
         click.echo("  No Headroom-managed hooks found in settings.json.")
@@ -8653,6 +8662,8 @@ def unwrap_claude(
         clean_unwrap = False
     else:
         clean_unwrap = _echo_claude_unwrap_route_cleanup(_unwrap_claude_route_cleanup(port), port)
+    if reset_tool_search:
+        _reset_unrecorded_claude_tool_search()
     if clean_unwrap:
         click.echo("✓ Claude is no longer durably wrapped by Headroom.")
     else:
