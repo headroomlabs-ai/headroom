@@ -518,6 +518,17 @@ class TestFTS5TextIndex:
         assert "mem-1" in result_ids
         assert "mem-3" in result_ids
 
+    def test_search_matches_content_only(self, text_index):
+        scope = {"user_id": "alice", "session_id": "planning"}
+        text_index.index("archive", "Buy milk", scope)
+        text_index.index("note", "Ask Alice to prepare the agenda for next week's meeting", scope)
+
+        assert text_index.search("archive") == []
+        assert text_index.search("planning") == []
+        # A short entry matching only the user ID must not displace the actual hit.
+        results = text_index.search("alice", k=1, filter=TextFilter(**scope))
+        assert [result.memory_id for result in results] == ["note"]
+
     def test_search_with_user_filter(self, text_index):
         """Test searching with user filter."""
         text_index.index("mem-1", "Python programming", {"user_id": "alice"})
