@@ -7,7 +7,7 @@
 # the runtime libc.so.6 doesn't have. Building inside the manylinux_2_28
 # container (AlmaLinux 8, glibc 2.28 baseline) guarantees the wheel works
 # on any glibc 2.28+ runtime, including bookworm.
-FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c AS builder
+FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a AS builder
 
 # No OpenSSL system deps required. As of the rustls-everywhere refactor,
 # all HTTP+TLS in our Rust crates goes through `rustls`. fastembed's
