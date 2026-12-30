@@ -54,11 +54,12 @@ def _listening_port() -> Iterator[int]:
 
 def test_dead_port_restores_previous_value(tmp_path: Path) -> None:
     path = _settings(tmp_path)
+    dead = _closed_port()
     # Live PID (this process) but a dead port — the reboot/SIGKILL case where
     # PID liveness lies and only the port tells the truth.
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
     wrap_cli._write_wrap_marker(
-        path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
+        path, port=dead, key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
     )
 
     restored = wrap_cli._check_and_clear_dead_wrap_marker(path, key="ANTHROPIC_BASE_URL")
@@ -70,8 +71,9 @@ def test_dead_port_restores_previous_value(tmp_path: Path) -> None:
 
 def test_dead_port_removes_key_when_no_previous(tmp_path: Path) -> None:
     path = _settings(tmp_path)
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
-    wrap_cli._write_wrap_marker(path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous=None)
+    dead = _closed_port()
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
+    wrap_cli._write_wrap_marker(path, port=dead, key="ANTHROPIC_BASE_URL", previous=None)
 
     restored = wrap_cli._check_and_clear_dead_wrap_marker(path, key="ANTHROPIC_BASE_URL")
     assert restored is None
@@ -288,8 +290,9 @@ def test_unwrap_removal_noop_without_hook(tmp_path: Path) -> None:
 def test_selfheal_command_clears_dead_marker(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     path = _settings(tmp_path)
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
-    wrap_cli._write_wrap_marker(path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous=None)
+    dead = _closed_port()
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
+    wrap_cli._write_wrap_marker(path, port=dead, key="ANTHROPIC_BASE_URL", previous=None)
 
     result = CliRunner().invoke(wrap_cli.wrap, ["selfheal", "--marker", "headroom-wrap-selfheal"])
     assert result.exit_code == 0

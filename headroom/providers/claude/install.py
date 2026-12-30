@@ -63,8 +63,11 @@ def revert_provider_scope(mutation: ManagedMutation, manifest: DeploymentManifes
     env = payload.get("env")
     env_map = dict(env) if isinstance(env, dict) else {}
     previous: dict[str, object] = mutation.data.get("previous", {})
-    values = manifest.tool_envs.get(ToolTarget.CLAUDE.value, {})
-    for name in values:
+    recorded = manifest.tool_envs.get(ToolTarget.CLAUDE.value)
+    values = recorded if isinstance(recorded, dict) else {}
+    for name, written in values.items():
+        if env_map.get(name) not in (None, written):
+            continue  # replaced since the install wrote it: the user's value now
         if previous.get(name) is None:
             env_map.pop(name, None)
         else:
