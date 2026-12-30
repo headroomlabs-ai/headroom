@@ -1,6 +1,6 @@
 {
   "expires": "2027-03-07",
-  "reason": "Private E2E harness only, never shipped in the wheel or SDK. npm 12.2.2 remains aligned with Docker. The latest npm 12.2.3 tarball still bundles glob 13.0.6, minimatch 10.2.5 and tar 7.5.22, which overrides cannot replace. `advisories` keeps the exact bundled glob/minimatch advisory/path/version exceptions; GHSA-c6wh-w8c3-cv3g (glob <= 14.0.5, fixed in 14.0.6) was added on 2026-12-05 because every npm release through 12.2.3 still bundles glob 13.0.6. The single `expires` date bounds every entry in this file: all bundled glob/minimatch `advisories` and `tooling_tar`. `tooling_tar` records explicit maintainer approval on 2026-12-01 (PR #5117), widened on 2026-12-02 to every tar advisory, for exactly tar 7.5.22 at this private harness's node_modules/tar and npm's bundled node_modules/npm/node_modules/tar: every tar advisory published through 2026-12-02 is fixed only in tar 8 (one also in 7.5.24, which the others still affect), and tar 8.0.5 breaks OpenClaw's tar.list stream reader. This is temporary risk acceptance, not a claim that tar is patched. Cross-spawn, ws and minimatch replacements remain patched. The CEO accepted this risk on 2026-12-07 for this private harness through 2027-03-07, covering all of the bundled advisories above and tooling_tar, because no patched npm release exists. OpenCode moved to tar 8.0.2 (#5217) and has no tar exception. No other path, version, package, non-private package, or expiry extension past 2027-03-07 is authorized; revisit on the next npm release or by 2027-03-07.",
+  "reason": "Private E2E harness only, never shipped in the wheel or SDK. npm 12.2.2 remains aligned with Docker. The latest npm 12.2.3 tarball still bundles glob 13.0.6, minimatch 10.2.5 and tar 7.5.22, which overrides cannot replace. `advisories` keeps exact bundled advisory/path/version exceptions; GHSA-c6wh-w8c3-cv3g (accepted 2026-12-05) was removed on 2026-12-23: npm audit no longer reports it. Added 2026-12-23, pending maintainer acceptance in the PR that adds them (the 2026-12-07 CEO acceptance does not cover them): GHSA-fc4x-77cm-c82f (bundled promzard 4.0.0, high; no fixed release exists) and GHSA-67xj-gfww-g738 (bundled postcss-selector-parser 7.1.6, moderate; fixed in 7.1.8, but npm through 12.2.3 bundles 7.1.6). The single `expires` date bounds every entry in this file: all bundled `advisories` and `tooling_tar`. `tooling_tar` records explicit maintainer approval on 2026-12-01 (PR #5117), widened on 2026-12-02 to every tar advisory, for exactly tar 7.5.22 at this private harness's node_modules/tar and npm's bundled node_modules/npm/node_modules/tar: every tar advisory published through 2026-12-02 is fixed only in tar 8 (one also in 7.5.24, which the others still affect), and tar 8.0.5 breaks OpenClaw's tar.list stream reader. This is temporary risk acceptance, not a claim that tar is patched. Cross-spawn, ws and minimatch replacements remain patched. The CEO accepted this risk on 2026-12-07 for this private harness through 2027-03-07, covering all of the bundled advisories above and tooling_tar, because no patched npm release exists. OpenCode moved to tar 8.0.2 (#5217) and has no tar exception. No other path, version, package, non-private package, or expiry extension past 2027-03-07 is authorized; revisit on the next npm release or by 2027-03-07.",
   "advisories": {
     "GHSA-3g3m-2fjr-6pw4": {
       "node_modules/npm/node_modules/glob": "13.0.6"
@@ -11,11 +11,14 @@
     "GHSA-qxr8-q827-836c": {
       "node_modules/npm/node_modules/glob": "13.0.6"
     },
-    "GHSA-c6wh-w8c3-cv3g": {
-      "node_modules/npm/node_modules/glob": "13.0.6"
-    },
     "GHSA-c859-jr93-m5j4": {
       "node_modules/npm/node_modules/minimatch": "10.2.5"
+    },
+    "GHSA-fc4x-77cm-c82f": {
+      "node_modules/npm/node_modules/promzard": "4.0.0"
+    },
+    "GHSA-67xj-gfww-g738": {
+      "node_modules/npm/node_modules/postcss-selector-parser": "7.1.6"
     }
   },
   "tooling_tar": {

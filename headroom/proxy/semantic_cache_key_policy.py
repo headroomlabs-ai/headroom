@@ -11,7 +11,11 @@ import secrets
 from collections.abc import Mapping
 from typing import Any
 
-from headroom.proxy.internal_header_policy import INTERNAL_HEADER_PREFIX, is_credential_header
+from headroom.proxy.internal_header_policy import (
+    INTERNAL_HEADER_PREFIX,
+    MEMORY_SCOPE_HEADERS,
+    is_credential_header,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,10 @@ _CREDENTIAL_HEADER_RE = re.compile(
 # Per-request nonces that match the credential shape but identify nothing: a
 # fresh value per call would make every request a unique partition.
 _NON_CREDENTIAL_HEADERS = frozenset({"idempotency-key", "x-idempotency-key"})
+# ``MEMORY_SCOPE_HEADERS`` (x-headroom-user-id / project-id / cwd) are also
+# partitioned unconditionally: carrying them means the caller participates in
+# scoped memory/project routing, and fail-closed fragments those entries rather
+# than risking cross-scope reuse. Requests without them keep their old keys.
 ANONYMOUS_PARTITION = "anon"
 
 
@@ -51,25 +59,30 @@ def compute_cache_partition(
     headers: Mapping[str, str] | Any,
     *,
     principal: str | None = None,
+    memory_scope: str | None = None,
 ) -> str:
     """Return the response-cache partition for one caller.
 
     Two requests may share a cached response only when they present the same
-    provider credentials / account selectors and the same authenticated
-    principal. The partition is an HMAC under a per-process random key, never a
-    plain hash, so it cannot be used to confirm a guessed credential.
+    provider credentials / account selectors, the same authenticated principal,
+    and the same memory scope (when one is supplied). The partition is an HMAC
+    under a per-process random key, never a plain hash, so it cannot be used to
+    confirm a guessed credential.
 
-    Requests with no caller credential and no principal (the proxy supplies the
-    operator's key) share the ``anon`` partition: they are billed to, and
-    answered by, the same account.
+    Requests with no caller credential, principal, or memory scope (the proxy
+    supplies the operator's key) share the ``anon`` partition: they are billed
+    to, and answered by, the same account.
     """
     material: list[tuple[str, str]] = []
     items: list[tuple[Any, Any]] = list(headers.items()) if hasattr(headers, "items") else []
     for name, value in items:
-        if value and _is_credential_header(str(name)):
-            material.append(("h:" + str(name).lower(), str(value).strip()))
+        lowered = str(name).lower()
+        if value and (_is_credential_header(str(name)) or lowered in MEMORY_SCOPE_HEADERS):
+            material.append(("h:" + lowered, str(value).strip()))
     if principal:
         material.append(("principal", principal))
+    if memory_scope:
+        material.append(("memory_scope", memory_scope))
     if not material:
         return ANONYMOUS_PARTITION
     material.sort()
@@ -79,8 +92,12 @@ def compute_cache_partition(
     return "p_" + digest[:32]
 
 
-def compute_request_cache_partition(request: Any) -> str | None:
-    """Partition for a live proxy request: credentials + authenticated principal.
+def compute_request_cache_partition(
+    request: Any,
+    *,
+    memory_scope: str | None = None,
+) -> str | None:
+    """Partition for a live proxy request: credentials + principal + memory scope.
 
     Returns ``None`` when an installed identity resolver raises or returns no
     principal. The caller must then bypass the response cache (no lookup, no
@@ -99,7 +116,7 @@ def compute_request_cache_partition(request: Any) -> str | None:
         )
         return None
     headers = getattr(request, "headers", None) or {}
-    return compute_cache_partition(headers, principal=principal)
+    return compute_cache_partition(headers, principal=principal, memory_scope=memory_scope)
 
 
 # Fields whose value is opaque, model-visible payload rather than request
