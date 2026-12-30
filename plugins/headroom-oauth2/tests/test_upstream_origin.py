@@ -945,6 +945,152 @@ def test_proxy_withholds_bearer_when_configured_backend_failed_to_initialize(
     assert sent.get("authorization") == "Bearer CLIENT"
 
 
+SANDBOX = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+CLOUDCODE_STREAM_PATHS = (
+    "/v1internal:streamGenerateContent",
+    "/v1/v1internal:streamGenerateContent",
+)
+ANTIGRAVITY_BODY_FIELDS = ({"requestType": "agent"}, {"userAgent": "antigravity"})
+
+
+def _cloudcode_body(**fields: str) -> dict[str, Any]:
+    return {
+        "project": "test-project",
+        "model": "gemini-3.1-pro-high",
+        "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        **fields,
+    }
+
+
+def _send(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+    config_overrides: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Post through the real proxy; return the one upstream host and its headers."""
+    idp, client, transport = _app_with_oauth2(monkeypatch, config_overrides=config_overrides)
+    try:
+        response = client.post(
+            path,
+            headers={"user-agent": "ordinary-client/1.0", **(headers or {})},
+            json=body,
+        )
+        assert response.status_code == 200, response.text
+    finally:
+        idp.shutdown()
+    assert len(transport.urls) == 1
+    return str(urlsplit(transport.urls[0]).hostname), transport.headers[0]
+
+
+@pytest.mark.parametrize("fields", ANTIGRAVITY_BODY_FIELDS)
+@pytest.mark.parametrize("path", CLOUDCODE_STREAM_PATHS)
+def test_body_routed_antigravity_stream_withholds_bearer_from_unconfigured_sandbox(
+    monkeypatch: pytest.MonkeyPatch, path: str, fields: dict[str, str]
+) -> None:
+    host, sent = _send(
+        monkeypatch, path, _cloudcode_body(**fields), headers={"authorization": "Bearer CLIENT"}
+    )
+    assert host == urlsplit(SANDBOX).hostname
+    assert sent["authorization"] == "Bearer CLIENT"
+    assert "MINTED-BEARER" not in str(sent)
+
+
+def test_body_routed_antigravity_stream_without_client_auth_sends_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, sent = _send(monkeypatch, CLOUDCODE_STREAM_PATHS[0], _cloudcode_body(requestType="agent"))
+    assert host == urlsplit(SANDBOX).hostname
+    assert "authorization" not in sent
+
+
+@pytest.mark.parametrize("fields", ANTIGRAVITY_BODY_FIELDS)
+@pytest.mark.parametrize("path", CLOUDCODE_STREAM_PATHS)
+def test_body_routed_antigravity_stream_sends_bearer_to_configured_sandbox(
+    monkeypatch: pytest.MonkeyPatch, path: str, fields: dict[str, str]
+) -> None:
+    host, sent = _send(
+        monkeypatch,
+        path,
+        _cloudcode_body(**fields),
+        headers={"authorization": "Bearer CLIENT"},
+        config_overrides={"cloudcode_api_url": SANDBOX},
+    )
+    assert host == urlsplit(SANDBOX).hostname
+    assert sent["authorization"] == "Bearer MINTED-BEARER"
+
+
+def test_ordinary_cloudcode_stream_still_gets_the_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, sent = _send(monkeypatch, CLOUDCODE_STREAM_PATHS[0], _cloudcode_body())
+    assert host == "cloudcode-pa.googleapis.com"
+    assert sent["authorization"] == "Bearer MINTED-BEARER"
+
+
+def test_trusted_base_url_does_not_vouch_for_a_handler_that_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Cloud Code stream handler never reads ``x-headroom-base-url``."""
+    host, sent = _send(
+        monkeypatch,
+        CLOUDCODE_STREAM_PATHS[0],
+        _cloudcode_body(requestType="agent"),
+        headers={"authorization": "Bearer CLIENT", "x-headroom-base-url": f"{UPSTREAM}/v1"},
+    )
+    assert host == urlsplit(SANDBOX).hostname
+    assert sent["authorization"] == "Bearer CLIENT"
+
+
+@pytest.mark.parametrize(
+    ("location", "host"),
+    [
+        ("europe-west4", "europe-west4-aiplatform.googleapis.com"),
+        ("global", "aiplatform.googleapis.com"),
+        ("eu", "aiplatform.eu.rep.googleapis.com"),
+    ],
+)
+def test_default_vertex_locations_still_get_the_bearer(
+    monkeypatch: pytest.MonkeyPatch, location: str, host: str
+) -> None:
+    sent_host, sent = _send(
+        monkeypatch,
+        f"/v1/projects/p/locations/{location}/publishers/google/models/gemini-3-pro:generateContent",
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+    )
+    assert sent_host == host
+    assert sent["authorization"] == "Bearer MINTED-BEARER"
+
+
+@pytest.mark.parametrize("path", CLOUDCODE_STREAM_PATHS)
+def test_cloudcode_stream_fails_closed_when_egress_cannot_be_checked(path: str) -> None:
+    """No proxy client to guard, and only the body says where this will go."""
+    app = _Recording()
+    _run(
+        OAuth2Middleware(app, _NeverMint(), config=UPSTREAM_CONFIG),
+        _scope(path, headers=[(b"authorization", b"Bearer CLIENT")]),
+    )
+    assert _headers(app)[b"authorization"] == b"Bearer CLIENT"
+
+
+def test_replacement_upstream_clients_keep_the_egress_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watchdog can swap the clients mid-request; a retry must stay guarded."""
+    idp, client, _transport = _app_with_oauth2(monkeypatch)
+    idp.shutdown()
+    guard = middleware_mod.withhold_bearer_from_untrusted_origin
+    with client:  # runs the lifespan, which builds the real clients
+        proxy = client.app.state.proxy
+        before = proxy.http_client
+        client.portal.call(proxy._recycle_upstream_clients, proxy._upstream_generation)
+        assert proxy.http_client is not before
+        for upstream in (proxy.http_client, proxy.http_client_h1):
+            assert upstream.event_hooks["request"].count(guard) == 1
+
+
 def test_static_headers_install_on_litellm_and_never_follow_a_chosen_base_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

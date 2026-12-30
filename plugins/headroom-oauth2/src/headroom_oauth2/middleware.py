@@ -23,6 +23,13 @@ origin (scheme, hostname and effective port) matches a configured upstream
 (including provider defaults); provider-selector headers are accepted only when
 the route they select is an explicitly configured upstream. Otherwise the
 request is forwarded untouched and no token is minted.
+
+That check runs before routing, so it cannot see a destination a handler picks
+later (the Cloud Code stream handler reads ``requestType`` from the body). The
+deciding check is therefore ``withhold_bearer_from_untrusted_origin``, a request
+hook on the proxy's upstream HTTP clients: it sees the final URL of every
+request, and swaps the minted bearer back for the client's own
+``Authorization`` unless that origin is a configured upstream.
 """
 
 from __future__ import annotations
@@ -31,8 +38,10 @@ import asyncio
 import json
 import logging
 import os
+import re
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from headroom.copilot_auth import (
@@ -67,6 +76,7 @@ log = logging.getLogger("headroom_oauth2")
 
 _BASE_URL_HEADER = b"x-headroom-base-url"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_CLOUDCODE_STREAM_PATH = "/v1internal:streamGenerateContent"
 
 Origin = tuple[str, str, int]
 
@@ -206,6 +216,76 @@ def _configured_upstream_origins(
     return frozenset(explicit), frozenset(explicit | defaults)
 
 
+# With the default Vertex target, core dials the host for the location in the
+# path. Those hosts are the same provider default as DEFAULT_VERTEX_API_URL.
+_DEFAULT_VERTEX_HOST_RE = re.compile(
+    r"(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?aiplatform\.googleapis\.com"
+    r"|aiplatform\.(?:us|eu)\.rep\.googleapis\.com"
+)
+
+
+class _InjectedBearer(NamedTuple):
+    """What the egress hook needs to undo an injection for one request."""
+
+    token: str
+    client_authorization: str | None
+    trusted_origins: frozenset[Origin]
+
+
+# Set around the downstream app call; tasks a handler starts inherit it.
+_injected_bearer: ContextVar[_InjectedBearer | None] = ContextVar(
+    "headroom_oauth2_injected_bearer", default=None
+)
+
+
+def _is_trusted_egress(url: str, trusted_origins: frozenset[Origin]) -> bool:
+    origin = _origin(url, require_scheme=True)
+    if origin is None:
+        return False
+    if origin in trusted_origins:
+        return True
+    scheme, host, port = origin
+    return (
+        scheme == "https"
+        and port == _DEFAULT_PORTS["https"]
+        and _DEFAULT_VERTEX_HOST_RE.fullmatch(host) is not None
+    )
+
+
+async def withhold_bearer_from_untrusted_origin(request: Any) -> None:
+    """httpx request hook: the minted bearer leaves only for a configured upstream."""
+    injected = _injected_bearer.get()
+    if injected is None or _is_trusted_egress(str(request.url), injected.trusted_origins):
+        return
+    carriers = {name for name, value in request.headers.multi_items() if injected.token in value}
+    if not carriers:
+        return
+    for name in carriers:
+        del request.headers[name]
+    if "authorization" in carriers and injected.client_authorization is not None:
+        request.headers["authorization"] = injected.client_authorization
+    log.debug("oauth2: withholding bearer; final upstream is not a configured upstream")
+
+
+def _guard_upstream_clients(scope: dict) -> bool:
+    """Put the egress hook on the proxy's current HTTP clients; False if there are none.
+
+    ``install`` also registers the hook with cores that have
+    ``upstream_request_hooks``, which covers clients built later. This covers
+    older cores and clients replaced from outside.
+    """
+    proxy = getattr(getattr(scope.get("app"), "state", None), "proxy", None)
+    if getattr(proxy, "http_client", None) is None:
+        return False
+    for client in (proxy.http_client, getattr(proxy, "http_client_h1", None)):
+        if client is None:
+            continue
+        hooks = client.event_hooks["request"]
+        if withhold_bearer_from_untrusted_origin not in hooks:
+            hooks.append(withhold_bearer_from_untrusted_origin)
+    return True
+
+
 def _header_map(scope: dict) -> dict[str, str]:
     headers: dict[str, str] = {}
     for name, value in scope.get("headers", []):
@@ -292,10 +372,16 @@ def _destination_is_configured(
     all_origins: frozenset[Origin],
     *,
     backend_available: bool = True,
+    egress_guarded: bool = False,
 ) -> bool:
     """True when the request's resolved destination is a configured upstream."""
     headers = _header_map(scope)
     path = split_project_path(scope.get("path") or "/")[1]
+    cloudcode_path = normalize_cloudcode_passthrough_path(path)
+    sandbox_configured = _origin(ANTIGRAVITY_DAILY_API_URL) in explicit_origins
+    if cloudcode_path == _CLOUDCODE_STREAM_PATH and not (egress_guarded or sandbox_configured):
+        # The body picks this route's host, and nothing will check it later.
+        return False
     overrides = [value.strip() for value in _base_url_values(scope) if value.strip()]
     if overrides:
         if not all_origins:
@@ -316,10 +402,10 @@ def _destination_is_configured(
 
     # Cloud Code internal passthrough: Antigravity clients are sent to the daily
     # sandbox host by cloudcode_passthrough_target, even without configuring it.
-    if normalize_cloudcode_passthrough_path(path) is not None:
+    if cloudcode_path is not None:
         if not is_antigravity_user_agent(headers.get("user-agent")):
             return True  # non-Antigravity keeps its configured/default Cloud Code target
-        return _origin(ANTIGRAVITY_DAILY_API_URL, require_scheme=False) in explicit_origins
+        return sandbox_configured
 
     # An initialized LiteLLM/any-LLM backend owns the chat egress and ignores
     # direct-HTTP provider routing (e.g. Grok -> api.x.ai) on these routes.
@@ -425,6 +511,7 @@ class OAuth2Middleware:
             self.explicit_origins,
             self.upstream_origins,
             backend_available=self.backend_available,
+            egress_guarded=_guard_upstream_clients(scope),
         ):
             log.debug(
                 "oauth2: withholding bearer; request destination is not a configured upstream"
@@ -446,7 +533,13 @@ class OAuth2Middleware:
                 return
         headers = [(k, v) for (k, v) in scope.get("headers", []) if k.lower() != b"authorization"]
         headers.append((b"authorization", b"Bearer " + token.encode()))
-        await self.app(dict(scope, headers=headers), receive, send)
+        injected = _injected_bearer.set(
+            _InjectedBearer(token, _header_map(scope).get("authorization"), self.upstream_origins)
+        )
+        try:
+            await self.app(dict(scope, headers=headers), receive, send)
+        finally:
+            _injected_bearer.reset(injected)
 
     @staticmethod
     async def _error(send: Any, status: int, etype: str, message: str) -> None:

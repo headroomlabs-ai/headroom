@@ -114,6 +114,12 @@ ignored and the proxy starts without the middleware, as it did before #4737.
   `x-headroom-base-url` that does not resolve to a configured upstream origin gets no bearer
   (and costs no mint); on requests that do receive the bearer the client's inbound `Authorization`
   is replaced, while other headers (e.g. `x-api-key`) are still forwarded as before.
+- The deciding check is on the wire: a request hook on the proxy's upstream HTTP clients compares
+  each request's final URL with the configured upstream origins and provider defaults (including the
+  regional hosts of the default Vertex target). On a mismatch it restores the client's own
+  `Authorization`. The bearer may have been minted by then, but it is not sent. The check before
+  routing still runs first and avoids that mint when headers or path already decide the host.
+  LiteLLM/any-llm backends use their own HTTP clients and send to the operator's backend only.
 - Static `HEADROOM_OAUTH2_HEADERS` are installed on LiteLLM's backend headers only, so they are
   never attached to a client-chosen `x-headroom-base-url` host.
 

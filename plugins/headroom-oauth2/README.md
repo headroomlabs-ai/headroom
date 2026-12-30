@@ -78,3 +78,11 @@ configured. For any other host the request is forwarded untouched — no minted
 bearer, no static `HEADROOM_OAUTH2_HEADERS` and no token mint. Static headers are
 installed on LiteLLM's backend headers only and never follow a client-chosen base
 URL.
+
+Some destinations are only known once a handler has read the request (Cloud Code's
+stream route sends `"requestType": "agent"` and `"userAgent": "antigravity"` bodies to
+the Antigravity sandbox host). So the final URL of every upstream HTTP request is
+checked again as it is sent. If its origin is not a configured upstream or a provider
+default, the minted bearer is taken off and the client's own `Authorization` is put
+back. To use the bearer with the sandbox, set
+`CLOUDCODE_TARGET_API_URL=https://daily-cloudcode-pa.sandbox.googleapis.com`.

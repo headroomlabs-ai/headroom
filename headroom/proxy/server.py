@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1773,6 +1773,10 @@ class HeadroomProxy(
         # Extensions append ``observer(url, headers, payload)`` to see each frame
         # sent upstream on a Responses WebSocket (see _notify_ws_upstream_observers).
         self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
+        # Extensions append httpx request hooks here at install time. They run on
+        # every HTTP request sent upstream, after its final URL is chosen, and
+        # clients the watchdog rebuilds keep them.
+        self.upstream_request_hooks: list[Callable[[httpx.Request], Awaitable[None]]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
         self._upstream_retirer = UpstreamClientRetirer()
@@ -2724,6 +2728,7 @@ class HeadroomProxy(
         ensure_process_trust_if_owned()
         _verify = build_httpx_verify()
         _http2, _client_kwargs = _provider_httpx_client_options(self.config, _verify)
+        _client_kwargs["event_hooks"]["request"].extend(self.upstream_request_hooks)
         # `install_upstream_pinning` is what makes the SSRF guard's verdict
         # binding: a caller-supplied upstream that passed `is_safe_upstream_url`
         # is dialled at the address that was checked, instead of being resolved
