@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -1248,3 +1249,176 @@ def test_resolve_copilot_api_url_ignores_user_info_and_never_calls_network(
     with patch.object(copilot_auth, "_fetch_copilot_user_info") as fetch:
         assert copilot_auth.resolve_copilot_api_url("gho-real") == "https://pin.example.com"
     fetch.assert_not_called()
+
+
+def _running_passthrough_health(openai_api_url: str) -> dict[str, object]:
+    """A /health payload for a running passthrough proxy targeting ``openai_api_url``."""
+    import headroom.cli.wrap as wrap_mod
+
+    return {
+        "version": wrap_mod._HEADROOM_VERSION,
+        "runtime": {"websocket_sessions": {"active_sessions": 0, "active_relay_tasks": 0}},
+        "config": {
+            "pid": "12345",
+            "memory": False,
+            "learn": False,
+            "code_graph": False,
+            "backend": "passthrough",
+            "openai_api_url": openai_api_url,
+            "anthropic_api_url": None,
+            "mode": "cache",
+        },
+    }
+
+
+def test_wrap_copilot_reuses_detected_passthrough_gateway_and_preserves_destination(
+    runner: CliRunner,
+    wrap_modules: tuple[types.ModuleType, click.Group],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running passthrough gateway must be reused with its gateway, not default routing."""
+    wrap_cli, main = wrap_modules
+    _clear_copilot_env(monkeypatch)
+    for var in (
+        "HEADROOM_BACKEND",
+        "OPENAI_TARGET_API_URL",
+        "ANTHROPIC_TARGET_API_URL",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-dummy")
+    gateway = "https://gateway.example/v1"
+    health = _running_passthrough_health(gateway)
+    config = health["config"]
+
+    monkeypatch.setattr(wrap_cli, "_check_proxy", lambda _port: True)
+    monkeypatch.setattr(wrap_cli, "_detect_running_proxy_backend", lambda _port: "passthrough")
+    monkeypatch.setattr(wrap_cli, "_query_proxy_health", lambda _port: health)
+    monkeypatch.setattr(wrap_cli, "_query_proxy_config", lambda _port: config)
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda _port: None)
+    monkeypatch.setattr(wrap_cli, "_register_proxy_client", lambda *a, **kw: None)
+    monkeypatch.setattr(wrap_cli, "_unregister_proxy_client", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        wrap_cli,
+        "_kill_proxy_by_pid",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("running gateway must not be killed")
+        ),
+    )
+    monkeypatch.setattr(
+        wrap_cli,
+        "_start_proxy",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("a default-routed proxy must not start")
+        ),
+    )
+
+    ensure_calls: list[dict[str, object]] = []
+    real_ensure_proxy = wrap_cli._ensure_proxy
+
+    def spy_ensure_proxy(port: int, no_proxy: bool, **kwargs: object):  # noqa: ANN202
+        ensure_calls.append(kwargs)
+        return real_ensure_proxy(port, no_proxy, **kwargs)
+
+    monkeypatch.setattr(wrap_cli, "_ensure_proxy", spy_ensure_proxy)
+    launched: dict[str, object] = {}
+
+    def fake_run(cmd, env=None, **kwargs):  # noqa: ANN001, ANN003
+        launched["cmd"] = cmd
+        launched["env"] = env
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with (
+        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
+        patch.object(wrap_cli.subprocess, "run", side_effect=fake_run),
+    ):
+        result = runner.invoke(
+            main,
+            ["wrap", "copilot", "--wire-api", "responses", "--", "--model", "example-model"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert ensure_calls
+    assert ensure_calls[0]["backend"] == "passthrough"
+    assert ensure_calls[0]["openai_api_url"] == gateway
+    assert "Proxy already running" in result.output
+    assert launched["env"]["COPILOT_PROVIDER_TYPE"] == "openai"
+    assert launched["env"]["COPILOT_PROVIDER_WIRE_API"] == "responses"
+
+
+def test_wrap_copilot_subscription_no_proxy_refuses_mismatched_passthrough_gateway(
+    runner: CliRunner,
+    wrap_modules: tuple[types.ModuleType, click.Group],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--subscription --no-proxy fails closed when the listener targets another host."""
+    _wrap_cli, main = wrap_modules
+    _clear_copilot_env(monkeypatch)
+    other_host = "https://other.example/v1"
+    health = _running_passthrough_health(other_host)
+
+    def fail_launch(**_kwargs: object) -> None:
+        raise AssertionError("mismatched subscription listener must not launch")
+
+    with (
+        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch(
+            "headroom.cli.wrap.resolve_subscription_bearer_token_details",
+            return_value=_subscription_resolution("gho-existing"),
+        ),
+        patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
+        patch("headroom.cli.wrap._check_proxy", return_value=True),
+        patch("headroom.cli.wrap._detect_running_proxy_backend", return_value="passthrough"),
+        patch("headroom.cli.wrap._query_proxy_health", return_value=health),
+        patch("headroom.cli.wrap._query_proxy_config", return_value=health["config"]),
+        patch("headroom.cli.wrap._launch_tool", side_effect=fail_launch),
+    ):
+        result = runner.invoke(
+            main,
+            ["wrap", "copilot", "--subscription", "--no-proxy", "--", "--model", "gpt-4.1"],
+        )
+
+    assert result.exit_code != 0
+    assert "forwards OpenAI-compatible traffic to" in result.output
+    assert other_host in result.output
+    assert DEFAULT_API_URL in result.output
+
+
+def test_wrap_copilot_subscription_no_proxy_accepts_matching_github_endpoint(
+    runner: CliRunner,
+    wrap_modules: tuple[types.ModuleType, click.Group],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--subscription --no-proxy reuses a passthrough listener aimed at GitHub's host."""
+    wrap_cli, main = wrap_modules
+    _clear_copilot_env(monkeypatch)
+    health = _running_passthrough_health(DEFAULT_API_URL)
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(wrap_cli, "_check_proxy", lambda _port: True)
+
+    with (
+        patch("headroom.cli.wrap.shutil.which", return_value="copilot"),
+        patch(
+            "headroom.cli.wrap.resolve_subscription_bearer_token_details",
+            return_value=_subscription_resolution("gho-existing"),
+        ),
+        patch("headroom.cli.wrap.has_oauth_auth", return_value=False),
+        patch("headroom.cli.wrap._detect_running_proxy_backend", return_value="passthrough"),
+        patch("headroom.cli.wrap._query_proxy_health", return_value=health),
+        patch("headroom.cli.wrap._query_proxy_config", return_value=health["config"]),
+        patch("headroom.cli.wrap._launch_tool", side_effect=captured.update),
+    ):
+        result = runner.invoke(
+            main,
+            ["wrap", "copilot", "--subscription", "--no-proxy", "--", "--model", "gpt-4.1"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert captured["openai_api_url"] == DEFAULT_API_URL
+    assert captured["backend"] == "passthrough"
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["COPILOT_PROVIDER_BEARER_TOKEN"] == "gho-existing"
+    assert env["COPILOT_PROVIDER_WIRE_API"] == "completions"
