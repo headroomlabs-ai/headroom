@@ -460,6 +460,7 @@ class FTS5TextIndex:
         """
         # Check if exists first
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "SELECT user_id, session_id, category FROM memory_fts WHERE memory_id = ?",
                 (memory_id,),
