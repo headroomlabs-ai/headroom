@@ -288,6 +288,8 @@ class TransformPipeline:
                 - output_buffer: Output buffer override.
                 - tool_profiles: Per-tool compression profiles.
                 - request_id: Optional request ID for diff artifact.
+                - turn_breaks: Message indexes where a model turn missing from
+                  ``messages`` ended the turn before it.
                 - waste_messages: Optional richer conversion of the same request
                   used for waste-signal detection only (never transformed).
 

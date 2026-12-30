@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, NoReturn, Protocol
 
+from headroom.name_selection import normalize_names
+
 log = logging.getLogger(__name__)
 
 
@@ -187,12 +189,9 @@ def _resolve_enabled(enabled: Iterable[str] | None) -> set[str]:
     else nothing. Mirrors :mod:`headroom.proxy.extensions` so operators learn
     one rule for both seams.
     """
-    raw: Iterable[str]
-    if enabled is not None:
-        raw = enabled
-    else:
-        raw = (os.environ.get(ENV_VAR) or "").split(",")
-    return {n.strip() for n in raw if n and n.strip()}
+    if enabled is None:
+        enabled = (os.environ.get(ENV_VAR) or "").split(",")
+    return normalize_names(enabled)
 
 
 def discover_pipeline_extensions(
