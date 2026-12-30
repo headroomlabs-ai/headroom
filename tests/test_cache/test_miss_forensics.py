@@ -784,9 +784,9 @@ class TestTrackerIntegration:
             key_fingerprint=RequestKeyFingerprint.from_request(cur),
         )
         # The raw compare still flags the moved marker (unchanged behaviour);
-        # the diagnosis says that is all that differs.
+        # the diagnosis says that no content it can see changed.
         assert miss.cause == "unknown"
-        assert miss.cause_detail == "messages:annotations_only"
+        assert miss.cause_detail == "messages:no_visible_content_change"
 
     def test_ttl_expiry_still_wins_and_carries_cause(self):
         tracker = PrefixCacheTracker("anthropic")
@@ -927,6 +927,136 @@ class TestLineageSplit:
             key_fingerprint=RequestKeyFingerprint.from_request(cur),
         )
         assert tracker._split_predecessor is None
+
+    def _split(self, store: SessionTrackerStore, *, cached: int = 3200):
+        """(context, tracker, body) of a request that split off for a new tool."""
+        self._turn(store, _body(), cached=cached)
+        cur = _body()
+        cur["messages"].append({"role": "assistant", "content": "ok"})
+        cur["messages"].append({"role": "user", "content": "more"})
+        cur["tools"].append(_tool("Bash"))
+        ctx = contextvars.Context()
+        tracker = ctx.run(
+            store.resolve_tracker,
+            "sid",
+            "anthropic",
+            messages=cur["messages"],
+            cache_affinity=self._affinity(cur),
+        )
+        assert tracker._split_predecessor is not None
+        return ctx, tracker, cur
+
+    @pytest.mark.parametrize("split", [True, False])
+    def test_ttl_learner_gets_no_row_for_a_changed_key(self, split, monkeypatch, tmp_path):
+        """The key changed, so a long idle gap does not bound the TTL."""
+        from headroom.cache.ttl_observations import record_cache_observation
+
+        path = tmp_path / "obs.jsonl"
+        monkeypatch.setenv("HEADROOM_CACHE_TTL_LEARN", "1")
+        monkeypatch.setenv("HEADROOM_CACHE_TTL_OBS_PATH", str(path))
+        monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+        store = SessionTrackerStore()
+        if split:
+            _, tracker, cur = self._split(store)
+        else:
+            cur = _body()
+            tracker = self._turn(store, cur, cached=3200)
+        miss = tracker.classify_cache_miss(
+            0,
+            cur["messages"],
+            idle_seconds=5000,
+            key_fingerprint=RequestKeyFingerprint.from_request(cur),
+        )
+        assert miss.is_miss and miss.ttl_exceeded
+        record_cache_observation(provider="anthropic", model="m", attribution=miss)
+        assert path.exists() is not split
+
+    def test_a_full_family_is_not_searched_for_a_predecessor(self, monkeypatch):
+        import headroom.cache.prefix_tracker as pt
+
+        store = SessionTrackerStore()
+        self._turn(store, _body(), cached=3200)
+        monkeypatch.setattr(store._default_config, "max_lineages_per_session", 1)
+        searched = []
+        monkeypatch.setattr(pt, "_appends_reply", lambda *a: searched.append(a) or True)
+        cur = _body()
+        cur["messages"] += [{"role": "assistant", "content": "ok"}]
+        cur["tools"].append(_tool("Bash"))
+        assert self._resolve(store, cur) is store._trackers["sid\x00overflow"]
+        assert searched == []
+
+    def test_a_response_with_no_snapshot_still_moves_the_key(self):
+        """Its key change must not be blamed for the next miss too."""
+        store = SessionTrackerStore()
+        body = _body()
+        tracker = self._turn(store, body, cached=3200)
+        faster = RequestKeyFingerprint.from_request(_body(speed="fast"))
+
+        def miss():
+            return tracker.classify_cache_miss(0, body["messages"], key_fingerprint=faster)
+
+        assert miss().cause == "speed_changed"
+        tracker.note_unrecorded_key(faster)
+        assert miss().cause == "unknown"
+
+        ctx, tracker, cur = self._split(SessionTrackerStore())
+        key = RequestKeyFingerprint.from_request(cur)
+        args = (tracker.classify_cache_miss, 0, cur["messages"])
+        assert ctx.run(*args, key_fingerprint=key).cause == "tools_added"
+        ctx.run(tracker.note_unrecorded_key, key)
+        assert ctx.run(*args, key_fingerprint=key).is_miss is False
+
+    def test_split_predecessor_counts_once_toward_the_budget(self):
+        """Its messages are the predecessor's own until that tracker goes."""
+        store = SessionTrackerStore()
+        big = {"role": "user", "content": "x" * 400_000}
+        old = _body(messages=[big])
+        self._turn(store, old, cached=3200)
+        alone = store._tracked_bytes()
+        cur = _body(messages=[big, {"role": "assistant", "content": "ok"}], tools=[_tool("Bash")])
+        tracker = self._resolve(store, cur)
+        assert tracker._split_predecessor is not None
+        key = next(k for k, t in store._trackers.items() if t is tracker)
+        # The new lineage's own snapshot of the history, and nothing twice.
+        both = store._tracked_bytes()
+        assert both - alone < 450_000
+        freed = store._release("sid")
+        store._discard_tracker("sid")
+        left = store._tracked_bytes()
+        assert left == both - freed
+        assert left > 800_000  # its snapshot, and the predecessor's messages
+        tracker._split_predecessor = None
+        assert left - store._tracked_bytes() > 400_000
+        assert store._tracked_bytes() == store._held_bytes(key)
+
+    def test_measuring_pending_splits_is_linear_in_trackers(self):
+        """Failed requests leave splits pending; each must not cost every tracker."""
+        import sys
+
+        def opcodes(pending: int) -> int:
+            store = SessionTrackerStore()
+            for i in range(pending):
+                tracker = store.get_or_create(f"s{i}", "anthropic")
+                tracker._split_predecessor = (1, [{"role": "user", "content": "x"}], None, 0.0)
+            store._tracked_bytes()  # sizes are cached from here on
+            count = 0
+
+            def trace(frame, event, arg):
+                nonlocal count
+                frame.f_trace_opcodes = True
+                count += event == "opcode"
+                return trace
+
+            before = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                store._tracked_bytes()
+            finally:
+                sys.settrace(before)
+            return count
+
+        small, large = opcodes(50), opcodes(200)
+        assert 0 < large < 5 * small  # four times the trackers
 
     def test_tools_change_after_a_progress_summary_is_attributed(self):
         """A completed fork (progress summary) does not hide the main turn's cache.
@@ -1269,6 +1399,29 @@ class TestRepeatedSegmentsAreNotRehashed:
         changed = RequestKeyFingerprint.from_request(body(minimum))
         assert changed.tools == mf._digest_tools_uncached(body(minimum)["tools"])
         assert diagnose(first, changed).cause == "tool_schema_changed"
+
+    def test_tools_memo_is_capped_by_size(self, monkeypatch: pytest.MonkeyPatch):
+        import headroom.cache.miss_forensics as mf
+
+        def tools(name: str, text: str) -> list[dict]:
+            return [{**_tool(name), "description": text * 10_000}]
+
+        def held() -> int:
+            return sum(len(repr(v[0])) for entry in mf._TOOLS_MEMO.values() for v in entry)
+
+        mf._TOOLS_MEMO.clear()
+        monkeypatch.setattr(mf, "_TOOLS_MEMO_CHARS", 25_000)
+        for name, text in (("A", "a"), ("A", "b"), ("B", "c"), ("A", "d")):
+            assert mf.digest_tools(tools(name, text)) == mf._digest_tools_uncached(
+                tools(name, text)
+            )
+            assert 0 < held() <= 25_000
+        # The newest list stays, and one over the cap is never kept.
+        kept = mf.digest_tools(tools("A", "d"))
+        assert mf.digest_tools(tools("A", "d")) is kept
+        before = held()
+        mf.digest_tools(tools("C", "long"))
+        assert held() == before
 
     def test_nothing_is_memoised_when_state_is_none(self, monkeypatch: pytest.MonkeyPatch):
         """HEADROOM_STATE=none keeps no system or tool text past the request."""

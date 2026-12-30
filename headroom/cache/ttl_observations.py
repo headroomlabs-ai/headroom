@@ -57,9 +57,10 @@ def record_cache_observation(*, provider: str, model: str, attribution: Any) -> 
     ``attribution`` is a ``CacheMissAttribution`` (duck-typed via getattr, so a
     plain object works too). Records hits AND misses — the estimator needs the
     idle gaps that still HIT to bound the TTL from below, and the ``ttl_expiry``
-    misses to bound it from above. Never raises.
+    misses to bound it from above. A miss after the cache key changed (``split``)
+    bounds nothing, so it is left out. Never raises.
     """
-    if not observations_enabled():
+    if not observations_enabled() or getattr(attribution, "split", False):
         return
     # Respect the global no-filesystem-writes switch (safe to default learning on
     # without forcing writes in stateless/CI deployments).

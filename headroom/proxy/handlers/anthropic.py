@@ -4793,12 +4793,10 @@ class AnthropicHandlerMixin:
                         )
                         key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            from headroom.cache.miss_forensics import RequestKeyFingerprint
+                            from headroom.cache.miss_forensics import fingerprint_or_none
 
                             # A translating backend sends deferred tools eagerly.
-                            key_fingerprint = RequestKeyFingerprint.from_request(
-                                body, deferred_tools_keyed=True
-                            )
+                            key_fingerprint = fingerprint_or_none(body, deferred_tools_keyed=True)
                             miss = prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cr_tokens,
                                 current_forwarded_messages=tracker_forwarded,
@@ -4822,6 +4820,8 @@ class AnthropicHandlerMixin:
                                 await self.metrics.record_cache_miss_attribution(
                                     provider_name, miss.reason, miss, model=model
                                 )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
                         if not snapshot_ambiguous:
                             prefix_tracker.update_from_response(
                                 cache_read_tokens=cr_tokens,
@@ -6077,9 +6077,9 @@ class AnthropicHandlerMixin:
                         # PrefixCacheTracker surface.
                         key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            from headroom.cache.miss_forensics import RequestKeyFingerprint
+                            from headroom.cache.miss_forensics import fingerprint_or_none
 
-                            key_fingerprint = RequestKeyFingerprint.from_request(
+                            key_fingerprint = fingerprint_or_none(
                                 body, deferred_tools_keyed=_deferred_tools_keyed
                             )
                             miss = prefix_tracker.classify_cache_miss(
@@ -6105,6 +6105,8 @@ class AnthropicHandlerMixin:
                                 await self.metrics.record_cache_miss_attribution(
                                     provider_name, miss.reason, miss, model=model
                                 )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
 
                         if not snapshot_ambiguous:
                             prefix_tracker.update_from_response(

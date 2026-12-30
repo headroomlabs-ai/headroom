@@ -194,6 +194,9 @@ class CacheMissAttribution:
     cause_detail: str | None = None
     rewrite_tokens: int = 0
     rewrite_usd: float = 0.0
+    # Measured against the lineage this one split off when its cache key
+    # changed: the idle time says nothing about the provider's cache TTL.
+    split: bool = False
 
     def describe(self) -> str:
         """One-line ``key=value`` form for the CACHE-MISS-ATTRIBUTION log."""
@@ -1589,6 +1592,16 @@ class PrefixCacheTracker:
             cache_write_tokens,
         )
 
+    def note_unrecorded_key(self, key_fingerprint: RequestKeyFingerprint | None) -> None:
+        """Keep the cache key of a response whose snapshot is not recorded.
+
+        The handlers skip ``update_from_response`` when injected memory cannot
+        be stripped from the forwarded messages. Without this, the next miss
+        would be blamed on the same key change again.
+        """
+        self._last_key_fingerprint = self._shared_fingerprint(key_fingerprint)
+        self._split_predecessor = None
+
     def get_last_original_messages(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._request_turn_state()[3])
 
@@ -1840,7 +1853,9 @@ class PrefixCacheTracker:
         # predecessor's prefix is what the provider had cached: a miss here is
         # that key change, not a cold start (#1309).
         split = self._split_predecessor
+        after_split = False
         if expected <= 0 and split is not None and split[0] > 0 and cache_read_tokens <= 0:
+            after_split = True
             expected, previous_messages, previous_fingerprint, last_activity = split
             if idle_seconds is None:
                 idle_seconds = max(0.0, time.time() - last_activity)
@@ -1900,9 +1915,10 @@ class PrefixCacheTracker:
             cause = MissCause(rewrite_tokens=max(0, int(cache_write_tokens or 0)))
         prefix_changed = messages_changed or cause.prefix_changed
         if messages_changed and cause.cause == MISS_UNKNOWN:
-            # The raw messages differ but their canonical forms do not: only
-            # cache_control markers or transport annotations moved.
-            cause.detail = "messages:annotations_only"
+            # The kept messages differ, but not in content: a cache_control
+            # marker or transport annotation moved. The provider may still have
+            # seen other content, since injected memory is stripped from them.
+            cause.detail = "messages:no_visible_content_change"
 
         if ttl_exceeded:
             reason = MISS_TTL_EXPIRY  # TTL wins ties (see docstring)
@@ -1924,6 +1940,7 @@ class PrefixCacheTracker:
             cause_detail=cause.detail or None,
             rewrite_tokens=cause.rewrite_tokens,
             rewrite_usd=cause.rewrite_usd,
+            split=after_split,
         )
 
     def _forwarded_prefix_stable(
@@ -2261,11 +2278,11 @@ class SessionTrackerStore:
             SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
         )
         # tracker key -> (ids of the message lists it holds, approx bytes,
-        # fingerprint parts it may share with other trackers): a tracker is
+        # parts it may share with other trackers): a tracker is
         # re-measured only after those lists change. Its bytes leave the
         # shared parts out; ``_shared`` counts each of those once.
         self._sizes: dict[str, tuple[tuple[int, ...], int, tuple[Any, ...]]] = {}
-        # id of a shared fingerprint part -> [bytes, trackers holding it].
+        # id of a shared part -> [bytes, trackers holding it].
         self._shared: dict[int, list[int]] = {}
         self._budget_evictions = 0
 
@@ -2321,8 +2338,15 @@ class SessionTrackerStore:
 
         Counts each tracker's latest original/forwarded messages, the older
         turns it keeps for forks (``_turn_states``) and its lineage snapshots,
-        each list once.
+        each list once. The messages of a split predecessor are shared with the
+        tracker they came from while it lives.
         """
+        splits = {
+            key: tracker._split_predecessor
+            for key, tracker in self._trackers.items()
+            if tracker._split_predecessor is not None
+        }
+        split_lists = {id(split[1]) for split in splits.values()}
         sizes: dict[str, tuple[tuple[int, ...], int, tuple[Any, ...]]] = {}
         for key, tracker in self._trackers.items():
             lists = {
@@ -2333,12 +2357,21 @@ class SessionTrackerStore:
             }
             for snapshot, _ in self._lineage_history.get(key, ()):
                 lists[id(snapshot)] = snapshot
+            split = splits.get(key)
+            if split is not None:
+                lists[id(split[1])] = split[1]
             fingerprints = {
                 id(fp): fp
-                for fp in (tracker._last_key_fingerprint, *tracker._turn_fingerprints.values())
+                for fp in (
+                    tracker._last_key_fingerprint,
+                    *tracker._turn_fingerprints.values(),
+                    split[2] if split is not None else None,
+                )
                 if fp is not None
             }
-            ids = (*lists, *fingerprints)
+            shared_lists = {i: lists.pop(i) for i in list(lists) if i in split_lists}
+            # 0 is no object's id: it separates the shared lists from the rest.
+            ids = (*lists, *fingerprints, 0, *shared_lists)
             cached = self._sizes.get(key)
             if cached is None or cached[0] != ids:
                 parts = {
@@ -2346,6 +2379,7 @@ class SessionTrackerStore:
                     for fp in fingerprints.values()
                     for part in _shared_fingerprint_parts(fp)
                 }
+                parts.update(shared_lists)
                 cached = (
                     ids,
                     sum(approx_bytes(messages) for messages in lists.values())
@@ -2359,7 +2393,12 @@ class SessionTrackerStore:
                 entry = shared.get(id(part))
                 if entry is None:
                     known = self._shared.get(id(part))
-                    size = known[0] if known is not None else _fingerprints_bytes((part,))
+                    if known is not None:
+                        size = known[0]
+                    elif isinstance(part, list):
+                        size = approx_bytes(part)
+                    else:
+                        size = _fingerprints_bytes((part,))
                     shared[id(part)] = [size, 1]
                 else:
                     entry[1] += 1
@@ -2678,7 +2717,9 @@ class SessionTrackerStore:
             # turn before it.
             history_only = _without_leading_system(snap)
             retained: list[tuple[str, list[Any], int | None]] = []
-            for key, latest in by_length:
+            cap = self._default_config.max_lineages_per_session
+            # A full family starts no lineage below, so nothing can split.
+            for key, latest in by_length if len(family) < cap else ():
                 kept = self._lineage_history.get(key)
                 if kept:
                     retained.extend((key, chain, turn) for chain, turn in kept)
@@ -2698,7 +2739,6 @@ class SessionTrackerStore:
                 ):
                     split_from = (candidate, turn)
                 break
-            cap = self._default_config.max_lineages_per_session
             if len(family) >= cap:
                 # Family is full: over-cap conversations share one overflow
                 # tracker instead of evicting an established lineage. Any

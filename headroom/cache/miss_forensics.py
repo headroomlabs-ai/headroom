@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import math
 import os
 import re
@@ -40,6 +41,8 @@ from typing import Any
 
 from headroom.cache.prefix_tracker import _canonicalize_for_prefix_compare, segment_fingerprint
 from headroom.paths import retains_content
+
+logger = logging.getLogger(__name__)
 
 #: Every value ``MissCause.cause`` can take; metric labels outside it are
 #: clamped to ``unknown`` (see :func:`metric_cause`).
@@ -114,9 +117,14 @@ _SYSTEM_MEMO_CHARS = 4_000_000
 _system_memo_chars = 0
 # Keyed by the tool names; each entry keeps a few lists under the same names
 # (Claude Code in two repos sends the same tools with different descriptions).
-_TOOLS_MEMO: OrderedDict[tuple[Any, ...], list[tuple[list[Any], tuple[Any, ...]]]] = OrderedDict()
+# An entry is (kept list, its digests, its size in characters).
+_TOOLS_MEMO: OrderedDict[tuple[Any, ...], list[tuple[list[Any], tuple[Any, ...], int]]] = (
+    OrderedDict()
+)
 _TOOLS_MEMO_SIZE = 8
 _TOOLS_MEMO_VARIANTS = 4
+# The memo keeps the lists themselves; cap what they add up to.
+_TOOLS_MEMO_CHARS = 4_000_000
 _STANDARD_SPEED = "standard"
 
 
@@ -399,7 +407,7 @@ def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
     )
     with _MEMO_LOCK:
         variants = list(_TOOLS_MEMO.get(key, ()))
-    for kept, digests in variants:
+    for kept, digests, _ in variants:
         if kept == tools and _same_types(kept, tools):
             with _MEMO_LOCK:
                 entry = _TOOLS_MEMO.get(key)
@@ -411,14 +419,23 @@ def digest_tools(tools: Any) -> tuple[ToolDigest, ...]:
                             break
             return digests  # type: ignore[return-value]
     fresh = _digest_tools_uncached(tools)
+    size = len(repr(tools))
+    if size > _TOOLS_MEMO_CHARS:
+        return fresh
     copied = copy.deepcopy(tools)
     with _MEMO_LOCK:
         entry = _TOOLS_MEMO.setdefault(key, [])
-        entry.insert(0, (copied, fresh))
+        entry.insert(0, (copied, fresh, size))
         del entry[_TOOLS_MEMO_VARIANTS:]
         _TOOLS_MEMO.move_to_end(key)
         while len(_TOOLS_MEMO) > _TOOLS_MEMO_SIZE:
             _TOOLS_MEMO.popitem(last=False)
+        total = sum(variant[2] for entry in _TOOLS_MEMO.values() for variant in entry)
+        while total > _TOOLS_MEMO_CHARS:
+            oldest = next(iter(_TOOLS_MEMO))
+            total -= _TOOLS_MEMO[oldest].pop()[2]
+            if not _TOOLS_MEMO[oldest]:
+                del _TOOLS_MEMO[oldest]
     return fresh
 
 
@@ -725,6 +742,21 @@ class RequestKeyFingerprint:
             per_message = (d.checkpoints for d in self.messages or ())
         out.update(_message_checkpoint_ttls(per_message))
         return out
+
+
+def fingerprint_or_none(
+    body: Any, *, deferred_tools_keyed: bool = False
+) -> RequestKeyFingerprint | None:
+    """The request's fingerprint, or None when it cannot be taken.
+
+    Handlers call this after the provider answered: a body that cannot be
+    hashed (nested too deep, a lone surrogate) must not fail that response.
+    """
+    try:
+        return RequestKeyFingerprint.from_request(body, deferred_tools_keyed=deferred_tools_keyed)
+    except Exception:
+        logger.debug("Cache-key fingerprint failed", exc_info=True)
+        return None
 
 
 @dataclass
@@ -1138,6 +1170,7 @@ __all__ = [
     "ToolDigest",
     "default_effort",
     "diagnose",
+    "fingerprint_or_none",
     "digest_messages",
     "digest_output_config",
     "digest_system",

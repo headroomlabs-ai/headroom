@@ -225,3 +225,63 @@ def test_backend_paths_count_a_deferred_tool_load(stream: bool) -> None:
             app, BACKEND_MODEL, TOOLS1 + [_tool("Glob", deferred=True)], stream=stream
         )
     _assert_tools_added(rows, "tool:Glob")
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    schema: dict[str, Any] = {}
+    for _ in range(depth):
+        schema = {"properties": schema}
+    return schema
+
+
+@pytest.mark.parametrize("backend", [False, True], ids=["direct", "backend"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_request_that_cannot_be_fingerprinted_is_still_answered(
+    stream: bool, backend: bool
+) -> None:
+    """``_post`` asserts the 200; both turns are answered and the miss is counted."""
+    tools = [{**_tool("Read"), "input_schema": _nested(600)}]
+    if backend:
+        with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+            app = create_app(_config(backend="anyllm", anyllm_provider="anthropic"))
+            rows = _two_turns(app, BACKEND_MODEL, tools, stream=stream)
+    else:
+        rows = _two_turns(
+            create_app(_config()), MODEL, tools, stream=stream, install=_install_upstream
+        )
+    assert len(rows) == 1 and rows[0]["cause"] == "unknown", rows
+
+
+@pytest.mark.parametrize("backend", [False, True], ids=["direct", "backend"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_skipped_snapshot_does_not_count_one_key_change_twice(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, backend: bool
+) -> None:
+    """Turn 2 adds a tool and its injected memory cannot be stripped; turn 3 only continues."""
+    from headroom.proxy.handlers import anthropic, streaming
+
+    calls: list[int] = []
+
+    def second_is_ambiguous(messages, injected):
+        calls.append(1)
+        return None if len(calls) == 2 else messages
+
+    for module in (anthropic, streaming):
+        monkeypatch.setattr(module, "strip_injected_memory_for_snapshot", second_is_ambiguous)
+    tools2 = TOOLS1 + [_tool("WebSearch")]
+    turn3 = TURN2 + [
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        {"role": "user", "content": [{"type": "text", "text": "and again"}]},
+    ]
+    model = BACKEND_MODEL if backend else MODEL
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+        overrides = {"backend": "anyllm", "anyllm_provider": "anthropic"} if backend else {}
+        app = create_app(_config(**overrides))
+        with TestClient(app) as client:
+            if not backend:
+                _install_upstream(app)
+            for messages, tools in ((TURN1, TOOLS1), (TURN2, tools2), (turn3, tools2)):
+                _post(client, "ambiguous", model, messages, tools, stream)
+    assert len(calls) == 3
+    rows = list(app.state.proxy.metrics.cache_miss_recent)
+    assert [row["cause"] for row in rows] == ["tools_added"], rows

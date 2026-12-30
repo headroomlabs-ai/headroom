@@ -1125,9 +1125,9 @@ class StreamingMixin:
             # freeze API, not the full PrefixCacheTracker surface.
             key_fingerprint = None
             if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                from headroom.cache.miss_forensics import RequestKeyFingerprint
+                from headroom.cache.miss_forensics import fingerprint_or_none
 
-                key_fingerprint = RequestKeyFingerprint.from_request(
+                key_fingerprint = fingerprint_or_none(
                     body, deferred_tools_keyed=deferred_tools_keyed
                 )
                 miss = prefix_tracker.classify_cache_miss(
@@ -1144,6 +1144,8 @@ class StreamingMixin:
                     await self.metrics.record_cache_miss_attribution(
                         provider, miss.reason, miss, model=model
                     )
+                if snapshot_ambiguous:
+                    prefix_tracker.note_unrecorded_key(key_fingerprint)
 
             tracker_cache_write = cache_write_tokens
             if provider == "gemini" and tracker_cache_write == 0:
@@ -2545,12 +2547,10 @@ class StreamingMixin:
                     cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
                     key_fingerprint = None
                     if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                        from headroom.cache.miss_forensics import RequestKeyFingerprint
+                        from headroom.cache.miss_forensics import fingerprint_or_none
 
                         # A translating backend sends deferred tools eagerly.
-                        key_fingerprint = RequestKeyFingerprint.from_request(
-                            body, deferred_tools_keyed=True
-                        )
+                        key_fingerprint = fingerprint_or_none(body, deferred_tools_keyed=True)
                         miss = prefix_tracker.classify_cache_miss(
                             cache_read_tokens=cache_read_tokens,
                             current_forwarded_messages=tracker_messages,
@@ -2569,6 +2569,8 @@ class StreamingMixin:
                             await self.metrics.record_cache_miss_attribution(
                                 provider, miss.reason, miss, model=model
                             )
+                        if snapshot_ambiguous:
+                            prefix_tracker.note_unrecorded_key(key_fingerprint)
                     if not snapshot_ambiguous:
                         message_token_counts = message_token_counts_for_stripped_snapshot(
                             prefix_tracker,
