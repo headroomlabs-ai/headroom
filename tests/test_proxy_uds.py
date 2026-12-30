@@ -448,6 +448,26 @@ def test_close_leaves_a_successors_socket_alone(sock_dir: Path) -> None:
 
 
 @requires_uds
+def test_close_leaves_reused_inode_successor_alone(sock_dir: Path) -> None:
+    """On Linux ext4/overlayfs a successor often reuses (st_dev, st_ino); st_ctime_ns differs."""
+    from types import SimpleNamespace
+
+    target = sock_dir / "headroom.sock"
+    listener = bind_uds_listener(prepare_uds_path(target))
+    reused = SimpleNamespace(
+        st_dev=listener.device,
+        st_ino=listener.inode,
+        st_ctime_ns=listener.changed_ns + 1,
+    )
+    try:
+        with patch.object(Path, "lstat", return_value=reused):
+            listener.close()
+        assert target.is_socket(), "a successor socket reusing (dev, ino) must survive"
+    finally:
+        target.unlink(missing_ok=True)
+
+
+@requires_uds
 def test_close_tolerates_an_already_removed_file(sock_dir: Path) -> None:
     target = sock_dir / "headroom.sock"
     listener = bind_uds_listener(prepare_uds_path(target))
