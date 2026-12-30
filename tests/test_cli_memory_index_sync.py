@@ -453,6 +453,19 @@ def test_import_command_reports_memories_without_embedding(tmp_path):
     assert "1 imported memory(ies) have no embedding" in result.output
 
 
+def test_import_command_indexes_text_without_numpy(tmp_path, monkeypatch):
+    """The base install has no NumPy and so no vector index, but it has keyword search."""
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    monkeypatch.delitem(sys.modules, "headroom.memory.adapters.sqlite_vector", raising=False)
+    monkeypatch.setattr(memory_adapters, "_SQLITE_VEC_AVAILABLE", None)
+    db_path = tmp_path / "memory.db"
+
+    result = _import_records(tmp_path, db_path, [_make_memory("m1", "never embedded")])
+
+    assert result.exit_code == 0, result.output
+    assert _fts_ids(db_path) == {"m1"}
+
+
 def test_import_command_does_not_create_index_for_another_embedding_size(tmp_path):
     """An index of the wrong size would make every later memory save and search fail."""
     db_path = tmp_path / "memory.db"

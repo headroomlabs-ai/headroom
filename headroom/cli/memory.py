@@ -212,11 +212,14 @@ def _clear_all_search_indexes(db_path: str) -> bool:
 
 def _uses_hnsw() -> bool:
     """Whether the runtime falls back to HNSW here, as ``VectorBackend.AUTO`` does."""
-    from ..memory.adapters import SQLITE_VEC_AVAILABLE
+    try:
+        from ..memory.adapters import SQLITE_VEC_AVAILABLE
 
-    if SQLITE_VEC_AVAILABLE:
+        if SQLITE_VEC_AVAILABLE:
+            return False
+        from ..memory.adapters import HNSW_AVAILABLE
+    except ImportError:  # Neither backend can run without NumPy, which is optional.
         return False
-    from ..memory.adapters import HNSW_AVAILABLE
 
     return bool(HNSW_AVAILABLE)
 
