@@ -137,28 +137,37 @@ def test_session_entry_shape_matches_project_entry(tmp_path):
     assert set(session_row) == set(project_row) | {"savings_percent_basis"}
 
 
-def test_tracker_evicts_sessions_idle_beyond_inactivity_window(tmp_path):
+def test_tracker_evicts_sessions_idle_beyond_inactivity_window(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0 + timedelta(hours=2)]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
     tracker = SavingsTracker(path=str(tmp_path / "savings.json"))
-    now = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
     tracker.record_request(
-        model="gpt-4o", input_tokens=10, tokens_saved=1, session_id="old", timestamp=now
+        model="gpt-4o",
+        input_tokens=10,
+        tokens_saved=1,
+        session_id="old",
+        timestamp=t0 + timedelta(hours=2),
     )
-    idle_at = now - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS + 1)
     tracker.record_request(
-        model="gpt-4o", input_tokens=10, tokens_saved=2, session_id="idle", timestamp=idle_at
+        model="gpt-4o", input_tokens=10, tokens_saved=2, session_id="idle", timestamp=t0
     )
     assert set(tracker.lifetime_response()["sessions"]) == {"old", "idle"}
 
-    # A later session's record sweeps the one that has now been idle too long.
+    # Advance past the inactivity window so a later record sweeps the idle session.
+    clock[0] = t0 + timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS + 1)
     tracker.record_request(
-        model="gpt-4o", input_tokens=10, tokens_saved=3, session_id="fresh", timestamp=now
+        model="gpt-4o", input_tokens=10, tokens_saved=3, session_id="fresh", timestamp=clock[0]
     )
     sessions = tracker.lifetime_response()["sessions"]
     assert "idle" not in sessions
     assert set(sessions) == {"old", "fresh"}
     # A session already evicted starts a fresh entry when it resumes: the prior figure was discarded by design, and resurrecting it would make the idle bound unenforceable.
     tracker.record_request(
-        model="gpt-4o", input_tokens=10, tokens_saved=5, session_id="idle", timestamp=now
+        model="gpt-4o", input_tokens=10, tokens_saved=5, session_id="idle", timestamp=clock[0]
     )
     resumed = tracker.session_response("idle")
     assert resumed is not None
@@ -196,9 +205,16 @@ def test_tracker_evicts_idle_sessions_on_load(tmp_path):
     assert set(sessions) == {"recent"}
 
 
-def test_tracker_caps_session_cardinality_by_recency(tmp_path):
-    tracker = SavingsTracker(path=str(tmp_path / "savings.json"))
+def test_tracker_caps_session_cardinality_by_recency(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
     base = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        savings_tracker_module,
+        "_utc_now",
+        lambda: base + timedelta(seconds=DEFAULT_MAX_SESSIONS + 5),
+    )
+    tracker = SavingsTracker(path=str(tmp_path / "savings.json"))
     for i in range(DEFAULT_MAX_SESSIONS + 5):
         tracker.record_request(
             model="gpt-4o",
@@ -239,7 +255,15 @@ def test_tracker_normalizes_persisted_session_state(tmp_path):
     assert sessions["ok"]["compression_savings_usd"] == 0.0
 
 
-def test_tracker_retains_unstamped_session_when_another_session_records(tmp_path):
+def test_tracker_retains_unstamped_session_when_another_session_records(tmp_path, monkeypatch):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    now = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        savings_tracker_module,
+        "_utc_now",
+        lambda: now + timedelta(seconds=DEFAULT_MAX_SESSIONS + 1),
+    )
     path = tmp_path / "savings.json"
     path.write_text(
         json.dumps(
@@ -255,7 +279,6 @@ def test_tracker_retains_unstamped_session_when_another_session_records(tmp_path
         )
     )
     tracker = SavingsTracker(path=str(path))
-    now = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
     tracker.record_request(
         model="gpt-4o", input_tokens=100, tokens_saved=10, session_id="other", timestamp=now
     )
@@ -2105,3 +2128,185 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     assert reloaded_gap["requests"] == 1
     assert reloaded_gap["tokens_saved"] == 60
     assert reloaded.session_response("sess-removed") is None
+
+
+def test_startup_interleaving_binds_stat_token_to_loaded_snapshot(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    import headroom.proxy.savings_tracker as savings_tracker_module
+
+    # Existing-file race: worker B writes after worker A reads the old fd, before A finishes init.
+    path = tmp_path / "existing.json"
+    seed_tracker = SavingsTracker(path=str(path))
+    seed_tracker.record_request(
+        model="gpt-4o", input_tokens=100, tokens_saved=10, session_id="sess-init"
+    )
+
+    orig_load = savings_tracker_module.json.load
+    fired_existing = False
+
+    def load_with_sibling_race(fp):
+        nonlocal fired_existing
+        data = orig_load(fp)
+        if not fired_existing and Path(getattr(fp, "name", "")) == path:
+            fired_existing = True
+            worker_b = SavingsTracker(path=str(path))
+            worker_b.record_request(
+                model="gpt-4o", input_tokens=200, tokens_saved=20, session_id="sess-b"
+            )
+        return data
+
+    monkeypatch.setattr(savings_tracker_module.json, "load", load_with_sibling_race)
+    worker_a = SavingsTracker(path=str(path))
+    assert fired_existing
+    monkeypatch.setattr(savings_tracker_module.json, "load", orig_load)
+
+    worker_a.record_request(model="gpt-4o", input_tokens=300, tokens_saved=30, session_id="sess-a")
+    reloaded = SavingsTracker(path=str(path))
+    assert set(reloaded.lifetime_response()["sessions"]) == {"sess-init", "sess-b", "sess-a"}
+
+    # Absent-file race: worker B creates the file after worker A hits FileNotFoundError during init.
+    path2 = tmp_path / "absent.json"
+    orig_default = SavingsTracker._default_state
+    fired_absent = False
+
+    def default_with_sibling_race(self):
+        nonlocal fired_absent
+        state = orig_default(self)
+        if not fired_absent and self._path == path2:
+            fired_absent = True
+            worker_b = SavingsTracker(path=str(path2))
+            worker_b.record_request(
+                model="gpt-4o", input_tokens=200, tokens_saved=25, session_id="sess-b"
+            )
+        return state
+
+    monkeypatch.setattr(SavingsTracker, "_default_state", default_with_sibling_race)
+    worker_a2 = SavingsTracker(path=str(path2))
+    assert fired_absent
+    monkeypatch.setattr(SavingsTracker, "_default_state", orig_default)
+
+    worker_a2.record_request(model="gpt-4o", input_tokens=300, tokens_saved=35, session_id="sess-a")
+    reloaded2 = SavingsTracker(path=str(path2))
+    assert set(reloaded2.lifetime_response()["sessions"]) == {"sess-a", "sess-b"}
+
+
+def test_idle_expiry_applies_to_local_stateless_reads_and_unchanged_file_saves(
+    tmp_path, monkeypatch
+):
+    import headroom.proxy.savings_tracker as savings_tracker_module
+    from headroom.proxy.savings_tracker import SCHEMA_VERSION
+
+    t0 = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(savings_tracker_module, "_utc_now", lambda: clock[0])
+
+    path = tmp_path / "savings.json"
+    seed = {
+        "schema_version": SCHEMA_VERSION,
+        "lifetime": {
+            "requests": 3,
+            "tokens_saved": 300,
+            "compression_savings_usd": 0.01,
+            "compression_savings_list_usd": 0.01,
+            "savings_basis": "list",
+            "savings_basis_migrated_at": None,
+            "tool_tokens_saved": 0,
+            "tool_schema_savings_usd": 0.0,
+            "cache_read_tokens": 0,
+            "cache_savings_usd": 0.0,
+            "total_input_tokens": 700,
+            "total_input_cost_usd": 0.02,
+            "output_tokens_saved": 0,
+            "output_savings_usd": 0.0,
+            "output_tokens_saved_high": 0,
+            "output_savings_usd_high": 0.0,
+            "output_tokens": 0,
+            "total_output_cost_usd": 0.0,
+        },
+        "display_session": {},
+        "history": [],
+        "projects": {},
+        "sessions": {
+            "legacy-undated": {
+                "requests": 3,
+                "tokens_saved": 300,
+                "compression_savings_usd": 0.01,
+                "total_input_tokens": 700,
+                "total_input_cost_usd": 0.02,
+                "local_input_tokens": 700,
+                "last_activity_at": None,
+            }
+        },
+        "by_model": {},
+        "lifetime_metrics": {
+            "started_at": t0.isoformat().replace("+00:00", "Z"),
+            "last_activity_at": None,
+            "full_fidelity_started_at": t0.isoformat().replace("+00:00", "Z"),
+            "requests": {"total": 3},
+            "tokens": {"input": 700, "attempted_input": 1000, "saved": 300},
+            "prefix_cache": {"cache_read_tokens": 0},
+            "cost": {
+                "input_usd": 0.02,
+                "compression_savings_usd": 0.01,
+                "cache_savings_usd": 0.0,
+            },
+            "models": {"tracked": {}, "other": {}},
+        },
+    }
+    path.write_text(json.dumps(seed), encoding="utf-8")
+
+    persisted_tracker = SavingsTracker(path=str(path))
+    stateless_tracker = SavingsTracker(path=str(path), stateless=True)
+
+    for tracker in (persisted_tracker, stateless_tracker):
+        tracker.record_request(
+            model="gpt-4o",
+            input_tokens=400,
+            tokens_saved=100,
+            session_id="sess-expired",
+            timestamp=t0,
+        )
+
+    clock[0] = t0 + timedelta(hours=20)
+    for tracker in (persisted_tracker, stateless_tracker):
+        tracker.record_request(
+            model="gpt-4o",
+            input_tokens=200,
+            tokens_saved=50,
+            session_id="sess-active",
+            timestamp=clock[0],
+        )
+        assert set(tracker.lifetime_response()["sessions"]) == {
+            "legacy-undated",
+            "sess-expired",
+            "sess-active",
+        }
+
+    clock[0] = t0 + timedelta(hours=25)
+    for tracker in (persisted_tracker, stateless_tracker):
+        assert tracker.session_response("sess-expired") is None
+        sessions = tracker.lifetime_response()["sessions"]
+        assert "sess-expired" not in sessions
+        assert sessions["sess-active"]["tokens_saved"] == 50
+        assert sessions["legacy-undated"]["requests"] == 3
+        assert sessions["legacy-undated"]["last_activity_at"] is None
+
+    # Record an untagged request on the persisted tracker with the file unchanged on disk.
+    persisted_tracker.record_request(
+        model="gpt-4o", input_tokens=100, tokens_saved=25, timestamp=clock[0]
+    )
+    persisted_raw = json.loads(path.read_text(encoding="utf-8"))
+    assert "sess-expired" not in persisted_raw["sessions"]
+    assert persisted_raw["sessions"]["sess-active"]["tokens_saved"] == 50
+    assert persisted_raw["sessions"]["legacy-undated"]["requests"] == 3
+    assert persisted_raw["sessions"]["legacy-undated"]["last_activity_at"] is None
+    assert persisted_raw["lifetime"]["requests"] == 6
+    assert len(persisted_raw["history"]) > 0
+
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_sessions = reloaded.lifetime_response()["sessions"]
+    assert "sess-expired" not in reloaded_sessions
+    assert reloaded_sessions["sess-active"]["tokens_saved"] == 50
+    assert reloaded_sessions["legacy-undated"]["requests"] == 3
+    assert reloaded_sessions["legacy-undated"]["last_activity_at"] is None

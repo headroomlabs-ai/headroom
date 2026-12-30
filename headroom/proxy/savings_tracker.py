@@ -1030,13 +1030,34 @@ def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stat_token_from_stat(st: os.stat_result) -> tuple[int, int, int, int]:
+    """Build a change-detection token from an already-fetched stat result."""
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 def _stat_token(path: Path) -> tuple[int, int, int, int] | None:
     """Cheap change detector for a persisted savings file."""
     try:
         st = path.stat()
     except OSError:
         return None
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return _stat_token_from_stat(st)
+
+
+def _prune_idle_sessions(
+    sessions: Mapping[str, dict[str, Any]],
+    *,
+    reference_time: datetime,
+) -> dict[str, dict[str, Any]]:
+    """Drop timestamped sessions idle past DEFAULT_SESSION_INACTIVITY_HOURS; retain undated rows."""
+    idle_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    )
+    return {
+        key: dict(entry)
+        for key, entry in sessions.items()
+        if entry.get("last_activity_at") is None or entry["last_activity_at"] >= idle_cutoff_iso
+    }
 
 
 @contextmanager
@@ -1355,9 +1376,9 @@ class SavingsTracker:
         self._disk_sessions_cache: (
             tuple[tuple[int, int, int, int], dict[str, dict[str, Any]]] | None
         ) = None
-        self._state = self._load_state()
+        self._state, loaded_stat = self._load_state()
         if not self._stateless:
-            self._last_disk_stat = _stat_token(self._path)
+            self._last_disk_stat = loaded_stat
         self._persistent_metrics = PersistentMetricsState(self._state.pop("lifetime_metrics", None))
         if self._needs_schema_save and not self._stateless:
             with self._lock:
@@ -2196,39 +2217,44 @@ class SavingsTracker:
             return self._disk_sessions_cache[1]
         try:
             with open(self._path, encoding="utf-8") as handle:
+                loaded_stat = _stat_token_from_stat(os.fstat(handle.fileno()))
                 disk_raw = json.load(handle)
             if not isinstance(disk_raw, dict):
                 return None
             disk_sessions = _normalize_sessions(disk_raw.get("sessions"), expire_idle=False)
         except (OSError, json.JSONDecodeError):
             return None
-        self._disk_sessions_cache = (current_stat, disk_sessions)
+        self._disk_sessions_cache = (loaded_stat, disk_sessions)
         return disk_sessions
 
     def _effective_sessions_locked(self) -> dict[str, dict[str, Any]]:
         """Return sessions merged with any newer snapshot written by another worker."""
         raw_local = self._state.get("sessions")
         local_sessions: dict[str, dict[str, Any]] = raw_local if isinstance(raw_local, dict) else {}
-        if self._stateless:
-            return local_sessions
-        current_stat = _stat_token(self._path)
-        if current_stat is None or current_stat == self._last_disk_stat:
-            return local_sessions
-        disk_sessions = self._read_disk_sessions_locked(current_stat)
-        if disk_sessions is None:
-            return local_sessions
+        if not self._stateless:
+            current_stat = _stat_token(self._path)
+            if current_stat is not None and current_stat != self._last_disk_stat:
+                disk_sessions = self._read_disk_sessions_locked(current_stat)
+                if disk_sessions is not None:
+                    candidates = [
+                        parsed
+                        for src in (disk_sessions, self._pending_session_deltas)
+                        for item in src.values()
+                        if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+                    ]
+                    reference_time = max([_utc_now(), *candidates])
+                    return _merge_session_deltas(
+                        disk_sessions,
+                        self._pending_session_deltas,
+                        reference_time=reference_time,
+                    )
         candidates = [
             parsed
-            for src in (disk_sessions, self._pending_session_deltas)
-            for item in src.values()
+            for item in local_sessions.values()
             if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
         ]
         reference_time = max([_utc_now(), *candidates])
-        return _merge_session_deltas(
-            disk_sessions,
-            self._pending_session_deltas,
-            reference_time=reference_time,
-        )
+        return _prune_idle_sessions(local_sessions, reference_time=reference_time)
 
     def _sessions_snapshot_locked(self) -> dict[str, dict[str, Any]]:
         """Per-session stats, same base fields as projects plus ``savings_percent_basis``."""
@@ -2460,28 +2486,28 @@ class SavingsTracker:
             "by_model": {},
         }
 
-    def _load_state(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return self._default_state()
-
+    def _load_state(self) -> tuple[dict[str, Any], tuple[int, int, int, int] | None]:
         try:
             with open(self._path, encoding="utf-8") as f:
+                loaded_stat = _stat_token_from_stat(os.fstat(f.fileno()))
                 raw = json.load(f)
+        except FileNotFoundError:
+            return self._default_state(), None
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Failed to load savings history from %s: %s", self._path, e)
             self._persistence_healthy = False
             self._persistence_error = str(e)
             self._preserve_corrupt_file()
-            return self._default_state()
+            return self._default_state(), None
 
         if not isinstance(raw, dict):
             self._persistence_healthy = False
             self._persistence_error = "Savings state root must be a JSON object"
             self._preserve_corrupt_file()
-            return self._default_state()
+            return self._default_state(), None
         if _coerce_int(raw.get("schema_version")) != SCHEMA_VERSION:
             self._needs_schema_save = True
-        return self._sanitize_state(raw)
+        return self._sanitize_state(raw), loaded_stat
 
     def _preserve_corrupt_file(self) -> None:
         """Best-effort retention of unreadable state before starting fresh."""
@@ -2830,7 +2856,7 @@ class SavingsTracker:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self._path.with_name(f".{self._path.name}.lock")
             with _exclusive_file_lock(lock_path):
-                sessions_to_write = self._state.get("sessions", {})
+                sessions_to_write: dict[str, dict[str, Any]] | None = None
                 current_stat = _stat_token(self._path)
                 if current_stat is not None and current_stat != self._last_disk_stat:
                     try:
@@ -2855,6 +2881,18 @@ class SavingsTracker:
                             )
                     except (OSError, json.JSONDecodeError):
                         pass
+                if sessions_to_write is None:
+                    local_sessions = self._state.get("sessions", {})
+                    candidates = [
+                        parsed
+                        for item in local_sessions.values()
+                        if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+                    ]
+                    ref_time = max([_utc_now(), *candidates])
+                    sessions_to_write = _prune_idle_sessions(
+                        local_sessions,
+                        reference_time=ref_time,
+                    )
 
                 saved_at = _to_utc_iso(_utc_now())
                 lifetime_metrics = self._persistent_metrics.to_dict()
@@ -2881,6 +2919,7 @@ class SavingsTracker:
                         f.write(json_data)
                         f.flush()
                         os.fsync(f.fileno())
+                        written_stat = _stat_token_from_stat(os.fstat(f.fileno()))
                     Path(tmp_path).replace(self._path)
                 except Exception:
                     try:
@@ -2902,7 +2941,7 @@ class SavingsTracker:
                 # Reset only after a durable write. A failed save leaves the counter and pending deltas untouched so the next record retries.
                 self._state["sessions"] = sessions_to_write
                 self._pending_session_deltas.clear()
-                self._last_disk_stat = _stat_token(self._path)
+                self._last_disk_stat = written_stat
                 self._disk_sessions_cache = None
                 self._persistent_metrics.set_last_saved_at(saved_at)
                 self._persistence_healthy = True
