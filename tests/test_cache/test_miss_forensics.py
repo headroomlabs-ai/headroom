@@ -1029,33 +1029,34 @@ class TestLineageSplit:
         assert left - store._tracked_bytes() > 400_000
         assert store._tracked_bytes() == store._held_bytes(key)
 
-    def test_measuring_pending_splits_is_linear_in_trackers(self):
+    def test_measuring_pending_splits_is_linear_in_trackers(self, monkeypatch):
         """Failed requests leave splits pending; each must not cost every tracker."""
-        import sys
+        import headroom.cache.prefix_tracker as pt
 
-        def opcodes(pending: int) -> int:
+        lookups = 0
+
+        class CountedId(int):
+            """An object id that counts the set and dict lookups made with it."""
+
+            def __hash__(self) -> int:
+                nonlocal lookups
+                lookups += 1
+                return int.__hash__(self)
+
+        monkeypatch.setattr(pt, "id", lambda obj: CountedId(id(obj)), raising=False)
+
+        def cost(pending: int) -> int:
+            nonlocal lookups
             store = SessionTrackerStore()
             for i in range(pending):
                 tracker = store.get_or_create(f"s{i}", "anthropic")
                 tracker._split_predecessor = (1, [{"role": "user", "content": "x"}], None, 0.0)
             store._tracked_bytes()  # sizes are cached from here on
-            count = 0
+            lookups = 0
+            store._tracked_bytes()
+            return lookups
 
-            def trace(frame, event, arg):
-                nonlocal count
-                frame.f_trace_opcodes = True
-                count += event == "opcode"
-                return trace
-
-            before = sys.gettrace()
-            sys.settrace(trace)
-            try:
-                store._tracked_bytes()
-            finally:
-                sys.settrace(before)
-            return count
-
-        small, large = opcodes(50), opcodes(200)
+        small, large = cost(50), cost(200)
         assert 0 < large < 5 * small  # four times the trackers
 
     def test_tools_change_after_a_progress_summary_is_attributed(self):
