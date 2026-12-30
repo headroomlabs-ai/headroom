@@ -201,12 +201,13 @@ class BatchHandlerMixin:
                 # Offload off the event loop (#1701): inline apply() blocks
                 # every other request; timeouts fall to the except below.
                 result = await self._run_compression_in_executor(
-                    lambda messages=messages, model=model, context_limit=context_limit: (
+                    lambda messages=messages, contents=contents, model=model, context_limit=context_limit: (
                         self.openai_pipeline.apply(
                             messages=messages,
                             model=model,
                             model_limit=context_limit,
                             context=extract_user_query(messages),
+                            turn_breaks=self._model_turn_breaks(messages, contents),
                         )
                     ),
                     timeout=COMPRESSION_TIMEOUT_SECONDS,
