@@ -138,12 +138,21 @@ class _Remembered:
     owner: str
 
 
+_QUEUE_GRACE_SECONDS = 0.05
+
+
+def _resolve_host(host: str, started: threading.Event) -> list:
+    started.set()
+    return socket.getaddrinfo(host, None, 0, 0, socket.IPPROTO_TCP)
+
+
 class _Resolver:
     """Shared lookups, their limits, and the remembered answers."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._in_flight: dict[str, tuple[Future[list], str]] = {}
+        self._started: dict[Future[list], threading.Event] = {}
         self._per_client: dict[str, int] = {}
         self._memory: OrderedDict[str, _Remembered] = OrderedDict()
         self._remembered_by: dict[str, int] = {}
@@ -163,6 +172,12 @@ class _Resolver:
             self._memory.move_to_end(host)
             return _Fallback(entry.addresses, entry.judged_at + _REMEMBER_MAX_AGE_S)
 
+    def has_started(self, future: Future[list]) -> bool:
+        """Return whether ``future`` has begun executing on a resolver worker."""
+        with self._lock:
+            event = self._started.get(future)
+        return True if event is None else event.is_set()
+
     def start(self, host: str, client: str, *, refresh: bool) -> Future[list] | None:
         """Return the in-flight lookup for ``host``, starting one if allowed."""
         with self._lock:
@@ -175,14 +190,17 @@ class _Resolver:
                 or self._per_client.get(client, 0) >= _MAX_LOOKUPS_PER_CLIENT
             ):
                 return None
-            future = _RESOLVER_POOL.submit(socket.getaddrinfo, host, None, 0, 0, socket.IPPROTO_TCP)
+            started = threading.Event()
+            future = _RESOLVER_POOL.submit(_resolve_host, host, started)
             self._in_flight[host] = (future, client)
+            self._started[future] = started
             self._per_client[client] = self._per_client.get(client, 0) + 1
         future.add_done_callback(lambda done: self._finished(host, done))
         return future
 
     def _finished(self, host: str, done: Future[list]) -> None:
         with self._lock:
+            self._started.pop(done, None)
             running = self._in_flight.get(host)
             if running is None or running[0] is not done:
                 return
@@ -652,6 +670,45 @@ def _decide(
     )
 
 
+def _judge_ip_literal(connect_host: str, scope: dict[str, UpstreamPin] | None) -> bool | None:
+    """Judge a canonical IP literal without touching the resolver pool."""
+    try:
+        ipaddress.ip_address(connect_host)
+    except ValueError:
+        return None
+    if _is_internal_address(connect_host):
+        return False
+    return _record_validated_addresses(connect_host, (connect_host,), scope)
+
+
+def _wait_sync_lookup(
+    lookup: Future[list],
+    *,
+    remembered: _Fallback | None,
+    timeout: float,
+) -> list | BaseException | None:
+    if remembered is None or _RESOLVER.has_started(lookup):
+        try:
+            return lookup.result(timeout=timeout)
+        except (OSError, _FutureTimeout) as error:
+            return error
+    queue_wait = min(timeout, _QUEUE_GRACE_SECONDS)
+    try:
+        return lookup.result(timeout=queue_wait)
+    except _FutureTimeout as error:
+        if not _RESOLVER.has_started(lookup):
+            return None
+        remaining = max(0.0, timeout - queue_wait)
+        if remaining <= 0.0:
+            return error
+        try:
+            return lookup.result(timeout=remaining)
+        except (OSError, _FutureTimeout) as rest_error:
+            return rest_error
+    except OSError as error:
+        return error
+
+
 def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = None) -> bool:
     """Return True if ``url`` is a safe client-chosen upstream destination.
 
@@ -672,20 +729,56 @@ def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = Non
     decided = _check_before_lookup(url)
     if isinstance(decided, bool):
         return decided
+    literal_verdict = _judge_ip_literal(decided, scope)
+    if literal_verdict is not None:
+        return literal_verdict
     remembered = _remembered(url, decided)
     lookup = _start_lookup(decided, remembered)
     outcome: list | BaseException | None = None
     if lookup is not None:
-        try:
-            outcome = lookup.result(timeout=_resolve_timeout_seconds())
-        except (OSError, _FutureTimeout) as error:
-            outcome = error
+        outcome = _wait_sync_lookup(
+            lookup, remembered=remembered, timeout=_resolve_timeout_seconds()
+        )
     return _decide(decided, outcome, remembered, scope)
 
 
 def _consume_outcome(future: asyncio.Future[list]) -> None:
     if not future.cancelled():
         future.exception()
+
+
+async def _wait_async_lookup(
+    lookup: Future[list],
+    *,
+    remembered: _Fallback | None,
+    timeout: float,
+) -> list | BaseException | None:
+    # Shielded: the lookup may be shared with other callers, and timing
+    # out or being cancelled here must not cancel it for them.
+    # The wrapper is consumed when it settles, so a failure that lands
+    # after this caller gave up is not reported as never retrieved.
+    waited = asyncio.wrap_future(lookup)
+    waited.add_done_callback(_consume_outcome)
+    if remembered is None or _RESOLVER.has_started(lookup):
+        try:
+            return await asyncio.wait_for(asyncio.shield(waited), timeout)
+        except (OSError, asyncio.TimeoutError) as error:
+            return error
+    queue_wait = min(timeout, _QUEUE_GRACE_SECONDS)
+    try:
+        return await asyncio.wait_for(asyncio.shield(waited), queue_wait)
+    except asyncio.TimeoutError as error:
+        if not _RESOLVER.has_started(lookup):
+            return None
+        remaining = max(0.0, timeout - queue_wait)
+        if remaining <= 0.0:
+            return error
+        try:
+            return await asyncio.wait_for(asyncio.shield(waited), remaining)
+        except (OSError, asyncio.TimeoutError) as rest_error:
+            return rest_error
+    except OSError as error:
+        return error
 
 
 async def is_safe_upstream_url_async(url: str) -> bool:
@@ -702,18 +795,27 @@ async def is_safe_upstream_url_async(url: str) -> bool:
     decided = _check_before_lookup(url)
     if isinstance(decided, bool):
         return decided
+    literal_verdict = _judge_ip_literal(decided, scope)
+    if literal_verdict is not None:
+        return literal_verdict
     remembered = _remembered(url, decided)
     lookup = _start_lookup(decided, remembered)
     outcome: list | BaseException | None = None
     if lookup is not None:
-        try:
-            # Shielded: the lookup may be shared with other callers, and timing
-            # out or being cancelled here must not cancel it for them.
-            # The wrapper is consumed when it settles, so a failure that lands
-            # after this caller gave up is not reported as never retrieved.
-            waited = asyncio.wrap_future(lookup)
-            waited.add_done_callback(_consume_outcome)
-            outcome = await asyncio.wait_for(asyncio.shield(waited), _resolve_timeout_seconds())
-        except (OSError, asyncio.TimeoutError) as error:
-            outcome = error
+        outcome = await _wait_async_lookup(
+            lookup, remembered=remembered, timeout=_resolve_timeout_seconds()
+        )
     return _decide(decided, outcome, remembered, scope)
+
+
+async def refresh_lapsed_upstream_pin_async(url: str) -> bool:
+    """Re-validate ``url`` off-loop if this request pinned its host and that pin lapsed.
+
+    Unguarded destinations (no pin in the current request scope) and pins that
+    have not expired return ``True`` immediately with no DNS lookup.
+    """
+    host = urlparse((url or "").strip()).hostname or ""
+    pin = guarded_pin(host)
+    if pin is None or not pin.is_expired():
+        return True
+    return await is_safe_upstream_url_async(url)
