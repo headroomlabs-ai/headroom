@@ -33,8 +33,10 @@ from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.compression_decision import CompressionDecision
 from headroom.proxy.handlers._failure_logging import log_request_failure
+from headroom.proxy.handlers.streaming import _gemini_requested_candidates
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
+    _headroom_bypass_enabled,
     extract_tags,
     invalid_request_body_message,
     project_key_strategy_from_config,
@@ -86,6 +88,21 @@ def _gemini_allowed_function_names(request_body: dict[str, Any]) -> set[str] | N
     return {str(name) for name in allowed} if isinstance(allowed, list) else None
 
 
+def _well_formed_tools(tools: Any) -> bool:
+    """Whether a retrieval declaration can be added to Gemini ``tools``.
+
+    A malformed list is forwarded as sent, for the provider to reject.
+    """
+    if tools is None:
+        return True
+    return isinstance(tools, list) and all(
+        isinstance(tool, dict)
+        and isinstance(declarations := tool.get("functionDeclarations", []), list)
+        and all(isinstance(declaration, dict) for declaration in declarations)
+        for tool in tools
+    )
+
+
 def _without_unredeemable_markers(
     optimized_messages: list[Any],
     messages: list[Any],
@@ -102,15 +119,18 @@ def _without_unredeemable_markers(
     Returns the messages to forward and their token count.
     """
     allowed = _gemini_allowed_function_names(request_body)
-    declarations = [
-        declaration
-        for tool in request_body.get("tools") or []
-        if isinstance(tool, dict)
-        for declaration in (
-            tool.get("functionDeclarations") or tool.get("function_declarations") or []
-        )
-        if allowed is None or (isinstance(declaration, dict) and declaration.get("name") in allowed)
-    ]
+    tools = request_body.get("tools")
+    declarations = []
+    for tool in tools if isinstance(tools, list) else ():
+        if not isinstance(tool, dict):
+            continue
+        declared = tool.get("functionDeclarations") or tool.get("function_declarations")
+        declarations += [
+            declaration
+            for declaration in (declared if isinstance(declared, list) else ())
+            if isinstance(declaration, dict)
+            and (allowed is None or declaration.get("name") in allowed)
+        ]
     if retrieval_tool_offered(declarations):
         return optimized_messages, optimized_tokens
     restored = restore_unredeemable_markers(
@@ -183,6 +203,7 @@ class GeminiHandlerMixin:
             "model_limit": context_limit,
             **proxy_pipeline_kwargs(self.config),
         }
+        breaks = self._model_turn_breaks(messages, contents)
         if not prefix_replay_enabled():
             if waste_messages is not None:
                 kwargs["waste_messages"] = waste_messages
@@ -192,13 +213,13 @@ class GeminiHandlerMixin:
                     model=model,
                     context=extract_user_query(messages),
                     frozen_message_count=frozen_count,
+                    turn_breaks=breaks,
                     **kwargs,
                 ),
                 timeout=COMPRESSION_TIMEOUT_SECONDS,
             )
         # A key in the query string is the credential too.
         credential = {"x-goog-api-key": request.query_params.get("key", ""), **headers}
-        breaks = self._model_turn_breaks(messages, contents)
         tenant = memo_tenant(resolve_tenant_key(request)[0], credential)
 
         def run():  # noqa: ANN202 - TransformResult
@@ -208,6 +229,7 @@ class GeminiHandlerMixin:
                     model=model,
                     context=extract_user_query(msgs),
                     frozen_message_count=frozen,
+                    turn_breaks=breaks,
                     **kwargs,
                 ),
                 messages,
@@ -1022,7 +1044,7 @@ class GeminiHandlerMixin:
             ":streamGenerateContent"
         )
         # A marker no callable retrieval tool can redeem goes out as the client sent it.
-        if is_streaming or not self._gemini_adds_callable_retrieval(body):
+        if not self._gemini_adds_callable_retrieval(body, is_streaming=is_streaming):
             optimized_messages, optimized_tokens = _without_unredeemable_markers(
                 optimized_messages,
                 messages,
@@ -1161,11 +1183,16 @@ class GeminiHandlerMixin:
                 rebuilt_tools.append({"functionDeclarations": function_declarations})
             return rebuilt_tools
 
-        ccr_inject_tool = getattr(self.config, "ccr_inject_tool", True)
         ccr_inject_system_instructions = getattr(
             self.config, "ccr_inject_system_instructions", False
         )
-        if ccr_inject_tool and tokens_saved > 0 and not is_streaming:
+        retrieval_tool_injected = False
+        # Keyed on the markers in the outgoing body, not on this turn's savings:
+        # a replayed prefix still carries markers the model may retrieve, and
+        # the tool must then be declared on every such turn.
+        if not _headroom_bypass_enabled(request.headers) and self._gemini_can_answer_retrieval(
+            body, is_streaming=is_streaming
+        ):
             from headroom.ccr import CCRToolInjector
 
             seen_names = set()
@@ -1192,6 +1219,7 @@ class GeminiHandlerMixin:
                 history=HistoryIndex(messages),
             )
             if was_injected:
+                retrieval_tool_injected = True
                 native_function_declarations = injected_funcs
                 body["tools"] = rebuild_tools(injected_funcs)
             elif native_function_declarations is not None:
@@ -1258,6 +1286,7 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    serve_ccr_retrieval=retrieval_tool_injected,
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
@@ -1775,14 +1804,33 @@ class GeminiHandlerMixin:
             upstream_base_url=upstream_base_url,
         )
 
-    def _gemini_adds_callable_retrieval(self, body: dict[str, Any]) -> bool:
-        """Whether buffered generateContent adds a ``headroom_retrieve`` the model may call.
+    def _gemini_can_answer_retrieval(self, body: dict[str, Any], *, is_streaming: bool) -> bool:
+        """Whether generateContent offers ``headroom_retrieve`` and answers the calls.
 
-        It adds the tool when it saved anything; a stream cannot answer it, so
-        streams never count, nor a model ``toolConfig`` bars from calling it.
+        A streaming call is withheld from the client and answered in a
+        continuation round, which extends a single answer: a stream of several
+        candidates, or with no retrieval rounds allowed, cannot be served.
         """
+        handler = getattr(self, "ccr_response_handler", None)
+        config = getattr(handler, "config", None)
+        return bool(
+            getattr(self.config, "ccr_inject_tool", True)
+            and handler is not None
+            and getattr(config, "enabled", True)
+            and _well_formed_tools(body.get("tools"))
+            and (
+                not is_streaming
+                or (
+                    _gemini_requested_candidates(body) == 1
+                    and getattr(config, "max_retrieval_rounds", 0) > 0
+                )
+            )
+        )
+
+    def _gemini_adds_callable_retrieval(self, body: dict[str, Any], *, is_streaming: bool) -> bool:
+        """Whether generateContent adds a ``headroom_retrieve`` that ``toolConfig`` lets the model call."""
         allowed = _gemini_allowed_function_names(body)
-        return bool(getattr(self.config, "ccr_inject_tool", True)) and (
+        return self._gemini_can_answer_retrieval(body, is_streaming=is_streaming) and (
             allowed is None or CCR_TOOL_NAME in allowed
         )
 
@@ -1941,7 +1989,7 @@ class GeminiHandlerMixin:
             # countTokens cannot see whether the generateContent that follows
             # streams, so it previews the buffered call: the cut stays only
             # when that call would add a retrieval tool the model may call.
-            if not self._gemini_adds_callable_retrieval(body):
+            if not self._gemini_adds_callable_retrieval(body, is_streaming=False):
                 optimized_messages, _ = _without_unredeemable_markers(
                     optimized_messages,
                     messages,

@@ -99,6 +99,7 @@ from headroom.log_safety import (
     redact_url,
     safe_id,
 )
+from headroom.name_selection import normalize_names
 from headroom.observability import (
     LangfuseTracingConfig,
     OTelMetricsConfig,
@@ -1354,12 +1355,20 @@ def _provider_httpx_client_options(
     return config.http2 and not config.http_proxy, client_kwargs
 
 
+#: Opt-in prefix for selecting a third-party ``headroom.compressor`` entry point
+#: in ``--compressor`` / ``HEADROOM_COMPRESSORS``. Bare non-built-in names are
+#: legacy descriptor-name selections: they are rejected with a migration warning
+#: because a descriptor name is only known after loading and could otherwise
+#: load a different plugin whose entry-point name collides.
+EXTERNAL_COMPRESSOR_PREFIX = "entrypoint:"
+
 # Recognized built-in compressor names → the `ContentRouterConfig` `enable_*`
-# flag that gates each one. This is the whole selection surface: a `--compressor`
-# selection is mapped onto these existing flags with ZERO new dispatch logic, so
-# the router's if/elif built-in dispatch stays byte-identical. Names outside this
-# map (e.g. a third-party `headroom.compressor` entry point) are intentionally
-# ignored here — they belong to the registry, not the built-in enable_* seam.
+# flag that gates each one. This is the whole built-in selection surface: a
+# `--compressor` token for a name in this map is mapped onto these existing flags
+# with ZERO new dispatch logic, so the router's if/elif built-in dispatch stays
+# byte-identical. Third-party `headroom.compressor` entry points are opted into
+# explicitly as `entrypoint:<entry-point-name>` (see
+# `_external_compressor_selection`); they belong to the registry, not this seam.
 BUILTIN_COMPRESSOR_FLAGS: dict[str, str] = {
     "smart_crusher": "enable_smart_crusher",
     "kompress": "enable_kompress",
@@ -1383,62 +1392,114 @@ def _apply_compressor_selection(
     keeps its dataclass default, so behavior is byte-identical to today. When a
     selection is given, each recognized built-in in :data:`BUILTIN_COMPRESSOR_FLAGS`
     is enabled iff it (or the wildcard ``"*"``) was selected, and disabled
-    otherwise. Unrecognized names select no flag (reserved for the compressor
-    registry) but are surfaced with a warning, because a typo'd selection is
-    otherwise indistinguishable from "compress nothing" (#2384). This maps a
-    selection onto the existing flags without adding any dispatch logic.
+    otherwise. ``entrypoint:<name>`` tokens select third-party compressors and
+    are ignored here (see :func:`_external_compressor_selection`); bare names
+    outside the built-in map are legacy/typo'd and surfaced with a warning,
+    because they are otherwise indistinguishable from "compress nothing"
+    (#2384). This maps a selection onto the existing flags without adding any
+    dispatch logic.
     """
     if compressors is None:
         return
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return
     select_all = "*" in selected
-    unmatched = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS) - {"*"})
+    builtin_names = set(BUILTIN_COMPRESSOR_FLAGS)
+    prefixed = {name for name in selected if name.startswith(EXTERNAL_COMPRESSOR_PREFIX)}
+    builtin_selected = selected & builtin_names
+    unmatched = sorted(selected - builtin_names - {"*"} - prefixed)
     if unmatched:
-        if select_all or selected & set(BUILTIN_COMPRESSOR_FLAGS):
+        if select_all or builtin_selected:
             logger.warning(
-                "compressor selection: %s match no built-in compressor "
-                "(assumed registry names); built-ins: %s",
+                "compressor selection: %s match no built-in compressor; "
+                "third-party compressors are selected as %s<entry-point-name>; "
+                "built-ins: %s",
                 ", ".join(unmatched),
+                EXTERNAL_COMPRESSOR_PREFIX,
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
             )
         else:
             logger.warning(
                 "compressor selection %s matches no built-in compressor — every "
                 "built-in compressor is now disabled. If this is a typo, valid "
-                "names are: %s (or '*' for all).",
+                "names are: %s (or '*' for all). Third-party compressors are "
+                "selected as %s<entry-point-name>.",
                 ", ".join(unmatched),
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
+                EXTERNAL_COMPRESSOR_PREFIX,
             )
     for name, flag in BUILTIN_COMPRESSOR_FLAGS.items():
         setattr(router_config, flag, select_all or name in selected)
 
 
 def _external_compressor_selection(compressors: set[str] | None) -> list[str] | None:
-    """Return the selected EXTERNAL (non-built-in) compressor names, or ``None``.
+    """Return selected EXTERNAL compressor entry-point names, or ``None``.
 
-    The built-in selection (:func:`_apply_compressor_selection`) consumes only
-    the names in :data:`BUILTIN_COMPRESSOR_FLAGS`; every OTHER selected name is a
-    third-party ``headroom.compressor`` entry point. This threads those to the
-    router (via ``ContentRouterConfig.active_external_compressors``) so it can
-    route matching blocks through them.
+    Third-party ``headroom.compressor`` entry points are opted in explicitly as
+    ``entrypoint:<entry-point-name>``. Bare names that are not recognized
+    built-ins are legacy descriptor-name selections: they are rejected with a
+    migration warning listing the available entry points and never passed to
+    discovery, because a descriptor name is only known after loading and could
+    otherwise load an unrelated plugin whose entry-point name collides.
+    ``entrypoint:*`` is rejected too: the bare ``"*"`` token is the wildcard on
+    its own, while ``entrypoint:`` requires a concrete entry-point name. The
+    returned names are raw entry-point names for
+    ``ContentRouterConfig.active_external_compressors``.
 
     Returns ``None`` — the router's external-dispatch branch stays inert, so the
-    request path is byte-identical to today — when the selection is empty or
-    contains only recognized built-in names. ``"*"`` is preserved so the router
-    activates every discovered external compressor (mirroring the wildcard's
-    "select everything" meaning on the built-in side).
+    request path is byte-identical to today — when no external entry point is
+    selected. ``"*"`` is preserved so the router activates every discovered
+    external compressor (mirroring the wildcard's "select everything" meaning on
+    the built-in side).
     """
     if not compressors:
         return None
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return None
+    external: set[str] = set()
+    rejected: set[str] = set()
+    prefixed_wildcard = False
+    for token in selected:
+        if token == "*":
+            continue
+        if token.startswith(EXTERNAL_COMPRESSOR_PREFIX):
+            entry_name = token[len(EXTERNAL_COMPRESSOR_PREFIX) :].strip()
+            if entry_name == "*":
+                prefixed_wildcard = True
+            elif entry_name:
+                external.add(entry_name)
+            else:
+                rejected.add(token)
+        elif token not in BUILTIN_COMPRESSOR_FLAGS:
+            rejected.add(token)
+    if prefixed_wildcard:
+        logger.warning(
+            "compressor selection %s is ignored: '*' is the wildcard selector on "
+            "its own; %s<entry-point-name> requires a concrete entry-point name "
+            "(use '*' to enable every compressor, or %s<entry-point-name> for one "
+            "plugin).",
+            f"{EXTERNAL_COMPRESSOR_PREFIX}*",
+            EXTERNAL_COMPRESSOR_PREFIX,
+            EXTERNAL_COMPRESSOR_PREFIX,
+        )
+    if rejected:
+        from headroom.transforms.compressor_registry import CompressorRegistry
+
+        available = CompressorRegistry.available_names()
+        logger.warning(
+            "compressor selection %s is not a built-in compressor name and is "
+            "ignored (legacy bare descriptor names are not loaded); third-party "
+            "compressors must be selected as %s<entry-point-name> "
+            "(available entry points: %s).",
+            ", ".join(sorted(rejected)),
+            EXTERNAL_COMPRESSOR_PREFIX,
+            ", ".join(available) or "<none>",
+        )
     if "*" in selected:
         return ["*"]
-    external = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS))
-    return external or None
+    return sorted(external) or None
 
 
 class HeadroomProxy(
@@ -1565,10 +1626,12 @@ class HeadroomProxy(
         # budget for in a SQLite file instead of compressing them again
         # (headroom.cache.result_store; off in stateless mode).
         router_config.result_cache_disk = True
-        # External (non-built-in) `headroom.compressor` selections are ignored by
-        # `_apply_compressor_selection` (they have no enable_* flag). Thread them
-        # to the router here so it can route matching blocks through them; None
-        # (no external selected) keeps the external-dispatch branch inert.
+        # External (non-built-in) `headroom.compressor` entry points are opted
+        # into with `entrypoint:<entry-point-name>` and ignored by
+        # `_apply_compressor_selection` (they have no enable_* flag). Thread
+        # those entry-point names to the router here so it can route matching
+        # blocks through them; None (no external selected) keeps the
+        # external-dispatch branch inert.
         router_config.active_external_compressors = _external_compressor_selection(
             config.compressors
         )
@@ -1977,6 +2040,8 @@ class HeadroomProxy(
 
         # Memory Handler (persistent user memory)
         self.memory_handler: MemoryHandler | None = None
+        # Memory was requested but its store path is unusable, so it is off.
+        self.memory_store_refused = False
         if config.memory_enabled and config.stateless:
             # Persistent memory writes a SQLite DB + markdown files to disk,
             # which stateless mode forbids. Memory is cross-session learning and
@@ -2015,77 +2080,100 @@ class HeadroomProxy(
                     if _mem_storage_root and _routed
                     else Path.cwd() / ".headroom"
                 )
-                _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
+
+            # The local backend's SQLite store may sit in the project, so a
+            # symlinked or unusable one is refused with a warning (memory
+            # disabled for this launch, never opened unguarded) and the proxy
+            # still serves model traffic. Remote Qdrant
+            # stores are never gated on a local filesystem path.
+            if config.memory_backend == "local":
+                from headroom.memory.storage_paths import guard_memory_db_path
+
+                try:
+                    _mem_db_path = str(
+                        guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Memory: refusing local memory store %s (%s); continuing "
+                        "without memory for this launch",
+                        _mem_db_path,
+                        exc,
+                    )
+                    self.memory_store_refused = True
+            if not self.memory_store_refused:
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
-            # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
-            # into the typed ``MemoryMode`` enum. Unknown values raise
-            # loudly per the no-silent-fallback policy.
-            from headroom.proxy.memory_handler import MemoryMode
+                # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
+                # into the typed ``MemoryMode`` enum. Unknown values raise
+                # loudly per the no-silent-fallback policy.
+                from headroom.proxy.memory_handler import MemoryMode
 
-            try:
-                _memory_mode = MemoryMode(config.memory_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_mode={config.memory_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryMode]}"
-                ) from exc
+                try:
+                    _memory_mode = MemoryMode(config.memory_mode)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid memory_mode={config.memory_mode!r}; "
+                        f"expected one of {[m.value for m in MemoryMode]}"
+                    ) from exc
 
-            memory_config = MemoryConfig(
-                enabled=True,
-                backend=config.memory_backend,
-                db_path=_mem_db_path,
-                storage_root=memory_storage_root_from_config(config),
-                inject_tools=config.memory_inject_tools,
-                use_native_tool=config.memory_use_native_tool,
-                inject_context=config.memory_inject_context,
-                top_k=config.memory_top_k,
-                min_similarity=config.memory_min_similarity,
-                mode=_memory_mode,
-                storage_mode=_storage_mode,
-                project_root_override=config.memory_project_root_override,
-                project_key_strategy=ProjectKeyStrategy(mode=config.memory_project_key_strategy),
-                qdrant_url=config.memory_qdrant_url,
-                qdrant_host=config.memory_qdrant_host,
-                qdrant_port=config.memory_qdrant_port,
-                qdrant_api_key=config.memory_qdrant_api_key,
-                neo4j_uri=config.memory_neo4j_uri,
-                neo4j_user=config.memory_neo4j_user,
-                neo4j_password=config.memory_neo4j_password,
-                bridge_enabled=config.memory_bridge_enabled,
-                bridge_md_paths=config.memory_bridge_md_paths,
-                bridge_md_format=config.memory_bridge_md_format,
-                bridge_auto_import=config.memory_bridge_auto_import,
-                bridge_export_path=config.memory_bridge_export_path,
-            )
-            self.memory_handler = MemoryHandler(
-                memory_config,
-                agent_type=config.traffic_learning_agent_type,
-            )
-
-            # Migration UX (GH #462). When the user is on the new
-            # project-scoped default but a legacy single-file DB exists
-            # with prior memories, surface that clearly so it doesn't
-            # look like an upgrade ate their data.
-            if _storage_mode is MemoryStorageMode.PROJECT:
-                _legacy_path = Path(_mem_db_path)
-                if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
-                    logger.info(
-                        "event=memory_storage_legacy_detected path=%s mode=project "
-                        "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
-                        _legacy_path,
-                    )
-
-            # The Memory Bridge binds to the single legacy backend at
-            # init time; it doesn't (yet) follow per-project routing.
-            # Warn so users running bridge + project mode aren't
-            # surprised that only the legacy DB syncs with markdown.
-            if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
-                logger.warning(
-                    "event=memory_bridge_global_only mode=project "
-                    "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                memory_config = MemoryConfig(
+                    enabled=True,
+                    backend=config.memory_backend,
+                    db_path=_mem_db_path,
+                    storage_root=memory_storage_root_from_config(config),
+                    inject_tools=config.memory_inject_tools,
+                    use_native_tool=config.memory_use_native_tool,
+                    inject_context=config.memory_inject_context,
+                    top_k=config.memory_top_k,
+                    min_similarity=config.memory_min_similarity,
+                    mode=_memory_mode,
+                    storage_mode=_storage_mode,
+                    project_root_override=config.memory_project_root_override,
+                    project_key_strategy=ProjectKeyStrategy(
+                        mode=config.memory_project_key_strategy
+                    ),
+                    qdrant_url=config.memory_qdrant_url,
+                    qdrant_host=config.memory_qdrant_host,
+                    qdrant_port=config.memory_qdrant_port,
+                    qdrant_api_key=config.memory_qdrant_api_key,
+                    neo4j_uri=config.memory_neo4j_uri,
+                    neo4j_user=config.memory_neo4j_user,
+                    neo4j_password=config.memory_neo4j_password,
+                    bridge_enabled=config.memory_bridge_enabled,
+                    bridge_md_paths=config.memory_bridge_md_paths,
+                    bridge_md_format=config.memory_bridge_md_format,
+                    bridge_auto_import=config.memory_bridge_auto_import,
+                    bridge_export_path=config.memory_bridge_export_path,
                 )
+                self.memory_handler = MemoryHandler(
+                    memory_config,
+                    agent_type=config.traffic_learning_agent_type,
+                )
+
+                # Migration UX (GH #462). When the user is on the new
+                # project-scoped default but a legacy single-file DB exists
+                # with prior memories, surface that clearly so it doesn't
+                # look like an upgrade ate their data.
+                if _storage_mode is MemoryStorageMode.PROJECT:
+                    _legacy_path = Path(_mem_db_path)
+                    if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
+                        logger.info(
+                            "event=memory_storage_legacy_detected path=%s mode=project "
+                            "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
+                            _legacy_path,
+                        )
+
+                # The Memory Bridge binds to the single legacy backend at
+                # init time; it doesn't (yet) follow per-project routing.
+                # Warn so users running bridge + project mode aren't
+                # surprised that only the legacy DB syncs with markdown.
+                if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
+                    logger.warning(
+                        "event=memory_bridge_global_only mode=project "
+                        "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                    )
 
         # Usage Reporter (licence validation + phone-home for managed deployments).
         # Explicit opt-in only: a licence being present must not start outbound
@@ -4839,7 +4927,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "disable_kompress_fallback": config.disable_kompress_fallback,
                 "disable_kompress_anthropic": config.disable_kompress_anthropic,
                 "disable_kompress_openai": config.disable_kompress_openai,
-                "memory": config.memory_enabled,
+                # False when the store was refused, so `wrap --memory` does not
+                # take this proxy for one with working memory.
+                "memory": config.memory_enabled and not proxy.memory_store_refused,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
                 "anthropic_api_url": config.anthropic_api_url,
@@ -4852,7 +4942,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 # Enabled extension names only (no plugin state): `headroom
                 # wrap` carries them over when it has to start a dedicated
                 # proxy beside this one, so an enterprise sink is not lost.
-                "proxy_extensions": sorted(config.proxy_extensions or []),
+                "proxy_extensions": sorted(normalize_names(config.proxy_extensions)),
                 "target_ratio": effective_target_ratio,
                 "target_savings_percent": (
                     round(max(0.0, min(1.0, 1.0 - float(effective_target_ratio))) * 100, 1)
