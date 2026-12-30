@@ -445,7 +445,7 @@ def test_force_kompress_apply_uses_lightweight_detection(
         lambda content, context="", bias=1.0, precomputed_detection=None: RouterCompressionResult(
             # CCR marker -> the original was stored and is retrievable, so the
             # #1307 reversibility gate accepts this lossy KOMPRESS tool result.
-            compressed="compressed <<ccr:tool>>",
+            compressed="compressed <<ccr:abc123>>",
             original=content,
             strategy_used=CompressionStrategy.KOMPRESS,
             routing_log=[
@@ -467,7 +467,7 @@ def test_force_kompress_apply_uses_lightweight_detection(
         protect_recent=2,
     )
 
-    assert result.messages[0]["content"] == "compressed <<ccr:tool>>"
+    assert result.messages[0]["content"] == "compressed <<ccr:abc123>>"
 
 
 def test_force_kompress_apply_lightweight_detection_protects_recent_code(
@@ -540,7 +540,7 @@ def test_protect_recent_does_not_shield_non_code_tool_payloads(
         lambda content, context="", bias=1.0, precomputed_detection=None: RouterCompressionResult(
             # CCR marker -> the original was stored and is retrievable, so the
             # #1307 reversibility gate accepts this lossy KOMPRESS tool result.
-            compressed="compressed <<ccr:tool>>",
+            compressed="compressed <<ccr:abc123>>",
             original=content,
             strategy_used=CompressionStrategy.KOMPRESS,
             routing_log=[
@@ -561,7 +561,7 @@ def test_protect_recent_does_not_shield_non_code_tool_payloads(
         protect_recent=4,
     )
 
-    assert result.messages[0]["content"] == "compressed <<ccr:tool>>"
+    assert result.messages[0]["content"] == "compressed <<ccr:abc123>>"
     assert "router:protected:recent_code" not in result.transforms_applied
 
 
@@ -1905,6 +1905,64 @@ def test_pinning_skips_already_compressed(monkeypatch: pytest.MonkeyPatch) -> No
     assert result["content"][0]["text"] == pinned
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Read full output: x " + "x" * 1000,
+        "Retrieve more: hash= " + "x" * 1000,
+        "Retrieve original: hash=nothex " + "x" * 1000,
+        "Retrieve more: hash=badvalue " + "x" * 1000,
+        "Retrieve original: hash=dead-letter " + "x" * 1000,
+        "<<ccr:...>> " + "x" * 1000,
+        "<<ccr:badvalue>> " + "x" * 1000,
+    ],
+)
+def test_pinning_ignores_literal_marker_phrases_without_shape(
+    monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    router = ContentRouter(ContentRouterConfig())
+
+    def fake_compress(content, context: str = "", bias: float = 1.0, precomputed_detection=None):
+        return SimpleNamespace(
+            compressed=content[: len(content) // 2] + "[compressed]",
+            compression_ratio=0.5,
+            strategy_used=CompressionStrategy.SMART_CRUSHER,
+        )
+
+    monkeypatch.setattr(router, "compress", fake_compress)
+    msg = {"role": "tool", "content": [{"type": "text", "text": content}]}
+    result = router._process_content_blocks(
+        msg,
+        msg["content"],
+        "",
+        [],
+        set(),
+        set(),
+    )
+
+    assert "[compressed]" in result["content"][0]["text"]
+
+
+def test_pinning_keeps_gateway_file_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    router = _make_router_with_mock_compress(monkeypatch)
+    handle = "a" * 64 + ".json"
+    pinned = (
+        f"Read full output: GET https://gateway.example/v1/ccr/{handle} "
+        "with gateway authentication " + "x" * 1000
+    )
+    msg = {"role": "tool", "content": [{"type": "text", "text": pinned}]}
+    result = router._process_content_blocks(
+        msg,
+        msg["content"],
+        "",
+        [],
+        set(),
+        set(),
+    )
+
+    assert result["content"][0]["text"] == pinned
+
+
 def test_detect_backend_env_python_forces_python_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2003,7 +2061,7 @@ def _churn_router(monkeypatch: pytest.MonkeyPatch, ratio: float) -> ContentRoute
         return SimpleNamespace(
             # CCR marker keeps the compression recoverable so the #1307
             # tool-reversibility guard preserves it instead of restoring original.
-            compressed="[C]" + content[:20] + " <<ccr:t>>",
+            compressed="[C]" + content[:20] + " <<ccr:abc123>>",
             compression_ratio=ratio,
             strategy_used=CompressionStrategy.TEXT,
         )
@@ -2214,7 +2272,7 @@ def test_model_not_ready_passthrough_is_not_frozen(
         lambda c, context="", bias=1.0, precomputed_detection=None: SimpleNamespace(
             compressed="[C]"
             + c[:20]
-            + " <<ccr:t>>",  # recoverable marker so #1307 tool-reversibility guard keeps the compression
+            + " <<ccr:abc123>>",  # recoverable marker so #1307 tool-reversibility guard keeps the compression
             compression_ratio=0.50,
             strategy_used=CompressionStrategy.TEXT,
         ),
@@ -2387,7 +2445,7 @@ def test_block_model_not_ready_passthrough_is_not_frozen(
         lambda c, context="", bias=1.0, precomputed_detection=None: SimpleNamespace(
             compressed="[C]"
             + c[:20]
-            + " <<ccr:t>>",  # recoverable marker so #1307 tool-reversibility guard keeps the compression
+            + " <<ccr:abc123>>",  # recoverable marker so #1307 tool-reversibility guard keeps the compression
             compression_ratio=0.50,
             strategy_used=CompressionStrategy.TEXT,
         ),
@@ -2440,7 +2498,10 @@ def test_frozen_verdict_refuses_unrecoverable_lossy_block() -> None:
     # Lossy + no marker -> unrecoverable -> refuse to freeze.
     assert router._frozen_verdict_recoverable(CompressionStrategy.TEXT, "plain summary") is False
     # Lossy + CCR marker -> recoverable -> may freeze.
-    assert router._frozen_verdict_recoverable(CompressionStrategy.TEXT, "summary <<ccr:t>>") is True
+    assert (
+        router._frozen_verdict_recoverable(CompressionStrategy.TEXT, "summary <<ccr:abc123>>")
+        is True
+    )
     # Non-lossy strategy -> recoverable regardless of marker.
     assert (
         router._frozen_verdict_recoverable(CompressionStrategy.SMART_CRUSHER, "no marker") is True
