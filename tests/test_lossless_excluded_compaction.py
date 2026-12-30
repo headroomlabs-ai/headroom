@@ -384,3 +384,62 @@ def test_analysis_verdict_survives_an_omitted_image_only_turn(tokenizer):
             messages, tokenizer
         )
         assert "router:protected:analysis_context" in result.transforms_applied
+
+
+PASTE = "def step(x):\n    return x * 2\n" * 100
+REVIEW = {"role": "user", "content": "Review this code"}
+NOTE = {"role": "user", "content": "It targets Python 3.11."}
+
+
+@pytest.mark.parametrize(
+    "request_turn",
+    [
+        [{"role": "user", "content": PASTE}, REVIEW],
+        [REVIEW, {"role": "user", "content": PASTE}],
+        [{"role": "user", "content": PASTE}, REVIEW, NOTE],
+        [{"role": "user", "content": PASTE}, {"role": "system", "content": "Be brief."}, REVIEW],
+        [
+            {"role": "user", "content": "Load the module."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "fetch", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": PASTE},
+            REVIEW,
+        ],
+    ],
+    ids=["review_last", "review_first", "note_last", "system_between", "tool_result"],
+)
+def test_review_request_protects_code_sent_in_the_same_turn(tokenizer, request_turn):
+    """Any user message of the turn can ask, and a neutral later turn changes nothing."""
+    later = [
+        *request_turn,
+        {"role": "assistant", "content": "Looks fine."},
+        {"role": "user", "content": "Thanks!"},
+    ]
+    code_at = next(i for i, m in enumerate(request_turn) if m["content"] == PASTE)
+    for messages in (request_turn, later):
+        result = ContentRouter(
+            ContentRouterConfig(protect_recent_code=0, skip_user_messages=False)
+        ).apply(messages, tokenizer)
+        assert result.messages[code_at]["content"] == PASTE
+        assert "router:protected:analysis_context" in result.transforms_applied
+
+
+def test_later_review_request_does_not_reach_back_into_an_earlier_turn():
+    """The verdict on a paste is final once sent, whatever ends its turn."""
+    router = ContentRouter(ContentRouterConfig())
+    paste = {"role": "user", "content": PASTE}
+    reply = {"role": "assistant", "content": "Saved."}
+    assert not router._analysis_intent_when_first_sent([paste], 0)
+    assert not router._analysis_intent_when_first_sent([paste, reply, REVIEW], 0)
+    # The view left the model turn out, so only the break separates the two.
+    assert not router._analysis_intent_when_first_sent([paste, REVIEW], 0, frozenset({1}))
+    assert not router._analysis_intent_when_first_sent([REVIEW, paste], 1, frozenset({1}))

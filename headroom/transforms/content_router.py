@@ -7754,6 +7754,7 @@ class ContentRouter(Transform):
         protect_analysis = kwargs.get(
             "protect_analysis_context", self.config.protect_analysis_context
         )
+        turn_breaks: frozenset[int] = kwargs.get("turn_breaks") or frozenset()
         min_tokens = int(kwargs.get("min_tokens_to_compress", 50) or 50)
         # Cache-safety knobs for content-block (Anthropic-format) handling:
         compress_assistant_text_blocks = kwargs.get(
@@ -8513,7 +8514,11 @@ class ContentRouter(Transform):
             # Protection 3: Don't compress CODE when analysis intent detected
             # The intent is the one in force when message i was first sent, never a
             # later turn's: a follow-up would flip the verdict and rewrite cached history.
-            if protect_analysis and is_code and self._analysis_intent_when_first_sent(messages, i):
+            if (
+                protect_analysis
+                and is_code
+                and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+            ):
                 # A user turn may still take the information-preserving folds
                 # (pasted grep output reads as code). Tool output stays verbatim:
                 # it may be a file read the model will edit from.
@@ -10547,21 +10552,45 @@ class ContentRouter(Transform):
             self._record_frozen_verdict(content_key, False)
         return None, False
 
-    def _analysis_intent_when_first_sent(self, messages: list[dict[str, Any]], i: int) -> bool:
+    def _analysis_intent_when_first_sent(
+        self,
+        messages: list[dict[str, Any]],
+        i: int,
+        turn_breaks: frozenset[int] = frozenset(),
+    ) -> bool:
         """Whether the request that first carried ``messages[i]`` asks for analysis.
 
-        A model reply is first sent with the user messages right after it, so any
-        of those can ask; everything else is judged as of itself. The scan stops
-        at the next reply, so the verdict stays the same on later turns, even when
-        the caller left out a turn without text and two replies are adjacent.
+        That request ends at the next model reply, so later turns cannot change
+        the verdict. Any user message of the turn can ask, before or after
+        ``messages[i]``. A reply is first sent with the turn after it, so only
+        that turn counts when a user message directly follows. Tool results, and
+        replies that called tools, still serve the user turn before them.
+
+        ``turn_breaks`` are indexes where a turn also ends before that message:
+        a model reply the caller's view left out.
         """
-        ends = []
-        if messages[i].get("role") == "assistant":
-            for end in range(i + 2, len(messages) + 1):
-                if messages[end - 1].get("role") != "user":
+        in_scope = []
+        for j in range(i + 1, len(messages)):
+            if j in turn_breaks or messages[j].get("role") == "assistant":
+                break
+            if messages[j].get("role") == "user":
+                in_scope.append(messages[j])
+        answered_by_user = (
+            messages[i].get("role") == "assistant"
+            and bool(in_scope)
+            and messages[i + 1].get("role") == "user"
+        )
+        if not answered_by_user:
+            # Walk back through the nearest turn that holds a user message.
+            found_user = False
+            for j in range(i, -1, -1):
+                role = messages[j].get("role")
+                if role == "user":
+                    in_scope.append(messages[j])
+                    found_user = True
+                if found_user and (j in turn_breaks or role == "assistant"):
                     break
-                ends.append(end)
-        return any(self._detect_analysis_intent(messages[:end]) for end in ends or [i + 1])
+        return any(self._detect_analysis_intent([message]) for message in in_scope)
 
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.

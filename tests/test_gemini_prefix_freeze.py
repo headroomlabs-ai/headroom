@@ -349,3 +349,39 @@ def test_gemini_code_reply_survives_an_image_only_follow_up() -> None:
 
     assert sent[0]["contents"][1]["parts"][0]["text"] == code
     assert sent[1]["contents"][:3] == sent[0]["contents"]
+
+
+def test_gemini_paste_keeps_its_bytes_when_the_model_turn_has_no_text() -> None:
+    """The router never sees a function-call turn, yet it ended the turn before it."""
+    paste = "\n\n".join(
+        f'def step_{i}(values):\n    """Step {i}."""\n'
+        + "\n".join(f"    value_{j} = sum(values) * {j} + {i}" for j in range(12))
+        + "\n    return value_11"
+        for i in range(20)
+    )
+    first = {"role": "user", "parts": [{"text": paste}]}
+    follow_up = [
+        {"role": "model", "parts": [{"functionCall": {"name": "save", "args": {}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "save", "response": {"ok": True}}},
+                {"text": "Review this code"},
+            ],
+        },
+    ]
+    config = _config()
+    config.savings_profile = "coding"
+    config.code_aware_enabled = True
+    config.disable_kompress = True
+    sent: list[dict[str, Any]] = []
+    for contents in ([first], [first, *follow_up]):
+        # A new proxy per turn, as after a restart: no tracker replays turn 1's bytes.
+        with TestClient(create_app(config)) as client:
+            client.app.state.proxy.http_client = httpx.AsyncClient(
+                transport=httpx.MockTransport(_gemini_provider(sent, prompt_tokens=50))
+            )
+            _post(client, {"contents": contents})
+
+    assert sent[1]["contents"][0] == sent[0]["contents"][0]
+    assert len(sent[0]["contents"][0]["parts"][0]["text"]) < len(paste)

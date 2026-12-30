@@ -372,3 +372,28 @@ def test_a_read_result_keeps_its_bytes_because_the_tool_name_is_seen(headroom_cl
 
     native = "contents" if "contents" in sent else "messages"
     assert data["body"][native] == sent[native]
+
+
+def test_a_paste_keeps_its_bytes_after_a_model_turn_with_no_view_content(make_headroom_client):
+    """An image-only reply is not in the view, yet it ended the turn before it."""
+    client = make_headroom_client(code_aware_enabled=True, disable_kompress=True)
+    paste = "\n\n".join(
+        f'def step_{i}(values):\n    """Step {i}."""\n'
+        + "\n".join(f"    value_{j} = sum(values) * {j} + {i}" for j in range(12))
+        + "\n    return value_11"
+        for i in range(20)
+    )
+    image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    first = {"role": "user", "parts": [{"text": paste}]}
+    later = [
+        first,
+        {"role": "model", "parts": [image]},
+        {"role": "user", "parts": [{"text": "Review this code"}]},
+    ]
+    config = {"mode": None, "compress_user_messages": True, "protect_recent": 0}
+    sent = {"model": "gemini-2.5-pro", "contents": [first]}
+    before = _compress(client, sent, **config)["body"]["contents"]
+    after = _compress(client, {**sent, "contents": later}, **config)["body"]["contents"]
+
+    assert len(before[0]["parts"][0]["text"]) < len(paste)
+    assert after[0] == before[0]

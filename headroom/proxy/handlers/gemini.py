@@ -128,6 +128,7 @@ class GeminiHandlerMixin:
             "model_limit": context_limit,
             **proxy_pipeline_kwargs(self.config),
         }
+        breaks = self._model_turn_breaks(messages, contents)
         if not prefix_replay_enabled():
             if waste_messages is not None:
                 kwargs["waste_messages"] = waste_messages
@@ -137,13 +138,13 @@ class GeminiHandlerMixin:
                     model=model,
                     context=extract_user_query(messages),
                     frozen_message_count=frozen_count,
+                    turn_breaks=breaks,
                     **kwargs,
                 ),
                 timeout=COMPRESSION_TIMEOUT_SECONDS,
             )
         # A key in the query string is the credential too.
         credential = {"x-goog-api-key": request.query_params.get("key", ""), **headers}
-        breaks = self._model_turn_breaks(messages, contents)
         tenant = memo_tenant(resolve_tenant_key(request)[0], credential)
 
         def run():  # noqa: ANN202 - TransformResult
@@ -153,6 +154,7 @@ class GeminiHandlerMixin:
                     model=model,
                     context=extract_user_query(msgs),
                     frozen_message_count=frozen,
+                    turn_breaks=breaks,
                     **kwargs,
                 ),
                 messages,

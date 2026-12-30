@@ -12884,6 +12884,10 @@ class OpenAIHandlerMixin:
                 pipeline_kwargs["protect_recent"] = view_recent(body, int(protect_recent))
             if protect_analysis_context is not None:
                 pipeline_kwargs["protect_analysis_context"] = bool(protect_analysis_context)
+            # A native model message with no view content still ends a turn.
+            turn_breaks = view_breaks(body)
+            if turn_breaks:
+                pipeline_kwargs["turn_breaks"] = turn_breaks
             if frozen_message_count is not None:
                 frozen_message_count = view_count(body, frozen_message_count)
                 pipeline_kwargs["frozen_message_count"] = frozen_message_count
@@ -13111,7 +13115,13 @@ class OpenAIHandlerMixin:
                 # are recomputed from the request (headroom.cache.prefix_replay).
                 # An explicit frozen_message_count is ignored: a frozen message
                 # would go out raw where an earlier turn sent it compressed.
-                kwargs = {k: v for k, v in pipeline_kwargs.items() if k != "frozen_message_count"}
+                # The breaks grow every turn, so they stay out of the memo scope;
+                # the memo key already follows the tail boundaries they set.
+                kwargs = {
+                    k: v
+                    for k, v in pipeline_kwargs.items()
+                    if k not in ("frozen_message_count", "turn_breaks")
+                }
                 kwargs["prefix_replay_guaranteed"] = True
                 # A native body's protect_recent counts native messages: each
                 # earlier turn gets the view window it had when it was latest.
@@ -13120,7 +13130,7 @@ class OpenAIHandlerMixin:
                 )
 
                 def apply(msgs, frozen):  # noqa: ANN001, ANN202
-                    call = dict(kwargs)
+                    call = {**kwargs, "turn_breaks": turn_breaks}
                     if native_recent is not None:
                         call["protect_recent"] = view_recent_at(body, native_recent, len(msgs))
                     return pipeline.apply(
@@ -13137,8 +13147,7 @@ class OpenAIHandlerMixin:
                     # The window depends on native boundaries the memo key
                     # (view messages only) cannot see.
                     use_memo=native_recent is None,
-                    # A native model message with no view content still ends a turn.
-                    breaks=view_breaks(body),
+                    breaks=turn_breaks,
                 )
                 final = result.messages
                 if _turn is not None:
