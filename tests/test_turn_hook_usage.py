@@ -465,6 +465,8 @@ def test_anthropic_bills_original_plus_hook_redrive(monkeypatch, _no_hooks) -> N
     assert outcome.cache_read_tokens == 120
     assert outcome.cache_write_tokens == 55
     assert outcome.uncached_input_tokens == 250
+    # The beacon reads this tag to count the re-drive as a second model call.
+    assert outcome.tags["continuation_rounds"] == 1
 
 
 @respx.mock

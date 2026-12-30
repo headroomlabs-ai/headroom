@@ -848,7 +848,9 @@ class _FakeCCRHandler:
     def has_ccr_tool_calls(self, response: dict[str, Any], provider: str) -> bool:
         return bool(response.get("ccr"))
 
-    async def handle_response(self, response, messages, tools, api_call_fn, provider="openai"):
+    async def handle_response(
+        self, response, messages, tools, api_call_fn, provider="openai", history=None
+    ):
         msgs = list(messages) + [{"role": "tool", "content": "original bytes"}]
         self.calls.append((msgs, tools))
         return await api_call_fn(msgs, tools)
