@@ -215,6 +215,15 @@ const TURN_ROW_LAYOUTS = [
 const TURN_ROW_FIELDS = new RegExp(
   `^(?:${TURN_ROW_LAYOUTS.map((layout) => layout.replaceAll('.', '\\.')).join('|')})$`
 );
+/** Drop the sampled rows that do not have one number per named field. */
+function keepNamedRows(turns) {
+  const rows = turns?.rows;
+  if (!rows) return;
+  const width = rows.fields.split('.').length;
+  for (const key of ['data', 'retrieval_data']) {
+    if (rows[key]) rows[key] = rows[key].filter((row) => row.split('.').length === width);
+  }
+}
 const HISTOGRAM = { edges: ['num'], counts: ['num'] };
 
 const NESTED = {
@@ -498,8 +507,10 @@ function extract(payload) {
       for (const rec of sl.logRecords || []) {
         const body = unwrap(rec.body);
         if (!body || typeof body !== 'object') continue;
+        const kept = pick(body, ALLOWED_KEYS, (key) => NESTED[key]);
+        keepNamedRows(kept.turns);
         records.push({
-          ...pick(body, ALLOWED_KEYS, (key) => NESTED[key]),
+          ...kept,
           resource: cleanResource,
           // Server-stamped. A client clock can be wrong or forged; this is the
           // timestamp partitioning and retention actually rely on.

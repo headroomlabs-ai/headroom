@@ -565,6 +565,14 @@ if (dir) {
     assert.equal(stored.turns.rows, undefined, `rows stored under layout ${fields}`);
     assert.equal(stored.turns.n, full.turns.n, 'the aggregates are kept');
   }
+  // A row must have one number per named field, or its numbers take the wrong names.
+  const uneven = structuredClone(full);
+  const [good] = full.turns.rows.data;
+  for (const key of ['data', 'retrieval_data']) {
+    uneven.turns.rows[key] = ['6.6.2', good, `${good}.1`, good.replace(/\.\d+$/, '')];
+  }
+  const { rows } = (await store(uneven)).turns;
+  assert.deepEqual([rows.data, rows.retrieval_data], [[good], [good]], 'a row of the wrong width was stored');
   assert.ok(full.turns.rows.data.length && full.turns.rows.fields.endsWith('.prefix_size'),
     'the bundled sample carries rows in the current layout');
 
