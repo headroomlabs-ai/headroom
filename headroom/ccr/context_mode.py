@@ -115,6 +115,13 @@ class SavedCopy:
 SAVED = SavedCopy()
 
 
+def has_own_retrieval_tool(body: dict[str, Any]) -> bool:
+    """True when the client runs retrieval itself (the Headroom MCP server)."""
+    from .tool_calls import CCR_TOOL_NAME, client_retrieval_tool_name  # imports this module
+
+    return client_retrieval_tool_name(body.get("tools")) not in (None, CCR_TOOL_NAME)
+
+
 @dataclass
 class RequestState:
     raw: bytes = b""
@@ -123,7 +130,14 @@ class RequestState:
     live: set[str] = field(default_factory=set)
     #: The client relies on history the provider holds and will not resend it.
     no_resend: bool = False
+    #: The client's own retrieval tool is answered without this request.
+    own_tool: bool = False
     _history: HistoryIndex | None = None
+
+    @property
+    def keep_originals(self) -> bool:
+        """True when a cut could not be given back once this request ends."""
+        return (self.no_resend or self.own_tool) and not late_copy()
 
     @property
     def history(self) -> HistoryIndex:
@@ -149,6 +163,7 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
         return  # not a model request (for example a gateway's response half)
     state.raw, state._history = raw, None
     state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
+    state.own_tool = has_own_retrieval_tool(body)
 
 
 def note_markers(hashes: list[str]) -> None:
@@ -197,9 +212,24 @@ class ContextBackend:
             return False
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
-        if state.no_resend and not late_copy():
-            return False  # the next turn will not carry them
+        if state.keep_originals:
+            return False
         state.entries[hash_key] = entry
+        return True
+
+    def live(self, hash_key: str) -> bool:
+        """Whether an already-compressed text carrying this ID may be reused.
+
+        A reused result never calls :meth:`set`, so the same rules apply here.
+        """
+        state = current()
+        if state is not None and state.keep_originals:
+            return False
+        entry = self.get(hash_key)
+        if entry is None:
+            return False
+        if state is not None:
+            state.entries[hash_key] = entry
         return True
 
     def delete(self, hash_key: str) -> bool:
@@ -287,7 +317,8 @@ class ContextMiddleware:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] not in ("http", "websocket") or not context_mode():
+        # A websocket outlives its requests, so it gets no state: nothing is cut.
+        if scope["type"] != "http" or not context_mode():
             await self.app(scope, receive, send)
             return
         state = RequestState()

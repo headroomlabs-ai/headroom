@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from .context_mode import has_own_retrieval_tool
 from .history_index import _ids_of, _keyed, _strings
 
 NOTICE = "[full output no longer available; rerun the tool if needed]"
@@ -43,6 +44,9 @@ def _replace(text: str, known: Callable[[str], bool]) -> str:
     return _REFERENCE.sub(swap, text)
 
 
+_SIGNED = ("thinking", "redacted_thinking", "reasoning")
+
+
 def _rewrite(node: Any, known: Callable[[str], bool]) -> Any:
     """``node`` with dead references replaced; the same object when none were."""
     if isinstance(node, str):
@@ -52,6 +56,9 @@ def _rewrite(node: Any, known: Callable[[str], bool]) -> Any:
         items = [_rewrite(item, known) for item in node]
         return node if all(a is b for a, b in zip(node, items, strict=True)) else items
     if isinstance(node, dict):
+        # The provider rejects a request whose signed blocks were edited.
+        if node.get("type") in _SIGNED or "thoughtSignature" in node or "encrypted_content" in node:
+            return node
         out = {key: _rewrite(value, known) for key, value in node.items()}
         return node if all(out[key] is node[key] for key in node) else out
     return node
@@ -69,11 +76,8 @@ def drop_dead_references(
     """
     if body.get("previous_response_id") or body.get("conversation"):
         return 0
-    for tool in body.get("tools") or []:
-        if isinstance(tool, dict):
-            name = str(tool.get("name", ""))
-            if name != "headroom_retrieve" and name.endswith("headroom_retrieve"):
-                return 0
+    if has_own_retrieval_tool(body):
+        return 0
     changed = 0
     for name in ("messages", "input", "contents"):
         messages = body.get(name)

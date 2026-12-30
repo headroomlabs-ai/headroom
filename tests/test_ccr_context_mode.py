@@ -145,3 +145,31 @@ def test_decisions_do_not_change_as_the_history_grows() -> None:
 def test_without_a_request_nothing_is_cut() -> None:
     with pytest.raises(StorageError):
         get_compression_store().store(ORIGINAL, "short")
+
+
+def test_reused_results_and_own_tools_follow_the_same_rules(monkeypatch) -> None:
+    live: list = []
+
+    def probe(extra: dict) -> None:
+        state = context_mode.RequestState()
+        token = context_mode._state.set(state)
+        body = _request(**extra)
+        context_mode.note_request(json.dumps(body).encode(), body)
+        live.append(context_mode.ContextBackend().live(KEY))
+        context_mode._state.reset(token)
+
+    probe({})
+    probe({"previous_response_id": "resp_1"})
+    probe({"tools": [{"name": "mcp__headroom__headroom_retrieve"}]})
+    assert live == [True, False, False]
+
+
+def test_signed_blocks_are_never_rewritten() -> None:
+    blocks = [
+        {"type": "thinking", "thinking": _marker(DEAD), "signature": "sig"},
+        {"text": _marker(DEAD), "thoughtSignature": "sig"},
+    ]
+    body = {"messages": [{"role": "assistant", "content": json.loads(json.dumps(blocks))}]}
+
+    assert drop_dead_references(body) == 0
+    assert body["messages"][0]["content"] == blocks

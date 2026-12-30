@@ -516,7 +516,10 @@ class SmartCrusher(Transform):
         # The Rust crusher keeps each original it cut: in context mode it must
         # die with the request.
         state = context_mode.current()
-        cache = state.crushers if state else self._rust_by_lossless_only
+        if state:
+            cache = state.crushers
+        else:
+            cache = {} if context_mode.context_mode() else self._rust_by_lossless_only
         cached = cache.get(lossless_only)
         if cached is not None:
             return cached
