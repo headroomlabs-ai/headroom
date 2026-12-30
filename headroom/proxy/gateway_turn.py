@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from headroom.cache.memory_budget import approx_bytes, budget_bytes
-from headroom.cache.prefix_tracker import _requested_cache_ttl
+from headroom.cache.prefix_tracker import _requested_cache_ttl, _RequestedCacheTtl
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
@@ -680,9 +680,10 @@ class PendingTurn:
     # The exact steering block output shaping placed on this OpenAI chat body;
     # a chat re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
-    # The tracker and cache TTL the request half fetched, so the response half
-    # (another request, another context) records this turn's TTL.
-    requested_cache_ttl: tuple[Any, int | None] | None = None
+    # The tracker's key and the cache TTL the request half fetched, so the
+    # response half (another request, another context) records this turn's TTL.
+    # Never the tracker: this turn can outlive its eviction.
+    requested_cache_ttl: _RequestedCacheTtl | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -1738,6 +1739,7 @@ async def apply_session_usage(
                 cache_write_tokens=cache_write,
                 messages=last_returned,
                 original_messages=tracker.get_last_original_messages(),
+                cache_usage_reported=usage.cache_read is not None and usage.cache_write is not None,
             )
             return int(tracker.get_frozen_message_count())
         finally:

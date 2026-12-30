@@ -90,6 +90,7 @@ class Backend(ABC):
 
         Yields:
             StreamEvent objects in Anthropic SSE format.
+            One ``UPSTREAM_ANSWERED`` may come between them.
         """
         ...
 

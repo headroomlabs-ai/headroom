@@ -7,12 +7,15 @@ plus a write keeps the longer (also in the saved state file, and None for a
 turn with caching off), so a rejected turn leaves it alone; liveness
 (cold-prefix detection and the net-cost P_alive decay) uses the previous turn's
 TTL, while retention and the price of new writes keep the current request's.
+The idle gap runs from the last response that read or wrote the cache, so a
+rejected turn does not restart it.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -25,7 +28,9 @@ def _turn(store: SessionTrackerStore, ttl: int | None, cached: int = 2000):  # n
     """One turn: fetch the tracker, then record a response that cached ``cached`` tokens."""
     tracker = store.get_or_create("s", "anthropic", ttl)
     msgs = [{"role": "user", "content": "hi"}]
-    tracker.update_from_response(cache_read_tokens=0, cache_write_tokens=cached, messages=msgs)
+    tracker.update_from_response(
+        cache_read_tokens=0, cache_write_tokens=cached, messages=msgs, cache_usage_reported=True
+    )
     return tracker
 
 
@@ -54,6 +59,99 @@ def test_a_rejected_turn_keeps_the_confirmed_ttl() -> None:
     assert not is_cold_prefix(tracker, ttl_seconds=ttl)
 
 
+def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1_000_000.0]
+    monkeypatch.setattr("headroom.cache.prefix_tracker.time.time", lambda: now[0])
+    return now
+
+
+@pytest.mark.parametrize(
+    ("second", "wait", "again", "idle", "cold"),
+    [
+        (None, 3480, 420, 3900, True),  # rejected at minute 58, retried at 65
+        ((0, 0), 3480, 420, 3900, True),  # a 2xx that touched no entry
+        ((2000, 0), 3480, 420, 420, False),  # a read restarts the lifetime
+        ((0, 2000), 3480, 420, 420, True),  # a 5m write: its own lifetime
+        (None, 300, 300, 600, False),  # rejected, still inside the hour
+    ],
+)
+def test_idle_runs_from_the_last_confirmed_cache_activity(
+    monkeypatch: pytest.MonkeyPatch,
+    second: tuple[int, int] | None,
+    wait: int,
+    again: int,
+    idle: float,
+    cold: bool,
+) -> None:
+    from headroom.transforms.cold_prefix import is_cold_prefix, previous_turn_cache_ttl
+
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    _turn(store, 3600)  # a one-hour write
+    now[0] += wait
+    tracker = store.get_or_create("s", "anthropic", 300)
+    if second is not None:
+        _respond(tracker, *second)
+    now[0] += again
+    assert store.get_or_create("s", "anthropic", 3600) is tracker
+    assert tracker._idle_seconds_at_fetch == idle
+    ttl = previous_turn_cache_ttl(tracker._prev_cache_ttl_at_fetch, 3600)
+    assert is_cold_prefix(tracker, ttl_seconds=ttl) is cold
+
+
+def test_repeated_rejections_do_not_restart_the_idle_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+    for _ in range(4):
+        now[0] += 1000
+        tracker = store.get_or_create("s", "anthropic", 3600)
+    # Retention still counts from the latest request, so the tracker is kept.
+    assert tracker._turn_number == 1
+    assert tracker._idle_seconds_at_fetch == 4000
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize(("reported", "idle"), [(None, 200), (False, 200), (True, 400)])
+def test_missing_cache_counts_are_not_a_miss(
+    monkeypatch: pytest.MonkeyPatch, provider: str, reported: bool | None, idle: float
+) -> None:
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    _respond(store.get_or_create("s", provider, 300), 2000, 0)
+    now[0] += 200
+    store.get_or_create("s", provider, 3600).update_from_response(
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        messages=[{"role": "user", "content": "hi"}],
+        **({} if reported is None else {"cache_usage_reported": reported}),
+    )
+    now[0] += 200
+    tracker = store.get_or_create("s", provider, 300)
+    assert tracker._idle_seconds_at_fetch == idle
+    assert tracker._prev_cache_ttl_at_fetch == 300
+
+
+def test_a_one_hour_read_of_a_five_minute_entry_keeps_five_minutes() -> None:
+    store = SessionTrackerStore()
+    _turn(store, 300)
+    _respond(store.get_or_create("s", "anthropic", 3600), 2000, 0)
+    assert store._trackers["s"]._last_turn_cache_ttl_seconds == 300
+
+
+def test_a_compress_only_turn_does_not_restart_the_idle_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+    now[0] += 3480
+    messages = [{"role": "user", "content": "hi"}]
+    store.get_or_create("s", "anthropic", 3600).record_returned(messages, messages)
+    now[0] += 420
+    assert store.get_or_create("s", "anthropic", 3600)._idle_seconds_at_fetch == 3900
+
+
 def test_a_response_records_its_own_requests_ttl() -> None:
     import contextvars
 
@@ -72,7 +170,9 @@ def test_a_response_records_its_own_requests_ttl() -> None:
 
 def _respond(tracker, read: int, write: int) -> None:  # noqa: ANN001
     msgs = [{"role": "user", "content": "hi"}]
-    tracker.update_from_response(cache_read_tokens=read, cache_write_tokens=write, messages=msgs)
+    tracker.update_from_response(
+        cache_read_tokens=read, cache_write_tokens=write, messages=msgs, cache_usage_reported=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -98,32 +198,87 @@ def test_a_one_hour_write_after_a_five_minute_read_takes_the_longer_ttl() -> Non
     assert store._trackers["s"]._last_turn_cache_ttl_seconds == 3600
 
 
-def test_a_gateway_usage_relay_records_its_own_turns_ttl() -> None:
-    import asyncio
+def test_an_unnoted_write_at_the_end_of_a_turn_still_records_its_ttl() -> None:
+    """The reply reported a read; its write is only known when the turn ends."""
+    store = SessionTrackerStore()
+    _turn(store, 300)
+    tracker = store.get_or_create("s", "anthropic", 3600)
+    tracker.record_cache_activity(2000, 0)
+    assert tracker._last_turn_cache_ttl_seconds == 300
+    _respond(tracker, 2000, 500)
+    assert tracker._last_turn_cache_ttl_seconds == 3600
+
+
+def test_a_multi_round_turn_does_not_take_the_ttl_back() -> None:
+    """Its first round wrote and its second read; a newer turn wrote before it ended."""
+    import contextvars
+
+    store = SessionTrackerStore()
+    older = contextvars.copy_context()
+    tracker = older.run(store.get_or_create, "s", "anthropic", 3600)
+    older.run(tracker.record_cache_activity, 0, 2000)
+    older.run(tracker.record_cache_activity, 2000, 0)
+    _turn(store, 300)
+    older.run(_respond, tracker, 2000, 2000)
+    assert tracker._last_turn_cache_ttl_seconds == 300
+
+
+def test_a_first_turn_that_cached_nothing_records_no_ttl() -> None:
+    store = SessionTrackerStore()
+    _respond(store.get_or_create("s", "anthropic", 3600), 0, 0)
+    assert store.get_or_create("s", "anthropic", 300)._prev_cache_ttl_at_fetch is None
+
+
+def test_idle_without_confirmed_use_runs_from_the_last_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    store.get_or_create("s", "anthropic", 300)
+    now[0] += 200
+    assert store.get_or_create("s", "anthropic", 300)._idle_seconds_at_fetch == 200
+
+
+def test_reported_use_keeps_the_session_and_a_clock_step_back_is_no_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _clock(monkeypatch)
+    store = SessionTrackerStore()
+    tracker = store.get_or_create("s", "anthropic", 300)
+    now[0] += 200
+    tracker.record_cache_activity(2000, 0)
+    assert tracker.seconds_since_activity() == 0
+    now[0] -= 50
+    assert store.get_or_create("s", "anthropic", 300)._idle_seconds_at_fetch == 0
+
+
+def _gateway_proxy(store: SessionTrackerStore):  # noqa: ANN202
     import contextvars
     from types import SimpleNamespace
 
-    from headroom.proxy.gateway_turn import (
-        apply_session_usage,
-        normalize_usage,
-        register_pending_turn,
-    )
-
-    store = SessionTrackerStore()
-    _turn(store, 3600)
+    from headroom.proxy.gateway_turn import PendingTurnRegistry
 
     async def _run_in_executor(fn, *, timeout):  # noqa: ANN001, ANN202
         return contextvars.copy_context().run(fn)
 
-    proxy = SimpleNamespace(
-        gateway_turns=SimpleNamespace(ttl_seconds=60.0, register=lambda turn: None),
+    return SimpleNamespace(
+        gateway_turns=PendingTurnRegistry(ttl_seconds=60.0),
         session_tracker_store=store,
         _peek_compression_cache=lambda key: None,
         _run_compression_in_executor=_run_in_executor,
     )
 
-    def _request_half():  # noqa: ANN202
-        store.get_or_create("s", "anthropic", 3600)
+
+def _request_half(proxy, ttl: int, original=None):  # noqa: ANN001, ANN202
+    """``/v1/compress`` on its own request: fetch the tracker, park the turn."""
+    import contextvars
+
+    from headroom.proxy.gateway_turn import register_pending_turn
+
+    def _run():  # noqa: ANN202
+        tracker = proxy.session_tracker_store.get_or_create("s", "anthropic", ttl)
+        if original is not None:
+            tracker.record_returned(original, [{"role": "user", "content": "small"}])
         return register_pending_turn(
             proxy,
             turn_id="t1",
@@ -139,13 +294,95 @@ def test_a_gateway_usage_relay_records_its_own_turns_ttl() -> None:
             client=None,
         )
 
-    turn = contextvars.copy_context().run(_request_half)
-    store.get_or_create("s", "anthropic", 300)  # a concurrent five-minute turn
+    return contextvars.copy_context().run(_run)
+
+
+def _relay_usage(proxy, turn):  # noqa: ANN001, ANN202
+    """The response half: another request, in a fresh context."""
+    import asyncio
+    import contextvars
+
+    from headroom.proxy.gateway_turn import apply_session_usage, normalize_usage
+
     usage = normalize_usage({"input_tokens": 10, "cache_creation_input_tokens": 2000})
-    # The response half arrives on its own request, in a fresh context.
-    _, applied = contextvars.Context().run(asyncio.run, apply_session_usage(proxy, turn, usage))
+    return contextvars.Context().run(asyncio.run, apply_session_usage(proxy, turn, usage))
+
+
+def test_a_gateway_usage_relay_records_its_own_turns_ttl() -> None:
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+    proxy = _gateway_proxy(store)
+    turn = _request_half(proxy, 3600)
+    tracker = store.get_or_create("s", "anthropic", 300)  # a concurrent five-minute turn
+    with patch.object(tracker, "update_from_response", wraps=tracker.update_from_response) as spy:
+        _, applied = _relay_usage(proxy, turn)
     assert applied
+    # A lone write counter is not both of them.
+    assert spy.call_args.kwargs["cache_usage_reported"] is False
     assert store._trackers["s"]._last_turn_cache_ttl_seconds == 3600
+
+
+def test_a_pending_gateway_turn_does_not_keep_an_evicted_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextvars
+    import gc
+    import weakref
+
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "1")
+    store = SessionTrackerStore()
+    proxy = _gateway_proxy(store)
+    turn = _request_half(proxy, 3600, [{"role": "user", "content": "x" * 100_000}])
+    evicted = weakref.ref(store._trackers["s"])
+
+    contextvars.copy_context().run(store.get_or_create, "other", "anthropic", 300)
+    gc.collect()
+    assert proxy.gateway_turns.get("t1") is turn  # still waiting for its usage
+    assert store.peek("s") is None
+    assert evicted() is None
+
+    # Usage for an evicted session is ignored, as before.
+    assert _relay_usage(proxy, turn) == (None, False)
+
+    # The session returns on a new tracker: the old turn's TTL is not its own.
+    contextvars.copy_context().run(_turn, store, 300)
+    _, applied = _relay_usage(proxy, turn)
+    assert applied
+    assert store._trackers["s"]._last_turn_cache_ttl_seconds == 300
+
+
+@pytest.mark.parametrize(
+    "saved", [1_000.0, None, "absent", 9e12, -(10**400), float("nan"), True, "1000"]
+)
+def test_state_file_keeps_the_last_cache_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: object
+) -> None:
+    now = _clock(monkeypatch)
+    now[0] = 1_000.0
+    store = SessionTrackerStore()
+    _turn(store, 3600)
+    now[0] += 3480
+    store.get_or_create("s", "anthropic", 300)  # rejected
+    path = tmp_path / "state.json"
+    assert store.save_state(str(path)) == 1
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    (entry,) = data["trackers"]
+    assert entry["meta"]["last_cache_activity"] == 1_000.0
+    if saved == "absent":  # a file written before this field existed
+        del entry["meta"]["last_cache_activity"]
+    else:
+        entry["meta"]["last_cache_activity"] = saved
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    now[0] += 420
+    restored = SessionTrackerStore()
+    assert restored.load_state(str(path)) == 1
+    restored.get_or_create("s", "anthropic", 3600)  # rejected
+    now[0] += 100
+    tracker = restored.get_or_create("s", "anthropic", 3600)
+    # Anything unusable falls back to the last request before the restart.
+    assert tracker._idle_seconds_at_fetch == (4000 if saved == 1_000.0 else 520)
 
 
 def test_state_file_keeps_the_last_turns_ttl(tmp_path: Path) -> None:
@@ -159,14 +396,17 @@ def test_state_file_keeps_the_last_turns_ttl(tmp_path: Path) -> None:
     assert restored.load_state(path) == 1
     assert restored.get_or_create("s", "anthropic", 3600)._prev_cache_ttl_at_fetch == 300
 
-    # A state file written before this field existed still loads.
-    data = json.loads(saved)
-    for entry in data["trackers"]:
-        entry["meta"].pop("last_turn_ttl")
-    Path(path).write_text(json.dumps(data), encoding="utf-8")
-    older = SessionTrackerStore()
-    assert older.load_state(path) == 1
-    assert older.get_or_create("s", "anthropic", 3600)._prev_cache_ttl_at_fetch is None
+    # A state file written before this field existed, or with an unusable one, still loads.
+    for unusable in ("absent", True, "300"):
+        data = json.loads(saved)
+        for entry in data["trackers"]:
+            entry["meta"]["last_turn_ttl"] = unusable
+            if unusable == "absent":
+                del entry["meta"]["last_turn_ttl"]
+        Path(path).write_text(json.dumps(data), encoding="utf-8")
+        older = SessionTrackerStore()
+        assert older.load_state(path) == 1
+        assert older.get_or_create("s", "anthropic", 3600)._prev_cache_ttl_at_fetch is None
 
 
 @pytest.mark.parametrize(
@@ -447,9 +687,13 @@ class _Upstream:
 
 
 def _one_hour_then_five_minutes(
-    monkeypatch: pytest.MonkeyPatch, stream: bool, middle_max_tokens: int
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    middle_max_tokens: int,
+    gaps: tuple[int, int] = (0, 600),
 ) -> tuple[list[int], list[tuple[float | None, bool]]]:
-    """1h write, a 5m turn, ten idle minutes, a 1h turn: statuses and liveness checks."""
+    """1h write, a 5m turn, a 1h turn, idle ``gaps`` between them: statuses and
+    liveness checks."""
     import httpx
 
     from headroom.transforms import cold_prefix
@@ -476,10 +720,13 @@ def _one_hour_then_five_minutes(
         history = [{"role": "user", "content": "hello"}]
         statuses: list[int] = []
         for marker, max_tokens in (("1h", 16), ("5m", middle_max_tokens), ("1h", 16)):
-            if len(statuses) == 2:
-                # Ten minutes pass after the five-minute turn.
+            if statuses:
+                # The gap passes: every stamp is that much older.
                 for tracker in proxy.session_tracker_store._trackers.values():
-                    tracker._last_activity -= 600
+                    for stamp in ("_last_activity", "_last_cache_activity"):
+                        if getattr(tracker, stamp, None) is not None:
+                            aged = getattr(tracker, stamp) - gaps[len(statuses) - 1]
+                            setattr(tracker, stamp, aged)
             response = client.post(
                 "/v1/messages",
                 headers={**HEADERS, "x-claude-code-session-id": "rejected"},
@@ -519,4 +766,23 @@ def test_a_five_minute_read_does_not_shorten_a_live_one_hour_prefix(
     statuses, checked = _one_hour_then_five_minutes(monkeypatch, stream, 17)
     assert statuses == [200, 200, 200]
     # The read restarted the one-hour entry; it wrote nothing on five minutes.
+    assert checked[-1] == (3600, False)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_rejected_turn_does_not_keep_an_expired_prefix_warm(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    gaps = (58 * 60, 7 * 60)
+    statuses, checked = _one_hour_then_five_minutes(monkeypatch, stream, 999999, gaps)
+    assert statuses == [200, 400, 200]
+    # 65 minutes since the write; the rejection at minute 58 refreshed nothing.
+    assert checked[-1] == (3600, True)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_read_restarts_the_one_hour_prefix(monkeypatch: pytest.MonkeyPatch, stream: bool) -> None:
+    gaps = (58 * 60, 7 * 60)
+    statuses, checked = _one_hour_then_five_minutes(monkeypatch, stream, 17, gaps)
+    assert statuses == [200, 200, 200]
     assert checked[-1] == (3600, False)

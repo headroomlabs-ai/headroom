@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 
 from headroom.proxy.public_errors import client_message
+from headroom.stream_events import UPSTREAM_ANSWERED
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
@@ -410,7 +411,13 @@ class AnyLLMBackend(Backend):
             # An explicit completion_tokens=0 is a real count, not a missing one.
             reported_output = False
 
+            answered = False
             async for chunk in cast(AsyncIterator[Any], stream_response):
+                if not answered:
+                    answered = True
+                    yield StreamEvent(
+                        event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED}
+                    )
                 if getattr(chunk, "usage", None):
                     final_usage = _anthropic_usage_from_litellm(chunk.usage)
                     reported_output = getattr(chunk.usage, "completion_tokens", None) is not None

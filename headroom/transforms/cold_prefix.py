@@ -1,9 +1,9 @@
 """Cold-prefix cache-miss hook: decide what to rewrite when the prompt cache is dead.
 
-When the prefix cache has lapsed (idle since the last turn exceeded the provider
-TTL), forwarding the byte-identical prefix buys nothing — the cache is gone — so
-this is the safe moment for rewrites that would otherwise bust a warm cache. What
-we rewrite depends on the model's reasoning shape:
+When the prefix cache has lapsed (idle since the last confirmed cache use exceeded
+the provider TTL), forwarding the byte-identical prefix buys nothing — the cache is
+gone — so this is the safe moment for rewrites that would otherwise bust a warm
+cache. What we rewrite depends on the model's reasoning shape:
 
 * **Plain-text reasoning (Kimi / GLM / DeepSeek-R1)** — reasoning is resent as
   billable text (`reasoning_content` field or inline ``<think>``). On a cold turn

@@ -6944,6 +6944,7 @@ class OpenAIHandlerMixin:
                         max_frozen_messages=max_frozen_messages_for_injected_memory(
                             memory_injected_text
                         ),
+                        rejected=not 200 <= response.status_code < 300,
                     )
 
                 # OpenAI has no write penalty — uncached = total - cached
@@ -13707,6 +13708,7 @@ class OpenAIHandlerMixin:
                     cache_write_tokens=cache_write,
                     messages=last_returned,
                     original_messages=tracker.get_last_original_messages(),
+                    cache_usage_reported=_both_present,
                 )
                 if shared is not None:
                     shared.publish(self.session_tracker_store, _session_key, tracker)

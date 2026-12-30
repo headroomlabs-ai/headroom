@@ -31,6 +31,7 @@ from headroom.offline import (
 )
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
+from headroom.stream_events import UPSTREAM_ANSWERED
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
@@ -2213,7 +2214,13 @@ class LiteLLMBackend(Backend):
                 active_block_type = None
                 return events
 
+            answered = False
             async for chunk in response:
+                if not answered:
+                    answered = True
+                    yield StreamEvent(
+                        event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED}
+                    )
                 if hasattr(chunk, "usage") and chunk.usage:
                     cu = chunk.usage
                     final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
