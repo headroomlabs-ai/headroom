@@ -982,11 +982,12 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
 ):
     path = tmp_path / "savings.json"
     now = datetime.now(UTC)
-    t0 = now - timedelta(hours=25)
-    t_mid = now - timedelta(hours=10)
-    t1 = now - timedelta(hours=13)
+    t0 = now
+    t1 = now + timedelta(hours=12)
+    t_mid = now + timedelta(hours=15)
+    t2 = now + timedelta(hours=25)
 
-    # Two sibling workers start together before hour 0 saves.
+    # Two sibling workers start together before t0 saves.
     worker_a = SavingsTracker(path=str(path), save_flush_every=10)
     worker_b = SavingsTracker(path=str(path), save_flush_every=10)
     worker_a.record_request(
@@ -1018,7 +1019,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     )
     worker_b.flush()
 
-    # Contiguous activity bridges t0 -> t1 (12h) -> now (13h).
+    # Contiguous activity bridges t0 -> t1 (12h) -> t2 (13h).
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=200,
@@ -1033,16 +1034,16 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
         local_input_tokens=100,
         tokens_saved=25,
         session_id="sess-bridge",
-        timestamp=now,
+        timestamp=t2,
     )
-    # Genuine 25h inactivity gap for sess-gap (t0 -> now).
+    # Genuine 25h inactivity gap for sess-gap (t0 -> t2).
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
         local_input_tokens=100,
         tokens_saved=25,
         session_id="sess-gap",
-        timestamp=now,
+        timestamp=t2,
     )
 
     bridge_live = worker_a.session_response("sess-bridge")
@@ -1067,6 +1068,50 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     assert gap_reloaded is not None
     assert gap_reloaded["requests"] == 1
     assert gap_reloaded["tokens_saved"] == 25
+
+
+def test_cross_worker_untagged_traffic_expires_idle_sessions(tmp_path):
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    stale_at = now - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS + 1)
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-stale",
+        timestamp=stale_at,
+    )
+    worker_a.flush()
+
+    # Worker A serves untagged traffic after the inactivity window and saves.
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=10,
+        session_id=None,
+        timestamp=now,
+    )
+    worker_a.flush()
+
+    assert worker_b.session_response("sess-stale") is None
+
+    # Saving untagged traffic from worker B also drops the stale row on disk.
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=10,
+        session_id=None,
+        timestamp=now,
+    )
+    worker_b.flush()
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert "sess-stale" not in persisted["sessions"]
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])

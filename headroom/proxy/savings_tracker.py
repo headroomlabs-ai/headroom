@@ -2108,7 +2108,7 @@ class SavingsTracker:
             for item in src.values()
             if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
         ]
-        reference_time = max(candidates) if candidates else _utc_now()
+        reference_time = max([_utc_now(), *candidates])
         return _merge_session_deltas(
             disk_sessions,
             self._pending_session_deltas,
@@ -2732,7 +2732,7 @@ class SavingsTracker:
                                 if (parsed := _parse_timestamp(item.get("last_activity_at")))
                                 is not None
                             ]
-                            ref_time = max(candidates) if candidates else _utc_now()
+                            ref_time = max([_utc_now(), *candidates])
                             sessions_to_write = _merge_session_deltas(
                                 disk_sessions,
                                 self._pending_session_deltas,
