@@ -3747,7 +3747,10 @@ class OpenAIHandlerMixin:
                 self.OPENAI_RESPONSES_OUTPUT_TYPES,
                 tokenizer.count_text,
                 protected_call_ids=(
-                    verbatim_excluded_call_ids | byte_exact_call_ids | read_protected_call_ids
+                    headroom_retrieve_call_ids
+                    | verbatim_excluded_call_ids
+                    | byte_exact_call_ids
+                    | read_protected_call_ids
                 ),
             )
             if dd_folded:

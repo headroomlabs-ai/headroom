@@ -575,3 +575,32 @@ def test_fetched_file_is_not_compressed_on_native_responses(
         )
     assert not modified
     assert payload["input"] == items
+
+
+def test_repeated_fetch_survives_responses_cross_turn_dedup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    monkeypatch.setenv("HEADROOM_CCR_FILE_DIR", str(tmp_path / "files"))
+    app = create_app(ProxyConfig(optimize=True, cache_enabled=False))
+    path = str(tmp_path / "files" / f"{'a' * 64}.txt")
+    fetched = "\n".join(f"worker-{i % 5} processed batch {i}" for i in range(100))
+    items = []
+    # The last call is ordinary output, so the pass runs at all.
+    for i, cmd in enumerate([f"curl {path}", f"curl {path}", "build"]):
+        args = json.dumps({"cmd": cmd})
+        items.append({"type": "function_call", "call_id": f"c{i}", "name": "sh", "arguments": args})
+        out = output() if cmd == "build" else fetched
+        items.append({"type": "function_call_output", "call_id": f"c{i}", "output": out})
+    with TestClient(app):
+        proxy = app.state.proxy
+        for transform in proxy.openai_pipeline.transforms:
+            transform._cross_turn_dedup_enabled = True
+        payload, *_ = proxy._compress_openai_responses_live_text_units_with_router(
+            {"model": "gpt-4o", "input": items}, model="gpt-4o", request_id="test"
+        )
+    assert [i.get("output") for i in payload["input"][:4]] == [i.get("output") for i in items[:4]]
