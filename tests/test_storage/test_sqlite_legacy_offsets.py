@@ -261,3 +261,124 @@ def test_reopen_normalizes_rows_written_by_an_older_version(tmp_path):
     rows = storage._get_conn().execute("SELECT timestamp FROM requests").fetchall()
     assert [row[0] for row in rows] == ["2026-01-02T00:00:00.000000Z"] * 2
     storage.close()
+
+
+def save_request(storage, request_id):
+    storage.save(
+        RequestMetrics(
+            request_id=request_id,
+            timestamp=datetime(2026, 1, 1, 23, 30),
+            model="gpt-4o",
+            stream=False,
+            mode="audit",
+            tokens_input_before=1000,
+            tokens_input_after=800,
+            waste_signals={"json_bloat": 50},
+        )
+    )
+
+
+def set_raw_timestamp(storage, request_id, timestamp):
+    storage._get_conn().execute(
+        "UPDATE requests SET timestamp = ? WHERE id = ?", (timestamp, request_id)
+    )
+    storage._get_conn().commit()
+
+
+def test_rows_written_after_open_agree_between_summary_and_details(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "metrics.db"))
+    save_request(storage, "legacy")
+    set_raw_timestamp(storage, "legacy", "2026-01-02T01:00:00+05:00Z")
+    save_request(storage, "canon")
+
+    end = datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc)
+    assert storage.get_summary_stats(None, end)["total_requests"] == 2
+    assert {row["request_id"] for row in generator._get_top_waste_requests(storage, None, end)} == {
+        "legacy",
+        "canon",
+    }
+    storage.close()
+
+
+def test_rows_written_after_open_keep_utc_order_before_limit(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "metrics.db"))
+    save_request(storage, "older-legacy")
+    set_raw_timestamp(storage, "older-legacy", "2026-01-02T05:00:00+05:00Z")
+    save_request(storage, "newer")
+    set_raw_timestamp(storage, "newer", "2026-01-02T00:30:00Z")
+
+    assert [row.request_id for row in storage.query(limit=1)] == ["newer"]
+    rows = storage._get_conn().execute("SELECT id, timestamp FROM requests ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("newer", "2026-01-02T00:30:00.000000Z"),
+        ("older-legacy", "2026-01-02T00:00:00.000000Z"),
+    ]
+    storage.close()
+
+
+def test_row_written_after_open_preserves_microsecond_bounds_and_index(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "metrics.db"))
+    save_request(storage, "before")
+    set_raw_timestamp(storage, "before", "2026-01-02T05:00:00.123100+05:00Z")
+    save_request(storage, "after")
+    set_raw_timestamp(storage, "after", "2026-01-02T00:00:00.123300Z")
+
+    start = datetime(2026, 1, 2, 0, 0, 0, 123200, tzinfo=timezone.utc)
+    assert [row.request_id for row in storage.query(start_time=start)] == ["after"]
+    assert storage.count(start_time=start) == 1
+    assert storage.get_summary_stats(start_time=start)["total_requests"] == 1
+    plan = (
+        storage._get_conn()
+        .execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM requests WHERE timestamp >= ?",
+            ("2026-01-02T00:00:00.123200Z",),
+        )
+        .fetchall()
+    )
+    assert any("SEARCH" in row[3] and "idx_timestamp" in row[3] for row in plan)
+    storage.close()
+
+
+def test_legacy_insert_after_open_is_normalized_before_query(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "metrics.db"))
+    save_request(storage, "existing")
+    conn = storage._get_conn()
+    conn.execute(
+        """INSERT INTO requests
+           (id, timestamp, model, stream, mode, tokens_input_before, tokens_input_after,
+            block_breakdown, waste_signals, transforms_applied)
+           VALUES (?, ?, 'gpt-4o', 0, 'audit', 100, 80, '{}', '{}', '[]')""",
+        ("inserted", "2026-01-02T01:00:00+05:00Z"),
+    )
+    conn.commit()
+
+    assert [row.request_id for row in storage.query(limit=1)] == ["existing"]
+    assert storage.count(start_time=datetime(2026, 1, 1, 22, 0, tzinfo=timezone.utc)) == 1
+    storage.close()
+
+
+def test_lazy_normalization_rolls_back_if_an_update_fails(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "metrics.db"))
+    save_request(storage, "ok")
+    save_request(storage, "blocked")
+    set_raw_timestamp(storage, "ok", "2026-01-02T05:00:00+05:00Z")
+    set_raw_timestamp(storage, "blocked", "2026-01-02T05:00:00+05:00Z")
+    conn = storage._get_conn()
+    conn.execute("""
+        CREATE TRIGGER block_lazy_timestamp_update
+        BEFORE UPDATE OF timestamp ON requests
+        WHEN OLD.id = 'blocked'
+        BEGIN SELECT RAISE(ABORT, 'blocked lazy update'); END
+    """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="blocked lazy update"):
+        storage.count()
+    assert [row[0] for row in conn.execute("SELECT timestamp FROM requests ORDER BY id")] == [
+        "2026-01-02T05:00:00+05:00Z",
+        "2026-01-02T05:00:00+05:00Z",
+    ]
+    conn.execute("DROP TRIGGER block_lazy_timestamp_update")
+    assert storage.count() == 2
+    rows = conn.execute("SELECT timestamp FROM requests ORDER BY id").fetchall()
+    assert [row[0] for row in rows] == ["2026-01-02T00:00:00.000000Z"] * 2
+    storage.close()
