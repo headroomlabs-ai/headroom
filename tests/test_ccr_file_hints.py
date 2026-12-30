@@ -75,3 +75,16 @@ def test_old_and_new_hints_are_still_recognized(space: str) -> None:
 
     assert _is_already_compressed(hint)
     assert _CCR_MARKER_RE.search(hint)
+
+
+def test_hash_marker_is_untouched_without_file_retrieval() -> None:
+    from headroom.providers.anthropic import AnthropicProvider
+    from headroom.transforms.content_router import ContentRouter
+
+    log = "\n".join(f"2026-01-01T00:00:00Z INFO batch {i} processed" for i in range(500))
+    history = [{"role": "tool", "tool_call_id": "c1", "content": log}]
+    tokenizer = AnthropicProvider().get_token_counter("claude-sonnet-4-5")
+
+    text = ContentRouter().apply(history, tokenizer, protect_recent=0).messages[0]["content"]
+
+    assert re.search(r"Retrieve (?:more|original): hash=[a-f0-9]{12,24}\]", text), text[-200:]
