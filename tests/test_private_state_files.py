@@ -684,3 +684,17 @@ def test_ccr_backend_still_private_via_shared_primitive(tmp_path):
     p = tmp_path / "ccr_store.db"
     SQLiteBackend(p)
     assert _mode(p) == 0o600
+
+
+@pytest.mark.parametrize("authority", ["localhost", "LOCALHOST", "LocalHost"])
+def test_uri_authority_localhost_case_insensitive(monkeypatch, authority):
+    monkeypatch.setattr(fileperms, "OWNER_ONLY_SUPPORTED", True)
+    assert fileperms._sqlite_file_path(f"file://{authority}/tmp/state.db", uri=True) == (
+        "/tmp/state.db"
+    )
+
+
+def test_uri_authority_remote_rejected(monkeypatch):
+    monkeypatch.setattr(fileperms, "OWNER_ONLY_SUPPORTED", True)
+    with pytest.raises(PermissionError, match="remote authority"):
+        fileperms._sqlite_file_path("file://example.com/tmp/state.db", uri=True)

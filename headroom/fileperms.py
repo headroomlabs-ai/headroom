@@ -331,7 +331,7 @@ def _sqlite_file_path(path: str | os.PathLike[str], *, uri: bool) -> str | None:
     mode = parse_qs(parts.query).get("mode", [""])[-1]
     if file_path in ("", ":memory:") or mode == "memory":
         return None
-    if parts.netloc not in ("", "localhost"):
+    if parts.netloc.lower() not in ("", "localhost"):
         raise PermissionError(f"refusing SQLite URI with a remote authority: {text}")
     if mode in ("ro", "rw") and not os.path.lexists(file_path):
         return None
