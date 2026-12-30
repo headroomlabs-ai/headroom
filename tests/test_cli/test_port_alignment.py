@@ -7,6 +7,7 @@ probes, so no real ``~/.codex``, ``~/.headroom`` or listening proxy is touched.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -143,8 +144,11 @@ class TestPortDiscovery:
 
     def test_candidates_include_env_manifests_and_wrap_marker(self, tmp_path: Path) -> None:
         (tmp_path / ".claude").mkdir()
-        (tmp_path / ".claude" / ".headroom_wrap_marker.json").write_text(
-            json.dumps({"port": 9300}), encoding="utf-8"
+        wrap_mod._write_wrap_marker(
+            tmp_path / ".claude" / "settings.local.json",
+            port=9300,
+            key="ANTHROPIC_BASE_URL",
+            previous=None,
         )
         ports = pd.candidate_ports(
             8787,
@@ -172,7 +176,12 @@ class TestPortDiscovery:
 
         marker_path = tmp_path / ".claude" / ".headroom_wrap_marker.json"
         marker_path.parent.mkdir()
-        marker_path.write_text(json.dumps({"port": 9300}), encoding="utf-8")
+        wrap_mod._write_wrap_marker(
+            tmp_path / ".claude" / "settings.local.json",
+            port=9300,
+            key="ANTHROPIC_BASE_URL",
+            previous=None,
+        )
         ports = pd.candidate_ports(
             8787,
             environ={"HEADROOM_PORT": "9100"},
@@ -183,6 +192,23 @@ class TestPortDiscovery:
 
         assert ports == [8787, 9100, 9400, 9200, 9300, 9001, 9000]
         assert not dead_marker.exists()
+
+    def test_candidates_ignore_untrusted_and_symlinked_wrap_markers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".claude").mkdir()
+        marker_path = tmp_path / ".claude" / ".headroom_wrap_marker.json"
+        marker_path.write_text(json.dumps({"port": 9300}), encoding="utf-8")
+        ports = pd.candidate_ports(8787, environ={}, manifests=[], cwd=tmp_path)
+        assert 9300 not in ports
+
+        outside = tmp_path / "outside-marker.json"
+        outside.write_text(json.dumps({"port": 9400}), encoding="utf-8")
+        marker_path.unlink()
+        if sys.platform != "win32":
+            marker_path.symlink_to(outside)
+            ports = pd.candidate_ports(8787, environ={}, manifests=[], cwd=tmp_path)
+            assert 9400 not in ports
 
     def test_candidates_are_bounded(self, tmp_path: Path) -> None:
         manifests = [_manifest(str(i), 10000 + i) for i in range(50)]
