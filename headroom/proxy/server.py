@@ -2013,8 +2013,9 @@ class HeadroomProxy(
                 _mem_db_path = str(_mem_dir / "memory.db")
 
             # The local backend's SQLite store may sit in the project, so a
-            # symlinked one is refused with a warning (memory disabled for this
-            # launch) and the proxy still serves model traffic. Remote Qdrant
+            # symlinked or unusable one is refused with a warning (memory
+            # disabled for this launch, never opened unguarded) and the proxy
+            # still serves model traffic. Remote Qdrant
             # stores are never gated on a local filesystem path.
             _refused_local_memory = False
             if config.memory_backend == "local":
@@ -2024,7 +2025,7 @@ class HeadroomProxy(
                     _mem_db_path = str(
                         guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
                     )
-                except PermissionError as exc:
+                except OSError as exc:
                     logger.warning(
                         "Memory: refusing local memory store %s (%s); continuing "
                         "without memory for this launch",

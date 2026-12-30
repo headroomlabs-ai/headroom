@@ -156,10 +156,25 @@ def test_mcp_main_refuses_symlinked_headroom(
     monkeypatch.setattr(mcp_server_mod.sys, "argv", ["memory-mcp"])
     monkeypatch.setattr(mcp_server_mod.asyncio, "run", lambda payload: None)
 
-    with pytest.raises(OSError, match="symlink"):
+    with pytest.raises(SystemExit, match="symlink"):
         mcp_server_mod.main()
 
     assert list(outside.iterdir()) == []
+
+
+def test_mcp_main_reports_a_store_parent_that_is_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocker = tmp_path / ".headroom"
+    blocker.write_text("keep\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mcp_server_mod.logging, "basicConfig", lambda **kwargs: None)
+    monkeypatch.setattr(mcp_server_mod.sys, "argv", ["memory-mcp"])
+
+    with pytest.raises(SystemExit, match="cannot use memory store"):
+        mcp_server_mod.main()
+
+    assert blocker.read_text(encoding="utf-8") == "keep\n"
 
 
 def test_guard_refuses_symlinked_ancestor_above_nested_headroom(tmp_path: Path) -> None:
@@ -221,6 +236,38 @@ def test_proxy_local_memory_symlink_disables_memory_not_startup(
         data = client.get("/readyz").json()
     assert data["checks"]["memory"]["enabled"] is False
     assert list(outside.iterdir()) == []
+
+
+def test_proxy_starts_without_memory_when_explicit_db_parent_is_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.models import ProxyConfig
+    from headroom.proxy.server import create_app
+
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+    blocker = tmp_path / ".headroom"
+    blocker.write_text("keep\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        memory_enabled=True,
+        memory_backend="local",
+        memory_db_path=str(blocker / "memory.db"),
+    )
+    app = create_app(config)
+
+    assert app.state.proxy.memory_handler is None
+    with TestClient(app) as client:
+        assert client.get("/livez").status_code == 200
+        data = client.get("/readyz").json()
+    assert data["checks"]["memory"]["enabled"] is False
+    assert blocker.read_text(encoding="utf-8") == "keep\n"
 
 
 def test_proxy_qdrant_memory_unaffected_by_symlinked_headroom(

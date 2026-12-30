@@ -2109,3 +2109,40 @@ def test_init_codex_refused_hooks_leaves_existing_routing_untouched(
 
     assert config.read_text(encoding="utf-8") == original
     assert outside.read_text(encoding="utf-8") == before_outside
+
+
+@pytest.mark.parametrize("target,config_dir", [("claude", ".claude"), ("codex", ".codex")])
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_init_local_unusable_config_dir_is_a_clear_error_before_any_change(
+    monkeypatch, tmp_path: Path, target: str, config_dir: str, kind: str
+) -> None:
+    init_cli, _ = _load_init_module(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if kind == "file":
+        (repo / config_dir).write_text("keep\n", encoding="utf-8")
+    else:
+        _symlink_or_skip(outside, repo / config_dir, target_is_directory=True)
+    monkeypatch.chdir(repo)
+    changed: list[str] = []
+    monkeypatch.setattr(
+        init_cli, "_ensure_runtime_manifest", lambda **kwargs: changed.append("manifest")
+    )
+
+    with pytest.raises(click.ClickException, match=config_dir):
+        init_cli._run_init_targets(
+            targets=[target],
+            global_scope=False,
+            port=8787,
+            backend="anthropic",
+            anyllm_provider=None,
+            region=None,
+            memory=False,
+        )
+
+    assert changed == []
+    assert list(outside.iterdir()) == []
+    if kind == "file":
+        assert (repo / config_dir).read_text(encoding="utf-8") == "keep\n"

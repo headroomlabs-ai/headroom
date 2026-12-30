@@ -466,7 +466,13 @@ def main() -> None:
         format="%(name)s: %(message)s",
     )
 
-    guarded_db = str(guard_memory_db_path(args.db, create_parent=True))
+    try:
+        guarded_db = str(guard_memory_db_path(args.db, create_parent=True))
+    except OSError as exc:
+        sys.exit(
+            f"headroom memory MCP: cannot use memory store {args.db}: {exc}. "
+            "Fix that path or pass another one with --db."
+        )
     startup = _memory_mcp_startup_context(
         configured_db=args.db,
         cwd=Path.cwd(),

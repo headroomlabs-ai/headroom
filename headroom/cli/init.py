@@ -1503,6 +1503,20 @@ def _refuse_symlinked_claude_project_state(settings_path: Path) -> None:
         )
 
 
+def _preflight_project_configs(targets: list[str]) -> None:
+    """Stop with a clear error when a local config path is a symlink or is blocked by a file."""
+    paths = {
+        "claude": [_claude_scope_path(False)],
+        "codex": [_codex_scope_path(False), _codex_hooks_path(False)],
+    }
+    for target in targets:
+        for path in paths.get(target, []):
+            try:
+                _check_project_write(path, project_root=Path.cwd())
+            except OSError as exc:
+                raise click.ClickException(f"cannot write {path}: {exc}") from exc
+
+
 def _run_init_targets(
     *,
     targets: list[str],
@@ -1525,6 +1539,8 @@ def _run_init_targets(
     if "claude" in targets and not global_scope:
         # Before the manifest changes, so a refusal leaves nothing half set up.
         _refuse_symlinked_claude_project_state(_claude_scope_path(global_scope))
+    if not global_scope:
+        _preflight_project_configs(targets)
     runtime_targets = [target for target in targets if target != "openclaw"]
     previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
     # Resolve what hook-only Claude init may remove before anything changes:

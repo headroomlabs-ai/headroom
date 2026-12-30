@@ -299,3 +299,21 @@ def test_wrap_memory_mcp_config_allows_symlinked_custom_codex_home(
     content = real.read_text(encoding="utf-8")
     assert "[mcp_servers.headroom_memory]" in content
     assert "headroom.memory.mcp_server" in content
+
+
+def test_wrap_base_url_skips_project_settings_when_claude_dir_is_a_file(
+    tmp_path: Path, capsys
+) -> None:
+    settings = _settings(tmp_path)
+    settings.parent.parent.mkdir(parents=True)
+    settings.parent.write_text("keep\n", encoding="utf-8")
+    committed: list[bool | None] = [None]
+
+    previous = wrap_cli._write_claude_wrap_base_url(
+        "http://127.0.0.1:8787", settings_path=settings, port=8787, _committed=committed
+    )
+
+    assert previous is None
+    assert committed == [False]
+    assert "Warning" in capsys.readouterr().err
+    assert settings.parent.read_text(encoding="utf-8") == "keep\n"

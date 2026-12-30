@@ -3237,7 +3237,15 @@ def _write_claude_wrap_base_url(
     if not _guard_wrap_state(path):
         return None
     key = _claude_wrap_base_url_env_key(foundry_mode=foundry_mode, vertex_mode=vertex_mode)
-    _make_wrap_state_dir(path)
+    try:
+        _make_wrap_state_dir(path)
+    except OSError as exc:
+        click.echo(
+            f"  Warning: cannot use {path.parent} ({exc}); "
+            "skipping project-local Claude settings (using session-only routing).",
+            err=True,
+        )
+        return None
     with _wrap_settings_lock(path):
         if _wrap_state_unsafe_path(path) is not None:
             return None
