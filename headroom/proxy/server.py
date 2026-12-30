@@ -3122,6 +3122,15 @@ class HeadroomProxy(
         if self._undo_exit_signal_save is not None:
             self._undo_exit_signal_save()
             self._undo_exit_signal_save = None
+        gateway_tasks = getattr(self, "_gateway_tasks", [])
+        for task in gateway_tasks:
+            task.cancel()
+        await asyncio.gather(*gateway_tasks, return_exceptions=True)
+        self._gateway_tasks = []
+
+        from headroom.proxy.gateway_turn import drain_bookings
+
+        await drain_bookings(SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
         await self._upstream_retirer.shutdown()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
             await close_upstream_client(self.http_client_h1, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
@@ -3132,12 +3141,6 @@ class HeadroomProxy(
 
         if self.memory_handler and hasattr(self.memory_handler, "close"):
             await self.memory_handler.close()
-
-        gateway_tasks = getattr(self, "_gateway_tasks", [])
-        for task in gateway_tasks:
-            task.cancel()
-        await asyncio.gather(*gateway_tasks, return_exceptions=True)
-        self._gateway_tasks = []
 
         if self.shared_compress_sessions is not None:
             with contextlib.suppress(Exception):

@@ -758,6 +758,8 @@ class PendingTurn:
     # parked coroutine; the handler answers 409 instead. Stays set until every
     # booking is written, also when the handler is cancelled meanwhile.
     in_flight: bool = False
+    # Dropped from the registry while in flight (see :func:`on_turn_expired`).
+    evicted: bool = False
     # The bookings were handed to :func:`book_turn`: a retry adds no usage.
     booked: bool = False
     # config.mode="ccr" with markers inserted and re-drive allowed: the
@@ -1168,6 +1170,22 @@ async def _shielded(coro: Any) -> Any:
     return await asyncio.shield(task)
 
 
+async def drain_bookings(timeout: float) -> None:
+    """At shutdown, before the shared store closes: let the bookings still
+    running on this loop finish. One still waiting after ``timeout`` seconds is
+    cancelled, so a late relay that wrote nothing hands its claim back."""
+    loop = asyncio.get_running_loop()
+    tasks = {t for t in _BACKGROUND_TASKS if t.get_loop() is loop}
+    if not tasks:
+        return
+    _, unfinished = await asyncio.wait(tasks, timeout=timeout)
+    if unfinished:
+        logger.warning("gateway turns: %d booking(s) cut short by shutdown", len(unfinished))
+        for task in unfinished:
+            task.cancel()
+        await asyncio.gather(*unfinished, return_exceptions=True)
+
+
 async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: float) -> None:
     """Expire pending turns on a timer, so a turn whose relay never comes is
     booked even when no later request runs the lazy sweep."""
@@ -1433,7 +1451,12 @@ async def book_claimed_late_relay(
             if pending is not None:
                 # The relay can arrive in the same sweep that expired the turn,
                 # before the expiry's booking has run: settle after it.
-                await asyncio.wait({pending})
+                try:
+                    await asyncio.wait({pending})
+                except asyncio.CancelledError:  # shutdown: nothing written yet
+                    if shared is not None:
+                        shared.release_dug_up(turn_id)
+                    raise
             return await book_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
@@ -1458,6 +1481,11 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     does run on the loop. Recording is the safe direction to fail: a dropped
     draft is a missing row, a misrecorded one is a wrong dashboard.
     """
+    if turn.in_flight:
+        # Evicted for room while a relay drives it: that handler books what
+        # the relay reported, or expires the turn itself if it stops first.
+        turn.evicted = True
+        return
     registry = getattr(proxy, "gateway_turns", None)
     orphans: list[RequestOutcome] | None = getattr(registry, "orphaned_outcomes", None)
 
@@ -1492,9 +1520,7 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
         try:
             bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
             draft = bookings[0]
-            if not recovered and not turn.in_flight:
-                # (An evicted turn whose relay is in flight already holds what
-                # that relay reported: a retry of it has nothing to correct.)
+            if not recovered:
                 bury_turn(proxy, turn, draft)
         except Exception:
             unclaim_turn(proxy, turn)  # nothing booked: a relay elsewhere may
@@ -3146,3 +3172,5 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                     # usage; a retained copy asks Redis again before it books.
                     turn.shared = True
                     unclaim_turn(proxy, turn)
+            if turn.evicted:  # no registry will expire it
+                on_turn_expired(proxy, turn)

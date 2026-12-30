@@ -8,6 +8,7 @@ fails today for the reason it names and passes once the gap is closed.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import threading
@@ -2327,28 +2328,88 @@ def test_an_interrupted_final_round_is_booked_on_expiry(make_headroom_client, mo
     assert proxy.metrics.tokens_output_total == output_before + 12
 
 
-def test_a_turn_evicted_under_its_relay_leaves_nothing_to_correct(
-    make_headroom_client, monkeypatch
+@pytest.mark.parametrize("stops", [False, True], ids=["finishes", "stops-then-retry"])
+@pytest.mark.parametrize("status", [200, 429])
+def test_a_turn_evicted_under_its_relay_books_what_the_relay_reported(
+    make_headroom_client, monkeypatch, status, stops
 ):
-    """The registry evicts a turn while its relay is being handled, booking the
-    usage that relay carried; the handler then fails and the gateway retries.
-    The retry must not add the usage as a late correction."""
+    """A one-entry registry evicts a turn while its relay is being handled.
+    The ledger ends with the provider's bill, nothing for a failed call,
+    whether the handler finishes or stops and the gateway retries."""
     from headroom.proxy import gateway_turn
 
     client = make_headroom_client(cost_tracking_enabled=True)
     proxy = client.app.state.proxy
+    proxy.gateway_turns.max_entries = 1
     turn_id = compress(client, _chat(big_tool_history(), "conv-evicted")).json()["turn_id"]
+    turn = proxy.gateway_turns.get(turn_id)
+    other = dataclasses.replace(turn, turn_id="other", outcome_draft=None)
+    usage = {"prompt_tokens": 900, "completion_tokens": 7} if status == 200 else None
+    body = {"turn_id": turn_id, "status": status, "usage": usage}
     output_before = proxy.metrics.tokens_output_total
+    apply_usage = gateway_turn.apply_session_usage
 
-    async def evicted(proxy_: Any, turn: Any, usage: Any) -> Any:
-        proxy_.gateway_turns.pop(turn.turn_id)
-        gateway_turn.on_turn_expired(proxy_, turn)
-        raise RuntimeError("client went away")
+    async def evicted(*args: Any) -> Any:
+        proxy.gateway_turns.register(other)
+        if stops:
+            raise RuntimeError("client went away")
+        return await apply_usage(*args)
 
     with monkeypatch.context() as patch:
         patch.setattr(gateway_turn, "apply_session_usage", evicted)
-        with pytest.raises(RuntimeError, match="client went away"):
-            _relay(client, turn_id)
-    client.portal.call(_until, lambda: proxy.metrics.tokens_output_total == output_before + 7)
-    assert _relay(client, turn_id).status_code == 404
-    assert proxy.metrics.tokens_output_total == output_before + 7
+        if stops:
+            with pytest.raises(RuntimeError, match="client went away"):
+                client.post("/v1/compress/response", json=body)
+        else:
+            assert client.post("/v1/compress/response", json=body).status_code == 200
+    assert proxy.gateway_turns.get(turn_id) is None
+    client.portal.call(_until, lambda: not gateway_turn._BACKGROUND_TASKS)
+    # A stopped failed call left an estimate, which its retry clears.
+    retried = client.post("/v1/compress/response", json=body)
+    assert retried.status_code == (200 if stops and status == 429 else 404), retried.text
+    ledger = proxy.cost_tracker.period_cost_breakdown()
+    bill = proxy.cost_tracker.estimate_cost(model="gpt-4o", input_tokens=900, output_tokens=7)
+    assert ledger["estimated_usd"] == 0
+    assert ledger["measured_usd"] == pytest.approx(bill if status == 200 else 0)
+    assert proxy.metrics.tokens_output_total == output_before + (7 if status == 200 else 0)
+
+
+@pytest.mark.parametrize("expiry_ends", [True, False], ids=["drained", "cut-short"])
+def test_shutdown_neither_drops_nor_settles_an_unwritten_correction(
+    replicas, outcome_spy, monkeypatch, expiry_ends
+):
+    """B shuts down while a disconnected late relay still waits for the
+    expiry's booking. The correction is written before the store closes, or,
+    past the drain's timeout, handed back for a retry on C."""
+    import asyncio
+
+    from headroom.proxy import gateway_turn
+
+    _, b, c = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-shutdown")
+    proxy = b.app.state.proxy
+    usage = gateway_turn.normalize_usage({"prompt_tokens": 900, "completion_tokens": 7})
+
+    async def disconnect_then_shut_down() -> None:
+        tombstone, consumed = proxy.gateway_shared_turns.dig_up(turn_id, None)
+        assert consumed
+        loop = asyncio.get_running_loop()
+        expiry = loop.create_future()
+        proxy.gateway_turns.expiry_bookings[turn_id] = expiry
+        handler = asyncio.ensure_future(
+            gateway_turn.book_claimed_late_relay(
+                proxy, turn_id, tombstone, usage, status=200, latency_ms=None
+            )
+        )
+        await asyncio.sleep(0.01)
+        handler.cancel()
+        if expiry_ends:
+            loop.call_later(0.05, expiry.set_result, None)
+        await gateway_turn.drain_bookings(5 if expiry_ends else 0.05)
+        del proxy.gateway_turns.expiry_bookings[turn_id]
+
+    b.portal.call(disconnect_then_shut_down)
+    assert _late_bookings(spies) == ([7] if expiry_ends else [])
+    assert _relay(c, turn_id).status_code == (404 if expiry_ends else 200)
+    assert _late_bookings(spies) == [7]
