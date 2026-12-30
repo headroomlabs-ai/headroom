@@ -1,0 +1,44 @@
+# apt, conda, go and JVM download chatter.
+domain: system_packages
+scope:
+  - '^(Reading package lists|Get:\d+ https?://|Hit:\d+ https?://)'
+  - '^(Collecting package metadata|Solving environment)'
+  - '^go: downloading '
+  - '^(\[INFO\] )?Download(ing|ed) from \S+: https?://'
+rules:
+  - id: apt.progress
+    drop: '^(Get:\d+ https?://|Hit:\d+ https?://|Ign:\d+ https?://|Reading package lists\.\.\.|Building dependency tree\.\.\.|Reading state information\.\.\.|Selecting previously unselected package |\(Reading database \.\.\. |Preparing to unpack |Unpacking |Setting up |Processing triggers for )'
+    examples:
+      - in: |
+          Get:1 http://deb.debian.org/debian bookworm InRelease [151 kB]
+          Reading package lists... Done
+          Setting up curl (7.88.1-10) ...
+          E: Unable to locate package foo
+        out: |
+          E: Unable to locate package foo
+  - id: conda.progress
+    drop: '^(Collecting package metadata \(|Solving environment: |Preparing transaction: |Verifying transaction: |Executing transaction: |Downloading and Extracting Packages)'
+    examples:
+      - in: |
+          Collecting package metadata (current_repodata.json): done
+          Solving environment: done
+          # All requested packages already installed.
+        out: |
+          # All requested packages already installed.
+  - id: go.downloading
+    drop: '^go: (downloading|finding|extracting) \S+ v\S+\s*$'
+    examples:
+      - in: |
+          go: downloading github.com/stretchr/testify v1.9.0
+          ok  	example.com/app	0.012s
+        out: |
+          ok  	example.com/app	0.012s
+  - id: maven.downloads
+    drop: '^(\[INFO\] )?(Download(ing|ed) from \S+: https?://|Progress \(\d+\): )'
+    examples:
+      - in: |
+          [INFO] Downloading from central: https://repo.maven.apache.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom
+          [INFO] Downloaded from central: https://repo.maven.apache.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom (25 kB at 1.2 MB/s)
+          [INFO] BUILD SUCCESS
+        out: |
+          [INFO] BUILD SUCCESS

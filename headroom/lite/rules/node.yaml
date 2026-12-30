@@ -1,0 +1,46 @@
+# npm / yarn / pnpm install chatter. Errors and audit findings are kept.
+domain: node
+scope:
+  - '^npm (WARN|warn|notice|NOTICE) '
+  - '^added \d+ packages?'
+  - '^(Progress: resolved \d+|Packages: \+\d+)'
+rules:
+  - id: npm.deprecated-dependency
+    drop: '^npm (WARN|warn) deprecated '
+    note: '[{n} npm deprecation warnings]'
+    examples:
+      - in: |
+          npm WARN deprecated inflight@1.0.6: This module is not supported
+          npm WARN deprecated glob@7.2.3: Glob versions prior to v9 are no longer supported
+          added 312 packages in 9s
+        out: |
+          [2 npm deprecation warnings]
+          added 312 packages in 9s
+  - id: npm.notice
+    # Only the upgrade nag: `npm pack`/`npm publish` print the tarball inventory as notices too.
+    drop: '^npm (notice|NOTICE) (New (major|minor|patch) version of npm available!|Changelog: |To update run: |Run `?npm install -g npm@\S+`? to update!)'
+    examples:
+      - in: |
+          added 1 package in 1s
+          npm notice New major version of npm available! 10.8.2 -> 11.0.0
+          npm notice Run npm install -g npm@11.0.0 to update!
+        out: |
+          added 1 package in 1s
+  - id: npm.funding
+    drop: '^(\d+ packages? (is|are) looking for funding|  run `npm fund` for details)\s*$'
+    examples:
+      - in: |
+          added 312 packages in 9s
+          58 packages are looking for funding
+            run `npm fund` for details
+        out: |
+          added 312 packages in 9s
+  - id: pnpm.progress
+    drop: '^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+'
+    examples:
+      - in: |
+          Progress: resolved 120, reused 100, downloaded 20, added 0
+          Progress: resolved 300, reused 280, downloaded 20, added 300, done
+          dependencies:
+        out: |
+          dependencies:

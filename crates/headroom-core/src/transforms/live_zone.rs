@@ -778,6 +778,7 @@ fn kompress_or_noop(
             return DispatchResult::Compressed {
                 strategy: STRATEGY_KOMPRESS,
                 compressed: result.compressed,
+                advertised_key: None,
             };
         }
     }
@@ -1298,6 +1299,7 @@ fn compress_one_block(
         content_type,
         terminal_cleanup,
         request_started,
+        ccr_store.is_some(),
     ) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
@@ -1310,6 +1312,7 @@ fn compress_one_block(
         DispatchResult::Compressed {
             strategy,
             compressed,
+            advertised_key,
         } => {
             let original_bytes = content_text.len();
             // PR-B7: when a CCR store is wired, persist the original
@@ -1361,6 +1364,12 @@ fn compress_one_block(
                 // storage capacity).
                 if let (Some(store), Some(hash)) = (ccr_store, ccr_hash_emitted.as_deref()) {
                     store.put(hash, content_text);
+                    // The compressor's own retrieval instruction (e.g. the
+                    // diff `Retrieve full diff: hash=` MD5 key) must resolve
+                    // through the same store.
+                    if let Some(key) = advertised_key.as_deref() {
+                        store.put(key, content_text);
+                    }
                 }
                 let replacement_bytes = serde_json::to_vec(&compressed_for_replacement)
                     .expect("string is always JSON-encodable");
@@ -1769,6 +1778,10 @@ enum DispatchResult {
     Compressed {
         strategy: &'static str,
         compressed: String,
+        /// Retrieval key the compressor itself advertised in `compressed`
+        /// (e.g. the diff `Retrieve full diff: hash=` MD5 key). Persisted
+        /// alongside the `<<ccr:HASH>>` key when a CCR store is wired.
+        advertised_key: Option<String>,
     },
     /// A compressor ran and failed loudly. The error string is
     /// surfaced via the manifest; the proxy logs it.
@@ -1800,6 +1813,7 @@ fn dispatch_compressor(
     content_type: ContentType,
     terminal_cleanup: bool,
     request_started: Instant,
+    ccr_store_wired: bool,
 ) -> DispatchResult {
     if text.is_empty() {
         return DispatchResult::NoOp {
@@ -1827,7 +1841,7 @@ fn dispatch_compressor(
     // fallback when that arm declines.
     let (cleaned, best) = marker_free_pass(text, content_type, terminal_cleanup);
     let Some((folded, strategy)) = best else {
-        return dispatch_lossy_or_table(text, content_type, request_started);
+        return dispatch_lossy_or_table(text, content_type, request_started, ccr_store_wired);
     };
     // Grep keeps its lossy SearchCompressor routing for now: lossless is
     // only its fallback when that compressor declines. Setting this to
@@ -1838,12 +1852,13 @@ fn dispatch_compressor(
     let lossless = |folded| DispatchResult::Compressed {
         strategy,
         compressed: folded,
+        advertised_key: None,
     };
     if sufficient {
         return lossless(folded);
     }
     let base = cleaned.as_deref().unwrap_or(text);
-    match dispatch_lossy(base, content_type, request_started) {
+    match dispatch_lossy(base, content_type, request_started, ccr_store_wired) {
         DispatchResult::NoOp { .. } => lossless(folded),
         // A lossy rewrite no smaller than the lossless one buys nothing
         // for its retrieval marker. Grep's compressor keeps first choice
@@ -1922,8 +1937,9 @@ fn dispatch_lossy_or_table(
     text: &str,
     content_type: ContentType,
     request_started: Instant,
+    ccr_store_wired: bool,
 ) -> DispatchResult {
-    let result = dispatch_lossy(text, content_type, request_started);
+    let result = dispatch_lossy(text, content_type, request_started, ccr_store_wired);
     if content_type != ContentType::JsonArray || !lossless_compaction_enabled() || byte_exact_mode()
     {
         return result;
@@ -1933,6 +1949,7 @@ fn dispatch_lossy_or_table(
         DispatchResult::Compressed {
             strategy: "json_minifier",
             compressed,
+            ..
         } => compressed.len(),
         _ => return result,
     };
@@ -1940,6 +1957,7 @@ fn dispatch_lossy_or_table(
         Some(table) if table.len() < lossy_len => DispatchResult::Compressed {
             strategy: STRATEGY_CSV_SCHEMA,
             compressed: table,
+            advertised_key: None,
         },
         _ => result,
     }
@@ -1950,6 +1968,7 @@ fn dispatch_lossy(
     text: &str,
     content_type: ContentType,
     request_started: Instant,
+    ccr_store_wired: bool,
 ) -> DispatchResult {
     match content_type {
         ContentType::JsonArray => {
@@ -1963,6 +1982,7 @@ fn dispatch_lossy(
                     return DispatchResult::Compressed {
                         strategy: "json_minifier",
                         compressed: minified,
+                        advertised_key: None,
                     };
                 }
                 return DispatchResult::NoOp {
@@ -1972,6 +1992,7 @@ fn dispatch_lossy(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SMART_CRUSHER,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::BuildOutput => {
@@ -1984,6 +2005,7 @@ fn dispatch_lossy(
             DispatchResult::Compressed {
                 strategy: STRATEGY_LOG_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::SearchResults => {
@@ -1996,11 +2018,16 @@ fn dispatch_lossy(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SEARCH_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::GitDiff => {
             let result = diff_compressor().compress(text, EMPTY_QUERY);
-            if result.compressed == text {
+            // Dropped changes (collapsed lockfile, capped files or hunks)
+            // are recoverable only through the `Retrieve full diff: hash=…`
+            // key. With no store nothing persists that key, so keep the
+            // original instead of shipping an unrecoverable diff.
+            if result.compressed == text || (!ccr_store_wired && result.changes_dropped) {
                 return DispatchResult::NoOp {
                     content_type: content_type.as_str(),
                 };
@@ -2008,6 +2035,7 @@ fn dispatch_lossy(
             DispatchResult::Compressed {
                 strategy: STRATEGY_DIFF_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: result.cache_key,
             }
         }
         // Routes to the tree-sitter-backed CodeAwareCompressor (PR-B4).
@@ -2033,6 +2061,7 @@ fn dispatch_lossy(
             DispatchResult::Compressed {
                 strategy: STRATEGY_CODE_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         // Cache-only EXTRACTIVE prose compressor (PR-B4): Kompress drops

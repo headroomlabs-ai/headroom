@@ -309,6 +309,7 @@ def test_anthropic_ccr_continuation_uses_buffered_timeout() -> None:
             tools,
             api_call_fn,
             provider,
+            history=None,
         ):
             return await api_call_fn(
                 optimized_messages
