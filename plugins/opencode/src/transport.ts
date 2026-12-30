@@ -19,7 +19,7 @@ export const MODEL_CONTEXT_HEADER = "x-headroom-model-context";
 // A header value must be a ByteString (code points up to U+00FF): Headers.set throws a
 // TypeError for any other character, so a Thai, Chinese or Cyrillic project name broke
 // every routed request. Percent-encode it as headroom/cli/wrap.py does; the proxy
-// decodes it in sanitize_project_name before storing it.
+// decodes it once, in classify_project.
 export function projectHeaderValue(project: string): string {
   return encodeURIComponent(project);
 }

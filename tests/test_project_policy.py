@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import unquote, urlsplit
+
 from headroom.proxy.project_policy import (
     classify_project,
     split_project_path,
@@ -18,15 +20,17 @@ def test_classify_project_reads_project_header() -> None:
 
 def test_split_project_path_extracts_sanitized_project_and_path() -> None:
     assert split_project_path("/p/frontend/v1/messages") == ("frontend", "/v1/messages")
-    assert split_project_path("/p/my%20repo/v1") == ("my repo", "/v1")
+    assert split_project_path("/p/my repo/v1") == ("my repo", "/v1")
+    # The ASGI server already decoded the path: a literal %20 stays literal.
+    assert split_project_path("/p/my%20repo/v1") == ("my%20repo", "/v1")
     assert split_project_path("/p/frontend") == ("frontend", "/")
     assert split_project_path("/v1/messages") == (None, "/v1/messages")
-    assert split_project_path("/p/%20%20/v1") == (None, "/p/%20%20/v1")
+    assert split_project_path("/p/  /v1") == (None, "/p/  /v1")
 
 
 def test_with_project_prefix_round_trips_with_split_project_path() -> None:
     url = with_project_prefix("http://127.0.0.1:8787/v1", "my repo")
 
     assert url == "http://127.0.0.1:8787/p/my%20repo/v1"
-    assert split_project_path("/p/my%20repo/v1") == ("my repo", "/v1")
+    assert split_project_path(unquote(urlsplit(url).path)) == ("my repo", "/v1")
     assert with_project_prefix("http://127.0.0.1:8787/v1", " ") == ("http://127.0.0.1:8787/v1")
