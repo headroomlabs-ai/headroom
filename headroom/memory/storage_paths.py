@@ -39,7 +39,7 @@ def guard_memory_db_path(
     *create_parent*, the parent directory is created through directory
     descriptors that refuse symlinks. User-global stores and custom paths
     outside the project are returned unchanged so their existing behavior is
-    preserved.
+    preserved; with *create_parent* their directory is created normally.
     """
     raw = Path(db_path)
     base = Path(os.path.abspath(cwd or Path.cwd()))
@@ -66,6 +66,8 @@ def guard_memory_db_path(
             # where alias points outside the repository).
             fsutil.check_write_path(root)
     if root is None:
+        if create_parent:
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
         return raw
     candidates = (raw_path, graph_db_path(raw_path))
     for candidate in candidates:

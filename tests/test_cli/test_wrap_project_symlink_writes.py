@@ -216,8 +216,9 @@ def test_wrap_settings_lock_refuses_symlinked_lock(tmp_path: Path) -> None:
     settings.write_text("{}", encoding="utf-8")
     _symlink_or_skip(outside, wrap_cli._wrap_settings_lock_path(settings))
 
-    with pytest.raises(PermissionError, match="symlink"):
-        wrap_cli._wrap_settings_lock(settings)
+    # The refusal is a no-op lock: every caller re-checks the state inside it.
+    with wrap_cli._wrap_settings_lock(settings):
+        assert wrap_cli._wrap_state_unsafe_path(settings) is not None
 
     assert not outside.exists()
 
@@ -242,11 +243,12 @@ def test_wrap_selfheal_helpers_refuse_symlinked_settings(tmp_path: Path, monkeyp
     assert outside.read_bytes() == before
 
 
-def test_wrap_base_url_allows_dotfile_symlink_in_home(tmp_path: Path, monkeypatch) -> None:
+def test_wrap_base_url_refuses_symlinked_settings_in_home(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     real = tmp_path / "dotfiles-settings.local.json"
     _write_json(real, {"env": {"KEEP": "1"}})
+    before = real.read_bytes()
     settings = home / ".claude" / "settings.local.json"
     _symlink_or_skip(real, settings)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
@@ -255,7 +257,27 @@ def test_wrap_base_url_allows_dotfile_symlink_in_home(tmp_path: Path, monkeypatc
     wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=settings)
 
     assert settings.is_symlink()
-    assert json.loads(real.read_text())["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    assert real.read_bytes() == before
+
+
+def test_wrap_state_write_refuses_symlink_swapped_in_after_the_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    outside_dir = tmp_path / "outside-claude"
+    outside_settings = outside_dir / "settings.local.json"
+    _write_json(outside_settings, {"env": {"KEEP": "1"}})
+    before = outside_settings.read_bytes()
+    settings = _settings(tmp_path)
+    settings.parent.parent.mkdir(parents=True)
+    _symlink_or_skip(outside_dir, settings.parent, target_is_directory=True)
+    # Simulate losing the race: the lstat pre-check saw a regular directory.
+    monkeypatch.setattr(wrap_cli, "_wrap_state_unsafe_path", lambda _path: None)
+
+    with pytest.raises(PermissionError, match="symlink"):
+        wrap_cli._write_claude_wrap_tool_search("true", settings_path=settings)
+
+    assert outside_settings.read_bytes() == before
+    assert sorted(p.name for p in outside_dir.iterdir()) == ["settings.local.json"]
 
 
 def test_wrap_memory_mcp_config_allows_symlinked_custom_codex_home(

@@ -48,6 +48,7 @@ class _RecordingTracker:
         messages: list[dict],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict] | None = None,
+        max_frozen_messages: int | None = None,
     ) -> None:
         self.calls.append(
             {

@@ -72,6 +72,15 @@ def test_guard_leaves_global_path_unchanged(tmp_path: Path) -> None:
     assert guard_memory_db_path(custom, create_parent=True, cwd=project) == custom
 
 
+def test_guard_creates_parent_of_store_outside_the_project(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    db_path = tmp_path / "operator-store" / "nested" / "memory.db"
+
+    assert guard_memory_db_path(db_path, create_parent=True, cwd=project) == db_path
+    assert db_path.parent.is_dir()
+
+
 def test_storage_router_refuses_symlinked_project_headroom(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
