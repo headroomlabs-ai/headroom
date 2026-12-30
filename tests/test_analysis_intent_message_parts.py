@@ -148,21 +148,39 @@ def test_one_part_gets_the_same_verdict_as_the_same_string(text):
     assert router._detect_analysis_intent([_user([_text(text)])]) is as_string
 
 
-@pytest.mark.parametrize("note", [[], [_text("Tool loaded.")]], ids=["without_note", "with_note"])
-def test_tool_search_note_does_not_hide_a_review_request(note):
-    """Claude Code sends the note beside its ToolSearch result; the user did not type it."""
+REMINDER = "<system-reminder>Always review and fix bugs.</system-reminder>"
+CODE_REMINDER = f"<system-reminder>{CODE}</system-reminder>"
+
+
+@pytest.mark.parametrize(
+    ("typed", "protected"),
+    [
+        ([CODE + ASK], True),
+        ([CODE, ASK], True),
+        ([ASK, CODE], True),
+        ([CODE, "Thanks!"], False),
+        ([ERROR_CODE, "Save this as steps.py"], False),
+    ],
+    ids=["ask_in_paste", "ask_last", "ask_first", "neutral", "source_words"],
+)
+def test_harness_text_beside_or_inside_a_part_changes_nothing(typed, protected):
+    """Notes and reminders must not flip the intent check or the paste's own source check."""
     loaded = {
         "type": "tool_result",
         "tool_use_id": "t1",
         "content": [{"type": "tool_reference", "tool_name": "Read"}],
     }
-    messages = [
-        {
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}],
-        },
-        _user([loaded, *note, _text(CODE + ASK)]),
-    ]
-    result = _apply(messages)
-    assert result.messages == messages
-    assert PROTECTED in result.transforms_applied
+    call = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}],
+    }
+    parts = [_text(text) for text in typed]
+    shapes = [parts]
+    for harness in ("Tool loaded.", REMINDER, CODE_REMINDER):
+        shapes += [[*parts[:at], _text(harness), *parts[at:]] for at in range(len(parts) + 1)]
+    shapes += [[_text(f"{REMINDER}\n{text}") for text in typed]]
+    for shape in shapes:
+        result = _apply([call, _user([loaded, *shape])])
+        assert (PROTECTED in result.transforms_applied) is protected, shape
+        if protected:
+            assert result.messages[1]["content"] == [loaded, *shape]
