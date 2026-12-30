@@ -73,7 +73,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 #: Mode for every runtime file Headroom creates that may hold request content.
 OWNER_ONLY_MODE = 0o600
@@ -308,16 +308,22 @@ def _canonicalize_sqlite_uri(path: str | os.PathLike[str], *, uri: bool) -> str:
     """Canonicalize a recognized ``localhost`` SQLite URI authority to lowercase.
 
     SQLite rejects mixed-case ``localhost`` authorities with
-    ``invalid uri authority``; rewriting only the netloc preserves the
-    percent-encoded path, query, and fragment for both permission preparation
-    and ``sqlite3.connect()``.
+    ``invalid uri authority``. Replaces only the literal authority slice after
+    ``file://`` so the suffix (including percent-escapes, query, fragment, and
+    characters such as literal tabs that ``urlsplit`` strips) is kept verbatim.
     """
     text = os.fspath(path)
-    if not (text.startswith("file:") and (uri or _sqlite_always_uri())):
+    if not (text.startswith("file://") and (uri or _sqlite_always_uri())):
         return text
-    parts = urlsplit(text)
-    if parts.netloc.lower() == "localhost" and parts.netloc != "localhost":
-        return urlunsplit((parts.scheme, "localhost", parts.path, parts.query, parts.fragment))
+    rest = text[len("file://") :]
+    end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < end:
+            end = idx
+    authority = rest[:end]
+    if authority.lower() == "localhost" and authority != "localhost":
+        return "file://localhost" + rest[end:]
     return text
 
 

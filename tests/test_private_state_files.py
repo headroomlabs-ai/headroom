@@ -707,6 +707,36 @@ def test_uri_authority_localhost_case_insensitive(tmp_path, authority):
     assert _mode(wal) == 0o600
 
 
+def test_uri_authority_canonicalization_preserves_literal_tab(tmp_path):
+    tab_db = tmp_path / "a\tb.db"
+    plain_db = tmp_path / "ab.db"
+    for db, marker in ((tab_db, "tab"), (plain_db, "plain")):
+        seed = sqlite3.connect(db)
+        seed.execute("CREATE TABLE t(x)")
+        seed.execute("INSERT INTO t VALUES (?)", (marker,))
+        seed.commit()
+        seed.close()
+    uri = f"file://LocalHost{tab_db}?mode=rw"
+    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == f"file://localhost{tab_db}?mode=rw"
+    conn = fileperms.connect_private_sqlite(uri, uri=True)
+    conn.execute("INSERT INTO t VALUES ('new')")
+    conn.commit()
+    conn.close()
+    tab_conn = sqlite3.connect(tab_db)
+    plain_conn = sqlite3.connect(plain_db)
+    try:
+        assert tab_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
+            ("tab",),
+            ("new",),
+        ]
+        assert plain_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
+            ("plain",),
+        ]
+    finally:
+        tab_conn.close()
+        plain_conn.close()
+
+
 def test_uri_authority_remote_rejected(monkeypatch):
     monkeypatch.setattr(fileperms, "OWNER_ONLY_SUPPORTED", True)
     with pytest.raises(PermissionError, match="remote authority"):
