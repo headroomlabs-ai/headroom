@@ -941,10 +941,8 @@ def _normalize_projects(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def _empty_session_entry() -> dict[str, Any]:
-    # Deliberately extends the project entry's shape (see _empty_project_entry)
-    # with an internal local_input_tokens counter so savings_percent stays on
-    # the same tokenizer scale as tokens_saved.
-    return {**_empty_project_entry(), "local_input_tokens": None}
+    # Deliberately extends the project entry's shape (see _empty_project_entry) with internal local_input_tokens and first_activity_at fields; neither is emitted by _session_view.
+    return {**_empty_project_entry(), "local_input_tokens": None, "first_activity_at": None}
 
 
 def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict[str, Any]]:
@@ -983,6 +981,13 @@ def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict
         )
         last_activity = _parse_timestamp(entry.get("last_activity_at"))
         normalized["last_activity_at"] = _to_utc_iso(last_activity) if last_activity else None
+        first_activity = _parse_timestamp(entry.get("first_activity_at"))
+        if first_activity is not None and last_activity is not None:
+            normalized["first_activity_at"] = _to_utc_iso(min(first_activity, last_activity))
+        elif last_activity is not None:
+            normalized["first_activity_at"] = normalized["last_activity_at"]
+        else:
+            normalized["first_activity_at"] = None
         if (
             expire_idle
             and normalized["last_activity_at"] is not None
@@ -1076,15 +1081,34 @@ def _merge_session_deltas(
                     base = None
                 delta = None
             else:
-                base_dt = _parse_timestamp(base_last)
+                base_last_dt = _parse_timestamp(base_last)
+                base_first_dt = _parse_timestamp(base.get("first_activity_at")) or base_last_dt
+                if (
+                    base_first_dt is not None
+                    and base_last_dt is not None
+                    and base_first_dt > base_last_dt
+                ):
+                    base_first_dt = base_last_dt
                 delta_first_dt = _parse_timestamp(delta.get("first_activity_at") or delta_last)
                 delta_last_dt = _parse_timestamp(delta_last)
-                if base_dt is not None and delta_first_dt is not None and base_dt < delta_first_dt:
-                    if delta_first_dt - base_dt > window:
+                delta_bridged_dt = _parse_timestamp(delta.get("bridged_activity_at"))
+                delta_bridge_end_dt = (
+                    max(delta_last_dt, delta_bridged_dt)
+                    if delta_last_dt is not None and delta_bridged_dt is not None
+                    else (delta_last_dt or delta_bridged_dt)
+                )
+                if (
+                    base_last_dt is not None
+                    and delta_first_dt is not None
+                    and base_last_dt < delta_first_dt
+                ):
+                    if delta_first_dt - base_last_dt > window:
                         base = None
                 elif (
-                    base_dt is not None and delta_last_dt is not None and delta_last_dt < base_dt
-                ) and base_dt - delta_last_dt > window:
+                    base_first_dt is not None
+                    and delta_bridge_end_dt is not None
+                    and delta_bridge_end_dt < base_first_dt
+                ) and base_first_dt - delta_bridge_end_dt > window:
                     delta = None
         if base is not None and delta is not None:
             entry = dict(base)
@@ -1118,6 +1142,12 @@ def _merge_session_deltas(
                 entry["local_input_tokens"] = _coerce_int(base_local) + _coerce_int(delta_local)
             else:
                 entry["local_input_tokens"] = None
+            base_first_ts = entry.get("first_activity_at") or entry.get("last_activity_at")
+            delta_first_ts = delta.get("first_activity_at") or delta.get("last_activity_at")
+            if base_first_ts is not None and delta_first_ts is not None:
+                entry["first_activity_at"] = min(base_first_ts, delta_first_ts)
+            else:
+                entry["first_activity_at"] = base_first_ts or delta_first_ts
             base_ts = entry.get("last_activity_at")
             delta_ts = delta.get("last_activity_at")
             if delta_ts is not None and (base_ts is None or delta_ts > base_ts):
@@ -1147,7 +1177,8 @@ def _merge_session_deltas(
                 if delta_local is None or isinstance(delta_local, bool)
                 else _coerce_int(delta_local)
             )
-            fresh["last_activity_at"] = delta.get("last_activity_at")
+            fresh["first_activity_at"] = delta.get("first_activity_at") or delta_last
+            fresh["last_activity_at"] = delta_last
             merged[key] = fresh
     if len(merged) > DEFAULT_MAX_SESSIONS:
         kept = sorted(
@@ -1159,24 +1190,35 @@ def _merge_session_deltas(
     return merged
 
 
-def _is_pending_delta_bridged(
+def _validated_bridge_timestamp(
     delta: Mapping[str, Any],
     disk_row: Mapping[str, Any] | None,
     *,
     idle_cutoff_iso: str,
-) -> bool:
-    """Return whether a sibling's persisted row keeps an otherwise stale delta active."""
+) -> str | None:
+    """Return the sibling's active timestamp when it bridges a stale delta, else None."""
     if not isinstance(disk_row, Mapping):
-        return False
+        return None
     disk_last = disk_row.get("last_activity_at")
-    if disk_last is None or disk_last < idle_cutoff_iso:
-        return False
-    disk_dt = _parse_timestamp(disk_last)
+    if not isinstance(disk_last, str) or disk_last < idle_cutoff_iso:
+        return None
+    disk_last_dt = _parse_timestamp(disk_last)
     delta_last_dt = _parse_timestamp(delta.get("last_activity_at"))
-    if disk_dt is None or delta_last_dt is None:
-        return False
+    if disk_last_dt is None or delta_last_dt is None or delta_last_dt > disk_last_dt:
+        return None
+    disk_first_dt = _parse_timestamp(disk_row.get("first_activity_at")) or disk_last_dt
+    if disk_first_dt > disk_last_dt:
+        disk_first_dt = disk_last_dt
+    bridged_dt = _parse_timestamp(delta.get("bridged_activity_at"))
+    anchor_dt = (
+        max(delta_last_dt, bridged_dt)
+        if bridged_dt is not None and bridged_dt <= disk_last_dt
+        else delta_last_dt
+    )
     window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
-    return delta_last_dt <= disk_dt and (disk_dt - delta_last_dt) <= window
+    if anchor_dt >= disk_first_dt or (disk_first_dt - anchor_dt) <= window:
+        return disk_last
+    return None
 
 
 def _normalize_by_model(raw: Any) -> dict[str, dict[str, Any]]:
@@ -2003,11 +2045,16 @@ class SavingsTracker:
                         bridged_keys.update(stale_pending_keys)
                     else:
                         for existing_key in stale_pending_keys:
-                            if _is_pending_delta_bridged(
-                                self._pending_session_deltas[existing_key],
+                            delta = self._pending_session_deltas[existing_key]
+                            bridged_ts = _validated_bridge_timestamp(
+                                delta,
                                 disk_sessions.get(existing_key),
                                 idle_cutoff_iso=idle_cutoff_iso,
-                            ):
+                            )
+                            if bridged_ts is not None:
+                                prev_bridged = delta.get("bridged_activity_at")
+                                if prev_bridged is None or bridged_ts > prev_bridged:
+                                    delta["bridged_activity_at"] = bridged_ts
                                 bridged_keys.add(existing_key)
                             else:
                                 del self._pending_session_deltas[existing_key]
@@ -2039,10 +2086,15 @@ class SavingsTracker:
             entry["local_input_tokens"] += local_input_tokens_delta
         else:
             entry["local_input_tokens"] = None
-        entry["last_activity_at"] = _to_utc_iso(timestamp_dt)
+        iso_ts = _to_utc_iso(timestamp_dt)
+        prev_first_entry = entry.get("first_activity_at")
+        if is_new or prev_first_entry is None or iso_ts < prev_first_entry:
+            entry["first_activity_at"] = iso_ts
+        prev_last_entry = entry.get("last_activity_at")
+        if is_new or prev_last_entry is None or iso_ts > prev_last_entry:
+            entry["last_activity_at"] = iso_ts
         if not self._stateless:
             pending = self._pending_session_deltas.get(key)
-            iso_ts = entry["last_activity_at"]
             if pending is None:
                 self._pending_session_deltas[key] = {
                     "requests": max(requests_delta, 0),

@@ -1880,3 +1880,228 @@ def test_cross_worker_expired_delta_preserves_undated_saved_session(tmp_path):
     other = reloaded.session_response("other-sess")
     assert other is not None
     assert other["requests"] == 1
+
+
+def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
+    import json
+
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t_a = now - timedelta(hours=27)
+    t_b1 = now - timedelta(hours=15)
+    t_cleanup = now - timedelta(hours=2)
+    t_b2 = now - timedelta(hours=1)
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_c = SavingsTracker(path=str(path), save_flush_every=25)
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-chain",
+        timestamp=t_a,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-legacy-hop",
+        timestamp=t_a,
+    )
+    worker_c.record_request(
+        model="gpt-4o",
+        input_tokens=160,
+        local_input_tokens=160,
+        tokens_saved=40,
+        session_id="sess-direct",
+        timestamp=t_a,
+    )
+
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-chain",
+        timestamp=t_b1,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-legacy-hop",
+        timestamp=t_b1,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=80,
+        local_input_tokens=80,
+        tokens_saved=20,
+        session_id="sess-direct",
+        timestamp=t_b1,
+    )
+    worker_b.flush()
+
+    # Worker A runs cleanup on an unrelated session without flushing, recording the -15h bridge.
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=10,
+        session_id="sess-other",
+        timestamp=t_cleanup,
+    )
+
+    # Worker B saves again at -1h (26h after A's initial turn, 14h after B's first turn).
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=300,
+        local_input_tokens=300,
+        tokens_saved=75,
+        session_id="sess-chain",
+        timestamp=t_b2,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=300,
+        local_input_tokens=300,
+        tokens_saved=75,
+        session_id="sess-legacy-hop",
+        timestamp=t_b2,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=120,
+        local_input_tokens=120,
+        tokens_saved=30,
+        session_id="sess-direct",
+        timestamp=t_b2,
+    )
+    worker_b.flush()
+
+    # Simulate a legacy disk row missing first_activity_at for sess-legacy-hop.
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["sessions"]["sess-legacy-hop"].pop("first_activity_at", None)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    live_chain = worker_a.session_response("sess-chain")
+    assert live_chain is not None
+    assert live_chain["requests"] == 3
+    assert live_chain["tokens_saved"] == 225
+    assert "first_activity_at" not in live_chain
+    assert "bridged_activity_at" not in live_chain
+
+    live_direct = worker_c.session_response("sess-direct")
+    assert live_direct is not None
+    assert live_direct["requests"] == 3
+    assert live_direct["tokens_saved"] == 90
+
+    live_legacy = worker_a.session_response("sess-legacy-hop")
+    assert live_legacy is not None
+    assert live_legacy["requests"] == 3
+    assert live_legacy["tokens_saved"] == 225
+
+    worker_a.flush()
+    worker_c.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_chain = reloaded.session_response("sess-chain")
+    assert reloaded_chain is not None
+    assert reloaded_chain["requests"] == 3
+    assert reloaded_chain["tokens_saved"] == 225
+
+    reloaded_direct = reloaded.session_response("sess-direct")
+    assert reloaded_direct is not None
+    assert reloaded_direct["requests"] == 3
+    assert reloaded_direct["tokens_saved"] == 90
+
+    reloaded_legacy = reloaded.session_response("sess-legacy-hop")
+    assert reloaded_legacy is not None
+    assert reloaded_legacy["requests"] == 3
+    assert reloaded_legacy["tokens_saved"] == 225
+
+
+def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_path):
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t_a = now - timedelta(hours=38)
+    t_b1 = now - timedelta(hours=26)
+    t_cleanup = now - timedelta(hours=13)
+    t_b2 = now - timedelta(hours=1)
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=25)
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-gap",
+        timestamp=t_a,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-removed",
+        timestamp=t_a,
+    )
+
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-gap",
+        timestamp=t_b1,
+    )
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-removed",
+        timestamp=t_b1,
+    )
+    worker_b.flush()
+
+    # Worker A validates -26h as bridged_activity_at during cleanup at -13h.
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=10,
+        session_id="sess-other",
+        timestamp=t_cleanup,
+    )
+
+    # After a real 25-hour idle gap, Worker B starts a fresh sess-gap and sweeps sess-removed.
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=240,
+        local_input_tokens=240,
+        tokens_saved=60,
+        session_id="sess-gap",
+        timestamp=t_b2,
+    )
+    worker_b.flush()
+
+    live_gap = worker_a.session_response("sess-gap")
+    assert live_gap is not None
+    assert live_gap["requests"] == 1
+    assert live_gap["tokens_saved"] == 60
+    assert worker_a.session_response("sess-removed") is None
+
+    worker_a.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_gap = reloaded.session_response("sess-gap")
+    assert reloaded_gap is not None
+    assert reloaded_gap["requests"] == 1
+    assert reloaded_gap["tokens_saved"] == 60
+    assert reloaded.session_response("sess-removed") is None
