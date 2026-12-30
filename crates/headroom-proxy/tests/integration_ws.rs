@@ -173,6 +173,14 @@ async fn ws_relay_for_a_remote_caller_carries_the_marker_and_proof() {
 }
 
 #[tokio::test]
+async fn ws_relay_for_a_local_caller_with_the_token_carries_only_the_proof() {
+    let seen = relayed_ws_handshake(&[("x-headroom-proxy-token", "ws-token")]).await;
+    assert!(seen.get("x-headroom-front-remote").is_none());
+    assert!(seen.get("x-headroom-front-proof").is_some());
+    assert!(seen.get("x-headroom-proxy-token").is_none());
+}
+
+#[tokio::test]
 async fn ws_relay_for_a_local_caller_carries_no_marker() {
     let seen = relayed_ws_handshake(&[("x-headroom-front-remote", "1")]).await;
     assert!(seen.get("x-headroom-front-remote").is_none());

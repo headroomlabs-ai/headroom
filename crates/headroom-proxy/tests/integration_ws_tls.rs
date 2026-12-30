@@ -58,6 +58,8 @@ fn trusted_cert() -> &'static TestCert {
 
 /// A TLS WebSocket echo server on 127.0.0.1, presenting `cert`.
 async fn tls_echo_upstream(cert: &TestCert) -> (SocketAddr, oneshot::Sender<()>) {
+    // Use the same provider as the proxy TLS client.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

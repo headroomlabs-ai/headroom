@@ -49,17 +49,23 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
-from ..cache.compression_store import admit_deferred, defer_writes, without_pins
+from ..cache.compression_store import (
+    admit_deferred,
+    defer_writes,
+    keep_deferred,
+    store_refused_this_pass,
+    without_pins,
+)
 from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
@@ -73,11 +79,12 @@ from ..config import (
     unwrap_tool_call,
 )
 from ..log_safety import content_logging_enabled
+from ..name_selection import normalize_names
 from ..offline import OfflineEgressBlocked
-from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
+from ..utils import extract_user_query, typed_text_parts
 from . import mixed_content as _mixed_content
 from .base import Transform
 from .compression_policy import cache_write_multiplier_for_ttl
@@ -101,6 +108,7 @@ from .content_detector import (
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
+from .lossless_compaction import command_allows_cleanup, has_clock, terminal_cleanup
 from .lossless_provider import (
     get_lossless_generation,
     get_lossless_provider,
@@ -147,11 +155,25 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # SmartCrusher's row-drop summary and read_lifecycle/read_maturation; the
 # `<<ccr:` form is emitted by the Rust opaque-blob and row-drop paths
 # (`<<ccr:HASH,KIND,SIZE>>`, `<<ccr:HASH N_rows_offloaded>>`, `<<ccr:HASH>>`).
-_ALREADY_COMPRESSED_MARKERS = (
-    "Retrieve more: hash=",
-    "Retrieve original: hash=",
-    "Read full output: ",
-    "<<ccr:",
+# File hints are `Read full output: /<abs path>` (FileRetrieval) or
+# `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
+# (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
+# arbitrary text mentioning `Read full output: x` is still compressed. Hashes
+# accept short legacy keys (min 3 hex; production hashes are 12-24) and must end
+# at a token boundary, so the hex prefix of `hash=badvalue` is not a hash.
+CCR_MARKER_HASH = r"[0-9a-fA-F]{3,64}(?![\w-])"
+_CCR_HASH_MARKER = (
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
+)
+# Decides whether lossy output is recoverable. It must accept no more than
+# _ALREADY_COMPRESSED_MARKER_RE pins, or text that merely quotes a marker phrase
+# could be compressed and then pass as recoverable.
+_CCR_HASH_MARKER_RE = re.compile(_CCR_HASH_MARKER)
+_ALREADY_COMPRESSED_MARKER_RE = re.compile(
+    rf"(?:{_CCR_HASH_MARKER}"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    r")"
 )
 
 _CCR_MARKER_HASH_RE = re.compile(
@@ -172,7 +194,7 @@ def _is_already_compressed(text: str) -> bool:
     ``<<ccr:`` was missing from this check, which is how opaque-blob markers
     (the base64/binary form) leaked back into the compressor.
     """
-    return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
+    return _ALREADY_COMPRESSED_MARKER_RE.search(text) is not None
 
 
 # The hash inside a retrieval marker, in every shape listed above. The lower
@@ -604,26 +626,33 @@ class _BuiltinCompressorEntry:
         )
 
 
-def _build_compressor_registry(router: ContentRouter | None = None) -> CompressorRegistry:
-    """Build the router's compressor registry: built-in adapters + discovery.
+def _build_compressor_registry(
+    router: ContentRouter | None = None,
+    external_compressors: Iterable[str] | None = None,
+) -> CompressorRegistry:
+    """Build the router's compressor registry: built-in adapters + opt-in discovery.
 
     Registers a delegating adapter for each built-in (bound to ``router`` so
     ``compress`` runs the built-in through the router's own getter), then runs
-    opt-in discovery of ``headroom.compressor`` entry points. Discovery never
-    invokes ``compress`` and is fail-open (a broken third-party package is logged
-    and skipped). Building the registry has no side effects: adapters instantiate
-    nothing until ``compress`` is called, and the router still dispatches built-
-    ins via its own if/elif, so constructing this registry cannot change request
-    handling. When ``router`` is ``None`` the adapters have nothing to delegate to
-    and ``compress`` is an inert passthrough.
+    opt-in discovery of ``headroom.compressor`` entry points, loading only the
+    names in ``external_compressors``. ``"*"`` loads every installed entry point;
+    ``None`` or empty loads none, so no third-party module is imported and its
+    compressor class is never instantiated. Discovery never invokes ``compress``
+    and is fail-open (a broken third-party package is logged and skipped).
+    Building the registry has no side effects of its own: built-in adapters
+    instantiate nothing until ``compress`` is called, and the router still
+    dispatches built-ins via its own if/elif, so constructing this registry
+    cannot change request handling. When ``router`` is ``None`` the adapters have
+    nothing to delegate to and ``compress`` is an inert passthrough.
     """
     registry = CompressorRegistry()
     for descriptor in _BUILTIN_COMPRESSOR_DESCRIPTORS:
         registry.register(_BuiltinCompressorEntry(descriptor, router))
     # External compressors register under distinct names; a name collision with
     # a built-in is skipped fail-open (replace=False) so a third-party package
-    # can never shadow a built-in's inventory entry.
-    registry.discover()
+    # can never shadow a built-in's inventory entry. Only selected entry points
+    # are loaded — unselected plugins are never imported or instantiated.
+    registry.discover(external_compressors)
     return registry
 
 
@@ -2455,17 +2484,29 @@ def content_cache_key(
     skip_kompress: bool = False,
     bias: float = 1.0,
     context: str = "",
+    below_lossy_floor: bool = False,
 ) -> str:
     """A process-stable digest of content and the policy used to compress it.
 
     Results, skips and frozen verdicts must not cross request-policy boundaries.
+    A block admitted below the size floor ships lossless only, so the same
+    bytes above the floor (or under another floor override) key apart.
     JSON frames the policy fields unambiguously, including arbitrary context and
     model strings, before the content bytes (also used by the shared disk tier).
     """
     h = hashlib.blake2b(digest_size=16)
     h.update(
         json.dumps(
-            [target_ratio, gated, kompress_model, force_kompress, skip_kompress, bias, context],
+            [
+                target_ratio,
+                gated,
+                kompress_model,
+                force_kompress,
+                skip_kompress,
+                bias,
+                context,
+                below_lossy_floor,
+            ],
             separators=(",", ":"),
         ).encode("utf-8")
     )
@@ -2483,7 +2524,11 @@ def content_cache_key(
 # the same input differ and some no longer decode.
 # "split-beats-fold": a relevance split ships only when it has fewer tokens
 # than the lossless fold; a split cached before that may be the weaker one.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold"
+# "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
+# and a fold above half the input competes with the lossy compressor.
+_ROUTING_POLICY_REVISION = (
+    "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold,rust-lossless"
+)
 
 
 def _config_namespace(config: Any) -> str:
@@ -2760,11 +2805,13 @@ class CompressionCache:
     ) -> None:
         """Store a compressed result (Tier 2).  Thread-safe.
 
-        A no-op in ``HEADROOM_STATE=none``: the result is content.
+        A no-op in ``HEADROOM_STATE=none``: the result is content. Also after
+        a CCR write was refused for room in this pass, as in :meth:`mark_skip`:
+        the result may be a fallback that is only right while the store is full.
         """
         from headroom.paths import retains_content
 
-        if not retains_content():
+        if not retains_content() or store_refused_this_pass():
             return
         with self._lock:
             self._disk_reads.pop(key, None)
@@ -2799,8 +2846,6 @@ class CompressionCache:
         Not after a CCR write was refused for room in this pass: the output
         may have stayed verbatim for that reason alone.
         """
-        from ..cache.compression_store import store_refused_this_pass
-
         if store_refused_this_pass():
             return
         with self._lock:
@@ -2825,7 +2870,7 @@ class CompressionCache:
         whether it carries a CCR marker."""
         self._drop_locked(key)
         now = time.monotonic()
-        has_marker = CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        has_marker = _CCR_HASH_MARKER_RE.search(compressed) is not None
         self._results[key] = (compressed, ratio, strategy, now, now, has_marker)
         self._bytes += sys.getsizeof(compressed) + _CACHE_ENTRY_OVERHEAD
         # Least recently used first; the entry just added always stays.
@@ -2926,6 +2971,25 @@ class CompressionStrategy(Enum):
     # ``ContentRouter._lossless_first``); ``strategy_chain`` names the fold.
     LOSSLESS = "lossless"
     PASSTHROUGH = "passthrough"
+
+
+#: Rust lossless-pass content type per strategy (``None``: not offered).
+#: Diffs and code carry file bytes; JSON goes through SmartCrusher, whose
+#: csv-schema table is verified in Rust.
+_RUST_LOSSLESS_TYPE: dict[CompressionStrategy, str | None] = {
+    CompressionStrategy.SEARCH: "search",
+    CompressionStrategy.LOG: "build",
+    CompressionStrategy.TABULAR: "tabular",
+    CompressionStrategy.DIFF: None,
+    CompressionStrategy.CODE_AWARE: None,
+    CompressionStrategy.SMART_CRUSHER: None,
+    CompressionStrategy.JSON_MINIFIER: None,
+}
+
+#: A lossless fold at or below this fraction of the input's characters ships
+#: on its own; a weaker one competes with the lossy compressor. Same value as
+#: the Rust pipeline's ``reformat_target_ratio`` default.
+_LOSSLESS_TARGET_RATIO = 0.5
 
 
 # Strategies whose format-native lossless fold shares their name
@@ -3132,6 +3196,34 @@ def _join_tool_result_text_blocks(blocks: list[Any]) -> str:
     return "".join(parts)
 
 
+def _breakpoint_ends_content(block: dict[str, Any]) -> bool:
+    """True when no sub-block breakpoint of ``block`` precedes other content.
+
+    A breakpoint ends at the sub-block carrying it. Rewriting a list-form
+    ``tool_result`` merges its sub-blocks into one, so a breakpoint on any
+    but the last would grow to cover the text after it.
+    """
+    inner = block.get("content")
+    if not isinstance(inner, list):
+        return True
+    return not any(isinstance(sub, dict) and "cache_control" in sub for sub in inner[:-1])
+
+
+def _rewrap_tool_result_text(blocks: list[Any], text: str) -> list[dict[str, Any]]:
+    """Rewrap rewritten list-form ``tool_result`` text in one text block.
+
+    A ``cache_control`` breakpoint on the last sub-block moves onto the new
+    block, so a released fresh-turn result keeps the key the client staked
+    out (a breakpoint on an earlier sub-block keeps the result unreleased,
+    see :func:`_breakpoint_ends_content`).
+    """
+    out: dict[str, Any] = {"type": "text", "text": text}
+    for b in blocks:
+        if isinstance(b, dict) and "cache_control" in b:
+            out["cache_control"] = b["cache_control"]
+    return [out]
+
+
 def _is_small_mcp_result(tool_name: Any, text: Any) -> bool:
     """True when ``text`` is an MCP tool's output short enough to keep verbatim.
 
@@ -3234,16 +3326,19 @@ class ContentRouterConfig:
     # Tool exclusion (Read/Glob/...) and reversibility gates still apply.
     force_kompress_all: bool = False
 
-    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` names to
-    # route real traffic through. `None`/empty (the default) means the external-
-    # dispatch branch in `_apply_strategy_to_content` is inert and the request
-    # path is byte-identical to today. Built-in names are NOT put here — they are
-    # selected via the `enable_*` flags above (see the proxy's
-    # `_apply_compressor_selection`). `"*"` activates every discovered external
-    # compressor. The router resolves these names against `compressor_registry`
-    # and, when a block's detected content type matches an active external
-    # compressor's declared `content_types`, runs it via the registry contract
-    # instead of the built-in if/elif — fail-open back to the built-in path.
+    # Opt-in selection of EXTERNAL (non-built-in) `headroom.compressor` entry
+    # points to route real traffic through. Values are raw entry-point names:
+    # the proxy's `--compressor entrypoint:<entry-point-name>` syntax is parsed
+    # into these by `_external_compressor_selection`. `None`/empty (the default)
+    # means the external-dispatch branch in `_apply_strategy_to_content` is
+    # inert and the request path is byte-identical to today. Built-in names are
+    # NOT put here — they are selected via the `enable_*` flags above (see the
+    # proxy's `_apply_compressor_selection`). `"*"` activates every discovered
+    # external compressor. The router resolves these names against
+    # `compressor_registry` and, when a block's detected content type matches an
+    # active external compressor's declared `content_types`, runs it via the
+    # registry contract instead of the built-in if/elif — fail-open back to the
+    # built-in path.
     active_external_compressors: list[str] | None = None
 
     # No-CCR lossless mode. When True the router compresses LOG/SEARCH/DIFF
@@ -3388,7 +3483,7 @@ class ContentRouterConfig:
 
     # Excluded tools are protected only from *lossy* compression. Their output
     # is still given information-preserving compaction by detected shape (grep
-    # -> ripgrep --heading fold; logs -> ANSI strip + run-collapse; JSON ->
+    # -> ripgrep --heading fold; logs -> run-collapse; JSON ->
     # whitespace-minify, data-lossless), in every path — see
     # ``_lossless_compact_excluded``. Always recoverable, so no config gate.
 
@@ -3536,6 +3631,41 @@ class _PerRequestRuntimeState:
     kompress_deadline_started_at: float | None = None
 
 
+#: True while ``compress()`` runs for tool output whose caller rejects an
+#: unmarked lossy result (#1307); STAGE 0 then keeps its fold over such a
+#: result. Other callers (system-prompt compaction, assistant text) keep the
+#: smaller result. Set with :func:`_reversibility_gated`.
+_REVERSIBILITY_GATED: ContextVar[bool] = ContextVar("headroom_reversibility_gated", default=False)
+
+
+@contextmanager
+def _reversibility_gated(gated: bool) -> Iterator[None]:
+    """Mark the ``compress()`` calls (and context copies) inside as gated."""
+    token = _REVERSIBILITY_GATED.set(gated)
+    try:
+        yield
+    finally:
+        _REVERSIBILITY_GATED.reset(token)
+
+
+#: True while ``compress()`` runs for a block admitted below the lossy
+#: ``min_chars`` floor only because it has a lossless fold. The floor guards
+#: the lossy compressors, so STAGE 0 then ships the fold, however weak, instead
+#: of letting the lossy compressor compete with it, and ``lossless_then_lossy``
+#: layers no Kompress pass on it. Set with :func:`_below_lossy_floor`.
+_BELOW_LOSSY_FLOOR: ContextVar[bool] = ContextVar("headroom_below_lossy_floor", default=False)
+
+
+@contextmanager
+def _below_lossy_floor(below: bool) -> Iterator[None]:
+    """Mark the ``compress()`` calls inside as below the lossy size floor."""
+    token = _BELOW_LOSSY_FLOOR.set(below)
+    try:
+        yield
+    finally:
+        _BELOW_LOSSY_FLOOR.reset(token)
+
+
 # Monotonic counter so each ContentRouter instance gets a uniquely named
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
@@ -3651,13 +3781,17 @@ class ContentRouter(Transform):
         self._observer = observer
 
         # Name-addressable compressor inventory: built-in metadata + opt-in
-        # discovery of `headroom.compressor` entry points. Inventory only —
-        # built-ins are still constructed and dispatched by the if/elif below,
-        # so this changes no routing. Exposed for selection/routing wiring in a
-        # follow-up. Failure to build it must never break the router, so it is
-        # fail-open to an empty registry.
+        # discovery of `headroom.compressor` entry points selected by
+        # `config.active_external_compressors`. Inventory only — built-ins are
+        # still constructed and dispatched by the if/elif below, so this changes
+        # no routing. Exposed for selection/routing wiring in a follow-up. Only
+        # selected entry points are loaded; with no selection no third-party
+        # module is imported. Failure to build it must never break the router,
+        # so it is fail-open to an empty registry.
         try:
-            self.compressor_registry: CompressorRegistry = _build_compressor_registry(self)
+            self.compressor_registry: CompressorRegistry = _build_compressor_registry(
+                self, self.config.active_external_compressors
+            )
         except Exception as exc:  # noqa: BLE001 - inventory is non-critical
             logger.debug("compressor registry unavailable: %s", exc)
             self.compressor_registry = CompressorRegistry()
@@ -3665,10 +3799,11 @@ class ContentRouter(Transform):
         # Resolve the opt-in EXTERNAL compressor selection ONCE — the registry
         # and `config.active_external_compressors` are both fixed after
         # construction. Empty unless the operator selected a non-built-in
-        # compressor (via `--compressor`), so the external-dispatch branch in
-        # `_apply_strategy_to_content` is a single cheap guard and the default
-        # request path stays byte-identical. Built-in registry entries are
-        # filtered out here so they are only ever dispatched by the if/elif.
+        # compressor (via `--compressor entrypoint:<entry-point-name>`), so the
+        # external-dispatch branch in `_apply_strategy_to_content` is a single
+        # cheap guard and the default request path stays byte-identical.
+        # Built-in registry entries are filtered out here so they are only ever
+        # dispatched by the if/elif.
         self._active_external_compressors: list[Any] = self._resolve_active_external_compressors()
 
         # Lazy-loaded compressors
@@ -4036,7 +4171,7 @@ class ContentRouter(Transform):
         """
         value = getattr(strategy, "value", strategy)
         lossy_values = {getattr(s, "value", s) for s in self.LOSSY_UNMARKED_STRATEGIES}
-        if value in lossy_values and not CCR_RETRIEVAL_MARKER_RE.search(compressed or ""):
+        if value in lossy_values and not _CCR_HASH_MARKER_RE.search(compressed or ""):
             return False
         return True
 
@@ -4299,7 +4434,8 @@ class ContentRouter(Transform):
                 outcomes.append(result)
                 continue
             tasks.append(task)
-            outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
+            with _reversibility_gated(task[5]):
+                outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
         return tasks, outcomes
 
     def compress(
@@ -4831,16 +4967,22 @@ class ContentRouter(Transform):
         """Byte/data-lossless first pass (intended design: always runs, pre-lossy).
 
         Maps the (content-detected) strategy to its format-native lossless fold —
-        SEARCH -> ripgrep --heading form, LOG -> run-collapse + ANSI strip, DIFF
+        SEARCH -> ripgrep --heading form, LOG -> run-collapse, DIFF
         -> drop ``index`` bookkeeping — and gives every other content type a
         trivial blank-run collapse. ``compact_lossless`` is self-verifying (exact
         inverse or unchanged) and returns the input when it cannot safely shrink,
         so this never loses information and is a strict no-op when nothing folds.
 
+        Colour codes are kept: removing them is :meth:`_terminal_cleanup`, which
+        is not lossless.
+
         Returns ``(folded, "lossless_<kind>")`` when a real byte shrink happened,
         else ``(content, None)``.
         """
-        from headroom.transforms.lossless_compaction import compact_lossless
+        from headroom.transforms.lossless_compaction import (
+            compact_lossless,
+            rust_lossless_pass,
+        )
 
         # Memo: `_has_lossless_fold` probes this method purely to decide whether a
         # small block is worth admitting and throws the result away, and the real
@@ -4899,6 +5041,16 @@ class ContentRouter(Transform):
             if len(cand) < len(best):
                 best, best_label = cand, f"lossless_{kind}"
 
+        # The Rust pass the live zone runs (the exact folds, chained) competes
+        # too: it can stack one fold on top of another, which no single kind
+        # above does. Diffs (by structure too), code and explicit passthrough
+        # are not offered (file bytes, see `_keeps_file_bytes`).
+        rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
+        if rust_type is not None and not self._keeps_file_bytes(content, strategy):
+            cand, step = rust_lossless_pass(content, rust_type)
+            if step is not None and len(cand) < len(best):
+                best, best_label = cand, f"lossless_{step}"
+
         # A registered lossless provider (headroom.transforms.lossless_provider)
         # competes on the GENERAL path too, not only on excluded-tool output via
         # `_lossless_compact_excluded`. Without this an external fold only ever
@@ -4948,19 +5100,24 @@ class ContentRouter(Transform):
         # answer and there is no CCR marker to retrieve the original from. The
         # built-in folds are self-verifying; a provider is trusted unless the
         # operator registered a verifier, in which case it must pass.
-        if self.config.lossless:
-            verifier = get_lossless_verifier()
-            if verifier is not None:
-                try:
-                    ok = verifier(content, cand)
-                except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
-                    logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
-                    return best, best_label
-                if not ok:
-                    logger.debug("lossless verifier rejected the provider candidate")
-                    return best, best_label
+        if not self._lossless_candidate_verified(content, cand):
+            return best, best_label
 
         return cand, f"lossless_{kind}"
+
+    def _lossless_candidate_verified(self, content: str, cand: str) -> bool:
+        """False when lossless mode's registered verifier rejects a provider fold or raises."""
+        verifier = get_lossless_verifier() if self.config.lossless else None
+        if verifier is None:
+            return True
+        try:
+            ok = bool(verifier(content, cand))
+        except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
+            logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
+            return False
+        if not ok:
+            logger.debug("lossless verifier rejected the provider candidate")
+        return ok
 
     @staticmethod
     def _validate_provider_output(supplied: Any) -> tuple[str, str] | None:
@@ -5000,7 +5157,7 @@ class ContentRouter(Transform):
         ``content -> result`` with no other input, so its answer cannot depend on
         the routing strategy. That matters because one block reaches
         ``_lossless_first`` twice under *different* strategies (the
-        ``_has_lossless_fold`` admission probe passes PASSTHROUGH, STAGE 0 passes
+        ``_has_lossless_fold`` admission probe passes TEXT, STAGE 0 passes
         the detected strategy), which would otherwise invoke third-party code
         twice per block. Same no-lock rationale as the ``_lossless_first`` memo.
         """
@@ -5045,6 +5202,98 @@ class ContentRouter(Transform):
             or content.startswith("--- ")
         )
 
+    def _keeps_file_bytes(self, content: str, strategy: CompressionStrategy) -> bool:
+        """Whether ``content`` must keep its bytes through every fold.
+
+        Diffs (by strategy or by structure, whatever the label), code and
+        explicit passthrough: no terminal cleanup and no lossy pass.
+        """
+        return strategy in {
+            CompressionStrategy.DIFF,
+            CompressionStrategy.CODE_AWARE,
+            CompressionStrategy.PASSTHROUGH,
+        } or self._looks_like_diff(content)
+
+    def _is_read_observation(self, tool_id: str | None, msg_index: int | None) -> bool:
+        """Whether this observation came from a file read (HEADROOM_PROTECT_READS)."""
+        return (tool_id is not None and tool_id in self._protect_read_tool_ids) or (
+            msg_index is not None and msg_index in self._protect_read_msg_indices
+        )
+
+    def _observation_command(self, tool_id: str | None) -> str:
+        """The shell command that produced this observation, or ``""``."""
+        return self._tool_call_commands.get(tool_id, "") if tool_id else ""
+
+    def _is_protected_error(self, text: str, *, is_error: bool = False) -> bool:
+        """Whether a failed tool call's output stays verbatim (issue #847).
+
+        ``is_error`` is the result's explicit failure flag and suffices alone;
+        otherwise the text needs >=2 distinct error indicators, so benign
+        output that mentions errors is not held back. Above the size cap the
+        log compressor keeps the error lines of a big log.
+        """
+        return (
+            self.config.protect_error_outputs
+            and len(text) <= self.config.error_protection_max_chars
+            and (is_error or content_has_strong_error_indicators(text))
+        )
+
+    def _small_result_fold(
+        self,
+        content: str,
+        *,
+        tool_id: str | None,
+        msg_index: int | None,
+        is_error: bool = False,
+    ) -> tuple[str, str] | None:
+        """The fold of a small shell result kept off the lossy path.
+
+        The small-result floor (#3590) guards against lossy compression;
+        a lossless fold has no size floor, so it still applies, but only
+        when it is strictly smaller in tokens. File reads stay verbatim
+        (exact bytes to patch). :meth:`_terminal_cleanup` runs first when
+        the command allows it; its label is ``terminal_cleanup``, never
+        ``lossless_*``, even when a fold ran after it. Error output stays
+        verbatim (see :meth:`_is_protected_error`). With read protection on,
+        a result whose command is unknown (a legacy ``role: function`` result
+        has no call id) may be a read, so it stays verbatim too. ``None``
+        leaves the result as it is.
+        """
+        command = self._observation_command(tool_id)
+        if (
+            self._is_read_observation(tool_id, msg_index)
+            or (not command and read_protection_enabled())
+            or self._is_protected_error(content, is_error=is_error)
+        ):
+            return None
+        cleaned = self._terminal_cleanup(content, command)
+        folded, label = self._lossless_first(cleaned or content, CompressionStrategy.TEXT)
+        if cleaned is not None:
+            label = "terminal_cleanup"
+        if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
+            return None
+        return folded, label
+
+    def _terminal_cleanup(self, content: str, command: str) -> str | None:
+        """``content`` without colour codes, or ``None`` to keep its bytes.
+
+        Terminal cleanup is not lossless, so it runs only on the output of a
+        command the shared Rust allowlist accepts (:func:`command_allows_cleanup`:
+        build, test and lint runs, never a read, search or diff, whose lines
+        quote file bytes), and never in byte-exact mode (``HEADROOM_LOSSLESS``).
+        Only small shell results reach it: the large path compresses through a
+        content-keyed cache that never sees the command, so it keeps colour
+        codes, while the Rust live zone cleans at any size.
+        """
+        if (
+            not command
+            or self.config.lossless
+            or not command_allows_cleanup(command)
+            or self._keeps_file_bytes(content, CompressionStrategy.TEXT)
+        ):
+            return None
+        return terminal_cleanup(content)
+
     def _has_lossless_fold(self, content: str) -> bool:
         """True if a byte/data-lossless fold shrinks ``content`` (any format).
 
@@ -5056,7 +5305,7 @@ class ContentRouter(Transform):
         """
         if not isinstance(content, str):
             return False
-        return self._lossless_first(content, CompressionStrategy.PASSTHROUGH)[1] is not None
+        return self._lossless_first(content, CompressionStrategy.TEXT)[1] is not None
 
     # ── External compressor dispatch (opt-in; fail-open) ──────────────────────
 
@@ -5072,7 +5321,7 @@ class ContentRouter(Transform):
         if not selection:
             return []
         try:
-            active = self.compressor_registry.active(set(selection))
+            active = self.compressor_registry.active(normalize_names(selection))
         except Exception as exc:  # noqa: BLE001 - selection is non-critical
             logger.debug("external compressor resolution failed: %s", exc)
             return []
@@ -5362,6 +5611,7 @@ class ContentRouter(Transform):
         question: str | None = None,
         bias: float = 1.0,
         _allow_embedded: bool = True,
+        _lossless_stage: bool = True,
     ) -> tuple[str, int, list[str], bool]:
         """Apply a compression strategy to content.
 
@@ -5440,7 +5690,12 @@ class ContentRouter(Transform):
         # tools route here by structure, not by command. `_lossless_first` is
         # self-verifying (exact inverse or unchanged) → never loses information,
         # and is a strict no-op returning (content, None) when nothing folds.
-        _ll_content, _ll_label = self._lossless_first(content, strategy)
+        # `_lossless_stage=False` is the lossy-only re-entry STAGE 0 itself
+        # makes when its fold falls short of the target ratio.
+        if _lossless_stage:
+            _ll_content, _ll_label = self._lossless_first(content, strategy)
+        else:
+            _ll_content, _ll_label = content, None
 
         # ── LOSSLESS-ONLY mode: stop at the byte-exact fold ──────────────────
         # HEADROOM_LOSSLESS=1 is an explicit no-unrecoverable-loss contract (the
@@ -5467,21 +5722,27 @@ class ContentRouter(Transform):
         # `compact_lossless` of the block, which can be weaker than the STAGE 0
         # fold (a search fold of clock rows), so it is adopted only when it has
         # fewer tokens than the fold; otherwise we keep the fold below. DIFF is
-        # excluded — Kompressing hunks breaks `git apply`.
-        if self.config.relevance_split and strategy in (
-            CompressionStrategy.LOG,
-            CompressionStrategy.SEARCH,
+        # excluded — Kompressing hunks breaks `git apply`. Below the lossy size
+        # floor the split is skipped like the other lossy layers: its tail goes
+        # through Kompress, and such a block is admitted only for its fold.
+        if (
+            self.config.relevance_split
+            and strategy in (CompressionStrategy.LOG, CompressionStrategy.SEARCH)
+            and not _BELOW_LOSSY_FLOOR.get()
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
-            split = self._relevance_split_compress(content, kind, context)
-            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
-                _ll_content
+            with defer_writes() as held:
+                split = self._relevance_split_compress(content, kind, context)
+            if (
+                split is not None
+                and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(_ll_content)
+                and keep_deferred(held)
             ):
                 return (
                     split,
                     split_tokens,
                     [kind, "relevance_split"],
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
+                    bool(_CCR_HASH_MARKER_RE.search(split)),
                 )
 
         # No relevance split adopted → return the STAGE 0 lossless fold as the
@@ -5492,37 +5753,114 @@ class ContentRouter(Transform):
         # tail, never doing worse than the fold. Code and explicit passthrough
         # remain lossless; Kompress would also corrupt diff hunks.
         if _ll_label is not None:
-            _lossy_after_fold = (
-                self._lossless_then_lossy
-                and strategy
-                not in {
-                    CompressionStrategy.DIFF,
-                    CompressionStrategy.CODE_AWARE,
-                    CompressionStrategy.PASSTHROUGH,
-                }
-                and _ll_label != "lossless_diff"
-                and not self._looks_like_diff(content)
+            # Diffs, code and explicit passthrough keep the fold as it is: no
+            # lossy pass and no terminal normalisation, however weak the fold.
+            # A block below the lossy min_chars floor ships its fold too: the
+            # floor keeps every lossy compressor off it, Kompress-after-fold
+            # included.
+            _fold_is_final = (
+                self._keeps_file_bytes(content, strategy) or _ll_label == "lossless_diff"
             )
+            _lossy_after_fold = (
+                self._lossless_then_lossy and not _fold_is_final and not _BELOW_LOSSY_FLOOR.get()
+            )
+            fold_result: tuple[str, int, list[str], bool] = (
+                _ll_content,
+                _estimate_tokens(_ll_content),
+                [_ll_label],
+                True,
+            )
+            # Same order as the Rust live zone: a fold at or below the target
+            # ratio of the input is enough on its own (Kompress may still layer
+            # on top, below). A weaker fold competes with the lossy compressor
+            # run on the input (never on the folded text, whose headers a
+            # line-dropping compressor could separate from their rows). The
+            # lossy result needs the same margin over the fold as
+            # Kompress-after-fold, since it gives up reversibility.
+            # Except a search fold of rows with clocks (git blame, Java logs,
+            # `ts=14:10:10`): it is what keeps those records out of the search,
+            # log and tabular compressors, which drop them, so it ships however
+            # weak it is (#5041). Tabular is here because the Python detector
+            # takes the comma of a `Nov 24, 2026 10:00:10 AM` log for a CSV
+            # delimiter. And except a block admitted below the lossy min_chars
+            # floor only for its fold: the floor keeps the lossy compressor
+            # off it.
+            clock_rows = (
+                strategy
+                in (
+                    CompressionStrategy.SEARCH,
+                    CompressionStrategy.LOG,
+                    CompressionStrategy.TABULAR,
+                )
+                and _ll_label == "lossless_search"
+                and has_clock(content)
+            )
+            if (
+                not _fold_is_final
+                and not clock_rows
+                and not _BELOW_LOSSY_FLOOR.get()
+                and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content)
+            ):
+                # A losing or refused result must not leave its CCR entries
+                # behind: they would take room from a later tool result.
+                with defer_writes() as held:
+                    lossy = self._apply_strategy_to_content(
+                        content,
+                        strategy,
+                        context,
+                        language,
+                        question,
+                        bias,
+                        _allow_embedded=False,
+                        _lossless_stage=False,
+                    )
+                # With markers on, tool output rejects an unmarked lossy result
+                # of these strategies (#1307), so it must not displace the fold.
+                unrecoverable = (
+                    _REVERSIBILITY_GATED.get()
+                    and self.config.ccr_inject_marker
+                    and strategy in self.LOSSY_UNMARKED_STRATEGIES
+                    and not _CCR_HASH_MARKER_RE.search(lossy[0])
+                )
+                if (
+                    not unrecoverable
+                    and lossy[1] <= fold_result[1] * (1 - self._lossy_min_extra_savings)
+                    and keep_deferred(held)
+                ):
+                    self._record_to_toin(
+                        strategy=strategy,
+                        content=content,
+                        compressed=lossy[0],
+                        original_tokens=original_tokens,
+                        compressed_tokens=lossy[1],
+                        language=language,
+                        context=context,
+                    )
+                    return lossy
+                return fold_result
             if _lossy_after_fold:
-                _fold_tokens = _estimate_tokens(_ll_content)
                 try:
-                    _komp, _komp_tokens = self._try_ml_compressor(_ll_content, context, question)
+                    with defer_writes() as held:
+                        _komp, _komp_tokens = self._try_ml_compressor(
+                            _ll_content, context, question
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("lossy-after-fold failed: %s", exc)
                     _komp, _komp_tokens = None, None
                 if (
                     _komp is not None
                     and _komp_tokens is not None
-                    and _komp_tokens <= _fold_tokens * (1 - self._lossy_min_extra_savings)
+                    and _komp_tokens <= fold_result[1] * (1 - self._lossy_min_extra_savings)
                     and len(_komp) < len(_ll_content)
+                    and keep_deferred(held)
                 ):
                     return (
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
-                        bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
+                        bool(_CCR_HASH_MARKER_RE.search(_komp)),
                     )
-            return _ll_content, _estimate_tokens(_ll_content), [_ll_label], True
+            return fold_result
 
         # CCR/lossy mode, nothing foldable (code/json/text/mixed) and no relevance
         # split → fall through to the lossy compressors below (kompress /
@@ -5539,7 +5877,7 @@ class ContentRouter(Transform):
         # through to the EXISTING built-in dispatch UNCHANGED.
         external = self._try_external_compressor(content, strategy, context, question)
         if external is not None:
-            return (*external, bool(CCR_RETRIEVAL_MARKER_RE.search(external[0])))
+            return (*external, bool(_CCR_HASH_MARKER_RE.search(external[0])))
 
         try:
             if strategy == CompressionStrategy.CODE_AWARE:
@@ -5875,9 +6213,11 @@ class ContentRouter(Transform):
             # actually shorter — never inflating, never doing worse than the
             # strategy output. Code, diffs, and tables stay out of lossy ML;
             # TEXT/KOMPRESS already ran it, and SMART_CRUSHER uses the
-            # zero-savings fallback above.
+            # zero-savings fallback above. Blocks below the lossy min_chars
+            # floor get no layer either: the floor keeps Kompress off them.
             if (
                 self._lossless_then_lossy
+                and not _BELOW_LOSSY_FLOOR.get()
                 and compressed is not None
                 and compressed_tokens is not None
                 and strategy
@@ -5889,7 +6229,8 @@ class ContentRouter(Transform):
                 and not self._looks_like_diff(content)
             ):
                 try:
-                    _layer_k, _layer_kt = self._try_ml_compressor(compressed, context, question)
+                    with defer_writes() as held:
+                        _layer_k, _layer_kt = self._try_ml_compressor(compressed, context, question)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("lossless_then_lossy layer failed: %s", exc)
                     _layer_k, _layer_kt = None, None
@@ -5898,6 +6239,7 @@ class ContentRouter(Transform):
                     and _layer_kt is not None
                     and _layer_kt <= compressed_tokens * (1 - self._lossy_min_extra_savings)
                     and len(_layer_k) < len(compressed)
+                    and keep_deferred(held)
                 ):
                     compressed, compressed_tokens = _layer_k, _layer_kt
                     actual_strategy = CompressionStrategy.KOMPRESS
@@ -5945,19 +6287,20 @@ class ContentRouter(Transform):
                     output=compressed,
                     error=error,
                 )
-            self._record_to_toin(
-                strategy=strategy,
-                content=content,
-                compressed=compressed,
-                original_tokens=original_tokens,
-                compressed_tokens=compressed_tokens,
-                language=language,
-                context=context,
-            )
+            if _lossless_stage:  # the re-entry's caller records the winner
+                self._record_to_toin(
+                    strategy=strategy,
+                    content=content,
+                    compressed=compressed,
+                    original_tokens=original_tokens,
+                    compressed_tokens=compressed_tokens,
+                    language=language,
+                    context=context,
+                )
             reversible = (
                 compressed == content
                 or strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]
-                or bool(CCR_RETRIEVAL_MARKER_RE.search(compressed))
+                or bool(_CCR_HASH_MARKER_RE.search(compressed))
             )
             return compressed, compressed_tokens, strategy_chain, reversible
 
@@ -5978,20 +6321,21 @@ class ContentRouter(Transform):
             if dense is not None and dense[1] < original_tokens:
                 elided, elided_tokens = dense
                 strategy_chain.append("dense_elide")
-                self._record_to_toin(
-                    strategy=strategy,
-                    content=content,
-                    compressed=elided,
-                    original_tokens=original_tokens,
-                    compressed_tokens=elided_tokens,
-                    language=language,
-                    context=context,
-                )
+                if _lossless_stage:
+                    self._record_to_toin(
+                        strategy=strategy,
+                        content=content,
+                        compressed=elided,
+                        original_tokens=original_tokens,
+                        compressed_tokens=elided_tokens,
+                        language=language,
+                        context=context,
+                    )
                 return (
                     elided,
                     elided_tokens,
                     strategy_chain,
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(elided)),
+                    bool(_CCR_HASH_MARKER_RE.search(elided)),
                 )
         strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
         if _router_debug_enabled():
@@ -7440,6 +7784,7 @@ class ContentRouter(Transform):
         protect_analysis = kwargs.get(
             "protect_analysis_context", self.config.protect_analysis_context
         )
+        turn_breaks: frozenset[int] = kwargs.get("turn_breaks") or frozenset()
         min_tokens = int(kwargs.get("min_tokens_to_compress", 50) or 50)
         # Cache-safety knobs for content-block (Anthropic-format) handling:
         compress_assistant_text_blocks = kwargs.get(
@@ -7709,11 +8054,6 @@ class ContentRouter(Transform):
         collect_diagnostics = bool(kwargs.get("collect_diagnostics", False))
         _diag: dict[int, str] = {}  # slot_index → action string
 
-        # Check for analysis intent in the most recent user message
-        analysis_intent = False
-        if self.config.protect_analysis_context:
-            analysis_intent = self._detect_analysis_intent(messages)
-
         frozen_message_count = kwargs.get("frozen_message_count", 0)
         mutable_turn_start = max(frozen_message_count, last_assistant_index + 1)
 
@@ -7912,6 +8252,11 @@ class ContentRouter(Transform):
                     compress_assistant_text_blocks=compress_assistant_text_blocks,
                     prefix_replay_guaranteed=prefix_replay_guaranteed,
                     protect_prompt_text=prompt_turn,
+                    protect_user_code=(
+                        protect_analysis
+                        and role == "user"
+                        and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+                    ),
                     in_mutable_window=(i >= mutable_turn_start),
                     compression_store=kwargs.get("compression_store"),
                 )
@@ -8062,6 +8407,16 @@ class ContentRouter(Transform):
                 # structured, so the model treats it as data instead of
                 # retrying. Large build/test logs still take the lossy path.
                 if _is_small_shell_result(tool_name, content, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(content, tool_id=tool_call_id, msg_index=i)
+                    if small_fold is not None:
+                        result_slots[i] = {**message, "content": small_fold[0]}
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        route_counts["shell_small_result_fold"] = (
+                            route_counts.get("shell_small_result_fold", 0) + 1
+                        )
+                        if collect_diagnostics:
+                            _diag[i] = "compressed:shell_small_result_fold"
+                        continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
                     route_counts["shell_small_result"] = (
@@ -8077,6 +8432,16 @@ class ContentRouter(Transform):
             if role == "function":
                 function_name = message.get("name", "")
                 if _is_small_shell_result(function_name, content, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(content, tool_id=None, msg_index=i)
+                    if small_fold is not None:
+                        result_slots[i] = {**message, "content": small_fold[0]}
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        route_counts["shell_small_result_fold"] = (
+                            route_counts.get("shell_small_result_fold", 0) + 1
+                        )
+                        if collect_diagnostics:
+                            _diag[i] = "compressed:shell_small_result_fold"
+                        continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
                     route_counts["shell_small_result"] = (
@@ -8152,16 +8517,7 @@ class ContentRouter(Transform):
 
             # Protection: failed tool calls / error outputs stay verbatim
             # (issue #847). The model needs exact tracebacks to recover.
-            # Strong (>=2 distinct indicators) match only — a single
-            # keyword false-positives on benign outputs that mention
-            # errors. Above the size cap, fall through — LogCompressor
-            # preserves error lines in big logs.
-            if (
-                self.config.protect_error_outputs
-                and role == "tool"
-                and len(content) <= self.config.error_protection_max_chars
-                and content_has_strong_error_indicators(content)
-            ):
+            if role == "tool" and self._is_protected_error(content):
                 result_slots[i] = message
                 transforms_applied.append("router:protected:error_output")
                 route_counts.setdefault("error_protected", 0)
@@ -8175,9 +8531,7 @@ class ContentRouter(Transform):
             # checks but use the lightweight regex detector instead of the
             # full router chain.
             force_kompress = bool(getattr(self, "_runtime_force_kompress", False))
-            detection = (
-                _regex_detect_content_type(content) if force_kompress else _detect_content(content)
-            )
+            detection = self._detect_for_protection(content)
             is_code = detection.content_type == ContentType.SOURCE_CODE
 
             # Protection 2: Don't compress recent CODE
@@ -8191,9 +8545,24 @@ class ContentRouter(Transform):
                 continue
 
             # Protection 3: Don't compress CODE when analysis intent detected
-            if protect_analysis and analysis_intent and is_code:
-                result_slots[i] = message
-                transforms_applied.append("router:protected:analysis_context")
+            # The intent is the one in force when message i was first sent, never a
+            # later turn's: a follow-up would flip the verdict and rewrite cached history.
+            if (
+                protect_analysis
+                and is_code
+                and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+            ):
+                # A user turn may still take the information-preserving folds
+                # (pasted grep output reads as code). Tool output stays verbatim:
+                # it may be a file read the model will edit from.
+                compacted = self._lossless_compact_excluded(content) if role == "user" else None
+                if compacted is not None:
+                    folded, kind = compacted
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:analysis_context:lossless_{kind}")
+                else:
+                    result_slots[i] = message
+                    transforms_applied.append("router:protected:analysis_context")
                 route_counts["analysis_ctx"] += 1
                 if collect_diagnostics:
                     _diag[i] = "protected:analysis_context"
@@ -8223,9 +8592,11 @@ class ContentRouter(Transform):
             # Key on the request policy and effective compressor inputs too:
             # identical content can produce different results under each.
             # Tool ground truth is gated against lossy-unrecoverable results below
-            # (#1307). Partition its cache namespace so a gated tool entry is never
-            # served from — or poisons — an ungated entry for byte-identical content.
-            enforce_reversibility = role == "tool"
+            # (#1307); legacy `role: function` results are tool output too, as in
+            # the block path. Partition its cache namespace so a gated tool entry is
+            # never served from — or poisons — an ungated entry for byte-identical
+            # content.
+            enforce_reversibility = role in ("tool", "function")
             content_key = self._content_cache_key(
                 content, gated=enforce_reversibility, bias=msg_bias, context=context
             )
@@ -8386,7 +8757,15 @@ class ContentRouter(Transform):
             if max_workers <= 1 or len(pending_tasks) == 1:
                 # Single task or parallelism disabled — compress inline
                 task_results = []
-                for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
+                for (
+                    _,
+                    task_content,
+                    task_ctx,
+                    task_bias,
+                    _,
+                    task_gated,
+                    task_detection,
+                ) in pending_tasks:
                     t0 = time.perf_counter()
                     with defer_writes(replay_admission_in_order) as held:
                         deadline_s = (
@@ -8423,7 +8802,8 @@ class ContentRouter(Transform):
                             # context now and run `_run` inside it on the worker
                             # thread so it observes exactly what the calling thread
                             # would have.
-                            _watchdog_ctx = copy_context()
+                            with _reversibility_gated(task_gated):
+                                _watchdog_ctx = copy_context()
                             worker = threading.Thread(
                                 target=_watchdog_ctx.run,
                                 args=(_run,),
@@ -8448,12 +8828,13 @@ class ContentRouter(Transform):
                             else:
                                 r = box["result"]
                         else:
-                            r = self.compress(
-                                task_content,
-                                context=task_ctx,
-                                bias=task_bias,
-                                precomputed_detection=task_detection,
-                            )
+                            with _reversibility_gated(task_gated):
+                                r = self.compress(
+                                    task_content,
+                                    context=task_ctx,
+                                    bias=task_bias,
+                                    precomputed_detection=task_detection,
+                                )
                         compress_ms = (time.perf_counter() - t0) * 1000
                         task_results.append((r, compress_ms))
                     held_writes.append(held)
@@ -8489,8 +8870,17 @@ class ContentRouter(Transform):
                 task_results = []
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
-                    for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
-                        _task_ctx_snapshot = copy_context()
+                    for (
+                        _,
+                        task_content,
+                        task_ctx,
+                        task_bias,
+                        _,
+                        task_gated,
+                        task_detection,
+                    ) in pending_tasks:
+                        with _reversibility_gated(task_gated):
+                            _task_ctx_snapshot = copy_context()
                         futures.append(
                             executor.submit(
                                 _task_ctx_snapshot.run,
@@ -8561,7 +8951,7 @@ class ContentRouter(Transform):
                             getattr(result, "unrecoverable_sections", False)
                             or (
                                 result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                                and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                                and not _CCR_HASH_MARKER_RE.search(result.compressed)
                             )
                         )
                     ):
@@ -8819,8 +9209,8 @@ class ContentRouter(Transform):
           Byte-recoverable (``search_unheading`` reproduces the original). Gated
           on the dedicated ``_try_detect_search`` — the general classifier calls
           grep-over-code SOURCE_CODE and would wrongly reject it.
-        * LOG (build/test/app logs) -> ANSI strip + run-collapse. Recoverable
-          modulo non-semantic ANSI color (``expand_runs`` restores the lines).
+        * LOG (build/test/app logs) -> run-collapse. Byte-exact
+          (``expand_runs`` restores the lines, colour codes included).
         * JSON -> whitespace-minify. **Data-lossless** (``json.loads`` equals the
           original object) — same information, fewer tokens. NOT byte-exact.
 
@@ -8847,7 +9237,10 @@ class ContentRouter(Transform):
             try:
                 # A registered provider is authoritative for excluded-tool
                 # compaction; fall back to the built-in folds only if it raises.
-                return self._validate_provider_output(provider(content))
+                supplied = self._validate_provider_output(provider(content))
+                if supplied and not self._lossless_candidate_verified(content, supplied[0]):
+                    return None
+                return supplied
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "lossless provider failed; using built-in compaction",
@@ -8977,7 +9370,13 @@ class ContentRouter(Transform):
         return stamped >= 2 and other * 2 <= len(rows)
 
     def _content_cache_key(
-        self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
+        self,
+        content: str,
+        *,
+        gated: bool = False,
+        bias: float = 1.0,
+        context: str = "",
+        below_lossy_floor: bool = False,
     ) -> str:
         """Scope all message shapes to this request's compression policy."""
         return content_cache_key(
@@ -8989,6 +9388,7 @@ class ContentRouter(Transform):
             skip_kompress=self._runtime_skip_kompress,
             bias=bias,
             context=context,
+            below_lossy_floor=below_lossy_floor,
         )
 
     def _get_tool_bias(self, tool_name: str) -> float:
@@ -9287,6 +9687,15 @@ class ContentRouter(Transform):
         out = self._lite_rules.apply(text)
         return out if out != text else None
 
+    def _detect_for_protection(self, content: str) -> DetectionResult:
+        """Content type for the protections; regex-only when Kompress is forced."""
+        if getattr(self, "_runtime_force_kompress", False):
+            return _regex_detect_content_type(content)
+        return _detect_content(content)
+
+    def _reads_as_source(self, text: str) -> bool:
+        return self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -9308,6 +9717,7 @@ class ContentRouter(Transform):
         compress_assistant_text_blocks: bool = False,
         prefix_replay_guaranteed: bool = False,
         protect_prompt_text: bool = False,
+        protect_user_code: bool = False,
         in_mutable_window: bool | None = None,
         compression_store: Any = None,
     ) -> dict[str, Any]:
@@ -9376,6 +9786,8 @@ class ContentRouter(Transform):
                 caller's prompt (the opening task or the newest user turn) and stay
                 verbatim even when ``skip_user`` is False; tool_result blocks in the
                 same message are still compressible.
+            protect_user_code: If True (the user asked for analysis), text blocks
+                in this user message that read as code stay verbatim.
 
         Returns:
             Transformed message with compressed content blocks.
@@ -9402,6 +9814,8 @@ class ContentRouter(Transform):
             if role in ("tool", "function")
             else 0
         )
+        # Error protection of that whole result, computed once on first use.
+        shell_result_error: bool | None = None
 
         # Role-based gate for `text` blocks. Tool/function roles are tool
         # outputs and compress freely; assistant defaults to skip (cache
@@ -9435,7 +9849,9 @@ class ContentRouter(Transform):
             # message-level approximation; this is the per-block
             # guarantee that we never bust an explicit cache key.
             if _carries_cache_control(block) and not (
-                fresh_turn and block.get("type") == "tool_result"
+                fresh_turn
+                and block.get("type") == "tool_result"
+                and _breakpoint_ends_content(block)
             ):
                 new_blocks.append(block)
                 if route_counts is not None:
@@ -9613,7 +10029,9 @@ class ContentRouter(Transform):
                         {
                             **block,
                             "content": (
-                                [{"type": "text", "text": folded}] if _tr_list_form else folded
+                                _rewrap_tool_result_text(tool_content, folded)
+                                if _tr_list_form
+                                else folded
                             ),
                         }
                     )
@@ -9637,6 +10055,30 @@ class ContentRouter(Transform):
                 # the string-form path above. Build/test logs above the floor
                 # still go through lossy compression.
                 if _is_small_shell_result(tool_name, tool_text, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(
+                        tool_text,
+                        tool_id=tool_use_id,
+                        msg_index=None,
+                        is_error=block.get("is_error") is True,
+                    )
+                    if small_fold is not None:
+                        new_blocks.append(
+                            {
+                                **block,
+                                "content": (
+                                    _rewrap_tool_result_text(tool_content, small_fold[0])
+                                    if _tr_list_form
+                                    else small_fold[0]
+                                ),
+                            }
+                        )
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        if route_counts is not None:
+                            route_counts["shell_small_result_fold"] = (
+                                route_counts.get("shell_small_result_fold", 0) + 1
+                            )
+                        any_compressed = True
+                        continue
                     new_blocks.append(block)
                     transforms_applied.append("router:shell_small_result_verbatim")
                     if route_counts is not None:
@@ -9646,20 +10088,9 @@ class ContentRouter(Transform):
                     continue
 
                 # Protection: failed tool calls / error outputs stay verbatim
-                # (issue #847). `is_error` is Anthropic's explicit failure
-                # flag and suffices alone; the indicator scan catches error
-                # text without the flag but requires >=2 distinct keywords
-                # so benign outputs mentioning errors don't skip compression.
-                # Above the size cap, fall through — LogCompressor preserves
-                # error lines in big logs.
-                if (
-                    self.config.protect_error_outputs
-                    and isinstance(tool_text, str)
-                    and len(tool_text) <= self.config.error_protection_max_chars
-                    and (
-                        block.get("is_error") is True
-                        or content_has_strong_error_indicators(tool_text)
-                    )
+                # (issue #847); `is_error` is Anthropic's explicit failure flag.
+                if isinstance(tool_text, str) and self._is_protected_error(
+                    tool_text, is_error=block.get("is_error") is True
                 ):
                     new_blocks.append(block)
                     transforms_applied.append("router:protected:error_output")
@@ -9686,10 +10117,15 @@ class ContentRouter(Transform):
                     # gated (#1307), so it keys into the gated namespace like the
                     # string path: an ungated entry for the same bytes must not
                     # answer this lookup before the gate runs (#4477).
+                    below_floor = len(tool_text) <= min_chars
                     compressed_content, was_compressed = self._compress_block_content(
                         content=tool_text,
                         content_key=self._content_cache_key(
-                            tool_text, bias=bias, context=block_context, gated=True
+                            tool_text,
+                            bias=bias,
+                            context=block_context,
+                            gated=True,
+                            below_lossy_floor=below_floor,
                         ),
                         context=block_context,
                         bias=bias,
@@ -9702,13 +10138,14 @@ class ContentRouter(Transform):
                         details_prefix="tool",
                         enforce_reversibility=True,
                         compression_store=compression_store,
+                        below_lossy_floor=below_floor,
                     )
                     if compressed_content is not None:
                         new_blocks.append(
                             {
                                 **block,
                                 "content": (
-                                    [{"type": "text", "text": compressed_content}]
+                                    _rewrap_tool_result_text(tool_content, compressed_content)
                                     if _tr_list_form
                                     else compressed_content
                                 ),
@@ -9762,6 +10199,36 @@ class ContentRouter(Transform):
                         )
                         and shell_result_chars < _shell_result_min_chars()
                     ):
+                        # Error protection reads the whole result: its
+                        # indicators can sit in different fragments.
+                        if shell_result_error is None:
+                            shell_result_error = self._is_protected_error(
+                                _join_tool_result_text_blocks(
+                                    [
+                                        b
+                                        for b in content_blocks
+                                        if isinstance(b, dict)
+                                        and b.get("type") == "text"
+                                        and isinstance(b.get("text"), str)
+                                    ]
+                                )
+                            )
+                        small_fold = (
+                            None
+                            if shell_result_error
+                            else self._small_result_fold(
+                                block["text"], tool_id=_msg_tool_id or None, msg_index=None
+                            )
+                        )
+                        if small_fold is not None:
+                            new_blocks.append({**block, "text": small_fold[0]})
+                            transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                            if route_counts is not None:
+                                route_counts["shell_small_result_fold"] = (
+                                    route_counts.get("shell_small_result_fold", 0) + 1
+                                )
+                            any_compressed = True
+                            continue
                         new_blocks.append(block)
                         transforms_applied.append("router:shell_small_result_verbatim")
                         if route_counts is not None:
@@ -9817,15 +10284,27 @@ class ContentRouter(Transform):
                             route_counts["already_compressed"] += 1
                         continue
 
+                    if protect_user_code and role == "user" and self._reads_as_source(text_content):
+                        new_blocks.append(block)
+                        transforms_applied.append("router:protected:analysis_context")
+                        if route_counts is not None:
+                            route_counts["analysis_ctx"] = route_counts.get("analysis_ctx", 0) + 1
+                        continue
+
                     # Two-tier compression cache → shared helper. A role:"tool" /
                     # "function" message in block-list form is tool output, the
                     # same ground truth as its string form, so it gets the same
                     # #1307 gate and the gated cache namespace (#4477).
                     enforce_reversibility = role in ("tool", "function")
+                    below_floor = len(text_content) <= min_chars
                     compressed_content, _was_compressed = self._compress_block_content(
                         content=text_content,
                         content_key=self._content_cache_key(
-                            text_content, bias=1.0, context=context, gated=enforce_reversibility
+                            text_content,
+                            bias=1.0,
+                            context=context,
+                            gated=enforce_reversibility,
+                            below_lossy_floor=below_floor,
                         ),
                         context=context,
                         bias=1.0,
@@ -9838,6 +10317,7 @@ class ContentRouter(Transform):
                         details_prefix="text",
                         enforce_reversibility=enforce_reversibility,
                         compression_store=compression_store,
+                        below_lossy_floor=below_floor,
                     )
                     if compressed_content is not None:
                         new_blocks.append({**block, "text": compressed_content})
@@ -9871,6 +10351,7 @@ class ContentRouter(Transform):
         details_prefix: str,
         enforce_reversibility: bool = False,
         compression_store: Any = None,
+        below_lossy_floor: bool = False,
     ) -> tuple[str | None, bool]:
         """Apply two-tier cache lookup + compression to a single content string.
 
@@ -9891,6 +10372,9 @@ class ContentRouter(Transform):
             compressed_details: Optional list mutated with compression details.
             strategy_label: Transform label prefix (e.g. ``"tool_result"``).
             details_prefix: Compressed-details prefix (e.g. ``"tool"``).
+            below_lossy_floor: The block is admitted below the lossy
+                ``min_chars`` floor only for its lossless fold, so the fold
+                ships without a lossy compressor competing with it.
 
         Returns:
             Tuple of ``(compressed_content_or_None, was_compressed)``.
@@ -9985,7 +10469,8 @@ class ContentRouter(Transform):
             getattr(_blk_ccr_store, "write_seq", None) if _blk_ccr_store is not None else None
         )
         t0 = time.perf_counter()
-        result = self.compress(content, context=context, bias=bias)
+        with _reversibility_gated(enforce_reversibility), _below_lossy_floor(below_lossy_floor):
+            result = self.compress(content, context=context, bias=bias)
         _blk_store_wrote = (
             _blk_write_seq_before is not None
             and _blk_ccr_store is not None
@@ -10066,7 +10551,7 @@ class ContentRouter(Transform):
                     getattr(result, "unrecoverable_sections", False)
                     or (
                         result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                        and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                        and not _CCR_HASH_MARKER_RE.search(result.compressed)
                     )
                 )
             ):
@@ -10119,10 +10604,51 @@ class ContentRouter(Transform):
             self._record_frozen_verdict(content_key, False)
         return None, False
 
+    def _analysis_intent_when_first_sent(
+        self,
+        messages: list[dict[str, Any]],
+        i: int,
+        turn_breaks: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Whether the request that first carried ``messages[i]`` asks for analysis.
+
+        That request ends at the next model reply, so later turns cannot change
+        the verdict. Any user message of the turn can ask, before or after
+        ``messages[i]``. A reply is first sent with the turn after it, so only
+        that turn counts when a user message directly follows. Tool results, and
+        replies that called tools, still serve the user turn before them.
+
+        ``turn_breaks`` are indexes where a turn also ends before that message:
+        a model reply the caller's view left out.
+        """
+        in_scope = []
+        for j in range(i + 1, len(messages)):
+            if j in turn_breaks or messages[j].get("role") == "assistant":
+                break
+            if messages[j].get("role") == "user":
+                in_scope.append(messages[j])
+        answered_by_user = (
+            messages[i].get("role") == "assistant"
+            and bool(in_scope)
+            and messages[i + 1].get("role") == "user"
+        )
+        if not answered_by_user:
+            # Walk back through the nearest turn that holds a user message.
+            found_user = False
+            for j in range(i, -1, -1):
+                role = messages[j].get("role")
+                if role == "user":
+                    in_scope.append(messages[j])
+                    found_user = True
+                if found_user and (j in turn_breaks or role == "assistant"):
+                    break
+        return any(self._detect_analysis_intent([message]) for message in in_scope)
+
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
 
-        Looks at the most recent user message for analysis keywords.
+        Looks at the text the user typed in the most recent user message, as a
+        string or as text parts. Tool results and harness reminders do not count.
 
         Args:
             messages: Conversation messages.
@@ -10157,18 +10683,20 @@ class ContentRouter(Transform):
             "clean up",
         }
 
-        # Find most recent user message
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    content_lower = content.lower()
-                    for keyword in analysis_keywords:
-                        if keyword in content_lower:
-                            return True
-                break
+        def asks(text: str) -> bool:
+            text = text.lower()
+            return any(keyword in text for keyword in analysis_keywords)
 
-        return False
+        if not asks(extract_user_query(messages, latest_user_turn_only=True)):
+            return False
+        # The word may only be an identifier in a pasted source part (`error_code`),
+        # so the rest of what the user typed decides, when there is any.
+        message = next(m for m in reversed(messages) if m.get("role") == "user")
+        content = message.get("content")
+        if not isinstance(content, list):
+            return True
+        prose = [text for text in typed_text_parts(content) if not self._reads_as_source(text)]
+        return any(asks(text) for text in prose) if prose else True
 
     def should_apply(
         self,

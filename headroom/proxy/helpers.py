@@ -3106,7 +3106,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     """True when the request history already contains a ``headroom_retrieve`` call.
 
     Anthropic emits it as an assistant ``tool_use`` content block; OpenAI as an
-    assistant ``tool_calls[].function.name``. When such a reference is present in
+    assistant ``tool_calls[].function.name``; Responses as a ``function_call``
+    input item. When such a reference is present in
     history but the tool is not re-declared in ``tools``, the provider rejects
     the whole request (``400 Tool reference 'headroom_retrieve' not found``,
     #2440). Used to force sticky re-injection on the sessionless path.
@@ -3118,6 +3119,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        if msg.get("type") == "function_call" and msg.get("name") == CCR_TOOL_NAME:
+            return True
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
@@ -3141,7 +3144,7 @@ def history_references_ccr_tool(messages: Any) -> bool:
 
 def apply_session_sticky_ccr_tool(
     *,
-    provider: Literal["anthropic", "openai", "google"],
+    provider: Literal["anthropic", "openai", "openai_responses", "google"],
     session_id: str | None,
     request_id: str | None,
     existing_tools: list[dict[str, Any]] | None,
@@ -3174,8 +3177,11 @@ def apply_session_sticky_ccr_tool(
     """
     from headroom.ccr.tool_calls import client_retrieval_tool_name
 
-    if provider not in ("anthropic", "openai", "google"):
+    if provider not in ("anthropic", "openai", "openai_responses", "google"):
         raise ValueError(f"unsupported provider: {provider!r}")
+
+    if existing_tools and not isinstance(existing_tools, list):
+        return existing_tools, False  # malformed: the provider's to reject
 
     tools_out: list[dict[str, Any]] = list(existing_tools) if existing_tools else []
     # Only default Headroom aliases claim ownership, not arbitrary MCP servers.
@@ -4517,7 +4523,9 @@ def inject_tool_search_deferral(
     deferred = 0
     dropped_cache_control = False
     dropped_marker: dict[str, Any] | None = None
-    last_resident_real: dict[str, Any] | None = None
+    # Index into ``out``, not the tool itself: relocating the breakpoint replaces
+    # that slot with a copy and never writes onto the caller's dict (#4172).
+    last_resident_real_idx: int | None = None
     resident_has_cache_control = False
 
     # Clients disagree on casing and leading namespace markers for the same tool:
@@ -4536,7 +4544,7 @@ def inject_tool_search_deferral(
             # tools stay resident and unchanged.
             out.append(tool)
             if isinstance(tool, dict) and not tool.get("type"):
-                last_resident_real = tool
+                last_resident_real_idx = len(out) - 1
                 resident_has_cache_control = resident_has_cache_control or bool(
                     tool.get("cache_control")
                 )
@@ -4558,10 +4566,17 @@ def inject_tool_search_deferral(
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
-    if dropped_cache_control and not resident_has_cache_control and last_resident_real is not None:
-        last_resident_real["cache_control"] = (
+    # The marker goes on a shallow copy so the caller's ``tools`` stay unchanged.
+    if (
+        dropped_cache_control
+        and not resident_has_cache_control
+        and last_resident_real_idx is not None
+    ):
+        anchored = dict(out[last_resident_real_idx])
+        anchored["cache_control"] = (
             dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
         )
+        out[last_resident_real_idx] = anchored
     return out
 
 
