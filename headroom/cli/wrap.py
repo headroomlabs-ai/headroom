@@ -2046,7 +2046,7 @@ def _reset_unrecorded_claude_tool_search() -> None:
         payload["env"] = env
     else:
         payload.pop("env", None)
-    _write_text(path, json.dumps(payload, indent=2) + "\n")
+    _write_text(path, json.dumps(payload, indent=2) + "\n", root=None)
 
 
 def _manifest_owns_claude_settings(manifest: Any, settings_path: Path) -> bool:

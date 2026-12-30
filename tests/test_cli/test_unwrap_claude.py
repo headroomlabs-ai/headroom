@@ -1345,3 +1345,32 @@ def test_unwrap_claude_reset_tool_search_survives_provider_rollback(
     saved_env = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert "ENABLE_TOOL_SEARCH" not in saved_env
     assert saved_env["KEEP"] == "1"
+
+
+def test_unwrap_claude_reset_tool_search_follows_user_settings_symlink(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    # CLAUDE_CONFIG_DIR is user scope even when placed under cwd via a symlink.
+    target = tmp_path / "real-profile"
+    target.mkdir()
+    (target / "settings.json").write_text(
+        json.dumps({"env": {"ENABLE_TOOL_SEARCH": "false"}}), encoding="utf-8"
+    )
+    project = tmp_path / "repo"
+    project.mkdir()
+    (project / "claude-profile").symlink_to(target, target_is_directory=True)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "./claude-profile")
+    monkeypatch.delenv("CLAUDE_CODE_USE_FOUNDRY", raising=False)
+
+    result = runner.invoke(
+        main,
+        ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy", "--reset-tool-search"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads((target / "settings.json").read_text(encoding="utf-8")) == {}
