@@ -102,7 +102,11 @@ if (process.argv[2] === '--serve') {
     const archive = path.join(directory, 'archive.tgz');
     const extracted = path.join(directory, 'extracted');
     try {
-      fs.writeFileSync(path.join(directory, 'manifest.json'), '{"version":1}');
+      // GNU tar pads its output. Give gzip enough non-repeating data to stay
+      // below OpenClaw's expansion limit on both GNU tar and bsdtar.
+      const { randomBytes } = require('node:crypto');
+      const manifestText = JSON.stringify({ version: 1, fixture: randomBytes(512).toString('base64') });
+      fs.writeFileSync(path.join(directory, 'manifest.json'), manifestText);
       fs.mkdirSync(extracted);
       execFileSync('tar', ['-czf', archive, '-C', directory, 'manifest.json']);
       const dist = path.join(process.cwd(), 'node_modules', 'openclaw', 'dist');
@@ -112,10 +116,10 @@ if (process.argv[2] === '--serve') {
       const manifest = await readWorkerBundleArchiveManifest(archive, { maxEntries: 10, maxExpandedBytes: 1024 });
       assert.equal(manifest.length, 1);
       assert.equal(manifest[0].path, 'manifest.json');
-      assert.equal(manifest[0].size, 13);
+      assert.equal(manifest[0].size, Buffer.byteLength(manifestText));
       const { extractArchive } = await import('openclaw/plugin-sdk/archive');
       await extractArchive({ archivePath: archive, destDir: extracted, timeoutMs: 5000 });
-      assert.equal(fs.readFileSync(path.join(extracted, 'manifest.json'), 'utf8'), '{"version":1}');
+      assert.equal(fs.readFileSync(path.join(extracted, 'manifest.json'), 'utf8'), manifestText);
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
