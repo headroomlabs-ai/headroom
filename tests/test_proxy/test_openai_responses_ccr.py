@@ -128,6 +128,7 @@ def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved():
         calls = _install_two_call_retry(app)
 
         recording_handler = MagicMock()
+        recording_handler.config.max_retrieval_rounds = 3
         recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
         recording_handler.handle_response = AsyncMock(
             return_value={
@@ -177,6 +178,7 @@ def test_ccr_intercept_exception_is_reraised_not_swallowed():
         _install_two_call_retry(app)
 
         failing_handler = MagicMock()
+        failing_handler.config.max_retrieval_rounds = 3
         failing_handler.has_ccr_tool_calls = MagicMock(return_value=True)
         failing_handler.handle_response = AsyncMock(side_effect=RuntimeError("ccr-store-blew-up"))
         server.ccr_response_handler = failing_handler
@@ -701,3 +703,89 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
     assert payload["error"]["type"] == "server_error"
     assert payload["error"]["code"] == "proxy_error"
     assert payload["error"]["message"] == "Unable to safely complete streamed CCR retrieval."
+
+
+def test_unstored_mixed_turn_replays_without_unencrypted_reasoning():
+    """store:false: the continuation drops reasoning it cannot replay, keeps the
+    client call with a "not run" output, and the first call asks for encrypted
+    reasoning."""
+    from headroom.cache.compression_store import get_compression_store
+    from headroom.ccr.tool_calls import NOT_RUN_OUTPUT
+
+    hash_key = get_compression_store().store(original="[1,2,3]", compressed="[]")
+    app = _make_app()
+    with TestClient(app) as client:
+        calls: list[dict] = []
+
+        async def fake_retry(method, url, headers, body, stream=False, **kwargs):
+            calls.append(body)
+            if len(calls) == 1:
+                assert kwargs["body_mutated"], "the include change must reach the upstream bytes"
+            if len(calls) > 1:
+                return _final_response(url)
+            first = _tool_call_response(url, hash_key)
+            payload = first.json()
+            payload["output"] = [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {
+                    "type": "function_call",
+                    "call_id": "call_r",
+                    "name": "read_file",
+                    "arguments": "{}",
+                },
+                *payload["output"],
+            ]
+            return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+        app.state.proxy._retry_request = fake_retry
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5-codex",
+                "input": [{"role": "user", "content": "look it up"}],
+                "tools": [
+                    _RETRIEVE_TOOL,
+                    {"type": "function", "name": "read_file", "parameters": {}},
+                ],
+                "store": False,
+                "stream": False,
+            },
+            headers={"Authorization": "Bearer sk-test"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert "reasoning.encrypted_content" in calls[0]["include"]
+    replay = calls[1]["input"]
+    assert not any(item.get("type") == "reasoning" for item in replay)
+    outputs = {i["call_id"]: i["output"] for i in replay if i.get("type") == "function_call_output"}
+    assert outputs["call_r"] == NOT_RUN_OUTPUT
+    assert "[1,2,3]" in outputs["call_1"]
+
+
+def test_bypass_request_keeps_its_include():
+    """x-headroom-bypass: the client's body goes upstream as sent."""
+    app = _make_app()
+    with TestClient(app) as client:
+        calls: list[dict] = []
+
+        async def fake_retry(method, url, headers, body, stream=False, **kwargs):
+            calls.append({"body": body, **kwargs})
+            return _final_response(url)
+
+        app.state.proxy._retry_request = fake_retry
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5-codex",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [_RETRIEVE_TOOL],
+                "store": False,
+                "include": [],
+                "stream": False,
+            },
+            headers={"Authorization": "Bearer sk-test", "x-headroom-bypass": "true"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert calls[0]["body"]["include"] == []
+    assert not calls[0]["body_mutated"]
