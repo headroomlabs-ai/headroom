@@ -1594,3 +1594,155 @@ def test_no_routing_init_does_not_claim_legacy_symlink_record_after_repoint(
 
     saved = json.loads((personal_dir / "settings.json").read_text(encoding="utf-8"))
     assert saved["env"]["ANTHROPIC_BASE_URL"] == url
+
+
+def _write_legacy_alias_record(live_init_cli: Any, key_path: Path, value: str | None) -> None:
+    rpath = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(json.dumps({str(key_path): value}), encoding="utf-8")
+
+
+def test_unwrap_claude_lone_legacy_alias_route_defers_and_keeps_proxy_running(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    url = "http://127.0.0.1:8787"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    settings = work_dir / "settings.json"
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}}), encoding="utf-8"
+    )
+    current_link = tmp_path / "current"
+    current_link.symlink_to(work_dir, target_is_directory=True)
+    # Lone legacy record keyed by symlink spelling (no resolved canonical key).
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work_dir))
+    _write_legacy_alias_record(live_init_cli, current_link / "settings.json", url)
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli, "_stop_local_proxy_for_unwrap", lambda p: stopped.append(p) or "stopped"
+    )
+    offers: list[str] = []
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (offers.append(u), True)[1],
+    )
+
+    first = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert first.exit_code == 0, first.output
+    assert stopped == []
+    assert offers == []
+    saved_env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert saved_env["ANTHROPIC_BASE_URL"] == url
+
+    _make_stdin_interactive(monkeypatch)
+    retry = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert retry.exit_code == 0, retry.output
+    assert offers == [url]
+    assert (
+        json.loads(settings.read_text(encoding="utf-8")).get("env", {}).get("ANTHROPIC_BASE_URL")
+        is None
+    )
+    assert stopped == [8787]
+
+
+def test_init_no_routing_with_lone_legacy_alias_defers_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    url = "http://127.0.0.1:8787"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    settings = work_dir / "settings.json"
+    settings.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": url}}), encoding="utf-8")
+    current_link = tmp_path / "current"
+    current_link.symlink_to(work_dir, target_is_directory=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work_dir))
+    _write_legacy_alias_record(live_init_cli, current_link / "settings.json", url)
+    profile = live_init_cli._runtime_profile(True)
+    ownership = live_init_cli._claude_owned_routing(profile, None, settings)
+    assert ownership.base_url is None
+    assert ownership.pending_url == url
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_init_no_routing_with_lone_alias_changed_url_does_not_offer_stale_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    interactive: bool,
+) -> None:
+    recorded_url = "http://127.0.0.1:8787"
+    actual_url = "http://127.0.0.1:9300"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    settings = work_dir / "settings.json"
+    settings.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": actual_url}}), encoding="utf-8")
+    current_link = tmp_path / "current"
+    current_link.symlink_to(work_dir, target_is_directory=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work_dir))
+    _write_legacy_alias_record(live_init_cli, current_link / "settings.json", recorded_url)
+    if interactive:
+        _make_stdin_interactive(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr(
+        live_init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda u, path: (asked.append(u), True)[1],
+    )
+    profile = live_init_cli._runtime_profile(True)
+    ownership = live_init_cli._claude_owned_routing(profile, None, settings)
+    assert asked == []
+    assert ownership.base_url is None
+    assert ownership.pending_url is None
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_conflicting_direct_url_and_alias_null_records_preserve_gateway(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+    via_symlink: bool,
+) -> None:
+    url = "http://127.0.0.1:8787"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    settings = work_dir / "settings.json"
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": url, "KEEP": "1"}}), encoding="utf-8"
+    )
+    current_link = tmp_path / "current"
+    current_link.symlink_to(work_dir, target_is_directory=True)
+
+    # Pre-consolidation conflict: direct URL claim vs alias no-routing.
+    rpath = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(
+        json.dumps({str(settings): url, str(current_link / "settings.json"): None}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(current_link if via_symlink else work_dir))
+    assert not wrap_cli._headroom_owns_claude_user_route(settings, url, 8787)
+    profile = live_init_cli._runtime_profile(True)
+    ownership = live_init_cli._claude_owned_routing(profile, None, settings)
+    assert ownership.base_url is None
+
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+    stopped: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli, "_stop_local_proxy_for_unwrap", lambda p: stopped.append(p) or "stopped"
+    )
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+    assert stopped == []

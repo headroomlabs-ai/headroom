@@ -1780,7 +1780,7 @@ def _claude_route_record_items(
     return [
         (key, value)
         for key, value in records.items()
-        if key == target or (not Path(key).parent.is_symlink() and os.path.realpath(key) == target)
+        if key == target or os.path.realpath(key) == target
     ]
 
 
@@ -1801,30 +1801,30 @@ def _headroom_owns_claude_user_route(
 ) -> bool:
     """Whether init or a provider-scope install wrote *base_url* to user settings.
 
-    An init that predates routing records left no proof of what it wrote, so only
-    the exact URL it writes, for *port* or its saved port, counts as its own.
+    Only an unambiguous canonical record (or verified manifest/provider install)
+    grants automatic removal; conflicting or alias-only legacy records do not.
     """
     from headroom.cli.init import (
         _GLOBAL_PROFILE,
         _claude_proxy_url,
+        _claude_routing_evidence,
         _claude_routing_records,
         _load_manifest_quietly,
     )
     from headroom.install.state import list_manifests
 
     records = _claude_routing_records(_GLOBAL_PROFILE)
-    items = _claude_route_record_items(settings_path, records or {})
-    if any(url is None for _, url in items) and any(url is not None for _, url in items):
-        # Pre-consolidation records disagree about this file: keep the route.
-        return False
-    if any(url == base_url for _, url in items):
+    kind, recorded = _claude_routing_evidence(records, settings_path)
+    if kind == "canonical" and recorded == base_url:
         return True
+    if kind == "conflict":
+        return False
     for manifest in list_manifests():
         tool_env = manifest.tool_envs.get("claude")
         written = tool_env.get("ANTHROPIC_BASE_URL") if isinstance(tool_env, dict) else None
         if written == base_url and _manifest_owns_claude_settings(manifest, settings_path):
             return True
-    if records is not None or not hookless_port_fallback:
+    if records is not None or not hookless_port_fallback or kind != "none":
         return False
     init_manifest = _load_manifest_quietly(_GLOBAL_PROFILE)
     ports = {port} if init_manifest is None else {port, init_manifest.port}
@@ -1874,19 +1874,23 @@ def _confirm_legacy_claude_route(url: str, path: Path, payload: Mapping[str, Any
     records = _claude_routing_records(_GLOBAL_PROFILE)
     pending_match = False
     if records is not None:
-        items = _claude_route_record_items(path, records)
-        if items:
-            # Only re-offer the exact URL deferred earlier.
-            pending_match = any(
-                bool(
-                    recorded
-                    and recorded.startswith(_LEGACY_ROUTING_PENDING)
-                    and recorded.removeprefix(_LEGACY_ROUTING_PENDING) == url
-                )
-                for _, recorded in items
+        from headroom.cli.init import _claude_routing_evidence
+
+        kind, recorded = _claude_routing_evidence(records, path)
+        if kind == "canonical":
+            pending_match = bool(
+                recorded
+                and recorded.startswith(_LEGACY_ROUTING_PENDING)
+                and recorded.removeprefix(_LEGACY_ROUTING_PENDING) == url
             )
             if not pending_match:
                 return None
+        elif kind == "alias_only":
+            pending_match = recorded == url
+            if not pending_match:
+                return None
+        elif kind == "conflict":
+            return None
     if not pending_match and not _payload_has_claude_init_hook(payload):
         return None
     if not sys.stdin or not sys.stdin.isatty():
@@ -8491,6 +8495,19 @@ def claude(
 # ======================================================================
 
 
+def _claude_user_route_points_to_port(port: int) -> bool:
+    """True when user settings still hold a bare loopback route to *port*."""
+    from headroom.cli.init import _claude_proxy_url
+
+    path = claude_user_settings_path()
+    payload = _read_settings_dict(path)
+    if payload is None:
+        return False
+    env = payload.get("env")
+    url = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    return isinstance(url, str) and url == _claude_proxy_url(port)
+
+
 def _warn_if_proxy_env_leaked(port: int) -> None:
     """Issue #2238: surface a proxy URL that survived unwrap in the live shell.
 
@@ -8645,6 +8662,12 @@ def unwrap_claude(
     clean_unwrap = True
     if no_stop_proxy:
         click.echo("  Kept proxy stop disabled (--no-stop-proxy).")
+        clean_unwrap = False
+    elif _claude_user_route_points_to_port(port):
+        click.echo(
+            f"  Kept local proxy on port {port} running: user settings still route to "
+            "it (pending route confirmation)."
+        )
         clean_unwrap = False
     else:
         clean_unwrap = _echo_claude_unwrap_route_cleanup(_unwrap_claude_route_cleanup(port), port)
