@@ -84,6 +84,7 @@ from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
+from ..utils import extract_user_query
 from . import mixed_content as _mixed_content
 from .base import Transform
 from .compression_policy import cache_write_multiplier_for_ttl
@@ -8221,6 +8222,7 @@ class ContentRouter(Transform):
                     compress_assistant_text_blocks=compress_assistant_text_blocks,
                     prefix_replay_guaranteed=prefix_replay_guaranteed,
                     protect_prompt_text=prompt_turn,
+                    protect_user_code=protect_analysis and analysis_intent,
                     in_mutable_window=(i >= mutable_turn_start),
                     compression_store=kwargs.get("compression_store"),
                 )
@@ -8495,9 +8497,7 @@ class ContentRouter(Transform):
             # checks but use the lightweight regex detector instead of the
             # full router chain.
             force_kompress = bool(getattr(self, "_runtime_force_kompress", False))
-            detection = (
-                _regex_detect_content_type(content) if force_kompress else _detect_content(content)
-            )
+            detection = self._detect_for_protection(content)
             is_code = detection.content_type == ContentType.SOURCE_CODE
 
             # Protection 2: Don't compress recent CODE
@@ -9635,6 +9635,12 @@ class ContentRouter(Transform):
         out = self._lite_rules.apply(text)
         return out if out != text else None
 
+    def _detect_for_protection(self, content: str) -> DetectionResult:
+        """Content type for the protections; regex-only when Kompress is forced."""
+        if getattr(self, "_runtime_force_kompress", False):
+            return _regex_detect_content_type(content)
+        return _detect_content(content)
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -9656,6 +9662,7 @@ class ContentRouter(Transform):
         compress_assistant_text_blocks: bool = False,
         prefix_replay_guaranteed: bool = False,
         protect_prompt_text: bool = False,
+        protect_user_code: bool = False,
         in_mutable_window: bool | None = None,
         compression_store: Any = None,
     ) -> dict[str, Any]:
@@ -9724,6 +9731,8 @@ class ContentRouter(Transform):
                 caller's prompt (the opening task or the newest user turn) and stay
                 verbatim even when ``skip_user`` is False; tool_result blocks in the
                 same message are still compressible.
+            protect_user_code: If True (the user asked for analysis), text blocks
+                in this user message that read as code stay verbatim.
 
         Returns:
             Transformed message with compressed content blocks.
@@ -10220,6 +10229,18 @@ class ContentRouter(Transform):
                             route_counts["already_compressed"] += 1
                         continue
 
+                    if (
+                        protect_user_code
+                        and role == "user"
+                        and self._detect_for_protection(text_content).content_type
+                        == ContentType.SOURCE_CODE
+                    ):
+                        new_blocks.append(block)
+                        transforms_applied.append("router:protected:analysis_context")
+                        if route_counts is not None:
+                            route_counts["analysis_ctx"] = route_counts.get("analysis_ctx", 0) + 1
+                        continue
+
                     # Two-tier compression cache → shared helper. A role:"tool" /
                     # "function" message in block-list form is tool output, the
                     # same ground truth as its string form, so it gets the same
@@ -10536,7 +10557,8 @@ class ContentRouter(Transform):
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
 
-        Looks at the most recent user message for analysis keywords.
+        Looks at the text the user typed in the most recent user message, as a
+        string or as text parts. Tool results and harness reminders do not count.
 
         Args:
             messages: Conversation messages.
@@ -10571,18 +10593,8 @@ class ContentRouter(Transform):
             "clean up",
         }
 
-        # Find most recent user message
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    content_lower = content.lower()
-                    for keyword in analysis_keywords:
-                        if keyword in content_lower:
-                            return True
-                break
-
-        return False
+        typed = extract_user_query(messages, latest_user_turn_only=True).lower()
+        return any(keyword in typed for keyword in analysis_keywords)
 
     def should_apply(
         self,
