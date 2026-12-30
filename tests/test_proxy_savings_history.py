@@ -23,6 +23,25 @@ from headroom.proxy.savings_tracker import HEADROOM_SAVINGS_PATH_ENV_VAR, Saving
 from headroom.proxy.server import ProxyConfig, create_app
 
 
+def _route_shared_resolver_at(fake_litellm, monkeypatch, name_map=None):
+    """Point headroom.pricing's shared rate resolver at this test's fake catalog.
+
+    ``_estimate_input_cost_usd`` prices through
+    :func:`headroom.pricing.counterfactual.resolve_rates` — one definition of the
+    long-context tier and the 5m/1h write rates — so a fake catalog installed only
+    on this module's ``litellm`` global would be bypassed by it.
+    """
+    from headroom.pricing.counterfactual import resolve_rates
+
+    monkeypatch.setattr("headroom.pricing.counterfactual._litellm", lambda: fake_litellm)
+    monkeypatch.setattr(
+        "headroom.pricing.litellm_pricing.resolve_litellm_model",
+        name_map if name_map is not None else (lambda model: model),
+    )
+    resolve_rates.cache_clear()
+    return resolve_rates
+
+
 def _record_request(
     client: TestClient,
     *,
@@ -83,6 +102,10 @@ def test_savings_tracker_helpers_normalize_inputs_and_paths(tmp_path, monkeypatc
         "cache_savings_usd": 0.0,
         "total_input_tokens": 0,
         "total_input_cost_usd": 0.0,
+        # Absent from the legacy tuple shape: 0 means "tier unknown".
+        "request_input_tokens": 0,
+        "request_cache_read_tokens": 0,
+        "cache_read_cost_usd": None,
         "output_tokens_saved": 0,
         "output_tokens": 0,
         "output_savings_usd": 0.0,
@@ -147,6 +170,7 @@ def test_savings_tracker_sanitizes_legacy_state_and_applies_retention(tmp_path):
         "tool_schema_savings_usd": 0.0,
         "cache_read_tokens": 0,
         "cache_savings_usd": 0.0,
+        "cache_read_cost_usd": 0.0,
         "total_input_tokens": 0,
         "total_input_cost_usd": 0.0,
         "output_tokens_saved": 0,
@@ -169,6 +193,9 @@ def test_savings_tracker_sanitizes_legacy_state_and_applies_retention(tmp_path):
             "cache_savings_usd": 0.0,
             "total_input_tokens": 0,
             "total_input_cost_usd": 0.0,
+            "request_input_tokens": 0,
+            "request_cache_read_tokens": 0,
+            "cache_read_cost_usd": None,
             "output_tokens_saved": 0,
             "output_tokens": 0,
             "output_savings_usd": 0.0,
@@ -203,6 +230,7 @@ def test_non_dict_savings_state_resets_to_default(tmp_path):
         "tool_schema_savings_usd": 0.0,
         "cache_read_tokens": 0,
         "cache_savings_usd": 0.0,
+        "cache_read_cost_usd": 0.0,
         "total_input_tokens": 0,
         "total_input_cost_usd": 0.0,
         "output_tokens_saved": 0,
@@ -258,6 +286,9 @@ def test_record_compression_savings_skips_empty_updates_and_normalizes_timestamp
             "model": "gpt-4o",
             "total_tokens_saved": 10,
             "compression_savings_usd": 0.01,
+            "cache_read_tokens": 0,
+            "cache_savings_usd": 0.0,
+            "cache_read_cost_usd": 0.0,
             "total_input_tokens": 120,
             "total_input_cost_usd": 0.24,
         },
@@ -268,6 +299,9 @@ def test_record_compression_savings_skips_empty_updates_and_normalizes_timestamp
             "model": "gpt-4o",
             "total_tokens_saved": 15,
             "compression_savings_usd": 0.015,
+            "cache_read_tokens": 0,
+            "cache_savings_usd": 0.0,
+            "cache_read_cost_usd": 0.0,
             "total_input_tokens": 180,
             "total_input_cost_usd": 0.36,
         },
@@ -415,13 +449,13 @@ def test_savings_tracker_save_survives_directory_fsync_failure(tmp_path, monkeyp
 
 
 def test_litellm_resolution_and_savings_estimation_fallbacks(monkeypatch):
-    def fake_cost_per_token(*, model, prompt_tokens, completion_tokens):
+    def fake_cost_per_token(*, model, prompt_tokens, completion_tokens, **_kw):
+        # A numeric (input, output) pair, like LiteLLM's, and tolerant of the
+        # slice kwarg it is called with: the billed-cache-rate fallback reads the
+        # result as cost/token, so a dict or a strict signature would resolve
+        # every unpublished cache rate to 0 — the bug this PR fixes.
         if model in {"gpt-4o", "anthropic/claude-sonnet-4-6"}:
-            return {
-                "model": model,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-            }
+            return (prompt_tokens * 0.002, completion_tokens * 0.0)
         raise RuntimeError("unknown model")
 
     fake_litellm = SimpleNamespace(
@@ -433,6 +467,13 @@ def test_litellm_resolution_and_savings_estimation_fallbacks(monkeypatch):
     )
     monkeypatch.setattr(savings_tracker_module, "LITELLM_AVAILABLE", True)
     monkeypatch.setattr(savings_tracker_module, "litellm", fake_litellm)
+    _route_shared_resolver_at(
+        fake_litellm,
+        monkeypatch,
+        name_map=lambda model: (
+            "anthropic/claude-sonnet-4-6" if model == "claude-sonnet-4-6" else model
+        ),
+    )
 
     assert savings_tracker_module._resolve_litellm_model("gpt-4o") == "gpt-4o"
     assert (
@@ -597,6 +638,13 @@ def test_input_cost_counts_cache_reads_when_uncached_input_is_zero(monkeypatch):
     )
     monkeypatch.setattr(savings_tracker_module, "LITELLM_AVAILABLE", True)
     monkeypatch.setattr(savings_tracker_module, "litellm", fake_litellm)
+    _route_shared_resolver_at(
+        fake_litellm,
+        monkeypatch,
+        name_map=lambda model: (
+            "anthropic/claude-sonnet-4-6" if model == "claude-sonnet-4-6" else model
+        ),
+    )
 
     cost = savings_tracker_module._estimate_input_cost_usd(
         "claude-sonnet-4-6",
@@ -1077,6 +1125,7 @@ def test_savings_tracker_rollup_carries_exact_cache_read_cost_per_provider(tmp_p
     )
     monkeypatch.setattr(savings_tracker_module, "LITELLM_AVAILABLE", True)
     monkeypatch.setattr(savings_tracker_module, "litellm", fake_litellm)
+    _route_shared_resolver_at(fake_litellm, monkeypatch)
     tracker = SavingsTracker(
         path=str(tmp_path / "proxy_savings.json"),
         max_history_points=100,
