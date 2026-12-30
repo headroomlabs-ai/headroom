@@ -61,7 +61,7 @@ COPY headroom/ headroom/
 ARG HEADROOM_EXTRAS=proxy,code,bedrock,redis
 # Install the exact versions uv.lock resolved, not whatever the ranges in
 # pyproject.toml allow today; the build backend is pinned the same way.
-ARG MATURIN_VERSION=1.16.0
+ARG MATURIN_VERSION=1.17.1
 # `uv pip install` ignores [tool.uv] override-dependencies (uv.lock only), so
 # pass them explicitly: the image gets the security overrides the lock has
 # (pillow 13 over fastembed's <13 cap).
