@@ -179,6 +179,26 @@ def test_state_none_resends_previous_turn_bytes(monkeypatch):
     assert second[: len(first)] == first
 
 
+def test_state_none_compress_keeps_a_callers_pinned_prefix(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    client = TestClient(
+        create_app(_config()), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    )
+    pinned = _turns()[0]  # holds a log that compression would otherwise cut
+    messages = pinned + [{"role": "user", "content": "next"}]
+    with client:
+        body = client.post(
+            "/v1/compress",
+            json={
+                "model": "claude-sonnet-4-5",
+                "messages": messages,
+                "config": {"frozen_message_count": len(pinned)},
+            },
+        ).json()
+
+    assert body["messages"][: len(pinned)] == pinned
+
+
 def test_state_full_keeps_session_memory():
     proxy = _drive_two_turns()
 

@@ -41,6 +41,7 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
+from ..presets import preset_set_env_keys
 from .compression_store import pin_request_entries, store_refused_this_pass
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,15 @@ def prefix_replay_enabled(environ: Mapping[str, str] = os.environ) -> bool:
     if not mode:
         return environ.get("HEADROOM_STATE", "").strip().lower() == "none"
     return mode == "replay"
+
+
+def replay_chosen_by_operator() -> bool:
+    """True when the operator set ``HEADROOM_PREFIX_MODE=replay``, rather than
+    getting replay from ``HEADROOM_STATE=none`` or a preset."""
+    return (
+        os.environ.get(PREFIX_MODE_ENV, "").strip().lower() == "replay"
+        and PREFIX_MODE_ENV not in preset_set_env_keys()
+    )
 
 
 def _memo_budget_bytes() -> int:

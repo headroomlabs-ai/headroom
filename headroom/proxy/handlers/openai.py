@@ -122,6 +122,7 @@ from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
+    replay_chosen_by_operator,
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
@@ -13137,6 +13138,10 @@ class OpenAIHandlerMixin:
             comp_cache = None
             session_tracker = None
             _replay = prefix_replay_enabled()
+            if _replay and frozen_message_count and not replay_chosen_by_operator():
+                # A caller that pins its forwarded prefix gets it back verbatim.
+                # Only an operator who asked for replay trades that contract.
+                _replay = False
             if _replay:
                 _replay_tenant = memo_tenant(resolve_tenant_key(request)[0], request.headers)
             # Namespaced with a NUL separator so sidecar sessions can
