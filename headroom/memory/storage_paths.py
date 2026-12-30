@@ -65,6 +65,10 @@ def guard_memory_db_path(
             # refuse symlinks in the root path itself (e.g. repo/alias/.headroom
             # where alias points outside the repository).
             fsutil.check_write_path(root)
+            if create_parent:
+                # A fresh store: its .headroom may sit in a directory that does
+                # not exist yet, and the confined walk below opens the root.
+                fsutil.makedirs_confined(root, root=fsutil.nearest_existing_dir(root))
     if root is None:
         if create_parent:
             raw_path.parent.mkdir(parents=True, exist_ok=True)

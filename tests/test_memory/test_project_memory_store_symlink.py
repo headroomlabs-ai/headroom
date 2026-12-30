@@ -81,6 +81,17 @@ def test_guard_creates_parent_of_store_outside_the_project(tmp_path: Path) -> No
     assert db_path.parent.is_dir()
 
 
+def test_guard_creates_fresh_headroom_store_under_a_missing_directory(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    db_path = tmp_path / "new-workspace" / ".headroom" / "stores" / "memory.db"
+
+    guarded = guard_memory_db_path(db_path, create_parent=True, cwd=project)
+
+    assert guarded == db_path.resolve()
+    assert db_path.parent.is_dir()
+
+
 def test_storage_router_refuses_symlinked_project_headroom(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
