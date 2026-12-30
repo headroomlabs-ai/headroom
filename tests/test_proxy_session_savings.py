@@ -954,3 +954,95 @@ def test_stateless_tracker_does_not_accumulate_pending_session_deltas(tmp_path):
         )
     assert len(tracker.lifetime_response()["sessions"]) == DEFAULT_MAX_SESSIONS
     assert tracker._pending_session_deltas == {}
+
+
+def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires_idle_gap(
+    tmp_path,
+):
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t0 = now - timedelta(hours=25)
+    t_mid = now - timedelta(hours=10)
+    t1 = now - timedelta(hours=13)
+
+    # Seed saved sessions at t0 via worker A and flush.
+    worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-bridge",
+        timestamp=t0,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-gap",
+        timestamp=t0,
+    )
+    worker_a.flush()
+
+    # Worker B saves unrelated traffic at t_mid so disk stat changes while t0 rows remain.
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=20,
+        session_id="sess-other",
+        timestamp=t_mid,
+    )
+    worker_b.flush()
+
+    # Contiguous activity bridges t0 -> t1 (12h) -> now (13h).
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-bridge",
+        timestamp=t1,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=25,
+        session_id="sess-bridge",
+        timestamp=now,
+    )
+    # Genuine 25h inactivity gap for sess-gap (t0 -> now).
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=25,
+        session_id="sess-gap",
+        timestamp=now,
+    )
+
+    bridge_live = worker_a.session_response("sess-bridge")
+    assert bridge_live is not None
+    assert bridge_live["requests"] == 3
+    assert bridge_live["tokens_saved"] == 175
+    assert "first_activity_at" not in bridge_live
+
+    gap_live = worker_a.session_response("sess-gap")
+    assert gap_live is not None
+    assert gap_live["requests"] == 1
+    assert gap_live["tokens_saved"] == 25
+
+    worker_a.flush()
+    reloaded = SavingsTracker(path=str(path))
+    bridge_reloaded = reloaded.session_response("sess-bridge")
+    assert bridge_reloaded is not None
+    assert bridge_reloaded["requests"] == 3
+    assert bridge_reloaded["tokens_saved"] == 175
+
+    gap_reloaded = reloaded.session_response("sess-gap")
+    assert gap_reloaded is not None
+    assert gap_reloaded["requests"] == 1
+    assert gap_reloaded["tokens_saved"] == 25

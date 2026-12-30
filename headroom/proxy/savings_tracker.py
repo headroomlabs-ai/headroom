@@ -947,14 +947,17 @@ def _empty_session_entry() -> dict[str, Any]:
     return {**_empty_project_entry(), "local_input_tokens": None}
 
 
-def _normalize_sessions(raw: Any) -> dict[str, dict[str, Any]]:
-    """Sanitize a persisted per-session map, enforcing both bounds at load.
+def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict[str, Any]]:
+    """Sanitize a persisted per-session map, optionally enforcing bounds at load.
 
-    Idle-expired sessions are dropped here as well as on record: a proxy that
-    restarts after a day of downtime would otherwise re-carry every stale
-    session until some other session happened to record again. Entries with no
-    timestamp (hand-edited or foreign-written state) cannot be proven idle, so
-    they are retained here and during idle sweeps, bounded by the cap below.
+    Idle-expired sessions are dropped when ``expire_idle`` is true (startup
+    load): a proxy that restarts after a day of downtime would otherwise
+    re-carry every stale session until some other session happened to record
+    again. Cross-worker merge callers pass ``expire_idle=False`` so inactivity
+    and capacity limits run after combining disk rows with buffered deltas.
+    Entries with no timestamp (hand-edited or foreign-written state) cannot be
+    proven idle, so they are retained here and during idle sweeps, bounded by
+    the cap below.
     """
     if not isinstance(raw, dict):
         return {}
@@ -981,12 +984,13 @@ def _normalize_sessions(raw: Any) -> dict[str, dict[str, Any]]:
         last_activity = _parse_timestamp(entry.get("last_activity_at"))
         normalized["last_activity_at"] = _to_utc_iso(last_activity) if last_activity else None
         if (
-            normalized["last_activity_at"] is not None
+            expire_idle
+            and normalized["last_activity_at"] is not None
             and normalized["last_activity_at"] < idle_cutoff_iso
         ):
             continue
         sessions[key] = normalized
-    if len(sessions) > DEFAULT_MAX_SESSIONS:
+    if expire_idle and len(sessions) > DEFAULT_MAX_SESSIONS:
         kept = sorted(
             sessions.items(),
             key=lambda item: item[1]["last_activity_at"] or "",
@@ -1055,17 +1059,26 @@ def _merge_session_deltas(
         reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
     )
     merged: dict[str, dict[str, Any]] = {}
-    for key, entry in base_sessions.items():
-        last_activity = entry.get("last_activity_at")
-        if last_activity is not None and last_activity < idle_cutoff_iso:
-            continue
-        merged[key] = dict(entry)
-    for key, delta in deltas.items():
-        delta_ts = delta.get("last_activity_at")
-        if delta_ts is not None and delta_ts < idle_cutoff_iso:
-            continue
-        if key in merged:
-            entry = merged[key]
+    for key in dict.fromkeys([*base_sessions.keys(), *deltas.keys()]):
+        base = base_sessions.get(key)
+        delta = deltas.get(key)
+        if delta is not None:
+            delta_ts = delta.get("last_activity_at")
+            if delta_ts is not None and delta_ts < idle_cutoff_iso:
+                delta = None
+        if base is not None and delta is not None:
+            base_last = base.get("last_activity_at")
+            bridge_ts = _parse_timestamp(
+                delta.get("first_activity_at") or delta.get("last_activity_at")
+            )
+            if base_last is not None and bridge_ts is not None:
+                bridge_cutoff = _to_utc_iso(
+                    bridge_ts - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                )
+                if base_last < bridge_cutoff:
+                    base = None
+        if base is not None and delta is not None:
+            entry = dict(base)
             entry["requests"] = _coerce_int(entry.get("requests")) + _coerce_int(
                 delta.get("requests")
             )
@@ -1100,7 +1113,12 @@ def _merge_session_deltas(
             delta_ts = delta.get("last_activity_at")
             if delta_ts is not None and (base_ts is None or delta_ts > base_ts):
                 entry["last_activity_at"] = delta_ts
-        else:
+            merged[key] = entry
+        elif base is not None:
+            last_activity = base.get("last_activity_at")
+            if last_activity is None or last_activity >= idle_cutoff_iso:
+                merged[key] = dict(base)
+        elif delta is not None:
             fresh = _empty_session_entry()
             fresh["requests"] = _coerce_int(delta.get("requests"))
             fresh["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
@@ -1979,6 +1997,7 @@ class SavingsTracker:
                     "total_input_tokens": max(input_tokens_delta, 0),
                     "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
                     "local_input_tokens": local_input_tokens_delta,
+                    "first_activity_at": iso_ts,
                     "last_activity_at": iso_ts,
                 }
             else:
@@ -1998,6 +2017,9 @@ class SavingsTracker:
                     pending["local_input_tokens"] += local_input_tokens_delta
                 else:
                     pending["local_input_tokens"] = None
+                prev_first = pending.get("first_activity_at")
+                if prev_first is None or iso_ts < prev_first:
+                    pending["first_activity_at"] = iso_ts
                 prev_ts = pending.get("last_activity_at")
                 if prev_ts is None or iso_ts > prev_ts:
                     pending["last_activity_at"] = iso_ts
@@ -2076,7 +2098,7 @@ class SavingsTracker:
                     disk_raw = json.load(handle)
                 if not isinstance(disk_raw, dict):
                     return local_sessions
-                disk_sessions = _normalize_sessions(disk_raw.get("sessions"))
+                disk_sessions = _normalize_sessions(disk_raw.get("sessions"), expire_idle=False)
             except (OSError, json.JSONDecodeError):
                 return local_sessions
             self._disk_sessions_cache = (current_stat, disk_sessions)
@@ -2700,7 +2722,9 @@ class SavingsTracker:
                         with open(self._path, encoding="utf-8") as handle:
                             disk_raw = json.load(handle)
                         if isinstance(disk_raw, dict):
-                            disk_sessions = _normalize_sessions(disk_raw.get("sessions"))
+                            disk_sessions = _normalize_sessions(
+                                disk_raw.get("sessions"), expire_idle=False
+                            )
                             candidates = [
                                 parsed
                                 for src in (disk_sessions, self._pending_session_deltas)
