@@ -714,6 +714,9 @@ class SuspendedHookRunner:
             self._resume.cancel()
         self._resume = None
         self._suspend = None
+        if self.state != "done":
+            # A retry must not be handed the last re-drive again.
+            self.last_step = Step("done")
         self.state = "done"
 
 
@@ -752,8 +755,11 @@ class PendingTurn:
     # long-context tier follows each call's own prompt, never their sum.
     call_usages: list[NormalizedUsage] = field(default_factory=list)
     # A second response-half call while one is being driven would race the
-    # parked coroutine; the handler answers 409 instead.
+    # parked coroutine; the handler answers 409 instead. Stays set until every
+    # booking is written, also when the handler is cancelled meanwhile.
     in_flight: bool = False
+    # The bookings were handed to :func:`book_turn`: a retry adds no usage.
+    booked: bool = False
     # config.mode="ccr" with markers inserted and re-drive allowed: the
     # response half answers headroom_retrieve calls itself (see arm_ccr_redrive).
     ccr_armed: bool = False
@@ -786,9 +792,9 @@ class PendingTurn:
     # ``gateway.place_breakpoint`` marked this Anthropic body's transcript; a
     # re-drive marks its own the same way, or it pays the cached prefix again.
     breakpoint_placed: bool = False
-    # Usage of a relay that stopped before booking and handed its claim back
-    # (usage, billed, calls): booked on expiry only if this replica then wins
-    # the claim; a later relay here replaces it.
+    # Usage of a relay that stopped before booking (usage, billed, calls):
+    # booked on expiry, for a shared turn only if this replica then wins the
+    # claim; a later relay here replaces it.
     interrupted: tuple[Any, Any, list[Any]] | None = None
 
     @property
@@ -1153,6 +1159,15 @@ def _spawn(coro: Any) -> asyncio.Task[Any] | None:
     return task
 
 
+async def _shielded(coro: Any) -> Any:
+    """Await ``coro`` as a task that a cancel of the caller leaves running
+    (and that :data:`_BACKGROUND_TASKS` keeps alive until it ends)."""
+    task = asyncio.ensure_future(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return await asyncio.shield(task)
+
+
 async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: float) -> None:
     """Expire pending turns on a timer, so a turn whose relay never comes is
     booked even when no later request runs the lazy sweep."""
@@ -1317,6 +1332,30 @@ def turn_bookings(
     return [outcome, *later]
 
 
+async def book_turn(proxy: Any, turn: PendingTurn, bookings: list[RequestOutcome]) -> None:
+    """Write ``bookings`` in order, then settle ``turn``'s claim and let a retry
+    in. Run as its own task: a handler cancelled between two writes must not
+    drop the rest. A write that fails does not drop the ones after it; the
+    first failure is raised once all have been tried."""
+    failed: Exception | None = None
+    try:
+        for outcome in bookings:
+            try:
+                await proxy._record_request_outcome(outcome)
+            except Exception as exc:
+                logger.exception(
+                    "gateway turn %s: booking %s failed", turn.turn_id, outcome.request_id
+                )
+                failed = failed or exc
+    finally:
+        # A write that failed or was cut short may have run in part, so the
+        # claim is settled whatever happened, never handed out again.
+        settle_claim(proxy, turn)
+        turn.in_flight = False
+    if failed is not None:
+        raise failed
+
+
 async def book_late_relay(
     proxy: Any,
     turn_id: str,
@@ -1381,30 +1420,28 @@ async def book_claimed_late_relay(
     latency_ms: float | None,
 ) -> Any:
     """:func:`book_late_relay`, then settle this replica's claim on the shared
-    tombstone, also when the booking is cancelled or fails: the write is
-    shielded from a cancel and may still finish, and one that failed may have
-    booked part of the usage, so the correction must never be handed out again.
-    A cancel before the booking hands the claim back to a retry on any
-    replica."""
+    tombstone, in a task of its own: once the tombstone is taken the correction
+    is booked even when the handler is cancelled, and the claim stays guarded
+    until then. A booking that failed settles it too, as it may have booked
+    part of the usage."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     registry = getattr(proxy, "gateway_turns", None)
-    pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
-    if pending is not None:
-        # The relay can arrive in the same sweep that expired the turn,
-        # before the expiry's booking has run: settle after it.
+
+    async def book() -> Any:
         try:
-            await asyncio.wait({pending})
-        except asyncio.CancelledError:
+            pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
+            if pending is not None:
+                # The relay can arrive in the same sweep that expired the turn,
+                # before the expiry's booking has run: settle after it.
+                await asyncio.wait({pending})
+            return await book_late_relay(
+                proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+            )
+        finally:
             if shared is not None:
-                shared.release_dug_up(turn_id)  # nothing written yet
-            raise
-    try:
-        return await book_late_relay(
-            proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
-        )
-    finally:
-        if shared is not None:
-            shared.settle_dug_up(turn_id)
+                shared.settle_dug_up(turn_id)
+
+    return await _shielded(book())
 
 
 def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
@@ -1455,7 +1492,9 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
         try:
             bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
             draft = bookings[0]
-            if not recovered:
+            if not recovered and not turn.in_flight:
+                # (An evicted turn whose relay is in flight already holds what
+                # that relay reported: a retry of it has nothing to correct.)
                 bury_turn(proxy, turn, draft)
         except Exception:
             unclaim_turn(proxy, turn)  # nothing booked: a relay elsewhere may
@@ -2991,9 +3030,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     # What this relay adds, so a hand-back below can take it out again.
     turn.interrupted = None  # this relay's usage replaces an interrupted one's
     held_usage = (turn.usage, turn.billed, len(turn.call_usages))
+    held_rounds = turn.rounds
+    redriven = booking = False
     turn.in_flight = True
     try:
-        if usage is not None:
+        if usage is not None and not turn.booked:
             turn.usage = usage if turn.usage is None else turn.usage.merged_with(usage)
             turn.billed = usage if turn.billed is None else turn.billed.summed_with(usage)
             if status < 400:  # a failed call is not billed
@@ -3035,6 +3076,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                     await turn.runner.cancel()
                 step = Step("done", response=None)
             else:
+                redriven = True  # this round is answered: its usage stays
                 # Refresh the deadline: the gateway is actively working the
                 # turn. The owner's URL pin must last as long.
                 turn.deadline = time.time() + turn.ttl_seconds
@@ -3048,9 +3090,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if turn.outcome_draft is not None:
             bookings = turn_bookings(turn, turn.outcome_draft, status=status, latency_ms=latency_ms)
             turn.outcome_draft = None
-            for outcome in bookings:
-                await proxy._record_request_outcome(outcome)
-            settle_claim(proxy, turn)
+            turn.booked = booking = True
+            await _shielded(book_turn(proxy, turn, bookings))
         _emit_response_received(
             proxy, turn, final_response if final_response is not None else response, status
         )
@@ -3089,20 +3130,19 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             }
         )
     finally:
-        turn.in_flight = False
-        if turn.claimed and turn.outcome_draft is not None:
-            # Stopped (cancelled or failed) before the outcome write began:
-            # hand the claim back so a retry on any replica books the usage.
-            # An owner's retained copy forgets this relay's usage and asks
-            # Redis again before it books (the retry may have booked it).
-            turn.shared = True
-            calls = held_usage[2]
-            turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
-            turn.usage, turn.billed = held_usage[0], held_usage[1]
-            del turn.call_usages[calls:]
-            unclaim_turn(proxy, turn)
-        else:
-            # Stopped once the write began: it may have run, or (shielded from
-            # a cancel) still finish, so the claim is settled, never handed out
-            # again. A no-op when the booking above settled it.
-            settle_claim(proxy, turn)
+        if not booking:  # else book_turn ends the claim and in_flight
+            turn.in_flight = False
+            if turn.outcome_draft is not None and not redriven:
+                # Stopped (cancelled or failed) before booking began: forget
+                # what this relay added, as the retry adds it again, but keep
+                # it for the expiry in case no retry comes.
+                calls = held_usage[2]
+                turn.interrupted = (turn.usage, turn.billed, turn.call_usages[calls:])
+                turn.usage, turn.billed = held_usage[0], held_usage[1]
+                del turn.call_usages[calls:]
+                turn.rounds = held_rounds
+                if turn.claimed:
+                    # Hand the claim back so a retry on any replica books the
+                    # usage; a retained copy asks Redis again before it books.
+                    turn.shared = True
+                    unclaim_turn(proxy, turn)

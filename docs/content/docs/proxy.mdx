@@ -965,7 +965,7 @@ Send `request` to the provider exactly as given — it is the provider body with
 | `400` | `error.type = "invalid_request"` | Malformed JSON, missing or invalid `turn_id`, `status` not an HTTP status code, negative `latency_ms`, non-object `usage` or `response`, boolean or negative usage counts. |
 | `400` | `error.type = "missing_response"` | The turn carries `redrive` and `response` is absent. |
 | `404` | `error.type = "unknown_turn"` | Never registered (the request half returned no obligations), already finished (here or, for a shared usage-only turn, on another replica), or expired. |
-| `409` | `error.type = "turn_busy"` | A response-half call for this turn is already being driven. |
+| `409` | `error.type = "turn_busy"` | A response-half call for this turn is already being driven, or its usage is still being written. |
 | `400` | `error.type = "round_out_of_sequence"` | `round` is ahead of the round the turn is waiting for or, for a turn that expired, is not the round it was waiting for. Nothing is consumed: the right round can still be relayed. |
 | `503` | `error.type = "shared_store_unavailable"` | A shared usage-only turn whose claim Redis can neither confirm nor refuse right now. Retry the same call. |
 | `409` | `error.type = "round_already_answered"` | `round` names a round that was already answered with `done`. |

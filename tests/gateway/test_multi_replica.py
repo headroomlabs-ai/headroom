@@ -1891,9 +1891,9 @@ def test_an_overlapping_late_delivery_is_told_to_retry_and_books_once(
     assert consumed and isinstance(tombstone, dict)
     assert _relay(c, turn_id).status_code == 503
     assert _relay(b, turn_id).status_code == 503  # B's own handler is still on it
-    shared_b.release_dug_up(turn_id)  # it stopped before booking
-    assert _relay(c, turn_id).json()["status"] == "late"  # any replica may retry
-    assert _relay(b, turn_id).status_code == 404
+    shared_b.release(f"done:{turn_id}")  # no handler holds it (a lost reply)
+    assert _relay(b, turn_id).json()["status"] == "late"
+    assert _relay(c, turn_id).status_code == 404
     assert _late_bookings(spies) == [7]
 
 
@@ -1970,50 +1970,60 @@ def test_a_cancelled_late_booking_is_never_handed_out_again(replicas, monkeypatc
     assert not isinstance(proxy.gateway_shared_turns.dig_up(turn_id, None)[0], dict)
 
 
-def test_a_late_booking_cancelled_before_its_write_can_be_retried(replicas, monkeypatch):
+@pytest.mark.parametrize("shared", [True, False], ids=["shared-tombstone", "local-tombstone"])
+def test_a_late_booking_cancelled_before_its_write_is_still_booked(replicas, monkeypatch, shared):
     """Cancelled while waiting for the expiry's own booking, before any
-    correction was written: the claim is handed back, so a retry books it."""
+    correction was written: the correction is written once that booking ends,
+    with no retry, also when the tombstone was only in this process."""
     import asyncio
 
     from headroom.proxy import gateway_turn
 
-    _, b, _ = replicas
+    a, b, _ = replicas
+    replica = b if shared else a
+    if not shared:
+        monkeypatch.setattr(
+            a.app.state.proxy.gateway_shared_turns, "bury", lambda *args, **kwargs: False
+        )
     turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-cancelled-early")
-    proxy = b.app.state.proxy
-    tombstone, consumed = proxy.gateway_shared_turns.dig_up(turn_id, None)
-    assert consumed
+    proxy = replica.app.state.proxy
+    tombstone, consumed, _ = gateway_turn.dig_up_turn(proxy, turn_id, None)
+    assert consumed and tombstone is not None
     written: list[Any] = []
 
     async def book(*args: Any, **kwargs: Any) -> Any:
         written.append(args)
 
     async def cancelled_while_waiting() -> None:
-        expiry = asyncio.get_running_loop().create_future()  # never finishes
+        expiry = asyncio.get_running_loop().create_future()
         proxy.gateway_turns.expiry_bookings[turn_id] = expiry
         task = asyncio.ensure_future(
             gateway_turn.book_claimed_late_relay(
                 proxy, turn_id, tombstone, None, status=200, latency_ms=None
             )
         )
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert written == []
         del proxy.gateway_turns.expiry_bookings[turn_id]
+        expiry.set_result(None)
+        await _until(lambda: len(written) == 1)
 
     monkeypatch.setattr(gateway_turn, "book_late_relay", book)
     asyncio.run(cancelled_while_waiting())
-    assert written == []
-    assert proxy.gateway_shared_turns.dig_up(turn_id, None) == (tombstone, True)
+    assert gateway_turn.dig_up_turn(proxy, turn_id, None) == (None, False, False)
 
 
 class _CancelWhileWaitingForTheExpiry(dict):  # type: ignore[type-arg]
-    """``expiry_bookings`` whose first lookup of ``turn_id`` reports the
-    expiry's booking as still running and cancels the handler waiting on it."""
+    """``expiry_bookings`` whose first lookup of ``turn_id`` cancels the relay's
+    handler and reports the expiry's booking as running for a moment longer."""
 
     def __init__(self, turn_id: str) -> None:
         super().__init__()
         self.turn_id, self.fired = turn_id, False
+        self.handler: Any = None
 
     def get(self, key: Any, default: Any = None) -> Any:
         import asyncio
@@ -2021,9 +2031,10 @@ class _CancelWhileWaitingForTheExpiry(dict):  # type: ignore[type-arg]
         if key != self.turn_id or self.fired:
             return super().get(key, default)
         self.fired = True
-        loop = asyncio.get_running_loop()
-        loop.call_soon(asyncio.current_task().cancel)  # type: ignore[union-attr]
-        return loop.create_future()  # never finishes
+        self.handler.cancel()
+        expiry = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_later(0.05, expiry.set_result, None)
+        return expiry
 
 
 async def _until(done: Callable[[], bool], timeout: float = 5.0) -> None:
@@ -2047,6 +2058,7 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     usage's price, the expiry's estimate replaced, not doubled."""
     import asyncio
 
+    from headroom.proxy import gateway_turn
     from headroom.proxy import outcome as outcome_module
 
     model = "claude-sonnet-4-6"
@@ -2085,9 +2097,15 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
 
     monkeypatch.setattr(proxy, "_record_request_outcome", recorded)
     if timing == "before-write":
-        monkeypatch.setattr(
-            proxy.gateway_turns, "expiry_bookings", _CancelWhileWaitingForTheExpiry(turn_id)
-        )
+        waiting = _CancelWhileWaitingForTheExpiry(turn_id)
+        monkeypatch.setattr(proxy.gateway_turns, "expiry_bookings", waiting)
+        book = gateway_turn.book_claimed_late_relay
+
+        async def note_the_handler(*args: Any, **kwargs: Any) -> Any:
+            waiting.handler = asyncio.current_task()
+            return await book(*args, **kwargs)
+
+        monkeypatch.setattr(gateway_turn, "book_claimed_late_relay", note_the_handler)
     usage = {
         "input_tokens": 1_000,
         "cache_read_input_tokens": 8_000,
@@ -2098,14 +2116,11 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     # The middleware reports the cancelled endpoint as it does a disconnect.
     with pytest.raises(RuntimeError, match="No response returned"):
         client.post("/v1/compress/response", json=body)
-    if timing == "during-write":  # the shielded write finishes on its own
-        client.portal.call(_until, lambda: len(written) == 2)
+    # The booking finishes on its own, then settles the claim.
+    client.portal.call(_until, lambda: len(written) == 2)
+    client.portal.call(_until, lambda: not proxy.gateway_shared_turns._in_flight)
 
-    redelivered = client.post("/v1/compress/response", json=body)
-    if timing == "before-write":  # nothing was written: the claim was handed back
-        assert redelivered.json()["status"] == "late", redelivered.text
-    else:  # the write finished: the claim was settled
-        assert redelivered.status_code == 404, redelivered.text
+    assert client.post("/v1/compress/response", json=body).status_code == 404
     assert client.post("/v1/compress/response", json=body).status_code == 404
 
     assert [o.usage_correction for o in corrections] == [True]
@@ -2119,3 +2134,221 @@ def test_a_cancelled_late_relay_redelivered_books_one_correction(
     assert ledger["estimated_usd"] == 0
     assert ledger["measured_usd"] == pytest.approx(0.0174)
     assert tracker.get_period_cost() == pytest.approx(0.0174)
+
+
+# --------------------------------------------------------------------------- #
+# A response half cancelled anywhere on its way books each call exactly once   #
+# --------------------------------------------------------------------------- #
+
+
+class _SuspendedFirstWrite:
+    """The real accounting funnel, whose first write cancels the handler that
+    is booking and then waits for :meth:`finish`. ``written`` holds the
+    outcomes whose write finished."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import asyncio
+
+        from headroom.proxy import gateway_turn
+        from headroom.proxy import outcome as outcome_module
+
+        self.written: list[Any] = []
+        self._finish = threading.Event()
+        self._handler: Any = None
+        started = False
+        emit = outcome_module.emit_request_outcome
+
+        def noting_the_handler(step: Any) -> Any:
+            async def noted(*args: Any, **kwargs: Any) -> Any:
+                if self._handler is None:
+                    self._handler = asyncio.current_task()
+                return await step(*args, **kwargs)
+
+            return noted
+
+        async def write(proxy: Any, outcome: Any) -> None:
+            nonlocal started
+            if not started:
+                started = True
+                self._handler.cancel()
+                await _until(self._finish.is_set)
+            await emit(proxy, outcome)
+            self.written.append(outcome)
+
+        for name in ("apply_session_usage", "book_claimed_late_relay"):
+            step = getattr(gateway_turn, name)
+            monkeypatch.setattr(gateway_turn, name, noting_the_handler(step))
+        monkeypatch.setattr(outcome_module, "emit_request_outcome", write)
+
+    def finish(self) -> None:
+        self._finish.set()
+
+
+def _cancelled_relay(send: Callable[[], Any]) -> None:
+    # The middleware reports the cancelled endpoint as it does a disconnect.
+    with pytest.raises(RuntimeError, match="No response returned"):
+        send()
+
+
+@pytest.mark.parametrize("stopped", ["in-the-hook", "before-booking", "first-write"])
+def test_a_final_round_cancelled_and_retried_books_every_call_once(
+    make_headroom_client, monkeypatch, stopped
+):
+    """Two successful provider calls carry usage; the final handler is
+    cancelled and the gateway retries. The real ledger holds each call's bill
+    once, wherever the cancel landed."""
+    import asyncio
+
+    from headroom.proxy import gateway_turn
+    from headroom.proxy import outcome as outcome_module
+
+    client = make_headroom_client(cost_tracking_enabled=True)
+    proxy = client.app.state.proxy
+    tracker, metrics = proxy.cost_tracker, proxy.metrics
+    turn_id = _open_redrive_turn(client)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, first).json()["action"] == "redrive"
+    output_before = metrics.tokens_output_total
+    final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
+
+    if stopped == "first-write":
+        writes = _SuspendedFirstWrite(monkeypatch)
+        _cancelled_relay(lambda: _relay_round(client, turn_id, 1, final))
+        busy = _relay_round(client, turn_id, 1, final)  # the batch is still being written
+        assert busy.status_code == 409, busy.text
+        writes.finish()
+        client.portal.call(_until, lambda: len(writes.written) == 2)
+        written = writes.written
+    else:
+        written = []
+        emit = outcome_module.emit_request_outcome
+
+        async def noted(proxy_: Any, outcome: Any) -> None:
+            await emit(proxy_, outcome)
+            written.append(outcome)
+
+        monkeypatch.setattr(outcome_module, "emit_request_outcome", noted)
+        target, name = (
+            (gateway_turn.SuspendedHookRunner, "resume")
+            if stopped == "in-the-hook"
+            else (gateway_turn, "apply_session_usage")
+        )
+        real = getattr(target, name)
+
+        async def cancelled(*args: Any) -> Any:
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0) if stopped == "before-booking" else None
+            return await real(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, cancelled)
+            _cancelled_relay(lambda: _relay_round(client, turn_id, 1, final))
+        assert written == []
+
+    answer = _relay_round(client, turn_id, 1, final)
+    assert answer.status_code == 200 and answer.json()["action"] == "done", answer.text
+    assert answer.json()["billed_usage"]["output_tokens"] == 12
+    assert _relay_round(client, turn_id, 1, final).status_code == 404
+
+    assert [(o.output_tokens, o.usage_correction) for o in written] == [(5, False), (7, True)]
+    assert metrics.tokens_output_total == output_before + 12
+    bill = sum(
+        tracker.estimate_cost(model="gpt-4o", input_tokens=prompt, output_tokens=output)
+        for prompt, output in ((900, 5), (1200, 7))
+    )
+    assert bill > 0 and tracker.get_period_cost() == pytest.approx(bill)
+
+
+def test_a_failed_write_does_not_drop_the_calls_after_it(make_headroom_client, monkeypatch):
+    """The first of two bookings fails: the second is still recorded."""
+    client = make_headroom_client()
+    proxy = client.app.state.proxy
+    turn_id = _open_redrive_turn(client)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, first).json()["action"] == "redrive"
+    seen: list[int] = []
+
+    async def first_fails(outcome: Any) -> None:
+        seen.append(outcome.output_tokens)
+        if len(seen) == 1:
+            raise RuntimeError("ledger failed")
+
+    monkeypatch.setattr(proxy, "_record_request_outcome", first_fails)
+    final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
+    with pytest.raises(RuntimeError, match="ledger failed"):
+        _relay_round(client, turn_id, 1, final)
+    assert _relay_round(client, turn_id, 1, final).status_code == 200  # nothing left to book
+    assert seen == [5, 7]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["pending-turn", "late-relay"])
+def test_a_claim_stays_guarded_until_a_cancelled_handlers_write_ends(replicas, monkeypatch, late):
+    """B's handler is cancelled while its write is suspended: B and C answer
+    retry until the write has ended, then find the turn booked."""
+    a, b, c = replicas
+    if late:
+        turn_id = _expire_unrelayed(replicas, monkeypatch, "conv-cancelled-write-late")
+    else:
+        turn_id = compress(a, _chat(big_tool_history(), "conv-cancelled-write")).json()["turn_id"]
+    writes = _SuspendedFirstWrite(monkeypatch)
+    _cancelled_relay(lambda: _relay(b, turn_id))
+    assert [_relay(r, turn_id).status_code for r in (b, c)] == [503, 503]
+    writes.finish()
+    b.portal.call(_until, lambda: not b.app.state.proxy.gateway_shared_turns._in_flight)
+    assert [_relay(r, turn_id).status_code for r in (b, c)] == [404, 404]
+    assert [o.output_tokens for o in writes.written] == [7]
+
+
+def test_an_interrupted_final_round_is_booked_on_expiry(make_headroom_client, monkeypatch):
+    """The final handler stopped before booking and no retry came: expiry books
+    both calls' reported usage, once."""
+    from headroom.proxy import gateway_turn
+
+    client = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [client])
+    proxy = client.app.state.proxy
+    turn_id = _open_redrive_turn(client)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, first).json()["action"] == "redrive"
+    final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
+
+    async def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("replica shutting down")
+
+    output_before = proxy.metrics.tokens_output_total
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", stopped)
+        with pytest.raises(RuntimeError, match="shutting down"):
+            _relay_round(client, turn_id, 1, final)
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    client.portal.call(proxy.gateway_turns.sweep)
+    client.portal.call(_until, lambda: proxy.metrics.tokens_output_total >= output_before + 12)
+    assert _relay_round(client, turn_id, 1, final).status_code == 404
+    assert proxy.metrics.tokens_output_total == output_before + 12
+
+
+def test_a_turn_evicted_under_its_relay_leaves_nothing_to_correct(
+    make_headroom_client, monkeypatch
+):
+    """The registry evicts a turn while its relay is being handled, booking the
+    usage that relay carried; the handler then fails and the gateway retries.
+    The retry must not add the usage as a late correction."""
+    from headroom.proxy import gateway_turn
+
+    client = make_headroom_client(cost_tracking_enabled=True)
+    proxy = client.app.state.proxy
+    turn_id = compress(client, _chat(big_tool_history(), "conv-evicted")).json()["turn_id"]
+    output_before = proxy.metrics.tokens_output_total
+
+    async def evicted(proxy_: Any, turn: Any, usage: Any) -> Any:
+        proxy_.gateway_turns.pop(turn.turn_id)
+        gateway_turn.on_turn_expired(proxy_, turn)
+        raise RuntimeError("client went away")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_turn, "apply_session_usage", evicted)
+        with pytest.raises(RuntimeError, match="client went away"):
+            _relay(client, turn_id)
+    client.portal.call(_until, lambda: proxy.metrics.tokens_output_total == output_before + 7)
+    assert _relay(client, turn_id).status_code == 404
+    assert proxy.metrics.tokens_output_total == output_before + 7

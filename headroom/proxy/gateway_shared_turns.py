@@ -273,12 +273,9 @@ class SharedTurns:
     def unclaim(self, turn_id: str) -> bool:
         """Hand an unbooked claim back: the record is claimable by any replica
         again. ``False`` when Redis failed (a retry here still recovers it)."""
-        return self._unclaim(turn_id, int(TOMBSTONE_SECONDS * 1000))
-
-    def _unclaim(self, turn_id: str, extra_ms: int) -> bool:
-        """``extra_ms`` is the marker life the claim added: see :meth:`_claim`."""
         self.release(turn_id)
         key = self._prefix + turn_id
+        extra_ms = int(TOMBSTONE_SECONDS * 1000)
         done = self._guard.call(
             "write",
             lambda: self._unclaim_script(keys=[key], args=[self._marker, extra_ms]),
@@ -329,10 +326,9 @@ class SharedTurns:
 
     def dig_up(self, turn_id: str, round_no: int | None) -> tuple[Any, bool]:
         """``(tombstone, consumed)`` for a relay naming ``round_no``. Consumed
-        (claimed by this replica until :meth:`settle_dug_up` or
-        :meth:`release_dug_up`) only when the relay answers the tombstone's
-        round; a stale round leaves it as it was. Otherwise the first item is
-        what :meth:`_claim` answers: ``None``, :data:`CLAIMED`,
+        (claimed by this replica until :meth:`settle_dug_up`) only when the
+        relay answers the tombstone's round; a stale round leaves it as it was.
+        Otherwise the first item is what :meth:`_claim` answers: ``None``, :data:`CLAIMED`,
         :data:`TAKEN`, :data:`MINE` or :data:`UNAVAILABLE`."""
         name = f"done:{turn_id}"
         key = self._prefix + name
@@ -356,12 +352,6 @@ class SharedTurns:
         on the tombstone, if it holds one (see :meth:`settle`)."""
         if f"done:{turn_id}" in self._in_flight:
             self.settle(f"done:{turn_id}")
-
-    def release_dug_up(self, turn_id: str) -> None:
-        """The late relay stopped before booking: hand its claim on the
-        tombstone back, if it holds one, to a retry on any replica."""
-        if f"done:{turn_id}" in self._in_flight:
-            self._unclaim(f"done:{turn_id}", int(CLAIM_LEASE_SECONDS * 1000))
 
     def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> Any:
         try:
