@@ -1478,12 +1478,23 @@ async def book_late_relay(
             latency_ms=latency_ms,
         )
         booked = int(tombstone.get("booked_input_tokens") or 0)
-        ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
+        tracker = getattr(proxy, "cost_tracker", None)
+        estimated_on = tombstone.get("ledger")
+        # On the replica that expired the turn, or the one that booked the
+        # estimate it left at shutdown.
+        holds = (
+            tracker is not None
+            and estimated_on is not None
+            and (
+                tracker.ledger_id == estimated_on
+                or tracker.holds_estimate(str(tombstone.get("request_id")))
+            )
+        )
         # Settle only with an input count to settle to: a relay without one
         # (cache counts alone are not a prompt) leaves the estimate as the
         # prompt's cost; an explicit 0, or a failed call, replaces it.
         input_reported = booking.input_tokens is not None or failed
-        here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
+        here = holds and input_reported
         correction = dataclasses.replace(
             completed,
             expiry_booked_input_tokens=booked,
@@ -3033,6 +3044,13 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         # Rows a shut-down replica left of this turn. The relay goes on below:
         # they may be the expiry's, with this relay's usage still to be booked.
         left_booked, left_unsettled = await _shielded(book_left_over(proxy, turn_id))
+        if left_unsettled:
+            # The usage below may replace an estimate among them: rows first.
+            return _error(
+                503,
+                "shared_store_unavailable",
+                f"Turn {turn_id!r} is still being booked by another replica; retry the same relay.",
+            )
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
         tombstone, consumed, late_unsettled = (
@@ -3061,7 +3079,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             )
         if forwarded is not None and not (left_booked and forwarded.status_code == 404):
             return forwarded
-        if claim_unsettled or late_unsettled or left_unsettled:
+        if claim_unsettled or late_unsettled:
             # The shared record may be claimed with nobody booking it yet (a
             # claim whose reply was lost): a retry recovers or takes it over.
             return _error(

@@ -390,8 +390,10 @@ class SharedTurns:
     def take_left(self, name: str) -> Any:
         """The record under ``name``, claimed: see :meth:`_claim`."""
         found = self._claim(name, int(CLAIM_LEASE_SECONDS * 1000), attempts=1)
-        if found is None or found is MINE or found is TAKEN:
-            self._forget_left(name)  # expired, or booked
+        # TAKEN keeps the name until the record expires: a claimant that lost
+        # the claim's reply reads so past its lease, and must find it again.
+        if found is None or found is MINE:
+            self._forget_left(name)
         return found
 
     def settle_left(self, name: str) -> None:

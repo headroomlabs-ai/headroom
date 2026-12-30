@@ -1503,6 +1503,10 @@ class CostTracker:
         if amount > 0:
             self._book_cost(CostEntry(datetime.now(), amount, COST_BASIS_MEASURED))
 
+    def holds_estimate(self, ref: str) -> bool:
+        """Whether this budget holds an estimated cost for request ``ref``."""
+        return any(e.ref == ref and e.basis == COST_BASIS_ESTIMATED for e in self._costs)
+
     def settle_estimate(
         self,
         ref: str,

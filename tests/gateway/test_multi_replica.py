@@ -2642,6 +2642,24 @@ def test_an_expiry_cut_short_by_shutdown_is_booked_elsewhere(three_ledgers, monk
     assert [ledger.output for ledger in ledgers] == [0, 5, 0]
 
 
+def _shut_down_mid_expiry(client: Any, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> str:
+    """Expire a turn with no usage relayed, and shut the replica down before the
+    estimate is written."""
+    from headroom.proxy import gateway_turn
+
+    proxy = client.app.state.proxy
+    turn_id = compress(client, _chat(big_tool_history(), "conv-left-estimate")).json()["turn_id"]
+    _block_row(monkeypatch, proxy, 1, "before")
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+
+    async def expire_then_shut_down() -> None:
+        proxy.gateway_turns.sweep()
+        await gateway_turn.drain_bookings(0.05)
+
+    client.portal.call(expire_then_shut_down)
+    return turn_id
+
+
 def test_a_relay_is_told_to_retry_when_its_own_correction_is_unreachable(
     three_ledgers, monkeypatch
 ):
@@ -2651,17 +2669,7 @@ def test_a_relay_is_told_to_retry_when_its_own_correction_is_unreachable(
     from headroom.proxy import gateway_turn
 
     (a, b, _), ledgers = three_ledgers
-    clock = FakeClock(monkeypatch, [a, b])
-    proxy = a.app.state.proxy
-    turn_id = compress(a, _chat(big_tool_history(), "conv-left-estimate")).json()["turn_id"]
-    _block_row(monkeypatch, proxy, 1, "before")
-    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
-
-    async def expire_then_shut_down() -> None:
-        proxy.gateway_turns.sweep()
-        await gateway_turn.drain_bookings(0.05)
-
-    a.portal.call(expire_then_shut_down)
+    turn_id = _shut_down_mid_expiry(a, monkeypatch, FakeClock(monkeypatch, [a, b]))
     shared = b.app.state.proxy.gateway_shared_turns
     with monkeypatch.context() as patch:
         patch.setattr(shared, "dig_up", lambda *args: (gateway_turn.UNAVAILABLE, False))
@@ -2670,3 +2678,58 @@ def test_a_relay_is_told_to_retry_when_its_own_correction_is_unreachable(
     assert _relay(b, turn_id).json()["status"] == "late"
     assert _relay(b, turn_id).status_code == 404
     assert [ledger.output for ledger in ledgers] == [0, 7, 0]
+
+
+@pytest.mark.parametrize("recovery", ["finished", "running"])
+def test_a_failed_call_clears_an_estimate_recovered_from_a_shutdown(
+    three_ledgers, monkeypatch, recovery
+):
+    """B books the estimate A left, then a relay reports that the call failed:
+    nothing was billed, so B's budget ends empty. A relay that comes while B is
+    still booking the estimate waits for it."""
+    from headroom.proxy import gateway_turn
+
+    (a, b, c), ledgers = three_ledgers
+    turn_id = _shut_down_mid_expiry(a, monkeypatch, FakeClock(monkeypatch, [a, b, c]))
+    failed = {"turn_id": turn_id, "status": 429}
+    proxy = b.app.state.proxy
+    if recovery == "finished":
+        b.portal.call(gateway_turn.book_left_over, proxy)
+    else:
+        go, suspended = _block_row(monkeypatch, proxy, 1, "before")
+        sweep = b.portal.start_task_soon(gateway_turn.book_left_over, proxy)
+        assert suspended.wait(10)
+        for replica in (b, c):
+            assert replica.post("/v1/compress/response", json=failed).status_code == 503
+        go.set()
+        sweep.result(10)
+    assert ledgers[1].spend > 0
+    assert b.post("/v1/compress/response", json=failed).json()["status"] == "late"
+    assert [ledger.spend for ledger in ledgers] == [0, pytest.approx(0), 0]
+
+
+def test_left_rows_whose_claim_reply_was_lost_stay_findable(three_ledgers, monkeypatch):
+    """B's claim on A's rows commits but its reply is lost, and C sweeps after
+    the lease: the rows stay listed, so B's next sweep books them."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from headroom.proxy import gateway_shared_turns, gateway_turn
+
+    (a, b, c), ledgers = three_ledgers
+    clock = FakeClock(monkeypatch, [a, b, c])
+    _shut_down_mid_batch(a, monkeypatch, row=2)
+    shared = b.app.state.proxy.gateway_shared_turns
+    take = shared._take_script
+
+    def lose_the_reply(*args: Any, **kwargs: Any) -> Any:
+        take(*args, **kwargs)
+        raise RedisConnectionError("reply lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "_take_script", lose_the_reply)
+        b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+    shared._guard._skip_until = 0.0  # Redis is back
+    clock.advance(gateway_shared_turns.CLAIM_LEASE_SECONDS + 1)
+    for replica in (c, b, c, b):
+        replica.portal.call(gateway_turn.book_left_over, replica.app.state.proxy)
+    assert [ledger.output for ledger in ledgers] == [5, 7, 0]
