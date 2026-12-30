@@ -5839,10 +5839,15 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             schema["supervised"] = mode != "foreground"
         except Exception:  # noqa: BLE001 — schema must render even if detection fails
             schema["supervised"] = False
+        from headroom.proxy.orphan_watchdog import orphan_watchdog_enabled
+
+        schema["wrap_owned"] = orphan_watchdog_enabled()
         return JSONResponse(status_code=200, content=schema)
 
     def _supervised_settings_rejection(values: dict[str, Any]) -> JSONResponse | None:
-        """Reject persisting listener settings unsupported on supervised installs."""
+        """Reject persisting listener settings unsupported on supervised or wrap-owned proxies."""
+        from headroom.proxy.orphan_watchdog import orphan_watchdog_enabled
+
         try:
             from headroom.install import runtime as install_runtime
 
@@ -5850,9 +5855,18 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         # Fail open like settings_schema.
         except Exception:  # noqa: BLE001
             mode = "foreground"
-        if mode == "foreground":
+        if mode != "foreground":
+            errs = settings_store.supervised_unsupported_errors(values)
+        elif orphan_watchdog_enabled():
+            errs = settings_store.supervised_unsupported_errors(
+                values,
+                reason=(
+                    "Unix domain sockets are unsupported on wrap-owned proxies "
+                    "(headroom wrap always binds a TCP --port)."
+                ),
+            )
+        else:
             return None
-        errs = settings_store.supervised_unsupported_errors(values)
         if not errs:
             return None
         return JSONResponse(

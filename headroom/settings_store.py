@@ -326,9 +326,9 @@ SETTINGS: tuple[SettingField, ...] = (
         supervised_unsupported=True,
         help=(
             "Serve on a Unix domain socket at this path instead of host/port. "
-            "POSIX only; unsupported on supervised docker/service installs. "
-            "Leave empty to bind host/port. Cannot be combined with "
-            "HEADROOM_HOST or HEADROOM_PORT."
+            "POSIX only; unsupported on supervised docker/service installs and "
+            "wrap-owned proxies. Leave empty to bind host/port. Cannot be "
+            "combined with HEADROOM_HOST or HEADROOM_PORT."
         ),
         tier="advanced",
     ),
@@ -1309,8 +1309,18 @@ def stored_values(mask_secrets: bool = True) -> dict[str, Any]:
     return {key: _mask(_BY_KEY[key], value) for key, value in values.items()}
 
 
-def supervised_unsupported_errors(values: Mapping[str, Any]) -> dict[str, str]:
+def supervised_unsupported_errors(
+    values: Mapping[str, Any], *, reason: str | None = None
+) -> dict[str, str]:
     """Return field errors for non-empty settings unsupported on supervised installs."""
+    message = (
+        reason
+        if reason is not None
+        else (
+            "Unix domain sockets are unsupported on supervised docker/service installs "
+            "(they bind TCP --host/--port from the install manifest)."
+        )
+    )
     errors: dict[str, str] = {}
     for raw_key, value in values.items():
         field = _BY_KEY.get(raw_key) or _BY_ENV.get(raw_key)
@@ -1318,10 +1328,7 @@ def supervised_unsupported_errors(values: Mapping[str, Any]) -> dict[str, str]:
             continue
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
-        errors[field.key] = (
-            "Unix domain sockets are unsupported on supervised docker/service installs "
-            "(they bind TCP --host/--port from the install manifest)."
-        )
+        errors[field.key] = message
     return errors
 
 

@@ -805,12 +805,67 @@ def test_supervised_install_rejects_persisting_uds_setting(
     assert settings_store.load() == {"uds": "/tmp/hr.sock"}
 
 
+@requires_core
+def test_wrap_owned_proxy_rejects_persisting_uds_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wrap-owned proxies always bind TCP --port and must reject saving non-empty uds paths."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom import settings_store
+    from headroom.install import runtime as install_runtime
+    from headroom.proxy.models import ProxyConfig
+    from headroom.proxy.server import create_app
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.delenv("HEADROOM_SETTINGS_PATH", raising=False)
+    monkeypatch.setattr(install_runtime, "detect_current_deployment", lambda: (None, "foreground"))
+    monkeypatch.setenv("HEADROOM_WRAP_OWNED", "1")
+    app = create_app(ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False))
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+
+    schema = client.get("/settings/schema")
+    assert schema.status_code == 200
+    body = schema.json()
+    assert body["supervised"] is False
+    assert body["wrap_owned"] is True
+
+    for endpoint, payload in [
+        ("/settings", {"values": {"uds": "/tmp/hr.sock"}}),
+        ("/settings", {"values": {"HEADROOM_UDS": "/tmp/hr.sock"}}),
+        ("/settings/apply", {"values": {"uds": "/tmp/hr.sock"}}),
+    ]:
+        resp = client.post(endpoint, json=payload)
+        assert resp.status_code == 422, (endpoint, payload, resp.text)
+        assert "uds" in resp.json()["field_errors"]
+        assert "wrap-owned" in resp.json()["field_errors"]["uds"]
+    assert settings_store.load() == {}
+
+    # Clearing a previously stored uds path remains allowed on wrap-owned proxies.
+    settings_store.save({"uds": "/tmp/old.sock"})
+    cleared = client.post("/settings", json={"values": {"uds": None}})
+    assert cleared.status_code == 200, cleared.text
+    assert settings_store.load() == {}
+
+    # Standalone foreground proxies can still save uds.
+    monkeypatch.delenv("HEADROOM_WRAP_OWNED", raising=False)
+    fg_schema = client.get("/settings/schema")
+    assert fg_schema.status_code == 200
+    assert fg_schema.json()["wrap_owned"] is False
+    fg = client.post("/settings", json={"values": {"uds": "/tmp/hr.sock"}})
+    assert fg.status_code == 200, fg.text
+    assert settings_store.load() == {"uds": "/tmp/hr.sock"}
+
+
 def test_settings_template_locks_supervised_unsupported_fields() -> None:
     html = (
         Path(__file__).resolve().parents[1] / "headroom/dashboard/templates/settings.html"
     ).read_text(encoding="utf-8")
     assert "field.supervised_unsupported" in html
     assert "Unsupported on supervised docker/service installs" in html
+    assert "this.wrapOwned" in html
+    assert "Unsupported on wrap-owned proxies" in html
 
 
 # --------------------------------------------------------------------------
