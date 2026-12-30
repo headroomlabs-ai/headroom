@@ -1688,3 +1688,195 @@ def test_openai_responses_encrypted_reasoning_uses_estimated_basis(tmp_path, mon
         row = proxy.metrics.savings_tracker.session_response("resp-enc-sess")
         assert row is not None
         assert row["savings_percent_basis"] == "estimated"
+
+
+def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lifetime(tmp_path):
+    import json
+
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t_a = now - timedelta(hours=25)
+    t_b = now - timedelta(hours=12)
+    t_b_recent = now - timedelta(hours=1)
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=25)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=25)
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-bridged",
+        timestamp=t_a,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="sess-stale",
+        timestamp=t_a,
+    )
+
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=300,
+        local_input_tokens=300,
+        tokens_saved=75,
+        session_id="sess-bridged",
+        timestamp=t_b,
+    )
+    for _ in range(24):
+        worker_b.record_request(
+            model="gpt-4o",
+            input_tokens=100,
+            local_input_tokens=100,
+            tokens_saved=10,
+            session_id="sess-b",
+            timestamp=t_b_recent,
+        )
+
+    raw_before = path.read_text(encoding="utf-8")
+    mtime_before = path.stat().st_mtime_ns
+    before_data = json.loads(raw_before)
+    assert before_data["lifetime"]["requests"] == 25
+    assert len(before_data["history"]) > 0
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=25,
+        session_id="sess-bridged",
+        timestamp=now,
+    )
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=10,
+        session_id="sess-other",
+        timestamp=now,
+    )
+
+    assert path.read_text(encoding="utf-8") == raw_before
+    assert path.stat().st_mtime_ns == mtime_before
+
+    live_bridged = worker_a.session_response("sess-bridged")
+    assert live_bridged is not None
+    assert live_bridged["requests"] == 3
+    assert live_bridged["tokens_saved"] == 200
+    assert worker_a.session_response("sess-stale") is None
+
+    worker_a.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_bridged = reloaded.session_response("sess-bridged")
+    assert reloaded_bridged is not None
+    assert reloaded_bridged["requests"] == 3
+    assert reloaded_bridged["tokens_saved"] == 200
+    assert reloaded.session_response("sess-stale") is None
+
+
+def test_cross_worker_expired_delta_preserves_undated_saved_session(tmp_path):
+    import json
+
+    from headroom.proxy.savings_tracker import SCHEMA_VERSION
+
+    path = tmp_path / "savings.json"
+    now = datetime.now(UTC)
+    t_expired = now - timedelta(hours=25)
+    seed = {
+        "schema_version": SCHEMA_VERSION,
+        "lifetime": {
+            "requests": 3,
+            "tokens_saved": 300,
+            "compression_savings_usd": 0.01,
+            "compression_savings_list_usd": 0.01,
+            "savings_basis": "list",
+            "savings_basis_migrated_at": None,
+            "tool_tokens_saved": 0,
+            "tool_schema_savings_usd": 0.0,
+            "cache_read_tokens": 0,
+            "cache_savings_usd": 0.0,
+            "total_input_tokens": 700,
+            "total_input_cost_usd": 0.02,
+            "output_tokens_saved": 0,
+            "output_savings_usd": 0.0,
+            "output_tokens_saved_high": 0,
+            "output_savings_usd_high": 0.0,
+            "output_tokens": 0,
+            "total_output_cost_usd": 0.0,
+        },
+        "display_session": {},
+        "history": [],
+        "projects": {},
+        "sessions": {
+            "legacy-undated": {
+                "requests": 3,
+                "tokens_saved": 300,
+                "compression_savings_usd": 0.01,
+                "total_input_tokens": 700,
+                "total_input_cost_usd": 0.02,
+                "local_input_tokens": 700,
+                "last_activity_at": None,
+            }
+        },
+        "by_model": {},
+        "lifetime_metrics": {
+            "started_at": now.isoformat().replace("+00:00", "Z"),
+            "last_activity_at": None,
+            "full_fidelity_started_at": now.isoformat().replace("+00:00", "Z"),
+            "requests": {"total": 3},
+            "tokens": {"input": 700, "attempted_input": 1000, "saved": 300},
+            "prefix_cache": {"cache_read_tokens": 0},
+            "cost": {
+                "input_usd": 0.02,
+                "compression_savings_usd": 0.01,
+                "cache_savings_usd": 0.0,
+            },
+            "models": {"tracked": {}, "other": {}},
+        },
+    }
+    path.write_text(json.dumps(seed), encoding="utf-8")
+
+    worker_a = SavingsTracker(path=str(path), save_flush_every=10)
+    worker_b = SavingsTracker(path=str(path), save_flush_every=10)
+
+    worker_a.record_request(
+        model="gpt-4o",
+        input_tokens=210,
+        local_input_tokens=210,
+        tokens_saved=90,
+        session_id="legacy-undated",
+        timestamp=t_expired,
+    )
+
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=100,
+        local_input_tokens=100,
+        tokens_saved=20,
+        session_id="other-sess",
+        timestamp=now,
+    )
+    worker_b.flush()
+
+    live_undated = worker_a.session_response("legacy-undated")
+    assert live_undated is not None
+    assert live_undated["requests"] == 3
+    assert live_undated["tokens_saved"] == 300
+    assert live_undated["total_input_tokens"] == 700
+    assert live_undated["last_activity_at"] is None
+
+    worker_a.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_undated = reloaded.session_response("legacy-undated")
+    assert reloaded_undated is not None
+    assert reloaded_undated["requests"] == 3
+    assert reloaded_undated["tokens_saved"] == 300
+    assert reloaded_undated["total_input_tokens"] == 700
+    assert reloaded_undated["last_activity_at"] is None
+    other = reloaded.session_response("other-sess")
+    assert other is not None
+    assert other["requests"] == 1

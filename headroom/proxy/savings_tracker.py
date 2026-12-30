@@ -1072,7 +1072,8 @@ def _merge_session_deltas(
                 else (base_last if base_last is not None else delta_last)
             )
             if combined_last is not None and combined_last < idle_cutoff_iso:
-                base = None
+                if base_last is not None:
+                    base = None
                 delta = None
             else:
                 base_dt = _parse_timestamp(base_last)
@@ -1156,6 +1157,26 @@ def _merge_session_deltas(
         )[:DEFAULT_MAX_SESSIONS]
         merged = dict(kept)
     return merged
+
+
+def _is_pending_delta_bridged(
+    delta: Mapping[str, Any],
+    disk_row: Mapping[str, Any] | None,
+    *,
+    idle_cutoff_iso: str,
+) -> bool:
+    """Return whether a sibling's persisted row keeps an otherwise stale delta active."""
+    if not isinstance(disk_row, Mapping):
+        return False
+    disk_last = disk_row.get("last_activity_at")
+    if disk_last is None or disk_last < idle_cutoff_iso:
+        return False
+    disk_dt = _parse_timestamp(disk_last)
+    delta_last_dt = _parse_timestamp(delta.get("last_activity_at"))
+    if disk_dt is None or delta_last_dt is None:
+        return False
+    window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    return delta_last_dt <= disk_dt and (disk_dt - delta_last_dt) <= window
 
 
 def _normalize_by_model(raw: Any) -> dict[str, dict[str, Any]]:
@@ -1965,31 +1986,42 @@ class SavingsTracker:
         idle_cutoff_iso = _to_utc_iso(
             timestamp_dt - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
         )
+        bridged_keys: set[str] = set()
+        if not self._stateless:
+            stale_pending_keys = [
+                existing_key
+                for existing_key, delta in self._pending_session_deltas.items()
+                if delta.get("last_activity_at") is not None
+                and delta["last_activity_at"] < idle_cutoff_iso
+            ]
+            if stale_pending_keys:
+                disk_stat = _stat_token(self._path)
+                if disk_stat is not None and disk_stat != self._last_disk_stat:
+                    disk_sessions = self._read_disk_sessions_locked(disk_stat)
+                    if disk_sessions is None:
+                        # Unreadable sibling snapshot: defer pruning until the next read or flush.
+                        bridged_keys.update(stale_pending_keys)
+                    else:
+                        for existing_key in stale_pending_keys:
+                            if _is_pending_delta_bridged(
+                                self._pending_session_deltas[existing_key],
+                                disk_sessions.get(existing_key),
+                                idle_cutoff_iso=idle_cutoff_iso,
+                            ):
+                                bridged_keys.add(existing_key)
+                            else:
+                                del self._pending_session_deltas[existing_key]
+                else:
+                    for existing_key in stale_pending_keys:
+                        del self._pending_session_deltas[existing_key]
         for idle_key in [
             existing_key
             for existing_key, entry in sessions.items()
-            if entry["last_activity_at"] is not None and entry["last_activity_at"] < idle_cutoff_iso
+            if existing_key not in bridged_keys
+            and entry["last_activity_at"] is not None
+            and entry["last_activity_at"] < idle_cutoff_iso
         ]:
             del sessions[idle_key]
-        if not self._stateless:
-            has_stale_pending = any(
-                delta.get("last_activity_at") is not None
-                and delta["last_activity_at"] < idle_cutoff_iso
-                for delta in self._pending_session_deltas.values()
-            )
-            disk_stat = _stat_token(self._path) if has_stale_pending else None
-            if has_stale_pending and disk_stat not in (None, self._last_disk_stat):
-                # Merge pending deltas against the newer sibling snapshot before dropping anything so a sibling that kept the session active preserves them.
-                self._save_locked(reference_time=timestamp_dt)
-                sessions = self._state.setdefault("sessions", {})
-            elif has_stale_pending:
-                for idle_key in [
-                    existing_key
-                    for existing_key, delta in self._pending_session_deltas.items()
-                    if delta.get("last_activity_at") is not None
-                    and delta["last_activity_at"] < idle_cutoff_iso
-                ]:
-                    del self._pending_session_deltas[idle_key]
         is_new = key not in sessions or sessions[key]["requests"] == 0
         entry = sessions.setdefault(key, _empty_session_entry())
         entry["requests"] += max(requests_delta, 0)
@@ -2103,6 +2135,24 @@ class SavingsTracker:
             result[name] = view
         return result
 
+    def _read_disk_sessions_locked(
+        self,
+        current_stat: tuple[int, int, int, int],
+    ) -> dict[str, dict[str, Any]] | None:
+        """Read and cache normalized disk sessions for a newer file stat token."""
+        if self._disk_sessions_cache is not None and self._disk_sessions_cache[0] == current_stat:
+            return self._disk_sessions_cache[1]
+        try:
+            with open(self._path, encoding="utf-8") as handle:
+                disk_raw = json.load(handle)
+            if not isinstance(disk_raw, dict):
+                return None
+            disk_sessions = _normalize_sessions(disk_raw.get("sessions"), expire_idle=False)
+        except (OSError, json.JSONDecodeError):
+            return None
+        self._disk_sessions_cache = (current_stat, disk_sessions)
+        return disk_sessions
+
     def _effective_sessions_locked(self) -> dict[str, dict[str, Any]]:
         """Return sessions merged with any newer snapshot written by another worker."""
         raw_local = self._state.get("sessions")
@@ -2112,18 +2162,9 @@ class SavingsTracker:
         current_stat = _stat_token(self._path)
         if current_stat is None or current_stat == self._last_disk_stat:
             return local_sessions
-        if self._disk_sessions_cache is not None and self._disk_sessions_cache[0] == current_stat:
-            disk_sessions = self._disk_sessions_cache[1]
-        else:
-            try:
-                with open(self._path, encoding="utf-8") as handle:
-                    disk_raw = json.load(handle)
-                if not isinstance(disk_raw, dict):
-                    return local_sessions
-                disk_sessions = _normalize_sessions(disk_raw.get("sessions"), expire_idle=False)
-            except (OSError, json.JSONDecodeError):
-                return local_sessions
-            self._disk_sessions_cache = (current_stat, disk_sessions)
+        disk_sessions = self._read_disk_sessions_locked(current_stat)
+        if disk_sessions is None:
+            return local_sessions
         candidates = [
             parsed
             for src in (disk_sessions, self._pending_session_deltas)
@@ -2727,7 +2768,7 @@ class SavingsTracker:
         if self._since_save >= self._save_flush_every:
             self._save_locked()
 
-    def _save_locked(self, *, reference_time: datetime | None = None) -> None:
+    def _save_locked(self) -> None:
         if self._stateless:
             # Stateless mode: live counters stay in memory; nothing is persisted.
             self._since_save = 0
@@ -2754,13 +2795,7 @@ class SavingsTracker:
                                 if (parsed := _parse_timestamp(item.get("last_activity_at")))
                                 is not None
                             ]
-                            ref_time = max(
-                                [
-                                    _utc_now(),
-                                    *([reference_time] if reference_time is not None else []),
-                                    *candidates,
-                                ]
-                            )
+                            ref_time = max([_utc_now(), *candidates])
                             sessions_to_write = _merge_session_deltas(
                                 disk_sessions,
                                 self._pending_session_deltas,
