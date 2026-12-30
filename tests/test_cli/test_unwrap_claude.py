@@ -845,9 +845,10 @@ def test_remove_claude_managed_hooks_preserves_preexisting_tool_search_in_reloca
     relocated.mkdir()
     settings = relocated / "settings.json"
     settings.write_text(
-        json.dumps({"env": {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}}) + "\n",
+        json.dumps({"env": {"ENABLE_TOOL_SEARCH": "true", "KEEP": "1"}}) + "\n",
         encoding="utf-8",
     )
+    monkeypatch.delenv("CLAUDE_CODE_USE_FOUNDRY", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
     monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
@@ -859,7 +860,8 @@ def test_remove_claude_managed_hooks_preserves_preexisting_tool_search_in_reloca
 
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert "hooks" not in payload
-    assert payload["env"] == {"ENABLE_TOOL_SEARCH": "false", "KEEP": "1"}
+    assert payload["env"] == {"ENABLE_TOOL_SEARCH": "true", "KEEP": "1"}
+    assert "ANTHROPIC_BASE_URL" not in payload["env"]
 
 
 def test_unwrap_claude_does_not_self_confirm_loopback_gateway_ownership(

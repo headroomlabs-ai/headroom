@@ -1873,9 +1873,13 @@ def _recorded_claude_tool_search_owned(settings_path: Path, env: Mapping[str, An
 
 
 def _owns_claude_tool_search_value(settings_path: Path, env: Mapping[str, Any]) -> bool:
-    """Fallback for non-legacy owned routes that predate ``owned_env`` records."""
+    """Whether unwrap may remove ``ENABLE_TOOL_SEARCH`` beside an owned route."""
+    from headroom.cli.init import _GLOBAL_PROFILE, _claude_routing_records
+
     if _recorded_claude_tool_search_owned(settings_path, env):
         return True
+    if _claude_routing_records(_GLOBAL_PROFILE) is not None:
+        return False
     current = env.get(_TOOL_SEARCH_ENV)
     if not isinstance(current, str):
         return False
@@ -2038,8 +2042,8 @@ def _remove_claude_managed_hooks(
         return False
 
     _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
-    _write_claude_init_owned_env(path, {})
     if remove_url:
+        _write_claude_init_owned_env(path, {})
         # Retire only records of the route just removed.
         from headroom.cli.init import _LEGACY_ROUTING_PENDING, _claude_routing_records
 
