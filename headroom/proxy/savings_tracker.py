@@ -1056,12 +1056,14 @@ def _merge_session_deltas(
     )
     merged: dict[str, dict[str, Any]] = {}
     for key, entry in base_sessions.items():
-        if key not in deltas:
-            last_activity = entry.get("last_activity_at")
-            if last_activity is not None and last_activity < idle_cutoff_iso:
-                continue
+        last_activity = entry.get("last_activity_at")
+        if last_activity is not None and last_activity < idle_cutoff_iso:
+            continue
         merged[key] = dict(entry)
     for key, delta in deltas.items():
+        delta_ts = delta.get("last_activity_at")
+        if delta_ts is not None and delta_ts < idle_cutoff_iso:
+            continue
         if key in merged:
             entry = merged[key]
             entry["requests"] = _coerce_int(entry.get("requests")) + _coerce_int(
@@ -1935,13 +1937,18 @@ class SavingsTracker:
             timestamp_dt - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
         )
         for idle_key in [
-            other
-            for other, entry in sessions.items()
-            if other != key
-            and entry["last_activity_at"] is not None
-            and entry["last_activity_at"] < idle_cutoff_iso
+            existing_key
+            for existing_key, entry in sessions.items()
+            if entry["last_activity_at"] is not None and entry["last_activity_at"] < idle_cutoff_iso
         ]:
             del sessions[idle_key]
+        for idle_key in [
+            existing_key
+            for existing_key, delta in self._pending_session_deltas.items()
+            if delta.get("last_activity_at") is not None
+            and delta["last_activity_at"] < idle_cutoff_iso
+        ]:
+            del self._pending_session_deltas[idle_key]
         is_new = key not in sessions or sessions[key]["requests"] == 0
         entry = sessions.setdefault(key, _empty_session_entry())
         entry["requests"] += max(requests_delta, 0)
@@ -2692,13 +2699,14 @@ class SavingsTracker:
                             disk_raw = json.load(handle)
                         if isinstance(disk_raw, dict):
                             disk_sessions = _normalize_sessions(disk_raw.get("sessions"))
-                            delta_times = [
+                            candidates = [
                                 parsed
-                                for item in self._pending_session_deltas.values()
+                                for src in (disk_sessions, self._pending_session_deltas)
+                                for item in src.values()
                                 if (parsed := _parse_timestamp(item.get("last_activity_at")))
                                 is not None
                             ]
-                            ref_time = max(delta_times) if delta_times else _utc_now()
+                            ref_time = max(candidates) if candidates else _utc_now()
                             sessions_to_write = _merge_session_deltas(
                                 disk_sessions,
                                 self._pending_session_deltas,

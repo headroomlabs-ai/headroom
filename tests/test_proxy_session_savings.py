@@ -862,3 +862,82 @@ def test_savings_ledger_enforces_owner_only_permissions_and_rejects_symlinks(tmp
     )
     L._maybe_compact(symlink)
     assert target.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("flush_between", [False, True])
+def test_same_session_id_expires_after_inactivity_window_and_preserves_unstamped(
+    tmp_path, flush_between
+):
+    path = tmp_path / "savings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "lifetime": {},
+                "display_session": None,
+                "history": [],
+                "sessions": {
+                    "legacy-unstamped": {
+                        "requests": 3,
+                        "tokens_saved": 90,
+                        "last_activity_at": None,
+                    },
+                },
+            }
+        )
+    )
+    tracker = SavingsTracker(path=str(path))
+    now = datetime.now(UTC)
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=400,
+        local_input_tokens=400,
+        tokens_saved=100,
+        session_id="sess-a",
+        timestamp=now - timedelta(hours=25),
+    )
+    if flush_between:
+        tracker.flush()
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=160,
+        local_input_tokens=160,
+        tokens_saved=40,
+        session_id="sess-a",
+        timestamp=now,
+    )
+
+    row = tracker.session_response("sess-a")
+    assert row is not None
+    assert row["requests"] == 1
+    assert row["tokens_saved"] == 40
+    unstamped = tracker.session_response("legacy-unstamped")
+    assert unstamped is not None
+    assert unstamped["requests"] == 3
+    assert unstamped["tokens_saved"] == 90
+
+    tracker.flush()
+    reloaded = SavingsTracker(path=str(path))
+    reloaded_a = reloaded.session_response("sess-a")
+    assert reloaded_a is not None
+    assert reloaded_a["requests"] == 1
+    assert reloaded_a["tokens_saved"] == 40
+    reloaded_unstamped = reloaded.session_response("legacy-unstamped")
+    assert reloaded_unstamped is not None
+    assert reloaded_unstamped["requests"] == 3
+    assert reloaded_unstamped["tokens_saved"] == 90
+
+    # Recording onto the unstamped entry itself preserves its counts and stamps it.
+    reloaded.record_request(
+        model="gpt-4o",
+        input_tokens=80,
+        local_input_tokens=80,
+        tokens_saved=20,
+        session_id="legacy-unstamped",
+        timestamp=now,
+    )
+    stamped = reloaded.session_response("legacy-unstamped")
+    assert stamped is not None
+    assert stamped["requests"] == 4
+    assert stamped["tokens_saved"] == 110
+    assert stamped["last_activity_at"] is not None
