@@ -801,3 +801,18 @@ def test_stats_sessions_supports_slash_containing_ids_and_query_param(tmp_path, 
         # Non-loopback callers still get 404 on both route forms.
         assert client.get("/stats/sessions/workspace/run").status_code == 404
         assert client.get("/stats/sessions?session_id=workspace/run").status_code == 404
+
+
+def test_public_stats_do_not_reveal_queried_session_ids(tmp_path, monkeypatch):
+    with TestClient(create_app(_make_config(tmp_path, monkeypatch))) as client:
+        loopback = _loopback_client(client.app)
+        assert loopback.get("/stats/sessions/private-sess-xyz").status_code == 404
+        assert loopback.get("/stats/sessions/workspace/private-run").status_code == 404
+
+        stats_resp = client.get("/stats")
+        assert stats_resp.status_code == 200
+        body = stats_resp.text
+        assert "private-sess-xyz" not in body
+        assert "private-run" not in body
+        by_path = stats_resp.json()["proxy_inbound"]["by_path"]
+        assert by_path["/stats/sessions/{session_id}"] == 2

@@ -5052,6 +5052,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # requests so telemetry can segment by integration surface. Registered
     # before extension middleware so any extension-level auth/guards run
     # outermost and we don't count requests they reject.
+    def _inbound_metrics_path(path: str) -> str:
+        # Collapse client-supplied session IDs before counting inbound paths so public /stats (proxy_inbound.by_path) never exposes session IDs.
+        if path.startswith("/stats/sessions/"):
+            return "/stats/sessions/{session_id}"
+        return path
+
     @app.middleware("http")
     async def _record_headroom_stack(request, call_next):
         started = time.perf_counter()
@@ -5094,7 +5100,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             client_port = getattr(client, "port", None)
             client_addr = f"{client_host}:{client_port}" if client_port else str(client_host)
         try:
-            proxy.metrics.record_inbound_request(method=method, path=path)
+            proxy.metrics.record_inbound_request(method=method, path=_inbound_metrics_path(path))
         except Exception:
             logger.debug("record_inbound_request failed", exc_info=True)
         try:
