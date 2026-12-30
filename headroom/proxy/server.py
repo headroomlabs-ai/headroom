@@ -2592,7 +2592,10 @@ class HeadroomProxy(
 
         if not retains_content():
             # HEADROOM_STATE=none: the cache lives only as long as the request.
-            return CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+            return CompressionCache(
+                max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                files=getattr(self, "file_retrieval", None),
+            )
         with self._compression_caches_lock:
             now = time.time()
             self._maybe_cleanup_compression_caches(now)
@@ -2628,7 +2631,10 @@ class HeadroomProxy(
                             MAX_COMPRESSION_CACHE_SESSIONS,
                         )
 
-                cache = CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+                cache = CompressionCache(
+                    max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                    files=getattr(self, "file_retrieval", None),
+                )
                 self._compression_caches[session_id] = cache
             else:
                 self._compression_caches.move_to_end(session_id)

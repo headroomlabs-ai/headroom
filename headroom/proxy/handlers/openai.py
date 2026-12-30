@@ -3243,6 +3243,9 @@ class OpenAIHandlerMixin:
             for call_id, name in function_name_by_call_id.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
         }
+        files = getattr(self, "file_retrieval", None)
+        if files is not None:
+            headroom_retrieve_call_ids |= files.fetched_call_ids(items)
 
         # Resolve the effective exclude set once (None -> built-in defaults),
         # mirroring ContentRouter's policy. exclude_tools already contains both
@@ -9643,7 +9646,10 @@ class OpenAIHandlerMixin:
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
                 name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
-                if not is_tool_excluded(name, ("headroom_retrieve",)):
+                files = getattr(self, "file_retrieval", None)
+                if files is not None and files.fetched_call_ids([item]):
+                    name = "headroom_retrieve"  # its output is exempt the same way
+                elif not is_tool_excluded(name, ("headroom_retrieve",)):
                     ws_tool_names_by_call_id.pop(call_id, None)
                     return
                 if (
