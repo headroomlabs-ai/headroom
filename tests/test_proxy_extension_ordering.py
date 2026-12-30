@@ -146,7 +146,7 @@ def _reset_state() -> None:
 
 def _make_app(monkeypatch, install, **overrides) -> Any:
     reset_compression_store()
-    monkeypatch.setattr(extensions, "discover", lambda: iter([("test_ext", install)]))
+    monkeypatch.setattr(extensions, "discover", lambda enabled=None: iter([("test_ext", install)]))
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
