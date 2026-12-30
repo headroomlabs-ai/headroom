@@ -36,7 +36,7 @@ WIRE_BYTES_PER_TOKEN = 40
 TEXT_CHARS_PER_TOKEN = 4
 
 
-def _event_text(obj: dict[str, Any]) -> Iterator[str]:
+def event_text(obj: dict[str, Any]) -> Iterator[str]:
     """Yield the generated text one parsed SSE event carries.
 
     Handles the three surfaces this proxy forwards:
@@ -128,7 +128,7 @@ class StreamOutputCounter:
         self.hit_ceiling = False
 
     def add(self, event: dict[str, Any]) -> None:
-        self.text_chars += sum(map(len, _event_text(event)))
+        self.text_chars += sum(map(len, event_text(event)))
         self.hit_ceiling = self.hit_ceiling or _hit_output_ceiling(event)
 
 

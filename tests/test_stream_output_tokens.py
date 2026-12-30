@@ -22,12 +22,43 @@ import json
 
 import pytest
 
-from headroom.proxy.stream_output_tokens import (
-    TEXT_CHARS_PER_TOKEN,
-    WIRE_BYTES_PER_TOKEN,
-    estimate_output_tokens,
-    extract_stream_text,
-)
+from headroom.proxy import stream_output_tokens
+from headroom.proxy.handlers.streaming import StreamingMixin
+from headroom.proxy.stream_output_tokens import TEXT_CHARS_PER_TOKEN, WIRE_BYTES_PER_TOKEN
+
+
+class _Recorder(stream_output_tokens.StreamOutputCounter):
+    """The real counter, also keeping the text it counted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.text = ""
+
+    def add(self, event: dict) -> None:
+        super().add(event)
+        self.text += "".join(stream_output_tokens.event_text(event))
+
+
+def _counted(sse: str) -> _Recorder:
+    """Run ``sse`` through the proxy's own streaming parser, in small chunks."""
+    counter = _Recorder()
+    state = {"sse_buffer": bytearray(), "output_counter": counter}
+    wire = sse.encode()
+    for start in range(0, len(wire), 7):
+        state["sse_buffer"].extend(wire[start : start + 7])
+        StreamingMixin()._parse_sse_usage_from_buffer(state, "openai")
+    assert counter.text_chars == len(counter.text)
+    return counter
+
+
+def extract_stream_text(sse: str) -> str:
+    return _counted(sse).text
+
+
+def estimate_output_tokens(*, sse_text: str, total_bytes: int, body: object = None):
+    return stream_output_tokens.estimate_output_tokens(
+        _counted(sse_text), total_bytes=total_bytes, body=body
+    )
 
 
 def _sse(*objs: dict, done: bool = True) -> str:
@@ -116,8 +147,9 @@ def test_malformed_streams_yield_empty_not_an_exception(sse: str) -> None:
 def test_multi_line_data_fields_concatenate() -> None:
     """Per the SSE spec, and real streams do it."""
     payload = json.dumps(_chat_delta("joined"))
-    half = len(payload) // 2
-    sse = f"data: {payload[:half]}\ndata: {payload[half:]}\n\n"
+    # The spec joins the lines with a newline, so split between JSON tokens.
+    split = payload.index("[")
+    sse = f"data: {payload[:split]}\ndata: {payload[split:]}\n\n"
     assert extract_stream_text(sse) == "joined"
 
 
