@@ -687,11 +687,24 @@ def test_ccr_backend_still_private_via_shared_primitive(tmp_path):
 
 
 @pytest.mark.parametrize("authority", ["localhost", "LOCALHOST", "LocalHost"])
-def test_uri_authority_localhost_case_insensitive(monkeypatch, authority):
-    monkeypatch.setattr(fileperms, "OWNER_ONLY_SUPPORTED", True)
-    assert fileperms._sqlite_file_path(f"file://{authority}/tmp/state.db", uri=True) == (
-        "/tmp/state.db"
+def test_uri_authority_localhost_case_insensitive(tmp_path, authority):
+    db = tmp_path / "my state.db"
+    sqlite3.connect(db).close()
+    wal = tmp_path / "my state.db-wal"
+    wal.write_bytes(b"")
+    db.chmod(0o644)
+    wal.chmod(0o644)
+    uri = f"file://{authority}{tmp_path}/my%20state.db?mode=rw"
+    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == (
+        f"file://localhost{tmp_path}/my%20state.db?mode=rw"
     )
+    conn = fileperms.connect_private_sqlite(uri, uri=True)
+    conn.execute("CREATE TABLE IF NOT EXISTS t(x)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+    assert _mode(db) == 0o600
+    assert _mode(wal) == 0o600
 
 
 def test_uri_authority_remote_rejected(monkeypatch):

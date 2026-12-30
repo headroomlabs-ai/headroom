@@ -73,7 +73,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 #: Mode for every runtime file Headroom creates that may hold request content.
 OWNER_ONLY_MODE = 0o600
@@ -304,6 +304,23 @@ def _sqlite_always_uri() -> bool:
     return bool(options & {"USE_URI", "USE_URI=1"})
 
 
+def _canonicalize_sqlite_uri(path: str | os.PathLike[str], *, uri: bool) -> str:
+    """Canonicalize a recognized ``localhost`` SQLite URI authority to lowercase.
+
+    SQLite rejects mixed-case ``localhost`` authorities with
+    ``invalid uri authority``; rewriting only the netloc preserves the
+    percent-encoded path, query, and fragment for both permission preparation
+    and ``sqlite3.connect()``.
+    """
+    text = os.fspath(path)
+    if not (text.startswith("file:") and (uri or _sqlite_always_uri())):
+        return text
+    parts = urlsplit(text)
+    if parts.netloc.lower() == "localhost" and parts.netloc != "localhost":
+        return urlunsplit((parts.scheme, "localhost", parts.path, parts.query, parts.fragment))
+    return text
+
+
 def _sqlite_file_path(path: str | os.PathLike[str], *, uri: bool) -> str | None:
     """The file sqlite will create or open for *path*; ``None`` if there is none.
 
@@ -358,7 +375,9 @@ def connect_private_sqlite(
     already exist; create it with :func:`private_dir` if it is dedicated to
     this store.
     """
-    file_path = _sqlite_file_path(path, uri=bool(connect_kwargs.get("uri")))
+    uri_enabled = bool(connect_kwargs.get("uri"))
+    target = _canonicalize_sqlite_uri(path, uri=uri_enabled)
+    file_path = _sqlite_file_path(target, uri=uri_enabled)
     if file_path is not None:
         ensure_private_file(file_path, what=what)
         # A crash can leave -wal/-shm/-journal sidecars behind with the mode
@@ -370,7 +389,7 @@ def connect_private_sqlite(
             _narrow_existing(file_path + suffix, what=f"{what} {suffix[1:]} file", missing_ok=True)
     # ``**connect_kwargs: Any`` makes mypy type the call as ``Any``; the
     # annotation pins it back to the real return type.
-    conn: sqlite3.Connection = sqlite3.connect(os.fspath(path), **connect_kwargs)
+    conn: sqlite3.Connection = sqlite3.connect(target, **connect_kwargs)
     return conn
 
 
