@@ -20,11 +20,14 @@ fastapi = pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from headroom.ccr.unredeemable import (  # noqa: E402
+    restore_unredeemable_markers,
+    retrieval_tool_offered,
+)
 from headroom.proxy.helpers import _reset_session_ccr_tracker_for_test  # noqa: E402
 from headroom.proxy.retrieval_stream import (  # noqa: E402
     NOT_RUN_OUTPUT,
     body_carries_ccr_marker,
-    restore_unredeemable_markers,
 )
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
 
@@ -477,7 +480,7 @@ def test_unanswerable_stream_sends_the_original_and_logs_once(
         original[0],
         {"role": "tool", "content": "out [9 lines compressed. hash=0123456789abcdef01234567]"},
     ]
-    with caplog.at_level(logging.INFO, logger="headroom.proxy.retrieval_stream"):
+    with caplog.at_level(logging.INFO, logger="headroom.ccr.unredeemable"):
         restored = restore_unredeemable_markers(
             sent, original, endpoint="/v1/chat/completions", request_id="r1"
         )
@@ -708,15 +711,17 @@ def _big_log_body(_: str) -> dict[str, Any]:
         (lambda body: {**body, "tool_choice": "none"}, 3),
         (lambda body: {k: v for k, v in body.items() if k != "tools"}, 3),
         (lambda body: body, 0),
+        (lambda body: {**body, "previous_response_id": "resp_0"}, 3),
     ],
-    ids=["tool_choice_none", "no_tools", "no_rounds"],
+    ids=["tool_choice_none", "no_tools", "no_rounds", "stored_response"],
 )
 def test_responses_turn_that_cannot_retrieve_gets_original_items(
     marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any, rounds: int
 ) -> None:
-    # tool_choice forbids the tool, a non-Codex body declares no tools, or no
-    # retrieval round is allowed: the model cannot redeem a marker, so the
-    # client's items go out as sent.
+    # tool_choice forbids the tool, a non-Codex body declares no tools, no
+    # retrieval round is allowed, or the turn names a stored response and
+    # cannot be continued: the model cannot redeem a marker, so the client's
+    # items go out as sent.
     path, headers, _, make_round, usage = DIALECTS["responses"]
     monkeypatch.setitem(
         DIALECTS,
@@ -732,7 +737,8 @@ def test_responses_turn_that_cannot_retrieve_gets_original_items(
     )
     (first,) = sent[0]
     assert not body_carries_ccr_marker(first["input"])
-    offered = ["Bash"] if rounds == 0 else ["Bash", "headroom_retrieve"]
+    cannot_serve = rounds == 0 or "previous_response_id" in first
+    offered = ["Bash"] if cannot_serve else ["Bash", "headroom_retrieve"]
     assert [t["name"] for t in first.get("tools") or []] in ([], offered)
 
 
@@ -765,6 +771,78 @@ def test_chat_stream_keeps_markers_only_when_the_model_can_retrieve(
     )
     (first,) = sent[0]
     assert body_carries_ccr_marker(first["messages"]) is compressed
+
+
+@pytest.mark.parametrize(
+    ("extra", "rounds", "compressed"),
+    [
+        ({}, 3, True),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "NONE"}}}, 3, False),
+        ({"generationConfig": {"candidateCount": 2}}, 3, False),
+        ({}, 0, False),
+    ],
+    ids=["offered", "calling_off", "two_candidates", "no_rounds"],
+)
+def test_gemini_stream_keeps_markers_only_when_the_model_can_retrieve(
+    marker: str,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: dict[str, Any],
+    rounds: int,
+    compressed: bool,
+) -> None:
+    # The proxy adds headroom_retrieve after the markers are checked, so the
+    # check has to know whether this stream will get it.
+    from types import SimpleNamespace
+
+    from headroom.proxy.server import HeadroomProxy
+
+    contents = [
+        {"role": "user", "parts": [{"text": _BIG_LOG}]},
+        {"role": "model", "parts": [{"text": "ok"}]},
+        {"role": "user", "parts": [{"text": "what was the error?"}]},
+    ]
+    booked: list[int] = []
+    original_stream = HeadroomProxy._stream_response
+
+    async def cut_log(self: Any, request: Any, headers: Any, messages: Any, *a: Any, **k: Any):  # noqa: ANN202
+        cut = f"build log <<ccr:{marker}>>"
+        sent = [{**m, "content": cut} if m["content"] == _BIG_LOG else m for m in messages]
+        count = k["tokenizer"].count_messages
+        return SimpleNamespace(
+            messages=sent,
+            transforms_applied=["router:log"],
+            tokens_before=count(messages),
+            tokens_after=count(sent),
+            waste_signals=None,
+        )
+
+    async def record_saved(self: Any, *args: Any, **kwargs: Any) -> Any:
+        booked.append(args[8])
+        return await original_stream(self, *args, **kwargs)
+
+    monkeypatch.setattr(HeadroomProxy, "_gemini_apply_pipeline", cut_log)
+    monkeypatch.setattr(HeadroomProxy, "_stream_response", record_saved)
+    path, headers, _, make_round, usage = DIALECTS["gemini"]
+    monkeypatch.setitem(
+        DIALECTS,
+        "gemini",
+        (path, headers, lambda _h: {"contents": contents, **extra}, make_round, usage),
+    )
+    _, sent = _turns(
+        "gemini",
+        marker,
+        [[make_round("ok", [], usage)]],
+        optimize=True,
+        ccr_max_retrieval_rounds=rounds,
+    )
+    (first,) = sent[0]
+    assert body_carries_ccr_marker(first["contents"]) is compressed
+    if compressed:
+        assert "headroom_retrieve" in json.dumps(first["tools"])
+        assert booked[0] > 0
+    else:
+        assert first["contents"] == contents
+        assert booked == [0]
 
 
 _FORBID_RETRIEVE = {"type": "function", "name": "Bash"}
@@ -912,6 +990,47 @@ def test_malformed_responses_fields_reach_upstream(
 def test_tool_choice_gates_retrieval(tool_choice: Any, allowed: bool) -> None:
     # A turn whose tool_choice excludes headroom_retrieve gets its original
     # items back instead of markers the model cannot redeem.
-    from headroom.proxy.handlers.openai import _tool_choice_allows_retrieve
+    tools = [
+        {"type": "function", "name": "Bash"},
+        {"type": "function", "name": "headroom_retrieve"},
+    ]
+    assert retrieval_tool_offered(tools, tool_choice) is allowed
 
-    assert _tool_choice_allows_retrieve({"tool_choice": tool_choice}) is allowed
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    ("dialect", "tools"),
+    [
+        ("chat", 5),
+        ("chat", {"a": 1}),
+        ("responses", 5),
+        ("responses", {"a": 1}),
+        ("gemini", 5),
+        ("gemini", [None]),
+        ("gemini", ["x"]),
+        ("gemini", [{"functionDeclarations": None}]),
+        ("gemini", [{"functionDeclarations": 5}]),
+    ],
+)
+def test_malformed_tools_reach_upstream_as_sent(
+    marker: str, monkeypatch: pytest.MonkeyPatch, dialect: str, tools: Any, optimize: bool
+) -> None:
+    path, headers, make_body, make_round, usage = DIALECTS[dialect]
+    monkeypatch.setitem(
+        DIALECTS,
+        dialect,
+        (path, headers, lambda h: {**make_body(h), "tools": tools}, make_round, usage),
+    )
+    _, sent = _turns(dialect, marker, [[make_round("ok", [], usage)]], optimize=optimize)
+    assert sent[0][0]["tools"] == tools
+
+
+@pytest.mark.parametrize("dialect", sorted(DIALECTS))
+def test_a_bypassed_stream_is_not_given_the_tool(
+    marker: str, monkeypatch: pytest.MonkeyPatch, dialect: str
+) -> None:
+    path, headers, make_body, make_round, usage = DIALECTS[dialect]
+    bypass = {**headers, "x-headroom-bypass": "true"}
+    monkeypatch.setitem(DIALECTS, dialect, (path, bypass, make_body, make_round, usage))
+    _, sent = _turns(dialect, marker, [[make_round("ok", [], usage)]])
+    assert sent[0][0].get("tools") == make_body(marker).get("tools")

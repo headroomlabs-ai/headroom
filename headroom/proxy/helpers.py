@@ -3180,6 +3180,9 @@ def apply_session_sticky_ccr_tool(
     if provider not in ("anthropic", "openai", "openai_responses", "google"):
         raise ValueError(f"unsupported provider: {provider!r}")
 
+    if existing_tools and not isinstance(existing_tools, list):
+        return existing_tools, False  # malformed: the provider's to reject
+
     tools_out: list[dict[str, Any]] = list(existing_tools) if existing_tools else []
     # Only default Headroom aliases claim ownership, not arbitrary MCP servers.
     if client_retrieval_tool_name(tools_out):

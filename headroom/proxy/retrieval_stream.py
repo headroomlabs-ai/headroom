@@ -46,6 +46,7 @@ from headroom.ccr.tool_calls import (
     responses_not_run_outputs,
 )
 from headroom.ccr.tool_injection import CCR_TOOL_NAME
+from headroom.ccr.unredeemable import marker_probe
 from headroom.proxy.memory_tool_stream import (
     DEFAULT_MAX_RETAINED_BYTES,
     MemoryToolStreamOverflowError,
@@ -837,63 +838,10 @@ def retrieval_filter_for(sse_dialect: str, model: str = "") -> RetrievalStreamFi
     return filter_class() if filter_class is not None else None
 
 
-def _marker_probe() -> Any:
-    from headroom.ccr.tool_injection import CCRToolInjector
-
-    return CCRToolInjector(provider="openai", inject_tool=False, inject_system_instructions=False)
-
-
 def body_carries_ccr_marker(value: Any) -> bool:
     """Whether ``value`` (any request field) contains a CCR marker, by shape alone.
 
     No ownership check: an expired hash can still draw a retrieval call once
     the tool is resident, and only a continuation round can answer it.
     """
-    return bool(_marker_probe().marker_hashes(json.dumps(value, ensure_ascii=False)))
-
-
-def restore_unredeemable_markers(
-    sent: list[Any], originals: Any, *, endpoint: str, request_id: str
-) -> list[Any]:
-    """``sent`` with each item that gained a CCR marker put back as the client sent it.
-
-    Returns ``sent`` itself when nothing changed.
-
-    For a request that cannot answer ``headroom_retrieve`` (see the callers
-    for which), a marker is a lossy cut the model can never undo, so the item
-    goes out uncompressed instead. Items are matched by position; when another
-    transform changed the count, nothing is restored and a warning is logged.
-    """
-    if not isinstance(originals, list):
-        return sent
-    probe = _marker_probe()
-
-    def carries_marker(item: Any) -> bool:
-        return bool(probe.marker_hashes(json.dumps(item, ensure_ascii=False)))
-
-    if len(sent) != len(originals):
-        # Another transform (a rolling-window trim) changed the item count, so
-        # the client's list is no longer a safe substitute for any of them.
-        if any(map(carries_marker, sent)):
-            logger.warning(
-                "[%s] CCR: %s stream cannot answer headroom_retrieve and its items no "
-                "longer line up with the client's; markers go out unredeemable",
-                request_id,
-                endpoint,
-            )
-        return sent
-    restored = [
-        original if item != original and carries_marker(item) else item
-        for item, original in zip(sent, originals, strict=True)
-    ]
-    changed = sum(1 for a, b in zip(sent, restored, strict=True) if a is not b)
-    if not changed:
-        return sent
-    logger.info(
-        "[%s] CCR: %s cannot answer headroom_retrieve; forwarding %d compressed "
-        "item(s) as the client sent them",
-        request_id,
-        endpoint,
-        changed,
-    )
-    return restored
+    return bool(marker_probe().marker_hashes(json.dumps(value, ensure_ascii=False)))

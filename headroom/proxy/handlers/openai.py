@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -118,7 +119,8 @@ from headroom.cache.prefix_replay import (
     replay_apply,
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
-from headroom.ccr.tool_calls import client_retrieval_tool_name, has_ccr_retrieve_tool
+from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -181,7 +183,7 @@ from headroom.proxy.project_context import (
     get_current_project,
     set_current_project,
 )
-from headroom.proxy.retrieval_stream import body_carries_ccr_marker, restore_unredeemable_markers
+from headroom.proxy.retrieval_stream import body_carries_ccr_marker
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_from_usage
 from headroom.proxy.token_counting import gemini_output_tokens
@@ -1612,35 +1614,6 @@ def _responses_input_to_learner_messages(
     return messages
 
 
-def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
-    """Whether a Responses or Chat body's ``tool_choice`` lets the model call the retrieval tool.
-
-    The tool is the client's own retrieval alias when it declares one,
-    otherwise ``headroom_retrieve``. Chat nests a tool's name, and its
-    ``allowed_tools`` list, one level deeper than Responses.
-    """
-    from headroom.ccr.tool_calls import CCR_TOOL_NAME, client_retrieval_tool_name
-
-    def named(tool: Any) -> Any:
-        if not isinstance(tool, dict):
-            return None
-        function = tool.get("function")
-        return function.get("name") if isinstance(function, dict) else tool.get("name")
-
-    choice = body.get("tool_choice")
-    if choice == "none":
-        return False
-    if isinstance(choice, dict):
-        name = client_retrieval_tool_name(body.get("tools")) or CCR_TOOL_NAME
-        if choice.get("type") == "allowed_tools":
-            nested = choice.get("allowed_tools")
-            allowed = nested.get("tools") if isinstance(nested, dict) else choice.get("tools")
-            return isinstance(allowed, list) and any(named(t) == name for t in allowed)
-        # Any other object forces one tool (function, custom, hosted, mcp).
-        return choice.get("type") == "function" and named(choice) == name
-    return True
-
-
 def _should_buffer_openai_responses_stream_ccr(
     *,
     stream: bool,
@@ -1701,8 +1674,40 @@ def _can_serve_openai_chat_stream_retrieval(
         and ccr_response_handler_enabled
         and ccr_inject_tool
         and body.get("tools")
+        and isinstance(body["tools"], list)
         and not routed_to_backend
         and not (isinstance(n, int) and n > 1)
+    )
+
+
+def _responses_result_without_unredeemable_markers(
+    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+) -> tuple[Any, ...]:
+    """A Responses compression result with marker-carrying input items restored.
+
+    The tokens saved it reports shrink by the share of the cut that was undone,
+    so savings are booked only for what went out shortened.
+    """
+    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
+    sent = compressed.get("input") if isinstance(compressed, dict) else None
+    if not isinstance(sent, list):
+        return result
+    restored = restore_unredeemable_markers(
+        sent, client_input, endpoint="/v1/responses", request_id=request_id
+    )
+    if restored is sent:
+        return result
+    compressed = {**compressed, "input": restored}
+    new_after = len(json.dumps(compressed).encode("utf-8"))
+    cut = bytes_before - bytes_after
+    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
+    return (
+        compressed,
+        result[1],
+        int(saved * min(kept_share, 1.0)),
+        *result[3:6],
+        new_after,
+        *result[7:],
     )
 
 
@@ -1736,36 +1741,6 @@ def _is_openai_chat_stream_ccr_eligible(
         )
         and not body.get("logprobs")
         and not is_opencode_zen_base(upstream_base_url)
-    )
-
-
-def _without_unredeemable_markers(
-    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
-) -> tuple[Any, ...]:
-    """A Responses compression result with marker-carrying input items restored.
-
-    The savings it reports shrink by the share of the cut that was undone.
-    """
-    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
-    sent = compressed.get("input")
-    if not isinstance(sent, list):
-        return result
-    restored = restore_unredeemable_markers(
-        sent, client_input, endpoint="WS /v1/responses", request_id=request_id
-    )
-    if restored is sent:
-        return result
-    compressed = {**compressed, "input": restored}
-    new_after = len(json.dumps(compressed).encode("utf-8"))
-    cut = bytes_before - bytes_after
-    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
-    return (
-        compressed,
-        result[1],
-        int(saved * min(kept_share, 1.0)),
-        *result[3:6],
-        new_after,
-        *result[7:],
     )
 
 
@@ -4202,22 +4177,23 @@ class OpenAIHandlerMixin:
         keep_tool_schemas: bool = False,
         output_arm_key: str | None = None,
         token_counter: Any = None,
-        retrieval_available: bool = True,
+        adds_retrieval_tool: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         """``conversation`` is the caller's ``turn_conversation_key``,
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
         for output shaping, when the caller shapes this request again later.
         ``token_counter``: see ``_compress_openai_responses_payload``.
-        ``retrieval_available`` False: nothing can answer ``headroom_retrieve``
-        for this payload, so input items that gained a CCR marker go out as
-        the client sent them (see ``restore_unredeemable_markers``)."""
+
+        ``adds_retrieval_tool`` tells, from the compressed body, whether the
+        caller will add ``headroom_retrieve`` to it afterwards and answer the
+        calls. Unless it will, or the client's own tools carry a retrieval
+        tool, and ``tool_choice`` lets the model call it, items that gained a
+        CCR marker go out as the client sent them
+        (``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
-        client_input = (
-            json.loads(json.dumps(payload.get("input")))
-            if not retrieval_available and isinstance(payload.get("input"), list)
-            else None
-        )
+        client_input = payload.get("input")
+        client_input = list(client_input) if isinstance(client_input, list) else None
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
         # additional_tools; normalize to the classic top-level array before
@@ -4352,8 +4328,27 @@ class OpenAIHandlerMixin:
                     exc_info=True,
                 )
 
-        if client_input is not None and result and result[1] and isinstance(result[0], dict):
-            result = _without_unredeemable_markers(result, client_input, request_id=request_id)
+        # Judged on the body that goes upstream: hooks may change its tools, and
+        # the caller may still add the retrieval tool.
+        if client_input is not None and result and isinstance(result[0], dict):
+            sent = result[0]
+            sent_tools = sent.get("tools")
+            offered = [
+                *(sent_tools if isinstance(sent_tools, list) else ()),
+                # Only Codex's tool-carrier items: a resent earlier call also
+                # has a name, but declares nothing.
+                *(
+                    item
+                    for item in sent.get("input") or []
+                    if isinstance(item, dict) and item.get("type") == "additional_tools"
+                ),
+            ]
+            if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
+                offered.append({"type": "function", "name": CCR_TOOL_NAME})
+            if not retrieval_tool_offered(offered, sent.get("tool_choice")):
+                result = _responses_result_without_unredeemable_markers(
+                    result, client_input, request_id=request_id
+                )
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -5556,14 +5551,7 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
-        if (
-            stream
-            and self.config.ccr_inject_tool
-            and not (chat_stream_retrieval_eligible and _tool_choice_allows_retrieve(body))
-            and not _bypass
-        ):
-            # Also when this turn's tool_choice forbids the retrieval tool: a
-            # marker would be a cut the model cannot undo.
+        if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
             optimized_messages = restore_unredeemable_markers(
                 optimized_messages,
                 original_client_messages,
@@ -7970,6 +7958,44 @@ class OpenAIHandlerMixin:
             body, session_id=_responses_session_header(request.headers)
         )
 
+        _ccr_response_handler = getattr(self, "ccr_response_handler", None)
+        _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
+        _ccr_response_handler_enabled = bool(
+            _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
+        )
+
+        def _adds_retrieval_tool(candidate: dict[str, Any]) -> bool:
+            """Whether ``candidate`` gets ``headroom_retrieve`` added below.
+
+            It stays resident for the session so the tools array is
+            byte-stable. A streaming call to it is withheld from the client
+            and answered in a continuation round, which resends the whole
+            input: a turn that names a stored response (previous_response_id /
+            conversation) cannot be continued that way. Codex's code-mode-only
+            models (gpt-6.x) send no tools array, only an `additional_tools`
+            input item of `namespace` groups: they get the tool as a top-level
+            function beside it. A body with no tools at all is not handed one,
+            and a handler allowed no retrieval rounds cannot answer the tool.
+            """
+            items = candidate.get("input")
+            return bool(
+                getattr(self.config, "ccr_inject_tool", True)
+                and _ccr_response_handler_enabled
+                and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
+                and codex_project_features_allowed
+                and isinstance(items, list)
+                and isinstance(candidate.get("tools") or [], list)
+                and (
+                    candidate.get("tools")
+                    or any(
+                        isinstance(item, dict) and item.get("type") == "additional_tools"
+                        for item in items
+                    )
+                )
+                and not candidate.get("previous_response_id")
+                and not candidate.get("conversation")
+            )
+
         # The standalone Rust proxy has native /v1/responses item handling,
         # but the default CLI runtime is this Python proxy. Compress the
         # Python runtime path here by extracting mutable Responses text into
@@ -8007,6 +8033,7 @@ class OpenAIHandlerMixin:
                     # tokens_saved is subtracted from original_tokens, which
                     # was counted with `tokenizer` (#5037).
                     token_counter=tokenizer,
+                    adds_retrieval_tool=_adds_retrieval_tool,
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _transforms:
@@ -8161,49 +8188,8 @@ class OpenAIHandlerMixin:
             except Exception:
                 pass
 
-        _ccr_response_handler = getattr(self, "ccr_response_handler", None)
-        _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
-        _ccr_response_handler_enabled = bool(
-            _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
-        )
-        # CCR: offer headroom_retrieve, kept resident for the session so the
-        # tools array is byte-stable. A streaming call to it is withheld from
-        # the client and answered in a continuation round, which resends the
-        # whole input: a turn that names a stored response
-        # (previous_response_id / conversation) cannot be continued that way,
-        # so a streaming one goes out without markers instead. Codex's
-        # code-mode-only models (gpt-6.x) send no tools array, only an
-        # `additional_tools` input item of `namespace` groups: they get the
-        # tool as a top-level function beside it. Any other body with no
-        # tools gets its original items back instead of markers.
         client_response_tools = body.get("tools")
-        _responses_input = body.get("input")
-        responses_tool_surface = bool(client_response_tools) or (
-            isinstance(_responses_input, list)
-            and any(
-                isinstance(item, dict) and item.get("type") == "additional_tools"
-                for item in _responses_input
-            )
-        )
-        # A handler allowed no retrieval rounds cannot answer the tool: it is
-        # not offered, and unless the client declares its own retrieval tool
-        # the input goes out with its original items. With no handler, the
-        # client's own tool (e.g. the OpenCode plugin) redeems markers.
-        _ccr_no_rounds = bool(
-            _ccr_response_handler_enabled
-            and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) <= 0
-        )
-        responses_retrieval_eligible = bool(
-            responses_tool_surface
-            and getattr(self.config, "ccr_inject_tool", True)
-            and _ccr_response_handler_enabled
-            and not _ccr_no_rounds
-            and codex_project_features_allowed
-            and isinstance(body.get("input"), list)
-            and not body.get("previous_response_id")
-            and not body.get("conversation")
-            and not _bypass
-        )
+        responses_retrieval_eligible = not _bypass and _adds_retrieval_tool(body)
         responses_ccr_tool_injected = False
         if responses_retrieval_eligible:
             from headroom.proxy.helpers import (
@@ -8223,35 +8209,6 @@ class OpenAIHandlerMixin:
             if responses_ccr_tool_injected:
                 body["tools"] = _resp_tools
                 body_mutation_tracker.mark_mutated("responses_ccr_tool")
-        if (
-            (
-                (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
-                or (
-                    # No proxy round can answer a marker: only the client's own
-                    # retrieval tool can, and only when tool_choice allows it.
-                    (not _ccr_response_handler_enabled or _ccr_no_rounds)
-                    and not (
-                        client_retrieval_tool_name(client_response_tools) is not None
-                        and _tool_choice_allows_retrieve(body)
-                    )
-                )
-                or (stream and (body.get("previous_response_id") or body.get("conversation")))
-                or not responses_tool_surface
-            )
-            and getattr(self.config, "ccr_inject_tool", True)
-            and isinstance(body.get("input"), list)
-            and not _bypass
-        ):
-            # The tool stays resident (byte-stable tools array) but this
-            # turn's tool_choice forbids calling it, no retrieval round is
-            # allowed, or the turn cannot be continued: a marker would be a
-            # cut the model cannot undo.
-            body["input"] = restore_unredeemable_markers(
-                body["input"],
-                json.loads(original_body_bytes).get("input"),
-                endpoint="/v1/responses",
-                request_id=request_id,
-            )
         serve_responses_retrieval_in_stream = stream and responses_ccr_tool_injected
         if (
             body.get("store") is False
@@ -10420,9 +10377,6 @@ class OpenAIHandlerMixin:
                                 conversation=turn_conversation_key(
                                     _inner, session_id=_responses_session_header(ws_headers)
                                 ),
-                                # The WS relay cannot run a continuation round,
-                                # so headroom_retrieve has nothing to answer it.
-                                retrieval_available=False,
                             )
                             for _timing_name, _timing_ms in _ws_compression_timing.items():
                                 _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -10855,7 +10809,6 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
-                                    retrieval_available=False,
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
