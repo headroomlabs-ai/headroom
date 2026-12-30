@@ -8,6 +8,7 @@ duplicated. No CLI dependencies, so the proxy can import it directly.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,13 @@ def identity_mismatch(src: Any, recorded: Any, pid: int) -> bool:
     without proof, since callers use this to decide whether to trust or
     discard state tied to a live PID.
     """
-    if not isinstance(src, str) or not isinstance(recorded, int | float):
-        return False  # legacy / identity-less record -- can't tell
+    if (
+        not isinstance(src, str)
+        or isinstance(recorded, bool)
+        or not isinstance(recorded, int | float)
+        or not math.isfinite(recorded)
+    ):
+        return False  # legacy / identity-less / corrupt record -- can't tell
     ident = proc_identity(pid)
     if ident is None or ident[0] != src:
         return False  # can't compare like-for-like -- don't claim mismatch

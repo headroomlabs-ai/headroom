@@ -6,6 +6,7 @@ source of truth rather than two independently-decaying ones.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from headroom import proxy_client_liveness as liveness
@@ -29,6 +30,13 @@ def test_identity_mismatch_conservative_false_for_legacy_record():
 def test_identity_mismatch_conservative_false_for_wrong_types():
     assert liveness.identity_mismatch(123, "not-a-number", os.getpid()) is False
     assert liveness.identity_mismatch("psutil", "not-a-number", os.getpid()) is False
+    assert liveness.identity_mismatch("psutil", True, os.getpid()) is False
+    assert liveness.identity_mismatch("psutil", False, os.getpid()) is False
+
+
+def test_identity_mismatch_conservative_false_for_non_finite_timestamp():
+    for bad in (math.inf, -math.inf, math.nan):
+        assert liveness.identity_mismatch("psutil", bad, os.getpid()) is False
 
 
 def test_identity_mismatch_false_when_identity_matches_self():
