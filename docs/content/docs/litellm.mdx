@@ -125,3 +125,16 @@ Leave `config.mode` unset. The default pipeline is marker-free, which is what a 
 Because LiteLLM passes model names through, send the real one — `claude-sonnet-4-6`, `bedrock/anthropic.claude-3-5-sonnet`, `gemini-2.5-pro` — so Headroom resolves the right tokenizer and context limit. Anthropic-shaped messages need no conversion; see [Message format](/docs/proxy#message-format).
 
 For multi-turn agent loops, set `config.frozen_message_count` to the number of messages the provider has already cached, **and send back the messages you previously forwarded rather than the pristine originals**. Getting this wrong silently destroys the provider's prefix cache — see [Multi-turn usage](/docs/proxy#multi-turn-usage-keeping-the-prefix-cache) for the loop.
+
+### Kompress on the gateway
+
+Gateway requests (`POST /v1/compress`) run no Kompress, the ML text compressor, by default. Everything else still runs: tool-description trimming and condensing (condensing uses Kompress at startup or from stored answers, never inside a request), the structural compressors, dedup. On a CPU sidecar, in-request Kompress was most of the latency Headroom added (about 10 ms per word, up to 14 s on one request) and saved almost nothing. Codex through LiteLLM, 10 SWE-bench tasks x 2 attempts (2026-12-16):
+
+| Per `/v1/compress` request | Kompress in requests | Kompress off (default) |
+|---|---|---|
+| mean | 1,054 ms | 146 ms |
+| p99 | 13.8 s | 0.8 s |
+| first request of a session (with skill-search's no-wait listing default) | 5.6 s | 0.6 s |
+| tokens saved by in-request Kompress | 2,011 of 593,902 (0.3%) | 0 |
+
+Solve rate was unchanged (14/20 both). Set `HEADROOM_GATEWAY_KOMPRESS=1` to turn it back on, for example with Kompress served from a GPU (`HEADROOM_KOMPRESS_ENDPOINT`). `config.mode: "lossy_inline"` always runs it, since the request asks for it.
