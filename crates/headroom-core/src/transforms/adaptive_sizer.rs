@@ -40,25 +40,27 @@ use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
-/// Maximum number of items fingerprinted for similarity clustering. Larger
-/// untrusted item lists are sampled evenly so clustering work is bounded.
+/// Maximum number of distinct items fingerprinted for similarity clustering.
 const MAX_CLUSTER_ITEMS: usize = 2_000;
 
-/// Maximum bytes of one item fed to [`simhash`]. A single multi-megabyte line
-/// would otherwise hash millions of 4-character grams.
-const MAX_SIMHASH_ITEM_BYTES: usize = 8 * 1024;
-
-/// Maximum total item bytes hashed across the sampled items.
+/// Maximum total bytes of distinct items hashed and split into bigrams, and of
+/// joined text compressed by the zlib check.
 const MAX_CLUSTER_BYTES: usize = 512 * 1024;
+
+/// Above this length a shared header can outvote everything else in a
+/// [`simhash`], so near-duplicate clusters of such items are not trusted.
+const MAX_SIMHASH_ITEM_BYTES: usize = 8 * 1024;
 
 /// Compute the optimal number of items to keep via information saturation.
 ///
 /// Direct port of `compute_optimal_k` (Python `adaptive_sizer.py:27-106`).
-/// Similarity clustering and the coverage curve run on an evenly spaced sample
-/// of at most `MAX_CLUSTER_ITEMS` items (with bounded bytes fed to [`simhash`]),
-/// so large untrusted lists cannot force quadratic work; inputs within the
-/// item-count and byte caps behave exactly as before. A redundant sample decides
-/// for the whole list only once every item is known to repeat a sampled one.
+///
+/// Exact duplicates are collapsed first, in one linear pass, and only the
+/// distinct items are hashed, clustered and split into bigrams. Duplicates never
+/// change the cluster count or add bigrams, so the result equals running the
+/// algorithm on every item. When the distinct items exceed `MAX_CLUSTER_ITEMS`
+/// or `MAX_CLUSTER_BYTES`, nothing is estimated: the caller's whole budget is
+/// kept. Either way the result is never smaller than the uncapped algorithm's.
 ///
 /// # Arguments
 ///
@@ -76,54 +78,38 @@ pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<
         return n.min(effective_max);
     }
 
-    let sampled = items.len() > MAX_CLUSTER_ITEMS;
-    let sample = sample_items(items);
-    let bounded = bounded_items(&sample);
-    let fingerprints: Vec<u64> = bounded.items.iter().map(|s| simhash(s)).collect();
+    let Some(distinct) = distinct_items(items) else {
+        return min_k.max(n).min(effective_max);
+    };
+    let fingerprints: Vec<u64> = distinct.values.iter().map(|s| simhash(s)).collect();
+    let unique_count = count_clusters(&fingerprints, 3);
 
-    // Values the sample missed are unknown, so its counts only hold for the
-    // whole list when there are none.
-    let covers_all = !sampled || sample_covers_all_values(items, &sample);
-
-    // Near-total redundancy: stop counting once a 4th cluster appears.
-    let capped_unique = count_clusters(&fingerprints, 3, Some(3));
-    if capped_unique <= 3 {
-        let trusted_unique = if !covers_all {
-            None
-        } else if bounded.truncated {
-            // Prefix agreement alone can hide distinct bodies past the cap;
-            // verify full equality within the bounded clusters.
-            verified_cluster_count(&sample, &fingerprints, 3)
+    // Near-total redundancy: at most 3 unique groups → keep that many.
+    if unique_count <= 3 {
+        let has_long_item = distinct
+            .values
+            .iter()
+            .any(|s| s.len() > MAX_SIMHASH_ITEM_BYTES);
+        let keep = if has_long_item && distinct.values.len() > 3 {
+            n
         } else {
-            Some(capped_unique)
+            unique_count
         };
-        return match trusted_unique {
-            Some(unique) => min_k.max(unique).min(effective_max),
-            // Uncertain (unverified truncation or unsampled values): keep up to
-            // the caller's cap instead of collapsing to minimum retention.
-            None => min_k.max(n).min(effective_max),
-        };
+        return min_k.max(keep).min(effective_max);
     }
 
-    // Exact cluster count over the bounded sample drives the diversity ratio.
-    let unique_count = count_clusters(&fingerprints, 3, None);
+    // Tier 2: Kneedle on bigram-coverage curve. A duplicate adds no bigrams, so
+    // each item's point is the curve of the distinct items seen up to it.
+    let distinct_curve = compute_unique_bigram_curve(&distinct.values);
+    let curve: Vec<usize> = distinct
+        .seen_by_item
+        .iter()
+        .map(|&seen| distinct_curve[seen - 1])
+        .collect();
+    let mut knee = find_knee(&curve);
 
-    // Tier 2: Kneedle on bigram-coverage curve, using the same byte-capped
-    // item view so large items cannot blow up bigram allocation.
-    // A covered list fits the byte budget whole: measure it directly, because
-    // scaling a sample's knee overshoots when a few values repeat in a pattern.
-    let measured_in_full = sampled && covers_all;
-    let curve_items = if measured_in_full {
-        items
-    } else {
-        &bounded.items
-    };
-    let curve = compute_unique_bigram_curve(curve_items);
-    let mut knee = find_knee(&curve).map(|k| scale_sample_knee(k, n, curve_items.len()));
-
-    // Diversity ratio: fraction of the measured items that are genuinely unique.
-    debug_assert!(!fingerprints.is_empty());
-    let diversity_ratio = unique_count as f64 / curve_items.len() as f64;
+    // Diversity ratio: fraction of items that are genuinely unique.
+    let diversity_ratio = unique_count as f64 / n as f64;
 
     knee = match knee {
         None => {
@@ -147,13 +133,14 @@ pub fn compute_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<
     let mut k = min_k.max((knee as f64 * bias) as usize);
     k = k.min(effective_max);
 
-    // Tier 3: zlib-ratio validation. Skip once the joined full item text
-    // (including the `\n` separators) exceeds the byte budget: joining and
-    // compressing untrusted multi-megabyte items is its own amplification
-    // path, and the ratio heuristic is not needed at that size.
-    if should_validate_with_zlib(items) {
-        k = validate_with_zlib(items, k, effective_max, 0.15);
-    }
+    // Tier 3: zlib-ratio validation. Joining and compressing untrusted
+    // multi-megabyte text is its own amplification path, so over the byte
+    // budget take the 20% bump the check could have asked for.
+    k = if joined_bytes(items) <= MAX_CLUSTER_BYTES {
+        validate_with_zlib(items, k, effective_max, 0.15)
+    } else {
+        ((k as f64 * 1.2) as usize).min(effective_max)
+    };
 
     // Final clamp.
     min_k.max(k.min(effective_max))
@@ -347,151 +334,44 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
-/// Evenly spaced sample of at most `MAX_CLUSTER_ITEMS` item references.
-fn sample_items<'a>(items: &[&'a str]) -> Vec<&'a str> {
-    let n = items.len();
-    let sample_len = n.min(MAX_CLUSTER_ITEMS);
-    if n <= sample_len {
-        return items.to_vec();
-    }
-    (0..sample_len)
-        .map(|k| items[k * (n - 1) / (sample_len - 1)])
-        .collect()
+/// The distinct items of a list, in first-occurrence order.
+struct DistinctItems<'a> {
+    values: Vec<&'a str>,
+    /// For each item of the list, how many distinct values were seen up to and
+    /// including it.
+    seen_by_item: Vec<usize>,
 }
 
-/// True when every item exactly equals a sampled one, so the sample's cluster
-/// count holds for the whole list. One linear pass over at most
-/// `MAX_CLUSTER_BYTES` of items and separators (which also bounds the number of
-/// empty items); a larger list is reported as not covered.
-fn sample_covers_all_values(items: &[&str], sample: &[&str]) -> bool {
-    if joined_bytes(items) > MAX_CLUSTER_BYTES {
-        return false;
+/// Collapse exact duplicates in one linear pass, or `None` once the distinct
+/// items exceed `MAX_CLUSTER_ITEMS` or `MAX_CLUSTER_BYTES`.
+fn distinct_items<'a>(items: &[&'a str]) -> Option<DistinctItems<'a>> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut values: Vec<&'a str> = Vec::new();
+    let mut seen_by_item = Vec::with_capacity(items.len());
+    let mut bytes = 0usize;
+    for &item in items {
+        if !seen.contains(item) {
+            bytes = bytes.saturating_add(item.len());
+            if values.len() == MAX_CLUSTER_ITEMS || bytes > MAX_CLUSTER_BYTES {
+                return None;
+            }
+            seen.insert(item);
+            values.push(item);
+        }
+        seen_by_item.push(values.len());
     }
-    let sampled_values: HashSet<&str> = sample.iter().copied().collect();
-    items.iter().all(|item| sampled_values.contains(item))
-}
-
-/// Longest prefix of `s` that fits in `max_bytes` without splitting a
-/// UTF-8 character.
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// Total bytes of all items, saturating so an enormous list cannot overflow.
-fn total_bytes(items: &[&str]) -> usize {
-    items
-        .iter()
-        .fold(0usize, |acc, s| acc.saturating_add(s.len()))
+    Some(DistinctItems {
+        values,
+        seen_by_item,
+    })
 }
 
 /// Bytes of `items.join("\n")`: item text plus the separators between items.
 fn joined_bytes(items: &[&str]) -> usize {
-    total_bytes(items).saturating_add(items.len().saturating_sub(1))
-}
-
-fn should_validate_with_zlib(items: &[&str]) -> bool {
-    joined_bytes(items) <= MAX_CLUSTER_BYTES
-}
-
-/// Largest shared byte cap whose `sum(min(len_i, cap))` fits the byte budget.
-fn shared_byte_cap(lengths: &[usize]) -> usize {
-    let mut lo = 0usize;
-    let mut hi = MAX_SIMHASH_ITEM_BYTES;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let total = lengths
-            .iter()
-            .fold(0usize, |acc, &len| acc.saturating_add(len.min(mid)));
-        if total <= MAX_CLUSTER_BYTES {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-/// Byte-capped view of the sampled items used by simhash clustering and the
-/// bigram curve. Within the caps (`<= MAX_SIMHASH_ITEM_BYTES` per item and
-/// `<= MAX_CLUSTER_BYTES` total) items are never truncated below the per-item
-/// cap. Over budget, one shared cap is applied uniformly so identical strings
-/// always get identical views; `truncated` records whether any item lost
-/// bytes.
-struct BoundedItems<'a> {
-    items: Vec<&'a str>,
-    truncated: bool,
-}
-
-fn bounded_items<'a>(sample: &[&'a str]) -> BoundedItems<'a> {
-    let lengths: Vec<usize> = sample.iter().map(|s| s.len()).collect();
-    let capped_total = lengths.iter().fold(0usize, |acc, &len| {
-        acc.saturating_add(len.min(MAX_SIMHASH_ITEM_BYTES))
-    });
-    let cap = if capped_total <= MAX_CLUSTER_BYTES {
-        MAX_SIMHASH_ITEM_BYTES
-    } else {
-        shared_byte_cap(&lengths)
-    };
-    let items: Vec<&'a str> = sample.iter().map(|&s| truncate_utf8(s, cap)).collect();
-    let truncated = sample
+    let separators = items.len().saturating_sub(1);
+    items
         .iter()
-        .zip(items.iter())
-        .any(|(orig, view)| view.len() < orig.len());
-    BoundedItems { items, truncated }
-}
-
-/// Fingerprints for the sampled items (bounded by [`bounded_items`]).
-fn sample_fingerprints(sample: &[&str]) -> Vec<u64> {
-    bounded_items(sample)
-        .items
-        .iter()
-        .map(|s| simhash(s))
-        .collect()
-}
-
-/// Verify that bounded-view clusters really are duplicate full items.
-///
-/// Returns the proven cluster count, or `None` when full items differ beyond
-/// the retained prefix or more than three clusters appear.
-fn verified_cluster_count(full: &[&str], fingerprints: &[u64], threshold: u32) -> Option<usize> {
-    debug_assert_eq!(full.len(), fingerprints.len());
-    let mut reps: Vec<u64> = Vec::new();
-    let mut rep_full: Vec<&str> = Vec::new();
-    for (&fp, &item) in fingerprints.iter().zip(full) {
-        if let Some(ci) = reps
-            .iter()
-            .position(|&rep| hamming_distance(fp, rep) <= threshold)
-        {
-            if item != rep_full[ci] {
-                return None;
-            }
-        } else {
-            if reps.len() == 3 {
-                return None;
-            }
-            reps.push(fp);
-            rep_full.push(item);
-        }
-    }
-    Some(reps.len())
-}
-
-/// Map a 1-indexed knee position in the evenly spaced sample back onto the
-/// full item list using the same endpoint-preserving spacing as
-/// [`sample_items`].
-fn scale_sample_knee(knee: usize, total_items: usize, sample_len: usize) -> usize {
-    if total_items <= sample_len || sample_len <= 1 || knee <= 1 {
-        return knee.min(total_items);
-    }
-    let scaled = ((knee as u128 - 1) * (total_items as u128 - 1)) / (sample_len as u128 - 1) + 1;
-    (scaled as usize).min(total_items)
+        .fold(separators, |acc, s| acc.saturating_add(s.len()))
 }
 
 /// Extract one disjoint bit chunk of a fingerprint for LSH bucketing.
@@ -513,9 +393,8 @@ fn chunk_key(fp: u64, chunk: usize, chunks: usize) -> u64 {
 /// Uses exact multi-index hashing: partitioning the 64 bits into
 /// `threshold + 1` disjoint chunks means two fingerprints within `threshold`
 /// Hamming distance must agree exactly on at least one chunk, so a bucket
-/// lookup finds every match without comparing against every cluster. Stops as
-/// soon as `max_clusters` is exceeded and returns that count (limit + 1).
-fn count_clusters(fingerprints: &[u64], threshold: u32, max_clusters: Option<usize>) -> usize {
+/// lookup finds every match without comparing against every cluster.
+fn count_clusters(fingerprints: &[u64], threshold: u32) -> usize {
     if fingerprints.is_empty() {
         return 0;
     }
@@ -557,9 +436,6 @@ fn count_clusters(fingerprints: &[u64], threshold: u32, max_clusters: Option<usi
                     .or_default()
                     .push(ci);
             }
-            if max_clusters.is_some_and(|limit| clusters.len() > limit) {
-                return clusters.len();
-            }
         }
     }
 
@@ -570,13 +446,10 @@ fn count_clusters(fingerprints: &[u64], threshold: u32, max_clusters: Option<usi
 ///
 /// Direct port of `count_unique_simhash` (Python `adaptive_sizer.py:222-252`).
 /// Two items cluster together when their fingerprints are within
-/// `threshold` Hamming distance. Items and bytes fed to clustering are
-/// bounded (`MAX_CLUSTER_ITEMS`, `MAX_CLUSTER_BYTES`); inputs within those
-/// bounds produce the exact count.
+/// `threshold` Hamming distance. Every item is hashed, so callers bound the input.
 pub fn count_unique_simhash(items: &[&str], threshold: u32) -> usize {
-    let sample = sample_items(items);
-    let fingerprints = sample_fingerprints(&sample);
-    count_clusters(&fingerprints, threshold, None)
+    let fingerprints: Vec<u64> = items.iter().map(|s| simhash(s)).collect();
+    count_clusters(&fingerprints, threshold)
 }
 
 /// zlib-based compression-ratio validation of the chosen `k`.
@@ -811,76 +684,21 @@ mod tests {
         // (new cluster). The match shares the upper chunks of 0, so the
         // bucketed lookup must find it.
         let fingerprints = [0u64, 0b111, 0b1111];
-        assert_eq!(count_clusters(&fingerprints, 3, None), 2);
-    }
-
-    #[test]
-    fn count_clusters_stops_after_fourth_cluster() {
-        let fingerprints = [
-            0u64,
-            u64::MAX,
-            0x5555_5555_5555_5555,
-            0xAAAA_AAAA_AAAA_AAAA,
-            0x0F0F_0F0F_0F0F_0F0F,
-        ];
-        assert_eq!(count_clusters(&fingerprints, 3, Some(3)), 4);
-        assert_eq!(count_clusters(&fingerprints, 3, None), 5);
+        assert_eq!(count_clusters(&fingerprints, 3), 2);
     }
 
     #[test]
     fn count_clusters_threshold_boundaries() {
         // Distance 3: outside threshold 2, inside threshold 3.
-        assert_eq!(count_clusters(&[0, 0b111], 2, None), 2);
-        assert_eq!(count_clusters(&[0, 0b111], 3, None), 1);
+        assert_eq!(count_clusters(&[0, 0b111], 2), 2);
+        assert_eq!(count_clusters(&[0, 0b111], 3), 1);
         // Distance 4: outside threshold 3, inside threshold 4.
-        assert_eq!(count_clusters(&[0, 0b1111], 3, None), 2);
-        assert_eq!(count_clusters(&[0, 0b1111], 4, None), 1);
+        assert_eq!(count_clusters(&[0, 0b1111], 3), 2);
+        assert_eq!(count_clusters(&[0, 0b1111], 4), 1);
         // Threshold 0 only groups exact duplicates.
-        assert_eq!(count_clusters(&[7, 7, 6], 0, None), 2);
+        assert_eq!(count_clusters(&[7, 7, 6], 0), 2);
         // Threshold 64 matches every non-empty fingerprint to the first.
-        assert_eq!(count_clusters(&[0, u64::MAX, 7], 64, None), 1);
-    }
-
-    #[test]
-    fn count_unique_simhash_bounds_large_item_lists() {
-        let items = diverse_items(5_000);
-        let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-        let count = count_unique_simhash(&refs, 3);
-        assert_eq!(count, MAX_CLUSTER_ITEMS);
-    }
-
-    #[test]
-    fn sample_fingerprints_does_not_truncate_within_total_budget() {
-        // One 6 KB item plus 99 tiny items stays inside both caps: item bytes
-        // must not be squeezed as if the list were over budget.
-        let long = pseudo_random_ascii(6_000, 42);
-        let old_cap = MAX_CLUSTER_BYTES / 100;
-        assert_ne!(simhash(&long[..old_cap]), simhash(&long));
-        let mut items = vec![long.clone()];
-        for i in 0..99 {
-            items.push(format!("tiny item {i}"));
-        }
-        let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-        let expected: Vec<u64> = refs.iter().map(|s| simhash(s)).collect();
-        let bounded = bounded_items(&refs);
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.items, refs);
-        assert_eq!(sample_fingerprints(&refs), expected);
-        assert_eq!(
-            count_unique_simhash(&refs, 3),
-            reference_unique_count(&refs, 3)
-        );
-    }
-
-    #[test]
-    fn bounded_items_caps_oversized_sample() {
-        let long = pseudo_random_ascii(MAX_SIMHASH_ITEM_BYTES * 4, 7);
-        let sample = vec![long.as_str(); MAX_CLUSTER_ITEMS];
-        let bounded = bounded_items(&sample);
-        let total: usize = bounded.items.iter().map(|s| s.len()).sum();
-        assert!(bounded.truncated);
-        assert!(total <= MAX_CLUSTER_BYTES);
-        assert!(bounded.items.iter().all(|s| !s.is_empty()));
+        assert_eq!(count_clusters(&[0, u64::MAX, 7], 64), 1);
     }
 
     #[test]
@@ -890,12 +708,9 @@ mod tests {
             .map(|i| format!("{header}\nunique body document {i} payload {:x}", i * 7919))
             .collect();
         let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-        assert!(total_bytes(&refs) <= MAX_CLUSTER_BYTES);
-        let bounded = bounded_items(&refs);
-        assert!(bounded.truncated);
-        // Prefix agreement alone sees one cluster; compute_optimal_k must not
-        // collapse the distinct bodies to minimum retention.
-        assert_eq!(count_clusters(&sample_fingerprints(&refs), 3, None), 1);
+        // The header outvotes the bodies, so clustering sees one group;
+        // compute_optimal_k must not collapse distinct documents to it.
+        assert_eq!(count_unique_simhash(&refs, 3), 1);
         let k = compute_optimal_k(&refs, 1.0, 3, None);
         assert!(k > 3, "distinct docs collapsed to {k}");
         assert_eq!(k, 12);
@@ -903,67 +718,28 @@ mod tests {
     }
 
     #[test]
-    fn repeated_long_records_share_uniform_cap() {
-        let status = format!("status {}", "x".repeat(3072 - "status ".len()));
-        assert_eq!(status.len(), 3072);
+    fn repeated_long_records_collapse() {
+        // Over the byte budget in total, but only two distinct records.
+        let status = format!("status {}", "x".repeat(MAX_SIMHASH_ITEM_BYTES));
         let items: Vec<&str> = (0..200).flat_map(|_| [status.as_str(), "done"]).collect();
-        let bounded = bounded_items(&items);
-        assert!(bounded.truncated);
-        let total: usize = bounded.items.iter().map(|s| s.len()).sum();
-        assert!(total <= MAX_CLUSTER_BYTES);
-        for i in 0..200 {
-            assert_eq!(bounded.items[2 * i], bounded.items[0]);
-            assert_eq!(bounded.items[2 * i + 1], bounded.items[1]);
-        }
-        // Full-content equality confirms the two real groups, so repeated
-        // records still collapse instead of inflating the keep budget.
+        assert!(joined_bytes(&items) > MAX_CLUSTER_BYTES);
         assert_eq!(compute_optimal_k(&items, 1.0, 3, None), 3);
     }
 
     #[test]
-    fn scale_sample_knee_maps_endpoints() {
-        assert_eq!(scale_sample_knee(1, 50_000, 2_000), 1);
-        assert_eq!(scale_sample_knee(2_000, 50_000, 2_000), 50_000);
-        assert_eq!(scale_sample_knee(1_000, 50_000, 2_000), 24_987);
-        assert_eq!(scale_sample_knee(5, 10, 10), 5);
-        assert_eq!(scale_sample_knee(1, 10, 10), 1);
-    }
-
-    #[test]
-    fn large_in_cap_items_are_bounded_for_curve_and_validation() {
-        // Nine ~600 KB CJK items exceed MAX_CLUSTER_BYTES overall while each
-        // is within the item cap. Curve items must be prefix-capped and the
-        // zlib validation must not join/compress the full multi-megabyte text.
+    fn distinct_text_over_the_byte_budget_keeps_the_caller_budget() {
+        // Nine ~600 KB CJK items: none of the text is hashed or compressed.
         let items = diverse_cjk_items(9, 200_000);
         let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-        assert!(total_bytes(&refs) > MAX_CLUSTER_BYTES);
-        let bounded = bounded_items(&sample_items(&refs));
-        assert!(bounded.truncated);
-        let bounded_total: usize = bounded.items.iter().map(|s| s.len()).sum();
-        assert!(bounded
-            .items
-            .iter()
-            .all(|s| s.len() <= MAX_SIMHASH_ITEM_BYTES));
-        assert!(bounded_total <= MAX_CLUSTER_BYTES);
-        let k = compute_optimal_k(&refs, 1.0, 3, Some(5));
-        assert!((3..=5).contains(&k), "k={k} out of range");
+        assert!(distinct_items(&refs).is_none());
+        assert_eq!(compute_optimal_k(&refs, 1.0, 3, Some(5)), 5);
+        assert_eq!(compute_optimal_k(&refs, 1.0, 3, None), 9);
     }
 
     #[test]
-    fn zlib_budget_counts_join_newlines() {
-        let a = "a".repeat(MAX_CLUSTER_BYTES / 2);
-        let b_len = MAX_CLUSTER_BYTES - a.len() - 1;
-        let b = "b".repeat(b_len);
-        let within = [a.as_str(), b.as_str()];
-        assert_eq!(total_bytes(&within), MAX_CLUSTER_BYTES - 1);
-        assert_eq!(joined_bytes(&within), MAX_CLUSTER_BYTES);
-        assert!(should_validate_with_zlib(&within));
-
-        let b_over = "b".repeat(b_len + 1);
-        let over = [a.as_str(), b_over.as_str()];
-        assert_eq!(total_bytes(&over), MAX_CLUSTER_BYTES);
-        assert_eq!(joined_bytes(&over), MAX_CLUSTER_BYTES + 1);
-        assert!(!should_validate_with_zlib(&over));
+    fn joined_bytes_counts_the_separators() {
+        assert_eq!(joined_bytes(&[]), 0);
+        assert_eq!(joined_bytes(&["ab", "", "c"]), "ab\n\nc".len());
     }
 
     // ---------- compute_unique_bigram_curve ----------
@@ -1118,14 +894,6 @@ mod tests {
         assert_eq!(compute_optimal_k(&refs, 1.0, 3, None), 20);
     }
 
-    /// Index the evenly spaced sample skips, for lists one over the item cap.
-    fn unsampled_index(n: usize) -> usize {
-        let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
-        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let sampled: HashSet<&str> = sample_items(&refs).into_iter().collect();
-        refs.iter().position(|s| !sampled.contains(s)).unwrap()
-    }
-
     #[test]
     fn identical_items_keep_the_minimum_on_both_sides_of_the_sample_cap() {
         for n in [MAX_CLUSTER_ITEMS, MAX_CLUSTER_ITEMS + 1, 50_000] {
@@ -1165,49 +933,141 @@ mod tests {
     }
 
     #[test]
-    fn a_distinct_record_the_sample_missed_keeps_the_conservative_size() {
-        // At the cap every item is sampled, so the odd record is counted.
-        let mut items = vec!["done"; MAX_CLUSTER_ITEMS];
-        items[MAX_CLUSTER_ITEMS - 2] = "FATAL: disk full on node 7";
-        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), 3);
-
-        // One over the cap the sample skips it and would report one cluster.
-        let n = MAX_CLUSTER_ITEMS + 1;
-        let mut items = vec!["done"; n];
-        items[unsampled_index(n)] = "FATAL: disk full on node 7";
-        assert_eq!(count_unique_simhash(&items, 3), 1);
-        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), n);
-        assert_eq!(compute_optimal_k(&items, 1.0, 3, Some(15)), 15);
-    }
-
-    #[test]
-    fn the_full_list_duplicate_check_stays_inside_the_byte_budget() {
-        // Items plus separators exactly fill the budget, then go one over.
-        let width = 128;
-        let at_budget = vec!["x".repeat(width - 1); MAX_CLUSTER_BYTES / width];
-        let mut refs: Vec<&str> = at_budget.iter().map(|s| s.as_str()).collect();
-        assert!(refs.len() > MAX_CLUSTER_ITEMS);
-        assert_eq!(compute_optimal_k(&refs, 1.0, 3, None), 3);
-        refs.extend(["x", "x"]);
-        assert_eq!(compute_optimal_k(&refs, 1.0, 3, None), refs.len());
-
-        // Empty strings carry no text; their count alone must use up budget.
-        let empty = vec![""; MAX_CLUSTER_BYTES + 2];
-        assert_eq!(compute_optimal_k(&empty, 1.0, 3, None), empty.len());
-    }
-
-    #[test]
-    fn sampled_items_differing_past_the_simhash_cap_stay_conservative() {
-        let header = "H".repeat(MAX_SIMHASH_ITEM_BYTES);
-        let (first, second) = (format!("{header} first"), format!("{header} second"));
-        let mut items = vec![header.as_str(); MAX_CLUSTER_ITEMS + 1];
-        for item in items.iter_mut().skip(1) {
-            *item = "H";
+    fn one_distinct_record_counts_wherever_it_sits() {
+        for n in [MAX_CLUSTER_ITEMS, MAX_CLUSTER_ITEMS + 1, 4_000] {
+            for at in [1, n / 2, n - 2] {
+                let mut items = vec!["done"; n];
+                items[at] = "FATAL: disk full on node 7";
+                assert_eq!(compute_optimal_k(&items, 1.0, 1, None), 2, "n={n} at={at}");
+            }
         }
-        items[0] = &first;
-        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), 3);
-        items[1] = &second;
-        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), items.len());
+    }
+
+    #[test]
+    fn distinct_items_stop_at_the_item_and_byte_caps() {
+        let numbered: Vec<String> = (0..=MAX_CLUSTER_ITEMS).map(|i| i.to_string()).collect();
+        let mut refs: Vec<&str> = numbered.iter().map(|s| s.as_str()).collect();
+        assert!(distinct_items(&refs).is_none());
+        assert_eq!(compute_optimal_k(&refs, 1.0, 3, None), refs.len());
+        *refs.last_mut().unwrap() = "0"; // back to exactly the cap, plus a repeat
+        let distinct = distinct_items(&refs).unwrap();
+        assert_eq!(distinct.values.len(), MAX_CLUSTER_ITEMS);
+        assert_eq!(distinct.seen_by_item.len(), refs.len());
+
+        // Repeats are free; one distinct byte too many is not.
+        let half = "a".repeat(MAX_CLUSTER_BYTES / 2);
+        let other = "b".repeat(MAX_CLUSTER_BYTES / 2);
+        let mut refs = vec![half.as_str(), &other, &half, &other];
+        assert_eq!(distinct_items(&refs).unwrap().seen_by_item, [1, 2, 2, 2]);
+        refs.push("c");
+        assert!(distinct_items(&refs).is_none());
+    }
+
+    /// The algorithm without any caps: every item hashed, compared and measured.
+    fn uncapped_optimal_k(items: &[&str], bias: f64, min_k: usize, max_k: Option<usize>) -> usize {
+        let n = items.len();
+        let effective_max = max_k.unwrap_or(n);
+        let unique = reference_unique_count(items, 3);
+        if unique <= 3 {
+            return min_k.max(unique).min(effective_max);
+        }
+        let diversity = unique as f64 / n as f64;
+        let floor = min_k.max((n as f64 * (0.3 + 0.7 * diversity)) as usize);
+        let knee = match find_knee(&compute_unique_bigram_curve(items)) {
+            None => floor,
+            Some(k) if diversity > 0.7 => k.max(floor),
+            Some(k) => k,
+        };
+        let k = min_k.max((knee as f64 * bias) as usize).min(effective_max);
+        let k = validate_with_zlib(items, k, effective_max, 0.15);
+        min_k.max(k.min(effective_max))
+    }
+
+    /// `(a, b, c)` where `b` clusters with `a` and with `c`, but `a` and `c` do
+    /// not cluster: which one comes first decides between one and two clusters.
+    fn order_sensitive_values() -> (String, String, String) {
+        let base = pseudo_random_ascii(600, 11);
+        let edited = |at: usize| format!("{}#{}", &base[..at], &base[at + 1..]);
+        let near: Vec<String> = (0..base.len()).map(edited).collect();
+        let hashes: Vec<u64> = near.iter().map(|s| simhash(s)).collect();
+        let base_hash = simhash(&base);
+        for (i, &a) in hashes.iter().enumerate() {
+            for (j, &c) in hashes.iter().enumerate().skip(i + 1) {
+                if hamming_distance(a, base_hash) <= 3
+                    && hamming_distance(c, base_hash) <= 3
+                    && hamming_distance(a, c) > 3
+                {
+                    return (near[i].clone(), base, near[j].clone());
+                }
+            }
+        }
+        panic!("no order-sensitive triple in the generated text");
+    }
+
+    #[test]
+    fn first_occurrence_order_decides_the_cluster_count() {
+        // Three clusters when `b` comes first, four when `a` does. `a` is first
+        // at index 1, which an evenly spaced sample of 4,000 rows would skip.
+        let (a, b, c) = order_sensitive_values();
+        let mut items = vec!["ready"; 4_000];
+        items[1] = &a;
+        items[2] = &b;
+        items[4] = &c;
+        items[6] = "connection refused by upstream";
+        items[2_000] = &a;
+        let expected = uncapped_optimal_k(&items, 1.0, 3, None);
+        assert!(expected > 3);
+        assert_eq!(compute_optimal_k(&items, 1.0, 3, None), expected);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(96))]
+
+        /// Above the item cap the size is never smaller than the uncapped
+        /// algorithm's, and equal to it while the distinct values fit the caps.
+        #[test]
+        fn capped_size_is_never_less_conservative_than_uncapped(
+            n in MAX_CLUSTER_ITEMS - 5..MAX_CLUSTER_ITEMS + 60,
+            pool in 1usize..12,
+            numbered_every in proptest::option::of(1usize..40),
+            picks in proptest::collection::vec(0usize..12, 1..80),
+            tail in 0usize..12,
+            bias in proptest::sample::select(vec![0.7, 1.0, 1.5]),
+            min_k in proptest::sample::select(vec![3usize, 5, 10]),
+            max_k in proptest::sample::select(vec![None, Some(4usize), Some(15), Some(100)]),
+        ) {
+            let base = pseudo_random_ascii(60, 5);
+            let values = [
+                "ready".to_string(),
+                "moved".to_string(),
+                "connection refused by upstream".to_string(),
+                base.clone(),
+                format!("{base}."),
+                format!("{base}, retry"),
+                format!("#{}", &base[1..]),
+                format!("{}#", &base[..59]),
+                "skipped: no changes".to_string(),
+                "READY".to_string(),
+                String::new(),
+                "FATAL: disk full on node 7".to_string(),
+            ];
+            let owned: Vec<String> = (0..n)
+                .map(|i| match numbered_every {
+                    Some(step) if i % step == 0 => format!("job {i} finished"),
+                    // Varied head, then one value: distinct rows sit anywhere.
+                    _ if i < 200 => values[picks[i % picks.len()] % pool].clone(),
+                    _ => values[tail % pool].clone(),
+                })
+                .collect();
+            let items: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let distinct = items.iter().collect::<HashSet<_>>().len();
+            let uncapped = uncapped_optimal_k(&items, bias, min_k, max_k);
+            let k = compute_optimal_k(&items, bias, min_k, max_k);
+            proptest::prop_assert!(k >= uncapped, "n={} kept {} < {}", n, k, uncapped);
+            if distinct <= MAX_CLUSTER_ITEMS {
+                proptest::prop_assert_eq!(k, uncapped);
+            }
+        }
     }
 
     #[test]
