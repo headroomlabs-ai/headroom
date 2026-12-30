@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -84,6 +85,7 @@ from headroom.providers.codex.config_toml import (
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
     build_codex_auth_config,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom
@@ -232,6 +234,69 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     logger.debug("write json: %s (keys=%s)", path, sorted(payload.keys()))
     path.parent.mkdir(parents=True, exist_ok=True)
     fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+_CLAUDE_INIT_STATE_FILENAME = ".headroom_init_state.json"
+
+
+def _claude_init_state_path(settings_path: Path) -> Path:
+    return settings_path.parent / _CLAUDE_INIT_STATE_FILENAME
+
+
+def _claude_init_symlinked_path(settings_path: Path) -> Path | None:
+    """The first of the paths init writes for *settings_path* that is a symlink, if any."""
+    for candidate in (settings_path.parent, settings_path, _claude_init_state_path(settings_path)):
+        try:
+            if stat.S_ISLNK(os.lstat(candidate).st_mode):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _claude_init_state_is_safe(settings_path: Path) -> bool:
+    return _claude_init_symlinked_path(settings_path) is None
+
+
+def _read_claude_init_owned_env(settings_path: Path) -> dict[str, str]:
+    """Env keys local init inserted into *settings_path*, with the values it wrote."""
+    if not _claude_init_state_is_safe(settings_path):
+        return {}
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not stat.S_ISREG(os.lstat(state_path).st_mode):
+            return {}
+        payload = json.loads(fsutil.read_text(state_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    owned = payload.get("owned_env")
+    if not isinstance(owned, dict):
+        return {}
+    return {
+        key: value
+        for key, value in owned.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _write_claude_init_owned_env(settings_path: Path, owned: dict[str, str]) -> None:
+    if not _claude_init_state_is_safe(settings_path):
+        return
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not owned:
+            state_path.unlink(missing_ok=True)
+            return
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        fsutil.write_text(
+            state_path,
+            json.dumps({"version": 1, "owned_env": owned}, indent=2) + "\n",
+        )
+    except OSError:
+        # Best effort: without the record, unwrap preserves an existing pref.
+        logger.debug("could not record Claude init env ownership at %s", state_path)
 
 
 def _claude_proxy_url(port: int) -> str:
@@ -400,6 +465,7 @@ def _ensure_claude_hooks(
     )
     payload = _json_file(path)
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
+    owned_env = _read_claude_init_owned_env(path)
     if routing:
         env_map["ANTHROPIC_BASE_URL"] = _claude_proxy_url(port)
         # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
@@ -412,9 +478,14 @@ def _ensure_claude_hooks(
             if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
             else TOOL_SEARCH_DEFAULT
         )
-        env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
+        if TOOL_SEARCH_ENV not in env_map:
+            env_map[TOOL_SEARCH_ENV] = tool_search_default
+            owned_env[TOOL_SEARCH_ENV] = tool_search_default
     elif owned_base_url and env_map.get("ANTHROPIC_BASE_URL") == owned_base_url:
         del env_map["ANTHROPIC_BASE_URL"]
+    if env_map.get(TOOL_SEARCH_ENV) != owned_env.get(TOOL_SEARCH_ENV):
+        # The user replaced or removed the value init inserted: theirs now.
+        owned_env.pop(TOOL_SEARCH_ENV, None)
     if env_map or "env" in payload:
         payload["env"] = env_map
     retained_base_url = None if routing else env_map.get("ANTHROPIC_BASE_URL")
@@ -458,6 +529,7 @@ def _ensure_claude_hooks(
         hooks[event] = retained
     payload["hooks"] = hooks
     _write_json(path, payload)
+    _write_claude_init_owned_env(path, owned_env)
     return retained_base_url
 
 
@@ -612,7 +684,7 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
         # use the built-in OpenAI name so the capability is preserved.
         'name = "OpenAI"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        "supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         f"{_CODEX_PROVIDER_MARKER_END}"
@@ -1341,6 +1413,17 @@ def _init_openclaw(*, global_scope: bool, port: int) -> None:
         raise SystemExit(result.returncode)
 
 
+def _refuse_symlinked_claude_project_state(settings_path: Path) -> None:
+    """Stop before writing through a symlink that a checkout can point anywhere."""
+    unsafe = _claude_init_symlinked_path(settings_path)
+    if unsafe is not None:
+        raise click.ClickException(
+            f"{unsafe} is a symlink; refusing to write project Claude settings through it. "
+            "Replace it with a regular file or directory, or run `headroom init -g claude` "
+            "to configure your user settings instead."
+        )
+
+
 def _run_init_targets(
     *,
     targets: list[str],
@@ -1360,6 +1443,9 @@ def _run_init_targets(
         backend,
         memory,
     )
+    if "claude" in targets and not global_scope:
+        # Before the manifest changes, so a refusal leaves nothing half set up.
+        _refuse_symlinked_claude_project_state(_claude_scope_path(global_scope))
     runtime_targets = [target for target in targets if target != "openclaw"]
     previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
     # Resolve what hook-only Claude init may remove before anything changes:
