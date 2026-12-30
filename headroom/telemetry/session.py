@@ -149,6 +149,7 @@ import json
 import logging
 import os
 import platform
+import random
 import re
 import secrets
 import threading
@@ -2336,6 +2337,18 @@ MIN_TURN_ROWS_SENT = 8
 MIN_SHAPE_ROWS_SENT = 16
 
 
+def _spread(rows: list[str], count: int, offset: int) -> list[str]:
+    """`count` of `rows`, evenly spaced from a starting point set by `offset`.
+
+    With `offset` uniform over range(len(rows)) every row is kept with
+    probability exactly count / len(rows), so a row still stands for
+    `seen / count` turns, also after a second thinning with its own offset. A
+    fixed start would always keep the lowest-sorting row and could never keep
+    a lone highest one.
+    """
+    return [rows[(index * len(rows) + offset) // count] for index in range(count)]
+
+
 def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress: bool) -> bytes:
     """Encode `payload`, shedding sampled rows until it fits `_MAX_WIRE_BYTES`.
 
@@ -2384,9 +2397,11 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
         shape_rows = max(len(by_content), len(by_tool))
         already_cut = bool(shapes.get("truncated"))
 
+        # Drawn once: a count that fitted must select the same rows again.
+        offset = random.randrange(len(data)) if data else 0
+
         def keep_turn_rows(count: int) -> None:
-            # Spread evenly over the sorted sample, so what is left is one.
-            rows["data"] = [data[index * len(data) // count] for index in range(count)]
+            rows["data"] = _spread(data, count, offset)
             rows["truncated"] = True
 
         def keep_shape_rows(count: int) -> None:
