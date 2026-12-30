@@ -1090,6 +1090,7 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         conversation_lineage: TurnLineage | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
@@ -1353,6 +1354,7 @@ class StreamingMixin:
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
             conversation_lineage=conversation_lineage,
+            conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
             savings_measure=savings_measure,
         )
         await self._record_request_outcome(outcome)
@@ -1387,6 +1389,7 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         conversation_lineage: TurnLineage | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1440,6 +1443,7 @@ class StreamingMixin:
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
                 conversation_lineage=conversation_lineage,
+                conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
                 savings_measure=savings_measure,
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
@@ -1480,6 +1484,7 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         conversation_lineage: TurnLineage | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1946,6 +1951,7 @@ class StreamingMixin:
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
                 conversation_lineage=conversation_lineage,
+                conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
                 savings_measure=savings_measure,
             )
             self._cleanup_mid_turn_stream(session_key)
@@ -2428,6 +2434,7 @@ class StreamingMixin:
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
                     conversation_lineage=conversation_lineage,
+                    conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
                     savings_measure=savings_measure,
                 )
                 # A next turn naming this response keeps this request's arm.
@@ -2485,6 +2492,7 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         conversation_lineage: TurnLineage | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2785,6 +2793,7 @@ class StreamingMixin:
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
                     conversation_lineage=conversation_lineage,
+                    conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 

@@ -1553,3 +1553,27 @@ def test_a_fixed_level_offset_recovery_is_priced_from_the_post_steering_totals()
 
     assert booked == [485, 135, 485]
     assert got == [485, 0, 0]
+
+
+def test_streaming_forwards_baseline_and_lineage_to_the_outcome() -> None:
+    """Every streaming path that books savings carries both the baseline and
+    the lineage, so neither accounting path is dropped on a stream."""
+    import inspect
+
+    from headroom.proxy.handlers.streaming import StreamingMixin
+
+    for name in (
+        "_finalize_stream_response",
+        "_stream_response",
+        "_stream_response_inner",
+        "_stream_response_bedrock",
+    ):
+        fn = getattr(StreamingMixin, name, None)
+        if fn is None:
+            continue
+        params = inspect.signature(fn).parameters
+        assert "conversation_lineage" in params, name
+        assert "conversation_baseline_tokens_saved" in params, name
+        src = inspect.getsource(fn)
+        if "from_stream(" in src:
+            assert "conversation_baseline_tokens_saved=conversation_baseline_tokens_saved" in src
