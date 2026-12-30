@@ -4,7 +4,9 @@ The provider's prefix cache needs every message a client re-sends to come
 back in the bytes Headroom sent last turn. The default ``track`` mode keeps
 last turn's forwarded copy per session and replays it. ``replay`` mode
 (``HEADROOM_PREFIX_MODE=replay``) recomputes it instead, from the request
-alone, so any process (a restart, another replica) produces the same bytes:
+alone, so any process (a restart, another replica) produces the same bytes.
+It is the default under ``HEADROOM_STATE=none`` and set by the stateless
+presets. How it works:
 
 * The freeze point is the last assistant message (``assistant``, or
   ``model`` in a Gemini view). Messages after it are the live tail. That rule
@@ -65,16 +67,22 @@ def recomputing_earlier_turn() -> bool:
     return _recomputing.get()
 
 
-def prefix_replay_enabled() -> bool:
-    """True when ``HEADROOM_PREFIX_MODE=replay``; ``track`` (default) otherwise."""
-    mode = os.environ.get(PREFIX_MODE_ENV, "track").strip().lower() or "track"
-    if mode not in PREFIX_MODES:
+def prefix_replay_enabled(environ: Mapping[str, str] = os.environ) -> bool:
+    """True when ``HEADROOM_PREFIX_MODE`` resolves to ``replay``.
+
+    Unset (or invalid) means ``replay`` under ``HEADROOM_STATE=none``, which
+    keeps no forwarded copy for ``track`` to replay, and ``track`` otherwise.
+    """
+    mode = environ.get(PREFIX_MODE_ENV, "").strip().lower()
+    if mode and mode not in PREFIX_MODES:
         if mode not in _warned_mode:
             _warned_mode.add(mode)
             logger.warning(
-                "%s=%r is not one of %s; using 'track'", PREFIX_MODE_ENV, mode, PREFIX_MODES
+                "%s=%r is not one of %s; using the default", PREFIX_MODE_ENV, mode, PREFIX_MODES
             )
-        return False
+        mode = ""
+    if not mode:
+        return environ.get("HEADROOM_STATE", "").strip().lower() == "none"
     return mode == "replay"
 
 

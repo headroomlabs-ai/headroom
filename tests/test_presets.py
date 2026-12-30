@@ -9,6 +9,7 @@ import pytest
 
 from headroom import presets
 from headroom.cache.compression_store import refuse_shared_store_when_stateless
+from headroom.cache.prefix_replay import get_replay_memo, prefix_replay_enabled
 from headroom.cli.doctor import check_preset
 from headroom.exceptions import ConfigurationError
 from headroom.paths import stateless_env_enabled
@@ -352,3 +353,40 @@ def test_saved_kompress_setting_wins_over_the_preset(monkeypatch, tmp_path):
     result, config = _run_proxy_cli(["--preset", "provider"], {})
     assert result.exit_code == 0, result.output
     assert config.disable_kompress is False
+
+
+@pytest.mark.parametrize("name", ["provider-zdr", "gateway-stateless"])
+def test_stateless_presets_turn_on_prefix_replay(name):
+    env = {presets.PRESET_ENV: name}
+    presets.apply_preset(env)
+    assert prefix_replay_enabled(env)
+    assert "prefix mode replay" in check_preset({presets.PRESET_ENV: name}).summary
+
+    env = {presets.PRESET_ENV: name, "HEADROOM_PREFIX_MODE": "track"}
+    presets.apply_preset(env)
+    assert not prefix_replay_enabled(env)
+
+
+@pytest.mark.parametrize(
+    ("env", "replay"),
+    [
+        ({}, False),
+        ({presets.PRESET_ENV: "laptop"}, False),
+        ({presets.PRESET_ENV: "provider"}, False),
+        ({"HEADROOM_STATE": "no_content"}, False),
+        ({"HEADROOM_STATE": "none"}, True),
+        ({"HEADROOM_STATE": "none", "HEADROOM_PREFIX_MODE": "bogus"}, True),
+        ({"HEADROOM_STATE": "none", "HEADROOM_PREFIX_MODE": "track"}, False),
+    ],
+)
+def test_prefix_mode_follows_the_state_level_unless_set(env, replay):
+    effective = dict(env)
+    presets.apply_preset(effective)
+    assert prefix_replay_enabled(effective) is replay
+    assert ("prefix mode replay" in check_preset(env).summary) is replay
+
+
+def test_state_none_keeps_no_replay_memo_whatever_size_is_asked(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    monkeypatch.setenv("HEADROOM_REPLAY_MEMO_MB", "64")
+    assert get_replay_memo() is None
