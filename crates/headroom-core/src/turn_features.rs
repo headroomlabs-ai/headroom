@@ -1184,7 +1184,7 @@ impl Texts<'_> {
         match raw.as_bytes().first() {
             Some(b'"') => {
                 let text = decode_string(raw);
-                let inline = is_data_uri(&text) && !is_plain_text(key);
+                let inline = is_data_uri(&text) && !PRINTED_KEYS.contains(&key);
                 if !text.is_empty() && !inline {
                     (self.each)(key, &text);
                 }
@@ -1225,11 +1225,20 @@ impl Texts<'_> {
     }
 }
 
-/// `data:image/png;base64,...`: an attachment under a key not known to hold one.
+/// Keys of what a tool printed or said: text, even when it is a data URI.
+const PRINTED_KEYS: [&str; 6] = ["text", "content", "output", "stdout", "stderr", "logs"];
+
+/// `data:image/png;base64,...` and nothing after it: an attachment, under a
+/// key not known to hold one.
 fn is_data_uri(text: &str) -> bool {
     text.strip_prefix("data:")
         .and_then(|rest| rest.split_once(','))
-        .is_some_and(|(header, _)| header.ends_with(";base64"))
+        .is_some_and(|(header, payload)| {
+            header.ends_with(";base64")
+                && payload.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
+                })
+        })
 }
 
 /// The `type` of an object. Reads no further than that member, which is nearly
@@ -1319,7 +1328,7 @@ impl<'de> Visitor<'de> for TextMembers<'_, '_> {
             let is_payload = PAYLOAD_KEYS.contains(&key)
                 || (self.holds_payload && matches!(key, "data" | "url" | "file_url"))
                 || (self.is_media && matches!(key, "detail" | "format"))
-                || (self.is_generated_image && key == "result");
+                || (self.is_generated_image && matches!(key, "result" | "image_data"));
             if is_payload {
                 self.has_media |= value.starts_with(['"', '{'])
                     && (self.is_generated_image
@@ -3377,12 +3386,32 @@ mod tests {
             assert_eq!(found.context.media_blocks, media, "{output}");
             assert_eq!(found.context.tool_result, 0, "{output}");
         }
-        let generated = features(
-            json!({"input": [{"type": "image_generation_call", "id": "i", "result": bytes}]}),
-            Dialect::OpenAiResponses,
-        );
-        assert_eq!(generated.context.media_blocks, 1);
-        assert_eq!(generated.context.tool_result, 0);
+        for key in ["result", "image_data"] {
+            let generated = features(
+                json!({"input": [{"type": "image_generation_call", "id": "i", key: bytes}]}),
+                Dialect::OpenAiResponses,
+            );
+            assert_eq!(generated.context.media_blocks, 1, "{key}");
+            assert_eq!(generated.context.tool_result, 0, "{key}");
+            assert_eq!(generated.context.tool_use, 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_printed_data_uri_and_the_text_after_one_are_text() {
+        let read = |field: &str, text: &str| {
+            only_result(&features(
+                json!({"input": [{"type": "shell_call_output", "call_id": "c", "output": [{field: text}]}]}),
+                Dialect::OpenAiResponses,
+            ))
+        };
+        let uri = "data:image/png;base64,AAAA";
+        for field in ["stdout", "stderr", "logs"] {
+            assert!(read(field, uri).0 > 0, "{field}");
+        }
+        let (one, two) = (format!("{uri}\nsaved"), format!("{uri}\nfailed: disk full"));
+        assert_ne!(read("stdout", &one), read("stdout", &two));
+        assert_ne!(read("unknown", &one), read("unknown", &two));
     }
 
     #[test]
