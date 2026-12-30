@@ -1545,6 +1545,21 @@ def admit_deferred(writes: list[tuple[CompressionStore, CompressionEntry]]) -> b
     return True
 
 
+def keep_deferred(writes: list[tuple[CompressionStore, CompressionEntry]]) -> bool:
+    """Keep the writes of a candidate output that was chosen; ``False`` when refused.
+
+    For a candidate made in a :func:`defer_writes` block of its own, so that a
+    losing one stores nothing: call this only for the winner. Inside another
+    :func:`defer_writes` block the writes join that block's, to be admitted
+    with them; otherwise they are made now.
+    """
+    outer = _deferred_writes.get()
+    if outer is None:
+        return admit_deferred(writes)
+    outer.extend(writes)
+    return True
+
+
 # Global store instance (lazy initialization)
 _compression_store: CompressionStore | None = None
 _store_lock = threading.Lock()

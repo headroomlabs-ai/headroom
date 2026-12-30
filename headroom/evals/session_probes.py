@@ -38,10 +38,9 @@ from headroom.learn.scanner import is_error_content
 
 DIMENSIONS = ("numerics", "artifacts", "errors")
 
-# Mirrors the marker shapes matched by
-# headroom.transforms.compression_units._CCR_MARKER_RE (kept local so the
-# evals layer does not depend on a private transforms symbol).
-_CCR_MARKER_RE = re.compile(r"Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>")
+# Mirrors the bounded marker grammar in headroom.parser.CCR_RETRIEVAL_MARKER_RE
+# (kept local so the evals layer does not depend on a parser dependency).
+_CCR_MARKER_RE = re.compile(r"Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^<>\n]{1,200}>>")
 
 # A number with its immediate key context ("retry_limit: 3", "port=8787",
 # JSON's '"latency_ms": 12'). Bare numbers are skipped: without context they
