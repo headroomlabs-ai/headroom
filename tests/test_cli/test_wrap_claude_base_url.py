@@ -414,6 +414,17 @@ def _marker(tmp_path: Path) -> Path:
     return wrap_cli._wrap_marker_path(_settings(tmp_path))
 
 
+def _write_dead_marker(
+    path: Path, *, port: int, key: str = "ANTHROPIC_BASE_URL", previous: str | None
+) -> None:
+    """Write a correctly signed marker for a dead pid (simulates a crashed wrap)."""
+    with (
+        patch("os.getpid", return_value=999_999_999),
+        patch.object(wrap_cli, "_proc_identity", lambda _pid: None),
+    ):
+        wrap_cli._write_wrap_marker(path, port=port, key=key, previous=previous)
+
+
 def test_write_with_port_creates_marker(tmp_path: Path) -> None:
     path = _settings(tmp_path)
     wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path, port=8787)
@@ -484,9 +495,7 @@ def test_check_and_clear_stale_wrap_marker_restores_previous(tmp_path: Path) -> 
         json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://old.proxy:9000"}}), encoding="utf-8"
     )
     wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path, port=8787)
-    marker = json.loads(_marker(tmp_path).read_text(encoding="utf-8"))
-    marker["pid"] = 999_999_999
-    _marker(tmp_path).write_text(json.dumps(marker), encoding="utf-8")
+    _write_dead_marker(path, port=8787, previous="http://old.proxy:9000")
 
     restored = wrap_cli._check_and_clear_stale_wrap_marker(path, key="ANTHROPIC_BASE_URL")
     assert restored == "http://old.proxy:9000"
@@ -518,9 +527,7 @@ def test_default_wrap_recovers_settings_from_old_crashed_wrap(tmp_path, monkeypa
         path.write_text(json.dumps(original), encoding="utf-8")
         wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:9200", settings_path=path, port=9200)
         marker_path = wrap_cli._wrap_marker_path(path)
-        marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        marker["pid"] = 999_999_999
-        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        _write_dead_marker(path, port=9200, previous="https://direct.example")
         with (
             patch("headroom.cli.wrap.shutil.which", return_value="claude"),
             patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
@@ -553,9 +560,7 @@ def test_stale_marker_preserves_manually_repaired_url(tmp_path, foundry_mode, ve
         proxy, settings_path=path, port=9200, foundry_mode=foundry_mode, vertex_mode=vertex_mode
     )
     marker_path = wrap_cli._wrap_marker_path(path)
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    marker["pid"] = 999_999_999
-    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    _write_dead_marker(path, port=9200, key=key, previous="https://old.example")
     repaired = json.dumps({"env": {key: "https://new.example", "KEEP": "1"}}, indent=2) + "\n"
     path.write_text(repaired, encoding="utf-8")
     before = path.read_bytes()
@@ -571,9 +576,7 @@ def test_stale_recovery_serializes_with_new_wrap_writer(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True)
     wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:9200", settings_path=path, port=9200)
     marker_path = wrap_cli._wrap_marker_path(path)
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    marker["pid"] = 999_999_999
-    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    _write_dead_marker(path, port=9200, previous=None)
     path.write_text('{"env":{"ANTHROPIC_BASE_URL":"https://repaired.example"}}', encoding="utf-8")
     compared = threading.Event()
     resume = threading.Event()
