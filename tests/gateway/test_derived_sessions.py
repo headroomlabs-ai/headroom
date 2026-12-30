@@ -193,7 +193,9 @@ def test_colliding_conversations_fork_under_owner_scoped_http_ccr(monkeypatch, t
     from tests.test_ccr_http import ALICE, app, gateway
 
     gateway.__wrapped__(monkeypatch, tmp_path)  # the HTTP CCR environment
-    with TestClient(app(), client=("127.0.0.1", 5000), headers=ALICE) as client:
+    with TestClient(
+        app(), client=("127.0.0.1", 5000), base_url="http://127.0.0.1", headers=ALICE
+    ) as client:
         _assert_forked_without_thrash(*_interleave_colliding_conversations([client]))
 
 
