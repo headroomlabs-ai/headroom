@@ -39,11 +39,12 @@ def slicing_enabled() -> bool:
 
 
 def _number(value: Any) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value)
-    return None
+    if isinstance(value, bool):
+        return None
+    try:  # model output: "²" and a 5000-digit string both pass isdigit()
+        return int(value) if isinstance(value, int | str) else None
+    except ValueError:
+        return None
 
 
 def _excerpts(line: str, pattern: re.Pattern[str]) -> Iterator[tuple[int, int]]:
@@ -117,16 +118,20 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
         context = _number(arguments.get("context_lines"))
         context = DEFAULT_CONTEXT_LINES if context is None else max(context, 0)
         context = min(context, MAX_CONTEXT_LINES)
-        keep: set[int] = set()
-        for i in matched:
+        wanted = []
+        upto = 0
+        for i in sorted(matched):
+            if len(wanted) > MAX_CHARS // 4:  # more than any reply can hold
+                break
             if i in in_range:
-                keep.update(range(max(i - context, 0), min(i + context + 1, total)))
-        wanted = sorted(keep)
+                wanted.extend(range(max(i - context, upto), min(i + context + 1, total)))
+                upto = max(upto, min(i + context + 1, total))
 
     parts: list[str] = []
     used = 0
     shown: set[int] = set()
     stopped_at: int | None = None
+    cut: set[int] = set()
     previous = -1
     for i, piece in _pieces(lines, wanted, matched, pattern):
         if previous >= 0 and i > previous + 1:
@@ -136,13 +141,19 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
             if not parts:  # one line larger than the limit
                 parts.append(piece[:MAX_CHARS])
                 shown.add(i)
+                cut.add(i)
+            elif i in shown:  # stopped between two excerpts of one line
+                cut.add(i)
             break
         parts.append(piece)
         used += len(piece)
         shown.add(i)
         previous = i
 
+    if pattern is not None:  # long lines are shown as excerpts
+        cut |= {i for i in shown if len(lines[i].rstrip("\r")) > LONG_LINE_CHARS}
     notes["lines_shown"] = len(shown)
+    notes["lines_shortened"] = len(cut)
     notes["lines_not_shown"] = total - len(shown)
     said = []
     if query is not None:
@@ -155,10 +166,13 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
         elif not wanted:
             said.append("None of them is in the line range asked for.")
     if stopped_at is not None:
-        said.append(
-            f"Stopped at the {MAX_CHARS}-character limit, at line {stopped_at + 1}; "
-            f"continue with start_line={stopped_at + 1}."
-        )
+        said.append(f"Stopped at the {MAX_CHARS}-character limit, at line {stopped_at + 1}.")
+        # A line the reply could not finish would only be cut again.
+        resume = stopped_at + 2 if stopped_at in cut else stopped_at + 1
+        if resume <= total:
+            said.append(f"Continue with start_line={resume}.")
+    if cut:
+        said.append(f"{len(cut)} long line(s) are shown only in part.")
     said.append("Call with only the hash for the whole original.")
     notes["note"] = " ".join(said)
     return "".join(parts), notes

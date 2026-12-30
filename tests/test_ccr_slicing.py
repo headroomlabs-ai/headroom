@@ -64,7 +64,7 @@ def test_a_reply_is_bounded_and_says_where_to_continue() -> None:
 
     assert len(content) <= MAX_CHARS
     assert notes["matching_lines"] == 1000
-    assert f"continue with start_line={notes['lines_shown'] + 1}." in notes["note"]
+    assert f"Continue with start_line={notes['lines_shown'] + 1}." in notes["note"]
 
 
 def test_query_is_plain_text_and_cannot_stall() -> None:
@@ -125,3 +125,16 @@ def test_the_mcp_tool_returns_the_same_part(monkeypatch) -> None:
 
     body = json.loads(reply[0].text)
     assert "42: row 42" in body["original_content"] and body["matching_lines"] == 1
+
+
+def test_a_line_shown_in_part_is_said_so_and_never_loops() -> None:
+    _, notes = slice_original("z" * 300_000, {"start_line": 1})
+    assert notes["lines_shortened"] == 1 and "Continue" not in notes["note"]
+
+    _, notes = slice_original("needle\n" + "q" * 5000, {"query": "needle"})
+    assert notes["lines_shortened"] == 1 and "only in part" in notes["note"]
+
+
+@pytest.mark.parametrize("bad", ["\u00b2", "9" * 5000, True, 1.5])
+def test_a_bad_line_number_is_ignored(bad: object) -> None:
+    assert slice_original(ORIGINAL, {"start_line": bad}) == (ORIGINAL, {})
