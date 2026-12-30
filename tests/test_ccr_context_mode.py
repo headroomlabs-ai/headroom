@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import time
 
 import pytest
 
@@ -173,3 +174,50 @@ def test_signed_blocks_are_never_rewritten() -> None:
 
     assert drop_dead_references(body) == 0
     assert body["messages"][0]["content"] == blocks
+
+
+@pytest.mark.parametrize(
+    "path, extra, cut",
+    [
+        ("/v1/messages", {}, True),
+        ("/v1/compress", {}, False),
+        ("/v1/compress", {"gateway": {"turn_id": "t1"}, "config": {"mode": "ccr"}}, True),
+    ],
+)
+def test_compression_only_calls_are_not_cut(path: str, extra: dict, cut: bool) -> None:
+    token = context_mode._state.set(context_mode.RequestState(path=path))
+    body = _request(**extra)
+    context_mode.note_request(json.dumps(body).encode(), body)
+    entry = get_compression_store()
+    try:
+        entry.store(ORIGINAL, "short")
+        stored = True
+    except StorageError:
+        stored = False
+    context_mode._state.reset(token)
+    assert stored is cut
+
+
+def test_a_bypassed_request_gets_no_state() -> None:
+    seen: list = []
+
+    async def handler(request: Request):
+        seen.append(context_mode.current())
+        return StreamingResponse(iter([b"ok"]))
+
+    app = Starlette(routes=[Route("/v1/messages", handler, methods=["POST"])])
+    TestClient(context_mode.ContextMiddleware(app)).post(
+        "/v1/messages", json={}, headers={"x-headroom-bypass": "true"}
+    )
+    assert seen == [None]
+
+
+def test_expired_copies_are_freed_without_being_read(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    _run(_request(), reply=[KEY])
+    assert context_mode.SAVED.keys() == [KEY]
+
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + context_mode.DEFAULT_COPY_TTL_SECONDS + 1)
+    context_mode.SAVED.purge()
+    assert context_mode.SAVED.keys() == []

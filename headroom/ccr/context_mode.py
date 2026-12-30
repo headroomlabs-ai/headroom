@@ -68,12 +68,19 @@ class SavedCopy:
         self._bytes = 0
         self._lock = threading.Lock()
 
+    def purge(self) -> None:
+        """Free expired copies. One TTL for all, so the oldest expire first."""
+        with self._lock:
+            while self._entries and next(iter(self._entries.values())).is_expired():
+                self._drop(next(iter(self._entries)))
+
     def put(self, key: str, entry: CompressionEntry) -> None:
         limit = int(os.getenv("HEADROOM_CCR_COPY_MAX_BYTES") or DEFAULT_COPY_MAX_BYTES)
         ttl = int(os.getenv("HEADROOM_CCR_COPY_TTL_SECONDS") or DEFAULT_COPY_TTL_SECONDS)
         if _size(entry) > limit:
             logger.warning("CCR copy of %s exceeds %d bytes; not saved", key, limit)
             return
+        self.purge()
         with self._lock:
             self._drop(key)
             self._entries[key] = replace(entry, created_at=time.time(), ttl=ttl)
@@ -124,6 +131,7 @@ def has_own_retrieval_tool(body: dict[str, Any]) -> bool:
 
 @dataclass
 class RequestState:
+    path: str = ""
     raw: bytes = b""
     entries: dict[str, CompressionEntry] = field(default_factory=dict)
     crushers: dict[bool, Any] = field(default_factory=dict)
@@ -162,8 +170,24 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
     if not any(isinstance(body.get(f), list | str) for f in ("messages", "input", "contents")):
         return  # not a model request (for example a gateway's response half)
     state.raw, state._history = raw, None
-    state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
+    state.no_resend = bool(
+        body.get("previous_response_id")
+        or body.get("conversation")
+        or _compression_only(state.path, body)
+    )
     state.own_tool = has_own_retrieval_tool(body)
+
+
+def _compression_only(path: str, body: dict[str, Any]) -> bool:
+    """True for a ``/v1/compress`` call whose retrievals cannot see its messages.
+
+    A gateway turn in ``ccr`` mode can: it holds the request until the response
+    is reported.
+    """
+    if not path.startswith("/v1/compress"):
+        return False
+    config = body.get("config")
+    return not (body.get("gateway") and isinstance(config, dict) and config.get("mode") == "ccr")
 
 
 def note_markers(hashes: list[str]) -> None:
@@ -310,6 +334,15 @@ def _model_text(node: Any, key: str = "") -> list[str]:
     return []
 
 
+def _bypassed(scope: Any) -> bool:
+    from headroom.proxy.helpers import _headroom_bypass_enabled
+
+    headers = dict(scope.get("headers") or [])
+    return _headroom_bypass_enabled(
+        {k.decode("latin-1"): v.decode("latin-1") for k, v in headers.items()}
+    )
+
+
 class ContextMiddleware:
     """One :class:`RequestState` per request; watches the reply for written IDs."""
 
@@ -318,10 +351,12 @@ class ContextMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         # A websocket outlives its requests, so it gets no state: nothing is cut.
-        if scope["type"] != "http" or not context_mode():
+        # A bypassed request asked for its bytes untouched.
+        if scope["type"] != "http" or not context_mode() or _bypassed(scope):
             await self.app(scope, receive, send)
             return
-        state = RequestState()
+        SAVED.purge()
+        state = RequestState(path=scope.get("path", ""))
         token = _state.set(state)
         watch: _OutputWatch | None = None
 

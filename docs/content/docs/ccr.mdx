@@ -215,6 +215,7 @@ HEADROOM_CCR_RETRIEVAL=context headroom proxy
 - Requests that rely on server-side history (`previous_response_id`) are not shortened.
 - `HEADROOM_CCR_COPY=late` also keeps a copy in memory of an original that is about to be lost: the model wrote its ID, or the client will not resend it. Capped by `HEADROOM_CCR_COPY_MAX_BYTES` (256 MB) and `HEADROOM_CCR_COPY_TTL_SECONDS` (1800). Never written to disk, and off under `HEADROOM_STATE=none`.
 - Only proxied HTTP requests are shortened this way. WebSocket traffic, and the SDK or MCP server used without the proxy, forward originals.
+- `/v1/compress` calls are not shortened this way, except a gateway turn in `ccr` mode, which holds the request until the response is reported (or the pending turn expires).
 - `HEADROOM_CCR_BACKEND` and `HEADROOM_COMPRESS_SESSION_STORE` win: with either set, context mode stays off.
 
 Limits:
