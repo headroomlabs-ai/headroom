@@ -2413,3 +2413,30 @@ def test_shutdown_neither_drops_nor_settles_an_unwritten_correction(
     assert _late_bookings(spies) == ([7] if expiry_ends else [])
     assert _relay(c, turn_id).status_code == (404 if expiry_ends else 200)
     assert _late_bookings(spies) == [7]
+
+
+def test_a_turn_evicted_under_its_hook_is_not_sent_a_re_drive(make_headroom_client, monkeypatch):
+    """A one-entry registry evicts a turn while its hook runs, and the hook then
+    asks for another provider call. Nothing could resume that hook, so the turn
+    ends with the response it has, booked once."""
+    from headroom.proxy import gateway_turn
+
+    client = make_headroom_client()
+    proxy = client.app.state.proxy
+    proxy.gateway_turns.max_entries = 1
+    turn_id = _open_redrive_turn(client)
+    turn = proxy.gateway_turns.get(turn_id)
+    other = dataclasses.replace(turn, turn_id="other", outcome_draft=None, runner=None)
+    start = gateway_turn.SuspendedHookRunner.start
+
+    async def evicted(*args: Any) -> Any:
+        proxy.gateway_turns.register(other)
+        return await start(*args)
+
+    monkeypatch.setattr(gateway_turn.SuspendedHookRunner, "start", evicted)
+    output_before = proxy.metrics.tokens_output_total
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    answer = _relay_round(client, turn_id, 0, first).json()
+    assert (answer["action"], answer["rounds"]) == ("done", 0), answer
+    assert proxy.metrics.tokens_output_total == output_before + 5
+    assert _relay_round(client, turn_id, 0, first).status_code == 404

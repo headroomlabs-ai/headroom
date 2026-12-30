@@ -3090,6 +3090,15 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                     await runner.cancel()
                 step = Step("done", response=None)
 
+        if step is not None and step.is_redrive and turn.evicted:
+            # No registry holds the turn, so the next round could not resume
+            # the hook: finish with the response the gateway already has.
+            logger.warning(
+                "gateway turn %s: evicted while its hook ran; returning latest response", turn_id
+            )
+            if turn.runner is not None:
+                await turn.runner.cancel()
+            step = Step("done", response=None)
         if step is not None and step.is_redrive:
             turn.rounds += 1
             if turn.rounds > turn.max_rounds:
