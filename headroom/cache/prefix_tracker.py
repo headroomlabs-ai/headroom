@@ -1593,6 +1593,24 @@ class PrefixCacheTracker:
             cache_write_tokens,
         )
 
+    def note_unrecorded_cache_use(self, cache_tokens: int) -> None:
+        """Record that a turn whose snapshot is skipped used the cache.
+
+        The handlers skip ``update_from_response`` when injected memory cannot
+        be stripped from the forwarded messages. If that response read or wrote
+        the cache, its turn is not cold: keep the state it resumed, without the
+        cold mark. The state is recorded even when it had no mark. Otherwise
+        the next request would continue from the live state, which may be a
+        sibling's zero-cache turn.
+        """
+        if cache_tokens <= 0:
+            return
+        state = (*self._request_turn_state()[:6], False)
+        self._cache_cold = False
+        resolved = _resolved_turn.get()
+        if resolved is not None and resolved[0] is self and resolved[1] in self._turn_states:
+            self._turn_states[resolved[1]] = state
+
     def get_last_original_messages(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._request_turn_state()[3])
 

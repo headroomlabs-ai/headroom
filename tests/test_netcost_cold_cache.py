@@ -85,6 +85,20 @@ class TestCacheKnownCold:
         assert _known_cold(store, GROWN) is False
 
 
+@pytest.mark.parametrize(("cache_tokens", "cold"), [(1000, False), (0, True)])
+def test_a_response_with_no_recorded_snapshot_updates_the_cold_mark(cache_tokens, cold):
+    """Turn 1 cached nothing; turn 2's snapshot is skipped, but its cache use counts."""
+    store = SessionTrackerStore()
+    _turn(store, HISTORY, write=0, reported=True)
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
+    ctx.run(tracker.note_unrecorded_cache_use, cache_tokens)
+    # A sibling resuming turn 1 must not bring turn 2's mark back.
+    assert _known_cold(store, HISTORY + GROWN[1:2] + [{"role": "user", "content": "side"}]) is True
+    after = GROWN + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+    assert _known_cold(store, after) is cold
+
+
 def test_a_warm_side_query_off_an_earlier_turn_keeps_the_cold_mark():
     """A side query resumes turn 1 and so shares the main turn's number; its warm
     response must not clear the cold mark the main turn's 0/0 response left."""
@@ -392,6 +406,148 @@ THREE_TURNS = [{"messages": _history(turn)} for turn in range(3)]
 )
 def test_cache_cold_on_first_request_and_after_a_zero_cache_turn(first_usage, expected):
     assert _cache_cold_seen(THREE_TURNS, [first_usage, WRITE, READ]) == expected
+
+
+@pytest.mark.parametrize(("usage", "cold"), [(WRITE, False), (COLD, True)])
+def test_cache_use_on_a_turn_with_no_snapshot_clears_the_cold_mark(monkeypatch, usage, cold):
+    """Injected memory that cannot be stripped skips the snapshot, not the cache use."""
+    from headroom.proxy.handlers import anthropic as handler
+
+    real, calls = handler.strip_injected_memory_for_snapshot, []
+
+    def second_is_ambiguous(messages, injected):
+        calls.append(1)
+        return None if len(calls) == 2 else real(messages, injected)
+
+    monkeypatch.setattr(handler, "strip_injected_memory_for_snapshot", second_is_ambiguous)
+    assert _cache_cold_seen(THREE_TURNS, [COLD, usage, READ]) == [True, True, cold]
+    assert len(calls) == 3
+
+
+def test_a_zero_cache_side_query_after_a_turn_with_no_snapshot_is_not_resumed(monkeypatch):
+    """T1 writes, T2 reads but has no snapshot, a side query caches nothing: T3 is warm."""
+    from headroom.proxy.handlers import anthropic as handler
+
+    real, calls = handler.strip_injected_memory_for_snapshot, []
+
+    def second_is_ambiguous(messages, injected):
+        calls.append(1)
+        return None if len(calls) == 2 else real(messages, injected)
+
+    monkeypatch.setattr(handler, "strip_injected_memory_for_snapshot", second_is_ambiguous)
+    side = {"messages": _history(1)[:-1] + [{"role": "user", "content": "side question"}]}
+    requests = [*THREE_TURNS[:2], side, THREE_TURNS[2]]
+    assert _cache_cold_seen(requests, [WRITE, READ, COLD, READ])[-1] is False
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize(("usage", "cold"), [(WRITE, False), (COLD, True)])
+def test_bedrock_streamed_cache_use_with_no_snapshot_clears_the_cold_mark(monkeypatch, usage, cold):
+    """The same through a streaming backend (``_stream_response_bedrock``)."""
+    from unittest.mock import MagicMock
+
+    from headroom.backends.base import StreamEvent
+    from headroom.proxy.handlers import streaming as handler
+
+    real, calls, seen = handler.strip_injected_memory_for_snapshot, [], []
+
+    def second_is_ambiguous(messages, injected):
+        calls.append(1)
+        return None if len(calls) == 2 else real(messages, injected)
+
+    monkeypatch.setattr(handler, "strip_injected_memory_for_snapshot", second_is_ambiguous)
+    usages = iter([COLD, usage, READ])
+
+    async def stream_message(body, headers):  # noqa: ANN001
+        message = {"id": "m", "type": "message", "role": "assistant", "content": []}
+        message["usage"] = {"input_tokens": 10, **next(usages)}
+        delta = {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}
+        for event in (
+            {"type": "message_start", "message": message},
+            {"type": "message_delta", **delta},
+            {"type": "message_stop"},
+        ):
+            yield StreamEvent(event_type=event["type"], data=event)
+
+    backend = MagicMock(stream_message=stream_message)
+    backend.name = "bedrock"
+    backend.map_model_id.side_effect = lambda model: model
+    monkeypatch.setattr("headroom.proxy.server.AnyLLMBackend", lambda *a, **k: backend)
+    config = ProxyConfig(
+        optimize=True,
+        mode="token",
+        backend="anyllm",
+        anyllm_provider="anthropic",
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        ccr_inject_tool=False,
+        image_optimize=False,
+    )
+    with TestClient(create_app(config)) as client:
+
+        def fake_apply(**kwargs):
+            seen.append(kwargs.get("cache_cold"))
+            return SimpleNamespace(
+                messages=kwargs["messages"],
+                transforms_applied=[],
+                timing={},
+                tokens_before=10,
+                tokens_after=10,
+                waste_signals=None,
+            )
+
+        client.app.state.proxy.anthropic_pipeline.apply = fake_apply
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+        for request in THREE_TURNS:
+            body = {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True, **request}
+            assert client.post("/v1/messages", headers=headers, json=body).status_code == 200
+    assert seen == [True, True, cold]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(("write", "cold"), [(5000, False), (0, True)])
+def test_streamed_cache_use_with_no_snapshot_clears_the_cold_mark(write, cold):
+    import asyncio
+    import time
+
+    from headroom.proxy.memory_scope import InjectedMemory
+
+    store = SessionTrackerStore()
+    _turn(store, HISTORY, write=0, reported=True)
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
+    proxy = create_app(ProxyConfig(cache_enabled=False, log_requests=False)).state.proxy
+    finalize = proxy._finalize_stream_response(
+        body={"model": "claude-opus-5-5", "messages": GROWN},
+        provider="anthropic",
+        model="claude-opus-5-5",
+        request_id="r",
+        original_tokens=10,
+        optimized_tokens=10,
+        tokens_saved=0,
+        transforms_applied=[],
+        optimization_latency=0.0,
+        stream_state={
+            "input_tokens": 10,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": write,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "cache_usage_reported": True,
+            "total_bytes": 0,
+            "ttfb_ms": 1.0,
+            "sse_buffer": bytearray(),
+        },
+        start_time=time.time(),
+        prefix_tracker=tracker,
+        original_messages=GROWN,
+        # The recorded location does not carry the memory: no snapshot.
+        injected_memory_text=InjectedMemory(text="m", anchor_text="gone", message_index=0),
+    )
+    ctx.run(asyncio.run, finalize)
+    after = GROWN + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+    assert _known_cold(store, after) is cold
 
 
 @pytest.mark.parametrize("mode", ["token", "cache"])

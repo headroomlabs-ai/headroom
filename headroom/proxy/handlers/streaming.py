@@ -1188,6 +1188,8 @@ class StreamingMixin:
                         injected_memory_text
                     ),
                 )
+            elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                prefix_tracker.note_unrecorded_cache_use(cache_read_tokens + tracker_cache_write)
 
         # Active-compression denominator (``attempted_input_tokens``) is
         # derived inside ``RequestOutcome.from_stream`` as
@@ -2590,6 +2592,10 @@ class StreamingMixin:
                             max_frozen_messages=max_frozen_messages_for_injected_memory(
                                 injected_memory_text
                             ),
+                        )
+                    elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                        prefix_tracker.note_unrecorded_cache_use(
+                            cache_read_tokens + cache_write_tokens
                         )
 
                 # Active-compression denominator derived inside

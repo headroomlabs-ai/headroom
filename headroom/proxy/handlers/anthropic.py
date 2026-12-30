@@ -4958,6 +4958,8 @@ class AnthropicHandlerMixin:
                                     memory_injected_text
                                 ),
                             )
+                        elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                            prefix_tracker.note_unrecorded_cache_use(cr_tokens + cw_tokens)
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -6236,6 +6238,8 @@ class AnthropicHandlerMixin:
                                     memory_injected_text
                                 ),
                             )
+                        elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                            prefix_tracker.note_unrecorded_cache_use(cr_tokens + cw_tokens)
 
                         # Cache response under the SAME key it was looked up by:
                         # cache_lookup_messages is the raw pre-mutation snapshot, not
