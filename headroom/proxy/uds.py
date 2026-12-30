@@ -376,9 +376,15 @@ def _uds_lifecycle_lock(
                 link_result = "exists"
             except OSError as exc:
                 if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
-                    link_result = "unsupported"
-                else:
-                    raise
+                    raise UdsError(
+                        f"Refusing to use {path}: filesystem does not support atomic "
+                        f"lockfile publication ({exc.strerror or exc}). Choose a --uds "
+                        "path on a local filesystem."
+                    ) from exc
+                err = _lock_file_error(path, lock_path, exc)
+                if err is not None:
+                    raise err from exc
+                raise
             finally:
                 _unlink_quiet(tmp_path)
             if link_result == "ok":
@@ -388,28 +394,6 @@ def _uds_lifecycle_lock(
             _unlink_quiet(tmp_path)
             raise
         os.close(fd)
-
-        if link_result == "unsupported":
-            try:
-                fd = os.open(lock_path, create_flags, OWNER_ONLY_MODE)
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                err = _lock_file_error(path, lock_path, exc)
-                if err is not None:
-                    raise err from exc
-                raise
-            else:
-                try:
-                    restrict_fd_to_owner(fd)
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                    _write_lock_magic(fd)
-                    st_fd = os.fstat(fd)
-                    break
-                except BaseException:
-                    os.close(fd)
-                    _unlink_quiet(lock_path)
-                    raise
 
         try:
             fd = os.open(lock_path, open_flags)

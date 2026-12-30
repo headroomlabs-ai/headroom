@@ -726,6 +726,38 @@ def test_lock_path_preserves_preexisting_user_file(sock_dir: Path, contents: byt
 
 
 @requires_uds
+def test_lock_publication_fails_cleanly_when_hard_links_unsupported(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When os.link is unavailable, fail closed without creating an untagged sidecar."""
+    from headroom.proxy.uds import validate_uds_path
+
+    def _no_link(_src: object, _dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", _no_link)
+    target = sock_dir / "headroom.sock"
+    for fn in (prepare_uds_path, bind_uds_listener):
+        with pytest.raises(UdsError, match="atomic lockfile publication"):
+            fn(target)
+    assert list(sock_dir.iterdir()) == []
+
+    # A pre-existing empty user file stays untouched on the same mount too.
+    lock_path = sock_dir / ".headroom.sock.lock"
+    lock_path.write_bytes(b"")
+    os.chmod(lock_path, 0o644)
+    for fn in (validate_uds_path, prepare_uds_path):
+        with pytest.raises(UdsError, match="not a Headroom lock file"):
+            fn(target)
+    with pytest.raises(UdsError, match="atomic lockfile publication"):
+        bind_uds_listener(target)
+    assert lock_path.exists()
+    assert lock_path.read_bytes() == b""
+    assert stat.S_IMODE(lock_path.lstat().st_mode) == 0o644
+    assert not list(sock_dir.glob("*.tmp"))
+
+
+@requires_uds
 def test_lock_path_refuses_planted_fifo_without_blocking(sock_dir: Path) -> None:
     """A FIFO planted at the sidecar lock path must fail promptly without hanging."""
     from headroom.proxy.uds import validate_uds_path
