@@ -506,11 +506,18 @@ class SmartCrusher(Transform):
         # Cache of Rust crushers keyed by lossless_only, so a per-call
         # override builds the alternate at most once.
         self._rust_by_lossless_only: dict[bool, Any] = {}
-        self._rust = self._build_rust(self._lossless_only)
+        self._rust_override: Any = None
+        self._build_rust(self._lossless_only)
 
     def _build_rust(self, lossless_only: bool) -> Any:
         """Build (and cache) the Rust crusher for a `lossless_only` value."""
-        cached = self._rust_by_lossless_only.get(lossless_only)
+        from ..ccr import context_mode
+
+        # The Rust crusher keeps each original it cut: in context mode it must
+        # die with the request.
+        state = context_mode.current()
+        cache = state.crushers if state else self._rust_by_lossless_only
+        cached = cache.get(lossless_only)
         if cached is not None:
             return cached
         kwargs = dict(self._rust_cfg_kwargs)
@@ -526,8 +533,22 @@ class SmartCrusher(Transform):
             rust = self._RustSmartCrusher.with_compaction_format(
                 rust_cfg, self._resolved_compaction_format
             )
-        self._rust_by_lossless_only[lossless_only] = rust
+        cache[lossless_only] = rust
         return rust
+
+    @property
+    def _rust(self) -> Any:
+        if self._rust_override is not None:
+            return self._rust_override
+        return self._build_rust(self._lossless_only)
+
+    @_rust.setter
+    def _rust(self, crusher: Any) -> None:
+        self._rust_override = crusher
+
+    @_rust.deleter
+    def _rust(self) -> None:
+        self._rust_override = None
 
     def crush(
         self,

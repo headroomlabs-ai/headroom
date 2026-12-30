@@ -7681,6 +7681,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # Register last so this raw ASGI middleware is outermost and covers the
     # complete response body, including responses produced by other middleware.
     app.add_middleware(ActivityMiddleware, proxy=proxy)
+    from headroom.ccr.context_mode import ContextMiddleware
+
+    app.add_middleware(ContextMiddleware)  # passes through outside context mode
 
     return app
 

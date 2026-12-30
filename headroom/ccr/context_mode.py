@@ -1,0 +1,328 @@
+"""Context mode: the request the client sent is where originals come from.
+
+``HEADROOM_CCR_RETRIEVAL=context`` (opt-in) keeps nothing for retrieval: no
+store entry, file or Redis key outlives a request. An original is cut only when
+this request's own history can give it back byte for byte, and references that
+can no longer be answered are replaced (:mod:`headroom.ccr.dead_ids`).
+
+``HEADROOM_CCR_COPY=late`` also keeps a bounded, expiring copy in memory (never
+on disk) of an original that is about to be lost: its ID shows up in the
+model's output, or the client relies on server-side history and will not send
+it again.
+
+An explicit ``HEADROOM_CCR_BACKEND`` or shared session store keeps its meaning
+and wins: context mode then stays off.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections import OrderedDict
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
+
+from headroom.paths import state_level
+
+from .history_index import HistoryIndex
+
+if TYPE_CHECKING:
+    from headroom.cache.compression_store import CompressionEntry
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_COPY_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_COPY_TTL_SECONDS = 1800
+_ID = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{24}|[0-9a-f]{12})(?![0-9a-f])")
+
+
+def context_mode() -> bool:
+    if os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower() != "context":
+        return False
+    return not (
+        os.getenv("HEADROOM_CCR_BACKEND", "").strip()
+        or os.getenv("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
+    )
+
+
+def late_copy() -> bool:
+    """True when the opt-in copy is on. ``HEADROOM_STATE=none`` turns it off."""
+    wanted = os.getenv("HEADROOM_CCR_COPY", "").strip().lower() == "late"
+    return wanted and state_level() != "none"
+
+
+def _size(entry: CompressionEntry) -> int:
+    return len(entry.original_content.encode("utf-8", "surrogatepass"))
+
+
+class SavedCopy:
+    """Originals that outlive their request: byte capped, expiring, memory only."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[str, CompressionEntry] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def put(self, key: str, entry: CompressionEntry) -> None:
+        limit = int(os.getenv("HEADROOM_CCR_COPY_MAX_BYTES") or DEFAULT_COPY_MAX_BYTES)
+        ttl = int(os.getenv("HEADROOM_CCR_COPY_TTL_SECONDS") or DEFAULT_COPY_TTL_SECONDS)
+        if _size(entry) > limit:
+            logger.warning("CCR copy of %s exceeds %d bytes; not saved", key, limit)
+            return
+        with self._lock:
+            self._drop(key)
+            self._entries[key] = replace(entry, created_at=time.time(), ttl=ttl)
+            self._bytes += _size(entry)
+            while self._bytes > limit:
+                self._drop(next(iter(self._entries)))
+
+    def get(self, key: str) -> CompressionEntry | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.is_expired():
+                self._drop(key)
+                return None
+            return entry
+
+    def _drop(self, key: str) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._bytes -= _size(entry)
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            self._drop(key)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+    def keys(self) -> list[str]:
+        with self._lock:
+            return list(self._entries)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"copy_entries": len(self._entries), "copy_bytes": self._bytes}
+
+
+SAVED = SavedCopy()
+
+
+@dataclass
+class RequestState:
+    raw: bytes = b""
+    entries: dict[str, CompressionEntry] = field(default_factory=dict)
+    crushers: dict[bool, Any] = field(default_factory=dict)
+    live: set[str] = field(default_factory=set)
+    #: The client relies on history the provider holds and will not resend it.
+    no_resend: bool = False
+    _history: HistoryIndex | None = None
+
+    @property
+    def history(self) -> HistoryIndex:
+        if self._history is None:
+            # Parsed again from the bytes: handlers change the parsed request.
+            self._history = HistoryIndex(json.loads(self.raw) if self.raw else None)
+        return self._history
+
+
+_state: ContextVar[RequestState | None] = ContextVar("ccr_request_state", default=None)
+
+
+def current() -> RequestState | None:
+    return _state.get()
+
+
+def note_request(raw: bytes, body: dict[str, Any]) -> None:
+    """Record the request being served as the source of its originals."""
+    state = current()
+    if state is None or not isinstance(body, dict):
+        return
+    if not any(isinstance(body.get(f), list | str) for f in ("messages", "input", "contents")):
+        return  # not a model request (for example a gateway's response half)
+    state.raw, state._history = raw, None
+    state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
+
+
+def note_markers(hashes: list[str]) -> None:
+    """Record the marker IDs this request forwards."""
+    state = current()
+    if state is not None:
+        state.live.update(hashes)
+
+
+class ContextBackend:
+    """CompressionStore backend: this request's history, then the late copy."""
+
+    #: The store neither caps nor sweeps this backend; it bounds itself.
+    expires_entries = True
+
+    def __init__(self) -> None:
+        # A library or MCP server process has no requests to read from.
+        self._unscoped: dict[str, CompressionEntry] = {}
+
+    def get(self, hash_key: str) -> CompressionEntry | None:
+        state = current()
+        if state is None:
+            return self._unscoped.get(hash_key) or SAVED.get(hash_key)
+        entry = state.entries.get(hash_key)
+        if entry is not None:
+            return entry
+        original = state.history.get(hash_key)
+        if original is None:
+            return SAVED.get(hash_key)
+        from headroom.cache.compression_store import CompressionEntry
+
+        return CompressionEntry(
+            hash=hash_key,
+            original_content=original,
+            compressed_content="",
+            original_tokens=0,
+            compressed_tokens=0,
+            original_item_count=0,
+            compressed_item_count=0,
+            tool_name=None,
+            tool_call_id=None,
+            query_context=None,
+            created_at=time.time(),
+        )
+
+    def set(self, hash_key: str, entry: CompressionEntry) -> bool:
+        """False makes the caller keep the original instead of cutting it."""
+        state = current()
+        if state is None:
+            if ContextMiddleware.serving:
+                return False
+            self._unscoped[hash_key] = entry
+            return True
+        if state.history.get(hash_key) != entry.original_content:
+            return False  # the request cannot give these bytes back
+        if state.no_resend and not late_copy():
+            return False  # the next turn will not carry them
+        state.entries[hash_key] = entry
+        return True
+
+    def delete(self, hash_key: str) -> bool:
+        state = current()
+        entries = state.entries if state else self._unscoped
+        found = entries.pop(hash_key, None) is not None
+        SAVED.delete(hash_key)
+        return found
+
+    def exists(self, hash_key: str) -> bool:
+        return self.get(hash_key) is not None
+
+    def clear(self) -> None:
+        self._unscoped.clear()
+        SAVED.clear()
+
+    def keys(self) -> list[str]:
+        state = current()
+        mine = state.entries if state else self._unscoped
+        return list(dict.fromkeys([*mine, *SAVED.keys()]))
+
+    def count(self) -> int:
+        return len(self.keys())
+
+    def items(self) -> list[tuple[str, CompressionEntry]]:
+        return [(k, e) for k in self.keys() if (e := self.get(k)) is not None]
+
+    def get_stats(self) -> dict[str, Any]:
+        return {"backend_type": "context", "entry_count": self.count(), **SAVED.stats()}
+
+
+def _save(state: RequestState, hash_key: str) -> None:
+    entry = ContextBackend().get(hash_key) if current() is state else None
+    if entry is not None:
+        SAVED.put(hash_key, entry)
+
+
+class _OutputWatch:
+    """Find IDs in the model's text as it passes, across stream chunks."""
+
+    def __init__(self, stream: bool) -> None:
+        self.stream = stream
+        self.pending = b""
+        self.tail = ""
+
+    def feed(self, chunk: bytes, last: bool) -> list[str]:
+        if not self.stream:
+            self.pending += chunk
+            if not last:
+                return []
+            try:
+                return _ID.findall(" ".join(_model_text(json.loads(self.pending))))
+            except ValueError:
+                return []
+        *lines, self.pending = (self.pending + chunk).split(b"\n")
+        text: list[str] = []
+        for line in lines:
+            if line.startswith(b"data:"):
+                try:
+                    text.extend(_model_text(json.loads(line[5:])))
+                except ValueError:
+                    continue
+        joined = self.tail + "".join(text)
+        self.tail = joined[-23:]  # an ID may be split between deltas
+        return _ID.findall(joined)
+
+
+#: Keys whose string values are text the model wrote, on the four wire shapes.
+_TEXT_KEYS = frozenset({"text", "partial_json", "thinking", "content", "arguments", "delta"})
+
+
+def _model_text(node: Any, key: str = "") -> list[str]:
+    if isinstance(node, str):
+        return [node] if key in _TEXT_KEYS else []
+    if isinstance(node, list):
+        return [s for item in node for s in _model_text(item, key)]
+    if isinstance(node, dict):
+        if key == "input":  # tool arguments the model wrote
+            return [json.dumps(node)]
+        return [s for k, v in node.items() for s in _model_text(v, k)]
+    return []
+
+
+class ContextMiddleware:
+    """One :class:`RequestState` per request; watches the reply for written IDs."""
+
+    #: Set once a proxy serves requests: from then on an original needs one.
+    serving = False
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket") or not context_mode():
+            await self.app(scope, receive, send)
+            return
+        type(self).serving = True
+        state = RequestState()
+        token = _state.set(state)
+        watch: _OutputWatch | None = None
+
+        async def watched_send(message: Any) -> None:
+            nonlocal watch
+            await send(message)  # first, so watching never delays the reply
+            if message["type"] == "http.response.start":
+                kind = dict(message.get("headers") or []).get(b"content-type", b"")
+                watch = _OutputWatch(b"event-stream" in kind)
+            elif message["type"] == "http.response.body" and watch and state.live:
+                last = not message.get("more_body")
+                for hash_key in set(watch.feed(message.get("body") or b"", last)) & state.live:
+                    _save(state, hash_key)
+
+        try:
+            await self.app(scope, receive, watched_send if late_copy() else send)
+        finally:
+            if state.no_resend and late_copy():
+                for hash_key in list(state.entries):
+                    _save(state, hash_key)
+            _state.reset(token)

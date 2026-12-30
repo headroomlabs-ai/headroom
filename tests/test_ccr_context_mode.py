@@ -1,0 +1,143 @@
+"""Context mode: nothing kept for retrieval, dead references replaced, opt-in late copy."""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import json
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+from starlette.applications import Starlette  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.responses import StreamingResponse  # noqa: E402
+from starlette.routing import Route  # noqa: E402
+
+from headroom.cache.compression_store import (  # noqa: E402
+    get_compression_store,
+    reset_compression_store,
+)
+from headroom.ccr import context_mode  # noqa: E402
+from headroom.ccr.dead_ids import NOTICE, drop_dead_references  # noqa: E402
+from headroom.exceptions import StorageError  # noqa: E402
+
+ORIGINAL = "canary-7f3a line\n" * 300
+KEY = hashlib.sha256(ORIGINAL.encode()).hexdigest()[:24]
+DEAD = "0123456789abcdef01234567"
+
+
+def _marker(key: str) -> str:
+    return f"[9 lines compressed to 1. Retrieve more: hash={key}]"
+
+
+@pytest.fixture(autouse=True)
+def _context_mode(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "context")
+    monkeypatch.setattr(context_mode.ContextMiddleware, "serving", False)
+    reset_compression_store()
+    context_mode.SAVED.clear()
+    yield
+    context_mode.SAVED.clear()
+    reset_compression_store()
+
+
+def _run(body: dict, reply: list[str] | None = None, store_text: str = ORIGINAL) -> dict:
+    """One request that tries to cut ``store_text``, then streams ``reply``."""
+    seen: dict = {}
+
+    async def handler(request: Request):
+        raw = await request.body()
+        context_mode.note_request(raw, json.loads(raw))
+        store = get_compression_store()
+        try:
+            seen["key"] = store.store(store_text, "short")
+        except StorageError:
+            seen["refused"] = True
+        else:
+            seen["retrieved"] = store.retrieve(seen["key"]).original_content
+            context_mode.note_markers([seen["key"]])
+
+        async def chunks():
+            for piece in reply or ["ok"]:
+                event = {"type": "content_block_delta", "delta": {"text": piece}}
+                yield f"data: {json.dumps(event)}\n\n".encode()
+
+        return StreamingResponse(chunks(), media_type="text/event-stream")
+
+    app = Starlette(routes=[Route("/v1/messages", handler, methods=["POST"])])
+    TestClient(context_mode.ContextMiddleware(app)).post("/v1/messages", json=body)
+    return seen
+
+
+def _request(**extra) -> dict:
+    return {"messages": [{"role": "user", "content": ORIGINAL}], **extra}
+
+
+def test_the_original_comes_from_the_request_and_nothing_is_kept() -> None:
+    assert _run(_request(), reply=[KEY])["retrieved"] == ORIGINAL
+    assert not get_compression_store().exists(KEY)
+    gc.collect()
+    held = [o for o in gc.get_objects() if type(o).__name__ == "CompressionEntry"]
+    assert not [e for e in held if "canary-7f3a" in e.original_content]
+
+
+def test_text_the_request_cannot_give_back_is_not_cut() -> None:
+    assert _run(_request(), store_text="something the client never sent\n" * 40) == {
+        "refused": True
+    }
+
+
+def test_server_side_history_is_not_cut_without_the_late_copy(monkeypatch) -> None:
+    assert _run(_request(previous_response_id="resp_1")) == {"refused": True}
+
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    _run(_request(previous_response_id="resp_1"))
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+
+
+def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    _run(_request())
+    assert context_mode.SAVED.keys() == []
+
+    _run(_request(), reply=[f"see {KEY[:7]}", f"{KEY[7:]} later"])
+    assert context_mode.SAVED.keys() == [KEY]
+
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    context_mode.SAVED.clear()
+    _run(_request(), reply=[KEY])
+    assert context_mode.SAVED.keys() == []
+
+
+def test_an_explicit_backend_setting_wins(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    assert not context_mode.context_mode()
+
+
+def test_only_complete_unanswerable_references_are_replaced() -> None:
+    summary = f"see {_marker(DEAD)} and <<ccr:0123456789ab 4_rows_offloaded>> at commit {DEAD}"
+    docs = f"markers look like `{_marker(DEAD)}`"
+    body = {"messages": [{"role": "user", "content": summary}, {"role": "user", "content": docs}]}
+
+    assert drop_dead_references(body) == 1
+    assert body["messages"][0]["content"] == f"see {NOTICE} and {NOTICE} at commit {DEAD}"
+    assert body["messages"][1]["content"] == docs
+
+
+def test_decisions_do_not_change_as_the_history_grows() -> None:
+    messages = [
+        {"role": "user", "content": _marker(KEY)},  # before its original: dead for good
+        {"role": "user", "content": ORIGINAL},
+        {"role": "assistant", "content": _marker(KEY)},
+    ]
+    seen: list = []
+    for end in range(1, len(messages) + 1):
+        body = {"messages": json.loads(json.dumps(messages[:end]))}
+        drop_dead_references(body)
+        assert body["messages"][: len(seen)] == seen
+        seen = body["messages"]
+    assert [m["content"] for m in seen] == [NOTICE, ORIGINAL, _marker(KEY)]
+    server_side = {"previous_response_id": "r", "input": [{"content": _marker(DEAD)}]}
+    assert drop_dead_references(server_side) == 0

@@ -22,6 +22,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from . import context_mode
 from .history_index import HistoryIndex
 
 logger = logging.getLogger(__name__)
@@ -542,6 +543,7 @@ class CCRToolInjector:
             if _safe_exists(hash_key) or _in_history(hash_key):
                 verified.append(hash_key)
         self._detected_hashes = verified
+        context_mode.note_markers(verified)
         return self._detected_hashes
 
     def inject_tool_definition(
