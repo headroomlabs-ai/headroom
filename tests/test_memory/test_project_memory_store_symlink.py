@@ -267,6 +267,9 @@ def test_proxy_starts_without_memory_when_explicit_db_parent_is_a_file(
         assert client.get("/livez").status_code == 200
         data = client.get("/readyz").json()
     assert data["checks"]["memory"]["enabled"] is False
+    # `headroom wrap --memory` reads this to decide whether it can reuse the proxy.
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:8787") as client:
+        assert client.get("/health").json()["config"]["memory"] is False
     assert blocker.read_text(encoding="utf-8") == "keep\n"
 
 

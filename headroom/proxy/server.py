@@ -1972,6 +1972,8 @@ class HeadroomProxy(
 
         # Memory Handler (persistent user memory)
         self.memory_handler: MemoryHandler | None = None
+        # Memory was requested but its store path is unusable, so it is off.
+        self.memory_store_refused = False
         if config.memory_enabled and config.stateless:
             # Persistent memory writes a SQLite DB + markdown files to disk,
             # which stateless mode forbids. Memory is cross-session learning and
@@ -2017,7 +2019,6 @@ class HeadroomProxy(
             # disabled for this launch, never opened unguarded) and the proxy
             # still serves model traffic. Remote Qdrant
             # stores are never gated on a local filesystem path.
-            _refused_local_memory = False
             if config.memory_backend == "local":
                 from headroom.memory.storage_paths import guard_memory_db_path
 
@@ -2032,8 +2033,8 @@ class HeadroomProxy(
                         _mem_db_path,
                         exc,
                     )
-                    _refused_local_memory = True
-            if not _refused_local_memory:
+                    self.memory_store_refused = True
+            if not self.memory_store_refused:
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
                 # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
@@ -4849,7 +4850,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "disable_kompress_fallback": config.disable_kompress_fallback,
                 "disable_kompress_anthropic": config.disable_kompress_anthropic,
                 "disable_kompress_openai": config.disable_kompress_openai,
-                "memory": config.memory_enabled,
+                # False when the store was refused, so `wrap --memory` does not
+                # take this proxy for one with working memory.
+                "memory": config.memory_enabled and not proxy.memory_store_refused,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
                 "anthropic_api_url": config.anthropic_api_url,
