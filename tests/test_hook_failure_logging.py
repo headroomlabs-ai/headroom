@@ -296,7 +296,9 @@ def test_openai_chat_compression_hooks_receive_user_query(
                     stateless=True,
                 )
             )
-            with TestClient(app, client=("127.0.0.1", 12345)) as client:
+            with TestClient(
+                app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+            ) as client:
                 response = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {CREDENTIAL}"},
