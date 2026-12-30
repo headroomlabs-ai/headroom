@@ -54,7 +54,14 @@ pub fn extra_root_certificates() -> Vec<reqwest::Certificate> {
 pub fn install_process_crypto_provider() {
     // `Err` means a provider is already installed, which is exactly the
     // state we want.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
+}
+
+// The proxy deliberately uses Ring to match reqwest and its build requirements.
+// rustls deprecated this factory because Ring lacks post-quantum algorithms.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// rustls client config for `wss://` upstreams: webpki + OS + additive roots,
@@ -80,7 +87,7 @@ fn build_websocket_tls_config(extra: &[CertificateDer<'static>]) -> rustls::Clie
     roots.add_parsable_certificates(native.certs);
     roots.add_parsable_certificates(extra.iter().cloned());
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("ring supports the default TLS versions")

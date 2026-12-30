@@ -46,6 +46,7 @@ from headroom.proxy.helpers import (
     gateway_kompress_setting,
     invalid_request_body_message,
     jitter_delay_ms,
+    project_key_strategy_from_config,
     refuse_if_over_budget,
     resolve_context_limit,
     sanitize_forwarded_response_headers,
@@ -53,6 +54,14 @@ from headroom.proxy.helpers import (
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.loopback_guard import is_loopback_host
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
@@ -110,6 +119,7 @@ from headroom.cache.prefix_replay import (
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -1644,6 +1654,37 @@ def _should_inject_openai_chat_ccr_tool(
     resident only to keep the tools array byte-stable.
     """
     return bool(ccr_inject_tool and (buffered_eligible or not stream))
+
+
+def _responses_result_without_unredeemable_markers(
+    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+) -> tuple[Any, ...]:
+    """A Responses compression result with marker-carrying input items restored.
+
+    The tokens saved it reports shrink by the share of the cut that was undone,
+    so savings are booked only for what went out shortened.
+    """
+    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
+    sent = compressed.get("input") if isinstance(compressed, dict) else None
+    if not isinstance(sent, list):
+        return result
+    restored = restore_unredeemable_markers(
+        sent, client_input, endpoint="/v1/responses", request_id=request_id
+    )
+    if restored is sent:
+        return result
+    compressed = {**compressed, "input": restored}
+    new_after = len(json.dumps(compressed).encode("utf-8"))
+    cut = bytes_before - bytes_after
+    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
+    return (
+        compressed,
+        result[1],
+        int(saved * min(kept_share, 1.0)),
+        *result[3:6],
+        new_after,
+        *result[7:],
+    )
 
 
 def _is_openai_chat_stream_ccr_eligible(
@@ -4131,8 +4172,15 @@ class OpenAIHandlerMixin:
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
         for output shaping, when the caller shapes this request again later.
-        ``token_counter``: see ``_compress_openai_responses_payload``."""
+        ``token_counter``: see ``_compress_openai_responses_payload``.
+
+        No Responses path adds ``headroom_retrieve`` itself, so unless the
+        client's own tools carry a retrieval tool its ``tool_choice`` lets the
+        model call, items that gained a CCR marker go out as the client sent
+        them (``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
+        client_input = payload.get("input")
+        client_input = list(client_input) if isinstance(client_input, list) else None
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
         # additional_tools; normalize to the classic top-level array before
@@ -4267,6 +4315,25 @@ class OpenAIHandlerMixin:
                     exc_info=True,
                 )
 
+        # Judged on the body that goes upstream: hooks may change its tools.
+        sent = result[0] if result and isinstance(result[0], dict) else {}
+        if (
+            client_input is not None
+            and not retrieval_tool_offered(sent.get("tools"), sent.get("tool_choice"))
+            # Only Codex's tool-carrier items: a resent earlier call also
+            # has a name, but declares nothing.
+            and not retrieval_tool_offered(
+                [
+                    item
+                    for item in sent.get("input") or []
+                    if isinstance(item, dict) and item.get("type") == "additional_tools"
+                ],
+                sent.get("tool_choice"),
+            )
+        ):
+            result = _responses_result_without_unredeemable_markers(
+                result, client_input, request_id=request_id
+            )
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -4654,6 +4721,7 @@ class OpenAIHandlerMixin:
                 project_root_override=(
                     getattr(self.memory_handler.config, "project_root_override", "") or None
                 ),
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
 
         await self._observe_openai_chat_traffic(
@@ -4677,6 +4745,17 @@ class OpenAIHandlerMixin:
             mode_name=get_memory_injection_mode(),
         )
         memory_decision.apply_to_tags(tags)
+        # Memory-affected requests must not share response-cache entries
+        # across scopes: the injected context (or memory-tool answer) is
+        # derived from the caller's memory scope, not the raw request.
+        memory_scope, tracker_partition = resolve_memory_scope(
+            decision=memory_decision,
+            memory_handler=self.memory_handler,
+            user_id=memory_user_id,
+            request_context=memory_request_ctx,
+            mode=getattr(self.config, "mode", None),
+        )
+        memory_context_injectable = tracker_partition is not None
 
         # Snapshot cache-key fields ONCE here (pre-upstream), reused verbatim
         # at the cache.set site below — re-reading body at set risks a mutated
@@ -4735,7 +4814,9 @@ class OpenAIHandlerMixin:
         # Only resolved when the cache can be used, so streaming and
         # cache-disabled requests never pay for identity resolution.
         cache_partition = (
-            compute_request_cache_partition(request) if self.cache and not stream else None
+            compute_request_cache_partition(request, memory_scope=memory_scope)
+            if self.cache and not stream and not memory_context_injectable
+            else None
         )
         # Check cache
         if self.cache and not stream and cache_partition is not None:
@@ -4875,7 +4956,10 @@ class OpenAIHandlerMixin:
         )
         await bind_http_file_session(self, request)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
-            openai_session_id, "openai", messages=original_client_messages
+            openai_session_id,
+            "openai",
+            messages=original_client_messages,
+            partition=tracker_partition,
         )
 
         # PR-A6 (P5-50, preps P0-6): session-sticky `OpenAI-Beta` merge.
@@ -5442,6 +5526,13 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
+        if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+            optimized_messages = restore_unredeemable_markers(
+                optimized_messages,
+                original_client_messages,
+                endpoint="/v1/chat/completions",
+                request_id=request_id,
+            )
 
         from headroom.proxy.helpers import enforce_cache_breakpoint_budget
 
@@ -5468,6 +5559,7 @@ class OpenAIHandlerMixin:
         # prepend. The cache hot zone (system messages) is sacrosanct —
         # invariant I2. See REALIGNMENT/03-phase-A-lockdown.md PR-A3.
         memory_context_injected = False
+        memory_injected_text: InjectedMemory | str | None = None
         memory_tools_injected = False
         # Memory tools this proxy injected and runs itself; every other call,
         # memory-named or not, goes back to the client.
@@ -5538,12 +5630,16 @@ class OpenAIHandlerMixin:
                                 query=None,
                             )
                         else:
+                            previous_messages = optimized_messages
                             new_messages, bytes_appended = append_text_to_latest_user_chat_message(
-                                optimized_messages, memory_context
+                                previous_messages, memory_context
                             )
                             if bytes_appended > 0:
                                 optimized_messages = new_messages
                                 memory_context_injected = True
+                                memory_injected_text = capture_injected_memory(
+                                    previous_messages, new_messages, memory_context
+                                )
                                 log_memory_injection(
                                     request_id=request_id,
                                     session_id=None,
@@ -6023,6 +6119,7 @@ class OpenAIHandlerMixin:
                         waste_signals=waste_signals_dict,
                         prefix_tracker=openai_prefix_tracker,
                         optimized_messages=optimized_messages,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         backend=request_backend,
                         conversation_key=chat_conversation_key,
@@ -6241,6 +6338,16 @@ class OpenAIHandlerMixin:
                     # (hit / ttl_expiry / prefix_change) and record it BEFORE
                     # update_from_response overwrites the prior-turn state. Feeds the
                     # offline TTL learner (HEADROOM_CACHE_TTL_LEARN); best-effort.
+                    stripped_snapshot = strip_injected_memory_for_snapshot(
+                        optimized_messages, memory_injected_text
+                    )
+                    snapshot_ambiguous = stripped_snapshot is None
+                    tracker_messages = (
+                        optimized_messages if snapshot_ambiguous else stripped_snapshot
+                    )
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        openai_prefix_tracker, optimized_messages, memory_injected_text
+                    )
                     try:
                         from headroom.cache.ttl_observations import (
                             observations_enabled,
@@ -6257,7 +6364,7 @@ class OpenAIHandlerMixin:
                                 model=model,
                                 attribution=openai_prefix_tracker.classify_cache_miss(
                                     cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=optimized_messages,
+                                    current_forwarded_messages=tracker_messages,
                                 ),
                             )
                     except Exception as e:
@@ -6267,12 +6374,17 @@ class OpenAIHandlerMixin:
                             describe_exception(e),
                         )
 
-                    openai_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=optimized_messages,
-                        original_messages=original_client_messages,
-                    )
+                    if not snapshot_ambiguous:
+                        openai_prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_client_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                memory_injected_text
+                            ),
+                        )
 
                     await self._record_request_outcome(
                         RequestOutcome(
@@ -6397,6 +6509,7 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=openai_prefix_tracker,
+                    injected_memory_text=memory_injected_text,
                     original_messages=original_client_messages,
                     outcome_provider=openai_chat_outcome_provider,
                     conversation_key=chat_conversation_key,
@@ -6789,6 +6902,14 @@ class OpenAIHandlerMixin:
                 )
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
+                stripped_snapshot = strip_injected_memory_for_snapshot(
+                    optimized_messages, memory_injected_text
+                )
+                snapshot_ambiguous = stripped_snapshot is None
+                tracker_messages = optimized_messages if snapshot_ambiguous else stripped_snapshot
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    openai_prefix_tracker, optimized_messages, memory_injected_text
+                )
                 try:
                     from headroom.cache.ttl_observations import (
                         observations_enabled,
@@ -6803,7 +6924,7 @@ class OpenAIHandlerMixin:
                             model=model,
                             attribution=openai_prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=optimized_messages,
+                                current_forwarded_messages=tracker_messages,
                             ),
                         )
                 except Exception as e:
@@ -6813,12 +6934,17 @@ class OpenAIHandlerMixin:
                         describe_exception(e),
                     )
 
-                openai_prefix_tracker.update_from_response(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    messages=optimized_messages,
-                    original_messages=original_client_messages,
-                )
+                if not snapshot_ambiguous:
+                    openai_prefix_tracker.update_from_response(
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
+                        messages=tracker_messages,
+                        message_token_counts=message_token_counts,
+                        original_messages=original_client_messages,
+                        max_frozen_messages=max_frozen_messages_for_injected_memory(
+                            memory_injected_text
+                        ),
+                    )
 
                 # OpenAI has no write penalty — uncached = total - cached
                 uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
@@ -7394,6 +7520,7 @@ class OpenAIHandlerMixin:
                 headers=dict(request.headers),
                 body=body,
                 project_root_override=codex_project_root_override,
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
             tags["codex_project_context"] = codex_project.reason
             if codex_project.project_key and classify_project(request.headers) is None:
@@ -7503,6 +7630,7 @@ class OpenAIHandlerMixin:
                 system_prompt=_extract_sys_prompt(body),
                 base_user_id=memory_user_id,
                 project_root_override=resolved_project_root_override,
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
 
         # The shared learner cannot isolate project state. Scoped Codex turns
@@ -7970,26 +8098,41 @@ class OpenAIHandlerMixin:
         # Waste-signal detection for the Responses path (#820). The transform
         # pipeline never runs here (compression goes through CompressionUnits),
         # so parse a telemetry-only message conversion directly, behind the
-        # same >100 saved-token gate as TransformPipeline.apply.
+        # same >100 saved-token gate as TransformPipeline.apply and the same
+        # 100k-token limit, plus a body-byte cap: this text is untrusted and
+        # the parse must stay bounded however large the request is.
         #
-        # Off the event loop: parse_messages tokenizes, regex-scans and hashes
-        # the whole re-sent conversation (~40 ms/MB), and Codex re-sends
-        # multi-MB inputs every turn. Inline, that stalled every other
-        # in-flight request on the process for the duration of a statistic.
+        # Off the event loop: parse_messages tokenizes, scans and hashes the
+        # whole re-sent conversation (~40 ms/MB), and Codex re-sends multi-MB
+        # inputs every turn. Inline, that stalled every other in-flight
+        # request on the process for the duration of a statistic.
         waste_signals_dict: dict[str, int] | None = None
         if tokens_saved > 100:
             try:
-                from headroom.parser import parse_messages
+                from headroom.parser import MAX_WASTE_SIGNAL_BODY_BYTES, parse_messages
+                from headroom.transforms.pipeline import MAX_WASTE_SIGNAL_DETECTION_TOKENS
 
-                _, _, _waste = await asyncio.to_thread(
-                    parse_messages,
-                    _responses_input_to_waste_messages(instructions, input_data),
-                    tokenizer,
+                if len(original_body_bytes) <= MAX_WASTE_SIGNAL_BODY_BYTES:
+
+                    def _responses_waste_signals() -> dict[str, int] | None:
+                        waste_messages = _responses_input_to_waste_messages(
+                            instructions, input_data
+                        )
+                        if (
+                            tokenizer.count_messages(waste_messages)
+                            > MAX_WASTE_SIGNAL_DETECTION_TOKENS
+                        ):
+                            return None
+                        _, _, _waste = parse_messages(waste_messages, tokenizer)
+                        return _waste.to_dict() if _waste.total() > 0 else None
+
+                    waste_signals_dict = await asyncio.to_thread(_responses_waste_signals)
+            except Exception as exc:
+                logger.debug(
+                    "[%s] /v1/responses waste-signal detection skipped: %s",
+                    request_id,
+                    describe_exception(exc),
                 )
-                if _waste.total() > 0:
-                    waste_signals_dict = _waste.to_dict()
-            except Exception:
-                pass
 
         # CCR: a stream:true request whose tool list carries headroom_retrieve
         # can't be intercepted mid-SSE-stream without full event-level
@@ -9661,6 +9804,9 @@ class OpenAIHandlerMixin:
                         body=frame_body,
                         pinned_cwd=ws_pinned_project_cwd,
                         project_root_override=ws_project_root_override,
+                        key_strategy=project_key_strategy_from_config(
+                            getattr(self, "config", None)
+                        ),
                     )
                     ws_tags["codex_project_context"] = resolved_project.reason
                     frame_project_scope_required = (
@@ -9704,6 +9850,9 @@ class OpenAIHandlerMixin:
                         system_prompt=str(ws_response_body.get("instructions") or ""),
                         base_user_id=memory_user_id_candidate,
                         project_root_override=resolved_project_root_override,
+                        key_strategy=project_key_strategy_from_config(
+                            getattr(self, "config", None)
+                        ),
                     )
 
                 if (
@@ -12815,6 +12964,10 @@ class OpenAIHandlerMixin:
                 pipeline_kwargs["protect_recent"] = view_recent(body, int(protect_recent))
             if protect_analysis_context is not None:
                 pipeline_kwargs["protect_analysis_context"] = bool(protect_analysis_context)
+            # A native model message with no view content still ends a turn.
+            turn_breaks = view_breaks(body)
+            if turn_breaks:
+                pipeline_kwargs["turn_breaks"] = turn_breaks
             if frozen_message_count is not None:
                 frozen_message_count = view_count(body, frozen_message_count)
                 pipeline_kwargs["frozen_message_count"] = frozen_message_count
@@ -13042,7 +13195,13 @@ class OpenAIHandlerMixin:
                 # are recomputed from the request (headroom.cache.prefix_replay).
                 # An explicit frozen_message_count is ignored: a frozen message
                 # would go out raw where an earlier turn sent it compressed.
-                kwargs = {k: v for k, v in pipeline_kwargs.items() if k != "frozen_message_count"}
+                # The breaks grow every turn, so they stay out of the memo scope;
+                # the memo key already follows the tail boundaries they set.
+                kwargs = {
+                    k: v
+                    for k, v in pipeline_kwargs.items()
+                    if k not in ("frozen_message_count", "turn_breaks")
+                }
                 kwargs["prefix_replay_guaranteed"] = True
                 # A native body's protect_recent counts native messages: each
                 # earlier turn gets the view window it had when it was latest.
@@ -13051,7 +13210,7 @@ class OpenAIHandlerMixin:
                 )
 
                 def apply(msgs, frozen):  # noqa: ANN001, ANN202
-                    call = dict(kwargs)
+                    call = {**kwargs, "turn_breaks": turn_breaks}
                     if native_recent is not None:
                         call["protect_recent"] = view_recent_at(body, native_recent, len(msgs))
                     return pipeline.apply(
@@ -13068,8 +13227,7 @@ class OpenAIHandlerMixin:
                     # The window depends on native boundaries the memo key
                     # (view messages only) cannot see.
                     use_memo=native_recent is None,
-                    # A native model message with no view content still ends a turn.
-                    breaks=view_breaks(body),
+                    breaks=turn_breaks,
                 )
                 final = result.messages
                 if _turn is not None:
@@ -13973,7 +14131,7 @@ class OpenAIHandlerMixin:
                 request.method,
                 path,
                 _path_for_log(url),
-                e,
+                repr(e),
             )
             from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
@@ -14190,7 +14348,7 @@ class OpenAIHandlerMixin:
                     request.method,
                     path,
                     _path_for_log(url),
-                    e,
+                    repr(e),
                 )
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
