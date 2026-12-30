@@ -22,6 +22,7 @@ from headroom.cache.compression_store import (  # noqa: E402
 )
 from headroom.ccr import context_mode  # noqa: E402
 from headroom.ccr.dead_ids import NOTICE, drop_dead_references  # noqa: E402
+from headroom.ccr_files import mcp_retrieval_wanted  # noqa: E402
 from headroom.exceptions import StorageError  # noqa: E402
 
 ORIGINAL = "canary-7f3a line\n" * 300
@@ -221,3 +222,35 @@ def test_expired_copies_are_freed_without_being_read(monkeypatch) -> None:
     monkeypatch.setattr(time, "time", lambda: real() + context_mode.DEFAULT_COPY_TTL_SECONDS + 1)
     context_mode.SAVED.purge()
     assert context_mode.SAVED.keys() == []
+
+
+@pytest.mark.parametrize("setting, kept", [("", True), ("context", False)])
+def test_by_default_callers_that_cannot_read_the_request_keep_a_copy(
+    monkeypatch, setting: str, kept: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", setting)
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    for body, path in [
+        (_request(tools=[{"name": "mcp__headroom__headroom_retrieve"}]), "/v1/messages"),
+        (_request(), "/v1/compress"),
+    ]:
+        context_mode.SAVED.clear()
+        token = context_mode._state.set(context_mode.RequestState(path=path))
+        context_mode.note_request(json.dumps(body).encode(), body)
+        try:
+            get_compression_store().store(ORIGINAL, "short")
+        except StorageError:
+            pass
+        context_mode._state.reset(token)
+        assert (context_mode.SAVED.keys() == [KEY]) is kept
+
+
+def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:
+    monkeypatch.delenv("HEADROOM_CCR_RETRIEVAL", raising=False)
+    monkeypatch.setattr(context_mode, "_in_proxy", False)
+    assert context_mode.selected() and not context_mode.context_mode()
+    assert not mcp_retrieval_wanted()
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "store")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    assert not context_mode.context_mode() and mcp_retrieval_wanted()

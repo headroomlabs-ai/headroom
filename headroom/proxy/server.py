@@ -7926,6 +7926,9 @@ def create_app_from_env() -> FastAPI:
     # tool-search, dedupe, read protection, …). setdefault → explicit env wins.
     from headroom import presets
     from headroom.agent_savings import seed_proxy_env_defaults
+    from headroom.ccr.context_mode import use_proxy_default
+
+    use_proxy_default()
 
     # A uvicorn worker inherits the parent's preset; a factory launched
     # directly (uvicorn --factory) applies HEADROOM_PRESET here.
@@ -7995,6 +7998,9 @@ def run_server(
             "dual banner" UX issue. Direct `python -m headroom.proxy.server`
             still gets the banner since it has no other startup output.
     """
+    from headroom.ccr.context_mode import use_proxy_default
+
+    use_proxy_default()
     if not FASTAPI_AVAILABLE:
         print("ERROR: FastAPI required. Install: pip install fastapi uvicorn httpx")
         sys.exit(1)

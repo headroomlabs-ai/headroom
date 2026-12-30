@@ -19,6 +19,12 @@ _OPENCODE_BIN = str(Path(sys.executable).parent / "opencode")
 
 
 @pytest.fixture(autouse=True)
+def _saved_store_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These cover MCP registration, which context mode (the default) skips.
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "store")
+
+
+@pytest.fixture(autouse=True)
 def _no_retired_context_tool_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A developer's exported HEADROOM_CONTEXT_TOOL would abort every wrap below."""
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)

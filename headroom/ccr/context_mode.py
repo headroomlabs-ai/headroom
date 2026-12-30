@@ -1,6 +1,8 @@
 """Context mode: the request the client sent is where originals come from.
 
-``HEADROOM_CCR_RETRIEVAL=context`` (opt-in) keeps nothing for retrieval: no
+The default for ``headroom proxy`` and ``headroom wrap``
+(``HEADROOM_CCR_RETRIEVAL=context``; ``=store`` goes back). It keeps nothing for
+retrieval: no
 store entry, file or Redis key outlives a request. An original is cut only when
 this request's own history can give it back byte for byte, and references that
 can no longer be answered are replaced (:mod:`headroom.ccr.dead_ids`).
@@ -9,6 +11,11 @@ can no longer be answered are replaced (:mod:`headroom.ccr.dead_ids`).
 on disk) of an original that is about to be lost: its ID shows up in the
 model's output, or the client relies on server-side history and will not send
 it again.
+
+By default (the variable unset) two callers that cannot read the request keep a
+bounded in-memory copy instead, as before: ``/v1/compress`` and a client running
+its own ``headroom_retrieve`` (the MCP server). Library use outside a proxy is
+unchanged.
 
 An explicit ``HEADROOM_CCR_BACKEND`` or shared session store keeps its meaning
 and wins: context mode then stays off.
@@ -41,13 +48,31 @@ DEFAULT_COPY_TTL_SECONDS = 1800
 _ID = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{24}|[0-9a-f]{12})(?![0-9a-f])")
 
 
-def context_mode() -> bool:
-    if os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower() != "context":
+#: Set by the processes that run the proxy: there, unset means context mode.
+_in_proxy = False
+
+
+def use_proxy_default() -> None:
+    global _in_proxy
+    _in_proxy = True
+
+
+def _setting() -> str:
+    return os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower()
+
+
+def selected() -> bool:
+    """True when this configuration puts a proxy in context mode."""
+    if _setting() not in ("", "context"):
         return False
     return not (
         os.getenv("HEADROOM_CCR_BACKEND", "").strip()
         or os.getenv("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
     )
+
+
+def context_mode() -> bool:
+    return selected() and (_in_proxy or _setting() == "context")
 
 
 def late_copy() -> bool:
@@ -140,12 +165,23 @@ class RequestState:
     no_resend: bool = False
     #: The client's own retrieval tool is answered without this request.
     own_tool: bool = False
+    #: A ``/v1/compress`` call: a later retrieval will not see its messages.
+    compression_only: bool = False
     _history: HistoryIndex | None = None
 
     @property
     def keep_originals(self) -> bool:
         """True when a cut could not be given back once this request ends."""
-        return (self.no_resend or self.own_tool) and not late_copy()
+        if late_copy():
+            return False
+        unreadable = self.own_tool or self.compression_only
+        return self.no_resend or (unreadable and not self.copy_for_them)
+
+    @property
+    def copy_for_them(self) -> bool:
+        """By default, those who cannot read the request keep today's copy."""
+        unreadable = self.own_tool or self.compression_only
+        return unreadable and _setting() == "" and state_level() != "none"
 
     @property
     def history(self) -> HistoryIndex:
@@ -170,11 +206,8 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
     if not any(isinstance(body.get(f), list | str) for f in ("messages", "input", "contents")):
         return  # not a model request (for example a gateway's response half)
     state.raw, state._history = raw, None
-    state.no_resend = bool(
-        body.get("previous_response_id")
-        or body.get("conversation")
-        or _compression_only(state.path, body)
-    )
+    state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
+    state.compression_only = _compression_only(state.path, body)
     state.own_tool = has_own_retrieval_tool(body)
 
 
@@ -233,12 +266,17 @@ class ContextBackend:
         """False makes the caller keep the original instead of cutting it."""
         state = current()
         if state is None:  # no request to read it back from
-            return False
+            if _setting() or state_level() == "none":
+                return False
+            SAVED.put(hash_key, entry)
+            return True
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
         if state.keep_originals:
             return False
         state.entries[hash_key] = entry
+        if state.copy_for_them:
+            SAVED.put(hash_key, entry)
         return True
 
     def live(self, hash_key: str) -> bool:
@@ -254,6 +292,8 @@ class ContextBackend:
             return False
         if state is not None:
             state.entries[hash_key] = entry
+            if state.copy_for_them:
+                SAVED.put(hash_key, entry)
         return True
 
     def delete(self, hash_key: str) -> bool:
