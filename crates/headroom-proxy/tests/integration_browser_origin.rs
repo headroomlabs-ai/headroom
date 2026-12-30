@@ -406,3 +406,16 @@ async fn hostname_dashboard_is_verified_only_when_its_origin_is_listed() {
     // The scheme an untrusted peer claims is not the one it is judged by.
     assert!(seen("https://dash.example", "").await);
 }
+
+#[tokio::test]
+async fn generic_backend_receives_browser_provenance_as_sent() {
+    let origin = "http://192.0.2.5:8787";
+    let headers = [
+        ("host", "192.0.2.5:8787"),
+        ("origin", origin),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    let seen = relayed_get(REMOTE, SCRIPT, &headers, |c| c.python_upstream = false).await;
+    assert_eq!(seen.get("origin").unwrap(), origin);
+    assert_eq!(seen.get("sec-fetch-site").unwrap(), "same-origin");
+}

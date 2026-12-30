@@ -172,8 +172,8 @@ Python proxy trusts loopback callers (no token needed, and access to
   as local. With `--python-upstream` the relay proof is also sent, but it
   stands in for the proxy token on Python's authentication, not for this
   local-trust check.
-- A remote browser loading the Python dashboard through the front is
-  checked here, because replacing `Host` leaves the Python proxy nothing to
+- With `--python-upstream`, a remote browser loading the dashboard through the
+  front is checked here, because replacing `Host` leaves the Python proxy nothing to
   compare the page's origin with. When every `Sec-Fetch-Site`, `Origin` and
   `Referer` sent says the request comes from the address it was sent to, and
   that address is an IP literal or an origin listed in `HEADROOM_WS_ORIGINS` /

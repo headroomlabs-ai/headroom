@@ -709,14 +709,16 @@ pub(crate) async fn forward_http(
             state.config.python_upstream,
         ) {
             outgoing_headers.insert(http::header::HOST, host);
-            // The upstream can no longer judge this request's origin
+            // The Python upstream can no longer judge this request's origin
             // against the address the browser used, so judge it here.
-            crate::browser_origin::drop_verified_provenance(
-                &mut outgoing_headers,
-                forwarded_proto,
-                forwarded_host.as_deref(),
-                &state.config.trusted_browser_origins,
-            );
+            if state.config.python_upstream {
+                crate::browser_origin::drop_verified_provenance(
+                    &mut outgoing_headers,
+                    forwarded_proto,
+                    forwarded_host.as_deref(),
+                    &state.config.trusted_browser_origins,
+                );
+            }
         }
     }
     crate::inbound_auth::insert_relay_identity(
