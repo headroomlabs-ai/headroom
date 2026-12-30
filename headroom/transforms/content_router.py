@@ -5070,19 +5070,24 @@ class ContentRouter(Transform):
         # answer and there is no CCR marker to retrieve the original from. The
         # built-in folds are self-verifying; a provider is trusted unless the
         # operator registered a verifier, in which case it must pass.
-        if self.config.lossless:
-            verifier = get_lossless_verifier()
-            if verifier is not None:
-                try:
-                    ok = verifier(content, cand)
-                except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
-                    logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
-                    return best, best_label
-                if not ok:
-                    logger.debug("lossless verifier rejected the provider candidate")
-                    return best, best_label
+        if not self._lossless_candidate_verified(content, cand):
+            return best, best_label
 
         return cand, f"lossless_{kind}"
+
+    def _lossless_candidate_verified(self, content: str, cand: str) -> bool:
+        """False when lossless mode's registered verifier rejects a provider fold or raises."""
+        verifier = get_lossless_verifier() if self.config.lossless else None
+        if verifier is None:
+            return True
+        try:
+            ok = bool(verifier(content, cand))
+        except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
+            logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
+            return False
+        if not ok:
+            logger.debug("lossless verifier rejected the provider candidate")
+        return ok
 
     @staticmethod
     def _validate_provider_output(supplied: Any) -> tuple[str, str] | None:
@@ -7749,6 +7754,7 @@ class ContentRouter(Transform):
         protect_analysis = kwargs.get(
             "protect_analysis_context", self.config.protect_analysis_context
         )
+        turn_breaks: frozenset[int] = kwargs.get("turn_breaks") or frozenset()
         min_tokens = int(kwargs.get("min_tokens_to_compress", 50) or 50)
         # Cache-safety knobs for content-block (Anthropic-format) handling:
         compress_assistant_text_blocks = kwargs.get(
@@ -8017,11 +8023,6 @@ class ContentRouter(Transform):
         # Per-message diagnostics (collected only when collect_diagnostics=True)
         collect_diagnostics = bool(kwargs.get("collect_diagnostics", False))
         _diag: dict[int, str] = {}  # slot_index → action string
-
-        # Check for analysis intent in the most recent user message
-        analysis_intent = False
-        if self.config.protect_analysis_context:
-            analysis_intent = self._detect_analysis_intent(messages)
 
         frozen_message_count = kwargs.get("frozen_message_count", 0)
         mutable_turn_start = max(frozen_message_count, last_assistant_index + 1)
@@ -8511,9 +8512,24 @@ class ContentRouter(Transform):
                 continue
 
             # Protection 3: Don't compress CODE when analysis intent detected
-            if protect_analysis and analysis_intent and is_code:
-                result_slots[i] = message
-                transforms_applied.append("router:protected:analysis_context")
+            # The intent is the one in force when message i was first sent, never a
+            # later turn's: a follow-up would flip the verdict and rewrite cached history.
+            if (
+                protect_analysis
+                and is_code
+                and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+            ):
+                # A user turn may still take the information-preserving folds
+                # (pasted grep output reads as code). Tool output stays verbatim:
+                # it may be a file read the model will edit from.
+                compacted = self._lossless_compact_excluded(content) if role == "user" else None
+                if compacted is not None:
+                    folded, kind = compacted
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:analysis_context:lossless_{kind}")
+                else:
+                    result_slots[i] = message
+                    transforms_applied.append("router:protected:analysis_context")
                 route_counts["analysis_ctx"] += 1
                 if collect_diagnostics:
                     _diag[i] = "protected:analysis_context"
@@ -9188,7 +9204,10 @@ class ContentRouter(Transform):
             try:
                 # A registered provider is authoritative for excluded-tool
                 # compaction; fall back to the built-in folds only if it raises.
-                return self._validate_provider_output(provider(content))
+                supplied = self._validate_provider_output(provider(content))
+                if supplied and not self._lossless_candidate_verified(content, supplied[0]):
+                    return None
+                return supplied
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "lossless provider failed; using built-in compaction",
@@ -10533,10 +10552,50 @@ class ContentRouter(Transform):
             self._record_frozen_verdict(content_key, False)
         return None, False
 
+    def _analysis_intent_when_first_sent(
+        self,
+        messages: list[dict[str, Any]],
+        i: int,
+        turn_breaks: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Whether the request that first carried ``messages[i]`` asks for analysis.
+
+        That request ends at the next model reply, so later turns cannot change
+        the verdict. Any user message of the turn can ask, before or after
+        ``messages[i]``. A reply is first sent with the turn after it, so only
+        that turn counts when a user message directly follows. Tool results, and
+        replies that called tools, still serve the user turn before them.
+
+        ``turn_breaks`` are indexes where a turn also ends before that message:
+        a model reply the caller's view left out.
+        """
+        in_scope = []
+        for j in range(i + 1, len(messages)):
+            if j in turn_breaks or messages[j].get("role") == "assistant":
+                break
+            if messages[j].get("role") == "user":
+                in_scope.append(messages[j])
+        answered_by_user = (
+            messages[i].get("role") == "assistant"
+            and bool(in_scope)
+            and messages[i + 1].get("role") == "user"
+        )
+        if not answered_by_user:
+            # Walk back through the nearest turn that holds a user message.
+            found_user = False
+            for j in range(i, -1, -1):
+                role = messages[j].get("role")
+                if role == "user":
+                    in_scope.append(messages[j])
+                    found_user = True
+                if found_user and (j in turn_breaks or role == "assistant"):
+                    break
+        return any(self._detect_analysis_intent([message]) for message in in_scope)
+
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
 
-        Looks at the most recent user message for analysis keywords.
+        Looks at the last user message in ``messages`` for analysis keywords.
 
         Args:
             messages: Conversation messages.
