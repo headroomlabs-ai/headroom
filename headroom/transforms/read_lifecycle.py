@@ -27,7 +27,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from ..config import (
     _MUTATING_TOOL_NAMES,
@@ -36,6 +36,24 @@ from ..config import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PAIRWISE_READ_LIMIT = 16
+_ToolCallMetadata = tuple[str, str | None, int | None, int | None, int, bool]
+
+
+def _optional_int(value: Any) -> int | None:
+    """Return ``value`` only when it is a real integer (not a JSON bool)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parse_read_bounds(args: dict[str, Any]) -> tuple[int | None, int | None, bool]:
+    """Extract Read offset/limit and whether any supplied bound was invalid."""
+    raw_offset = args.get("offset")
+    raw_limit = args.get("limit")
+    offset = _optional_int(raw_offset)
+    limit = _optional_int(raw_limit)
+    valid = (raw_offset is None or offset is not None) and (raw_limit is None or limit is not None)
+    return offset, limit, valid
 
 
 class ReadState(str, Enum):
@@ -58,6 +76,7 @@ class FileOperation:
     content_size: int = 0  # Size of tool_result content (for reads only)
     read_offset: int | None = None  # Line offset for partial reads
     read_limit: int | None = None  # Line limit for partial reads
+    read_invalid: bool = False  # Rejected/re-read with malformed bounds — covers nothing
 
 
 @dataclass
@@ -185,18 +204,16 @@ class ReadLifecycleManager:
         # Phase 4: Replace stale/superseded content
         return self._apply_lifecycle(messages, classifications)
 
-    def _build_tool_metadata(
-        self, messages: list[dict[str, Any]]
-    ) -> dict[str, tuple[str, str | None, int | None, int | None]]:
-        """Build tool_call_id → (tool_name, file_path) mapping.
+    def _build_tool_metadata(self, messages: list[dict[str, Any]]) -> dict[str, _ToolCallMetadata]:
+        """Build tool_call_id → (tool_name, file_path, offset, limit, msg_index).
 
         Scans assistant messages for tool calls, extracts name and file_path
         from tool inputs. Handles both OpenAI and Anthropic formats.
         """
-        # Maps tool_call_id → (name, file_path, offset, limit)
-        metadata: dict[str, tuple[str, str | None, int | None, int | None]] = {}
+        # Maps tool_call_id → (name, file_path, offset, limit, message index)
+        metadata: dict[str, _ToolCallMetadata] = {}
 
-        for msg in messages:
+        for msg_idx, msg in enumerate(messages):
             if msg.get("role") != "assistant":
                 continue
 
@@ -215,18 +232,20 @@ class ReadLifecycleManager:
                 file_path = None
                 offset = None
                 limit = None
+                bounds_valid = True
                 try:
                     args = json.loads(func.get("arguments", "{}"))
                 except (json.JSONDecodeError, TypeError):
                     args = None
                 if isinstance(args, dict):  # arguments may decode to a list/str/number
                     file_path = args.get("file_path") or args.get("path")
-                    offset = args.get("offset")
-                    limit = args.get("limit")
+                    offset, limit, bounds_valid = _parse_read_bounds(args)
                 # file_path is a dict key downstream; an unhashable value must not reach it.
                 if not isinstance(file_path, str):
                     file_path = None
-                metadata[tc_id] = (name, file_path, offset, limit)
+                self._record_tool_metadata(
+                    metadata, tc_id, name, file_path, offset, limit, msg_idx, bounds_valid
+                )
 
             # Anthropic format: content blocks with type=tool_use
             content = msg.get("content", [])
@@ -244,20 +263,40 @@ class ReadLifecycleManager:
                 file_path = None
                 offset = None
                 limit = None
+                bounds_valid = True
                 if isinstance(inp, dict):
                     file_path = inp.get("file_path") or inp.get("path")
-                    offset = inp.get("offset")
-                    limit = inp.get("limit")
+                    offset, limit, bounds_valid = _parse_read_bounds(inp)
                 if not isinstance(file_path, str):
                     file_path = None
-                metadata[tc_id] = (name, file_path, offset, limit)
+                self._record_tool_metadata(
+                    metadata, tc_id, name, file_path, offset, limit, msg_idx, bounds_valid
+                )
 
         return metadata
+
+    @staticmethod
+    def _record_tool_metadata(
+        metadata: dict[str, _ToolCallMetadata],
+        tc_id: str,
+        name: str,
+        file_path: str | None,
+        offset: int | None,
+        limit: int | None,
+        msg_idx: int,
+        bounds_valid: bool,
+    ) -> None:
+        # Duplicate ids keep the first-seen message index (matching the old
+        # message scan) while the latest call's arguments still win.
+        previous = metadata.get(tc_id)
+        if previous is not None:
+            msg_idx = previous[4]
+        metadata[tc_id] = (name, file_path, offset, limit, msg_idx, bounds_valid)
 
     def _build_file_operation_index(
         self,
         messages: list[dict[str, Any]],
-        tool_metadata: dict[str, tuple[str, str | None, int | None, int | None]],
+        tool_metadata: dict[str, _ToolCallMetadata],
     ) -> dict[str, list[FileOperation]]:
         """Build file_path → [FileOperation] index in a single pass.
 
@@ -265,8 +304,9 @@ class ReadLifecycleManager:
         """
         file_ops: dict[str, list[FileOperation]] = defaultdict(list)
         failed_ids = self._failed_tool_use_ids(messages)
+        errored_ids = self._errored_tool_use_ids(messages)
 
-        for tc_id, (name, file_path, offset, limit) in tool_metadata.items():
+        for tc_id, (name, file_path, offset, limit, msg_idx, bounds_valid) in tool_metadata.items():
             if not file_path:
                 continue
 
@@ -278,11 +318,6 @@ class ReadLifecycleManager:
             else:
                 continue
 
-            # Find the message index where this tool_call appears
-            msg_idx = self._find_tool_call_msg_index(messages, tc_id)
-            if msg_idx is None:
-                continue
-
             file_ops[file_path].append(
                 FileOperation(
                     msg_index=msg_idx,
@@ -292,10 +327,35 @@ class ReadLifecycleManager:
                     operation=operation,
                     read_offset=offset if operation == "read" else None,
                     read_limit=limit if operation == "read" else None,
+                    read_invalid=(
+                        operation == "read"
+                        and (not bounds_valid or tc_id in errored_ids or tc_id in failed_ids)
+                    ),
                 )
             )
 
         return dict(file_ops)
+
+    @staticmethod
+    def _errored_tool_use_ids(messages: list[dict[str, Any]]) -> set[str]:
+        """Ids whose tool result is flagged as an error (not Read coverage)."""
+        errored: set[str] = set()
+        for msg in messages:
+            if msg.get("role") == "tool":
+                tool_call_id = msg.get("tool_call_id")
+                if isinstance(tool_call_id, str) and msg.get("is_error") is True:
+                    errored.add(tool_call_id)
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                tool_use_id = block.get("tool_use_id")
+                if isinstance(tool_use_id, str) and block.get("is_error") is True:
+                    errored.add(tool_use_id)
+        return errored
 
     @staticmethod
     def _failed_tool_use_ids(messages: list[dict[str, Any]]) -> set[str]:
@@ -324,31 +384,21 @@ class ReadLifecycleManager:
                     failed.add(tool_use_id)
         return failed
 
-    def _find_tool_call_msg_index(
-        self, messages: list[dict[str, Any]], tool_call_id: str
-    ) -> int | None:
-        """Find the message index containing a specific tool_call_id."""
-        for i, msg in enumerate(messages):
-            if msg.get("role") != "assistant":
-                continue
-
-            # OpenAI format
-            for tc in msg.get("tool_calls") or []:  # coalesce None (OpenAI tool_calls:null)
-                if isinstance(tc, dict) and tc.get("id") == tool_call_id:
-                    return i
-
-            # Anthropic format
-            content = msg.get("content", [])
-            if isinstance(content, list):
-                for block in content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "tool_use"
-                        and block.get("id") == tool_call_id
-                    ):
-                        return i
-
-        return None
+    @staticmethod
+    def _read_bounds(read: FileOperation) -> tuple[int, int] | Literal["invalid"] | None:
+        """Return partial bounds, None for a full read, or "invalid" for bad bounds."""
+        if read.read_invalid:
+            return "invalid"
+        raw_offset = read.read_offset
+        raw_limit = read.read_limit
+        if (raw_offset is not None and _optional_int(raw_offset) is None) or (
+            raw_limit is not None and _optional_int(raw_limit) is None
+        ):
+            return "invalid"
+        if raw_offset is None and raw_limit is None:
+            return None
+        start = raw_offset or 0
+        return start, start + (raw_limit or 2000)
 
     @staticmethod
     def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
@@ -356,22 +406,95 @@ class ReadLifecycleManager:
 
         A full-file read (no offset/limit) covers everything.
         A partial read only covers another partial if its range is a superset.
+        Rejected or malformed reads cover nothing.
         """
-        # Full-file read supersedes anything
-        if later.read_offset is None and later.read_limit is None:
-            return True
-
-        # If the earlier was a full-file read, a partial can't cover it
-        if earlier.read_offset is None and earlier.read_limit is None:
+        later_bounds = ReadLifecycleManager._read_bounds(later)
+        earlier_bounds = ReadLifecycleManager._read_bounds(earlier)
+        if later_bounds == "invalid" or earlier_bounds == "invalid":
             return False
+        if later_bounds is None:
+            return True
+        if earlier_bounds is None:
+            return False
+        return later_bounds[0] <= earlier_bounds[0] and later_bounds[1] >= earlier_bounds[1]
 
-        # Both are partial reads — check range containment
-        later_start = later.read_offset or 0
-        later_end = later_start + (later.read_limit or 2000)
-        earlier_start = earlier.read_offset or 0
-        earlier_end = earlier_start + (earlier.read_limit or 2000)
+    def _superseded_read_flags(self, reads: list[FileOperation]) -> list[bool]:
+        """Return per-read flags for a later read fully covering this read.
 
-        return later_start <= earlier_start and later_end >= earlier_end
+        Small files keep the direct pairwise check. Larger files sweep from the
+        latest message backwards, using a suffix flag for full-file reads and
+        prefix maxima over partial-read starts, so classification is not
+        quadratic on adversarial Read histories.
+        """
+        if len(reads) <= _PAIRWISE_READ_LIMIT:
+            return [
+                any(r.msg_index > read.msg_index and self._read_covers(r, read) for r in reads)
+                for read in reads
+            ]
+
+        bounds = [self._read_bounds(read) for read in reads]
+        flags = [False] * len(reads)
+
+        partial_starts = sorted({b[0] for b in bounds if isinstance(b, tuple)})
+        start_index = {start: idx + 1 for idx, start in enumerate(partial_starts)}
+        tree: list[int | None] = [None] * (len(partial_starts) + 1)
+
+        def update(index: int, end: int) -> None:
+            while index < len(tree):
+                current = tree[index]
+                if current is None or end > current:
+                    tree[index] = end
+                index += index & -index
+
+        def prefix_max(index: int) -> int | None:
+            best: int | None = None
+            while index > 0:
+                current = tree[index]
+                if current is not None and (best is None or current > best):
+                    best = current
+                index -= index & -index
+            return best
+
+        order = list(range(len(reads)))
+        ascending = all(reads[i].msg_index <= reads[i + 1].msg_index for i in range(len(reads) - 1))
+        if ascending:
+            order.reverse()
+        else:
+            order.sort(key=lambda i: reads[i].msg_index, reverse=True)
+
+        later_full = False
+        pos = 0
+        while pos < len(order):
+            msg_index = reads[order[pos]].msg_index
+            group_end = pos + 1
+            while group_end < len(order) and reads[order[group_end]].msg_index == msg_index:
+                group_end += 1
+            group = order[pos:group_end]
+
+            for i in group:
+                read_bounds = bounds[i]
+                if read_bounds == "invalid":
+                    flags[i] = False
+                elif read_bounds is None:
+                    flags[i] = later_full
+                elif later_full:
+                    flags[i] = True
+                else:
+                    best_end = prefix_max(start_index[read_bounds[0]])
+                    flags[i] = best_end is not None and best_end >= read_bounds[1]
+
+            for i in group:
+                read_bounds = bounds[i]
+                if read_bounds == "invalid":
+                    continue
+                if read_bounds is None:
+                    later_full = True
+                else:
+                    update(start_index[read_bounds[0]], read_bounds[1])
+
+            pos = group_end
+
+        return flags
 
     def _classify_reads(self, file_ops: dict[str, list[FileOperation]]) -> list[ReadClassification]:
         """Classify each Read as fresh, stale, or superseded."""
@@ -384,20 +507,21 @@ class ReadLifecycleManager:
             if not reads:
                 continue
 
-            for read_op in reads:
+            last_edit_index = (
+                max((e.msg_index for e in edits), default=-1) if self.config.compress_stale else -1
+            )
+            # A partial read (offset=100, limit=50) is NOT superseded by a
+            # different partial read (offset=200, limit=50) — they cover
+            # different lines. Only supersede when a later read contains all
+            # the lines of this read.
+            superseded = (
+                self._superseded_read_flags(reads)
+                if self.config.compress_superseded
+                else [False] * len(reads)
+            )
+            for read_op, is_superseded in zip(reads, superseded, strict=True):
                 # Check stale: any edit/write of this file AFTER this read?
-                is_stale = self.config.compress_stale and any(
-                    e.msg_index > read_op.msg_index for e in edits
-                )
-
-                # Check superseded: any later read that FULLY COVERS this read's range?
-                # A partial read (offset=100, limit=50) is NOT superseded by a
-                # different partial read (offset=200, limit=50) — they cover
-                # different lines. Only supersede when the later read contains
-                # all the lines of this read.
-                is_superseded = self.config.compress_superseded and any(
-                    r.msg_index > read_op.msg_index and self._read_covers(r, read_op) for r in reads
-                )
+                is_stale = self.config.compress_stale and last_edit_index > read_op.msg_index
 
                 if is_stale:
                     state = ReadState.STALE
