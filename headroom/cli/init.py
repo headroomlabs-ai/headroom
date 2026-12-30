@@ -409,12 +409,32 @@ def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
     return {str(key): (str(value) if value else None) for key, value in payload.items()}
 
 
+def _claude_routing_key(settings_path: Path) -> str:
+    """Canonical identity of a settings file for routing records (resolved once at write)."""
+    try:
+        return str(settings_path.resolve())
+    except OSError:
+        return os.path.abspath(str(settings_path))
+
+
+def _claude_recorded_for_file(records: dict[str, str | None], settings_path: Path) -> str | None:
+    """Value recorded for *settings_path*; conflicting legacy aliases grant nothing."""
+    direct = _claude_routing_key(settings_path)
+    items = [
+        value
+        for key, value in records.items()
+        if key == direct or key == str(settings_path) or os.path.realpath(key) == direct
+    ]
+    unique = set(items)
+    return next(iter(unique)) if len(unique) == 1 else None
+
+
 def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
     records = _claude_routing_records(profile) or {}
-    target = os.path.realpath(settings_path)
+    direct = _claude_routing_key(settings_path)
     # Drop alias keys for this file so only the latest decision is recorded.
-    records = {key: value for key, value in records.items() if os.path.realpath(key) != target}
-    records[str(settings_path)] = base_url
+    records = {key: value for key, value in records.items() if os.path.realpath(key) != direct}
+    records[direct] = base_url
     path = _claude_routing_records_path(profile)
     path.parent.mkdir(parents=True, exist_ok=True)
     fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
@@ -487,7 +507,7 @@ def _claude_owned_routing(
     leaves the deployment and the settings as they were.
     """
     records = _claude_routing_records(profile)
-    recorded = records.get(str(settings_path)) if records is not None else None
+    recorded = _claude_recorded_for_file(records, settings_path) if records is not None else None
     pending = (
         recorded[len(_LEGACY_ROUTING_PENDING) :]
         if recorded and recorded.startswith(_LEGACY_ROUTING_PENDING)

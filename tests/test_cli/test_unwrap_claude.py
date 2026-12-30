@@ -1284,8 +1284,8 @@ def test_unwrap_claude_retires_duplicate_alias_route_records(
     assert result.exit_code == 0, result.output
     records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
     assert records is not None
-    assert records.get(str(settings)) is None
-    assert records.get(str(alias_path)) is None
+    assert records.get(str(settings.resolve())) is None
+    assert records.get(str(alias_path.resolve())) is None
 
 
 def test_unwrap_claude_reset_tool_search_survives_provider_rollback(
@@ -1388,7 +1388,7 @@ def test_unwrap_claude_alias_routed_init_then_no_routing_preserves_gateway(
     live_init_cli._record_claude_routing(live_init_cli._GLOBAL_PROFILE, settings, None)
 
     records = live_init_cli._claude_routing_records(live_init_cli._GLOBAL_PROFILE)
-    assert records == {str(settings): None}
+    assert records == {str(settings.resolve()): None}
 
     result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
 
@@ -1441,3 +1441,110 @@ def test_unwrap_claude_hookless_fallback_uses_selected_port_only(
     assert result.exit_code == 0, result.output
     saved_env = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert saved_env.get("ANTHROPIC_BASE_URL") == (None if remove_url else url)
+
+
+def _run_real_claude_init(
+    monkeypatch: pytest.MonkeyPatch, live_init_cli: Any, config_dir: Path, *, routing: bool = True
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(live_init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(live_init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    monkeypatch.setattr(live_init_cli, "resolve_headroom_command", lambda: ["headroom"])
+    profile = live_init_cli._runtime_profile(True)
+    ownership = (
+        live_init_cli._claude_owned_routing(
+            profile,
+            live_init_cli._load_manifest_quietly(profile),
+            live_init_cli._claude_scope_path(True),
+        )
+        if not routing
+        else None
+    )
+    live_init_cli._init_claude(
+        global_scope=True,
+        profile=profile,
+        port=8787,
+        routing=routing,
+        ownership=ownership,
+    )
+
+
+def test_claude_init_direct_alias_then_direct_no_routing_removes_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    direct_dir = tmp_path / "profile"
+    alias_dir = tmp_path / "profile" / ".." / "profile"
+    direct_dir.mkdir()
+
+    _run_real_claude_init(monkeypatch, live_init_cli, direct_dir)
+    _run_real_claude_init(monkeypatch, live_init_cli, alias_dir)
+    _run_real_claude_init(monkeypatch, live_init_cli, direct_dir, routing=False)
+
+    saved = json.loads((direct_dir / "settings.json").read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in saved.get("env", {})
+
+
+def test_unwrap_claude_after_repointing_alias_removes_route_from_original_profile(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    work_dir = tmp_path / "profiles" / "work"
+    other_dir = tmp_path / "profiles" / "other"
+    link_dir = tmp_path / "profiles" / "current"
+    work_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+
+    # Direct path first, then symlink alias pointing at it.
+    _run_real_claude_init(monkeypatch, live_init_cli, work_dir)
+    link_dir.symlink_to(work_dir, target_is_directory=True)
+    _run_real_claude_init(monkeypatch, live_init_cli, link_dir)
+
+    # Repoint alias elsewhere, then unwrap the original direct profile.
+    link_dir.unlink()
+    link_dir.symlink_to(other_dir, target_is_directory=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work_dir))
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads((work_dir / "settings.json").read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in saved.get("env", {})
+
+
+def test_unwrap_claude_inferred_port_gateway_is_kept_pending_confirmation(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_init_cli: Any,
+) -> None:
+    url = "http://127.0.0.1:11434"
+    settings = _seed_legacy_claude_profile(
+        tmp_path, monkeypatch, live_init_cli, _init_route_settings_payload(url)
+    )
+    # No routing records file and no manifest: port 11434 comes from the URL itself.
+    from headroom.cli.init import _GLOBAL_PROFILE, _claude_routing_records_path
+
+    rpath = _claude_routing_records_path(_GLOBAL_PROFILE)
+    if rpath.exists():
+        rpath.unlink()
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == url
+    records = live_init_cli._claude_routing_records(_GLOBAL_PROFILE)
+    assert records is not None
+    found, recorded = None, None
+    for k, v in records.items():
+        if Path(k).resolve() == settings.resolve():
+            found, recorded = True, v
+    assert found
+    assert recorded == f"{live_init_cli._LEGACY_ROUTING_PENDING}{url}"

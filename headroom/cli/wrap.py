@@ -1774,8 +1774,14 @@ def _claude_route_record_items(
     settings_path: Path, records: Mapping[str, str | None]
 ) -> list[tuple[str, str | None]]:
     """``(key, value)`` entries naming *settings_path* (alias-safe)."""
-    target = os.path.realpath(settings_path)
-    return [(key, value) for key, value in records.items() if os.path.realpath(key) == target]
+    from headroom.cli.init import _claude_routing_key
+
+    target = _claude_routing_key(settings_path)
+    return [
+        (key, value)
+        for key, value in records.items()
+        if key == target or os.path.realpath(key) == target
+    ]
 
 
 def _claude_user_route_records(settings_path: Path, base_url: str) -> list[Path]:
@@ -1790,7 +1796,9 @@ def _claude_user_route_records(settings_path: Path, base_url: str) -> list[Path]
     ]
 
 
-def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: int) -> bool:
+def _headroom_owns_claude_user_route(
+    settings_path: Path, base_url: str, port: int, *, hookless_port_fallback: bool = True
+) -> bool:
     """Whether init or a provider-scope install wrote *base_url* to user settings.
 
     An init that predates routing records left no proof of what it wrote, so only
@@ -1816,7 +1824,7 @@ def _headroom_owns_claude_user_route(settings_path: Path, base_url: str, port: i
         written = tool_env.get("ANTHROPIC_BASE_URL") if isinstance(tool_env, dict) else None
         if written == base_url and _manifest_owns_claude_settings(manifest, settings_path):
             return True
-    if records is not None:
+    if records is not None or not hookless_port_fallback:
         return False
     init_manifest = _load_manifest_quietly(_GLOBAL_PROFILE)
     ports = {port} if init_manifest is None else {port, init_manifest.port}
@@ -1894,7 +1902,9 @@ def _read_settings_dict(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int = 8787) -> bool:
+def _remove_claude_managed_hooks(
+    settings_path: Path | None = None, *, port: int = 8787, allow_port_fallback: bool = True
+) -> bool:
     """Remove Headroom-managed entries from Claude settings.json.
 
     Reverses what ``headroom init claude`` adds:
@@ -1930,7 +1940,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     # Ownership must not be checked against a port guessed from the current URL
     # itself: only consult the selected/saved proxy port and the init manifest.
     owns_route = isinstance(current_url, str) and _headroom_owns_claude_user_route(
-        path, current_url, port
+        path, current_url, port, hookless_port_fallback=allow_port_fallback
     )
     remove_url = owns_route
     legacy_offer: bool | None = None
@@ -8537,7 +8547,8 @@ def unwrap_claude(
 
     # The explicit --port names the proxy to stop; settings cleanup always
     # derives its route from Claude's saved init URL.
-    if ctx.get_parameter_source("port") is ParameterSource.DEFAULT:
+    explicit_port = ctx.get_parameter_source("port") is not ParameterSource.DEFAULT
+    if not explicit_port:
         port = _recorded_claude_init_port() or port
     click.echo()
     click.echo("  ╔═══════════════════════════════════════════════╗")
@@ -8575,7 +8586,7 @@ def unwrap_claude(
     else:
         click.echo("  Kept Claude MCP registrations (--keep-mcp).")
 
-    if _remove_claude_managed_hooks(port=port):
+    if _remove_claude_managed_hooks(port=port, allow_port_fallback=explicit_port):
         click.echo("  Removed Headroom-managed hooks and proxy env from settings.json.")
     else:
         click.echo("  No Headroom-managed hooks found in settings.json.")
