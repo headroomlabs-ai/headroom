@@ -33,8 +33,10 @@ from .tool_calls import (
     has_ccr_tool_calls,
     is_ccr_tool_call,
     parse_ccr_tool_calls,
+    responses_not_run_outputs,
+    tool_call_id_for_provider,
 )
-from .tool_injection import CCR_TOOL_NAME
+from .tool_injection import CCR_TOOL_NAME, parse_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -209,15 +211,54 @@ class CCRResponseHandler:
         ``client_calls`` is how many client tool calls the model made in the
         same turn, for telemetry.
         """
-        ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
+        message = self.serve_retrieval_calls(
+            tool_calls, "anthropic", history=history, client_calls=client_calls
+        )
+        return list(message.get("content", [])) if message else []
+
+    def serve_retrieval_calls(
+        self,
+        tool_calls: list[dict[str, Any]],
+        provider: str,
+        *,
+        history: Any = None,
+        client_calls: int = 0,
+    ) -> dict[str, Any] | None:
+        """Run provider-native ``headroom_retrieve`` calls withheld from a stream.
+
+        Returns the provider's tool-result message (the same shape the
+        non-streaming continuation sends), or None when any call has no
+        parsable hash: a round with an unanswered call cannot be replayed.
+        ``history`` is the client's original request, handed through so the
+        streamed paths get the same store-miss fallback to the request's own
+        history as the non-streaming ones. ``client_calls`` is how many
+        client tool calls the model made in the same turn, for telemetry.
+        Blocking: run it off the event loop.
+        """
+        ccr_calls = []
+        for call in tool_calls:
+            hash_key = parse_tool_call(call, provider)
+            if hash_key is None:
+                return None
+            tool_name = None
+            if provider == "google":
+                function_call = call.get("functionCall") or {}
+                if function_call.get("id"):
+                    tool_name = str(function_call.get("name", CCR_TOOL_NAME))
+            ccr_calls.append(
+                CCRToolCall(
+                    tool_call_id=tool_call_id_for_provider(call, provider),
+                    hash_key=hash_key,
+                    tool_name=tool_name,
+                )
+            )
         if not ccr_calls:
-            return []
+            return None
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
         results = self._execute_all(ccr_calls, HistoryIndex(history))
         _note_served(ccr_calls, results, client_calls)
-        message = self._create_tool_result_message(results, "anthropic")
-        return list(message.get("content", []))
+        return self._create_tool_result_message(results, provider)
 
     def has_ccr_tool_calls(
         self,
@@ -571,6 +612,7 @@ class CCRResponseHandler:
         ],
         provider: str = "anthropic",
         *,
+        answer_client_calls: bool = False,
         history: Any = None,
     ) -> dict[str, Any]:
         """Handle CCR tool calls in a response.
@@ -588,6 +630,10 @@ class CCRResponseHandler:
             api_call_fn: Async function to make API calls.
                          Signature: (messages, tools) -> response
             provider: The provider type.
+            answer_client_calls: Responses only. ``messages`` is the whole
+                history (no ``previous_response_id``), so a turn that calls
+                retrieval next to client calls may be replayed with a "not
+                run" output for each; otherwise that turn is handed back.
             history: The client's original, uncompressed messages (or body),
                 searched for each hash the store misses.
 
@@ -623,7 +669,25 @@ class CCRResponseHandler:
             # where dropping a sibling is not safe (see drop_tool_calls), keeps
             # the turn as it is for the client to resolve.
             mixed_turn: dict[str, Any] | None = None
-            if other_calls:
+            not_run: list[dict[str, Any]] = []
+            if other_calls and provider == "openai_responses" and answer_client_calls:
+                # Keep the turn whole and answer its client calls "not run"
+                # (dropping one can orphan the reasoning item before it).
+                answers = (
+                    None
+                    if any(is_ccr_tool_call(c) for c in other_calls)
+                    else responses_not_run_outputs(current_response.get("output"))
+                )
+                if answers is None:
+                    logger.warning(
+                        "CCR: Skipping CCR handling — model called %d client tool(s) "
+                        "alongside headroom_retrieve that cannot be answered for it",
+                        len(other_calls),
+                    )
+                    break
+                not_run = answers
+                mixed_turn = current_response
+            elif other_calls:
                 trimmed = (
                     current_response
                     if any(is_ccr_tool_call(c) for c in other_calls)
@@ -686,6 +750,7 @@ class CCRResponseHandler:
                 current_messages.extend(tool_result_msg["_openai_tool_results"])
             elif "_openai_responses_tool_results" in tool_result_msg:
                 current_messages.extend(tool_result_msg["_openai_responses_tool_results"])
+                current_messages.extend(not_run)
             else:
                 current_messages.append(tool_result_msg)
 
