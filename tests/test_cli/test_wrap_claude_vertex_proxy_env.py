@@ -989,7 +989,7 @@ def test_wrap_claude_bedrock_credential_cleared_by_settings_still_gets_the_place
 def test_start_proxy_does_not_pass_headroom_uds_to_its_tcp_proxy(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """wrap launches the proxy with --port and polls TCP; an inherited HEADROOM_UDS would conflict."""
+    """wrap launches the proxy with --port and polls TCP; empty HEADROOM_UDS blocks both shell exports and settings.json rehydration."""
     fake_proc = _FakeProxyProcess()
     captured: dict[str, Any] = {}
 
@@ -1005,5 +1005,13 @@ def test_start_proxy_does_not_pass_headroom_uds_to_its_tcp_proxy(
     monkeypatch.setattr(wrap_mod.subprocess, "Popen", fake_popen)
 
     wrap_mod._start_proxy(8787, agent_type="claude")
+    assert captured["kwargs"]["env"].get("HEADROOM_UDS") == ""
 
-    assert "HEADROOM_UDS" not in captured["kwargs"]["env"]
+    monkeypatch.delenv("HEADROOM_UDS", raising=False)
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.delenv("HEADROOM_SETTINGS_PATH", raising=False)
+    from headroom import settings_store
+
+    settings_store.save({"uds": str(tmp_path / "saved.sock")})
+    wrap_mod._start_proxy(8787, agent_type="claude")
+    assert captured["kwargs"]["env"].get("HEADROOM_UDS") == ""

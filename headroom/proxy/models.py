@@ -644,6 +644,8 @@ class ProxyConfig:
         return f"uds-{digest}"
 
     def __post_init__(self, smart_routing: bool | None = None) -> None:
+        if isinstance(self.uds, str) and not self.uds.strip():
+            self.uds = None
         if self.rollout is None:
             self.rollout = resolve_rollout()
         if self.omlx_target_api_url is None:

@@ -1266,3 +1266,51 @@ def test_module_entry_point_reads_headroom_uds(sock_dir: Path) -> None:
     )
     assert refused.returncode == 2
     assert "HEADROOM_UDS cannot be combined with --port" in refused.stderr
+
+
+def test_empty_headroom_uds_normalizes_to_none_and_blocks_settings_rehydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty HEADROOM_UDS acts as unset while keeping settings.json from rehydrating a saved uds."""
+    from headroom import settings_store
+    from headroom.cli.main import main as root_cli
+    from headroom.proxy.models import ProxyConfig
+
+    cfg = ProxyConfig(uds="")
+    assert cfg.uds is None
+    assert cfg.instance_key == cfg.port
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.delenv("HEADROOM_SETTINGS_PATH", raising=False)
+    settings_store.save({"uds": str(tmp_path / "saved.sock")})
+
+    seen: list[ProxyConfig] = []
+
+    def fake_run_server(config: ProxyConfig, **_kwargs: object) -> None:
+        seen.append(config)
+
+    with (
+        patch("headroom.proxy.server.run_server", fake_run_server),
+        patch("headroom.cli.proxy.preflight_backend"),
+        patch("headroom.cli.proxy._refuse_busy_port"),
+        patch("headroom.cli.main.maybe_check_async", create=True),
+    ):
+        allowed = CliRunner().invoke(
+            root_cli,
+            ["proxy", "--port", "18799", "--no-telemetry"],
+            env={"HEADROOM_UDS": "", "HEADROOM_WORKSPACE_DIR": str(tmp_path)},
+        )
+        assert allowed.exit_code == 0, allowed.output
+        assert len(seen) == 1
+        assert seen[0].uds is None
+        assert seen[0].instance_key == 18799
+
+        monkeypatch.delenv("HEADROOM_UDS", raising=False)
+        refused = CliRunner().invoke(
+            root_cli,
+            ["proxy", "--port", "18799", "--no-telemetry"],
+            env={"HEADROOM_WORKSPACE_DIR": str(tmp_path)},
+        )
+        assert refused.exit_code == 2, refused.output
+        assert "cannot be combined with" in refused.output
+        assert "--port" in refused.output
