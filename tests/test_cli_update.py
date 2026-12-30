@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
@@ -148,9 +149,11 @@ def test_update_already_current(monkeypatch):
     assert "up to date" in res.output
 
 
-def test_update_from_nix_store_prints_guidance_and_runs_nothing(monkeypatch):
+@pytest.mark.parametrize("latest", ["0.27.0", "0.26.0", None], ids=["newer", "equal", "offline"])
+def test_update_from_nix_store_skips_pypi_and_prints_guidance(monkeypatch, latest):
     monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
-    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    lookup = Mock(return_value=latest)
+    monkeypatch.setattr(up, "fetch_latest_version", lookup)
     monkeypatch.setattr(up, "_package_location", lambda: "/nix/store/abc123-headroom-ai-env/lib")
 
     def _no_run(*a, **k):
@@ -159,8 +162,11 @@ def test_update_from_nix_store_prints_guidance_and_runs_nothing(monkeypatch):
     monkeypatch.setattr(up, "safe_update", _no_run)
     res = CliRunner().invoke(main, ["update", "--yes"])
     assert res.exit_code == 0
-    assert "Update available: 0.26.0" in res.output
+    lookup.assert_not_called()
+    assert "Checking PyPI" not in res.output
     assert "read-only" in res.output
+    assert "nix profile upgrade" in res.output
+    assert "nix flake update" in res.output
 
 
 def test_update_check_reports_command_without_running(monkeypatch):

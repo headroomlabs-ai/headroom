@@ -513,6 +513,11 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     (with guidance) for git checkouts, editable installs, Docker, Nix, and
     system Python.
     """
+    method = detect_install_method(extras)
+    if method.kind == "nix":
+        click.echo(method.guidance or "Automatic update is not available for this install.")
+        return
+
     current = installed_version()
 
     click.echo("Checking PyPI for the latest Headroom release...")
@@ -535,8 +540,6 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         click.echo(f"Update available: {current} → {latest}")
     else:
         click.echo(f"Latest Headroom release: {latest}")
-
-    method = detect_install_method(extras)
 
     if not method.can_self_update:
         click.echo(method.guidance or "Automatic update is not available for this install.")
