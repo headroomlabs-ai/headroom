@@ -1364,6 +1364,7 @@ class HeadroomMCPServer:
         port: int,
         path: str,
         debug: bool = False,
+        token: str | None = None,
     ) -> None:
         """Run the server with Streamable HTTP transport."""
         from .mcp_http import serve_streamable_http
@@ -1374,6 +1375,7 @@ class HeadroomMCPServer:
             port=port,
             path=path,
             debug=debug,
+            token=token,
         )
 
     async def cleanup(self) -> None:
