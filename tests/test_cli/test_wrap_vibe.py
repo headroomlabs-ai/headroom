@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,6 +14,8 @@ from click.testing import CliRunner
 
 from headroom.cli import wrap as wrap_mod
 from headroom.cli.main import main
+
+_VIBE_BIN = str(Path(sys.executable).parent / "vibe")
 
 
 @pytest.fixture
@@ -56,7 +59,7 @@ def test_wrap_vibe_launch(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(
@@ -87,7 +90,7 @@ def test_wrap_vibe_with_project_name(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "vibe", "--port", "7000"])
 
@@ -130,7 +133,7 @@ def test_wrap_vibe_custom_port(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--port", "9999"])
@@ -156,7 +159,7 @@ def test_wrap_vibe_no_proxy(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--no-proxy"])
@@ -179,7 +182,7 @@ def test_wrap_vibe_code_graph(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--code-graph"])
@@ -202,7 +205,7 @@ def test_wrap_vibe_learn_memory(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--learn", "--memory"])
@@ -226,7 +229,7 @@ def test_wrap_vibe_verbose(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--verbose"])
@@ -248,7 +251,7 @@ def test_wrap_vibe_providers_json_structure(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe"])
@@ -289,7 +292,7 @@ def test_wrap_vibe_refuses_oidc_auth(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         launched.append(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "vibe"])
 
@@ -315,7 +318,7 @@ def test_wrap_vibe_allows_api_key_auth_mechanism(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--port", "9000"])
@@ -341,7 +344,7 @@ def test_wrap_vibe_shell_api_key_overrides_ignored_oidc_for_one_run(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--port", "9000"])
@@ -448,7 +451,7 @@ def test_wrap_vibe_headless_uses_shell_api_key_despite_ignored_oidc(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
@@ -480,12 +483,12 @@ def test_wrap_vibe_help_and_version_bypass_oidc_guard(
         raise AssertionError(f"_launch_tool should not be called: {kwargs}")
 
     monkeypatch.setattr(wrap_mod.subprocess, "run", fake_run)
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fail_launch_tool):
             result = runner.invoke(main, ["wrap", "vibe", "--", *vibe_args])
 
     assert result.exit_code == 0, result.output
-    assert calls == [["vibe", *vibe_args]]
+    assert calls == [[_VIBE_BIN, *vibe_args]]
 
 
 def test_wrap_vibe_help_propagates_child_exit_code(
@@ -501,7 +504,7 @@ def test_wrap_vibe_help_propagates_child_exit_code(
         return subprocess.CompletedProcess(cmd, 3)
 
     monkeypatch.setattr(wrap_mod.subprocess, "run", fake_run)
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=AssertionError("proxy launched")):
             result = runner.invoke(main, ["wrap", "vibe", "--", "--help"])
 
@@ -521,7 +524,7 @@ def test_wrap_vibe_headless_oidc_without_key_still_refuses(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         launched.append(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="vibe"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_VIBE_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "vibe", "--", "--prompt", "hi"])
 

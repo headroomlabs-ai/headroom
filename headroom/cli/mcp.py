@@ -192,11 +192,13 @@ def mcp_uninstall(agents: tuple[str, ...]) -> None:
 @click.option("--adopt", is_flag=True, help="Replace only the Serena entry with Headroom's spec.")
 def mcp_reconcile(adopt: bool) -> None:
     """Inspect or explicitly reconcile a user-managed Serena MCP entry."""
+    from headroom.exceptions import ConfigurationError
     from headroom.mcp_registry import (
         CLAUDE_SERENA_CONTEXT,
         ClaudeConfigMutationError,
         ClaudeRegistrar,
         RegisterStatus,
+        ServerSpec,
         build_serena_spec,
     )
     from headroom.mcp_registry.ledger import (
@@ -208,16 +210,22 @@ def mcp_reconcile(adopt: bool) -> None:
     registrar = ClaudeRegistrar()
     if not registrar.detect():
         raise click.ClickException("claude is not detected")
-    recommended = build_serena_spec(CLAUDE_SERENA_CONTEXT)
+    recommended: ServerSpec | None = None
+    unavailable = ""
+    try:
+        recommended = build_serena_spec(CLAUDE_SERENA_CONTEXT)
+    except ConfigurationError as exc:
+        if adopt:
+            raise click.ClickException(str(exc)) from exc
+        unavailable = str(exc)
     observed = registrar.get_server("serena")
 
-    if adopt:
+    if adopt and recommended is not None:
         try:
             registrar.validate_configs_for_mutation()
             validate_ledger_for_mutation()
         except (ClaudeConfigMutationError, LedgerMutationError) as exc:
             raise click.ClickException(str(exc)) from exc
-    if adopt:
         result = registrar.register_server(recommended, force=True)
         if result.status not in (RegisterStatus.REGISTERED, RegisterStatus.ALREADY):
             raise click.ClickException(result.detail or "could not adopt Serena configuration")
@@ -229,9 +237,12 @@ def mcp_reconcile(adopt: bool) -> None:
 
     click.echo("Serena reconciliation for Claude")
     click.echo(f"  observed: {'absent' if observed is None else 'present'}")
-    click.echo(f"  recommendation: {recommended.command} {' '.join(recommended.args)}")
-    if observed is not None and observed != recommended:
-        click.echo("  action: use --adopt to replace it")
+    if recommended is None:
+        click.echo(f"  recommendation: unavailable ({unavailable})")
+    else:
+        click.echo(f"  recommendation: {recommended.command} {' '.join(recommended.args)}")
+        if observed is not None and observed != recommended:
+            click.echo("  action: use --adopt to replace it")
     # A Serena bundled by an enabled Claude Code plugin runs alongside the
     # entry above (``claude mcp list`` shows it as ``plugin:serena:serena``)
     # with none of Headroom's flags. It is a third-party plugin, so it is

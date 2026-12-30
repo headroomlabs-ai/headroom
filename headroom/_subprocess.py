@@ -1,7 +1,32 @@
 import os
 import subprocess as _sp
 import sys
+from collections.abc import Mapping
 from typing import Any
+
+
+def python_child_env(
+    environ: Mapping[str, str] | None = None, *, strict_pythonpath: bool = False
+) -> dict[str, str]:
+    """Copy *environ* (default ``os.environ``) with a sanitized ``PYTHONPATH``.
+
+    Python's ``-P`` keeps the working directory off ``sys.path`` but does not
+    stop ``PYTHONPATH`` from being honoured. By default, relative/empty
+    ``PYTHONPATH`` entries (which resolve against the cwd) are dropped while
+    absolute entries are kept so worktree and plugin ``PYTHONPATH`` setups
+    keep working. With ``strict_pythonpath=True`` (short-lived probes and
+    self-update children) ``PYTHONPATH`` is removed entirely.
+    """
+    source = os.environ if environ is None else environ
+    env = {k: v for k, v in source.items() if k != "PYTHONPATH"}
+    if strict_pythonpath:
+        return env
+    raw = source.get("PYTHONPATH")
+    if raw:
+        kept = [entry for entry in raw.split(os.pathsep) if entry and os.path.isabs(entry)]
+        if kept:
+            env["PYTHONPATH"] = os.pathsep.join(kept)
+    return env
 
 
 def _win32_pid_alive(pid: int) -> bool:
