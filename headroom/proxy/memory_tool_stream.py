@@ -44,6 +44,7 @@ from typing import Any
 from headroom.proxy.sse_byte_buffer_policy import (
     SSE_DATA_LINE_PREFIX,
     SSE_EVENT_LINE_PREFIX,
+    SSE_SCAN_OVERLAP,
     find_sse_event_terminator,
 )
 
@@ -250,6 +251,7 @@ class MemoryToolStreamFilter:
         self._tail_bytes = 0
         self._forward_message_start = forward_message_start
         self._buffer = bytearray()
+        self._scan_from = 0
         self._index_map: dict[int, int] = {}
         # Withheld tool_use blocks by upstream index, with their streamed
         # input JSON, so the calls can run even when the whole response
@@ -347,13 +349,15 @@ class MemoryToolStreamFilter:
         """
         self._buffer.extend(chunk)
         out: list[bytes] = []
-        while (match := find_sse_event_terminator(self._buffer)) is not None:
+        while (match := find_sse_event_terminator(self._buffer, self._scan_from)) is not None:
             idx, terminator_len = match
             frame = bytes(self._buffer[: idx + terminator_len])
             del self._buffer[: idx + terminator_len]
+            self._scan_from = 0
             forwarded = self._route(frame)
             if forwarded is not None:
                 out.append(forwarded)
+        self._scan_from = max(0, len(self._buffer) - SSE_SCAN_OVERLAP)
         retained = (
             len(self._buffer)
             + self._tail_bytes
@@ -362,6 +366,7 @@ class MemoryToolStreamFilter:
         )
         if retained > self._max_retained_bytes:
             self._buffer.clear()
+            self._scan_from = 0
             self._hidden.clear()
             self._hidden_bytes.clear()
             self._hidden_stopped.clear()
@@ -523,4 +528,5 @@ class MemoryToolStreamFilter:
                 len(self._buffer),
             )
             self._buffer.clear()
+            self._scan_from = 0
         return frames
