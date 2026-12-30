@@ -1192,3 +1192,23 @@ def test_stateless_uds_startup_creates_no_log_directory_or_file(
 
     assert not (workspace / "logs").exists(), "stateless UDS startup must not create logs/"
     assert not list(workspace.rglob("proxy-*.log")), "stateless UDS startup must not write a log"
+
+
+@requires_uds
+@requires_core
+def test_module_entry_point_reads_headroom_uds(sock_dir: Path) -> None:
+    """HEADROOM_UDS reaches the module entry point too, not only `headroom proxy`."""
+    import sys
+
+    env = {**os.environ, "HEADROOM_UDS": str(sock_dir / "proxy.sock")}
+    env.pop("HEADROOM_HOST", None)
+    env.pop("HEADROOM_PORT", None)
+    refused = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "headroom.proxy.server", "--port", "8798"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=_SIGTERM_STARTUP_DEADLINE_SECS,
+    )
+    assert refused.returncode == 2
+    assert "HEADROOM_UDS cannot be combined with --port" in refused.stderr
