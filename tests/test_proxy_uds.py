@@ -671,6 +671,103 @@ def test_shutdown_cleanup_coordinates_with_concurrent_startup(
     assert not target_b.exists()
 
 
+@requires_uds
+def test_lock_probe_uses_shared_lock_on_readonly_fd(
+    sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read-only probe must use LOCK_SH (not LOCK_EX) for Linux NFS compatibility."""
+    import fcntl
+
+    from headroom.proxy import uds
+
+    target = sock_dir / "nfs.sock"
+    lock_path = sock_dir / ".nfs.sock.lock"
+    lock_path.write_text("", encoding="utf-8")
+    seen_ops: list[int] = []
+    real_flock = fcntl.flock
+
+    def recording_flock(fd: int, op: int) -> None:
+        seen_ops.append(op)
+        real_flock(fd, op)
+
+    monkeypatch.setattr(uds.fcntl, "flock", recording_flock)
+    assert uds._lock_is_held(target) is False
+    assert (fcntl.LOCK_SH | fcntl.LOCK_NB) in seen_ops
+    assert (fcntl.LOCK_EX | fcntl.LOCK_NB) not in seen_ops
+    assert fcntl.LOCK_EX not in seen_ops
+
+    with uds._uds_lifecycle_lock(target, blocking=True):
+        seen_ops.clear()
+        assert uds._lock_is_held(target, timeout=0.01) is True
+        assert (fcntl.LOCK_SH | fcntl.LOCK_NB) in seen_ops
+        assert (fcntl.LOCK_EX | fcntl.LOCK_NB) not in seen_ops
+        assert fcntl.LOCK_EX not in seen_ops
+
+
+@requires_uds
+def test_lock_path_refuses_planted_fifo_without_blocking(sock_dir: Path) -> None:
+    """A FIFO planted at the sidecar lock path must fail promptly without hanging."""
+    from headroom.proxy.uds import validate_uds_path
+
+    target = sock_dir / "headroom.sock"
+    lock_path = sock_dir / ".headroom.sock.lock"
+    os.mkfifo(lock_path, 0o600)
+
+    with pytest.raises(UdsError, match="not a regular file"):
+        validate_uds_path(target)
+    with pytest.raises(UdsError, match="not a regular file"):
+        prepare_uds_path(target)
+    with pytest.raises(UdsError, match="not a regular file"):
+        bind_uds_listener(target)
+
+
+@requires_uds
+def test_clean_shutdown_leaves_no_lock_file_and_coordinates_concurrent_unlink(
+    sock_dir: Path,
+) -> None:
+    """Steady-state serving and shutdown leave no lockfile; concurrent waiters still serialize."""
+    import threading
+    import time
+
+    from headroom.proxy.uds import _uds_lifecycle_lock
+
+    target = sock_dir / "clean.sock"
+    listener = bind_uds_listener(prepare_uds_path(target))
+    try:
+        assert sorted(p.name for p in sock_dir.iterdir()) == ["clean.sock"]
+    finally:
+        listener.close()
+    assert list(sock_dir.iterdir()) == []
+
+    # Waiter contending on a lockfile that is unlinked upon release still serializes.
+    order: list[str] = []
+    entered = threading.Event()
+    waiter_done = threading.Event()
+
+    def holder() -> None:
+        with _uds_lifecycle_lock(target, blocking=True):
+            order.append("holder-enter")
+            entered.set()
+            time.sleep(0.05)
+            order.append("holder-exit")
+
+    def waiter() -> None:
+        assert entered.wait(timeout=5.0)
+        with _uds_lifecycle_lock(target, blocking=False, timeout=1.0):
+            order.append("waiter-enter")
+        waiter_done.set()
+
+    t1 = threading.Thread(target=holder)
+    t2 = threading.Thread(target=waiter)
+    t1.start()
+    t2.start()
+    assert waiter_done.wait(timeout=5.0)
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert order == ["holder-enter", "holder-exit", "waiter-enter"]
+    assert list(sock_dir.iterdir()) == []
+
+
 # --------------------------------------------------------------------------
 # Server wiring — uvicorn is mocked, so this runs on every platform.
 # --------------------------------------------------------------------------
@@ -1432,7 +1529,9 @@ def test_stateless_uds_startup_creates_no_log_directory_or_file(
     from headroom.proxy.models import ProxyConfig
 
     workspace = sock_dir / ("ws-env" if via_env else "ws-flag")
-    target = sock_dir / ("stateless-env.sock" if via_env else "stateless-flag.sock")
+    uds_dir = sock_dir / ("uds-env" if via_env else "uds-flag")
+    uds_dir.mkdir()
+    target = uds_dir / "stateless.sock"
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(workspace))
     if via_env:
         monkeypatch.setenv("HEADROOM_STATELESS", "1")
@@ -1449,6 +1548,7 @@ def test_stateless_uds_startup_creates_no_log_directory_or_file(
 
     assert not (workspace / "logs").exists(), "stateless UDS startup must not create logs/"
     assert not list(workspace.rglob("proxy-*.log")), "stateless UDS startup must not write a log"
+    assert list(uds_dir.iterdir()) == [], "stateless UDS shutdown must leave no lock or socket"
 
 
 @requires_uds
