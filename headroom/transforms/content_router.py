@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from headroom.ccr_files import FileRetrieval
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
 
 from ..cache.compression_store import (
     admit_deferred,
@@ -80,10 +80,10 @@ from ..config import (
 )
 from ..log_safety import content_logging_enabled
 from ..offline import OfflineEgressBlocked
-from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
+from ..utils import extract_user_query, typed_text_parts
 from . import mixed_content as _mixed_content
 from .base import Transform
 from .compression_policy import cache_write_multiplier_for_ttl
@@ -154,11 +154,25 @@ _PROVIDER_KIND_FALLBACK = "provider"
 # SmartCrusher's row-drop summary and read_lifecycle/read_maturation; the
 # `<<ccr:` form is emitted by the Rust opaque-blob and row-drop paths
 # (`<<ccr:HASH,KIND,SIZE>>`, `<<ccr:HASH N_rows_offloaded>>`, `<<ccr:HASH>>`).
-_ALREADY_COMPRESSED_MARKERS = (
-    "Retrieve more: hash=",
-    "Retrieve original: hash=",
-    "Read full output: ",
-    "<<ccr:",
+# File hints are `Read full output: /<abs path>` (FileRetrieval) or
+# `Read full output: GET https?://<gateway>/v1/ccr/<handle> ...`
+# (GatewayRetrieval). Match the payload shape, not just the literal phrase, so
+# arbitrary text mentioning `Read full output: x` is still compressed. Hashes
+# accept short legacy keys (min 3 hex; production hashes are 12-24) and must end
+# at a token boundary, so the hex prefix of `hash=badvalue` is not a hash.
+CCR_MARKER_HASH = r"[0-9a-fA-F]{3,64}(?![\w-])"
+_CCR_HASH_MARKER = (
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
+)
+# Decides whether lossy output is recoverable. It must accept no more than
+# _ALREADY_COMPRESSED_MARKER_RE pins, or text that merely quotes a marker phrase
+# could be compressed and then pass as recoverable.
+_CCR_HASH_MARKER_RE = re.compile(_CCR_HASH_MARKER)
+_ALREADY_COMPRESSED_MARKER_RE = re.compile(
+    rf"(?:{_CCR_HASH_MARKER}"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    r")"
 )
 
 _CCR_MARKER_HASH_RE = re.compile(
@@ -179,7 +193,7 @@ def _is_already_compressed(text: str) -> bool:
     ``<<ccr:`` was missing from this check, which is how opaque-blob markers
     (the base64/binary form) leaked back into the compressor.
     """
-    return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
+    return _ALREADY_COMPRESSED_MARKER_RE.search(text) is not None
 
 
 # The hash inside a retrieval marker, in every shape listed above. The lower
@@ -2848,7 +2862,7 @@ class CompressionCache:
         whether it carries a CCR marker."""
         self._drop_locked(key)
         now = time.monotonic()
-        has_marker = CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        has_marker = _CCR_HASH_MARKER_RE.search(compressed) is not None
         self._results[key] = (compressed, ratio, strategy, now, now, has_marker)
         self._bytes += sys.getsizeof(compressed) + _CACHE_ENTRY_OVERHEAD
         # Least recently used first; the entry just added always stays.
@@ -4141,7 +4155,7 @@ class ContentRouter(Transform):
         """
         value = getattr(strategy, "value", strategy)
         lossy_values = {getattr(s, "value", s) for s in self.LOSSY_UNMARKED_STRATEGIES}
-        if value in lossy_values and not CCR_RETRIEVAL_MARKER_RE.search(compressed or ""):
+        if value in lossy_values and not _CCR_HASH_MARKER_RE.search(compressed or ""):
             return False
         return True
 
@@ -5070,19 +5084,24 @@ class ContentRouter(Transform):
         # answer and there is no CCR marker to retrieve the original from. The
         # built-in folds are self-verifying; a provider is trusted unless the
         # operator registered a verifier, in which case it must pass.
-        if self.config.lossless:
-            verifier = get_lossless_verifier()
-            if verifier is not None:
-                try:
-                    ok = verifier(content, cand)
-                except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
-                    logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
-                    return best, best_label
-                if not ok:
-                    logger.debug("lossless verifier rejected the provider candidate")
-                    return best, best_label
+        if not self._lossless_candidate_verified(content, cand):
+            return best, best_label
 
         return cand, f"lossless_{kind}"
+
+    def _lossless_candidate_verified(self, content: str, cand: str) -> bool:
+        """False when lossless mode's registered verifier rejects a provider fold or raises."""
+        verifier = get_lossless_verifier() if self.config.lossless else None
+        if verifier is None:
+            return True
+        try:
+            ok = bool(verifier(content, cand))
+        except Exception:  # noqa: BLE001 - a raising verifier means "unverified"
+            logger.debug("lossless verifier raised; rejecting candidate", exc_info=True)
+            return False
+        if not ok:
+            logger.debug("lossless verifier rejected the provider candidate")
+        return ok
 
     @staticmethod
     def _validate_provider_output(supplied: Any) -> tuple[str, str] | None:
@@ -5707,7 +5726,7 @@ class ContentRouter(Transform):
                     split,
                     split_tokens,
                     [kind, "relevance_split"],
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
+                    bool(_CCR_HASH_MARKER_RE.search(split)),
                 )
 
         # No relevance split adopted → return the STAGE 0 lossless fold as the
@@ -5785,7 +5804,7 @@ class ContentRouter(Transform):
                     _REVERSIBILITY_GATED.get()
                     and self.config.ccr_inject_marker
                     and strategy in self.LOSSY_UNMARKED_STRATEGIES
-                    and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
+                    and not _CCR_HASH_MARKER_RE.search(lossy[0])
                 )
                 if (
                     not unrecoverable
@@ -5823,7 +5842,7 @@ class ContentRouter(Transform):
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
-                        bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
+                        bool(_CCR_HASH_MARKER_RE.search(_komp)),
                     )
             return fold_result
 
@@ -5842,7 +5861,7 @@ class ContentRouter(Transform):
         # through to the EXISTING built-in dispatch UNCHANGED.
         external = self._try_external_compressor(content, strategy, context, question)
         if external is not None:
-            return (*external, bool(CCR_RETRIEVAL_MARKER_RE.search(external[0])))
+            return (*external, bool(_CCR_HASH_MARKER_RE.search(external[0])))
 
         try:
             if strategy == CompressionStrategy.CODE_AWARE:
@@ -6265,7 +6284,7 @@ class ContentRouter(Transform):
             reversible = (
                 compressed == content
                 or strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]
-                or bool(CCR_RETRIEVAL_MARKER_RE.search(compressed))
+                or bool(_CCR_HASH_MARKER_RE.search(compressed))
             )
             return compressed, compressed_tokens, strategy_chain, reversible
 
@@ -6300,7 +6319,7 @@ class ContentRouter(Transform):
                     elided,
                     elided_tokens,
                     strategy_chain,
-                    bool(CCR_RETRIEVAL_MARKER_RE.search(elided)),
+                    bool(_CCR_HASH_MARKER_RE.search(elided)),
                 )
         strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
         if _router_debug_enabled():
@@ -7749,6 +7768,7 @@ class ContentRouter(Transform):
         protect_analysis = kwargs.get(
             "protect_analysis_context", self.config.protect_analysis_context
         )
+        turn_breaks: frozenset[int] = kwargs.get("turn_breaks") or frozenset()
         min_tokens = int(kwargs.get("min_tokens_to_compress", 50) or 50)
         # Cache-safety knobs for content-block (Anthropic-format) handling:
         compress_assistant_text_blocks = kwargs.get(
@@ -8018,11 +8038,6 @@ class ContentRouter(Transform):
         collect_diagnostics = bool(kwargs.get("collect_diagnostics", False))
         _diag: dict[int, str] = {}  # slot_index → action string
 
-        # Check for analysis intent in the most recent user message
-        analysis_intent = False
-        if self.config.protect_analysis_context:
-            analysis_intent = self._detect_analysis_intent(messages)
-
         frozen_message_count = kwargs.get("frozen_message_count", 0)
         mutable_turn_start = max(frozen_message_count, last_assistant_index + 1)
 
@@ -8221,6 +8236,11 @@ class ContentRouter(Transform):
                     compress_assistant_text_blocks=compress_assistant_text_blocks,
                     prefix_replay_guaranteed=prefix_replay_guaranteed,
                     protect_prompt_text=prompt_turn,
+                    protect_user_code=(
+                        protect_analysis
+                        and role == "user"
+                        and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+                    ),
                     in_mutable_window=(i >= mutable_turn_start),
                     compression_store=kwargs.get("compression_store"),
                 )
@@ -8495,9 +8515,7 @@ class ContentRouter(Transform):
             # checks but use the lightweight regex detector instead of the
             # full router chain.
             force_kompress = bool(getattr(self, "_runtime_force_kompress", False))
-            detection = (
-                _regex_detect_content_type(content) if force_kompress else _detect_content(content)
-            )
+            detection = self._detect_for_protection(content)
             is_code = detection.content_type == ContentType.SOURCE_CODE
 
             # Protection 2: Don't compress recent CODE
@@ -8511,9 +8529,24 @@ class ContentRouter(Transform):
                 continue
 
             # Protection 3: Don't compress CODE when analysis intent detected
-            if protect_analysis and analysis_intent and is_code:
-                result_slots[i] = message
-                transforms_applied.append("router:protected:analysis_context")
+            # The intent is the one in force when message i was first sent, never a
+            # later turn's: a follow-up would flip the verdict and rewrite cached history.
+            if (
+                protect_analysis
+                and is_code
+                and self._analysis_intent_when_first_sent(messages, i, turn_breaks)
+            ):
+                # A user turn may still take the information-preserving folds
+                # (pasted grep output reads as code). Tool output stays verbatim:
+                # it may be a file read the model will edit from.
+                compacted = self._lossless_compact_excluded(content) if role == "user" else None
+                if compacted is not None:
+                    folded, kind = compacted
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:analysis_context:lossless_{kind}")
+                else:
+                    result_slots[i] = message
+                    transforms_applied.append("router:protected:analysis_context")
                 route_counts["analysis_ctx"] += 1
                 if collect_diagnostics:
                     _diag[i] = "protected:analysis_context"
@@ -8902,7 +8935,7 @@ class ContentRouter(Transform):
                             getattr(result, "unrecoverable_sections", False)
                             or (
                                 result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                                and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                                and not _CCR_HASH_MARKER_RE.search(result.compressed)
                             )
                         )
                     ):
@@ -9188,7 +9221,10 @@ class ContentRouter(Transform):
             try:
                 # A registered provider is authoritative for excluded-tool
                 # compaction; fall back to the built-in folds only if it raises.
-                return self._validate_provider_output(provider(content))
+                supplied = self._validate_provider_output(provider(content))
+                if supplied and not self._lossless_candidate_verified(content, supplied[0]):
+                    return None
+                return supplied
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "lossless provider failed; using built-in compaction",
@@ -9635,6 +9671,15 @@ class ContentRouter(Transform):
         out = self._lite_rules.apply(text)
         return out if out != text else None
 
+    def _detect_for_protection(self, content: str) -> DetectionResult:
+        """Content type for the protections; regex-only when Kompress is forced."""
+        if getattr(self, "_runtime_force_kompress", False):
+            return _regex_detect_content_type(content)
+        return _detect_content(content)
+
+    def _reads_as_source(self, text: str) -> bool:
+        return self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -9656,6 +9701,7 @@ class ContentRouter(Transform):
         compress_assistant_text_blocks: bool = False,
         prefix_replay_guaranteed: bool = False,
         protect_prompt_text: bool = False,
+        protect_user_code: bool = False,
         in_mutable_window: bool | None = None,
         compression_store: Any = None,
     ) -> dict[str, Any]:
@@ -9724,6 +9770,8 @@ class ContentRouter(Transform):
                 caller's prompt (the opening task or the newest user turn) and stay
                 verbatim even when ``skip_user`` is False; tool_result blocks in the
                 same message are still compressible.
+            protect_user_code: If True (the user asked for analysis), text blocks
+                in this user message that read as code stay verbatim.
 
         Returns:
             Transformed message with compressed content blocks.
@@ -10220,6 +10268,13 @@ class ContentRouter(Transform):
                             route_counts["already_compressed"] += 1
                         continue
 
+                    if protect_user_code and role == "user" and self._reads_as_source(text_content):
+                        new_blocks.append(block)
+                        transforms_applied.append("router:protected:analysis_context")
+                        if route_counts is not None:
+                            route_counts["analysis_ctx"] = route_counts.get("analysis_ctx", 0) + 1
+                        continue
+
                     # Two-tier compression cache → shared helper. A role:"tool" /
                     # "function" message in block-list form is tool output, the
                     # same ground truth as its string form, so it gets the same
@@ -10480,7 +10535,7 @@ class ContentRouter(Transform):
                     getattr(result, "unrecoverable_sections", False)
                     or (
                         result.strategy_used in self.LOSSY_UNMARKED_STRATEGIES
-                        and not CCR_RETRIEVAL_MARKER_RE.search(result.compressed)
+                        and not _CCR_HASH_MARKER_RE.search(result.compressed)
                     )
                 )
             ):
@@ -10533,10 +10588,51 @@ class ContentRouter(Transform):
             self._record_frozen_verdict(content_key, False)
         return None, False
 
+    def _analysis_intent_when_first_sent(
+        self,
+        messages: list[dict[str, Any]],
+        i: int,
+        turn_breaks: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Whether the request that first carried ``messages[i]`` asks for analysis.
+
+        That request ends at the next model reply, so later turns cannot change
+        the verdict. Any user message of the turn can ask, before or after
+        ``messages[i]``. A reply is first sent with the turn after it, so only
+        that turn counts when a user message directly follows. Tool results, and
+        replies that called tools, still serve the user turn before them.
+
+        ``turn_breaks`` are indexes where a turn also ends before that message:
+        a model reply the caller's view left out.
+        """
+        in_scope = []
+        for j in range(i + 1, len(messages)):
+            if j in turn_breaks or messages[j].get("role") == "assistant":
+                break
+            if messages[j].get("role") == "user":
+                in_scope.append(messages[j])
+        answered_by_user = (
+            messages[i].get("role") == "assistant"
+            and bool(in_scope)
+            and messages[i + 1].get("role") == "user"
+        )
+        if not answered_by_user:
+            # Walk back through the nearest turn that holds a user message.
+            found_user = False
+            for j in range(i, -1, -1):
+                role = messages[j].get("role")
+                if role == "user":
+                    in_scope.append(messages[j])
+                    found_user = True
+                if found_user and (j in turn_breaks or role == "assistant"):
+                    break
+        return any(self._detect_analysis_intent([message]) for message in in_scope)
+
     def _detect_analysis_intent(self, messages: list[dict[str, Any]]) -> bool:
         """Detect if user wants to analyze/review code.
 
-        Looks at the most recent user message for analysis keywords.
+        Looks at the text the user typed in the most recent user message, as a
+        string or as text parts. Tool results and harness reminders do not count.
 
         Args:
             messages: Conversation messages.
@@ -10571,18 +10667,20 @@ class ContentRouter(Transform):
             "clean up",
         }
 
-        # Find most recent user message
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    content_lower = content.lower()
-                    for keyword in analysis_keywords:
-                        if keyword in content_lower:
-                            return True
-                break
+        def asks(text: str) -> bool:
+            text = text.lower()
+            return any(keyword in text for keyword in analysis_keywords)
 
-        return False
+        if not asks(extract_user_query(messages, latest_user_turn_only=True)):
+            return False
+        # The word may only be an identifier in a pasted source part (`error_code`),
+        # so the rest of what the user typed decides, when there is any.
+        message = next(m for m in reversed(messages) if m.get("role") == "user")
+        content = message.get("content")
+        if not isinstance(content, list):
+            return True
+        prose = [text for text in typed_text_parts(content) if not self._reads_as_source(text)]
+        return any(asks(text) for text in prose) if prose else True
 
     def should_apply(
         self,
