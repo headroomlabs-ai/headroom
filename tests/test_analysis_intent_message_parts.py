@@ -146,3 +146,23 @@ def test_one_part_gets_the_same_verdict_as_the_same_string(text):
     router = ContentRouter(ContentRouterConfig())
     as_string = router._detect_analysis_intent([_user(text)])
     assert router._detect_analysis_intent([_user([_text(text)])]) is as_string
+
+
+@pytest.mark.parametrize("note", [[], [_text("Tool loaded.")]], ids=["without_note", "with_note"])
+def test_tool_search_note_does_not_hide_a_review_request(note):
+    """Claude Code sends the note beside its ToolSearch result; the user did not type it."""
+    loaded = {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": [{"type": "tool_reference", "tool_name": "Read"}],
+    }
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}],
+        },
+        _user([loaded, *note, _text(CODE + ASK)]),
+    ]
+    result = _apply(messages)
+    assert result.messages == messages
+    assert PROTECTED in result.transforms_applied

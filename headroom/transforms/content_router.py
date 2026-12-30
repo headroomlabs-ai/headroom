@@ -84,7 +84,7 @@ from ..parser import CCR_RETRIEVAL_MARKER_RE
 from ..tokenizer import Tokenizer
 from ..tokenizers.base import count_content_blocks
 from ..tokenizers.estimator import EstimatingTokenCounter
-from ..utils import extract_user_query
+from ..utils import extract_user_query, typed_text_parts
 from . import mixed_content as _mixed_content
 from .base import Transform
 from .compression_policy import cache_write_multiplier_for_ttl
@@ -10603,8 +10603,7 @@ class ContentRouter(Transform):
         content = message.get("content")
         if not isinstance(content, list):
             return True
-        typed_parts = [extract_user_query([{**message, "content": [part]}]) for part in content]
-        prose = [text for text in typed_parts if text and not self._reads_as_source(text)]
+        prose = [text for text in typed_text_parts(content) if not self._reads_as_source(text)]
         return any(asks(text) for text in prose) if prose else True
 
     def should_apply(
