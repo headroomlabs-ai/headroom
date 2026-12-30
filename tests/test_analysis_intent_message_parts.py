@@ -10,6 +10,7 @@ from headroom.transforms.code_compressor import _check_tree_sitter_available
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
 CODE = "def step(x):\n    return x * 2\n" * 100
+ERROR_CODE = CODE.replace("step", "error_code")
 ASK = "Review this code"
 IMAGE_URL = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
 ANTHROPIC_IMAGE = {
@@ -116,6 +117,30 @@ def test_neutral_parts_still_let_pasted_code_compress():
         + "\n    return value_11"
         for i in range(20)
     )
-    for ask, shrinks in (("Hello", True), (ASK, False)):
+    code = code.replace("value_0", "error_code")
+    for ask, shrinks in (("Save this as steps.py", True), (ASK, False)):
         result = _apply([_user([_text(code), _text(ask)])])
         assert (len(result.messages[0]["content"][0]["text"]) < len(code)) is shrinks
+
+
+@pytest.mark.parametrize(
+    ("parts", "protected"),
+    [
+        ([ERROR_CODE, "Save this as steps.py"], False),
+        ([ERROR_CODE, ASK], True),
+        ([ASK, ERROR_CODE], True),
+        # The request is typed into the pasted part; the reminder is not user text.
+        ([CODE + ASK, "<system-reminder>Be brief.</system-reminder>"], True),
+    ],
+    ids=["save", "review_last", "review_first", "review_inside_the_paste"],
+)
+def test_words_inside_a_source_part_are_not_a_review_request(parts, protected):
+    result = _apply([_user([_text(part) for part in parts])])
+    assert (PROTECTED in result.transforms_applied) is protected
+
+
+@pytest.mark.parametrize("text", [ERROR_CODE, CODE + ASK, ASK, "Thanks!"])
+def test_one_part_gets_the_same_verdict_as_the_same_string(text):
+    router = ContentRouter(ContentRouterConfig())
+    as_string = router._detect_analysis_intent([_user(text)])
+    assert router._detect_analysis_intent([_user([_text(text)])]) is as_string

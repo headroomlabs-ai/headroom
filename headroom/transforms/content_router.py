@@ -9641,6 +9641,14 @@ class ContentRouter(Transform):
             return _regex_detect_content_type(content)
         return _detect_content(content)
 
+    def _is_source_part(self, block: Any) -> bool:
+        """True for a text part that reads as source code."""
+        text = block.get("text") if isinstance(block, dict) else None
+        return (
+            isinstance(text, str)
+            and self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
+        )
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -10229,12 +10237,7 @@ class ContentRouter(Transform):
                             route_counts["already_compressed"] += 1
                         continue
 
-                    if (
-                        protect_user_code
-                        and role == "user"
-                        and self._detect_for_protection(text_content).content_type
-                        == ContentType.SOURCE_CODE
-                    ):
+                    if protect_user_code and role == "user" and self._is_source_part(block):
                         new_blocks.append(block)
                         transforms_applied.append("router:protected:analysis_context")
                         if route_counts is not None:
@@ -10593,8 +10596,21 @@ class ContentRouter(Transform):
             "clean up",
         }
 
-        typed = extract_user_query(messages, latest_user_turn_only=True).lower()
-        return any(keyword in typed for keyword in analysis_keywords)
+        def asks(text: str) -> bool:
+            text = text.lower()
+            return any(keyword in text for keyword in analysis_keywords)
+
+        if not asks(extract_user_query(messages, latest_user_turn_only=True)):
+            return False
+        # The word may only be an identifier in a pasted source part (`error_code`),
+        # so the rest of what the user typed decides, when there is any.
+        message = next(m for m in reversed(messages) if m.get("role") == "user")
+        content = message.get("content")
+        if not isinstance(content, list):
+            return True
+        prose = [block for block in content if not self._is_source_part(block)]
+        rest = extract_user_query([{**message, "content": prose}])
+        return asks(rest) if rest else True
 
     def should_apply(
         self,
