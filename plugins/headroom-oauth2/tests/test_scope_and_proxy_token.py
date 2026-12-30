@@ -173,7 +173,7 @@ def test_remote_client_with_proxy_token_bearer_is_not_refused_when_oauth2_is_ena
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
     monkeypatch.setenv("HEADROOM_OAUTH2_TIMEOUT", "1")
-    monkeypatch.setattr(extensions, "discover", lambda: iter([("oauth2", install)]))
+    monkeypatch.setattr(extensions, "discover", lambda enabled=None: iter([("oauth2", install)]))
 
     config = server.ProxyConfig(
         optimize=False,
@@ -250,7 +250,9 @@ def test_bearer_proxy_token_survives_replacement_when_gate_runs_inside(monkeypat
                 seen["proxy_header"] = request.headers.get("x-headroom-proxy-token")
                 return {"ok": True}
 
-        monkeypatch.setattr(extensions, "discover", lambda: iter([("oauth2", spy_install)]))
+        monkeypatch.setattr(
+            extensions, "discover", lambda enabled=None: iter([("oauth2", spy_install)])
+        )
         config = server.ProxyConfig(
             optimize=False,
             cache_enabled=False,
