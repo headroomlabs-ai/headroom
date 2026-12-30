@@ -205,6 +205,20 @@ class RequestOutcome:
     #     path, where the outcome carries a per-turn delta.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
+    # conversation_baseline_tokens_saved: the total the conversation's baseline
+    #     is left at, when it is not ``conversation_tokens_saved`` (a response
+    #     that ends after a newer transcript's: it books against its own total
+    #     and leaves the newer baseline). ``None``: the running total.
+    conversation_baseline_tokens_saved: int | None = None
+    # conversation_floor_tokens_saved: the credit the request was sent against,
+    #     which it is compared with if a newer, shorter request of the
+    #     conversation lowered the baseline while it was in flight.
+    conversation_floor_tokens_saved: int = 0
+    # conversation_parts: a record with no conversation of its own that books
+    #     several conversations' deferred removals (an unchanged incremental
+    #     frame): (key, cap, baseline, floor, saved) of each, priced against
+    #     that conversation's own credit. The rest of ``tokens_saved`` is new.
+    conversation_parts: tuple[tuple[str, int, int, int, int], ...] = ()
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
@@ -350,6 +364,7 @@ class RequestOutcome:
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
     ) -> RequestOutcome:
@@ -427,6 +442,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
+            conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             status_code=status_code,
@@ -634,10 +650,22 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
     # that do not distinguish. See ``conversation_savings``.
     novel_tokens_saved = get_conversation_savings().novel(
-        outcome.conversation_key, outcome.conversation_tokens_saved
+        outcome.conversation_key,
+        outcome.conversation_tokens_saved,
+        outcome.conversation_baseline_tokens_saved,
+        floor=outcome.conversation_floor_tokens_saved,
     )
+    parts_replayed = 0
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved
+        if outcome.conversation_parts:
+            novel_tokens_saved -= min(
+                novel_tokens_saved, sum(p[4] for p in outcome.conversation_parts)
+            )
+            for key, cap, baseline, floor, saved in outcome.conversation_parts:
+                novel = get_conversation_savings().novel(key, cap, baseline, floor=floor) or 0
+                novel_tokens_saved += novel
+                parts_replayed += max(0, min(saved, cap) - novel)
     # The part of this request's removal that an earlier turn already made.
     # The request really is that much smaller, so it stays in the token
     # totals; but it would have sat in the cached prefix, so it is PRICED
@@ -650,6 +678,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if outcome.conversation_key and outcome.conversation_tokens_saved is not None:
         standing = min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))
         replayed_tokens_saved = max(0, standing - novel_tokens_saved)
+    replayed_tokens_saved += parts_replayed
     booked_tokens_saved = novel_tokens_saved + replayed_tokens_saved
 
     # Outcome stage: hand the meter's reading to any pipeline extension that

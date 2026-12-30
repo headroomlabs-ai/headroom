@@ -319,6 +319,19 @@ class TestMain:
         assert main([]) == 0
         assert json.loads(out.read_text())["openai/gpt-5.5"]["ttl_seconds"] == 600
 
+    def test_invalid_utf8_drops_only_the_damaged_observation(self, paths):
+        obs, out = paths
+        lines = [json.dumps(row).encode() for row in _corpus([120, 300, 480], [600, 900, 1200])]
+        # Accepting this row with a replacement character would move the upper bound to 900.
+        damaged = json.dumps({**_row(idle=750, hit=True), "note": "bad"}).encode()
+        lines.insert(3, damaged.replace(b"bad", b"\xff"))
+        obs.write_bytes(b"\n".join(lines) + b"\n")
+
+        assert main([]) == 0
+        estimate = json.loads(out.read_text())["openai/gpt-5.5"]
+        assert estimate["hits"] == 3
+        assert estimate["ttl_seconds"] == 600
+
     def test_sub_one_sample_floors_are_rejected(self, paths):
         with pytest.raises(SystemExit):
             main(["--min-hits", "0"])
