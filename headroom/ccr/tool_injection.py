@@ -13,13 +13,53 @@ The LLM can then call the tool or follow instructions to retrieve more data.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from .history_index import HistoryIndex
+
+logger = logging.getLogger(__name__)
+
 # Tool name constant - used for matching tool calls
 CCR_TOOL_NAME = "headroom_retrieve"
+
+# A request body can carry thousands of marker-shaped strings in untrusted
+# tool output. Real conversations hold at most a few dozen distinct markers.
+# ``MAX_MARKER_CANDIDATES`` bounds the owned markers kept per request;
+# ``MAX_MARKER_SCAN_CANDIDATES`` bounds the raw shape candidates scanned and
+# looked up, and is deliberately larger so fake markers cannot fill the owned
+# cap and hide a genuine marker behind them.
+MAX_MARKER_CANDIDATES = 512
+MAX_MARKER_SCAN_CANDIDATES = 4096
+
+# Cache marker scans by (text digest, pattern set) so repeated probes in a turn
+# and replayed history on later turns do not rescan the same large text. Small
+# texts are cheaper to scan than to digest.
+_MARKER_SCAN_CACHE_MIN_CHARS = 4096
+_MARKER_SCAN_CACHE_MAX_ENTRIES = 32
+_marker_scan_cache: OrderedDict[tuple[bytes, tuple[tuple[str, int], ...]], tuple[str, ...]] = (
+    OrderedDict()
+)
+_marker_scan_cache_lock = threading.Lock()
+
+# One description for every provider shape. It says what a marker means (content
+# removed, not shown), when to call (before answering, instead of guessing) and
+# that the call is cheap and is not a re-run or a file read: models told "run it
+# once, read no file" otherwise treat retrieval as forbidden. Fixed text, so the
+# tools array stays byte-stable across turns and processes.
+CCR_TOOL_DESCRIPTION = (
+    "Get back the exact original of content Headroom shortened. A marker such as "
+    "[N lines compressed to M. Retrieve more: hash=...] or <<ccr:HASH ...>> means content "
+    "was removed and is not shown. If your answer could depend on it, call this with that "
+    "hash before answering; do not guess. It returns output that was already produced "
+    "(it does not re-run a command or read a file) and is cheap."
+)
 
 
 @runtime_checkable
@@ -55,11 +95,7 @@ def create_ccr_tool_definition(
         "type": "function",
         "function": {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -80,11 +116,7 @@ def create_ccr_tool_definition(
         # Anthropic uses a slightly different format
         return {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -107,11 +139,7 @@ def create_ccr_tool_definition(
         return {
             "type": "function",
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -130,10 +158,7 @@ def create_ccr_tool_definition(
         # Google/Gemini format
         return {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -300,6 +325,11 @@ class CCRToolInjector:
     def scan_for_markers(self, messages: list[dict[str, Any]]) -> list[str]:
         """Scan messages for compression markers and extract hashes.
 
+        Shape-only candidates are capped at :data:`MAX_MARKER_SCAN_CANDIDATES`
+        per call; :meth:`verify_ownership` then keeps up to
+        :data:`MAX_MARKER_CANDIDATES` verified hashes, so a flood of fake
+        markers does not hide genuine ones behind the owned cap.
+
         Args:
             messages: List of messages to scan.
 
@@ -307,13 +337,16 @@ class CCRToolInjector:
             List of detected hash keys.
         """
         self._detected_hashes = []
+        seen: set[str] = set()
 
         for message in messages:
+            if len(self._detected_hashes) >= MAX_MARKER_SCAN_CANDIDATES:
+                break
             content = message.get("content", "")
 
             # Handle string content
             if isinstance(content, str):
-                self._scan_text(content)
+                self._scan_text(content, seen)
 
             # Handle list content (Anthropic format with content blocks)
             elif isinstance(content, list):
@@ -321,16 +354,16 @@ class CCRToolInjector:
                     if isinstance(block, dict):
                         # Text blocks
                         if block.get("type") == "text":
-                            self._scan_text(block.get("text", ""))
+                            self._scan_text(block.get("text", ""), seen)
                         # Tool result blocks
                         elif block.get("type") == "tool_result":
                             tool_content = block.get("content", "")
                             if isinstance(tool_content, str):
-                                self._scan_text(tool_content)
+                                self._scan_text(tool_content, seen)
                             elif isinstance(tool_content, list):
                                 for item in tool_content:
                                     if isinstance(item, dict) and item.get("type") == "text":
-                                        self._scan_text(item.get("text", ""))
+                                        self._scan_text(item.get("text", ""), seen)
 
             # Handle Google/Gemini format with parts
             parts = message.get("parts", [])
@@ -339,21 +372,21 @@ class CCRToolInjector:
                     if isinstance(part, dict):
                         # Text parts
                         if "text" in part:
-                            self._scan_text(part.get("text", ""))
+                            self._scan_text(part.get("text", ""), seen)
                         # Function response parts (tool results)
                         elif "functionResponse" in part:
                             response = part.get("functionResponse", {}).get("response", {})
                             if isinstance(response, str):
-                                self._scan_text(response)
+                                self._scan_text(response, seen)
                             elif isinstance(response, dict):
                                 # Scan string values in response
                                 for value in response.values():
                                     if isinstance(value, str):
-                                        self._scan_text(value)
+                                        self._scan_text(value, seen)
 
         return self._detected_hashes
 
-    def _scan_text(self, text: str) -> None:
+    def _scan_text(self, text: str, seen: set[str] | None = None) -> None:
         """Scan text for compression markers from any compressor.
 
         Shape-only: this matches the bracket format any compressor (or,
@@ -364,9 +397,16 @@ class CCRToolInjector:
         stays a pure, store-independent text scan (that's what the
         existing marker-format test suite exercises).
         """
+        if seen is None:
+            seen = set(self._detected_hashes)
+        if len(self._detected_hashes) >= MAX_MARKER_SCAN_CANDIDATES:
+            return
         for hash_key in self.marker_hashes(text):
-            if hash_key not in self._detected_hashes:
+            if hash_key not in seen:
+                seen.add(hash_key)
                 self._detected_hashes.append(hash_key)
+                if len(self._detected_hashes) >= MAX_MARKER_SCAN_CANDIDATES:
+                    break
 
     def marker_hashes(self, text: str) -> list[str]:
         """Hashes of the compression markers in ``text``, in order, without state.
@@ -374,17 +414,57 @@ class CCRToolInjector:
         The one definition of a marker: :meth:`scan_for_markers` uses it, and
         so does CCR occurrence tracking, so a bare ``hash=<id>`` mention in
         ordinary text is never taken for a marker by one and not the other.
+        Returns at most :data:`MAX_MARKER_SCAN_CANDIDATES` shape candidates;
+        :meth:`verify_ownership` applies the owned-marker cap of
+        :data:`MAX_MARKER_CANDIDATES`.
         """
-        found: list[str] = []
-        for pattern in self._marker_patterns:
-            for match in pattern.findall(text):
-                # The last capture group is always the hash.
-                hash_key = match[-1] if isinstance(match, tuple) else match
-                if hash_key and hash_key not in found:
-                    found.append(hash_key)
+        if not text:
+            return []
+        use_cache = len(text) >= _MARKER_SCAN_CACHE_MIN_CHARS
+        if use_cache:
+            key = self._marker_scan_cache_key(text)
+            with _marker_scan_cache_lock:
+                cached = _marker_scan_cache.get(key)
+                if cached is not None:
+                    _marker_scan_cache.move_to_end(key)
+                    return list(cached)
+        found = self._scan_marker_hashes(text)
+        if use_cache:
+            with _marker_scan_cache_lock:
+                _marker_scan_cache[key] = tuple(found)
+                _marker_scan_cache.move_to_end(key)
+                while len(_marker_scan_cache) > _MARKER_SCAN_CACHE_MAX_ENTRIES:
+                    _marker_scan_cache.popitem(last=False)
         return found
 
-    def verify_ownership(self, store: _HashOwnershipStore | None = None) -> list[str]:
+    def _marker_scan_cache_key(self, text: str) -> tuple[bytes, tuple[tuple[str, int], ...]]:
+        digest = hashlib.sha256()
+        chunk = 1 << 20
+        for start in range(0, len(text), chunk):
+            digest.update(text[start : start + chunk].encode("utf-8", "surrogatepass"))
+        return digest.digest(), tuple(
+            (pattern.pattern, pattern.flags) for pattern in self._marker_patterns
+        )
+
+    def _scan_marker_hashes(self, text: str) -> list[str]:
+        found: list[str] = []
+        seen: set[str] = set()
+        for pattern in self._marker_patterns:
+            for match in pattern.finditer(text):
+                # The last capture group is always the hash.
+                groups = match.groups()
+                hash_key = groups[-1] if groups else match.group(0)
+                if not hash_key or hash_key in seen:
+                    continue
+                seen.add(hash_key)
+                found.append(hash_key)
+                if len(found) >= MAX_MARKER_SCAN_CANDIDATES:
+                    return found
+        return found
+
+    def verify_ownership(
+        self, store: _HashOwnershipStore | None = None, *, history: HistoryIndex | None = None
+    ) -> list[str]:
         """Drop any detected hash the compression store doesn't recognize.
 
         The bracket-marker shape (``[... hash=...]``) is not unique to
@@ -409,6 +489,8 @@ class CCRToolInjector:
                 ``get_compression_store()`` (request-scoped if set, else
                 the global singleton) — the same resolution every other
                 CCR call site uses.
+            history: Index over the client's original request. A hash its
+                text answers is redeemable too: retrieval falls back to it.
 
         Returns:
             The filtered ``detected_hashes`` list (also updates
@@ -434,7 +516,32 @@ class CCRToolInjector:
                 # for it this turn, the same failure mode as CCR being off.
                 return False
 
-        self._detected_hashes = [h for h in self._detected_hashes if _safe_exists(h)]
+        def _in_history(hash_key: str) -> bool:
+            if history is None:
+                return False
+            try:
+                return history.contains(hash_key)
+            except Exception as e:  # noqa: BLE001 - history is a fallback, never a request failure
+                # Indexing hashes the request's text (MD5 is refused on FIPS
+                # builds); a failure reads as unavailable history, so the
+                # marker is judged by the store alone, as without history.
+                logger.warning(
+                    "CCR: history lookup failed for %s (%s); verifying against the store only",
+                    hash_key,
+                    type(e).__name__,
+                )
+                return False
+
+        # Bound ownership lookups, and count only owned hashes toward the
+        # kept-marker cap so a flood of fake markers cannot hide genuine ones
+        # that appear after them.
+        verified: list[str] = []
+        for hash_key in self._detected_hashes[:MAX_MARKER_SCAN_CANDIDATES]:
+            if len(verified) >= MAX_MARKER_CANDIDATES:
+                break
+            if _safe_exists(hash_key) or _in_history(hash_key):
+                verified.append(hash_key)
+        self._detected_hashes = verified
         return self._detected_hashes
 
     def inject_tool_definition(
@@ -560,6 +667,7 @@ class CCRToolInjector:
         tools: list[dict[str, Any]] | None = None,
         *,
         session_has_done_ccr: bool = False,
+        history: HistoryIndex | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, bool]:
         """Process a request, scanning for markers and injecting as needed.
 
@@ -579,6 +687,8 @@ class CCRToolInjector:
             tools: Request tools (may be None).
             session_has_done_ccr: PR-B7 sticky-on flag — when True,
                 register the tool regardless of this turn's marker scan.
+            history: Index over the client's original request; see
+                :meth:`verify_ownership`.
 
         Returns:
             Tuple of (updated_messages, updated_tools, tool_was_injected).
@@ -588,7 +698,7 @@ class CCRToolInjector:
         # Shape-only scanning also matches markers from other context tools;
         # drop hashes this proxy never actually stored before they can
         # drive tool injection (issue #2836).
-        self.verify_ownership()
+        self.verify_ownership(history=history)
 
         if not (self.has_compressed_content or session_has_done_ccr):
             return messages, tools, False
