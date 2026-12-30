@@ -379,10 +379,7 @@ def test_a_later_review_does_not_reach_a_paste_before_a_model_turn_with_no_view_
 ):
     """An image-only reply is not in the view, yet it ended the turn before it."""
     client = make_headroom_client(disable_kompress=True)
-    # Search output that reads as code, so it needs no optional parser to compress.
-    paste = "Look at this output:\n" + "\n".join(
-        f"pkg/module_{i // 8}.py:{i}:    def step_{i}(self, values):" for i in range(200)
-    )
+    paste = "def step(x):\n    return x * 2\n" * 100
     image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
     first = {"role": "user", "parts": [{"text": paste}]}
     review = {"role": "user", "parts": [{"text": "Review this code"}]}
