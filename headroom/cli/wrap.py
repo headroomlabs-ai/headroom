@@ -1837,6 +1837,25 @@ def _owns_claude_tool_search_value(settings_path: Path, env: Mapping[str, Any]) 
     return current.strip() == expected
 
 
+def _confirm_legacy_claude_route(url: str, path: Path, payload: Mapping[str, Any]) -> bool | None:
+    """Confirm removal of a pre-record Headroom loopback route, if eligible.
+
+    Older ``init claude`` wrote a bare ``http://127.0.0.1:<port>`` URL before
+    per-file routing records existed. Returns ``None`` when *url* is not such
+    a candidate (e.g. a gateway URL or a file without init hooks); otherwise
+    returns whether the user confirmed removal (``False`` when non-interactive).
+    """
+    from headroom.cli.init import _claude_proxy_url, _legacy_routing_removal_confirmed
+    from headroom.cli.port_discovery import loopback_port
+
+    if not _payload_has_claude_init_hook(payload):
+        return None
+    port = loopback_port(url)
+    if port is None or url != _claude_proxy_url(port):
+        return None
+    return _legacy_routing_removal_confirmed(url, path)
+
+
 def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int = 8787) -> bool:
     """Remove Headroom-managed entries from Claude settings.json.
 
@@ -1875,6 +1894,10 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     owns_route = isinstance(current_url, str) and _headroom_owns_claude_user_route(
         path, current_url, _DEFAULT_PROXY_PORT
     )
+    legacy_offer: bool | None = None
+    if not owns_route and isinstance(current_url, str):
+        legacy_offer = _confirm_legacy_claude_route(current_url, path, payload)
+        owns_route = legacy_offer is True
     env_keys: list[str] = []
     if owns_route:
         env_keys.append("ANTHROPIC_BASE_URL")
@@ -1886,11 +1909,17 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
             key for key in _claude_managed_env_keys(path, env_map) if key != "ANTHROPIC_BASE_URL"
         )
         if current_url:
+            legacy_hint = (
+                " If this is an earlier Headroom route, rerun `headroom unwrap claude` "
+                "in an interactive terminal to confirm removal."
+                if legacy_offer is False
+                else ""
+            )
             click.echo(
                 f"  Kept ANTHROPIC_BASE_URL={_url_origin(str(current_url))} in {path}: "
                 "`headroom init` and `headroom install` have no record of writing it. "
                 "If `headroom wrap vscode-claude` set it, run `headroom unwrap vscode-claude`, "
-                "then `headroom unwrap claude` again."
+                f"then `headroom unwrap claude` again.{legacy_hint}"
             )
 
     if not _strip_claude_managed_payload(payload, env_keys=env_keys_tuple):
