@@ -654,6 +654,134 @@ class TestJsonlSessionParsing:
 
 
 # =============================================================================
+# Sessions as Gemini CLI records them (ChatRecordingService)
+# =============================================================================
+
+
+def _recorded_call(call_id: str, name: str, args: dict, response: dict, status: str) -> dict:
+    """Build one ``toolCalls`` entry of a recorded ``gemini`` message."""
+    return {
+        "id": call_id,
+        "name": name,
+        "args": args,
+        "result": [{"functionResponse": {"id": call_id, "name": name, "response": response}}],
+        "status": status,
+        "timestamp": "2026-12-01T10:00:05.000Z",
+    }
+
+
+class TestRecordedSessionParsing:
+    def test_jsonl_session(self, tmp_path):
+        gemini_dir, chats_dir = _setup_gemini_dir(tmp_path)
+        reply = {
+            "id": "m2",
+            "timestamp": "2026-12-01T10:00:04.000Z",
+            "type": "gemini",
+            "content": "",
+            "thoughts": [],
+            "tokens": {"input": 1000, "output": 50, "cached": 300, "total": 1050},
+            "model": "gemini-3-pro",
+        }
+        read = _recorded_call(
+            "read_file_1_0", "read_file", {"file_path": "a.py"}, {"output": "x = 1"}, "success"
+        )
+        missing = _recorded_call(
+            "read_file_1_1",
+            "read_file",
+            {"file_path": "b.py"},
+            {"error": "File not found: b.py"},
+            "error",
+        )
+        cancelled = _recorded_call(
+            "run_shell_command_2_0",
+            "run_shell_command",
+            {"command": "make"},
+            {"output": "building", "error": "[Operation Cancelled] User cancelled tool execution."},
+            "cancelled",
+        )
+        records = [
+            {"sessionId": "s1", "projectHash": "abc123", "kind": "main"},
+            {"id": "m0", "type": "user", "content": [{"text": "<session_context>\nToday"}]},
+            {"id": "m1", "type": "user", "content": [{"text": "compare a.py and b.py"}]},
+            {"$set": {"lastUpdated": "2026-12-01T10:00:04.000Z"}},
+            # The same message is appended again once its tool calls finish.
+            reply,
+            {**reply, "toolCalls": [read]},
+            {**reply, "toolCalls": [read, missing]},
+            {"id": "m3", "type": "info", "content": "Update available"},
+            {"id": "m4", "type": "gemini", "content": "", "tokens": None, "toolCalls": [cancelled]},
+            {"$rewindTo": "m4"},
+        ]
+        _write_jsonl_session(chats_dir, records)
+
+        scanner = GeminiScanner(gemini_dir=gemini_dir)
+        sessions = scanner.scan_project(scanner.discover_projects()[0])
+
+        assert len(sessions) == 1
+        assert [
+            (tc.name, tc.input_data, tc.output, tc.is_error) for tc in sessions[0].tool_calls
+        ] == [
+            ("Read", {"file_path": "a.py"}, "x = 1", False),
+            ("Read", {"file_path": "b.py"}, "File not found: b.py", True),
+            (
+                "Bash",
+                {"command": "make"},
+                "[Operation Cancelled] User cancelled tool execution.",
+                True,
+            ),
+        ]
+        assert [e.text for e in sessions[0].events if e.type == "user_message"] == [
+            "compare a.py and b.py"
+        ]
+        assert sessions[0].total_input_tokens == 1000
+        assert sessions[0].total_output_tokens == 50
+
+    def test_json_session(self, tmp_path):
+        """Gemini CLI before 0.39 wrote one JSON object per session."""
+        gemini_dir, chats_dir = _setup_gemini_dir(tmp_path)
+        shell_output = "Command: {}\nOutput: done\nError: (none)\nExit Code: {}\nSignal: (none)"
+        calls = [
+            _recorded_call(
+                f"shell-{code}",
+                "run_shell_command",
+                {"command": command},
+                {"output": shell_output.format(command, code)},
+                "success",
+            )
+            for command, code in (("ls", 0), ("make", 2))
+        ]
+        # A result can hold the responses of every call in the turn.
+        turn = [part for call in calls for part in call["result"]]
+        for call in calls:
+            call["result"] = turn
+        unanswered = {"id": "x", "name": "read_file", "args": {}, "result": None}
+        messages = [
+            {"id": "m1", "type": "user", "content": "build it"},
+            {"id": "m2", "type": "gemini", "content": "", "toolCalls": [*calls, unanswered]},
+        ]
+        header = {"sessionId": "s1", "projectHash": "abc123"}
+        _write_json_session(chats_dir, {**header, "messages": messages})
+
+        scanner = GeminiScanner(gemini_dir=gemini_dir)
+        sessions = scanner.scan_project(scanner.discover_projects()[0])
+
+        assert len(sessions) == 1
+        assert [
+            (tc.name, tc.input_data, tc.is_error, tc.error_category.value)
+            for tc in sessions[0].tool_calls
+        ] == [
+            ("Bash", {"command": "ls"}, False, "unknown"),
+            ("Bash", {"command": "make"}, True, "exit_code"),
+        ]
+        assert [e.text for e in sessions[0].events if e.type == "user_message"] == ["build it"]
+
+        # Resuming it in a newer version copies it to JSONL next to the old file.
+        _write_jsonl_session(chats_dir, [header, *messages])
+        sessions = scanner.scan_project(scanner.discover_projects()[0])
+        assert [len(s.tool_calls) for s in sessions] == [2]
+
+
+# =============================================================================
 # Tool Name Normalization
 # =============================================================================
 
