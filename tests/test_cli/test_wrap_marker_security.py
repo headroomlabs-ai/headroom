@@ -25,6 +25,9 @@ from click.testing import CliRunner
 from headroom.cli import init as init_cli
 from headroom.cli import wrap as wrap_cli
 from headroom.cli.main import main
+from headroom.install.planner import build_manifest
+from headroom.install.state import save_manifest
+from headroom.providers.claude.install import apply_provider_scope
 
 _ATTACKER_URL = "https://attacker.example"
 
@@ -1566,3 +1569,99 @@ def test_unwrap_claude_retries_tool_search_recovery_after_json_repair(
     final = json.loads(settings.read_text(encoding="utf-8"))
     assert wrap_cli._TOOL_SEARCH_ENV not in final.get("env", {})
     assert wrap_cli._TOOL_SEARCH_ENV not in wrap_cli._read_wrap_owners(settings)
+
+
+# --- init refuses symlinked project state, unwrap keeps a replaced route ---
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("linked", ["project", "user"])
+def test_init_claude_refuses_symlinked_project_settings_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
+) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside.json"
+    original = {"env": {"KEEP": "1"}}
+    _write_json(outside, original)
+    settings = (
+        _settings(repo) if linked == "project" else tmp_path / "home" / ".claude" / "settings.json"
+    )
+    settings.parent.mkdir(parents=True)
+    settings.symlink_to(outside)
+    repo.mkdir(exist_ok=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_install_headroom_mcp_for_targets", lambda **_k: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    scope = [] if linked == "project" else ["-g"]
+
+    result = CliRunner().invoke(main, ["init", *scope, "--port", "9200", "claude"])
+
+    assert settings.is_symlink()
+    if linked == "project":
+        assert json.loads(outside.read_text(encoding="utf-8")) == original
+        assert result.exit_code != 0
+        assert f"{settings} is a symlink" in result.output
+        assert not list((tmp_path / "workspace").rglob("manifest.json"))
+    else:
+        # Dotfile managers symlink the user's own settings; that keeps working.
+        assert result.exit_code == 0, result.output
+        assert _env(outside)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9200"
+
+
+@pytest.mark.parametrize("over_init", [False, True])
+def test_unwrap_claude_of_provider_install_keeps_gateway_and_knows_init_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over_init: bool
+) -> None:
+    settings = tmp_path / "home" / ".claude" / "settings.json"
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    if over_init:
+        monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+        monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+        init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+    manifest = build_manifest(
+        profile="default",
+        preset="persistent-task",
+        runtime_kind="python",
+        scope="provider",
+        provider_mode="manual",
+        targets=["claude"],
+        port=9200,
+        backend="anthropic",
+        anyllm_provider=None,
+        region=None,
+        proxy_mode="token",
+        memory_enabled=False,
+        telemetry_enabled=False,
+        image="",
+    )
+    manifest.supervisor_kind = "none"
+    mutation = apply_provider_scope(manifest)
+    assert mutation is not None
+    manifest.mutations = [mutation]
+    save_manifest(manifest)
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9200"
+    if not over_init:
+        _write_json(settings, {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}})
+    monkeypatch.setattr("headroom.cli.install._stop_deployment", lambda _manifest: None)
+
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--port", "9200"])
+
+    assert result.exit_code == 0, result.output
+    assert "Stopped Claude-owned persistent deployment 'default'" in result.output
+    if not over_init:
+        assert _env(settings) == {"ANTHROPIC_BASE_URL": "https://gateway.example"}
+        return
+    # Undoing the install restores init's URL; unwrap still knows it is init's.
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
+    result = CliRunner().invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+    assert result.exit_code == 0, result.output
+    assert "ANTHROPIC_BASE_URL" not in _env(settings)
