@@ -30,10 +30,12 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Collection
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from headroom.log_safety import safe_id
 from headroom.paths import state_level
 
 from .history_index import HistoryIndex
@@ -99,19 +101,33 @@ class SavedCopy:
             while self._entries and next(iter(self._entries.values())).is_expired():
                 self._drop(next(iter(self._entries)))
 
-    def put(self, key: str, entry: CompressionEntry) -> None:
+    def put(self, key: str, entry: CompressionEntry, protect: Collection[str] = ()) -> bool:
+        """Save a copy; False when it does not fit.
+
+        Older copies make room, except those in ``protect``.
+        """
         limit = int(os.getenv("HEADROOM_CCR_COPY_MAX_BYTES") or DEFAULT_COPY_MAX_BYTES)
         ttl = int(os.getenv("HEADROOM_CCR_COPY_TTL_SECONDS") or DEFAULT_COPY_TTL_SECONDS)
         if _size(entry) > limit:
-            logger.warning("CCR copy of %s exceeds %d bytes; not saved", key, limit)
-            return
+            logger.warning("CCR copy of %s exceeds %d bytes; not saved", safe_id(key), limit)
+            return False
         self.purge()
         with self._lock:
             self._drop(key)
+            room, evicted = limit - self._bytes - _size(entry), []
+            for old, saved in self._entries.items():
+                if room >= 0:
+                    break
+                if old not in protect:
+                    evicted.append(old)
+                    room += _size(saved)
+            if room < 0:
+                return False
+            for old in evicted:
+                self._drop(old)
             self._entries[key] = replace(entry, created_at=time.time(), ttl=ttl)
             self._bytes += _size(entry)
-            while self._bytes > limit:
-                self._drop(next(iter(self._entries)))
+            return True
 
     def get(self, key: str) -> CompressionEntry | None:
         with self._lock:
@@ -406,9 +422,14 @@ class ContextMiddleware:
             if message["type"] == "http.response.start":
                 kind = dict(message.get("headers") or []).get(b"content-type", b"")
                 watch = _OutputWatch(b"event-stream" in kind)
-            elif message["type"] == "http.response.body" and watch and state.live:
+            # Cut in this request, or already a marker in what it forwarded.
+            elif (
+                message["type"] == "http.response.body"
+                and watch
+                and (ids := state.live | state.entries.keys())
+            ):
                 last = not message.get("more_body")
-                for hash_key in set(watch.feed(message.get("body") or b"", last)) & state.live:
+                for hash_key in set(watch.feed(message.get("body") or b"", last)) & ids:
                     _save(state, hash_key)
 
         try:

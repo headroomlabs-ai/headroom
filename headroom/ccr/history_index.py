@@ -250,9 +250,10 @@ def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
         return
     try:
         text = normalize_concatenated_json(text) or text  # ``{...} {...}``, as SmartCrusher
-        if text.lstrip()[:1] not in ("[", "{"):
+        if len(text) > MAX_JSON_CHARS or text.lstrip()[:1] not in ("[", "{"):
             return
-        stack = [json.loads(text)]
+        # Integers are never looked up, and Python refuses very long ones.
+        stack = [json.loads(text, parse_int=str)]
     except (ValueError, RecursionError):
         return
     while stack:
@@ -351,7 +352,8 @@ def _ids_of(text: str) -> frozenset[bytes]:
             return known
     known = frozenset(_keyed(h.encode()) for h in _text_entries(text))
     with _hash_cache_lock:
-        if key not in _hash_cache:
+        # One entry larger than the cache would only flush everything else.
+        if key not in _hash_cache and len(known) < _MAX_CACHED_HASHES:
             _hash_cache[key] = known
             _hash_cache_size += len(known) + 1
             while _hash_cache_size > _MAX_CACHED_HASHES:

@@ -742,3 +742,24 @@ def test_json_nested_past_the_recursion_limit_reads_as_no_strings() -> None:
     deep = '{"a":' * 100_000 + "1" + "}" * 100_000
 
     assert HistoryIndex([deep, deep + " " + deep]).get("0" * 12) is None
+
+
+def test_a_very_long_integer_does_not_hide_the_strings_beside_it() -> None:
+    blob = "u" * 300
+    text = '{"n": ' + "9" * 5000 + ', "data": "' + blob + '"}'
+
+    assert HistoryIndex([text]).get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+
+
+def test_an_entry_larger_than_the_cache_evicts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    history_index._hash_cache.clear()
+    monkeypatch.setattr(history_index, "_hash_cache_size", 0)
+    history_index._ids_of("small text")
+    kept = list(history_index._hash_cache)
+    monkeypatch.setattr(history_index, "_MAX_CACHED_HASHES", 4)
+
+    history_index._ids_of(json.dumps([chr(97 + i) * 300 for i in range(10)]))
+
+    assert list(history_index._hash_cache) == kept
