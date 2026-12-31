@@ -29,6 +29,11 @@ from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig  
 ORIGINAL = "canary-7f3a line\n" * 300
 KEY = hashlib.sha256(ORIGINAL.encode()).hexdigest()[:24]
 DEAD = "0123456789abcdef01234567"
+#: Requests whose cuts only a copy can give back.
+NEEDS_COPY = [
+    {"previous_response_id": "r"},
+    {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]},
+]
 
 
 def _marker(key: str) -> str:
@@ -99,10 +104,7 @@ def test_server_side_history_is_not_cut_without_the_late_copy(monkeypatch) -> No
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [{"previous_response_id": "r"}, {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}],
-)
+@pytest.mark.parametrize("extra", NEEDS_COPY)
 def test_what_needs_a_copy_is_cut_only_when_all_copies_fit(monkeypatch, extra: dict) -> None:
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "10")
@@ -123,14 +125,26 @@ def test_what_needs_a_copy_is_cut_only_when_all_copies_fit(monkeypatch, extra: d
     assert context_mode.SAVED.keys() == [KEY]
 
 
-def test_a_continuation_does_not_evict_what_an_earlier_one_saved(monkeypatch) -> None:
+@pytest.mark.parametrize("extra", NEEDS_COPY)
+def test_a_cut_does_not_evict_a_copy_an_earlier_request_needs(monkeypatch, extra: dict) -> None:
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
     _run(_request(previous_response_id="r1"))
     second = "another output\n" * 300
-    later = {"messages": [{"role": "user", "content": second}], "previous_response_id": "r2"}
+    later = {"messages": [{"role": "user", "content": second}], **extra}
     assert _run(later, store_text=second) == {"refused": True}
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+
+
+@pytest.mark.parametrize("extra", NEEDS_COPY)
+def test_a_copys_time_starts_when_the_turn_ends(monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    put, saves = context_mode.SAVED.put, []
+    monkeypatch.setattr(
+        context_mode.SAVED, "put", lambda key, *a, **kw: (saves.append(key), put(key, *a, **kw))[1]
+    )
+    _run(_request(**extra))
+    assert saves == [KEY, KEY]  # before the cut, and after the reply
 
 
 def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:

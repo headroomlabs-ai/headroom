@@ -165,11 +165,11 @@ class RequestState:
 
     @property
     def protected(self) -> Collection[str]:
-        """Copies that must not make room for another cut of this request.
+        """Copies that must not make room for a cut of this request.
 
-        With server-side history, an older copy may belong to this conversation.
+        All of them: any may be the only original behind a marker in use.
         """
-        return SAVED.keys() if self.no_resend else self.entries
+        return set(SAVED.keys())
 
     @property
     def keep_originals(self) -> bool:
@@ -414,4 +414,7 @@ class ContextMiddleware:
         try:
             await self.app(scope, receive, watched_send if late_copy() else send)
         finally:
+            if state.must_copy and late_copy():  # their time starts when the turn ends
+                for hash_key in list(state.entries):
+                    _save(state, hash_key)
             _state.reset(token)
