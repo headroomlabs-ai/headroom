@@ -301,7 +301,24 @@ class TestSignalExtraction:
             ],
         )
         sig, _ = extract_signals([p])
-        assert (sig.asst_responses, sig.fast_skips) == (1, 0)
+        assert (sig.asst_responses, sig.asst_words, sig.long_outputs) == (1, 401, 1)
+        assert (sig.skip_eligible, sig.fast_skips) == (0, 0)
+
+    def test_echo_of_a_split_reply_is_measured_on_the_whole_reply(self, tmp_path):
+        # Neither half reaches the eight words echo_ratio needs on its own.
+        asked = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
+        first, second = _reply_lines(
+            "msg_1",
+            [
+                {"type": "text", "text": "alpha beta gamma delta epsilon"},
+                {"type": "text", "text": "zeta eta theta iota kappa"},
+            ],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"],
+            out_tokens=20,
+        )
+        p = _write_session(tmp_path, "s", [_user(asked, ts="2026-01-01T00:00:00Z"), first, second])
+        sig, _ = extract_signals([p])
+        assert (sig.asst_words, sig.mean_echo_ratio) == (10, 1.0)
 
     def test_last_line_without_usage_still_ends_the_reply(self, tmp_path):
         text, call = _reply_lines(

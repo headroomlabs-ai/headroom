@@ -65,8 +65,9 @@ class _Response:
     model: str
     turn_kind: str
     has_tools: bool
-    ts: float | None
+    ts: float | None  # last line written before a human reacted
     echo: float
+    words_before_reaction: int  # what the human had in front of them
 
 
 @dataclass
@@ -218,6 +219,8 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
     recent_context: list[str] = []
     by_message_id: dict[str, _Response] = {}
     turn_kinds: dict[str, str] = {}  # by message id, as of the reply's first line
+    contexts: dict[str, list[str]] = {}  # echo context, by message id, as of then
+    texts: dict[str, str] = {}  # by message id, the whole reply so far
     unanswered: set[str] = set()  # message ids no human has reacted to yet
 
     try:
@@ -251,23 +254,29 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
             msg_id = _message_id(msg)
             if msg_id and msg_id not in turn_kinds:
                 turn_kinds[msg_id] = classify_turn(prior_messages).value
+                contexts[msg_id] = recent_context[-_ECHO_CONTEXT_LOOKBACK:]
                 unanswered.add(msg_id)
             known = by_message_id.get(msg_id) if msg_id else None
             if known is not None and msg_id in unanswered and ts is not None:
                 known.ts = ts  # the reply was still being written
             if words > 0 or out_tok > 0:
-                ctx = " ".join(recent_context[-_ECHO_CONTEXT_LOOKBACK:])
+                if msg_id and text:
+                    text = texts[msg_id] = f"{texts.get(msg_id, '')} {text}".strip()
+                ctx = " ".join(
+                    contexts[msg_id] if msg_id else recent_context[-_ECHO_CONTEXT_LOOKBACK:]
+                )
                 echo = echo_ratio(text, ctx) if text and ctx else 0.0
                 if known is not None:
                     # Another content block of a reply already recorded.
                     known.output_tokens = max(known.output_tokens, out_tok)
                     known.input_tokens = max(known.input_tokens, in_tok)
-                    # Text that arrives after the human reacted was not what
-                    # they reacted to, so it must not reach the fast-skip pairing.
-                    if words > 0 and msg_id in unanswered:
-                        total = known.words + words
-                        known.echo = (known.echo * known.words + echo * words) / total
-                        known.words = total
+                    if words > 0:
+                        known.words += words
+                        known.echo = echo
+                        # Text that arrives after the human reacted was not what
+                        # they reacted to, so the fast-skip pairing leaves it out.
+                        if msg_id in unanswered:
+                            known.words_before_reaction = known.words
                 else:
                     response = _Response(
                         words=words,
@@ -280,6 +289,7 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
                         has_tools=False,  # filled after the session scan
                         ts=ts,
                         echo=echo,
+                        words_before_reaction=words,
                     )
                     responses.append(response)
                     if msg_id:
@@ -424,12 +434,12 @@ def extract_signals(
                 if (
                     last_resp is not None
                     and not hm.is_interrupt
-                    and last_resp.words >= _MIN_WORDS_FOR_SKIP
+                    and last_resp.words_before_reaction >= _MIN_WORDS_FOR_SKIP
                     and ts is not None
                     and last_resp.ts is not None
                 ):
                     sig.skip_eligible += 1
-                    read_secs = last_resp.words / _READING_WPM * 60.0
+                    read_secs = last_resp.words_before_reaction / _READING_WPM * 60.0
                     if (ts - last_resp.ts) < _SKIP_READ_FRACTION * read_secs:
                         sig.fast_skips += 1
                 last_resp = None
