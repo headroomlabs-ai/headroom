@@ -181,8 +181,12 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
     "builtin": frozenset(),
     "exec": frozenset({"-a"}),
 }
-# An operator word ends its command: what follows is another one.
+# An operator word ends its command: what follows is another one. A
+# redirection does not: it and its target are no operands of the command, but
+# the file an input redirection reads is named all the same (`cat <0`).
 _OPERATOR_RE = re.compile(r"[|&;<>]+")
+_REDIRECTION_RE = re.compile(r"&?[<>]+[&|]?")
+_INPUT_REDIRECTIONS = frozenset({"<", "<>"})
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
 # Words of a shell command. Each line break is a word of its own, and so is
@@ -331,7 +335,8 @@ def _commands(words: list[str]) -> list[list[int]]:
 
     A line ending in a continuation (``\\`` in sh, a backtick in PowerShell)
     goes on with the same command; the continuation is not one of its words.
-    An operator word ends its command and belongs to none.
+    An operator word ends its command and belongs to none, except a
+    redirection: the command goes on past it and its target.
     """
     commands: list[list[int]] = []
     current: list[int] = []
@@ -339,6 +344,8 @@ def _commands(words: list[str]) -> list[list[int]]:
         if word == "\n" and i and words[i - 1] in _LINE_CONTINUATIONS:
             continue
         if word in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
+            continue
+        if _REDIRECTION_RE.fullmatch(word) or _redirection_target(words, i - 1):
             continue
         if word != "\n" and not _OPERATOR_RE.fullmatch(word):
             current.append(i)
@@ -450,9 +457,27 @@ def _named_word_indices(words: list[str]) -> set[int]:
     They are kept as written, whatever they look like: a bare number
     (``cat 0``, ``grep 404 log``) would collapse, a name like an option
     (``head -- -n 0``) or one after a flag (``cat -n 0.txt``) would be stripped
-    as a ``-n N`` limit. Numbers in commands Learn does not know still collapse.
+    as a ``-n N`` limit. The file an input redirection reads is kept for any
+    command (``cat <0``). Other numbers in commands Learn does not know still
+    collapse.
     """
-    return {i for command in _commands(words) for i in _command_operands(words, command)[1]}
+    named = {i for command in _commands(words) for i in _command_operands(words, command)[1]}
+    named.update(
+        i + 1
+        for i, word in enumerate(words)
+        if word in _INPUT_REDIRECTIONS and _redirection_target(words, i)
+    )
+    return named
+
+
+def _redirection_target(words: list[str], at: int) -> bool:
+    """Whether ``words[at]`` is a redirection followed by its target."""
+    return (
+        0 <= at < len(words) - 1
+        and bool(_REDIRECTION_RE.fullmatch(words[at]))
+        and words[at + 1] != "\n"
+        and not _OPERATOR_RE.fullmatch(words[at + 1])
+    )
 
 
 def _is_path_operand(word: str) -> bool:

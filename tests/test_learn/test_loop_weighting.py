@@ -1023,6 +1023,9 @@ class TestShellCallsNameTheirFiles:
             [(f"cd src&&cat {n}>out.txt", "/repo") for n in range(3)],
             # An operator inside quotes is part of the pattern, not the end of grep.
             [(f"grep 'a|b' {n}", "/repo") for n in range(3)],
+            # The file an input redirection reads is named, for any command.
+            [(f"cat <{n}|head", "/repo") for n in range(3)],
+            [(f"python run.py < {n}", "/repo") for n in range(3)],
         ],
         ids=[
             "numbered-files",
@@ -1054,6 +1057,8 @@ class TestShellCallsNameTheirFiles:
             "unspaced-semicolon",
             "unspaced-and-and-redirect",
             "quoted-pipe-in-pattern",
+            "input-redirection",
+            "input-redirection-of-any-command",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1090,6 +1095,9 @@ class TestShellCallsNameTheirFiles:
             [(f"cd src && head -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
             [(f"cat 0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
             [(f"cat reports/0.txt|head -{10 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"cat <0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
+            # An output redirection does not end the read: its limit still collapses.
+            [(f"tail -n {10 * (n + 1)} 0 2>&1|less", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1111,6 +1119,8 @@ class TestShellCallsNameTheirFiles:
             "head-limit-after-cd",
             "unspaced-pipe-to-growing-head",
             "unspaced-pipe-to-growing-head-dash",
+            "input-redirection-to-growing-head",
+            "growing-limit-before-redirection",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
