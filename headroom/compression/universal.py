@@ -228,7 +228,11 @@ class UniversalCompressor:
         keep_start = target_len * 2 // 3
         keep_end = target_len // 3
 
-        return text[:keep_start] + " ...[compressed]... " + text[-keep_end:]
+        tail = text[-keep_end:] if keep_end else ""
+        truncated = text[:keep_start] + " ...[compressed]... " + tail
+        # Short spans: the separator alone is longer than the span, and
+        # text[-0:] would keep the whole span. Never expand the input.
+        return truncated if len(truncated) < len(text) else text
 
     def compress(
         self,
