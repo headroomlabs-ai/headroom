@@ -997,12 +997,26 @@ class TestShellCallsNameTheirFiles:
             [(f"head -q {n}", "/repo") for n in range(3)],
             [(f"head -qn 5 {n}", "/repo") for n in range(3)],
             [(f"nl -bn {n}", "/repo") for n in range(3)],
+            # A flag before a file named by a number: `-n` here numbers lines.
+            [(f"cat -n {n}.txt", "/repo") for n in range(3)],
             # After `--` every word is a file: `-n` and a different numbered file.
             [(f"head -- -n {n}", "/repo") for n in range(3)],
             [(f"head -n 5 -- -n {n}", "/repo") for n in range(3)],
             # A `\` line continuation keeps the next line's words as files.
             [(f"head -- \\\n  -n {n}", "/repo") for n in range(3)],
             [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
+            # A read after another command, or behind a prefix, names its files too.
+            [(f"cd src && cat {n}", "/repo") for n in range(3)],
+            [(f"cd src; Get-Content {n}", "C:\\repo") for n in range(3)],
+            [(f"LC_ALL=C sudo -u app cat {n}", "/repo") for n in range(3)],
+            # Searches keep their pattern and files; sed, ls and wc keep their files.
+            [(f"grep -n {code} access.log", "/repo") for code in (404, 500, 503)],
+            [(f"rg -e {code} src", "/repo") for code in (404, 500, 503)],
+            [(f"grep -m 5 TODO {n}", "/repo") for n in range(3)],
+            [(f"sed -n 1p {n}", "/repo") for n in range(3)],
+            [(f"sed -ne 1p {n}", "/repo") for n in range(3)],
+            [(f"ls {n}", "/repo") for n in range(3)],
+            [(f"wc -l {n}", "/repo") for n in range(3)],
         ],
         ids=[
             "numbered-files",
@@ -1015,10 +1029,21 @@ class TestShellCallsNameTheirFiles:
             "numeric-names-after-switch",
             "numeric-names-after-grouped-limit",
             "numeric-names-after-attached-value",
+            "numbered-files-after-flag",
             "after-end-of-options",
             "limit-then-end-of-options",
             "end-of-options-continued-line",
             "windows-numeric-names",
+            "read-after-cd",
+            "windows-read-after-cd",
+            "read-behind-prefixes",
+            "numeric-grep-patterns",
+            "numeric-rg-patterns",
+            "search-of-numbered-files",
+            "sed-of-numbered-files",
+            "sed-script-from-grouped-options",
+            "ls-of-numbered-dirs",
+            "wc-of-numbered-files",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1036,6 +1061,7 @@ class TestShellCallsNameTheirFiles:
             [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
             # A growing limit before `--` still collapses; the files after it do not change.
             [(f"head -n {10 * (n + 1)} -- -n 0", "/repo") for n in range(3)],
+            [(f"head -n {10 * (n + 1)} 0.txt", "/repo") for n in range(3)],
             # The read before a line break ends there: the next line's limit collapses.
             [
                 (f"head -- /etc/hosts\nhead -n {10 * (n + 1)} /etc/passwd", "/repo")
@@ -1047,6 +1073,11 @@ class TestShellCallsNameTheirFiles:
             [(f"tail -fn {10 * (n + 1)} logs/app.log", "/repo") for n in range(3)],
             [(f"more --lines {10 * (n + 1)} notes.txt", "/repo") for n in range(3)],
             [(f"nl --starting-line-number {n + 1} notes.txt", "/repo") for n in range(3)],
+            # Limits of searches and of reads behind a prefix still collapse.
+            [(f"grep -m {10 * (n + 1)} TODO 0.txt", "/repo") for n in range(3)],
+            [(f"rg -C {n + 1} TODO src", "/repo") for n in range(3)],
+            [(f"sudo tail -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
+            [(f"cd src && head -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1055,12 +1086,17 @@ class TestShellCallsNameTheirFiles:
             "trailing-slash",
             "numeric-name-tail-limit",
             "growing-limit-before-end-of-options",
+            "growing-limit-on-a-numbered-file",
             "limit-on-the-next-line",
             "numeric-name-totalcount",
             "grouped-short-options",
             "grouped-short-options-tail",
             "more-long-lines",
             "nl-long-option",
+            "grep-max-count",
+            "rg-context",
+            "tail-limit-behind-sudo",
+            "head-limit-after-cd",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):

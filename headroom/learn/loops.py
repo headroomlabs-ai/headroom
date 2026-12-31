@@ -108,10 +108,83 @@ _READ_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "more": frozenset({"-n", "--lines"}),
     "bat": frozenset({"-H", "--highlight-line", "--tabs", "--terminal-width"}),
 }
+
+
+@dataclass(frozen=True)
+class _Words:
+    """How a command's options take values, to tell its limits from its names.
+
+    A value-taking option consumes the next word. A ``limits`` value is a count
+    that may collapse (``tail -n 20``); a ``names`` value names something
+    (``grep -e 404``) and is kept, as is every operand (``cat 0``, ``grep 404 0``),
+    except a script given as the first operand when ``script_first`` is set and
+    no ``scripts`` option supplied one (``sed -n 12p a.txt``).
+    """
+
+    limits: frozenset[str] = frozenset()
+    names: frozenset[str] = frozenset()
+    scripts: frozenset[str] = frozenset()
+    script_first: bool = False
+
+
+_GREP_LIMITS = frozenset(
+    {"-m", "-A", "-B", "-C", "--max-count", "--after-context", "--before-context", "--context"}
+)
+_GREP = _Words(
+    limits=_GREP_LIMITS,
+    names=frozenset(
+        {"-e", "-f", "-d", "-D", "--regexp", "--file", "--directories", "--devices"}
+        | {"--include", "--exclude", "--exclude-dir", "--exclude-from", "--label"}
+    ),
+)
+_COMMAND_WORDS: dict[str, _Words] = {
+    **{
+        program: _Words(limits=_READ_VALUE_OPTIONS.get(program, frozenset()))
+        for program in _SIMPLE_READ_PROGRAMS
+    },
+    **dict.fromkeys(("grep", "egrep", "fgrep", "ugrep"), _GREP),
+    "rg": _Words(
+        limits=_GREP_LIMITS
+        | {"-M", "-j", "-d", "--max-columns", "--threads", "--max-depth", "--max-filesize"},
+        names=frozenset(
+            {"-e", "-f", "-g", "-t", "-T", "-r", "-E", "--regexp", "--file", "--glob", "--iglob"}
+            | {"--type", "--type-not", "--replace", "--encoding", "--pre", "--pre-glob"}
+            | {"--ignore-file"}
+        ),
+    ),
+    "ag": _Words(
+        limits=_GREP_LIMITS | {"--depth"},
+        names=frozenset({"-G", "--file-search-regex", "--ignore", "--ignore-dir"}),
+    ),
+    "sed": _Words(
+        limits=frozenset({"-e", "--expression", "-l", "--line-length"}),
+        names=frozenset({"-f", "--file"}),
+        scripts=frozenset({"-e", "--expression", "-f", "--file"}),
+        script_first=True,
+    ),
+    "ls": _Words(
+        limits=frozenset({"-w", "-T", "--width", "--tabsize"}),
+        names=frozenset({"-I", "--ignore", "--hide"}),
+    ),
+    "wc": _Words(),
+}
+# Words before a command that leave it the same command: `LC_ALL=C cat 0`,
+# `sudo -u app cat 0`; each wrapper lists its options that take a value.
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
+_COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "time": frozenset({"-f", "-o"}),
+    "nice": frozenset({"-n"}),
+    "nohup": frozenset(),
+    "command": frozenset(),
+    "builtin": frozenset(),
+    "exec": frozenset({"-a"}),
+}
+# A word holding one of these ends its command: what follows is another one.
+_COMMAND_SEPARATORS = "|;&<>"
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
-# Short options written together (`head -qn 10`): the last one may take a value.
-_SHORT_OPTION_CLUSTER_RE = re.compile(r"^-[A-Za-z]{2,}$")
 # Words of a shell command, with each line break as a word of its own.
 _LINE_WORDS_RE = re.compile(r"\n|[^\s]+")
 # A line ending in one of these continues on the next (`\` in sh, a backtick in PowerShell).
@@ -219,8 +292,8 @@ def _canonical_signature(tc: ToolCall) -> str:
     if tc.name.lower() in ("bash", "shell"):
         # Newlines stay words, so a read's operands end with its command line.
         words = _LINE_WORDS_RE.findall(raw)
-        kept = _literal_file_operands(words)
-        # Hide such file names from the limit patterns (`cat -n 0` reads `0`).
+        kept = _named_word_indices(words)
+        # Hide names from the limit patterns (`cat -n 0.txt` reads `0.txt`).
         raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = " ".join(
@@ -240,78 +313,138 @@ def _placeholder(index: int) -> str:
     return _KEPT + "".join(chr(ord("a") + int(d)) for d in str(index)) + _KEPT
 
 
-def _read_program(words: list[str]) -> str | None:
-    """The plain read (``cat``, ``tail``, ``Get-Content`` ...) ``words`` run, if any."""
-    if not words:
-        return None
-    program = re.split(r"[\\/]", words[0].strip("'\""))[-1].lower().removesuffix(".exe")
-    return program if program in _SIMPLE_READ_PROGRAMS else None
+def _command_name(word: str) -> str:
+    """``word`` as a program name: no quotes, directory or ``.exe``, lower case."""
+    return re.split(r"[\\/]", word.strip("'\""))[-1].lower().removesuffix(".exe")
 
 
-def _takes_value(program: str, option: str) -> bool:
-    """Whether ``option`` consumes the next word, so a number there is a limit."""
-    options = _READ_VALUE_OPTIONS.get(program, frozenset())
-    if option in options or option.lower() in _GET_CONTENT_VALUE_OPTIONS:
-        return True
-    if not _SHORT_OPTION_CLUSTER_RE.match(option):
-        return False
-    # Short options written together are read in order, and the first that
-    # takes a value takes the rest of the word: `-bn` is `-b n` (nl). Only
-    # when it is the last letter does it take the next word: `-qn 10`.
-    for position, letter in enumerate(option[1:], start=1):
-        if f"-{letter}" in options:
-            return position == len(option) - 1
-    return False
+def _commands(words: list[str]) -> list[list[int]]:
+    """The indices of each command's words, split at operators and line ends.
 
-
-def _read_operands(words: list[str]) -> list[tuple[int, str]]:
-    """The file operands of a plain read, with their indices; [] for anything else.
-
-    An option that takes a value consumes the next word whatever it is
-    (``nl -s --`` uses ``--`` as its separator). Otherwise ``--`` ends the
-    options: after it every word is a file (``head -- -n 0`` reads ``-n`` and
-    ``0``). Stops at the first shell operator or line break that is not a
-    continuation: the commands after it are not this read's files.
+    A line ending in a continuation (``\\`` in sh, a backtick in PowerShell)
+    goes on with the same command; the continuation is not one of its words.
+    A word holding an operator ends its command and belongs to none.
     """
-    program = _read_program(words)
-    if program is None:
-        return []
-    operands: list[tuple[int, str]] = []
-    options_ended = False
-    value_next = False
-    for i in range(1, len(words)):
-        if words[i] == "\n":
-            if words[i - 1] in _LINE_CONTINUATIONS:
-                continue
-            break
-        if words[i] in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
+    commands: list[list[int]] = []
+    current: list[int] = []
+    for i, word in enumerate(words):
+        if word == "\n" and i and words[i - 1] in _LINE_CONTINUATIONS:
             continue
+        if word in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
+            continue
+        if word != "\n" and not any(ch in word for ch in _COMMAND_SEPARATORS):
+            current.append(i)
+            continue
+        if current:
+            commands.append(current)
+        current = []
+    if current:
+        commands.append(current)
+    return commands
+
+
+def _program_at(words: list[str], command: list[int]) -> int | None:
+    """Where in ``command`` its program is, past assignments and wrappers like ``sudo``."""
+    position = 0
+    while position < len(command):
+        word = words[command[position]]
+        if _ASSIGNMENT_RE.match(word):
+            position += 1
+            continue
+        wrapper_options = _COMMAND_WRAPPERS.get(_command_name(word))
+        if wrapper_options is None:
+            return position
+        position += 1
+        while position < len(command) and words[command[position]].startswith("-"):
+            position += 2 if words[command[position]] in wrapper_options else 1
+    return None
+
+
+def _value_option(program: str, spec: _Words, word: str) -> tuple[str, bool] | None:
+    """The option in ``word`` that takes a value, and whether the value is the next word.
+
+    ``--name=value`` and ``-xVALUE`` carry their value. Short options written
+    together are read in order, and the first that takes a value takes the rest
+    of the word: ``-bn`` is ``-b n`` (nl). Only when it is the last letter does
+    it take the next word: ``-qn 10``.
+    """
+    value_options = spec.limits | spec.names
+    name, equals, _ = word.partition("=")
+    if equals:
+        return (name, False) if name in value_options else None
+    if word in value_options:
+        return word, True
+    if program in _SIMPLE_READ_PROGRAMS and word.lower() in _GET_CONTENT_VALUE_OPTIONS:
+        return word.lower(), True
+    if word.startswith("--"):
+        return None
+    for position, letter in enumerate(word[1:], start=1):
+        if f"-{letter}" in value_options:
+            return f"-{letter}", position == len(word) - 1
+        if not letter.isalpha():
+            return None
+    return None
+
+
+def _command_operands(words: list[str], command: list[int]) -> tuple[str | None, list[int]]:
+    """A known command's program and the indices of its words that name things.
+
+    Those are its operands and the values of its naming options; [] for a
+    command it does not know. An option that takes a value consumes the next
+    word whatever it is (``nl -s --`` uses ``--`` as its separator). Otherwise
+    ``--`` ends the options: after it every word is an operand (``head -- -n 0``
+    reads ``-n`` and ``0``).
+    """
+    position = _program_at(words, command)
+    if position is None:
+        return None, []
+    program = _command_name(words[command[position]])
+    spec = _COMMAND_WORDS.get(program)
+    if spec is None:
+        return program, []
+    kept: list[int] = []
+    options_ended = False
+    value: str | None = None
+    script_due = spec.script_first
+    for i in command[position + 1 :]:
         word = words[i].strip("'\"")
-        if any(ch in words[i] for ch in "|;&<>"):
-            break
         if not word:
             continue
         if not options_ended:
-            if value_next:
-                value_next = False
+            if value is not None:
+                if value == "name":
+                    kept.append(i)
+                value = None
                 continue
             if word == "--":
                 options_ended = True
                 continue
             if word.startswith("-"):
-                value_next = _takes_value(program, word)
+                found = _value_option(program, spec, word)
+                if found is not None:
+                    option, value_is_next = found
+                    script_due = script_due and option not in spec.scripts
+                    if value_is_next:
+                        value = "name" if option in spec.names else "limit"
+                    elif option in spec.names:
+                        kept.append(i)
                 continue
-        operands.append((i, word))
-    return operands
+        if script_due:
+            script_due = False
+            continue
+        kept.append(i)
+    return program, kept
 
 
-def _literal_file_operands(words: list[str]) -> set[int]:
-    """Indices of a plain read's file operands the limit patterns would mangle.
+def _named_word_indices(words: list[str]) -> set[int]:
+    """Indices of the words that say what each known command reads or seeks.
 
-    A bare number (``cat 0``) would collapse, and a file named like an option
-    (``head -- -n 0``) would be stripped as a limit.
+    They are kept as written, whatever they look like: a bare number
+    (``cat 0``, ``grep 404 log``) would collapse, a name like an option
+    (``head -- -n 0``) or one after a flag (``cat -n 0.txt``) would be stripped
+    as a ``-n N`` limit. Numbers in commands Learn does not know still collapse.
     """
-    return {i for i, word in _read_operands(words) if word.isdigit() or word.startswith("-")}
+    return {i for command in _commands(words) for i in _command_operands(words, command)[1]}
 
 
 def _is_path_operand(word: str) -> bool:
@@ -342,8 +475,13 @@ def _reads_only_absolute_paths(command: str) -> bool:
     """Whether ``command`` is one plain read (``cat``, ``Get-Content`` ...) of absolute paths."""
     if _SHELL_SYNTAX_RE.search(command):
         return False
-    operands = _read_operands(command.split())
-    return bool(operands) and all(_ABSOLUTE_RE.match(word) for _, word in operands)
+    words = command.split()
+    program, operands = _command_operands(words, list(range(len(words))))
+    return (
+        program in _SIMPLE_READ_PROGRAMS
+        and bool(operands)
+        and all(_ABSOLUTE_RE.match(words[i].strip("'\"")) for i in operands)
+    )
 
 
 def _call_directory(workdir: object, session_cwd: str | None) -> str | None:
