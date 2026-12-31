@@ -1398,6 +1398,59 @@ def test_gemini_session_local_input_includes_function_responses_and_rejects_bina
     assert _complete_gemini_local_input_tokens(_StubTokenizer(), binary_body) is None
 
 
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+        {"inline_data": {"mime_type": "image/png", "data": "AA=="}},
+        {"fileData": {"mimeType": "application/pdf", "fileUri": "files/abc"}},
+        {"file_data": {"mime_type": "application/pdf", "file_uri": "files/abc"}},
+    ],
+)
+@pytest.mark.parametrize("response_key", ["functionResponse", "function_response"])
+def test_gemini_nested_function_response_media_has_no_local_count(response_key, media):
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _LenTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            return len(text)
+
+    body = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{response_key: {"name": "lookup", "response": {}, "parts": [media]}}],
+            }
+        ]
+    }
+    assert _complete_gemini_local_input_tokens(_LenTokenizer(), body) is None
+
+
+@pytest.mark.parametrize(
+    "function_response",
+    [
+        {"name": "lookup", "response": {"out": "text"}},
+        {"name": "lookup", "response": {"inlineData": "a tool field, not media"}},
+        {"name": "lookup", "response": {}, "parts": [{"text": "nested text"}]},
+    ],
+)
+def test_gemini_text_function_response_keeps_local_count(function_response):
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _LenTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            return len(text)
+
+    body = {"contents": [{"role": "user", "parts": [{"functionResponse": function_response}]}]}
+    assert _complete_gemini_local_input_tokens(_LenTokenizer(), body) > 0
+
+
 def test_openai_responses_buffered_sets_session_local_input_when_complete(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock

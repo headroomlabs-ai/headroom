@@ -75,12 +75,25 @@ def _usage_int(value: Any, default: int = 0) -> int:
 _GEMINI_BINARY_PART_KEYS = ("inlineData", "inline_data", "fileData", "file_data")
 
 
+def _gemini_part_has_media(part: Mapping[str, Any]) -> bool:
+    """Whether a part carries binary/file media, directly or in ``functionResponse.parts``."""
+    if any(part.get(k) is not None for k in _GEMINI_BINARY_PART_KEYS):
+        return True
+    function_response = part.get("functionResponse", part.get("function_response"))
+    if not isinstance(function_response, dict):
+        return False
+    nested = function_response.get("parts")
+    return isinstance(nested, list) and any(
+        isinstance(item, dict) and _gemini_part_has_media(item) for item in nested
+    )
+
+
 def _complete_gemini_local_input_tokens(tokenizer: Any, body: Mapping[str, Any]) -> int | None:
     """Count final forwarded Gemini text, structured parts and tool declarations locally.
 
     Returns ``None`` when the request references server-side cached content or
-    contains binary/file parts whose provider token cost cannot be computed
-    locally.
+    contains binary/file parts (including those nested in a function response's
+    ``parts``) whose provider token cost cannot be computed locally.
     """
     if body.get("cachedContent") or body.get("cached_content"):
         return None
@@ -95,7 +108,7 @@ def _complete_gemini_local_input_tokens(tokenizer: Any, body: Mapping[str, Any])
         for part in parts:
             if not isinstance(part, dict):
                 continue
-            if any(part.get(k) is not None for k in _GEMINI_BINARY_PART_KEYS):
+            if _gemini_part_has_media(part):
                 return None
             text = part.get("text")
             if isinstance(text, str):
