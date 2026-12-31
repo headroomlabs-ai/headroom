@@ -990,8 +990,21 @@ class TestShellCallsNameTheirFiles:
             [(f"ls runs/{n}/", "/repo") for n in range(3)],
             [(f"Get-Content reports\\{n}.txt", "C:\\repo") for n in range(3)],
             [("cat notes.txt", f"/repo/pkg{n}") for n in range(3)],
+            # Extensionless files named by a number are files, not limits.
+            [(f"cat {n}", "/repo") for n in range(3)],
+            [(f"cat -n {n}", "/repo") for n in range(3)],
+            [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
         ],
-        ids=["numbered-files", "numbered-stems", "numbered-dirs", "windows-files", "workdirs"],
+        ids=[
+            "numbered-files",
+            "numbered-stems",
+            "numbered-dirs",
+            "windows-files",
+            "workdirs",
+            "numeric-names",
+            "numeric-names-with-flag",
+            "windows-numeric-names",
+        ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
         calls = self._shell(commands)
@@ -1004,8 +1017,18 @@ class TestShellCallsNameTheirFiles:
             [(f"cat reports/0.txt | head -{50 * (n + 1)}", "/repo") for n in range(3)],
             [(f"git log -n {n + 5}", "/repo") for n in range(3)],
             [("cat reports/0.txt", workdir) for workdir in ("/repo", "/repo/", "/repo")],
+            # A limit on a file named by a number still collapses; the name does not.
+            [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
+            [(f"Get-Content -TotalCount {5 * (n + 1)} 0", "C:\\repo") for n in range(3)],
         ],
-        ids=["tail-limit", "head-limit", "git-log-limit", "trailing-slash"],
+        ids=[
+            "tail-limit",
+            "head-limit",
+            "git-log-limit",
+            "trailing-slash",
+            "numeric-name-tail-limit",
+            "numeric-name-totalcount",
+        ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
         calls = self._shell(commands)
@@ -1041,6 +1064,11 @@ class TestShellCallsNameTheirFiles:
     def test_a_read_of_absolute_paths_groups_across_directories(self, command, workdirs):
         [loop] = self._loops([(command, workdir) for workdir in workdirs])
         assert loop.count == 3
+
+    def test_a_relative_operand_beside_an_absolute_one_keeps_the_directory(self):
+        # Each call reads /fixed and a different file named 0 in its own directory.
+        commands = [("cat /fixed 0", w) for w in ("/a", "/b", "/c")]
+        assert self._loops(commands, cwd="/repo") == []
 
     def test_a_relative_read_from_different_directories_is_not_one_loop(self):
         commands = [("cat notes.txt", w) for w in ("/repo", "/repo/src", "/repo/tests")]

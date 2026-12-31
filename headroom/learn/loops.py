@@ -83,6 +83,24 @@ _SIMPLE_READ_PROGRAMS = frozenset(
     {"cat", "head", "tail", "nl", "less", "more", "bat", "get-content", "gc", "type"}
 )
 _SHELL_SYNTAX_RE = re.compile(r"[;|&<>`$()\n]")
+# Options of those reads that consume the next word, so a number after one is a
+# limit (`tail -n 20`, `gc -TotalCount 5`); any other number is a file (`cat 0`).
+_GET_CONTENT_VALUE_OPTIONS = frozenset(
+    {"-totalcount", "-head", "-first", "-tail", "-last", "-readcount"}
+)
+_READ_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
+    "tail": frozenset(
+        {"-n", "-c", "--lines", "--bytes", "-s", "--sleep-interval", "--pid"}
+        | {"--max-unchanged-stats"}
+    ),
+    "nl": frozenset({"-i", "-l", "-v", "-w", "-b", "-d", "-f", "-h", "-n", "-s"}),
+    "less": frozenset({"-b", "-h", "-j", "-x", "-y", "-z"}),
+    "more": frozenset({"-n"}),
+    "bat": frozenset({"-H", "--highlight-line", "--tabs", "--terminal-width"}),
+}
+# Stands in for a numeric file operand while limits are collapsed around it.
+_KEPT = "\x00"
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
 _WINDOWS_DIR_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
 
@@ -184,15 +202,65 @@ def _canonical_signature(tc: ToolCall) -> str:
     """
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
+        words = raw.split()
+        kept = _numeric_file_operands(words)
+        # Hide numeric file names from the limit patterns (`cat -n 0` reads `0`).
+        raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = " ".join(
             word if _is_path_operand(word) else _INT_RE.sub("N", word) for word in raw.split()
         )
+        for i in kept:
+            raw = raw.replace(_placeholder(i), words[i])
     # ``" ".join(split())`` collapses whitespace runs and strips, identically to
     # ``re.sub(r"\s+", " ", raw).strip()`` but without the regex engine walking the
     # whole input — the dominant cost now that the signature is the untruncated one.
     raw = " ".join(raw.split()).lower()
     return f"{tc.name.lower()}::{raw}"
+
+
+def _placeholder(index: int) -> str:
+    """A digit-free stand-in for word ``index``, which no limit pattern can match."""
+    return _KEPT + "".join(chr(ord("a") + int(d)) for d in str(index)) + _KEPT
+
+
+def _read_program(words: list[str]) -> str | None:
+    """The plain read (``cat``, ``tail``, ``Get-Content`` ...) ``words`` run, if any."""
+    if not words:
+        return None
+    program = re.split(r"[\\/]", words[0].strip("'\""))[-1].lower().removesuffix(".exe")
+    return program if program in _SIMPLE_READ_PROGRAMS else None
+
+
+def _takes_value(program: str, option: str) -> bool:
+    options = _READ_VALUE_OPTIONS.get(program, frozenset())
+    return option in options or option.lower() in _GET_CONTENT_VALUE_OPTIONS
+
+
+def _read_operands(words: list[str]) -> list[tuple[int, str]]:
+    """The file operands of a plain read, with their indices; [] for anything else.
+
+    Stops at the first shell operator: a pipeline's later commands are not files.
+    """
+    program = _read_program(words)
+    if program is None:
+        return []
+    operands: list[tuple[int, str]] = []
+    for i in range(1, len(words)):
+        word = words[i].strip("'\"")
+        if any(ch in words[i] for ch in "|;&<>"):
+            break
+        if word.startswith("-") or not word:
+            continue
+        if word.isdigit() and _takes_value(program, words[i - 1].strip("'\"")):
+            continue
+        operands.append((i, word))
+    return operands
+
+
+def _numeric_file_operands(words: list[str]) -> set[int]:
+    """Indices of a plain read's file operands that are bare numbers (``cat 0``)."""
+    return {i for i, word in _read_operands(words) if word.isdigit()}
 
 
 def _is_path_operand(word: str) -> bool:
@@ -223,16 +291,8 @@ def _reads_only_absolute_paths(command: str) -> bool:
     """Whether ``command`` is one plain read (``cat``, ``Get-Content`` ...) of absolute paths."""
     if _SHELL_SYNTAX_RE.search(command):
         return False
-    words = [word.strip("'\"") for word in command.split()]
-    if not words:
-        return False
-    program = re.split(r"[\\/]", words[0])[-1].lower().removesuffix(".exe")
-    operands = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
-    return (
-        program in _SIMPLE_READ_PROGRAMS
-        and bool(operands)
-        and all(_ABSOLUTE_RE.match(w) for w in operands)
-    )
+    operands = _read_operands(command.split())
+    return bool(operands) and all(_ABSOLUTE_RE.match(word) for _, word in operands)
 
 
 def _call_directory(workdir: object, session_cwd: str | None) -> str | None:

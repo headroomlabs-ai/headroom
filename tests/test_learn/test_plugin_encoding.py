@@ -159,11 +159,14 @@ def test_codex_shell_command_reads_count_as_repeated_lookups(tmp_path: Path) -> 
     assert (lookup.kind, lookup.target, lookup.sessions) == ("read", "README.md", 3)
 
 
-def test_codex_shell_command_reads_of_numbered_files_are_not_a_loop(tmp_path: Path) -> None:
-    # One rollout reading reports/0.txt, 1.txt and 2.txt: three files, not a re-fetch.
+@pytest.mark.parametrize("template", ["cat reports/{n}.txt", "cat {n}"])
+def test_codex_shell_command_reads_of_numbered_files_are_not_a_loop(
+    tmp_path: Path, template: str
+) -> None:
+    # One rollout reading three files named by a number: three reads, not a re-fetch.
     lines = [{"type": "session_meta", "payload": {"id": "s", "cwd": "/repo"}}]
     for n in range(3):
-        arguments = {"command": f"cat reports/{n}.txt", "workdir": "/repo", "timeout_ms": 10000}
+        arguments = {"command": template.format(n=n), "workdir": "/repo", "timeout_ms": 10000}
         lines += [
             {
                 "type": "response_item",
