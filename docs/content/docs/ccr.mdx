@@ -63,6 +63,14 @@ bytes. A slice can split a UTF-8 character. Missing, expired, evicted and
 other users' objects all return 404. Sessions control retention and replay.
 Users can retrieve their own objects across sessions.
 
+What the agent fetches is not compressed again. Headroom recognizes a tool
+result as a fetched original when its tool call names a
+`<base URL>/v1/ccr/<handle>` link in an argument, such as a URL or a `curl`
+command. A call that builds the link from a shell variable is not recognized.
+Send the tool call and its result together in the history, as usual. The rule
+reads only the call, so any result whose call mentions such a link is kept as
+returned.
+
 ### Gateway adapters
 
 For Kong, see `examples/ccr_gateway/kong.yml`. The local demo uses Key Auth
@@ -125,6 +133,8 @@ Claude, Codex, Grok, and OpenCode wrappers skip Headroom retrieval MCP
 registration in this mode. Existing MCP registrations and unrelated integrations
 stay in place. A file-mode wrap starts a dedicated proxy if the requested port is occupied.
 With `--no-proxy`, the running proxy must advertise `ccr_file_retrieval` in `/health`.
+The result of a tool call that names one of these files by its full path (Read,
+`cat`, `sed`, `grep`) stays as returned; relative paths are not recognized.
 File mode skips read maturation because that pass emits hash-only references.
 For `POST /v1/compress`, send `"config": {"mode": "ccr"}` to enable retrieval.
 The default endpoint mode stays marker-free.
@@ -198,6 +208,27 @@ test with the built image. It uses a private bind mount with networking disabled
 ```bash
 HEADROOM_TEST_CCR_IMAGE=headroom-ccr-test uv run pytest -q tests/test_ccr_files.py -k proxy_process
 ```
+
+## Get back only the matching lines (opt-in)
+
+With `HEADROOM_CCR_SLICE=1`, `headroom_retrieve` takes optional arguments. A
+call with only `hash` returns the whole original, as before.
+
+| Argument | Meaning |
+| --- | --- |
+| `query` | Lines containing this text, ignoring case. Plain text, not a regular expression. |
+| `context_lines` | Lines around each match (default 3, at most 50). |
+| `start_line`, `end_line` | A range of lines, counted from 1 in the original. |
+
+Every partial reply says how many lines the original has, how many matched, how
+many are not shown, and how to get the rest. A partial reply carries at most
+100,000 characters of the original. A long line, such as a compact JSON
+document, is shown as excerpts with their character positions: the whole JSON
+record around each match when it is under 4,000 characters, otherwise the text
+next to the match. A higher `context_lines` widens those excerpts.
+
+The setting changes the tool definition, so turning it on costs one prompt
+cache write per running session.
 
 ## Architecture
 

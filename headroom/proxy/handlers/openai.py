@@ -86,6 +86,7 @@ from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
+from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.proxy.tool_schema_savings_policy import (
     TURN_HOOK_SYSTEM_SAVED_TAG,
     accumulate_tool_schema_tags,
@@ -98,6 +99,12 @@ from headroom.proxy.turn_hooks import (
     conversation_from,
     count_system_tokens,
     run_responses_create_hooks,
+)
+from headroom.proxy.turn_telemetry import (
+    begin_turn,
+    capturing_turn,
+    note_cache_attribution,
+    responses_conversation,
 )
 from headroom.proxy.upstream_guard import (
     guarded_pin,
@@ -3419,6 +3426,9 @@ class OpenAIHandlerMixin:
             for call_id, name in function_name_by_call_id.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
         }
+        files = getattr(self, "file_retrieval", None)
+        if files is not None:
+            headroom_retrieve_call_ids |= files.fetched_call_ids(items)
 
         # Resolve the effective exclude set once (None -> built-in defaults),
         # mirroring ContentRouter's policy. exclude_tools already contains both
@@ -3920,7 +3930,10 @@ class OpenAIHandlerMixin:
                 self.OPENAI_RESPONSES_OUTPUT_TYPES,
                 tokenizer.count_text,
                 protected_call_ids=(
-                    verbatim_excluded_call_ids | byte_exact_call_ids | read_protected_call_ids
+                    headroom_retrieve_call_ids
+                    | verbatim_excluded_call_ids
+                    | byte_exact_call_ids
+                    | read_protected_call_ids
                 ),
             )
             if dd_folded:
@@ -4682,6 +4695,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(tags, dialect="openai_chat", inbound=original_body_bytes, model=model)
         client = classify_client(headers)
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
         # headers AFTER `_extract_tags` reads them. Inbound bypass gating
@@ -6590,17 +6604,19 @@ class OpenAIHandlerMixin:
                             record_cache_observation,
                         )
 
-                        # Only run the extra attribution when learning is enabled —
-                        # otherwise this path adds nothing over the base proxy.
-                        if observations_enabled() and hasattr(
+                        # Only run the extra attribution when something reads
+                        # it: the TTL learner, or this turn's telemetry.
+                        if (observations_enabled() or capturing_turn()) and hasattr(
                             openai_prefix_tracker, "classify_cache_miss"
                         ):
                             record_cache_observation(
                                 provider="openai",
                                 model=model,
-                                attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=tracker_messages,
+                                attribution=note_cache_attribution(
+                                    openai_prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cache_read_tokens,
+                                        current_forwarded_messages=tracker_messages,
+                                    )
                                 ),
                             )
                     except Exception as e:
@@ -7157,15 +7173,17 @@ class OpenAIHandlerMixin:
                         record_cache_observation,
                     )
 
-                    if observations_enabled() and hasattr(
+                    if (observations_enabled() or capturing_turn()) and hasattr(
                         openai_prefix_tracker, "classify_cache_miss"
                     ):
                         record_cache_observation(
                             provider="openai",
                             model=model,
-                            attribution=openai_prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=tracker_messages,
+                            attribution=note_cache_attribution(
+                                openai_prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cache_read_tokens,
+                                    current_forwarded_messages=tracker_messages,
+                                )
                             ),
                         )
                 except Exception as e:
@@ -7614,6 +7632,20 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(
+            tags,
+            dialect="openai_responses",
+            inbound=original_body_bytes,
+            model=model,
+            # The outcome carries a conversation key only for a turn whose
+            # savings are booked against one. Called by the read job on the
+            # client's bytes; the tenant is read now, from this request.
+            conversation=functools.partial(
+                responses_conversation,
+                session_id=_responses_session_header(request.headers),
+                tenant=get_current_tenant_key(),
+            ),
+        )
         client = classify_client(headers)
 
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
@@ -9811,18 +9843,24 @@ class OpenAIHandlerMixin:
                 nonlocal ws_tool_context_exhausted
                 if ws_tool_context_exhausted or not isinstance(item, dict):
                     return
-                if item.get("type") not in {"function_call", "custom_tool_call"}:
-                    return
-                call_id = item.get("call_id")
-                name = item.get("name")
-                if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
-                    return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
-                name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
-                if not is_tool_excluded(name, ("headroom_retrieve",)):
-                    ws_tool_names_by_call_id.pop(call_id, None)
-                    return
+                files = getattr(self, "file_retrieval", None)
+                if files is not None and files.fetched_call_ids([item]):
+                    # A fetched original: exempt the same way. Includes
+                    # local_shell_call, which carries no tool name.
+                    call_id, name = item.get("call_id"), "headroom_retrieve"
+                else:
+                    if item.get("type") not in {"function_call", "custom_tool_call"}:
+                        return
+                    call_id = item.get("call_id")
+                    name = item.get("name")
+                    if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
+                        return
+                    name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
+                    if not is_tool_excluded(name, ("headroom_retrieve",)):
+                        ws_tool_names_by_call_id.pop(call_id, None)
+                        return
                 if (
                     call_id not in ws_tool_names_by_call_id
                     and len(ws_tool_names_by_call_id) >= _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT

@@ -19,6 +19,7 @@ from headroom.cache.prefix_tracker import PrefixCacheTracker
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    drop_hidden_round_thinking,
     format_receipt,
 )
 from headroom.proxy.server import HeadroomProxy
@@ -469,7 +470,7 @@ class _StubCCRHandler:
         self.calls: list[dict[str, Any]] = []
 
     def serve_withheld_retrievals(
-        self, tool_calls: list[dict[str, Any]], history: Any = None
+        self, tool_calls: list[dict[str, Any]], *, history: Any = None, client_calls: int = 0
     ) -> list[dict[str, Any]]:
         self.calls.append(tool_calls[0])
         return [RETRIEVE_RESULT]
@@ -1673,3 +1674,20 @@ async def test_continuation_zeros_do_not_claim_a_cold_first_round(
     assert proxy.http_client.send.await_count == 2
     assert tracker.cache_has_record() is True
     assert tracker.cache_known_cold() is claimed
+
+
+def test_only_the_thinking_a_reply_opened_with_is_restored() -> None:
+    """A later block is signed over the text before it, which the final reply lacks."""
+
+    def thinking(signature: str) -> dict[str, Any]:
+        return {"type": "thinking", "thinking": "", "signature": signature}
+
+    text = {"type": "text", "text": "Looking."}
+    first = {"content": [thinking("a"), text, thinking("b")]}
+    answer = {"type": "text", "text": "Done."}
+    hidden = {"content": [thinking("c"), answer]}
+    assert drop_hidden_round_thinking(hidden, first)["content"] == [thinking("a"), answer]
+    # The opening reply handed back, whole or edited by a hook, is left alone.
+    edited = {"content": [thinking("a"), text, thinking("b"), answer]}
+    assert drop_hidden_round_thinking(first, first) is first
+    assert drop_hidden_round_thinking(edited, first) is edited

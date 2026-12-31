@@ -157,14 +157,14 @@ static CLAUDE_CACHE_READ_MULTIPLIERS: LazyLock<[(Regex, f32); 2]> = LazyLock::ne
             0.025,
         ),
         (
-            Regex::new(r"(opus|sonnet)-5[-.]5(\D|$)").expect("valid regex"),
+            Regex::new(r"(opus|sonnet)-5[-.][56](\D|$)").expect("valid regex"),
             0.05,
         ),
     ]
 });
 
 /// Return the cache-read multiplier for `model`: 0.025× on Claude
-/// Fable/Mythos 5.1 and 5.2, 0.05× on Opus 5.5 and Sonnet 5.5, and
+/// Fable/Mythos 5.1 and 5.2, 0.05× on Opus/Sonnet 5.5 and 5.6, and
 /// [`CACHE_READ_MULTIPLIER`] for every other model.
 pub fn cache_read_multiplier_for_model(model: &str) -> f32 {
     let name = model.to_lowercase();
@@ -692,6 +692,9 @@ mod tests {
             ("claude-opus-5-5", 0.05),
             ("us.anthropic.claude-sonnet-5-5-v1:0", 0.05),
             ("anthropic/claude-opus-5.5", 0.05),
+            ("claude-opus-5-6", 0.05),
+            ("us.anthropic.claude-sonnet-5-6-v1:0", 0.05),
+            ("claude-opus-5-7", CACHE_READ_MULTIPLIER),
             ("claude-fable-5", CACHE_READ_MULTIPLIER),
             ("claude-fable-5-20261101", CACHE_READ_MULTIPLIER),
             ("claude-opus-5", CACHE_READ_MULTIPLIER),

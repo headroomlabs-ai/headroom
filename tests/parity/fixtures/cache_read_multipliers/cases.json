@@ -3,7 +3,7 @@
   "default": 0.1,
   "rows": [
     {"models": "Claude Fable/Mythos 5.1 and 5.2", "multiplier": 0.025},
-    {"models": "Claude Opus 5.5 and Sonnet 5.5", "multiplier": 0.05}
+    {"models": "Claude Opus and Sonnet 5.5 and 5.6", "multiplier": 0.05}
   ],
   "cases": [
     {"model": "claude-fable-5-1", "multiplier": 0.025},
@@ -19,12 +19,21 @@
     {"model": "claude-sonnet-5-5[1m]", "multiplier": 0.05},
     {"model": "us.anthropic.claude-sonnet-5-5-v1:0", "multiplier": 0.05},
     {"model": "claude-sonnet-5-5@20261201", "multiplier": 0.05},
+    {"model": "claude-opus-5-6", "multiplier": 0.05},
+    {"model": "claude-opus-5-6-20261220", "multiplier": 0.05},
+    {"model": "claude-sonnet-5-6[1m]", "multiplier": 0.05},
+    {"model": "us.anthropic.claude-opus-5-6-v1:0", "multiplier": 0.05},
+    {"model": "claude-sonnet-5-6@20261220", "multiplier": 0.05},
+    {"model": "openrouter/anthropic/claude-sonnet-5.6", "multiplier": 0.05},
     {"model": "claude-fable-5", "multiplier": 0.1},
     {"model": "claude-fable-5-20261101", "multiplier": 0.1},
     {"model": "claude-fable-5-3", "multiplier": 0.1},
     {"model": "claude-fable-5-12", "multiplier": 0.1},
     {"model": "claude-opus-5", "multiplier": 0.1},
     {"model": "claude-opus-5-50", "multiplier": 0.1},
+    {"model": "claude-opus-5-60", "multiplier": 0.1},
+    {"model": "claude-opus-5-7", "multiplier": 0.1},
+    {"model": "claude-sonnet-6", "multiplier": 0.1},
     {"model": "claude-sonnet-5", "multiplier": 0.1},
     {"model": "claude-haiku-5-5", "multiplier": 0.1},
     {"model": "claude-opus-4-5-20251101", "multiplier": 0.1},

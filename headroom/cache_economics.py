@@ -42,7 +42,7 @@ CACHE_ECONOMICS: dict[str, dict[str, Any]] = {
 #: ``us.anthropic.``), Vertex (``@``) and dotted (``claude-opus-5.5``) forms hit.
 _CLAUDE_CACHE_READ_MULTIPLIERS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"(fable|mythos)-5[-.][12](?!\d)"), 0.025),
-    (re.compile(r"(opus|sonnet)-5[-.]5(?!\d)"), 0.05),
+    (re.compile(r"(opus|sonnet)-5[-.][56](?!\d)"), 0.05),
 )
 
 
@@ -72,7 +72,7 @@ def caches_only_at_breakpoints(model: str | None) -> bool:
 def cache_read_multiplier(model: str | None, default: float = 0.1) -> float:
     """Base-input multiplier for a cache read (hit or refresh) on ``model``.
 
-    Claude Fable/Mythos 5.1 and 5.2 bill 0.025x, Opus 5.5 and Sonnet 5.5 0.05x,
+    Claude Fable/Mythos 5.1 and 5.2 bill 0.025x, Opus/Sonnet 5.5 and 5.6 0.05x,
     and every other Claude model the standard 0.1x. ``default`` is returned
     for any model not listed, so callers keep their own family ratio for
     non-Claude models. A gateway alias in ``HEADROOM_MODEL_ALIAS_MAP`` is

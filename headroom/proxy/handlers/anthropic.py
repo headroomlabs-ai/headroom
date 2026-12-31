@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
+import functools
 import json
 import logging
 import os
@@ -117,6 +118,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 from headroom.proxy.upstream_trust import operator_upstream_bearer
 from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
@@ -1835,6 +1837,21 @@ class AnthropicHandlerMixin:
             raw_model = body.get("model") or model_override or "unknown"
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
+            )
+            from headroom.proxy.tenant_key import get_current_tenant_key
+            from headroom.proxy.turn_telemetry import begin_turn, first_message_conversation
+
+            begin_turn(
+                tags,
+                dialect="anthropic",
+                inbound=original_body_bytes,
+                model=model,
+                # Called by the read job, not here, on the client's bytes:
+                # trimming and injection below change `body`. The tenant is
+                # read now: it belongs to this request's context.
+                conversation=functools.partial(
+                    first_message_conversation, tenant=get_current_tenant_key()
+                ),
             )
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
@@ -4892,9 +4909,11 @@ class AnthropicHandlerMixin:
                             ),
                         )
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -5080,8 +5099,8 @@ class AnthropicHandlerMixin:
                 if retrieve_tool_is_offered and not owned_marker:
                     logger.info(
                         f"[{request_id}] CCR: headroom_retrieve is resident but this "
-                        "request carries no redeemable marker, so server-side "
-                        "retrieval cannot fire; keeping the streaming path (#3071)"
+                        "request carries no redeemable marker; keeping the "
+                        "streaming path (#3071)"
                     )
                 elif retrieve_tool_is_offered and not new_owned_marker:
                     logger.info(
@@ -5092,7 +5111,16 @@ class AnthropicHandlerMixin:
                 buffered_stream_ccr = (
                     wants_buffered_stream_ccr and not outbound_locked_to_client_bytes
                 )
-                serve_ccr_retrieval_in_stream = bool(owned_marker) and not buffered_stream_ccr
+                # A model can call the tool with a hash it only read about, e.g.
+                # in a compaction summary. The client was never told about a
+                # tool the proxy injected, so the proxy answers that call too,
+                # with a miss that says to run the original tool again. A
+                # client that declares the tool itself can still answer it.
+                serve_ccr_retrieval_in_stream = (
+                    retrieve_tool_is_offered
+                    and not buffered_stream_ccr
+                    and (bool(owned_marker) or not has_ccr_retrieve_tool(_original_tools))
+                )
                 if wants_buffered_stream_ccr and outbound_locked_to_client_bytes:
                     logger.info(
                         f"[{request_id}] CCR: signed thinking blocks force byte-faithful "
@@ -5303,6 +5331,7 @@ class AnthropicHandlerMixin:
                         server_memory_tool_names=server_memory_tool_names,
                         client_beta=client_anthropic_beta or "",
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
+                        hold_client_calls=bool(owned_marker),
                         declared_context_limit=declared_context_limit,
                     )
                 else:
@@ -5611,6 +5640,9 @@ class AnthropicHandlerMixin:
                                     f"handling: {e}"
                                 )
 
+                        from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
+
+                        first_resp_json = resp_json
                         # Extra model requests made below inside this turn: CCR
                         # retrievals, the memory continuation and response-hook
                         # re-drives. The outcome is tagged with the count, as
@@ -5914,10 +5946,15 @@ class AnthropicHandlerMixin:
                                         },
                                     )
                                 elif tool_results:
-                                    # Create continuation messages
+                                    # Create continuation messages. After a
+                                    # retrieval this history lacks its round,
+                                    # so that round's thinking cannot go back.
                                     assistant_msg = {
                                         "role": "assistant",
-                                        "content": turn_content,
+                                        "content": drop_hidden_round_thinking(
+                                            resp_json, first_resp_json
+                                        ).get("content")
+                                        or [],
                                     }
                                     user_msg = {
                                         "role": "user",
@@ -6047,9 +6084,14 @@ class AnthropicHandlerMixin:
                                 _hook_usage.record(continuation_json)
                                 return continuation_json
 
+                            # Hooks re-ask from this reply, so it must be one
+                            # their history can carry.
+                            hook_input = drop_hidden_round_thinking(resp_json, first_resp_json)
                             hooked_json = await run_response_hooks(
-                                _req_ctx, resp_json, _turn_hook_call_model
+                                _req_ctx, hook_input, _turn_hook_call_model
                             )
+                            if hooked_json is hook_input:
+                                hooked_json = resp_json
                             _hook_usage.settle(hooked_json)
                             if hooked_json is not resp_json:
                                 resp_json = hooked_json
@@ -6106,6 +6148,20 @@ class AnthropicHandlerMixin:
                                 _hook_usage.input_tokens
                                 - _hook_usage.cache_read_tokens
                                 - _hook_usage.cache_write_tokens,
+                            )
+
+                        # After the accounting above, which counts all thinking.
+                        visible_json = drop_hidden_round_thinking(resp_json, first_resp_json)
+                        if visible_json is not resp_json:
+                            resp_json = visible_json
+                            response = httpx.Response(
+                                status_code=response.status_code,
+                                content=json.dumps(resp_json).encode(),
+                                headers={
+                                    key: value
+                                    for key, value in response.headers.items()
+                                    if key.lower() not in ("content-encoding", "content-length")
+                                },
                             )
 
                         # Track cache bust: tokens that lost their cache discount due to compression.
@@ -6169,9 +6225,11 @@ class AnthropicHandlerMixin:
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.tool_name_policy import extract_tool_name
 
-from .tool_injection import CCR_TOOL_NAME, parse_tool_call
+from .tool_injection import CCR_TOOL_NAME, parse_tool_arguments, parse_tool_call
 
 _CLIENT_CCR_TOOL_ALIASES = frozenset(
     {
@@ -25,6 +25,7 @@ class CCRToolCall:
     tool_call_id: str
     hash_key: str
     tool_name: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 def extract_tool_calls(response: dict[str, Any], provider: str) -> list[dict[str, Any]]:
@@ -234,7 +235,12 @@ def parse_ccr_tool_calls(
             if isinstance(function_call, dict) and function_call.get("id"):
                 tool_name = str(function_call.get("name", CCR_TOOL_NAME))
         ccr_calls.append(
-            CCRToolCall(tool_call_id=tool_call_id, hash_key=hash_key, tool_name=tool_name)
+            CCRToolCall(
+                tool_call_id=tool_call_id,
+                hash_key=hash_key,
+                tool_name=tool_name,
+                arguments=parse_tool_arguments(tool_call, provider),
+            )
         )
 
     return ccr_calls, other_calls

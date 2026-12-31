@@ -79,6 +79,7 @@ from headroom.proxy.gateway_shared_turns import (
     decode_outcome,
     encode_outcome,
 )
+from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.row_write import ROW_WRITE, RowWrite
 from headroom.proxy.tool_schema_savings_policy import (
@@ -2189,9 +2190,10 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                 raise
             except Exception:
                 logger.exception("gateway turn %s: CCR retrieval failed", turn.turn_id)
-        return await run_response_hooks(
+        final = await run_response_hooks(
             ctx, current, call_model, prefix_stable_only=prefix_replay_enabled()
         )
+        return drop_hidden_round_thinking(final, response)
 
     return run
 

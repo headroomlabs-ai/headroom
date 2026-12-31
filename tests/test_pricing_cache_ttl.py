@@ -49,6 +49,9 @@ def test_breakeven_is_base_rate_independent() -> None:
         ("claude-opus-5-5", 0.05),
         ("us.anthropic.claude-sonnet-5-5-v1:0", 0.05),
         ("anthropic/claude-opus-5.5", 0.05),
+        ("claude-opus-5-6", 0.05),
+        ("us.anthropic.claude-sonnet-5-6-v1:0", 0.05),
+        ("claude-opus-5-7", 0.10),
         ("claude-fable-5", 0.10),
         ("claude-fable-5-20261101", 0.10),
         ("claude-sonnet-5", 0.10),
@@ -71,6 +74,11 @@ def test_read_multiplier_keeps_the_callers_default_off_claude() -> None:
 
     assert cache_read_multiplier("gpt-5.5", 0.5) == 0.5
     assert cache_read_multiplier("claude-opus-5-5", 0.5) == 0.05
+
+
+def test_an_alias_of_a_5_6_model_gets_its_read_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HEADROOM_MODEL_ALIAS_MAP", '{"corp-sonnet": "claude-sonnet-5-6"}')
+    assert cache_ttl.cache_rates_per_1m(2.00, "corp-sonnet")["read"] == pytest.approx(0.10)
 
 
 class TestBreakevenDecision:

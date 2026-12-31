@@ -535,8 +535,10 @@ class TestAnthropicCostEstimation:
         [
             ("claude-fable-5-2", {"input": 8.00, "output": 40.00, "cached_input": 0.20}),
             ("claude-fable-5-1", {"input": 10.00, "output": 50.00, "cached_input": 0.25}),
+            ("claude-opus-5-6", {"input": 4.00, "output": 20.00, "cached_input": 0.20}),
             ("claude-opus-5-5", {"input": 4.00, "output": 20.00, "cached_input": 0.20}),
             ("claude-opus-5", {"input": 5.00, "output": 25.00, "cached_input": 0.50}),
+            ("claude-sonnet-5-6", {"input": 2.00, "output": 10.00, "cached_input": 0.10}),
             ("claude-sonnet-5-5", {"input": 2.00, "output": 10.00, "cached_input": 0.10}),
             ("claude-haiku-5-5", {"input": 0.10, "output": 0.50, "cached_input": 0.01}),
             # Suffixed ids must resolve to their own row, not a shorter prefix's.
@@ -565,7 +567,7 @@ class TestAnthropicCostEstimation:
         from headroom.providers.anthropic import ANTHROPIC_PRICING
 
         rows = {m: p for m, p in ANTHROPIC_PRICING.items() if re.match(r"claude-[a-z]+-5(-|$)", m)}
-        assert "claude-sonnet-5-5" in rows
+        assert {"claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} <= rows.keys()
         for model, price in rows.items():
             ratio = price["cached_input"] / price["input"]
             assert ratio == pytest.approx(cache_read_multiplier(model)), model
@@ -578,8 +580,10 @@ class TestAnthropicCostEstimation:
             "claude-mythos-5-2",
             "claude-mythos-5-1",
             "claude-mythos-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
         ],

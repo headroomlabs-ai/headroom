@@ -82,8 +82,10 @@ from headroom.ccr import (
     ContextTracker,
     ContextTrackerConfig,
     ResponseHandlerConfig,
+    parse_tool_arguments,
     parse_tool_call,
 )
+from headroom.ccr.response_handler import retrieval_payload
 from headroom.config import (
     DEFAULT_EXCLUDE_TOOLS,
     CacheAlignerConfig,
@@ -2594,7 +2596,10 @@ class HeadroomProxy(
 
         if not retains_content():
             # HEADROOM_STATE=none: the cache lives only as long as the request.
-            return CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+            return CompressionCache(
+                max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                files=getattr(self, "file_retrieval", None),
+            )
         with self._compression_caches_lock:
             now = time.time()
             self._maybe_cleanup_compression_caches(now)
@@ -2630,7 +2635,10 @@ class HeadroomProxy(
                             MAX_COMPRESSION_CACHE_SESSIONS,
                         )
 
-                cache = CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+                cache = CompressionCache(
+                    max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                    files=getattr(self, "file_retrieval", None),
+                )
                 self._compression_caches[session_id] = cache
             else:
                 self._compression_caches.move_to_end(session_id)
@@ -3491,6 +3499,7 @@ class HeadroomProxy(
         """
         from headroom.proxy.body_forwarding import select_outbound_body
         from headroom.proxy.helpers import log_outbound_request
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         last_error = None
         reasons = list(mutation_reasons or [])
@@ -3501,6 +3510,7 @@ class HeadroomProxy(
             mutation_reasons=reasons,
         )
         outbound_bytes, source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
 
         log_outbound_request(
@@ -7608,12 +7618,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # Retrieval is by hash: always return the full original content.
             entry = store.retrieve(hash_key)
             if entry:
-                retrieval_data = {
-                    "hash": hash_key,
-                    "original_content": entry.original_content,
-                    "original_item_count": entry.original_item_count,
-                    "compressed_item_count": entry.compressed_item_count,
-                }
+                retrieval_data = retrieval_payload(
+                    hash_key,
+                    entry.original_content,
+                    parse_tool_arguments(tool_call, provider),
+                    original_item_count=entry.original_item_count,
+                    compressed_item_count=entry.compressed_item_count,
+                )
             else:
                 miss_status = store.get_entry_status(hash_key, clean_expired=True)
                 retrieval_data = {

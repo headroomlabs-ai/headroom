@@ -12,6 +12,7 @@ from sqlite3 import IntegrityError
 from typing import Any
 
 import click
+from click.core import ParameterSource
 
 from .. import fsutil
 from ..memory.adapters.sqlite import SQLiteMemoryStore
@@ -49,12 +50,26 @@ def _default_db_path() -> str:
     return str(memory_db_path())
 
 
+def _refuse_default_when_stateless(ctx: click.Context, _param: click.Parameter, value: str) -> str:
+    """Stateless mode uses neither default store, only a path the user names."""
+    from ..paths import persistence_allowed
+
+    picked = ctx.get_parameter_source("db_path") is ParameterSource.DEFAULT
+    if picked and not persistence_allowed("memory database"):
+        raise click.ClickException(
+            "Stateless mode is on, so the default memory database is not used. "
+            "Pass --db-path to choose a file."
+        )
+    return value
+
+
 def db_path_option(fn: Any) -> Any:
     """Shared --db-path option for memory commands."""
     return click.option(
         "--db-path",
         type=click.Path(),
         default=_default_db_path,
+        callback=_refuse_default_when_stateless,
         help="Path to the memory database file. Defaults to the project store "
         "(./.headroom/memory.db) if present, else the global store "
         "(~/.headroom/memory.db).",
@@ -63,8 +78,19 @@ def db_path_option(fn: Any) -> Any:
 
 
 def get_store(db_path: str) -> SQLiteMemoryStore:
-    """Get a SQLiteMemoryStore instance."""
-    return SQLiteMemoryStore(db_path)
+    """Open the memory database, creating Headroom's own folder on a fresh install.
+
+    A missing folder in a custom ``--db-path`` is an error instead: creating it
+    would turn a mistyped path into a new, empty database.
+    """
+    from ..paths import ensure_workspace_dir, memory_db_path, persistence_allowed
+
+    try:
+        if Path(db_path) == memory_db_path() and persistence_allowed("memory database"):
+            ensure_workspace_dir()
+        return SQLiteMemoryStore(db_path)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot open the memory database: {exc}") from exc
 
 
 def _sqlite_table_exists(conn: Any, table_name: str) -> bool:
