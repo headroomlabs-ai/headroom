@@ -241,3 +241,16 @@ def test_client_snapshot_keeps_plain_no_proxy_bypasses(
     assert _direct(client, "https://www.example.com/")
     assert _direct(client, "https://[::1]/")
     assert not _direct(client, "https://other.example.org/")
+
+
+def test_client_snapshot_proxy_transport_constructs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # httpx 0.25 AsyncHTTPTransport requires httpx.Proxy, not a string:
+    # snapshot mounts must construct on the supported minimum too.
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    assert _direct(client, "https://[::1]/")
+    assert not _direct(client, "https://example.com/")
