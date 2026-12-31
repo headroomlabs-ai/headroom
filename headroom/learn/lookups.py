@@ -35,6 +35,7 @@ from pathlib import Path, PurePosixPath
 from ..shell_words import (
     ARRAY_SEP,
     GET_CONTENT_NAMES,
+    ends_in_array_separator,
     get_content_paths,
     is_windows_dir,
     program_name,
@@ -533,11 +534,12 @@ def _heredoc_delimiter(line: str, quote: str = "") -> tuple[str | None, str]:
 def _continues_on_next_line(current: list[str], piped: bool) -> bool:
     """Whether a PowerShell line break here continues the statement.
 
-    It does after an array comma (``gc a.py,`` then ``b.py``) and right after a
-    pipe (``gc a.py |`` then ``Select-Object -First 5``).
+    It does after an array's comma (``gc a.py,`` then ``b.py``, but not
+    ``rg TODO,``) and right after a pipe (``gc a.py |`` then
+    ``Select-Object -First 5``).
     """
-    text = "".join(current).rstrip()
-    return text.endswith(",") or (piped and not text)
+    text = "".join(current)
+    return ends_in_array_separator(text) or (piped and not text.strip())
 
 
 def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, bool]]:

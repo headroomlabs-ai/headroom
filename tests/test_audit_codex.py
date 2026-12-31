@@ -128,6 +128,21 @@ class TestWindowsPowerShell:
     def test_a_limit_on_a_continued_line_is_a_partial_read(self, cmd):
         assert classify_command(cmd, WIN) == ("read", "C:\\repo\\src\\app.py", True)
 
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            ("gc a`,\ngc src\\util.py -Tail 5", ("read", "C:\\repo\\a,", False)),
+            ("rg TODO,\nGet-Content src\\app.py", ("search", None, False)),
+            (
+                "Get-Content src\\app.py,\n  src\\util.py -Tail 5",
+                ("read", "C:\\repo\\src\\app.py", True),
+            ),
+        ],
+        ids=["escaped-comma", "native-argument", "array-continues"],
+    )
+    def test_only_an_array_comma_continues_the_line(self, cmd, expected):
+        assert classify_command(cmd, WIN) == expected
+
     def test_quoted_path_with_spaces(self):
         _, path, _ = classify_command('Get-Content "src\\my file.py"', WIN)
         assert path == "C:\\repo\\src\\my file.py"

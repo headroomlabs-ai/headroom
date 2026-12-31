@@ -140,6 +140,30 @@ def get_content_paths(args: list[str]) -> list[str]:
     return [p for joined in paths for p in joined.split(ARRAY_SEP) if p]
 
 
+# A cmdlet name (Verb-Noun); its arguments can be arrays, a native program's cannot.
+_CMDLET_NAME = re.compile(r"^[a-z]+-[a-z]+$")
+
+
+def ends_in_array_separator(statement: str) -> bool:
+    """Whether ``statement`` ends in a ``,`` that continues an array on the next line.
+
+    Only an unescaped comma after a cmdlet's arguments does (``gc a.py,`` then
+    ``b.py``). A native program such as ``rg`` gets the comma as text, and so
+    does an escaped one (``gc a`,``), so the next line is a new statement.
+    """
+    text = statement.rstrip()
+    if not text.endswith(","):
+        return False
+    before = text[:-1]
+    if (len(before) - len(before.rstrip("`"))) % 2:
+        return False
+    words = before.split(None, 1)
+    if len(words) < 2:
+        return False
+    name = program_name(words[0], True)
+    return name in GET_CONTENT_NAMES or bool(_CMDLET_NAME.match(name))
+
+
 def _line_break_at(text: str, i: int) -> int:
     """Length of the line break (``\\n`` or ``\\r\\n``) starting at ``text[i]``, else 0."""
     if text.startswith("\r\n", i):
@@ -147,13 +171,19 @@ def _line_break_at(text: str, i: int) -> int:
     return 1 if text.startswith("\n", i) else 0
 
 
+def _continues(statement: str) -> bool:
+    """Whether a line break after ``statement`` continues it (a pipe or an array)."""
+    return statement.rstrip().endswith("|") or ends_in_array_separator(statement)
+
+
 def split_statements(text: str) -> list[str]:
     """The statements of a PowerShell command line, split at unquoted ``;`` and newlines.
 
     A backtick escapes the next character outside single quotes, so
     ``gc a`;b.txt`` is one statement, and a backtick before a line break (LF or
-    CRLF) continues the line. So does a line ending in ``|`` or ``,``: the
-    pipeline or array goes on. Empty statements are dropped.
+    CRLF) continues the line. So does a line ending in ``|`` (the pipeline goes
+    on) or in an array's ``,`` (see :func:`ends_in_array_separator`). Empty
+    statements are dropped.
     """
     statements: list[str] = []
     start = 0
@@ -169,7 +199,7 @@ def split_statements(text: str) -> list[str]:
                 quote = ""
         elif ch in "'\"":
             quote = ch
-        elif ch == ";" or (ch == "\n" and not text[start:i].rstrip().endswith(("|", ","))):
+        elif ch == ";" or (ch == "\n" and not _continues(text[start:i])):
             statements.append(text[start:i])
             start = i + 1
         i += 1

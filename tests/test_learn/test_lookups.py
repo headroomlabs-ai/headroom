@@ -504,3 +504,17 @@ def test_powershell_line_continuations(command):
         ("read", "src/app.py"),
         ("read", "src/util.py"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # A native program gets the comma as text: the next line is its own command.
+        ("rg TODO,\nGet-Content src/app.py", [("search", '"TODO," in .'), ("read", "src/app.py")]),
+        # So is an escaped comma in a filename.
+        ("gc a`,\r\ngc src/app.py -Tail 5", [("read", "a,"), ("read", "src/app.py")]),
+    ],
+    ids=["native-argument", "escaped-comma"],
+)
+def test_a_literal_comma_does_not_swallow_the_next_line(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected

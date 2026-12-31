@@ -6,6 +6,7 @@ import pytest
 
 from headroom.shell_words import (
     ARRAY_SEP,
+    ends_in_array_separator,
     get_content_paths,
     is_windows_dir,
     program_name,
@@ -114,6 +115,8 @@ def test_get_content_paths(command, paths):
         ("gc a.py `\r\n  -Raw", ["gc a.py `\r\n  -Raw"]),
         ("gc a.py |\n  Select-Object -First 5", ["gc a.py |\n  Select-Object -First 5"]),
         ("gc a.py,\r\n  b.py", ["gc a.py,\r\n  b.py"]),
+        ("rg TODO,\ngc a.py", ["rg TODO,", "gc a.py"]),
+        ("gc a`,\ngc b.py", ["gc a`,", "gc b.py"]),
     ],
 )
 def test_split_statements(text, statements):
@@ -123,3 +126,23 @@ def test_split_statements(text, statements):
 @pytest.mark.parametrize("text", ["gc a.py `\n  -Raw", "gc a.py `\r\n  -Raw", "gc `\na.py -Raw"])
 def test_a_backtick_line_continuation_is_whitespace(text):
     assert split_powershell(text) == ["gc", "a.py", "-Raw"]
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("gc a.py,", True),
+        ("Get-Content -Path a.py, ", True),
+        ("Select-String -Path a.py,", True),
+        ("gc 'a.py',", True),
+        ("gc a``,", True),  # an escaped backtick, then a real comma
+        ("rg TODO,", False),
+        ("git.exe log --format=%h,", False),
+        ("gc a`,", False),
+        ("gc 'a,'", False),
+        ("gc,", False),
+        ("gc a.py", False),
+    ],
+)
+def test_ends_in_array_separator(statement, expected):
+    assert ends_in_array_separator(statement) is expected
