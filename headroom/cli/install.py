@@ -681,6 +681,19 @@ def _restore_after_failed_removal(manifest: DeploymentManifest, *, had_mutations
     try:
         # Not _restore_deployment: the old proxy may still hold the port.
         restored = _restore_supervisor(manifest)
+        # Removal unloaded the launchd job, and installing does not load it again.
+        launchd = sys.platform == "darwin" and restored.supervisor_kind != SupervisorKind.NONE.value
+        note = ""
+        if not probe_ready(restored.health_url):
+            # _start_deployment loads a service's job itself, but not a task's.
+            if launchd and restored.supervisor_kind == SupervisorKind.TASK.value:
+                start_supervisor(restored)
+            _start_deployment(restored)
+        elif launchd:
+            note = (
+                " Its launchd job is not loaded; once port "
+                f"{restored.port} is free, run `headroom install apply --profile {manifest.profile}`."
+            )
         routing_lost = had_mutations and not restored.mutations
         if routing_lost and probe_ready(restored.health_url):
             _activate_deployment_mutations(restored)
@@ -695,7 +708,7 @@ def _restore_after_failed_removal(manifest: DeploymentManifest, *, had_mutations
             " The previous supervisor was restored, but tool routing was not because the "
             f"proxy is not ready. Run `headroom install apply --profile {manifest.profile}`."
         )
-    return " The previous supervisor was restored."
+    return f" The previous supervisor was restored.{note}"
 
 
 def _apply_manifest(manifest: DeploymentManifest) -> None:

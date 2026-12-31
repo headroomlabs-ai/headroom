@@ -1348,6 +1348,8 @@ def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monke
         artifacts=[],
         mutations=["routing"],
         health_url="http://127.0.0.1:8787/readyz",
+        supervisor_kind="task",
+        port=8787,
     )
     new = SimpleNamespace(profile="default", artifacts=[], mutations=[])
     calls: list[str] = []
@@ -1366,11 +1368,14 @@ def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monke
     monkeypatch.setattr(inst, "probe_ready", lambda url: True)
     monkeypatch.setattr(inst, "_activate_deployment_mutations", lambda m: calls.append("mutations"))
     monkeypatch.setattr(inst, "_start_deployment", lambda m: calls.append("start"))
+    monkeypatch.setattr(inst, "start_supervisor", lambda m: calls.append("load"))
+    monkeypatch.setattr(inst, "sys", SimpleNamespace(platform="darwin"))
 
     with pytest.raises(click.ClickException) as exc:
         inst._apply_manifest(new)
 
     assert calls == ["supervisor", "mutations"]
+    assert "launchd job is not loaded" in exc.value.message
     assert "previous supervisor was restored" in exc.value.message
 
     # With the old proxy down, routing cannot come back; the error must say so.
@@ -1379,6 +1384,7 @@ def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monke
     with pytest.raises(click.ClickException) as exc:
         inst._apply_manifest(new)
     assert "tool routing was not" in exc.value.message
+    assert calls[2:] == ["supervisor", "load", "start"]
 
 
 def test_install_apply_uses_requested_profile_for_recovery_snapshot(
