@@ -68,7 +68,8 @@ def resolve_markers_in_response(response: Any, *, store: CompressionStore | None
     Walks the full response structure rather than picking out
     provider-specific fields (``content`` blocks, ``message.content``,
     Responses-API ``output`` items, ...) so it stays correct regardless of
-    where a marker ends up, and doesn't need per-provider maintenance.
+    where a marker ends up, and doesn't need per-provider maintenance. Signed
+    thinking blocks are left as they are: the provider rejects an edited one.
     """
     resolved_store = store or get_compression_store()
     if isinstance(response, str):
@@ -76,6 +77,8 @@ def resolve_markers_in_response(response: Any, *, store: CompressionStore | None
     if isinstance(response, list):
         return [resolve_markers_in_response(item, store=resolved_store) for item in response]
     if isinstance(response, dict):
+        if response.get("type") in ("thinking", "redacted_thinking"):
+            return response
         return {
             key: resolve_markers_in_response(value, store=resolved_store)
             for key, value in response.items()
