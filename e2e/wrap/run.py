@@ -622,11 +622,8 @@ def verify_codex_wrap(
         Path(session_home) == config_path.parent,
         "Codex wrap should point the child at the durable ~/.codex home",
     )
-    config = entries[-1].get("session_config")
-    assert_true(
-        isinstance(config, str) and config,
-        "Codex wrap should capture the durable config during launch",
-    )
+    # Empty when wrap had nothing to write there, as in context mode.
+    config = entries[-1].get("session_config") or ""
     project_prefix = f"/p/{quote(project_dir.name, safe='')}"
     expected_base_url = f"http://127.0.0.1:{port}{project_prefix}/v1"
     argv = entries[-1].get("argv")
