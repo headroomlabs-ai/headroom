@@ -438,7 +438,9 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
                 if block.get("type") == "tool_result":
                     has_tool_result = True
                 elif block.get("type") == "text":
-                    text = block.get("text") or ""
+                    text = block.get("text")
+                    if not isinstance(text, str):
+                        continue
                     if "[Request interrupted by user" in text:
                         events.append(
                             SessionEvent(

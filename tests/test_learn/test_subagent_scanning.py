@@ -154,6 +154,8 @@ def test_prompt_stored_as_text_blocks_is_a_user_message(tmp_path: Path) -> None:
         line(result, text("note next to a result")),
         line(text("[Request interrupted by user]")),
         line(text(" ")),
+        # Not text at all: skipped, and the prompts around it still count.
+        line({"type": "text", "text": {"message": "opaque"}}, {"type": "text", "text": 7}),
         line(text("x" * 600)),
     ]
     path.write_text("\n".join(json.dumps(entry) for entry in lines))
