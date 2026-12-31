@@ -24,9 +24,8 @@ A malicious site can use DNS rebinding to make a victim's browser send
 requests to ``127.0.0.1`` while the ``Host:`` header (and the JS
 ``fetch`` URL) still reads ``attacker.com``. From the proxy's point of
 view ``request.client.host`` is ``127.0.0.1`` (the browser, which IS on
-loopback) and the IP check passes. The proxy ships a wide-open CORS
-policy (``allow_origins=['*']``), so attacker JS can then read the
-response.
+loopback) and the IP check passes. The proxy's default CORS policy allows
+no cross-origin reads, but same-origin rebinding still needs the Host check.
 
 To close that gap the guard also requires the ``Host:`` header to name
 loopback — ``127.0.0.1[:port]``, ``[::1][:port]``, or
@@ -43,6 +42,8 @@ import ipaddress
 import os
 import socket
 import struct
+from typing import Any
+from urllib.parse import urlsplit
 
 try:
     from fastapi import HTTPException, Request
@@ -53,12 +54,15 @@ except ImportError:  # pragma: no cover - fastapi is a hard dep in practice
 
 __all__ = [
     "LOOPBACK_HOSTS",
+    "effective_request_scheme",
     "get_container_host_gateway",
     "is_container_environment",
     "is_container_host_gateway",
     "is_ip_literal_host_header",
     "is_loopback_host",
     "is_loopback_host_header",
+    "normalize_http_scheme",
+    "origin_http_scheme",
     "require_loopback",
     "require_loopback_or_container_gateway",
     "require_same_origin",
@@ -375,6 +379,82 @@ def require_loopback_or_container_gateway(request: Request) -> None:  # type: ig
         raise HTTPException(status_code=404)
 
 
+def _normalized_http_origin(value: str) -> tuple[str, str, int] | None:
+    """Return a normalized HTTP(S) origin tuple."""
+
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if port is None:
+        port = 80 if scheme == "http" else 443
+    return scheme, parsed.hostname.lower(), port
+
+
+def normalize_http_scheme(value: str) -> str:
+    """Map a URL scheme onto the browser-facing ``http``/``https`` pair."""
+    scheme = value.strip().lower()
+    if scheme in {"http", "ws"}:
+        return "http"
+    if scheme in {"https", "wss"}:
+        return "https"
+    return ""
+
+
+def origin_http_scheme(origin: str) -> str:
+    """Return the effective http/https scheme of an Origin header value."""
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return ""
+    return normalize_http_scheme(parsed.scheme)
+
+
+def effective_request_scheme(request: Any) -> str:
+    """Return the effective http/https scheme a browser used to reach *request*.
+
+    Trusted forwarded proto (from a configured gateway CIDR) wins. Otherwise a
+    valid ``X-Forwarded-Proto`` from a loopback peer is honored — a same-host
+    TLS reverse proxy (Caddy, nginx) connects over loopback — and finally the
+    request/websocket URL scheme is used with ``ws``/``wss`` mapped to
+    ``http``/``https``.
+    """
+    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
+
+    forwarded_proto = trusted_forwarded_headers(request)["proto"]
+    scheme = normalize_http_scheme(forwarded_proto.split(",", 1)[0])
+    if scheme:
+        return scheme
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    if is_loopback_host(peer):
+        headers = getattr(request, "headers", None)
+        try:
+            raw = headers.get("x-forwarded-proto") if headers is not None else None
+        except AttributeError:
+            raw = None
+        if isinstance(raw, bytes):
+            raw = raw.decode("latin-1", "replace")
+        scheme = normalize_http_scheme(str(raw or "").split(",", 1)[0])
+        if scheme:
+            return scheme
+    url = getattr(request, "url", None)
+    scheme = normalize_http_scheme(str(getattr(url, "scheme", "") or ""))
+    if scheme:
+        return scheme
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict):
+        scheme = normalize_http_scheme(str(scope.get("scheme") or ""))
+        if scheme:
+            return scheme
+    return "http"
+
+
 def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
     """FastAPI dependency: reject cross-origin browser requests on mutating routes.
 
@@ -387,21 +467,30 @@ def require_same_origin(request: Request) -> None:  # type: ignore[valid-type]
     does not stop this: CORS only blocks the attacker's JS from *reading* the
     response, not the server from acting on the request.
 
-    Reject when ``Origin`` is present and does not itself name a loopback
-    host, or is the opaque literal ``"null"`` (sandboxed iframe / ``file://``
-    page). Requests with no ``Origin`` header (CLI tools, curl, ``TestClient``,
-    same-origin simple navigations) pass through unchanged -- a real browser
-    always sets ``Origin`` on cross-origin fetch/XHR.
+    Reject when ``Origin`` is present and is the opaque literal ``"null"``
+    (sandboxed iframe / ``file://`` page), or does not match this request's own
+    effective scheme and ``Host:`` (host and port). The read/WebSocket origin
+    allowlists are not consulted here. Requests with no ``Origin`` header (CLI
+    tools, curl, ``TestClient``, same-origin simple navigations) pass through
+    unchanged -- a real browser always sets ``Origin`` on cross-origin
+    fetch/XHR.
     """
     if HTTPException is None:  # pragma: no cover - defensive
         raise RuntimeError("FastAPI is required for the same-origin guard")
 
     headers = getattr(request, "headers", None)
-    origin = headers.get("origin") if headers is not None else None
+    if headers is None:
+        return
+    origin = headers.get("origin")
     if not origin:
         return
     if origin == "null":
         raise HTTPException(status_code=403, detail="cross-origin request rejected")
-    host_part = origin.split("://", 1)[-1].split("/", 1)[0]
-    if not is_loopback_host_header(host_part):
+
+    host_header = headers.get("host")
+    if not host_header:
+        raise HTTPException(status_code=403, detail="cross-origin request rejected")
+    request_scheme = effective_request_scheme(request)
+    expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
+    if expected_origin is None or _normalized_http_origin(origin) != expected_origin:
         raise HTTPException(status_code=403, detail="cross-origin request rejected")

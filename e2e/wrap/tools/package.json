@@ -7,8 +7,8 @@
     "test": "node --test --test-concurrency=1 --test-reporter=tap dependency-regression.test.cjs"
   },
   "dependencies": {
-    "@openai/codex": "0.172.0",
-    "openclaw": "2026.11.2"
+    "@openai/codex": "0.177.4",
+    "openclaw": "2026.12.10"
   },
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -19,17 +19,18 @@
     "cross-spawn": "7.1.2",
     "css-what": "8.1.0",
     "semver": "7.8.6",
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "zod": "4.6.7",
     "openclaw": {
-      "minimatch": "11.0.10",
+      "minimatch": "11.0.31",
+      "parse5": "8.1.1",
       "undici": "8.12.3"
     }
   },
   "allowScripts": {
-    "@google/genai@2.27.0": true,
+    "@google/genai@2.32.0": true,
     "esbuild@0.28.2": true,
     "protobufjs@7.6.6": true,
-    "openclaw@2026.11.2": true
+    "openclaw@2026.12.10": true
   }
 }

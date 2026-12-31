@@ -781,23 +781,65 @@ class TestCCRResponseHandling:
         assert result is mixed_response
 
     @pytest.mark.asyncio
-    async def test_handle_response_mixed_tools_responses_still_skips(self):
+    async def test_handle_response_mixed_tools_responses_answers_client_calls_not_run(self):
         """Responses API: a function_call can be the item a reasoning item
-        requires next, so a sibling is not dropped there; the turn is handed
-        back unchanged as before (#839)."""
+        requires next, so the turn is replayed whole and the client call gets
+        a "not run" output next to the retrieval; the model decides again."""
+        from headroom.ccr.tool_calls import NOT_RUN_OUTPUT
+
         store = get_compression_store()
         hash_key = store.store(original="[1,2,3]", compressed="[]")
 
         handler = CCRResponseHandler()
+        output = [
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "e"},
+            {
+                "type": "function_call",
+                "call_id": "call_user",
+                "name": "read_file",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_ccr",
+                "name": CCR_TOOL_NAME,
+                "arguments": json.dumps({"hash": hash_key}),
+            },
+        ]
+        final = {
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]
+        }
+        sent: list = []
+
+        async def mock_api_call(messages, tools):
+            sent.append(list(messages))
+            return final
+
+        result = await handler.handle_response(
+            {"output": output},
+            [],
+            None,
+            mock_api_call,
+            "openai_responses",
+            answer_client_calls=True,
+        )
+
+        assert result is final
+        replay = sent[0]
+        assert replay[:3] == output
+        outputs = {item["call_id"]: item["output"] for item in replay[3:]}
+        assert outputs["call_user"] == NOT_RUN_OUTPUT
+        assert "[1,2,3]" in outputs["call_ccr"]
+
+    @pytest.mark.asyncio
+    async def test_handle_response_responses_call_it_cannot_answer_skips(self):
+        """A client call type the proxy cannot answer for keeps the turn as it is."""
+        store = get_compression_store()
+        hash_key = store.store(original="[1,2,3]", compressed="[]")
         mixed_response = {
             "output": [
-                {"type": "reasoning", "id": "rs_1", "summary": []},
-                {
-                    "type": "function_call",
-                    "call_id": "call_user",
-                    "name": "read_file",
-                    "arguments": "{}",
-                },
+                {"type": "local_shell_call", "call_id": "call_sh", "action": {}},
+                {"type": "function_call", "call_id": "call_user", "name": "f", "arguments": "{}"},
                 {
                     "type": "function_call",
                     "call_id": "call_ccr",
@@ -808,12 +850,36 @@ class TestCCRResponseHandling:
         }
 
         async def mock_api_call(messages, tools):
-            raise AssertionError("no continuation for a Responses mixed turn")
+            raise AssertionError("no continuation")
 
-        result = await handler.handle_response(
+        result = await CCRResponseHandler().handle_response(
+            mixed_response, [], None, mock_api_call, "openai_responses", answer_client_calls=True
+        )
+        assert result is mixed_response
+
+    @pytest.mark.asyncio
+    async def test_handle_response_chained_responses_turn_skips(self):
+        """With previous_response_id the history is not in ``messages``; no replay."""
+        store = get_compression_store()
+        hash_key = store.store(original="[1,2,3]", compressed="[]")
+        mixed_response = {
+            "output": [
+                {"type": "function_call", "call_id": "call_user", "name": "f", "arguments": "{}"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_ccr",
+                    "name": CCR_TOOL_NAME,
+                    "arguments": json.dumps({"hash": hash_key}),
+                },
+            ]
+        }
+
+        async def mock_api_call(messages, tools):
+            raise AssertionError("no continuation")
+
+        result = await CCRResponseHandler().handle_response(
             mixed_response, [], None, mock_api_call, "openai_responses"
         )
-
         assert result is mixed_response
 
 
@@ -1041,3 +1107,24 @@ class TestExtractAssistantMessageEdgeCases:
         resp = {"choices": [{"message": {"content": "hi", "tool_calls": [{"id": "1"}]}}]}
         msg = handler._extract_assistant_message(resp, "openai")
         assert msg == {"role": "assistant", "content": "hi", "tool_calls": [{"id": "1"}]}
+
+
+def test_only_a_retrieval_that_found_its_content_is_reported_as_served(monkeypatch):
+    """Telemetry counts retrievals the proxy served. A hash that has expired
+    or was never stored was asked for, not served."""
+    from headroom.ccr import response_handler
+
+    reset_compression_store()
+    kept = get_compression_store().store(original="[1, 2, 3]", compressed="[1]")
+    served: list[str] = []
+    monkeypatch.setattr(
+        response_handler, "note_server_retrieval", lambda marker, calls=0: served.append(marker)
+    )
+
+    def call(hash_key: str) -> dict:
+        return {"type": "tool_use", "id": f"t{hash_key}", "name": CCR_TOOL_NAME, "input": {"hash": hash_key}}  # fmt: skip
+
+    CCRResponseHandler().serve_withheld_retrievals([call(kept), call("0" * 24)])
+    reset_compression_store()
+
+    assert served == [kept]

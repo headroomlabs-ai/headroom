@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "headroom-ai"
-version = "0.46.0"
+version = "0.47.0"
 description = "Compress tool outputs, logs, JSON and chat history before each LLM call. Fewer input tokens, same answers; in-process, no API key. Library, proxy and MCP server."
 # PyPI renders this file; GitHub renders README.md. Keep the two in step on the
 # install commands and the savings claim (README.md "Proof" is the source).
@@ -76,7 +76,7 @@ dependencies = [
     # <1.46: 1.46.0 (2026-12-04) changed get_logger(), and fastapi 0.165.1's own
     # telemetry still calls it the old way, so the proxy answered every request,
     # /health included, with a 500. Lift once fastapi or opentelemetry fixes it.
-    "opentelemetry-api>=1.45.2,<1.46",
+    "opentelemetry-api>=1.45.2,<1.47",
     # AST-aware code slicing (CodeCompressor); binary wheel. 0.44.1 is excluded:
     # that PyPI release was a compromised supply-chain build shipping an
     # info-stealer `sg.exe` (Trojan:Win64/Lazy!MTB) alongside the real binary
@@ -159,7 +159,7 @@ vertex = [
 # logic continues to work.  See issue #1216.
 code = [
     "tree-sitter-language-pack>=0.10.0,<1.0",
-    "tree-sitter>=0.26.0,<0.27",
+    "tree-sitter>=0.26.0,<0.28",
 ]
 # ML-based compression with Kompress (ModernBERT).
 # (The legacy [llmlingua] extra was removed in 0.9.x — no live code path used it.
@@ -348,7 +348,7 @@ dev = [
     "pytest-cov>=4.0.0",
     "pytest-asyncio>=0.21.0",
     "jsonschema>=4.23.0,<5.0",  # Validate versioned release evidence contracts
-    "ruff==0.17.4",
+    "ruff==0.17.8",
     "mypy>=1.0.0",
     "pre-commit>=3.0.0",
     "openai>=1.0.0",

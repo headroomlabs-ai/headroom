@@ -14,6 +14,8 @@ from click.testing import CliRunner
 from headroom.cli import wrap as wrap_mod
 from headroom.cli.main import main
 
+_KIMI_BIN = str(Path(sys.executable).parent / "kimi")
+
 
 @pytest.fixture
 def runner() -> CliRunner:
@@ -96,7 +98,7 @@ def test_wrap_kimi_launch(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(
@@ -131,7 +133,7 @@ def test_project_name(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "kimi", "--port", "7000"])
 
@@ -198,7 +200,7 @@ def test_port_fallback(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "kimi", "--port", "9999"])
@@ -263,7 +265,7 @@ def test_wrap_kimi_custom_api_url(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(
@@ -289,7 +291,7 @@ def test_wrap_kimi_no_proxy(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "kimi", "--no-proxy"])
@@ -312,7 +314,7 @@ def test_wrap_kimi_learn_memory(
     def fake_launch_tool(**kwargs: Any) -> None:  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch.object(wrap_mod.shutil, "which", return_value="kimi"):
+    with patch.object(wrap_mod.shutil, "which", return_value=_KIMI_BIN):
         with patch.object(wrap_mod, "_launch_tool", side_effect=fake_launch_tool):
             with patch.object(wrap_mod, "_project_name_from_cwd", return_value=None):
                 result = runner.invoke(main, ["wrap", "kimi", "--learn", "--memory"])

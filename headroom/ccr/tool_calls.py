@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.tool_name_policy import extract_tool_name
 
-from .tool_injection import CCR_TOOL_NAME, parse_tool_call
+from .tool_injection import CCR_TOOL_NAME, parse_tool_arguments, parse_tool_call
 
 _CLIENT_CCR_TOOL_ALIASES = frozenset(
     {
@@ -25,6 +25,7 @@ class CCRToolCall:
     tool_call_id: str
     hash_key: str
     tool_name: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 def extract_tool_calls(response: dict[str, Any], provider: str) -> list[dict[str, Any]]:
@@ -110,6 +111,46 @@ def drop_tool_calls(
     return response
 
 
+NOT_RUN_OUTPUT = (
+    "Not run: this call was made in the same step as headroom_retrieve, which "
+    "the proxy answered first. Call it again if you still need it."
+)
+
+# Output items the client runs, with the output item that answers each. None:
+# the answer has a shape this proxy cannot stand in for, so a round with one
+# next to a retrieval is not continued.
+RESPONSES_CLIENT_CALLS: dict[str, str | None] = {
+    "function_call": "function_call_output",
+    "custom_tool_call": "custom_tool_call_output",
+    "local_shell_call": None,
+    "shell_call": None,
+    "apply_patch_call": None,
+    "computer_call": None,
+}
+
+
+def responses_not_run_outputs(output_items: Any) -> list[dict[str, Any]] | None:
+    """A "not run" output for each client call in a Responses turn.
+
+    Replaying a turn whose client calls go unanswered is rejected, and
+    removing them can orphan the reasoning item before them, so a turn that
+    also called ``headroom_retrieve`` continues with these answers instead.
+    None when a call has no output shape the proxy can stand in for.
+    """
+    answers: list[dict[str, Any]] = []
+    for item in output_items if isinstance(output_items, list) else []:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind not in RESPONSES_CLIENT_CALLS or is_ccr_tool_call(item):
+            continue
+        output_type = RESPONSES_CLIENT_CALLS[kind]
+        if output_type is None:
+            return None
+        answers.append(
+            {"type": output_type, "call_id": item.get("call_id"), "output": NOT_RUN_OUTPUT}
+        )
+    return answers
+
+
 def is_ccr_tool_call(tool_call: dict[str, Any]) -> bool:
     """Return true when a provider-native tool call names the CCR retrieval tool."""
     return (
@@ -141,7 +182,9 @@ def has_ccr_retrieve_tool(tools: Any) -> bool:
 def client_retrieval_tool_name(tools: list[dict[str, Any]] | None) -> str | None:
     """Select the canonical retrieval tool, or a default Headroom MCP alias."""
     alias = None
-    for tool in tools or ():
+    for tool in tools if isinstance(tools, list) else ():
+        if not isinstance(tool, dict):
+            continue  # malformed entries are the provider's to reject
         name = extract_tool_name(tool)
         if name == CCR_TOOL_NAME:
             return name
@@ -192,7 +235,12 @@ def parse_ccr_tool_calls(
             if isinstance(function_call, dict) and function_call.get("id"):
                 tool_name = str(function_call.get("name", CCR_TOOL_NAME))
         ccr_calls.append(
-            CCRToolCall(tool_call_id=tool_call_id, hash_key=hash_key, tool_name=tool_name)
+            CCRToolCall(
+                tool_call_id=tool_call_id,
+                hash_key=hash_key,
+                tool_name=tool_name,
+                arguments=parse_tool_arguments(tool_call, provider),
+            )
         )
 
     return ccr_calls, other_calls
