@@ -49,10 +49,10 @@
   "overrides": {
     "effect": "$effect",
     "esbuild": "^0.28.2",
-    "glob": "14.0.7",
+    "glob": "15.0.20",
     "minimatch": "11.0.31",
     "cross-spawn": "7.1.2",
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "zod": "4.6.7",
     "toml": "5.0.1",
     "tar": "8.2.3",
