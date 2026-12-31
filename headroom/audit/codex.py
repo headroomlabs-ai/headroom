@@ -131,8 +131,12 @@ def _is_output_redirect_op(tok: str) -> bool:
     return bool(re.fullmatch(r"\d*(?:>>?)", tok))
 
 
-def _is_input_redirect_op(tok: str) -> bool:
-    return bool(re.fullmatch(r"\d*<", tok))
+def _is_stdin_file_op(tok: str) -> bool:
+    return bool(re.fullmatch(r"0?<", tok))
+
+
+def _is_stdin_redirect_op(tok: str) -> bool:
+    return bool(re.fullmatch(r"0?(?:<<<|<<?|<&)", tok))
 
 
 def _is_any_redirect_op(tok: str) -> bool:
@@ -144,28 +148,24 @@ def _read_file_operands(prog: str, args: list[str]) -> list[str]:
 
     Handles grouped short options (``-qn 5``, ``-vn 5``), attached values
     (``-n5``, ``--lines=5``), ``--`` end-of-options, and ``sed`` implicit vs.
-    explicit (``-e``/``-f``) scripts. Explicit ``-`` stdin operands are omitted
+    explicit (``-e``/``-f``) scripts including GNU reordered options
+    (``sed README.md -n -e '1p'``). Explicit ``-`` stdin operands are omitted
     so callers may fall back to redirected stdin when present.
     """
     short_vals = _READ_SHORT_VALUE_OPTS.get(prog, frozenset())
     long_vals = _READ_LONG_VALUE_OPTS.get(prog, frozenset())
-    saw_sed_script = False
-    operands: list[str] = []
+    saw_explicit_sed_script = False
+    positionals: list[str] = []
     i = 0
     while i < len(args):
         tok = args[i]
         if tok == "--":
-            for rest in args[i + 1 :]:
-                if prog == "sed" and not saw_sed_script:
-                    saw_sed_script = True
-                    continue
-                if rest != "-":
-                    operands.append(rest)
+            positionals.extend(args[i + 1 :])
             break
         if tok.startswith("--"):
             opt_name = tok.split("=", 1)[0]
             if prog == "sed" and opt_name in ("--expression", "--file"):
-                saw_sed_script = True
+                saw_explicit_sed_script = True
             if "=" in tok:
                 i += 1
             elif opt_name in long_vals:
@@ -174,32 +174,28 @@ def _read_file_operands(prog: str, args: list[str]) -> list[str]:
                 i += 1
             continue
         if len(tok) > 1 and tok.startswith("-"):
-            # Handle obsolete `head -50` / `tail -50` and grouped short flags like `-qn 5` or `-qn5`.
             flags = tok[1:]
             consumed_next = False
             for idx, ch in enumerate(flags):
                 if ch in short_vals:
                     if prog == "sed" and ch in ("e", "f"):
-                        saw_sed_script = True
+                        saw_explicit_sed_script = True
                     if idx == len(flags) - 1:
                         consumed_next = True
                     break
             i += 2 if consumed_next else 1
             continue
-        if prog == "sed" and not saw_sed_script:
-            saw_sed_script = True
-            i += 1
-            continue
-        if tok != "-":
-            operands.append(tok)
+        positionals.append(tok)
         i += 1
-    return operands
+    if prog == "sed" and not saw_explicit_sed_script and positionals:
+        positionals = positionals[1:]
+    return [p for p in positionals if p != "-"]
 
 
 def _resolve_read_path(
     prog: str,
     args: list[str],
-    stdin_targets: list[str],
+    effective_stdin: str | None,
     workdir: str,
 ) -> str | None:
     """Resolve the input file path for a recognized read command without fabricating paths."""
@@ -209,8 +205,8 @@ def _resolve_read_path(
         if candidates:
             return _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
         return None
-    if stdin_targets:
-        return _resolve_path(stdin_targets[0], workdir)
+    if effective_stdin:
+        return _resolve_path(effective_stdin, workdir)
     return None
 
 
@@ -343,35 +339,45 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
     return tokens
 
 
-def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[tuple[list[str], list[str]]]:
-    """Split ``(token, is_operator)`` pairs into ``(words, stdin_targets)`` segments."""
-    segments: list[tuple[list[str], list[str]]] = []
+def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[tuple[list[str], str | None]]:
+    """Split ``(token, is_operator)`` pairs into ``(words, effective_stdin)`` segments.
+
+    Redirections are evaluated left-to-right within each segment: a later fd-0
+    file redirect (``<`` / ``0<``) overrides an earlier one, a later non-file
+    stdin redirect (``</dev/null``, ``<<<``, ``<<``, ``0<&``) clears it, and
+    non-stdin descriptors (``3<``, ``2>``, etc.) leave ``effective_stdin`` unchanged.
+    """
+    segments: list[tuple[list[str], str | None]] = []
     current: list[str] = []
-    stdins: list[str] = []
+    effective_stdin: str | None = None
+    saw_redirect = False
     idx = 0
     while idx < len(tokens):
         tok, is_op = tokens[idx]
         if is_op and tok in _SHELL_SEP_TOKENS:
-            if current or stdins:
-                segments.append((current, stdins))
+            if current or saw_redirect:
+                segments.append((current, effective_stdin))
                 current = []
-                stdins = []
+                effective_stdin = None
+                saw_redirect = False
             idx += 1
             continue
         if is_op and _is_any_redirect_op(tok):
-            if idx + 1 < len(tokens) and not tokens[idx + 1][1]:
-                target = tokens[idx + 1][0]
-                if _is_input_redirect_op(tok) and target != "/dev/null":
-                    stdins.append(target)
-                idx += 2
-            else:
-                idx += 1
+            saw_redirect = True
+            has_target = idx + 1 < len(tokens) and not tokens[idx + 1][1]
+            target = tokens[idx + 1][0] if has_target else None
+            if _is_stdin_redirect_op(tok):
+                if _is_stdin_file_op(tok) and target and target != "/dev/null":
+                    effective_stdin = target
+                else:
+                    effective_stdin = None
+            idx += 2 if has_target else 1
             continue
         if not is_op:
             current.append(tok)
         idx += 1
-    if current or stdins:
-        segments.append((current, stdins))
+    if current or saw_redirect:
+        segments.append((current, effective_stdin))
     return segments
 
 
@@ -530,30 +536,30 @@ def classify_command(
     """
     c = cmd.strip()
     shell_tokens: list[tuple[str, bool]] | None = None
-    segments: list[tuple[list[str], list[str]]] = []
-    stdin_targets: list[str] = []
+    segments: list[tuple[list[str], str | None]] = []
+    effective_stdin: str | None = None
     if direct_argv is not None:
         toks = [t for t in direct_argv if t]
     else:
         shell_tokens = _scan_shell_tokens(c)
         segments = _split_shell_segments(shell_tokens)
-        toks, stdin_targets = segments[0] if segments else ([], [])
+        toks, effective_stdin = segments[0] if segments else ([], None)
     if not toks:
         if direct_argv is None and shell_tokens is not None:
             edit_path = _extract_edit_path(c, [], workdir, shell_tokens=shell_tokens)
             if edit_path:
                 return "edit", edit_path, False
             if len(segments) > 1:
-                for seg_words, seg_stdins in segments[1:]:
+                for seg_words, seg_stdin in segments[1:]:
                     if not seg_words:
                         continue
                     cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
                     if cat == "read":
-                        if fpath is None and seg_stdins:
+                        if fpath is None and seg_stdin:
                             fpath = _resolve_read_path(
                                 seg_words[0].rsplit("/", 1)[-1],
                                 seg_words[1:],
-                                seg_stdins,
+                                seg_stdin,
                                 workdir,
                             )
                         return cat, fpath, partial
@@ -581,7 +587,7 @@ def classify_command(
     prog = toks[0].rsplit("/", 1)[-1]
 
     if prog in _READ_PROGS:
-        fpath = _resolve_read_path(prog, toks[1:], stdin_targets, workdir)
+        fpath = _resolve_read_path(prog, toks[1:], effective_stdin, workdir)
         partial = (
             prog in ("sed", "head", "tail")
             or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
@@ -595,16 +601,16 @@ def classify_command(
     if prog in _BUILD_PROGS:
         return "build/test", None, False
     if direct_argv is None and len(segments) > 1:
-        for seg_words, seg_stdins in segments[1:]:
+        for seg_words, seg_stdin in segments[1:]:
             if not seg_words:
                 continue
             cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
             if cat == "read":
-                if fpath is None and seg_stdins:
+                if fpath is None and seg_stdin:
                     fpath = _resolve_read_path(
                         seg_words[0].rsplit("/", 1)[-1],
                         seg_words[1:],
-                        seg_stdins,
+                        seg_stdin,
                         workdir,
                     )
                 return cat, fpath, partial

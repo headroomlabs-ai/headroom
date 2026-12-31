@@ -657,5 +657,26 @@ class TestCodexShellCommandSupport:
         assert m.read_calls == 3
         assert m.rereads_any == 2
 
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Left-to-right stdin redirection precedence (simple & compound)
+            ("cat < first.py < second.py", ("read", "/repo/second.py", False)),
+            ("cat < first.py 0< second.py", ("read", "/repo/second.py", False)),
+            ("true && cat < first.py < second.py", ("read", "/repo/second.py", False)),
+            # Non-stdin descriptor (fd 3) does not override stdin fd 0
+            ("cat < first.py 3< other.py", ("read", "/repo/first.py", False)),
+            # Later non-file stdin overrides clear earlier file stdin
+            ("cat < first.py </dev/null", ("read", None, False)),
+            ("cat < first.py <<< 'override'", ("read", None, False)),
+            ("cat < first.py 0<&3", ("read", None, False)),
+            # GNU sed reordered options (file operand before -e / -f)
+            ("sed README.md -n -e '1p'", ("read", "/repo/README.md", True)),
+            ("sed README.md -n -f rules.sed", ("read", "/repo/README.md", True)),
+        ],
+    )
+    def test_stdin_precedence_and_gnu_reordered_sed_options(self, command, expected):
+        assert classify_command(command, workdir="/repo") == expected
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
