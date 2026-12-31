@@ -1374,8 +1374,7 @@ def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monke
     with pytest.raises(click.ClickException) as exc:
         inst._apply_manifest(new)
 
-    assert calls == ["supervisor", "mutations"]
-    assert "launchd job is not loaded" in exc.value.message
+    assert calls == ["supervisor", "load", "mutations"]
     assert "previous supervisor was restored" in exc.value.message
 
     # With the old proxy down, routing cannot come back; the error must say so.
@@ -1384,7 +1383,16 @@ def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monke
     with pytest.raises(click.ClickException) as exc:
         inst._apply_manifest(new)
     assert "tool routing was not" in exc.value.message
-    assert calls[2:] == ["supervisor", "load", "start"]
+    assert calls[3:] == ["supervisor", "load", "start"]
+
+    # A service job would start a second proxy, so it is left for `restart`.
+    previous.supervisor_kind = "service"
+    monkeypatch.setattr(inst, "probe_ready", lambda url: True)
+    calls.clear()
+    with pytest.raises(click.ClickException) as exc:
+        inst._apply_manifest(new)
+    assert "load" not in calls
+    assert "headroom install restart --profile default" in exc.value.message
 
 
 def test_install_apply_uses_requested_profile_for_recovery_snapshot(
