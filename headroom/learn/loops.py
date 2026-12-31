@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -68,11 +70,21 @@ _PAGINATION_RE = re.compile("|".join(_PAGINATION_PATTERNS), re.IGNORECASE)
 # Collapse any remaining bare integers so e.g. line numbers / byte offsets in
 # otherwise identical commands do not split a loop into singletons.
 _INT_RE = re.compile(r"\b\d+\b")
-# ...except in a word that names a file (a path separator or an extension):
-# there the number says which file, so `cat reports/0.txt` and
-# `cat reports/1.txt` are two reads, not one re-fetch.
-_PATH_WORD_RE = re.compile(r"[/\\]|\.[A-Za-z]")
-_DIR_SEPARATORS = "/\\"
+# ...except in a word that is a file operand (only path characters, with a
+# separator or an extension): there the number says which file, so
+# `cat reports/0.txt` and `cat reports/1.txt` are two reads, not one re-fetch.
+# A slice such as `.items[:10]` or `(gc a.txt)[0..99]` is not an operand.
+_PATH_OPERAND_RE = re.compile(r"""^['"]?[\w.~:@+=,/\\-]+['"]?$""")
+_PATH_HINT_RE = re.compile(r"[/\\]|\.[A-Za-z]")
+
+# A shell read whose operands are all absolute reads the same files from any
+# directory, so its working directory does not split its group.
+_SIMPLE_READ_PROGRAMS = frozenset(
+    {"cat", "head", "tail", "nl", "less", "more", "bat", "get-content", "gc", "type"}
+)
+_SHELL_SYNTAX_RE = re.compile(r"[;|&<>`$()\n]")
+_ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
+_WINDOWS_DIR_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
 
 # A loop's digest line shows its sample input cut to this many chars and its
 # first _DIGEST_MAX_INDICES message indices beside its full repeat count.
@@ -174,7 +186,7 @@ def _canonical_signature(tc: ToolCall) -> str:
     if tc.name.lower() in ("bash", "shell"):
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = " ".join(
-            word if _PATH_WORD_RE.search(word) else _INT_RE.sub("N", word) for word in raw.split()
+            word if _is_path_operand(word) else _INT_RE.sub("N", word) for word in raw.split()
         )
     # ``" ".join(split())`` collapses whitespace runs and strips, identically to
     # ``re.sub(r"\s+", " ", raw).strip()`` but without the regex engine walking the
@@ -183,19 +195,66 @@ def _canonical_signature(tc: ToolCall) -> str:
     return f"{tc.name.lower()}::{raw}"
 
 
-def _grouping_identity(tc: ToolCall, signature: str) -> str:
+def _is_path_operand(word: str) -> bool:
+    return bool(_PATH_OPERAND_RE.match(word) and _PATH_HINT_RE.search(word))
+
+
+def _grouping_identity(tc: ToolCall, signature: str, session_cwd: str | None = "") -> str:
     """``signature`` plus where a shell call ran, for grouping only.
 
     Codex records a ``workdir`` with each shell call: ``cat a.txt`` in two
-    directories reads two files. It stays out of the stored signature, whose
-    tokens :func:`apply_loop_weighting` matches against recommendations.
+    directories reads two files. A relative ``workdir`` is taken from the
+    session's directory, and one that is the session's directory (or none)
+    adds nothing, so every spelling of it groups together, as calls that
+    record no directory always have. A read of absolute paths ignores it. The
+    directory stays out of the stored signature, whose tokens
+    :func:`apply_loop_weighting` matches against recommendations.
     """
-    if tc.name.lower() in ("bash", "shell") and isinstance(tc.input_data, dict):
-        workdir = tc.input_data.get("workdir")
-        if isinstance(workdir, str) and workdir.strip():
-            where = workdir.strip()
-            return f"{signature}\x00{where.rstrip(_DIR_SEPARATORS) or where}"
-    return signature
+    if tc.name.lower() not in ("bash", "shell") or not isinstance(tc.input_data, dict):
+        return signature
+    command = tc.input_data.get("command")
+    if isinstance(command, str) and _reads_only_absolute_paths(command):
+        return signature
+    where = _call_directory(tc.input_data.get("workdir"), session_cwd)
+    return signature if where is None else f"{signature}\x00{where}"
+
+
+def _reads_only_absolute_paths(command: str) -> bool:
+    """Whether ``command`` is one plain read (``cat``, ``Get-Content`` ...) of absolute paths."""
+    if _SHELL_SYNTAX_RE.search(command):
+        return False
+    words = [word.strip("'\"") for word in command.split()]
+    if not words:
+        return False
+    program = re.split(r"[\\/]", words[0])[-1].lower().removesuffix(".exe")
+    operands = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
+    return (
+        program in _SIMPLE_READ_PROGRAMS
+        and bool(operands)
+        and all(_ABSOLUTE_RE.match(w) for w in operands)
+    )
+
+
+def _call_directory(workdir: object, session_cwd: str | None) -> str | None:
+    """Where a call ran, normalized; None when that is where its session started."""
+    if not isinstance(workdir, str) or not workdir.strip():
+        return None
+    base = session_cwd.strip() if isinstance(session_cwd, str) and session_cwd.strip() else None
+    where = workdir.strip()
+    if base is not None and not _ABSOLUTE_RE.match(where):
+        joiner = ntpath.join if _WINDOWS_DIR_RE.match(base) else posixpath.join
+        where = joiner(base, where)
+    where = _normalize_directory(where)
+    if base is not None and where == _normalize_directory(base):
+        return None
+    return where
+
+
+def _normalize_directory(path: str) -> str:
+    """``path`` without ``.``/``..``/trailing separators; Windows paths ignore case."""
+    if _WINDOWS_DIR_RE.match(path):
+        return ntpath.normpath(path).casefold()
+    return posixpath.normpath(path)
 
 
 def _group_key(signature: str) -> str:
@@ -285,7 +344,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(_grouping_identity(tc, sig))
+            key = _group_key(_grouping_identity(tc, sig, session.cwd))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by

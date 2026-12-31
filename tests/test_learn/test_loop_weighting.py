@@ -967,11 +967,20 @@ class TestShellCallsNameTheirFiles:
     """A number in a file name says which file; a pagination limit does not (#5443)."""
 
     @staticmethod
-    def _shell(commands: list[tuple[str, str]]) -> list[ToolCall]:
+    def _shell(commands: list[tuple[str, str | None]]) -> list[ToolCall]:
         return [
-            _call("Bash", f"call_{i}", {"command": command, "workdir": workdir}, msg_index=i)
+            _call(
+                "Bash",
+                f"call_{i}",
+                {"command": command, **({} if workdir is None else {"workdir": workdir})},
+                msg_index=i,
+            )
             for i, (command, workdir) in enumerate(commands)
         ]
+
+    def _loops(self, commands: list[tuple[str, str | None]], cwd: str | None = ""):
+        session = SessionData(session_id="s", tool_calls=self._shell(commands), cwd=cwd)
+        return detect_loops([session])
 
     @pytest.mark.parametrize(
         "commands",
@@ -1008,3 +1017,45 @@ class TestShellCallsNameTheirFiles:
     def test_signature_keeps_file_numbers_and_collapses_bare_ones(self):
         [call] = self._shell([("sed -n 12p reports/0.txt && sleep 3", "/repo")])
         assert _canonical_signature(call) == "bash::sed p reports/0.txt && sleep n"
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"jq '.items[:{10 * (n + 1)}]' reports.json", "/repo") for n in range(3)],
+            [(f"(Get-Content reports.txt)[0..{100 * (n + 1) - 1}]", "C:\\repo") for n in range(3)],
+        ],
+        ids=["jq-slice", "powershell-index"],
+    )
+    def test_growing_inline_slices_of_one_file_are_one_loop(self, commands):
+        [loop] = self._loops(commands)
+        assert loop.count == 3
+
+    @pytest.mark.parametrize(
+        ("command", "workdirs"),
+        [
+            ("cat /repo/notes.txt", ("/repo", "/repo/src", "/repo/tests")),
+            ("tail -n 20 /var/log/app.log", ("/repo", "/tmp", "/srv")),
+            ("Get-Content C:\\repo\\notes.txt", ("C:\\repo", "C:\\repo\\src", "D:\\")),
+        ],
+    )
+    def test_a_read_of_absolute_paths_groups_across_directories(self, command, workdirs):
+        [loop] = self._loops([(command, workdir) for workdir in workdirs])
+        assert loop.count == 3
+
+    def test_a_relative_read_from_different_directories_is_not_one_loop(self):
+        commands = [("cat notes.txt", w) for w in ("/repo", "/repo/src", "/repo/tests")]
+        assert self._loops(commands, cwd="/repo") == []
+
+    @pytest.mark.parametrize(
+        ("cwd", "workdirs"),
+        [
+            ("/repo", (None, "/repo", ".")),
+            ("/repo", ("/repo/", "./", "/repo/src/..")),
+            ("C:\\Repo", (None, "c:\\repo", "C:\\Repo\\")),
+            ("/repo", ("src", "/repo/src", "./src")),
+        ],
+        ids=["omitted-absolute-dot", "spellings", "windows-case", "relative-subdir"],
+    )
+    def test_spellings_of_one_directory_are_one_loop(self, cwd, workdirs):
+        [loop] = self._loops([("cat notes.txt", w) for w in workdirs], cwd=cwd)
+        assert loop.count == 3
