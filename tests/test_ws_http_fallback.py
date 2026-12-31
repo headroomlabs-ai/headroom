@@ -153,6 +153,31 @@ class TestWsHttpFallbackTimeout:
 
 
 class TestWsHttpFallback:
+    def test_fallback_honors_custom_http_url_override(self):
+        handler = _make_handler()
+        ws = FakeWebSocket()
+        captured: dict[str, str] = {}
+
+        class CapturingClient:
+            def stream(self, method, url, **kwargs):
+                captured["url"] = url
+                return FakeStreamResponse(200, ["data: [DONE]\n\n"])
+
+        handler.http_client = CapturingClient()
+        body = {"model": "deepseek-v4.1-flash", "input": "hi"}
+        asyncio.run(
+            handler._ws_http_fallback(
+                ws,
+                body,
+                json.dumps({"type": "response.create", "response": body}),
+                {"Authorization": "Bearer st-test"},
+                "req_custom",
+                http_url_override=("https://opencode.ai/inference/go/openai/v1/responses?foo=1"),
+            )
+        )
+
+        assert captured["url"] == ("https://opencode.ai/inference/go/openai/v1/responses?foo=1")
+
     def test_fallback_relays_sse_events(self):
         """HTTP fallback should relay SSE data lines as WS text messages."""
         handler = _make_handler()

@@ -820,3 +820,14 @@ async def test_live_http_non_chatgpt_json_body_falls_through_instead_of_400() ->
             os.environ.pop("HEADROOM_REQUIRE_RUST_CORE", None)
         else:
             os.environ["HEADROOM_REQUIRE_RUST_CORE"] = previous
+
+
+def test_live_websocket_url_converts_only_the_leading_scheme() -> None:
+    assert (
+        codex_live_websocket_url(
+            subscription=False,
+            base_url="https://gateway.test/http://relay.example",
+            path="/v1/live",
+        )
+        == "wss://gateway.test/http://relay.example/v1/live"
+    )
