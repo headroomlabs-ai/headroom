@@ -111,6 +111,23 @@ class TestWindowsPowerShell:
     def test_get_content_paths_come_from_its_parameters(self, cmd, path):
         assert classify_command(cmd, WIN)[:2] == ("read", path)
 
+    @pytest.mark.parametrize("cmd", [";", " ; ;", "\n"])
+    def test_separator_only_command_is_other(self, cmd):
+        assert classify_command(cmd, WIN) == ("other", None, False)
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "Get-Content src\\app.py |\nSelect-Object -First 10",
+            "Get-Content src\\app.py |\r\n  Select-Object -First 10",
+            "Get-Content src\\app.py `\n  -Tail 5",
+            "Get-Content src\\app.py `\r\n  -Tail 5",
+        ],
+        ids=["pipe-lf", "pipe-crlf", "backtick-lf", "backtick-crlf"],
+    )
+    def test_a_limit_on_a_continued_line_is_a_partial_read(self, cmd):
+        assert classify_command(cmd, WIN) == ("read", "C:\\repo\\src\\app.py", True)
+
     def test_quoted_path_with_spaces(self):
         _, path, _ = classify_command('Get-Content "src\\my file.py"', WIN)
         assert path == "C:\\repo\\src\\my file.py"
@@ -306,3 +323,19 @@ def test_windows_rereads_of_one_file_count_however_it_is_spelled(tmp_path):
     assert (r.read_calls, r.reads_partial, r.rereads_same_path) == (3, 1, 2)
     assert r.distinct_files_read == 1
     assert r.top_reread_files == [("foo.py", 3)]
+
+
+def test_a_separator_only_windows_call_does_not_abort_the_audit(tmp_path):
+    lines = [
+        _call("c1", ";", workdir=WIN),
+        _output("c1", "x"),
+        _call("c2", "Get-Content src\\foo.py", workdir=WIN),
+        _output("c2", "line\n" * 10),
+    ]
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "rollout.jsonl").write_text("\n".join(lines))
+
+    r = audit_codex(sessions)
+
+    assert (r.sessions, r.exec_calls, r.read_calls) == (1, 2, 1)

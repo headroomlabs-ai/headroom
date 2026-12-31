@@ -92,10 +92,14 @@ def split_powershell(text: str, *, mark_arrays: bool = False) -> list[str]:
                 continue
             else:
                 word.append(ch)
-        elif ch.isspace():
+        elif ch.isspace() or (ch == "`" and _line_break_at(text, i + 1)):
+            # A backtick ending a line continues the command: a word boundary.
             if in_word:
                 words.append("".join(word))
                 word, in_word = [], False
+            if ch == "`":
+                i += 1 + _line_break_at(text, i + 1)
+                continue
         else:
             in_word = True
             if ch in "'\"":
@@ -136,12 +140,20 @@ def get_content_paths(args: list[str]) -> list[str]:
     return [p for joined in paths for p in joined.split(ARRAY_SEP) if p]
 
 
+def _line_break_at(text: str, i: int) -> int:
+    """Length of the line break (``\\n`` or ``\\r\\n``) starting at ``text[i]``, else 0."""
+    if text.startswith("\r\n", i):
+        return 2
+    return 1 if text.startswith("\n", i) else 0
+
+
 def split_statements(text: str) -> list[str]:
     """The statements of a PowerShell command line, split at unquoted ``;`` and newlines.
 
     A backtick escapes the next character outside single quotes, so
-    ``gc a`;b.txt`` is one statement and a backtick before a newline continues
-    the line. Empty statements are dropped.
+    ``gc a`;b.txt`` is one statement, and a backtick before a line break (LF or
+    CRLF) continues the line. So does a line ending in ``|`` or ``,``: the
+    pipeline or array goes on. Empty statements are dropped.
     """
     statements: list[str] = []
     start = 0
@@ -150,14 +162,14 @@ def split_statements(text: str) -> list[str]:
     while i < n:
         ch = text[i]
         if ch == "`" and quote != "'":
-            i += 2
+            i += 1 + (_line_break_at(text, i + 1) or 1)
             continue
         if quote:
             if ch == quote:
                 quote = ""
         elif ch in "'\"":
             quote = ch
-        elif ch in ";\n":
+        elif ch == ";" or (ch == "\n" and not text[start:i].rstrip().endswith(("|", ","))):
             statements.append(text[start:i])
             start = i + 1
         i += 1

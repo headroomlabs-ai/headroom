@@ -530,6 +530,16 @@ def _heredoc_delimiter(line: str, quote: str = "") -> tuple[str | None, str]:
     return delimiter, quote
 
 
+def _continues_on_next_line(current: list[str], piped: bool) -> bool:
+    """Whether a PowerShell line break here continues the statement.
+
+    It does after an array comma (``gc a.py,`` then ``b.py``) and right after a
+    pipe (``gc a.py |`` then ``Select-Object -First 5``).
+    """
+    text = "".join(current).rstrip()
+    return text.endswith(",") or (piped and not text)
+
+
 def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, bool]]:
     """Split at unquoted ``;``, ``&&``, ``||``, ``|`` and newlines.
 
@@ -555,8 +565,10 @@ def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, b
             if ch == quote:
                 quote = ""
         elif ch == escape and i + 1 < len(command):
-            current.append(command[i : i + 2])
-            i += 2
+            # A PowerShell backtick before CRLF continues the line: keep both bytes.
+            width = 3 if windows and command.startswith("\r\n", i + 1) else 2
+            current.append(command[i : i + width])
+            i += width
             continue
         elif ch in "'\"":
             quote = ch
@@ -564,6 +576,8 @@ def _split_commands(command: str, *, windows: bool = False) -> list[tuple[str, b
             current.append(_OP + operator.group())
             i = operator.end()
             continue
+        elif windows and ch == "\n" and _continues_on_next_line(current, piped):
+            current.append(" ")
         elif ch in ";\n" or command.startswith(("&&", "||"), i) or ch == "|":
             parts.append(("".join(current), piped))
             current = []

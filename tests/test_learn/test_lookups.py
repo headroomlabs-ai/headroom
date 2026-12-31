@@ -488,3 +488,19 @@ def test_a_powershell_read_sent_to_a_file_is_not_a_lookup():
     assert (
         lookup_keys(_codex_windows("Get-Content src\\app.py > out.txt"), (Path("C:/repo"),)) == []
     )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-Content src\\app.py `\r\n  -Tail 5\r\ngc src\\util.py",
+        "Get-Content src\\app.py,\r\n  src\\util.py",
+        "Get-Content src\\app.py |\r\n  Select-Object -First 3\r\ngc src\\util.py",
+    ],
+    ids=["backtick-crlf", "array-crlf", "pipe-crlf"],
+)
+def test_powershell_line_continuations(command):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "src/app.py"),
+        ("read", "src/util.py"),
+    ]

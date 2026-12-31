@@ -165,7 +165,10 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
 
     if windows:
         # `gc a.py; gc b.py` is two statements: the first decides, like a pipeline's.
-        c = split_statements(c)[0]
+        statements = split_statements(c)
+        if not statements:  # only separators, e.g. a recorded `;`
+            return "other", None, False
+        c = statements[0]
         toks = _words(c, windows)
     prog = program_name(toks[0], windows)
 

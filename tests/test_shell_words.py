@@ -109,7 +109,17 @@ def test_get_content_paths(command, paths):
         ("gc a.py\ngc b.py", ["gc a.py", "gc b.py"]),
         ("gc a.py `\n  -Raw", ["gc a.py `\n  -Raw"]),
         ("; gc a.py ;", ["gc a.py"]),
+        (";", []),
+        ("gc a.py\r\ngc b.py", ["gc a.py", "gc b.py"]),
+        ("gc a.py `\r\n  -Raw", ["gc a.py `\r\n  -Raw"]),
+        ("gc a.py |\n  Select-Object -First 5", ["gc a.py |\n  Select-Object -First 5"]),
+        ("gc a.py,\r\n  b.py", ["gc a.py,\r\n  b.py"]),
     ],
 )
 def test_split_statements(text, statements):
     assert split_statements(text) == statements
+
+
+@pytest.mark.parametrize("text", ["gc a.py `\n  -Raw", "gc a.py `\r\n  -Raw", "gc `\na.py -Raw"])
+def test_a_backtick_line_continuation_is_whitespace(text):
+    assert split_powershell(text) == ["gc", "a.py", "-Raw"]
