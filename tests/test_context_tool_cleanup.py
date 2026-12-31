@@ -573,6 +573,74 @@ def test_redirected_default_claude_dir_repurges_repointed_profile(home, monkeypa
     assert len(list(base.glob(".context-tools-purged-*"))) == 2
 
 
+def test_symlinked_default_registry_repurges_repointed_target(home, monkeypatch):
+    # Reviewer case: CLAUDE_CONFIG_DIR unset, ~/.claude a real directory, and
+    # ~/.claude.json a symlink repointed from a work registry to a personal one.
+    # Both targets must have their managed lean-ctx entry removed even though
+    # the modern registry's spelling never changed.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    base = paths.bin_dir().parent
+    base.mkdir(parents=True, exist_ok=True)
+    bin_dir = paths.bin_dir()
+    (home / ".claude").mkdir()
+    assert context_tool_cleanup._purge_marker() == base / ".context-tools-purged"
+
+    def seed_registry(name):
+        return _write(
+            home / "profiles" / name / ".claude.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "lean-ctx": {
+                            "command": str(bin_dir / "lean-ctx"),
+                            "args": ["mcp"],
+                        },
+                        "user-own": {"command": "/usr/bin/other"},
+                    },
+                    "keepMe": name,
+                }
+            ),
+        )
+
+    work_registry = seed_registry("work")
+    personal_registry = seed_registry("personal")
+    link = home / ".claude.json"
+    try:
+        link.symlink_to(work_registry)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable here")
+
+    # CLAUDE_CONFIG_DIR is unset, so purge() passes the default spelling.
+    assert (
+        context_tool_cleanup._purge_marker(
+            context_tool_cleanup._claude_config_dir(home),
+            context_tool_cleanup._claude_config_json(home),
+        )
+        != base / ".context-tools-purged"
+    )
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    work_after = json.loads(work_registry.read_text())
+    assert "lean-ctx" not in work_after["mcpServers"]
+    assert work_after["mcpServers"]["user-own"] == {"command": "/usr/bin/other"}
+    assert work_after["keepMe"] == "work"
+    assert link.is_symlink()
+    assert not (base / ".context-tools-purged").exists()
+
+    link.unlink()
+    link.symlink_to(personal_registry)
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    personal_after = json.loads(personal_registry.read_text())
+    assert "lean-ctx" not in personal_after["mcpServers"]
+    assert personal_after["mcpServers"]["user-own"] == {"command": "/usr/bin/other"}
+    assert personal_after["keepMe"] == "personal"
+    assert link.is_symlink() and link.resolve() == personal_registry.resolve()
+    assert not (base / ".context-tools-purged").exists()
+
+
 def test_leaves_a_users_own_rtk_digest_alone(home):
     """The digest is a hex hash, so it can only follow the script it authenticates."""
     hooks_dir = home / ".claude" / "hooks"

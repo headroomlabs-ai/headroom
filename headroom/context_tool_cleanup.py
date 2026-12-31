@@ -271,18 +271,17 @@ def _resolved_marker_identity(path: Path) -> str:
         return os.path.realpath(str(path))
 
 
-def _default_claude_dir_redirected(home: Path) -> bool:
-    """Whether the literal ``$HOME/.claude`` is a link to another directory.
+def _default_claude_entry_redirected(home: Path, name: str) -> bool:
+    """Whether the literal ``$HOME/<name>`` resolves somewhere other than itself.
 
     Resolve *home* first so a symlinked home parent (common on macOS, where
     ``/var`` -> ``/private/var``) is not mistaken for a redirected Claude
-    profile. Only the ``.claude`` entry itself resolving somewhere other than
-    ``<real-home>/.claude`` counts as a repointable default directory.
+    profile. Only the entry itself (``.claude`` or ``.claude.json``) resolving
+    to a path other than ``<real-home>/<name>`` counts as a repointable default.
     """
-    default_dir = home / ".claude"
     try:
-        actual = os.path.realpath(default_dir)
-        expected = os.path.join(os.path.realpath(home), ".claude")
+        actual = os.path.realpath(home / name)
+        expected = os.path.join(os.path.realpath(home), name)
     except OSError:
         return False
     return actual != expected
@@ -298,12 +297,12 @@ def _purge_marker(claude_dir: Path | None = None, config_json: Path | None = Non
     relocated pair gets its own stamp so a completed run for one directory
     does not skip the first cleanup of another.
 
-    The default spelling is also treated as relocated when ``~/.claude`` is
-    itself a symlink: that one path can be repointed between profiles, so the
-    shared default stamp would let the second profile inherit the first
-    profile's completion. Identity paths are symlink-resolved, so repointing
-    either an explicit alias or the default ``~/.claude`` link gives the new
-    profile its own stamp.
+    The default spelling is also treated as relocated when ``~/.claude`` or
+    ``~/.claude.json`` is itself a symlink: that one path can be repointed
+    between profiles, so the shared default stamp would let the second
+    profile inherit the first profile's completion. Identity paths are
+    symlink-resolved, so repointing an explicit alias or either default link
+    gives the new profile its own stamp.
     """
     base = paths.bin_dir().parent
     home = Path.home()
@@ -312,7 +311,8 @@ def _purge_marker(claude_dir: Path | None = None, config_json: Path | None = Non
     is_default_layout = (
         (claude_dir is None or claude_dir == default_dir)
         and (config_json is None or config_json == default_json)
-        and not _default_claude_dir_redirected(home)
+        and not _default_claude_entry_redirected(home, ".claude")
+        and not _default_claude_entry_redirected(home, ".claude.json")
     )
     if is_default_layout:
         return base / ".context-tools-purged"
