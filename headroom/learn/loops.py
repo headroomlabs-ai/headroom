@@ -112,6 +112,10 @@ _READ_VALUE_OPTIONS: dict[str, frozenset[str]] = {
 _KEPT = "\x00"
 # Short options written together (`head -qn 10`): the last one may take a value.
 _SHORT_OPTION_CLUSTER_RE = re.compile(r"^-[A-Za-z]{2,}$")
+# Words of a shell command, with each line break as a word of its own.
+_LINE_WORDS_RE = re.compile(r"\n|[^\s]+")
+# A line ending in one of these continues on the next (`\` in sh, a backtick in PowerShell).
+_LINE_CONTINUATIONS = frozenset({"\\", "`"})
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
 _WINDOWS_DIR_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
 
@@ -213,7 +217,8 @@ def _canonical_signature(tc: ToolCall) -> str:
     """
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
-        words = raw.split()
+        # Newlines stay words, so a read's operands end with its command line.
+        words = _LINE_WORDS_RE.findall(raw)
         kept = _literal_file_operands(words)
         # Hide such file names from the limit patterns (`cat -n 0` reads `0`).
         raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
@@ -255,28 +260,39 @@ def _takes_value(program: str, option: str) -> bool:
 def _read_operands(words: list[str]) -> list[tuple[int, str]]:
     """The file operands of a plain read, with their indices; [] for anything else.
 
-    ``--`` ends the options: after it every word is a file (``head -- -n 0``
-    reads ``-n`` and ``0``). Stops at the first shell operator: a pipeline's
-    later commands are not files.
+    An option that takes a value consumes the next word whatever it is
+    (``nl -s --`` uses ``--`` as its separator). Otherwise ``--`` ends the
+    options: after it every word is a file (``head -- -n 0`` reads ``-n`` and
+    ``0``). Stops at the first shell operator or line break that is not a
+    continuation: the commands after it are not this read's files.
     """
     program = _read_program(words)
     if program is None:
         return []
     operands: list[tuple[int, str]] = []
     options_ended = False
+    value_next = False
     for i in range(1, len(words)):
+        if words[i] == "\n":
+            if words[i - 1] in _LINE_CONTINUATIONS:
+                continue
+            break
+        if words[i] in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
+            continue
         word = words[i].strip("'\"")
         if any(ch in words[i] for ch in "|;&<>"):
             break
         if not word:
             continue
         if not options_ended:
+            if value_next:
+                value_next = False
+                continue
             if word == "--":
                 options_ended = True
                 continue
             if word.startswith("-"):
-                continue
-            if word.isdigit() and _takes_value(program, words[i - 1].strip("'\"")):
+                value_next = _takes_value(program, word)
                 continue
         operands.append((i, word))
     return operands

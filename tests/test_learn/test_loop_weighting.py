@@ -999,6 +999,8 @@ class TestShellCallsNameTheirFiles:
             # After `--` every word is a file: `-n` and a different numbered file.
             [(f"head -- -n {n}", "/repo") for n in range(3)],
             [(f"head -n 5 -- -n {n}", "/repo") for n in range(3)],
+            # A `\` line continuation keeps the next line's words as files.
+            [(f"head -- \\\n  -n {n}", "/repo") for n in range(3)],
             [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
         ],
         ids=[
@@ -1013,6 +1015,7 @@ class TestShellCallsNameTheirFiles:
             "numeric-names-after-grouped-limit",
             "after-end-of-options",
             "limit-then-end-of-options",
+            "end-of-options-continued-line",
             "windows-numeric-names",
         ],
     )
@@ -1031,6 +1034,11 @@ class TestShellCallsNameTheirFiles:
             [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
             # A growing limit before `--` still collapses; the files after it do not change.
             [(f"head -n {10 * (n + 1)} -- -n 0", "/repo") for n in range(3)],
+            # The read before a line break ends there: the next line's limit collapses.
+            [
+                (f"head -- /etc/hosts\nhead -n {10 * (n + 1)} /etc/passwd", "/repo")
+                for n in range(3)
+            ],
             [(f"Get-Content -TotalCount {5 * (n + 1)} 0", "C:\\repo") for n in range(3)],
             # A limit given through grouped short options or a long option name.
             [(f"head -qn {10 * (n + 1)} /etc/hosts", "/repo") for n in range(3)],
@@ -1044,8 +1052,9 @@ class TestShellCallsNameTheirFiles:
             "git-log-limit",
             "trailing-slash",
             "numeric-name-tail-limit",
-            "numeric-name-totalcount",
             "growing-limit-before-end-of-options",
+            "limit-on-the-next-line",
+            "numeric-name-totalcount",
             "grouped-short-options",
             "grouped-short-options-tail",
             "more-long-lines",
@@ -1081,6 +1090,8 @@ class TestShellCallsNameTheirFiles:
             ("cat /repo/notes.txt", ("/repo", "/repo/src", "/repo/tests")),
             ("tail -n 20 /var/log/app.log", ("/repo", "/tmp", "/srv")),
             ("head -qn 10 /etc/hosts", ("/repo", "/tmp", "/srv")),
+            # `-s` consumes `--` as its separator, so `-ba` is still an option.
+            ("nl -s -- -ba /etc/hosts", ("/repo", "/tmp", "/srv")),
             ("Get-Content C:\\repo\\notes.txt", ("C:\\repo", "C:\\repo\\src", "D:\\")),
         ],
     )
@@ -1088,9 +1099,17 @@ class TestShellCallsNameTheirFiles:
         [loop] = self._loops([(command, workdir) for workdir in workdirs])
         assert loop.count == 3
 
-    def test_a_relative_operand_beside_an_absolute_one_keeps_the_directory(self):
-        # Each call reads /fixed and a different file named 0 in its own directory.
-        commands = [("cat /fixed 0", w) for w in ("/a", "/b", "/c")]
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # Each call reads /fixed and a different file named 0 in its own directory.
+            "cat /fixed 0",
+            # A real `--`: `-ba` is a relative file in each directory.
+            "head -- -ba /etc/hosts",
+        ],
+    )
+    def test_a_relative_operand_beside_an_absolute_one_keeps_the_directory(self, command):
+        commands = [(command, w) for w in ("/a", "/b", "/c")]
         assert self._loops(commands, cwd="/repo") == []
 
     def test_a_relative_read_from_different_directories_is_not_one_loop(self):
