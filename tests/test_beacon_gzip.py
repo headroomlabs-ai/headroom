@@ -19,6 +19,7 @@ import itertools
 import json
 import threading
 import urllib.error
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -360,6 +361,70 @@ def test_an_oversized_plain_body_is_trimmed_to_fit():
     raw = S._fit_to_wire(payload, _resource(), compress=False)
     assert len(raw) <= 64 * 1024, f"{len(raw)} B exceeds the 64KB receiver cap"
     assert _body_of(raw)["shapes"]["truncated"] is True
+
+
+def _with_turn_rows(data: list[str], retrievals: list[str]) -> dict[str, Any]:
+    payload = _saturated().payload("heartbeat")
+    payload["turns"] = {
+        "n": 600,
+        "rows": {
+            "fields": "a.b.c.d",
+            "seen": 600,
+            "data": list(data),
+            "retrieval_seen": 40,
+            "retrieval_data": list(retrievals),
+            "truncated": False,
+        },
+    }
+    return payload
+
+
+def test_turn_rows_are_thinned_evenly_and_retrieval_rows_survive():
+    """A saturated body sheds turn rows before shape rows, but only down to a
+    floor, evenly across the sorted sample, and never a retrieval row."""
+    data = [f"{index}.1.2.3" for index in range(32)]
+    retrievals = [f"{index}.9.9.9" for index in range(16)]
+
+    raw = S._fit_to_wire(_with_turn_rows(data, retrievals), _resource(), compress=False)
+    body = _body_of(raw)
+    rows = body["turns"]["rows"]
+
+    assert len(raw) <= 64 * 1024
+    assert len(rows["data"]) == S.MIN_TURN_ROWS_SENT
+    assert rows["data"] in [data[start::4] for start in range(4)]
+    assert rows["retrieval_data"] == retrievals
+    assert rows["truncated"] is True
+    assert body["turns"]["n"] == 600
+    assert len(body["shapes"]["by_content"]) >= S.MIN_SHAPE_ROWS_SENT
+
+
+def test_every_turn_row_is_equally_likely_to_survive_thinning(monkeypatch):
+    """A row weighs `seen / len(data)`, which holds only if each is kept with
+    probability len(data) / 32. Checked exactly, over every offset: 31 rows of one
+    family and one of a higher-sorting family, which a fixed stride always lost."""
+    data = sorted([f"1.{index}.2.3" for index in range(31)] + ["2.0.2.3"])
+    kept: Counter[str] = Counter()
+    for offset in range(len(data)):
+        monkeypatch.setattr("random.randrange", lambda _stop, offset=offset: offset)
+        raw = S._fit_to_wire(_with_turn_rows(data, []), _resource(), compress=False)
+        sent = _body_of(raw)["turns"]["rows"]["data"]
+        assert len(sent) == S.MIN_TURN_ROWS_SENT
+        kept.update(sent)
+
+    assert kept["2.0.2.3"] * 4 == len(data)
+    assert kept == dict.fromkeys(data, S.MIN_TURN_ROWS_SENT)
+
+
+@pytest.mark.parametrize(("first", "second"), [(16, 8), (13, 5), (31, 1)])
+def test_thinning_twice_keeps_every_turn_row_equally_likely(first, second):
+    """The gzip fallback trims a payload that may already have been trimmed."""
+    data = [str(index) for index in range(32)]
+    kept: Counter[str] = Counter()
+    for once, again in itertools.product(range(len(data)), range(first)):
+        kept.update(S._spread(S._spread(data, first, once), second, again))
+
+    # len(data) * first pairs of offsets, each row kept in second / len(data) of them.
+    assert kept == dict.fromkeys(data, first * second)
 
 
 def test_trimming_never_costs_a_v1_counter():

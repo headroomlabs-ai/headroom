@@ -18,6 +18,11 @@ Endpoints:
   ``stream_options.include_usage`` is set (exactly what OpenAI does).
 * ``POST /v1/messages`` - Anthropic messages. JSON, or SSE with ``message_start``
   (input usage) and ``message_delta`` (output usage).
+* ``POST /v1/responses`` - OpenAI Responses, JSON only.
+
+``FakeProvider(prefix_cache=True)`` turns on :class:`PrefixCacheEmulator`: the
+usage of every JSON answer is rewritten to the cache reads/writes a real
+provider would report for that request (see the class docstring).
 
 Scripting: each queued item is either a response *body* (dict, status 200) or a
 :class:`ScriptedResponse` (status/headers/body), or a callable taking the
@@ -51,6 +56,7 @@ except ImportError:  # pragma: no cover - exercised only in lean environments
 
 OPENAI_CHAT_PATH = "/v1/chat/completions"
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
+OPENAI_RESPONSES_PATH = "/v1/responses"
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +245,103 @@ def anthropic_tool_use_response(
 
 
 # --------------------------------------------------------------------------- #
+# Prefix-cache emulation                                                       #
+# --------------------------------------------------------------------------- #
+
+
+def strip_cache_control(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: strip_cache_control(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [strip_cache_control(v) for v in value]
+    return value
+
+
+def has_cache_control(value: Any) -> bool:
+    if isinstance(value, dict):
+        return "cache_control" in value or any(has_cache_control(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_cache_control(v) for v in value)
+    return False
+
+
+@dataclass
+class CacheUsage:
+    """What the emulator billed for one request (estimated tokens, 4 bytes each)."""
+
+    total: int
+    read: int
+    write: int
+
+    @property
+    def read_share(self) -> float:
+        return self.read / self.total if self.total else 0.0
+
+
+class PrefixCacheEmulator:
+    """Per-model prefix cache, keyed on content with ``cache_control`` ignored.
+
+    A request is a list of segments in provider order: tools, system /
+    instructions, then each message or input item. A read is the longest
+    stored segment prefix the request starts with. Anthropic stores the prefix
+    up to and including the LAST segment carrying ``cache_control`` (nothing
+    without a marker) and bills the stored-but-not-read part as a write; OpenAI
+    (chat and Responses) caches automatically, so the whole request is stored.
+
+    Simplifications: a read needs no breakpoint covering it (Anthropic reads at
+    a breakpoint, looking back ~20 blocks), there is no 1024-token minimum and
+    no 128-token granularity (OpenAI), no TTL or eviction, and tokens are
+    estimated as 4 bytes of canonical JSON each.
+    """
+
+    def __init__(self) -> None:
+        self._stored: dict[str, set[tuple[str, ...]]] = {}
+        self.log: list[CacheUsage] = []
+
+    @staticmethod
+    def segments(path: str, body: dict[str, Any]) -> list[Any]:
+        system = body.get("instructions") if path.endswith(OPENAI_RESPONSES_PATH) else None
+        if path.endswith(ANTHROPIC_MESSAGES_PATH):
+            system = body.get("system")
+        items = body.get("input") if path.endswith(OPENAI_RESPONSES_PATH) else None
+        items = items if isinstance(items, list) else body.get("messages") or []
+        out = list(body.get("tools") or [])
+        return out + ([system] if system else []) + list(items)
+
+    def observe(self, path: str, body: dict[str, Any]) -> CacheUsage:
+        segs = self.segments(path, body)
+        keys = [json.dumps(strip_cache_control(s), sort_keys=True) for s in segs]
+        sizes = [len(k) // 4 for k in keys]
+        stored = self._stored.setdefault(str(body.get("model")), set())
+        hit = max((n for n in range(len(keys) + 1) if tuple(keys[:n]) in stored), default=0)
+        if path.endswith(ANTHROPIC_MESSAGES_PATH):
+            marks = [i + 1 for i, s in enumerate(segs) if has_cache_control(s)]
+            end = max(marks, default=0)
+        else:
+            end = len(keys)
+        for n in range(1, end + 1):
+            stored.add(tuple(keys[:n]))
+        usage = CacheUsage(sum(sizes), sum(sizes[:hit]), sum(sizes[hit:end]) if end > hit else 0)
+        self.log.append(usage)
+        return usage
+
+    @staticmethod
+    def apply(path: str, response: dict[str, Any], usage: CacheUsage) -> dict[str, Any]:
+        out = dict(response.get("usage") or {})
+        if path.endswith(ANTHROPIC_MESSAGES_PATH):
+            out["input_tokens"] = usage.total - usage.read - usage.write
+            out["cache_read_input_tokens"] = usage.read
+            out["cache_creation_input_tokens"] = usage.write
+        elif path.endswith(OPENAI_RESPONSES_PATH):
+            out["input_tokens"] = usage.total
+            out["input_tokens_details"] = {"cached_tokens": usage.read}
+        else:
+            out["prompt_tokens"] = usage.total
+            out["prompt_tokens_details"] = {"cached_tokens": usage.read}
+        return {**response, "usage": out}
+
+
+# --------------------------------------------------------------------------- #
 # SSE rendering                                                                #
 # --------------------------------------------------------------------------- #
 
@@ -365,7 +468,25 @@ def render_anthropic_sse(response: dict[str, Any]) -> bytes:
 # --------------------------------------------------------------------------- #
 
 
+def responses_text_response(text: str, *, model: str = "gpt-4o") -> dict[str, Any]:
+    return {
+        "id": "resp_fake",
+        "object": "response",
+        "model": model,
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
 def _default_body(call: ProviderCall) -> dict[str, Any]:
+    if call.path.endswith(OPENAI_RESPONSES_PATH):
+        return responses_text_response("ok", model=str(call.body.get("model", "")))
     if call.path.endswith(ANTHROPIC_MESSAGES_PATH):
         return anthropic_text_response("ok", model=str(call.body.get("model", "")))
     return openai_text_response("ok", model=str(call.body.get("model", "")))
@@ -374,8 +495,9 @@ def _default_body(call: ProviderCall) -> dict[str, Any]:
 class FakeProvider:
     """See the module docstring for the API summary."""
 
-    def __init__(self, default: Script | None = None) -> None:
+    def __init__(self, default: Script | None = None, *, prefix_cache: bool = False) -> None:
         self.calls: list[ProviderCall] = []
+        self.cache = PrefixCacheEmulator() if prefix_cache else None
         self._queue: deque[Script] = deque()
         self._default: Script = default if default is not None else _default_body
         self._lock = threading.Lock()
@@ -427,8 +549,13 @@ class FakeProvider:
         )
         self.calls.append(call)
         scripted = self._next(call)
+        if self.cache is not None and scripted.status == 200:
+            cached = self.cache.apply(path, scripted.body, self.cache.observe(path, body))
+            scripted = ScriptedResponse(cached, scripted.status, scripted.headers)
         response_headers = {k.lower(): v for k, v in scripted.headers.items()}
         if call.stream and scripted.status == 200:
+            if path.endswith(OPENAI_RESPONSES_PATH):
+                raise NotImplementedError("FakeProvider does not stream /v1/responses")
             if path.endswith(ANTHROPIC_MESSAGES_PATH):
                 content = render_anthropic_sse(scripted.body)
             else:
@@ -481,6 +608,7 @@ class FakeProvider:
         for prefix in ("", "/openai", "/anthropic"):
             app.add_api_route(f"{prefix}{OPENAI_CHAT_PATH}", _serve, methods=["POST"])
             app.add_api_route(f"{prefix}{ANTHROPIC_MESSAGES_PATH}", _serve, methods=["POST"])
+            app.add_api_route(f"{prefix}{OPENAI_RESPONSES_PATH}", _serve, methods=["POST"])
 
         @app.get("/health")
         async def _health() -> dict[str, Any]:
