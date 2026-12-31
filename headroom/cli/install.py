@@ -56,6 +56,7 @@ from headroom.install.supervisors import (
     remove_supervisor,
     start_supervisor,
     stop_supervisor,
+    task_recovery_hint,
 )
 from headroom.providers.opencode.install import restore_opencode_backup
 
@@ -474,9 +475,16 @@ def _restore_deployment(manifest: DeploymentManifest) -> None:
 
 def _reject_task_lifecycle(manifest: DeploymentManifest, action: str) -> None:
     if manifest.supervisor_kind == SupervisorKind.TASK.value:
+        if action == "stop":
+            hint = (
+                f"`headroom install remove --profile {manifest.profile}` stops it "
+                "and uninstalls the deployment."
+            )
+        else:
+            hint = task_recovery_hint(manifest)
         raise click.ClickException(
             f"Deployment '{manifest.profile}' uses persistent-task scheduling; "
-            f"`headroom install {action}` is not supported for task deployments."
+            f"`headroom install {action}` is not supported for task deployments. {hint}"
         )
 
 

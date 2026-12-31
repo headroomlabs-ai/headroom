@@ -126,14 +126,20 @@ def test_ensure_proxy_recovers_persistent_deployment_when_socket_is_bound(
     assert calls == ["start:default"]
 
 
-def test_ensure_proxy_rejects_unhealthy_persistent_deployment(monkeypatch) -> None:
+@pytest.mark.parametrize("supervisor_kind", ["service", "task"])
+def test_ensure_proxy_rejects_unhealthy_persistent_deployment(
+    monkeypatch, supervisor_kind: str
+) -> None:
+    manifest = _Manifest()
+    manifest.supervisor_kind = supervisor_kind
+    manifest.service_name = "headroom-default"
     monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: True)
     # Headroom-identified listener: a foreign squatter would fall
     # through to a fresh port instead of raising.
     monkeypatch.setattr(
         wrap_cli, "_query_proxy_health", lambda port: {"version": "0.0.0-test", "config": {}}
     )
-    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: _Manifest())
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: manifest)
     monkeypatch.setattr("headroom.install.health.probe_ready", lambda url: False)
     monkeypatch.setattr(wrap_cli, "_recover_persistent_proxy", lambda port: False)
 
@@ -141,6 +147,7 @@ def test_ensure_proxy_rejects_unhealthy_persistent_deployment(monkeypatch) -> No
         wrap_cli._ensure_proxy(8787, False)
     except click.ClickException as exc:
         assert "is not healthy" in str(exc)
+        assert ("agent ensure --profile default" in str(exc)) is (supervisor_kind == "task")
     else:
         raise AssertionError("expected unhealthy persistent deployment to raise")
 
@@ -331,14 +338,18 @@ def test_recover_persistent_proxy_reuses_healthy_deployment(monkeypatch, runtime
     assert wrap_cli._recover_persistent_proxy(8787) is True
 
 
-def test_recover_persistent_proxy_warns_for_task_deployment(monkeypatch, runtime_platform) -> None:
+def test_recover_persistent_proxy_warns_for_task_deployment(
+    monkeypatch, runtime_platform, capsys
+) -> None:
     class TaskManifest(_Manifest):
         supervisor_kind = "task"
+        service_name = "headroom-default"
 
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: TaskManifest())
     monkeypatch.setattr("headroom.install.health.probe_ready", lambda url: False)
 
     assert wrap_cli._recover_persistent_proxy(8787) is False
+    assert "headroom install agent ensure --profile default" in capsys.readouterr().out
 
 
 def test_recover_persistent_proxy_routes_docker_task_to_docker_supervisor(monkeypatch) -> None:
