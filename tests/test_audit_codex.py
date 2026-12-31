@@ -493,3 +493,55 @@ class TestCodexShellCommandSupport:
         assert m.read_calls == 2
         assert m.rereads_any == 1
     pytest.main([__file__, "-v"])
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Quoted and unquoted filenames containing embedded hashes
+            ("cat docs/issue#123.md", ("read", "/repo/docs/issue#123.md", False)),
+            ("cat 'docs/issue#123.md'", ("read", "/repo/docs/issue#123.md", False)),
+            ('cat "docs/issue#123.md"', ("read", "/repo/docs/issue#123.md", False)),
+            # Escaped leading hashes are literal filename characters, not comments
+            (r"cat \#notes.md", ("read", "/repo/#notes.md", False)),
+            # Actual POSIX shell comments (unquoted, unescaped # at word start) ignored
+            ("cat src/foo.py # trailing comment > fake.txt", ("read", "/repo/src/foo.py", False)),
+            # Redirect targets with embedded hashes and trailing comments
+            ("echo ok > docs/out#1.md # > fake.txt", ("edit", "/repo/docs/out#1.md", False)),
+            ("echo ok >>docs/out#2.md", ("edit", "/repo/docs/out#2.md", False)),
+            # Standalone quoted operators before real redirect or read path
+            ("echo '>' > docs/example.md", ("edit", "/repo/docs/example.md", False)),
+            ("sed -n -e '1,20p' -e ';' src/foo.py", ("read", "/repo/src/foo.py", True)),
+            # Pipelines and compound commands
+            ("cd /repo && cat docs/issue#123.md", ("read", "/repo/docs/issue#123.md", False)),
+            ("printf 'x' | tee docs/out#3.md", ("edit", "/repo/docs/out#3.md", False)),
+        ],
+    )
+    def test_posix_hashes_comments_and_quoted_operators(self, command, expected):
+        assert classify_command(command, workdir="/repo") == expected
+
+    def test_quoted_and_unquoted_hash_paths_count_as_reread(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        content = "line\n" * 600
+        lines = [
+            _call("h1", "cat 'docs/issue#123.md'"),
+            _output("h1", content),
+            _call("h2", "cat docs/issue#123.md"),
+            _output("h2", content[:300]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-hash.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.read_calls == 2
+        assert r.distinct_files_read == 1
+        assert r.rereads_same_path == 1
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

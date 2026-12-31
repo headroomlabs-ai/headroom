@@ -78,55 +78,162 @@ def _path_candidates(tokens: list[str]) -> list[str]:
     ]
 
 
-def _unquoted_redirect_target(cmd: str) -> str | None:
-    """Return the first unquoted shell output-redirection target (`>` or `>>`).
+_SHELL_TWO_CHAR_OPS = frozenset({"||", "&&", ">>", "<<"})
+_SHELL_ONE_CHAR_OPS = frozenset({"|", "&", ";", ">", "<"})
+_SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
 
-    Uses ``shlex(..., punctuation_chars="><|&;")`` so ``>`` or ``>>`` inside
-    quoted arguments (e.g. ``sed -n '/a | b > c/p' src/foo.py``) are ignored,
-    while unquoted ``echo ok >> src/foo.py`` or ``echo ok >>src/foo.py`` match.
+
+def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
+    """Lex a POSIX shell command into ``(token, is_operator)`` pairs.
+
+    Preserves the distinction between unquoted shell operators (``is_operator=True``)
+    and quoted or backslash-escaped literals (``is_operator=False``), and honors
+    POSIX comment rules: ``#`` begins a comment only when unquoted, unescaped,
+    and at the start of a shell word. Embedded hashes such as
+    ``docs/issue#123.md`` or escaped ``\\#notes.md`` remain part of the word.
     """
-    try:
-        lexer = shlex.shlex(cmd, posix=True, punctuation_chars="><|&;")
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        match = _REDIRECT_RE.search(cmd)
-        return match.group(1) if match else None
-    for idx, tok in enumerate(tokens):
-        if tok in (">", ">>") and idx + 1 < len(tokens):
-            target = tokens[idx + 1]
-            if not target.startswith("&") and target != "/dev/null":
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    i = 0
+    n = len(cmd)
+
+    def flush() -> None:
+        nonlocal in_word
+        if in_word:
+            tokens.append(("".join(buf), False))
+            buf.clear()
+            in_word = False
+
+    while i < n:
+        ch = cmd[i]
+        if ch in (" ", "\t", "\r", "\n"):
+            flush()
+            i += 1
+            continue
+        if not in_word and ch == "#":
+            # POSIX: unquoted, unescaped `#` at word start comments to end of line.
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == "'":
+            in_word = True
+            i += 1
+            while i < n and cmd[i] != "'":
+                buf.append(cmd[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            in_word = True
+            i += 1
+            while i < n and cmd[i] != '"':
+                if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
+                    i += 1
+                    if cmd[i] != "\n":
+                        buf.append(cmd[i])
+                else:
+                    buf.append(cmd[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            in_word = True
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        two = cmd[i : i + 2]
+        if two in _SHELL_TWO_CHAR_OPS:
+            flush()
+            tokens.append((two, True))
+            i += 2
+            continue
+        if ch in _SHELL_ONE_CHAR_OPS:
+            flush()
+            tokens.append((ch, True))
+            i += 1
+            continue
+        in_word = True
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return tokens
+
+
+def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[list[str]]:
+    """Split ``(token, is_operator)`` pairs into simple command word lists."""
+    segments: list[list[str]] = []
+    current: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok, is_op = tokens[idx]
+        if is_op and tok in _SHELL_SEP_TOKENS:
+            if current:
+                segments.append(current)
+                current = []
+            idx += 1
+            continue
+        if is_op and tok in (">", ">>", "<", "<<"):
+            # Skip redirection operator and its target word (if non-operator).
+            idx += 2 if idx + 1 < len(tokens) and not tokens[idx + 1][1] else 1
+            continue
+        if not is_op:
+            current.append(tok)
+        idx += 1
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _unquoted_redirect_target(tokens: list[tuple[str, bool]]) -> str | None:
+    """Return the first unquoted shell output-redirection target (`>` or `>>`)."""
+    for idx, (tok, is_op) in enumerate(tokens):
+        if is_op and tok in (">", ">>") and idx + 1 < len(tokens):
+            target, target_is_op = tokens[idx + 1]
+            if not target_is_op and target and not target.startswith("&") and target != "/dev/null":
                 return target
     return None
 
 
-def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | None:
+def _extract_edit_path(
+    cmd: str,
+    tokens: list[str],
+    workdir: str = "",
+    *,
+    shell_tokens: list[tuple[str, bool]] | None = None,
+) -> str | None:
     patch_match = _PATCH_FILE_RE.search(cmd)
     if patch_match:
         return _resolve_path(patch_match.group(1), workdir)
 
-    redirect_target = _unquoted_redirect_target(cmd)
+    lexed = shell_tokens if shell_tokens is not None else _scan_shell_tokens(cmd)
+    redirect_target = _unquoted_redirect_target(lexed)
     if redirect_target:
         return _resolve_path(redirect_target, workdir)
 
-    parts = re.split(r"&&|\|", cmd)
-    for part in parts:
-        try:
-            ptoks = shlex.split(part.strip())
-        except ValueError:
-            ptoks = part.strip().split()
-        if not ptoks:
+    segments = _split_shell_segments(lexed)
+    for seg in segments:
+        if not seg:
             continue
-        prog = ptoks[0].rsplit("/", 1)[-1]
+        prog = seg[0].rsplit("/", 1)[-1]
         if prog == "tee":
-            paths = _path_candidates(ptoks[1:])
+            paths = _path_candidates(seg[1:])
             if paths:
                 return _resolve_path(paths[0], workdir)
 
-    if tokens:
-        prog = tokens[0].rsplit("/", 1)[-1]
-        if prog == "sed" and any(t == "-i" or t.startswith("-i") for t in tokens[1:]):
-            paths = _path_candidates(tokens[1:])
+    first = segments[0] if segments else tokens
+    if first:
+        prog = first[0].rsplit("/", 1)[-1]
+        if prog == "sed" and any(t == "-i" or t.startswith("-i") for t in first[1:]):
+            paths = _path_candidates(first[1:])
             if paths:
                 return _resolve_path(paths[-1], workdir)
     return None
@@ -135,27 +242,6 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"})
 _POSIX_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
 _POWERSHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
-_SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
-
-
-def _first_shell_segment_tokens(cmd: str) -> list[str]:
-    """Tokenize the first simple command in a shell string, respecting quotes.
-
-    Uses ``shlex(..., punctuation_chars=";|&")`` so quoted operators such as
-    ``sed -n '/a | b > c/p' src/foo.py`` stay intact while unquoted ``|``,
-    ``||``, ``&&``, ``;``, or ``&`` end the first command segment.
-    """
-    try:
-        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";|&")
-        lexer.whitespace_split = True
-        segment: list[str] = []
-        for tok in lexer:
-            if tok in _SHELL_SEP_TOKENS:
-                break
-            segment.append(tok)
-        return segment
-    except ValueError:
-        return cmd.split()
 
 
 def _unwrap_codex_command(cmd: object) -> tuple[str, list[str] | None]:
@@ -261,19 +347,20 @@ def classify_command(
     as shell redirection or pipelines.
     """
     c = cmd.strip()
+    shell_tokens: list[tuple[str, bool]] | None = None
+    segments: list[list[str]] = []
     if direct_argv is not None:
         toks = [t for t in direct_argv if t]
     else:
-        try:
-            toks = shlex.split(c)
-        except ValueError:
-            toks = c.split()
+        shell_tokens = _scan_shell_tokens(c)
+        segments = _split_shell_segments(shell_tokens)
+        toks = segments[0] if segments else []
     if not toks:
         return "other", None, False
 
     if direct_argv is None:
-        edit_path = _extract_edit_path(c, toks, workdir)
-        if edit_path or "apply_patch" in c:
+        edit_path = _extract_edit_path(c, toks, workdir, shell_tokens=shell_tokens)
+        if edit_path or any(seg and seg[0].rsplit("/", 1)[-1] == "apply_patch" for seg in segments):
             return "edit", edit_path, False
     else:
         prog0 = toks[0].rsplit("/", 1)[-1]
@@ -289,8 +376,7 @@ def classify_command(
     prog = toks[0].rsplit("/", 1)[-1]
 
     if prog in _READ_PROGS:
-        seg_toks = toks if direct_argv is not None else _first_shell_segment_tokens(c)
-        candidates = _path_candidates(seg_toks[1:])
+        candidates = _path_candidates(toks[1:])
         fpath = (
             _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
             if candidates
@@ -298,8 +384,8 @@ def classify_command(
         )
         partial = (
             prog in ("sed", "head", "tail")
-            or any(_RANGE_RE.match(t.strip("'\"")) for t in seg_toks[1:])
-            or "--lines" in seg_toks[1:]
+            or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
+            or "--lines" in toks[1:]
         )
         return "read", fpath, partial
     if prog in _SEARCH_PROGS:
@@ -308,9 +394,9 @@ def classify_command(
         return "git", None, False
     if prog in _BUILD_PROGS:
         return "build/test", None, False
-    if direct_argv is None and ("&&" in cmd or "|" in cmd):
-        for part in re.split(r"&&|\|", cmd):
-            cat, fpath, partial = classify_command(part, workdir)
+    if direct_argv is None and len(segments) > 1:
+        for seg in segments[1:]:
+            cat, fpath, partial = classify_command("", workdir, direct_argv=seg)
             if cat == "read":
                 return cat, fpath, partial
         return "compound", None, False
