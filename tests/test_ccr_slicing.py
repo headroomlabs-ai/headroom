@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
+import tracemalloc
 
 import pytest
 
@@ -108,6 +110,7 @@ def test_the_proxy_answers_a_call_with_only_the_part_asked_for(monkeypatch) -> N
 
 
 def test_the_mcp_tool_returns_the_same_part(monkeypatch) -> None:
+    pytest.importorskip("mcp", reason="MCP SDK required")
     from headroom.ccr.mcp_server import HeadroomMCPServer
 
     async def retrieve(_hash: str) -> dict:
@@ -192,6 +195,8 @@ def test_a_match_too_large_to_show_whole_is_not_crowded_out_by_its_context() -> 
     rows = ",".join(f'{{"status":"ok","n":{n}}}' for n in range(9000))
     content, notes = slice_original(f"header\n[{rows}]", {"query": '"status"'})
     assert content.count('"status"') > 1000 and len(content) <= MAX_CHARS
+    first, last, text = re.match(r"2 \(chars (\d+)-(\d+) of \d+\): (.*)\n", content).groups()
+    assert int(last) - int(first) + 1 == len(text)
     assert notes["matching_lines_shown"] == 1 and "Stopped at" in notes["note"]
 
 
@@ -209,6 +214,18 @@ def test_a_long_query_is_matched_whole() -> None:
 
 
 def test_long_context_gives_way_to_the_first_match() -> None:
-    lines = ["c" * 6000] * 19 + ["d" * 6000 + " needle " + "e" * 6000, "last"]
-    content, notes = slice_original("\n".join(lines), {"query": "needle", "context_lines": 50})
-    assert " needle " in content and notes["matching_lines_shown"] == 1
+    for before in (19, 20, 40):
+        lines = ["c" * 6000] * before + ["d" * 6000 + " needle " + "e" * 6000, "last"]
+        content, notes = slice_original("\n".join(lines), {"query": "needle", "context_lines": 50})
+        assert " needle " in content and notes["matching_lines_shown"] == 1
+
+
+def test_millions_of_matches_on_one_line_cost_no_memory_each() -> None:
+    line = "a" * 2_000_000
+    tracemalloc.start()
+    try:
+        _, notes = slice_original(line, {"query": "a"})
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert notes["matches"] == 2_000_000 and peak < 5 * len(line)

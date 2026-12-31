@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 #: Most characters of original text one partial reply returns.
@@ -90,29 +90,48 @@ def _excerpts(line: str, pattern: re.Pattern[str], width: int) -> list[tuple[int
     A match is shown with the JSON record that holds it, unless that is too
     large or so many match that whole records would crowd some out.
     """
-    matches = [match.span() for match in pattern.finditer(line)]
-    around = [(max(a - width, 0), min(b + width, len(line))) for a, b in matches]
     records = _records(line)
     starts = [start for start, _ in records]
-    whole = []
-    for (a, b), near in zip(matches, around, strict=True):
-        i = bisect_right(starts, a) - 1
-        holds = i >= 0 and records[i][1] >= b
-        whole.append((min(near[0], records[i][0]), max(near[1], records[i][1])) if holds else near)
-    merged = _merged(whole)
-    if sum(end - start for start, end in merged) > MAX_CHARS:
-        merged = _merged(around)
-    return merged
+
+    def around(match: re.Match[str]) -> tuple[int, int]:
+        return max(match.start() - width, 0), min(match.end() + width, len(line))
+
+    def whole(match: re.Match[str]) -> tuple[int, int]:
+        start, end = around(match)
+        i = bisect_right(starts, match.start()) - 1
+        if i >= 0 and records[i][1] >= match.end():
+            return min(start, records[i][0]), max(end, records[i][1])
+        return start, end
+
+    merged, fits = _merged(map(whole, pattern.finditer(line)))
+    return merged if fits else _merged(map(around, pattern.finditer(line)))[0]
 
 
-def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+def _merged(spans: Iterable[tuple[int, int]]) -> tuple[list[tuple[int, int]], bool]:
+    """Overlapping spans joined, and whether they fit in one reply.
+
+    Stops once they do not, so a line with millions of matches costs no more
+    memory than one reply.
+    """
     merged: list[tuple[int, int]] = []
+    total = 0
     for start, end in spans:
         if merged and start <= merged[-1][1]:
-            merged[-1] = (min(start, merged[-1][0]), max(end, merged[-1][1]))
-        else:
-            merged.append((start, end))
-    return merged
+            last_start, last_end = merged.pop()
+            total -= last_end - last_start
+            start, end = min(start, last_start), max(end, last_end)
+        merged.append((start, end))
+        total += end - start
+        if total > MAX_CHARS:
+            return merged, False
+    return merged, True
+
+
+def _labelled(i: int, start: int | None, text: str, length: int) -> str:
+    """``text`` of line ``i``; ``start`` is its offset when it is only a part."""
+    if start is None:
+        return f"{i + 1}: {text}\n"
+    return f"{i + 1} (chars {start + 1}-{start + len(text)} of {length}): {text}\n"
 
 
 def _pieces(
@@ -121,19 +140,17 @@ def _pieces(
     matched: set[int],
     pattern: re.Pattern[str] | None,
     width: int,
-) -> Iterator[tuple[int, str]]:
-    """``(line index, labelled text)`` for every piece of the reply."""
+) -> Iterator[tuple[int, int | None, str]]:
+    """``(line index, offset in a line shown in part, text)`` of every piece."""
     for i in wanted:
         line = lines[i].rstrip("\r")
-        number = i + 1
         if pattern is None or len(line) <= LONG_LINE_CHARS:  # a range asks for whole lines
-            yield i, f"{number}: {line}\n"
+            yield i, None, line
         elif i in matched:
             for start, end in _excerpts(line, pattern, width):
-                yield i, f"{number} (chars {start + 1}-{end} of {len(line)}): {line[start:end]}\n"
+                yield i, start, line[start:end]
         else:
-            head = line[:width]
-            yield i, f"{number} (chars 1-{len(head)} of {len(line)}): {head}\n"
+            yield i, 0, line[:width]
 
 
 def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -192,16 +209,25 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
     stopped_at: int | None = None
     cut: set[int] = set()
     previous = -1
-    for i, piece in _pieces(lines, wanted, matched, pattern, width):
+    context_dropped = False
+    for i, offset, text in _pieces(lines, wanted, matched, pattern, width):
+        if context_dropped and i not in matched:
+            continue
+        length = len(lines[i].rstrip("\r"))
+        piece = _labelled(i, offset, text, length)
         if previous >= 0 and i > previous + 1:
             piece = "...\n" + piece
-        if used + len(piece) > MAX_CHARS and i in matched and not shown & matched:
+        if used + len(piece) > MAX_CHARS and matched and not shown & matched:
             # The first match matters more than the lines before it.
-            parts, used, shown = [], 0, set()
+            parts, used, shown, previous, context_dropped = [], 0, set(), -1, True
+            if i not in matched:
+                continue
+            piece = _labelled(i, offset, text, length)
         if used + len(piece) > MAX_CHARS:
             stopped_at = i
             if not parts:  # one piece larger than the limit
-                parts.append(piece[:MAX_CHARS])
+                room = MAX_CHARS - len(_labelled(i, length, "", length))
+                parts.append(_labelled(i, offset or 0, text[:room], length))
                 shown.add(i)
                 cut.add(i)
             elif i in shown:  # stopped between two excerpts of one line
