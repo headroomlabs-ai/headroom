@@ -13,6 +13,8 @@ from ..config import RequestMetrics
 from ..utils import parse_timestamp
 from .base import Storage
 
+_TIMESTAMP_MIGRATION = "utc_timestamp_microseconds_v1"
+
 # Cache optimizer metric columns, shared by the CREATE TABLE schema, the
 # legacy-database migration, save() and _row_to_metrics().
 _CACHE_OPTIMIZER_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -60,7 +62,7 @@ def _normalize_legacy_timestamps(cursor: sqlite3.Cursor) -> None:
             DELETE FROM headroom_sqlite_migrations WHERE name = 'utc_timestamp_microseconds_v1';
         END
     """)
-    migration = "utc_timestamp_microseconds_v1"
+    migration = _TIMESTAMP_MIGRATION
     if cursor.execute(
         "SELECT 1 FROM headroom_sqlite_migrations WHERE name = ?", (migration,)
     ).fetchone():
@@ -205,6 +207,40 @@ class SQLiteStorage(Storage):
                 self._conn.commit()
         return self._conn
 
+    def _ensure_timestamps_normalized(self, conn: sqlite3.Connection) -> None:
+        """Normalize legacy timestamps before filtering or ordering on them.
+
+        Triggers invalidate the migration marker when an older client writes
+        legacy timestamp text after this instance opened. Repair those rows
+        before the next filtering or ordering query on this connection.
+        """
+        cursor = conn.cursor()
+        if cursor.execute(
+            "SELECT 1 FROM headroom_sqlite_migrations WHERE name = ?",
+            (_TIMESTAMP_MIGRATION,),
+        ).fetchone():
+            return
+
+        if conn.in_transaction:
+            cursor.execute("SAVEPOINT headroom_timestamp_migration")
+            try:
+                _normalize_legacy_timestamps(cursor)
+                cursor.execute("RELEASE SAVEPOINT headroom_timestamp_migration")
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT headroom_timestamp_migration")
+                cursor.execute("RELEASE SAVEPOINT headroom_timestamp_migration")
+                raise
+            return
+
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            # Another connection may have completed the migration while we waited.
+            _normalize_legacy_timestamps(cursor)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
     def save(self, metrics: RequestMetrics) -> None:
         """Save request metrics."""
         conn = self._get_conn()
@@ -302,6 +338,7 @@ class SQLiteStorage(Storage):
             raise ValueError(f"offset must be non-negative, got {offset}")
 
         conn = self._get_conn()
+        self._ensure_timestamps_normalized(conn)
         cursor = conn.cursor()
 
         query = "SELECT * FROM requests WHERE 1=1"
@@ -339,6 +376,7 @@ class SQLiteStorage(Storage):
     ) -> int:
         """Count metrics matching filters."""
         conn = self._get_conn()
+        self._ensure_timestamps_normalized(conn)
         cursor = conn.cursor()
 
         query = "SELECT COUNT(*) FROM requests WHERE 1=1"
@@ -364,6 +402,7 @@ class SQLiteStorage(Storage):
     def iter_all(self) -> Iterator[RequestMetrics]:
         """Iterate over all stored metrics."""
         conn = self._get_conn()
+        self._ensure_timestamps_normalized(conn)
         cursor = conn.cursor()
 
         cursor.execute("SELECT * FROM requests ORDER BY timestamp")
@@ -377,6 +416,7 @@ class SQLiteStorage(Storage):
     ) -> dict[str, Any]:
         """Get summary statistics."""
         conn = self._get_conn()
+        self._ensure_timestamps_normalized(conn)
         cursor = conn.cursor()
 
         where_clause = "WHERE 1=1"
