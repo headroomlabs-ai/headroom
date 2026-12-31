@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict, deque
 from contextvars import ContextVar
@@ -1042,6 +1043,46 @@ def _client_marker_positions(
     return positions
 
 
+def _nested_sub_blocks(
+    messages: list[dict[str, Any]],
+) -> list[tuple[int, int, Any, list[Any]]]:
+    """(message, block, tool_use_id, sub-blocks) of every block with list content."""
+    found = []
+    for mi, msg in enumerate(messages):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for bi, b in enumerate(content):
+            inner = b.get("content") if isinstance(b, dict) else None
+            if isinstance(inner, list):
+                found.append((mi, bi, b.get("tool_use_id"), inner))
+    return found
+
+
+def _client_nested_checkpoint_survives(
+    client_messages: list[dict[str, Any]], out: list[dict[str, Any]]
+) -> bool:
+    """True when a client marker inside a tool result is still on its sub-block outbound.
+
+    A sub-block that compression merged away maps to the last surviving one,
+    where the merge and ``prefix_replay._restore_cache_control`` both put its
+    marker. A marker the prefix replay restored on another sub-block of the
+    same result is an earlier turn's, not the client's current checkpoint.
+    """
+    # Keyed by position only: a malformed tool_use_id may be an unhashable list.
+    outbound = {(mi, bi): (tid, inner) for mi, bi, tid, inner in _nested_sub_blocks(out)}
+    for mi, bi, tid, inner in _nested_sub_blocks(client_messages):
+        o_tid, o_inner = outbound.get((mi, bi), (None, None))
+        if tid != o_tid or not o_inner:
+            continue
+        for si, sub in enumerate(inner):
+            if isinstance(sub, dict) and isinstance(sub.get("cache_control"), dict):
+                target = o_inner[min(si, len(o_inner) - 1)]
+                if isinstance(target, dict) and isinstance(target.get("cache_control"), dict):
+                    return True
+    return False
+
+
 def normalize_message_cache_control(
     messages: list[dict[str, Any]],
     previous_forwarded_messages: list[dict[str, Any]] | None = None,
@@ -1123,6 +1164,7 @@ def normalize_message_cache_control(
         *,
         anchor: bool,
         block_idx: int | None = None,
+        anchor_floor: int = -1,
     ) -> bool:
         msg = out[target_idx]
         content = msg.get("content")
@@ -1139,6 +1181,11 @@ def normalize_message_cache_control(
             breakpoint_index = _breakpoint_index(
                 content, msg, target_idx, previous_forwarded_messages
             )
+            if breakpoint_index <= anchor_floor:
+                # Re-anchoring would land on or before an earlier client
+                # checkpoint in this message, overwriting its TTL and leaving
+                # the final block unmarked: keep the client's final block.
+                breakpoint_index = len(content) - 1
         else:
             breakpoint_index = len(content) - 1
         # Anthropic content blocks are dictionaries, but callers can still
@@ -1149,6 +1196,11 @@ def normalize_message_cache_control(
             breakpoint_index = len(content) - 1
         if not isinstance(content[breakpoint_index], dict):
             return False
+        if "cache_control" in content[breakpoint_index]:
+            # A client checkpoint was already placed on this block this pass
+            # (markers were stripped above); a re-anchored breakpoint landing
+            # on it must not overwrite that checkpoint or its TTL.
+            return True
         content[breakpoint_index] = {**content[breakpoint_index], "cache_control": dict(marker)}
         out[target_idx] = {**msg, "content": content}
         return True
@@ -1173,7 +1225,10 @@ def normalize_message_cache_control(
             for mi, bi, marker in positions:
                 is_newest = (mi, bi) == (newest_mi, newest_bi)
                 if is_newest and newest_on_final_block:
-                    placed = _place(mi, marker, anchor=True)
+                    earlier_in_message = [b for m, b, _ in positions[:-1] if m == mi]
+                    placed = _place(
+                        mi, marker, anchor=True, anchor_floor=max(earlier_in_message, default=-1)
+                    )
                 else:
                     placed = _place(mi, marker, anchor=False, block_idx=bi)
                 placed_any = placed or placed_any
@@ -1181,7 +1236,19 @@ def normalize_message_cache_control(
                 return out
             return messages
 
-    if not place_unmarked and client_messages is not None and not positions:
+    if (
+        client_messages is not None
+        and not positions
+        and (not place_unmarked or _client_nested_checkpoint_survives(client_messages, out))
+    ):
+        # A checkpoint the client put inside a tool_result is still the
+        # client's message breakpoint: adding a generated one on top can push
+        # the request past the four-breakpoint budget, and the budget guard
+        # would then drop the client's nested checkpoint instead. Only while
+        # it survives on the same sub-block outbound: a path that
+        # stripped it (the cache-mode delta) still needs the generated
+        # breakpoint, and a nested marker replayed from an earlier turn's
+        # prefix is not the client's current checkpoint.
         return out if changed else messages
 
     # Legacy: re-place exactly one breakpoint on the last block-style message.
@@ -1331,6 +1398,11 @@ class PrefixCacheTracker:
         # restored or re-created tracker counts its transcript once more
         # rather than aliasing another conversation.
         self.savings_key: str = os.urandom(8).hex()
+        # When a compress session last renewed the CCR entries its transcript
+        # points at (see ``CompressionStore.renew``); per replica, not shared.
+        self.ccr_renewed_at: float = 0.0
+        # The retention that check renewed for; a longer one re-checks at once.
+        self.ccr_renewed_for: float = 0.0
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads
@@ -1395,6 +1467,7 @@ class PrefixCacheTracker:
         messages: list[dict[str, Any]],
         message_token_counts: list[int] | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        max_frozen_messages: int | None = None,
     ) -> None:
         """Update tracker with cache metrics from the API response.
 
@@ -1407,6 +1480,10 @@ class PrefixCacheTracker:
             messages: The messages that were sent to the API.
             message_token_counts: Pre-computed token counts per message.
                 If None, estimates from content length.
+            max_frozen_messages: Optional upper bound on frozen leading
+                messages. Memory-injected turns pass the injected message's
+                index so a stripped memory suffix cannot freeze the live user
+                message and suppress re-injection on a repeated prompt.
         """
         self._last_activity = time.time()
         self._turn_number += 1
@@ -1435,6 +1512,8 @@ class PrefixCacheTracker:
                 frozen_count = i + 1
             else:
                 break
+        if max_frozen_messages is not None:
+            frozen_count = min(frozen_count, max(int(max_frozen_messages), 0))
 
         self._cached_token_count = total_cached
         self._cached_message_count = frozen_count
@@ -1917,6 +1996,9 @@ class SessionTrackerStore:
         # snapshot is the one in ``_lineages``.
         self._lineage_history: dict[str, deque[tuple[list[Any], int]]] = {}
         self._turn_counter = itertools.count(1)
+        # Orders :meth:`replace` (a worker thread) with removals (the loop),
+        # so a tracker swapped in never revives one evicted meanwhile.
+        self._removal_lock = threading.Lock()
         self._max_bytes = budget_bytes(SESSION_TRACKER_MAX_MB_ENV, DEFAULT_SESSION_TRACKER_MAX_MB)
         self._max_sessions = count_limit(
             SESSION_TRACKER_MAX_SESSIONS_ENV, DEFAULT_SESSION_TRACKER_MAX_SESSIONS
@@ -2054,7 +2136,8 @@ class SessionTrackerStore:
 
     def _discard_tracker(self, tracker_key: str) -> None:
         """Remove a tracker and any lineage indexes that point to it."""
-        self._trackers.pop(tracker_key, None)
+        with self._removal_lock:
+            self._trackers.pop(tracker_key, None)
         self._lineage_history.pop(tracker_key, None)
         for session_id, family in list(self._lineages.items()):
             family.pop(tracker_key, None)
@@ -2069,6 +2152,7 @@ class SessionTrackerStore:
         messages: list[dict[str, Any]] | None = None,
         cache_affinity: str | None = None,
         cache_ttl_seconds: int | None = None,
+        partition: str | None = None,
     ) -> PrefixCacheTracker:
         """Resolve the tracker for THIS conversation within a session id (#2085).
 
@@ -2113,11 +2197,20 @@ class SessionTrackerStore:
             cache_ttl_seconds: Resolved provider cache lifetime for this
                 request. It extends this lineage's cleanup retention before
                 the periodic sweep.
+            partition: Optional per-request scope (e.g. a memory scope digest)
+                that the forwarded bytes depend on. Trackers and lineages are
+                namespaced by it so two scopes never share replay state; the
+                caller's session id stays untouched for session-sticky state.
 
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
         from headroom.paths import retains_content
+
+        if partition:
+            # NUL cannot appear in an HTTP header, so the synthetic namespace
+            # cannot collide with a client-supplied session id.
+            session_id = f"{session_id}\x00p:{partition}"
 
         if (
             not messages
@@ -2359,9 +2452,10 @@ class SessionTrackerStore:
         if now - self._last_cleanup < self._cleanup_interval:
             return
 
-        expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
-        for sid in expired:
-            del self._trackers[sid]
+        with self._removal_lock:
+            expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
+            for sid in expired:
+                del self._trackers[sid]
 
         if expired:
             # Keep the lineage index in step with the tracker map.
@@ -2605,6 +2699,17 @@ class SessionTrackerStore:
             return False
         self._trackers[key] = tracker
         return True
+
+    def replace(self, key: str, current: PrefixCacheTracker, tracker: PrefixCacheTracker) -> bool:
+        """Put ``tracker`` under ``key`` only while ``current`` is still the one
+        there; ``False`` when it was evicted, expired or replaced meanwhile, so
+        a turn that fetched a newer copy never brings an evicted session back
+        past the tracker cap. Safe from a worker thread."""
+        with self._removal_lock:
+            if self._trackers.get(key) is not current:
+                return False
+            self._trackers[key] = tracker
+            return True
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

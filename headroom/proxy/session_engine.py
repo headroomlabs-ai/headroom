@@ -198,3 +198,51 @@ def finalize_turn(
             )
             tokens = None
     return TurnFinal(messages=final, replayed=replayed, tokens=tokens)
+
+
+_hook_prefix_warned = False
+
+
+def restore_hook_prefix(
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+    sent: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """``after`` (a session turn's messages once its turn hooks ran) with every
+    message the hooks changed inside the prefix the caller already sent put
+    back as it was ``before`` them.
+
+    A message counts as already sent when ``before`` holds it exactly as last
+    turn returned it (``sent``): the provider cached those bytes, so a hook
+    rewriting it (one whose answer changed between turns, such as text
+    condensed only once a model was ready) would miss the whole cache from
+    that message on. New messages are the hooks' to change. When the hooks
+    added or removed messages the positions are not comparable and ``after``
+    is returned as it is. Logs a WARNING the first time: it means a hook is not
+    a pure function of its input.
+    """
+    global _hook_prefix_warned
+    if not sent or len(after) != len(before):
+        return after
+    changed = [
+        i
+        for i in range(min(len(sent), len(before)))
+        if before[i] == sent[i] and after[i] != before[i]
+    ]
+    if not changed:
+        return after
+    if not _hook_prefix_warned:
+        _hook_prefix_warned = True
+        logger.warning(
+            "session turn: a turn hook rewrote %d already-sent message(s) (first at %d); "
+            "restored them to keep the prompt cache. A hook's output must depend only on "
+            "its input (further occurrences are logged at DEBUG)",
+            len(changed),
+            changed[0],
+        )
+    else:
+        logger.debug("session turn: restored %d hook-rewritten sent message(s)", len(changed))
+    restored = list(after)
+    for i in changed:
+        restored[i] = before[i]
+    return restored

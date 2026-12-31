@@ -20,25 +20,21 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from headroom.cache import shared_sessions  # noqa: E402
 from headroom.cache.backends.redis import RedisBackend  # noqa: E402
-from headroom.cache.compression_store import _create_default_ccr_backend  # noqa: E402
+from headroom.cache.compression_store import (  # noqa: E402
+    _create_default_ccr_backend,
+    reset_compression_store,
+)
 from headroom.exceptions import ConfigurationError  # noqa: E402
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from tests.gateway.replicas import share_one_redis  # noqa: E402
 from tests.test_compress_session_mode import _big_tool_history, _compress  # noqa: E402
 
 
 @pytest.fixture
 def redis_server(monkeypatch):
-    import redis
-
-    server = fakeredis.FakeServer()
-    monkeypatch.setenv(shared_sessions.STORE_ENV, "redis://127.0.0.1:6399/0")
-    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")  # CCR sharing is tested on its own
-    monkeypatch.setattr(
-        redis.Redis,
-        "from_url",
-        classmethod(lambda cls, *a, **k: fakeredis.FakeRedis(server=server)),
-    )
-    return fakeredis.FakeRedis(server=server)
+    # CCR sharing is tested on its own.
+    yield share_one_redis(monkeypatch, ccr_backend="memory")
+    reset_compression_store()
 
 
 def _replica() -> TestClient:
@@ -340,6 +336,34 @@ def test_a_session_whose_messages_keep_vanishing_is_not_published(redis_server, 
             b, history2 + [{"role": "user", "content": "z"}], session_id="conv-evict-twice"
         )
         assert turn3["session"]["frozen_message_count"] >= len(turn2["messages"])
+
+
+def test_a_session_busy_on_another_replica_answers_503_with_retry_after(redis_server, monkeypatch):
+    from headroom.proxy.handlers import openai as handler
+
+    monkeypatch.setattr(handler, "_SESSION_TURN_LOCK_TIMEOUT_SECONDS", 0.2)
+    history = _big_tool_history()
+    with _replica() as a:
+        _compress(a, history, session_id="conv-busy")
+        (meta_key,) = redis_server.keys("headroom:session:*:meta")
+        lock_key = meta_key.replace(b":meta", b":lock")
+        assert not redis_server.exists(lock_key)  # released after the turn
+
+        redis_server.set(lock_key, "another-replica", px=30_000)
+        body = {"model": "gpt-4o", "messages": history, "config": {"session_id": "conv-busy"}}
+        resp = a.post("/v1/compress", json=body)
+        assert resp.status_code == 503 and resp.headers["retry-after"] == "2"
+        assert redis_server.get(lock_key) == b"another-replica"  # not ours to release
+
+        redis_server.delete(lock_key)
+        shared = a.app.state.proxy.shared_compress_sessions
+
+        def broken_fetch(*args, **kwargs):
+            raise RuntimeError("turn failed mid-way")
+
+        monkeypatch.setattr(shared, "fetch", broken_fetch)
+        assert a.post("/v1/compress", json=body).status_code == 503
+        assert not redis_server.exists(lock_key)  # released on the failure path too
 
 
 def test_a_stale_shared_fetch_cannot_evict_a_session_admitted_meanwhile(redis_server, monkeypatch):

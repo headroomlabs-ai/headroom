@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from headroom import savings_ledger
 from headroom.observability import get_otel_metrics
+from headroom.proxy.row_write import commit_row
 from headroom.proxy.savings_attribution import UNFOLDED_SOURCES, event_count
 from headroom.proxy.savings_tracker import SavingsTracker, estimate_request_savings_usd
 
@@ -874,6 +875,77 @@ class PrometheusMetrics:
             "by_status": dict(self.inbound_responses_by_status),
         }
 
+    async def record_usage_correction(
+        self,
+        provider: str,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        cache_inferred: bool = False,
+        input_provider_reported: bool = False,
+        project: str | None = None,
+        client: str | None = None,
+    ) -> None:
+        """Usage that arrived after its request was booked (a late gateway
+        relay): token totals and the persisted savings ledgers, with nothing
+        saved and no request, latency or failure counters. The durable
+        ``headroom savings`` event log is not written: it records savings
+        events, and a correction saves nothing."""
+        billed_write_tokens = 0 if cache_inferred else cache_write_tokens
+        async with self._lock:
+            commit_row()
+            self.tokens_input_total += input_tokens
+            if input_provider_reported:
+                self.tokens_input_provider_reported_total += input_tokens
+            self.tokens_output_total += output_tokens
+            if cache_read_tokens > 0 or cache_write_tokens > 0:
+                pc = self.cache_by_provider[provider]
+                pc["cache_read_tokens"] += cache_read_tokens
+                pc["cache_write_tokens"] += billed_write_tokens
+                pc["cache_write_5m_tokens"] += cache_write_5m_tokens
+                pc["cache_write_1h_tokens"] += cache_write_1h_tokens
+                pc["uncached_input_tokens"] += uncached_input_tokens
+            self.savings_tracker.record_lifetime_request(
+                persist=False,
+                provider=provider,
+                stack=None,
+                record_stack=False,
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                tokens_saved=0,
+                cache_write_5m_tokens=cache_write_5m_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+            total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
+            self.savings_tracker.record_request(
+                model=model,
+                input_tokens=input_tokens,
+                tokens_saved=0,
+                provider=provider,
+                agent=client,
+                project=project,
+                total_input_tokens=total_input_tokens,
+                total_input_cost_usd=total_input_cost_usd,
+                output_tokens=output_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+
     async def record_request(
         self,
         provider: str,
@@ -973,6 +1045,7 @@ class PrometheusMetrics:
             provider=provider,
         )
         async with self._lock:
+            commit_row()
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -1458,6 +1531,7 @@ class PrometheusMetrics:
         """
         source = _rate_limit_source(source)
         async with self._lock:
+            commit_row()
             self.requests_rate_limited += 1
             self.requests_rate_limited_by_source[source] = (
                 self.requests_rate_limited_by_source.get(source, 0) + 1
@@ -1471,6 +1545,7 @@ class PrometheusMetrics:
 
     async def record_failed(self, *, provider: str | None = None, model: str | None = None):
         async with self._lock:
+            commit_row()
             self.requests_failed += 1
             self.requests_failed_by_provider[provider or _PROVIDER_UNKNOWN] += 1
         self.savings_tracker.record_lifetime_failed(provider=provider, model=model)
