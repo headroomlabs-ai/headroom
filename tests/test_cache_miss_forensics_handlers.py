@@ -12,7 +12,7 @@ instead of the cold start this used to be.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -285,3 +285,110 @@ def test_a_skipped_snapshot_does_not_count_one_key_change_twice(
     assert len(calls) == 3
     rows = list(app.state.proxy.metrics.cache_miss_recent)
     assert [row["cause"] for row in rows] == ["tools_added"], rows
+
+
+@pytest.fixture
+def attributions(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, Any]]]:
+    """The beacon on (to a closed loopback port), and what each turn's capture was told."""
+    from headroom.proxy import turn_telemetry
+    from headroom.telemetry import session, turns
+
+    monkeypatch.setenv("HEADROOM_BEACON", "on")
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    monkeypatch.setenv("HEADROOM_TELEMETRY_ENDPOINT", "http://127.0.0.1:9/v1/logs")
+    monkeypatch.setattr(session, "_aggregator", None)
+    turns.reset_conversations()
+    seen: list[tuple[Any, Any]] = []
+    note = turn_telemetry.TurnCapture.note_cache_attribution
+
+    def spy(self: Any, attribution: Any) -> None:
+        note(self, attribution)
+        seen.append((self, attribution))
+
+    monkeypatch.setattr(turn_telemetry.TurnCapture, "note_cache_attribution", spy)
+    yield seen
+    turn_telemetry.drain()
+    turns.reset_conversations()
+
+
+@pytest.mark.parametrize("backend", [False, True], ids=["direct", "backend"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_miss_reaches_both_the_diagnosis_and_the_turn_telemetry(
+    attributions: list[tuple[Any, Any]], stream: bool, backend: bool
+) -> None:
+    """One classification per turn feeds ``/stats`` and the beacon's turn capture."""
+    tools2 = TOOLS1 + [_tool("WebSearch")]
+    if backend:
+        with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+            app = create_app(_config(backend="anyllm", anyllm_provider="anthropic"))
+            rows = _two_turns(app, BACKEND_MODEL, tools2, stream=stream)
+    else:
+        rows = _two_turns(
+            create_app(_config()), MODEL, tools2, stream=stream, install=_install_upstream
+        )
+    _assert_tools_added(rows, "tool:WebSearch")
+
+    assert [noted.is_miss for _, noted in attributions] == [False, True]
+    capture, noted = attributions[1]
+    assert capture is not attributions[0][0], "each turn has its own capture"
+    assert (noted.reason, noted.cause, noted.cause_detail) == (
+        "prefix_change",
+        "tools_added",
+        "tool:WebSearch",
+    )
+    assert (capture._cache_miss, capture._expected_cached) == ("prefix_change", 3200)
+
+
+class _RecallOnSecondTurn:
+    """Adds text to turn 2's last user message just before it is sent, as injected memory is."""
+
+    def on_pipeline_event(self, event: Any) -> Any:
+        from headroom.pipeline import PipelineStage
+
+        if event.stage is PipelineStage.PRE_SEND and len(event.messages or ()) == 3:
+            event.messages[-1]["content"][0]["text"] += "\n\nrecalled"
+        return event
+
+
+@pytest.mark.parametrize("backend", [False, True], ids=["direct", "backend"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_skipped_snapshot_blames_no_change_that_did_not_happen(
+    monkeypatch: pytest.MonkeyPatch,
+    attributions: list[tuple[Any, Any]],
+    stream: bool,
+    backend: bool,
+) -> None:
+    """Turn 2 goes out with injected memory that cannot be stripped, so its snapshot is
+    skipped. Turns 2 and 3 both miss, and neither is blamed on a rewritten message."""
+    from headroom.proxy.handlers import anthropic, streaming
+
+    forwarded: list[str] = []
+
+    def second_is_ambiguous(messages, injected):
+        forwarded.append(json.dumps(messages))
+        return None if len(forwarded) == 2 else messages
+
+    for module in (anthropic, streaming):
+        monkeypatch.setattr(module, "strip_injected_memory_for_snapshot", second_is_ambiguous)
+    turn3 = TURN2 + [
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        {"role": "user", "content": [{"type": "text", "text": "and again"}]},
+    ]
+    model = BACKEND_MODEL if backend else MODEL
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=_backend()):
+        overrides = {"backend": "anyllm", "anyllm_provider": "anthropic"} if backend else {}
+        app = create_app(_config(mode="token", **overrides))
+        app.state.proxy.pipeline_extensions.add(_RecallOnSecondTurn())
+        with TestClient(app) as client:
+            if not backend:
+                _install_upstream(app)
+            for messages in (TURN1, TURN2, turn3):
+                _post(client, "ambiguous", model, messages, TOOLS1, stream)
+    assert ["recalled" in sent for sent in forwarded] == [False, True, False]
+    rows = list(app.state.proxy.metrics.cache_miss_recent)
+    # Only the proxy's own cache_control marker moved between the compared messages.
+    unexplained = ("unknown", "messages:no_visible_content_change")
+    assert [(row["cause"], row["detail"]) for row in rows] == [unexplained] * 2, rows
+    assert [noted.is_miss for _, noted in attributions] == [False, True, True]
+    assert [noted.cause for _, noted in attributions[1:]] == ["unknown", "unknown"]
