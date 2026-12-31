@@ -349,7 +349,9 @@ def test_recover_persistent_proxy_warns_for_task_deployment(
     monkeypatch.setattr("headroom.install.health.probe_ready", lambda url: False)
 
     assert wrap_cli._recover_persistent_proxy(8787) is False
-    assert "headroom install agent ensure --profile default" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "headroom install agent ensure --profile default" in output
+    assert "exit that session first" in output
 
 
 def test_recover_persistent_proxy_routes_docker_task_to_docker_supervisor(monkeypatch) -> None:

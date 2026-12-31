@@ -6312,7 +6312,8 @@ def _recover_persistent_proxy(port: int) -> bool:
     elif manifest.supervisor_kind == SupervisorKind.TASK.value:
         click.echo(
             f"  Warning: task-based deployment '{manifest.profile}' cannot be auto-recovered via wrap. "
-            f"{task_recovery_hint(manifest)}"
+            f"{task_recovery_hint(manifest)} "
+            "If wrap starts a temporary proxy instead, exit that session first: it holds the port."
         )
         return False
 
