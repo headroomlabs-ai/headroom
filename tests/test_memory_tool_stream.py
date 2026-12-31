@@ -9,6 +9,7 @@ failed and searches never returned.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -839,6 +840,149 @@ class TestStreamingMemoryContinuation:
         assert state["continuation_rounds"] == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["memory_search", "memory_list"])
+    @pytest.mark.parametrize("client_first", [False, True])
+    async def test_mixed_memory_read_reaches_model_before_client_tool(
+        self, name: str, client_first: bool
+    ) -> None:
+        read = {
+            "type": "tool_use",
+            "id": "read",
+            "name": name,
+            "input": {"query": "region"} if name == "memory_search" else {},
+        }
+        blocks = [BASH, read] if client_first else [read, BASH]
+        results = [{"type": "tool_result", "tool_use_id": "read", "content": "region: west"}]
+        reissued = {**BASH, "id": "after_read"}
+        proxy = _proxy([_sse(blocks, "tool_use"), _sse([reissued], "tool_use")], results)
+
+        events = await _client_view(proxy, server_memory_tool_names=frozenset({name}))
+
+        assert proxy.http_client.send.await_count == 2
+        messages = json.loads(proxy.http_client.build_request.call_args.kwargs["content"])[
+            "messages"
+        ]
+        assert messages[-2:] == [
+            {"role": "assistant", "content": [read]},
+            {"role": "user", "content": results},
+        ]
+        assert [e["content_block"]["id"] for e in events if "content_block" in e] == ["after_read"]
+        assert "region: west" not in json.dumps(events)
+        proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [httpx.ReadTimeout("timeout"), httpx.Response(529)])
+    async def test_mixed_read_falls_back_to_original_turn_on_send_failure(
+        self, failure: Exception | httpx.Response
+    ) -> None:
+        read = {
+            "type": "tool_use",
+            "id": "read",
+            "name": "memory_search",
+            "input": {"query": "region"},
+        }
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "read",
+            "content": '{"status":"found","count":1}',
+        }
+        proxy = _proxy([_sse([SAVE, read, BASH], "tool_use")], [*SAVE_RESULT, result])
+        proxy._config.memory_tool_receipts = "text"
+        first = next(proxy.http_client.send.side_effect)
+        proxy.http_client.send = AsyncMock(side_effect=[first, failure])
+
+        events = await _client_view(proxy, server_memory_tool_names=MEMORY_TOOLS)
+
+        assert [
+            e["content_block"]["id"]
+            for e in events
+            if e.get("content_block", {}).get("type") == "tool_use"
+        ] == [BASH["id"]]
+        assert "memory_save ok id=7f58fdac" in json.dumps(events)
+        assert events[-2]["delta"]["stop_reason"] == "tool_use"
+        assert events[-1]["type"] == "message_stop"
+        proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("published", "empty_stop"), [(False, False), (False, True), (True, False)]
+    )
+    async def test_mixed_memory_read_sse_error_before_or_after_replacement(
+        self, published: bool, empty_stop: bool
+    ) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_search", "input": {"query": "region"}}
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "read",
+            "content": '{"status":"found","count":1}',
+        }
+        proxy = _proxy([_sse([SAVE, read, BASH], "tool_use")], [*SAVE_RESULT, result])
+        proxy._config.memory_tool_receipts = "text"
+        first = next(proxy.http_client.send.side_effect)
+        error = _frame({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield _frame({"type": "message_start", "message": {"role": "assistant"}})
+            yield _frame({"type": "ping"})
+            yield _frame(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }
+            )
+            if published:
+                yield _frame(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "replacement"},
+                    }
+                )
+            if empty_stop:
+                yield b"event: message_stop\n\n"
+            yield error[:17]
+            yield error[17:]
+
+        continuation = MagicMock()
+        continuation.status_code = 200
+        continuation.aiter_bytes = chunks
+        continuation.aclose = AsyncMock()
+        proxy.http_client.send = AsyncMock(side_effect=[first, continuation])
+        events = await _client_view(proxy, server_memory_tool_names=MEMORY_TOOLS)
+
+        continuation.aclose.assert_awaited_once()
+        proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+        ids = [
+            e["content_block"]["id"]
+            for e in events
+            if e.get("content_block", {}).get("type") == "tool_use"
+        ]
+        if published:
+            assert ids == []
+            assert "replacement" in json.dumps(events)
+            assert any(e["type"] == "error" for e in events)
+        else:
+            assert ids == [BASH["id"]]
+            assert "memory_save ok id=7f58fdac" in json.dumps(events)
+            assert not any(e["type"] == "error" for e in events)
+            assert events[-2]["delta"]["stop_reason"] == "tool_use"
+            assert events[-1]["type"] == "message_stop"
+
+    @pytest.mark.asyncio
+    async def test_clean_empty_continuation_does_not_restore_client_call(self) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_list", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": "read", "content": "[]"}
+        proxy = _proxy([_sse([read, BASH], "tool_use"), _sse([], "end_turn")], [result])
+
+        events = await _client_view(proxy, server_memory_tool_names=frozenset({"memory_list"}))
+
+        assert proxy.http_client.send.await_count == 2
+        assert BASH["id"] not in json.dumps(events)
+        assert events[-2]["delta"]["stop_reason"] == "end_turn"
+        assert events[-1]["type"] == "message_stop"
+
+    @pytest.mark.asyncio
     async def test_client_tool_in_same_round_returns_turn_to_client(self) -> None:
         proxy = _proxy([_sse([SAVE, BASH], "tool_use")], SAVE_RESULT)
         events = await _client_view(proxy, server_memory_tool_names=MEMORY_TOOLS)
@@ -916,6 +1060,39 @@ def _continue(
 
 
 class TestContinuationEdgeCases:
+    @pytest.mark.asyncio
+    async def test_mixed_read_relays_ping_before_waiting_for_more_tool_input(self) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_search", "input": {"query": "region"}}
+        result = {"type": "tool_result", "tool_use_id": "read", "content": "region: west"}
+        proxy = _proxy([], [result])
+        raw = _sse([read, BASH], "tool_use")
+        flt = MemoryToolStreamFilter(MEMORY_TOOLS, hold_tool_use=True)
+        flt.feed(raw)
+        response = proxy._parse_sse_to_response(raw.decode(), "anthropic")
+        ping = _frame({"type": "ping"})
+        resumed = False
+
+        async def chunks() -> AsyncIterator[bytes]:
+            nonlocal resumed
+            replacement = _sse([{**BASH, "id": "new"}], "tool_use")
+            split = replacement.index(b"event: content_block_delta")
+            yield replacement[:split] + ping[:7]
+            yield ping[7:]
+            resumed = True
+            yield replacement[split:]
+
+        upstream = MagicMock(status_code=200)
+        upstream.aiter_bytes = chunks
+        upstream.aclose = AsyncMock()
+        proxy.http_client.send = AsyncMock(return_value=upstream)
+        stream = _continue(proxy, flt, response)
+        assert await anext(stream) == ping
+        assert not resumed
+        events = await _drain(stream)
+        assert resumed
+        assert not any(e["type"] == "ping" for e in events)
+        assert [e["content_block"]["id"] for e in events if "content_block" in e] == ["new"]
+
     @pytest.mark.asyncio
     async def test_unrebuilt_round_still_runs_its_memory_calls(self) -> None:
         proxy = _proxy([], SAVE_RESULT)

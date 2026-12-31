@@ -155,6 +155,8 @@ def _sse_event_outcome(event_name: str | None, data_str: str, dialect: str) -> t
     return failed, terminal
 
 
+_MEMORY_READ_TOOLS = frozenset({"memory_search", "memory_list"})
+
 _ROUND_USAGE_KEYS = (
     "input_tokens",
     "output_tokens",
@@ -205,6 +207,73 @@ def _upstream_error_frame(error_bytes: bytes, request_id: str) -> bytes:
 def _sse_dict(value: Any) -> dict[str, Any]:
     """Return an upstream SSE object, or an empty object for a wrong-shaped value."""
     return value if isinstance(value, dict) else {}
+
+
+async def _probe_memory_stream(
+    chunks: AsyncIterator[bytes], accepted: bytearray
+) -> AsyncIterator[bytes]:
+    """Relay pings immediately. Leave accepted empty on failure before replacement.
+
+    A 200 and an empty text block may precede an SSE error. Tool input and
+    everything after it are held by the filter until the round ends.
+    """
+    from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
+    from headroom.proxy.memory_tool_stream import _parse_frame
+    from headroom.proxy.sse_byte_buffer_policy import SSE_SCAN_OVERLAP, find_sse_event_terminator
+
+    holding = False
+    prefix = bytearray()
+    pending = bytearray()
+    scan_from = 0
+    try:
+        async for chunk in chunks:
+            if len(prefix) + len(pending) + len(chunk) > MAX_SSE_BUFFER_SIZE:
+                return
+            pending.extend(chunk)
+            while (match := find_sse_event_terminator(pending, scan_from)) is not None:
+                end = sum(match)
+                frame = bytes(pending[:end])
+                del pending[:end]
+                scan_from = 0
+                kind, payload = _parse_frame(frame)
+                event = payload or {}
+                if (
+                    kind == "error"
+                    or event.get("type") == "error"
+                    or event.get("error") is not None
+                ):
+                    return
+                if kind == "ping":
+                    yield frame
+                    continue
+                prefix.extend(frame)
+                if kind == "content_block_start":
+                    block = _sse_dict(event.get("content_block"))
+                    holding |= block.get("type") == "tool_use"
+                elif kind == "content_block_delta":
+                    block = _sse_dict(event.get("delta"))
+                elif kind == "message_stop" and event.get("type") == "message_stop":
+                    block = {}
+                else:
+                    continue
+                if kind == "message_stop" or (
+                    not holding and (block.get("text") or block.get("thinking"))
+                ):
+                    accepted.extend(prefix)
+                    accepted.extend(pending)
+                    return
+            scan_from = max(0, len(pending) - SSE_SCAN_OVERLAP)
+    except (httpx.RequestError, ssl.SSLError, ValueError):
+        return
+
+
+async def _prepend_memory_prefix(
+    prefix: bytearray, chunks: AsyncIterator[bytes]
+) -> AsyncIterator[bytes]:
+    yield bytes(prefix)
+    prefix.clear()
+    async for chunk in chunks:
+        yield chunk
 
 
 class StreamingMixin:
@@ -562,16 +631,13 @@ class StreamingMixin:
         the proxy-owned tool calls and the message tail. When the round
         stopped on proxy tool calls alone, run them, send the results upstream
         as the next turn, and stream that round's blocks into the same client
-        message. Otherwise end the client message. A round that also called a
-        client tool still has its memory calls executed, but the turn goes back
-        to the client, which cannot carry the memory results.
+        message. Otherwise end the client message.
 
-        With ``serve_retrieval``, ``headroom_retrieve`` is a proxy tool too: the
-        client never declared it, so a call that reached it would fail (#3587).
-        The filter then holds client tool calls until the round ends, and a
-        round that retrieved alongside a client tool is continued without the
-        unrun client calls, for the model to re-issue with the content in
-        hand. That is what the buffered path does with the same round.
+        When memory reads or ``headroom_retrieve`` are available, hold
+        client calls until the round ends. A read can change which tools
+        the model needs, so continue without unrun client calls and let
+        the model re-issue them with the results in hand. A write alone
+        still returns the client calls without a continuation.
         ``history`` is the client's original messages, which retrieval
         falls back to when the store misses.
         """
@@ -721,10 +787,11 @@ class StreamingMixin:
             replayable = response is not None and len(tool_results) == sum(
                 1 for block in content if is_proxy_call(block)
             )
-            # Unrun client calls can be dropped only while the client has not
-            # seen them, and only for a retrieval: memory results alone do not
-            # give the model a reason to decide again.
-            drop_client_calls = bool(retrieval_calls) and memory_filter.holds_client_tool_use
+            # Only drop unrun calls the client has not seen (#5454).
+            has_read = bool(retrieval_calls) or any(
+                call.get("name") in _MEMORY_READ_TOOLS for call in memory_calls
+            )
+            drop_client_calls = has_read and memory_filter.holds_client_tool_use
             can_continue = (
                 memory_filter.stop_reason == "tool_use"
                 and not memory_filter.visible_tool_use
@@ -755,26 +822,14 @@ class StreamingMixin:
                 return
 
             assert response is not None and messages is not None and isinstance(base_body, dict)
-            record_visible(response, content, dropped_client_calls=drop_client_calls)
-            # Blocks held after the first tool call (rarely any but the calls
-            # themselves) still belong to the client's message.
-            for frame in memory_filter.release_held(drop_tool_use=drop_client_calls):
-                yield frame
-            if drop_client_calls:
-                logger.info(
-                    f"[{request_id}] CCR: Round called headroom_retrieve alongside a "
-                    "client tool; serving the retrieval and dropping the unrun client "
-                    "call(s) for the model to re-issue"
-                )
-                content = [block for block in content if not is_client_call(block)]
-            round_usage = response.get("usage")
-            if isinstance(round_usage, dict):
-                for key in _ROUND_USAGE_KEYS:
-                    if isinstance(value := round_usage.get(key), int):
-                        prior_usage[key] = prior_usage.get(key, 0) + value
+            replay_content = (
+                [block for block in content if not is_client_call(block)]
+                if drop_client_calls
+                else content
+            )
             messages = [
                 *messages,
-                {"role": "assistant", "content": content},
+                {"role": "assistant", "content": replay_content},
                 {"role": "user", "content": tool_results},
             ]
             continuation_bytes = json.dumps({**base_body, "messages": messages}).encode("utf-8")
@@ -783,29 +838,71 @@ class StreamingMixin:
             continuation_request = continuation_client.build_request(
                 "POST", url, content=continuation_bytes, headers=headers
             )
-            continuation = await continuation_client.send(continuation_request, stream=True)
-            rounds += 1
-            stream_state["continuation_rounds"] = rounds
+            # Keep the original turn intact until the upstream accepts the
+            # memory continuation. A rejected request must not lose a client
+            # call or force a retry of writes that already ran.
+            can_fall_back = drop_client_calls and not retrieval_calls
+            try:
+                continuation = await continuation_client.send(continuation_request, stream=True)
+            except (httpx.TransportError, ssl.SSLError):
+                if not can_fall_back:
+                    raise
+                continuation = None
+            if continuation is None or (can_fall_back and continuation.status_code >= 400):
+                if continuation is not None:
+                    await continuation.aclose()
+                logger.warning(
+                    f"[{request_id}] Memory: Continuation failed; returning client calls"
+                )
+                record_visible(response, content, dropped_client_calls=False)
+                for frame in _receipt_and_close():
+                    yield frame
+                return
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
                     logger.warning(
-                        f"[{request_id}] Memory: Continuation round {rounds} failed "
+                        f"[{request_id}] Memory: Continuation round {rounds + 1} failed "
                         f"with upstream status {upstream.status_code}"
                     )
                     yield _upstream_error_frame(error_bytes, request_id)
                     return
+                chunks = upstream.aiter_bytes()
+                if can_fall_back:
+                    accepted = bytearray()
+                    async for ping in _probe_memory_stream(chunks, accepted):
+                        yield ping
+                    if not accepted:
+                        logger.warning(
+                            f"[{request_id}] Memory: Stream failed before replacement; returning client calls"
+                        )
+                        record_visible(response, content, dropped_client_calls=False)
+                        for frame in _receipt_and_close():
+                            yield frame
+                        return
+                    chunks = _prepend_memory_prefix(accepted, chunks)
+                rounds += 1
+                stream_state["continuation_rounds"] = rounds
+                record_visible(response, content, dropped_client_calls=drop_client_calls)
+                for frame in memory_filter.release_held(drop_tool_use=drop_client_calls):
+                    yield frame
+                round_usage = response.get("usage")
+                if isinstance(round_usage, dict):
+                    for key in _ROUND_USAGE_KEYS:
+                        if isinstance(value := round_usage.get(key), int):
+                            prior_usage[key] = prior_usage.get(key, 0) + value
                 memory_filter = MemoryToolStreamFilter(
                     proxy_tool_names,
                     index_offset=memory_filter.next_index,
                     forward_message_start=False,
-                    hold_tool_use=serve_retrieval,
+                    hold_tool_use=serve_retrieval
+                    or not _MEMORY_READ_TOOLS.isdisjoint(proxy_tool_names),
                 )
                 # Same cap as the first round's buffer; past it the round is
                 # still streamed, just not rebuilt for a further continuation.
                 round_bytes: bytearray | None = bytearray()
                 round_state = _new_round_state("anthropic")
-                async for chunk in upstream.aiter_bytes():
+                async for chunk in chunks:
                     if round_bytes is not None:
                         round_bytes.extend(chunk)
                         if len(round_bytes) > MAX_SSE_BUFFER_SIZE:
@@ -2057,7 +2154,11 @@ class StreamingMixin:
                 frozenset({CCR_TOOL_NAME}) if serve_ccr_retrieval else frozenset()
             )
             memory_filter = (
-                MemoryToolStreamFilter(proxy_tool_names, hold_tool_use=serve_ccr_retrieval)
+                MemoryToolStreamFilter(
+                    proxy_tool_names,
+                    hold_tool_use=serve_ccr_retrieval
+                    or not _MEMORY_READ_TOOLS.isdisjoint(proxy_tool_names),
+                )
                 if proxy_tool_names
                 else None
             )
