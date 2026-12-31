@@ -108,6 +108,9 @@ class TestWindowsPowerShell:
             ("gc -Include *.py, *.txt -Path .\\*", "C:\\repo\\*"),
             ("gc -Include *.py , *.txt -Path .\\*", "C:\\repo\\*"),
             ("gc -Exclude *.md, *.txt src\\app.py", "C:\\repo\\src\\app.py"),
+            # A quoted leading dash is a filename, not a parameter.
+            ("Get-Content '-draft.txt', 'notes.txt'", "C:\\repo\\-draft.txt"),
+            ("Get-Content `-draft.txt", "C:\\repo\\-draft.txt"),
             ("gc -ea:SilentlyContinue -OutVariable out notes.txt", "C:\\repo\\notes.txt"),
             ("Get-Content \\README.md", "C:\\README.md"),
         ],

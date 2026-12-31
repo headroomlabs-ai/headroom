@@ -536,3 +536,15 @@ def test_a_literal_comma_does_not_swallow_the_next_line(command, expected):
 )
 def test_a_spaced_powershell_array_belongs_to_its_parameter(command, expected):
     assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("Get-Content '-draft.txt', 'notes.txt'", [("read", "-draft.txt"), ("read", "notes.txt")]),
+        ("Get-Content `-draft.txt", [("read", "-draft.txt")]),
+    ],
+    ids=["quoted-array", "escaped-dash"],
+)
+def test_a_quoted_dash_names_a_powershell_file(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected

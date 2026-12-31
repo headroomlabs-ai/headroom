@@ -24,6 +24,9 @@ _WINDOWS_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 # What :func:`split_powershell` puts for an unquoted ``,`` when asked to mark
 # arrays: ``gc a.py,b.py`` reads two files, ``gc 'a,b.py'`` reads one.
 ARRAY_SEP = "\x1e"
+# What it puts before a quoted or escaped leading `-` when marking: `'-a.txt'`
+# is a file named `-a.txt`, never a parameter. Callers strip it from words.
+LITERAL_DASH = "\x1f"
 
 # In PowerShell `cat`, `gc` and `type` are all Get-Content (names lowercased).
 GET_CONTENT_NAMES = frozenset({"get-content", "gc", "type", "cat"})
@@ -68,7 +71,9 @@ def split_powershell(text: str, *, mark_arrays: bool = False) -> list[str]:
     """Return the words of ``text`` with PowerShell quoting removed.
 
     With ``mark_arrays`` an unquoted ``,`` (an array separator) becomes
-    :data:`ARRAY_SEP`, so a quoted comma in a filename stays part of it.
+    :data:`ARRAY_SEP`, so a quoted comma in a filename stays part of it, and a
+    quoted or escaped ``-`` that starts a word or array element is preceded by
+    :data:`LITERAL_DASH`, so ``'-a.txt'`` is not read as a parameter.
     Raises :class:`ValueError` on an unclosed quote, as :func:`shlex.split`
     does, so callers can share one fallback for both.
     """
@@ -102,6 +107,9 @@ def split_powershell(text: str, *, mark_arrays: bool = False) -> list[str]:
                 continue
         else:
             in_word = True
+            starts_element = not word or word[-1] == ARRAY_SEP
+            if mark_arrays and starts_element and ch in "'\"`" and text.startswith("-", i + 1):
+                word.append(LITERAL_DASH)
             if ch in "'\"":
                 quote = ch
             elif ch == "`" and i + 1 < n:
@@ -138,7 +146,7 @@ def get_content_paths(args: list[str]) -> list[str]:
                 next(words, None)
             continue
         paths.append(word)
-    return [p for joined in paths for p in joined.split(ARRAY_SEP) if p]
+    return [p.replace(LITERAL_DASH, "") for joined in paths for p in joined.split(ARRAY_SEP) if p]
 
 
 # A cmdlet name (Verb-Noun); its arguments can be arrays, a native program's cannot.

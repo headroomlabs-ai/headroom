@@ -35,6 +35,7 @@ from pathlib import Path, PurePosixPath
 from ..shell_words import (
     ARRAY_SEP,
     GET_CONTENT_NAMES,
+    LITERAL_DASH,
     ends_in_array_separator,
     get_content_paths,
     is_windows_dir,
@@ -435,7 +436,7 @@ def _shell_lookups(
                 keys.extend(("read", p) for p in _paths(get_content_paths(words[1:]), roots, cwd))
             continue
         # Other commands get their arguments as typed: `rg -g a,b` is one glob.
-        words = [w.replace(ARRAY_SEP, ",") for w in words]
+        words = [w.replace(ARRAY_SEP, ",").replace(LITERAL_DASH, "") for w in words]
         if cmd in ("cd", "pushd"):
             cwd = _cd(words[1:], cwd)
         elif not writes:  # a command whose stdout goes to a file writes, not shows

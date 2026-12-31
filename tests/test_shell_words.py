@@ -96,6 +96,11 @@ def test_mark_arrays_marks_only_unquoted_commas():
         ("gc -Path a.py, b.py -Tail 5", ["a.py", "b.py"]),
         ("gc a.py , b.py", ["a.py", "b.py"]),
         ("gc 'a,' b.py", ["a,", "b.py"]),
+        # A quoted or escaped leading dash names a file, not a parameter.
+        ("gc '-draft.txt', 'notes.txt'", ["-draft.txt", "notes.txt"]),
+        ('gc "-draft.txt"', ["-draft.txt"]),
+        ("gc `-draft.txt", ["-draft.txt"]),
+        ("gc notes.txt,'-draft.txt' -Raw", ["notes.txt", "-draft.txt"]),
         ("gc -Path", []),
         ("gc -ErrorAction Stop notes.txt", ["notes.txt"]),
         ("gc -EA Stop -WarningVariable w -Raw notes.txt", ["notes.txt"]),
