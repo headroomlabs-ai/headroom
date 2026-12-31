@@ -53,7 +53,7 @@ from headroom.proxy.memory_tool_stream import (
     _parse_frame,
     _render_frame,
 )
-from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
+from headroom.proxy.sse_byte_buffer_policy import SSE_SCAN_OVERLAP, find_sse_event_terminator
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,7 @@ class RetrievalStreamFilter:
             DEFAULT_MAX_RETAINED_BYTES if max_retained_bytes is None else max_retained_bytes
         )
         self._buffer = bytearray()
+        self._scan_from = 0
         self._retained = 0
         self._holding = False
         # The round reached its terminal event.
@@ -100,14 +101,17 @@ class RetrievalStreamFilter:
         """Consume upstream bytes; return the frames to forward now."""
         self._buffer.extend(chunk)
         out: list[bytes] = []
-        while (match := find_sse_event_terminator(self._buffer)) is not None:
+        while (match := find_sse_event_terminator(self._buffer, self._scan_from)) is not None:
             idx, terminator_len = match
             frame = bytes(self._buffer[: idx + terminator_len])
             del self._buffer[: idx + terminator_len]
+            self._scan_from = 0
             out.extend(self._route(frame))
+        self._scan_from = max(0, len(self._buffer) - SSE_SCAN_OVERLAP)
         retained = len(self._buffer) + self._retained
         if retained > self._max_retained_bytes:
             self._buffer.clear()
+            self._scan_from = 0
             self._drop_retained()
             raise MemoryToolStreamOverflowError(
                 f"retrieval stream filter would retain {retained} bytes "

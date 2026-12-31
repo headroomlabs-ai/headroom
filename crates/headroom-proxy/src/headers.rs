@@ -3,7 +3,7 @@
 //! Hop-by-hop headers per RFC 7230 §6.1 must not be forwarded.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Hop-by-hop header names that must be stripped (RFC 7230 §6.1).
 /// Note: `Upgrade` is hop-by-hop in general, but for WebSocket the upgrade is
@@ -119,6 +119,184 @@ pub fn strip_internal_headers(headers: &mut HeaderMap) -> usize {
     removed
 }
 
+/// One parsed network in [`TrustedGatewayCidrs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedCidr {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+/// Peer networks whose `X-Forwarded-Proto` is honored as the browser-facing
+/// scheme. Mirrors Python's `HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS` parser
+/// (`headroom/proxy/forwarded_policy.py`): comma-separated IPv4/IPv6 CIDRs,
+/// host bits masked, bare addresses treated as `/32` or `/128`, empty
+/// entries skipped, malformed entries rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedGatewayCidrs(Vec<TrustedCidr>);
+
+impl TrustedGatewayCidrs {
+    /// Parse a comma-separated CIDR list. Empty / whitespace returns empty.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.trim().is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        let mut networks = Vec::new();
+        for chunk in raw.split(',') {
+            let entry = chunk.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            networks.push(parse_cidr_entry(entry)?);
+        }
+        Ok(Self(networks))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True when `peer` is inside any configured network. IPv4-mapped IPv6
+    /// peers are normalized to IPv4, matching Python's `normalize_ip`.
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.0.iter().any(|cidr| cidr.contains(peer))
+    }
+}
+
+impl std::str::FromStr for TrustedGatewayCidrs {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+fn parse_cidr_entry(entry: &str) -> Result<TrustedCidr, String> {
+    let (addr_str, prefix_str) = match entry.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (entry, None),
+    };
+    let addr: IpAddr = addr_str
+        .parse()
+        .map_err(|_| format!("invalid trusted gateway CIDR entry `{entry}`"))?;
+    match addr {
+        IpAddr::V4(addr) => {
+            let prefix = parse_cidr_prefix_v4(entry, prefix_str)?;
+            Ok(TrustedCidr::V4 {
+                network: u32::from(addr) & subnet_mask_v4(prefix),
+                prefix,
+            })
+        }
+        IpAddr::V6(addr) => {
+            let prefix = parse_cidr_prefix(entry, prefix_str, 128)?;
+            Ok(TrustedCidr::V6 {
+                network: u128::from(addr) & subnet_mask_v6(prefix),
+                prefix,
+            })
+        }
+    }
+}
+
+fn parse_cidr_prefix(entry: &str, raw: Option<&str>, max: u8) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(max);
+    };
+    match raw.parse::<u8>() {
+        Ok(prefix) if prefix <= max => Ok(prefix),
+        _ => Err(format!("invalid trusted gateway CIDR entry `{entry}`")),
+    }
+}
+
+/// IPv4 prefix accepts a decimal length or a contiguous dotted netmask
+/// (`255.255.255.0`) or hostmask (`0.0.0.255`), matching Python's
+/// `ipaddress.ip_network`. Noncontiguous masks are rejected.
+fn parse_cidr_prefix_v4(entry: &str, raw: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = raw else {
+        return Ok(32);
+    };
+    if raw.contains('.') {
+        let invalid = || format!("invalid trusted gateway CIDR entry `{entry}`");
+        let mask = raw.parse::<Ipv4Addr>().map_err(|_| invalid())?;
+        let bits = u32::from(mask);
+        let prefix = bits.leading_ones() as u8;
+        if bits == subnet_mask_v4(prefix) {
+            return Ok(prefix);
+        }
+        let host_bits = !bits;
+        let prefix = host_bits.leading_ones() as u8;
+        if host_bits == subnet_mask_v4(prefix) {
+            return Ok(prefix);
+        }
+        return Err(invalid());
+    }
+    parse_cidr_prefix(entry, Some(raw), 32)
+}
+
+fn subnet_mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+fn subnet_mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    }
+}
+
+impl TrustedCidr {
+    fn contains(self, peer: IpAddr) -> bool {
+        match (self, peer) {
+            (TrustedCidr::V4 { network, prefix }, IpAddr::V4(addr)) => {
+                u32::from(addr) & subnet_mask_v4(prefix) == network
+            }
+            (TrustedCidr::V6 { network, prefix }, IpAddr::V6(addr)) => {
+                u128::from(addr) & subnet_mask_v6(prefix) == network
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Effective browser-facing scheme for a request from a loopback peer or a
+/// configured trusted gateway CIDR: a TLS terminator (Caddy, nginx, or an
+/// off-host gateway) sets `X-Forwarded-Proto`. Any other peer gets `http`,
+/// regardless of a client-supplied header.
+pub fn forwarded_proto_for_peer(
+    headers: &HeaderMap,
+    peer: IpAddr,
+    trusted_gateway_cidrs: &TrustedGatewayCidrs,
+) -> &'static str {
+    let peer = peer.to_canonical();
+    if peer.is_loopback() || trusted_gateway_cidrs.contains(peer) {
+        local_forwarded_proto(headers)
+    } else {
+        "http"
+    }
+}
+
+/// Effective browser-facing scheme for a trusted request: a TLS terminator
+/// (Caddy, nginx) sets `X-Forwarded-Proto`; anything else falls back to
+/// `http`. Callers must establish peer trust first.
+pub fn local_forwarded_proto(headers: &HeaderMap) -> &'static str {
+    let Some(raw) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return "http";
+    };
+    let first = raw.split(',').next().unwrap_or("").trim();
+    if first.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    }
+}
+
 /// Build a fresh HeaderMap suitable for forwarding to the upstream:
 ///   - hop-by-hop and connection-listed headers stripped
 ///   - Host/Content-Length removed (rebuilt by client)
@@ -188,6 +366,105 @@ pub fn filter_response_headers(incoming: &HeaderMap) -> HeaderMap {
 mod tests {
     use super::*;
     use http::header::HeaderValue;
+
+    #[test]
+    fn local_forwarded_proto_uses_valid_first_scheme() {
+        let mut h = HeaderMap::new();
+        assert_eq!(local_forwarded_proto(&h), "http");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(local_forwarded_proto(&h), "https");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert_eq!(local_forwarded_proto(&h), "https");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
+        assert_eq!(local_forwarded_proto(&h), "http");
+    }
+
+    #[test]
+    fn trusted_gateway_cidrs_parse_and_match() {
+        let empty = TrustedGatewayCidrs::parse("").unwrap();
+        assert!(empty.is_empty());
+        assert!(TrustedGatewayCidrs::parse("  , ").unwrap().is_empty());
+
+        let cidrs =
+            TrustedGatewayCidrs::parse(" 10.0.0.0/8 ,172.16.0.1/12, fd00::/8, 192.0.2.7 ").unwrap();
+        assert!(cidrs.contains("10.1.2.3".parse().unwrap()));
+        assert!(cidrs.contains("172.16.5.6".parse().unwrap()));
+        assert!(cidrs.contains("fd00::beef".parse().unwrap()));
+        assert!(cidrs.contains("192.0.2.7".parse().unwrap()));
+        assert!(!cidrs.contains("192.0.2.8".parse().unwrap()));
+        assert!(!cidrs.contains("8.8.8.8".parse().unwrap()));
+        // IPv4-mapped IPv6 peers normalize to IPv4.
+        assert!(cidrs.contains("::ffff:10.0.0.1".parse().unwrap()));
+
+        let v4_only = TrustedGatewayCidrs::parse("10.0.0.0/8").unwrap();
+        assert!(!v4_only.contains("fd00::1".parse().unwrap()));
+        let v6_only = TrustedGatewayCidrs::parse("fd00::/8").unwrap();
+        assert!(v6_only.contains("fd00::1".parse().unwrap()));
+        assert!(!v6_only.contains("10.0.0.1".parse().unwrap()));
+
+        // Dotted netmasks and hostmasks match Python's ip_network parsing.
+        let masked = TrustedGatewayCidrs::parse(
+            "192.0.2.5/255.255.255.0, 198.51.100.7/0.0.0.255, 203.0.113.5/255.255.255.255",
+        )
+        .unwrap();
+        assert!(masked.contains("192.0.2.99".parse().unwrap()));
+        assert!(!masked.contains("192.0.3.1".parse().unwrap()));
+        assert!(masked.contains("198.51.100.200".parse().unwrap()));
+        assert!(masked.contains("203.0.113.5".parse().unwrap()));
+        assert!(!masked.contains("203.0.113.6".parse().unwrap()));
+    }
+
+    #[test]
+    fn trusted_gateway_cidrs_reject_malformed_entries() {
+        for bad in [
+            "not-a-cidr",
+            "10.0.0.0/33",
+            "10.0.0.0/-1",
+            "10.0.0.0/8/9",
+            "fd00::/129",
+            "10.0.0.0/8,not-a-cidr",
+            "192.0.2.5/255.0.255.0",
+            "192.0.2.5/0.255.255.0",
+            "192.0.2.5/255.255.255.256",
+        ] {
+            assert!(
+                TrustedGatewayCidrs::parse(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_proto_honors_only_loopback_or_trusted_gateway() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let trusted = TrustedGatewayCidrs::parse("203.0.113.0/24").unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let gateway: IpAddr = "203.0.113.9".parse().unwrap();
+        let untrusted: IpAddr = "198.51.100.7".parse().unwrap();
+        let mapped_gateway: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+
+        assert_eq!(forwarded_proto_for_peer(&h, loopback, &trusted), "https");
+        assert_eq!(forwarded_proto_for_peer(&h, gateway, &trusted), "https");
+        assert_eq!(
+            forwarded_proto_for_peer(&h, mapped_gateway, &trusted),
+            "https"
+        );
+        assert_eq!(forwarded_proto_for_peer(&h, untrusted, &trusted), "http");
+        // With no configured CIDRs only loopback is trusted.
+        assert_eq!(
+            forwarded_proto_for_peer(&h, gateway, &TrustedGatewayCidrs::default()),
+            "http"
+        );
+        // Sanitization still applies to a trusted gateway.
+        h.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static(" HTTPS , http"),
+        );
+        assert_eq!(forwarded_proto_for_peer(&h, gateway, &trusted), "https");
+        h.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
+        assert_eq!(forwarded_proto_for_peer(&h, gateway, &trusted), "http");
+    }
 
     #[test]
     fn hop_by_hop_detection() {

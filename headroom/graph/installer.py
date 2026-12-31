@@ -6,8 +6,9 @@ The binary is looked up on PATH, then in ``~/.local/bin``.
 from __future__ import annotations
 
 import platform
-import shutil
 from pathlib import Path
+
+from headroom.binaries import which_outside_cwd
 
 CBM_BIN_DIR = Path.home() / ".local" / "bin"
 CBM_BIN_NAME = "codebase-memory-mcp"
@@ -24,10 +25,10 @@ def _installed_name(plat: str) -> str:
 
 def get_cbm_path() -> Path | None:
     """Find codebase-memory-mcp binary, return path or None."""
-    # Check PATH first
-    found = shutil.which(CBM_BIN_NAME)
+    # Check PATH first, ignoring the current directory / relative PATH entries.
+    found = which_outside_cwd(CBM_BIN_NAME)
     if found:
-        return Path(found)
+        return found
 
     # Check our install location
     installed = CBM_BIN_DIR / _installed_name(platform.system().lower())

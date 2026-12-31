@@ -344,6 +344,18 @@ class CompressionCache:
 
             return True  # Seen recently within TTL — defer to preserve cache
 
+    def clear(self) -> None:
+        """Forget every compression and stability record.
+
+        For a session whose stored state turned out to belong to another
+        conversation: nothing learned from it may be replayed into this one.
+        """
+        with self._lock:
+            self._cache.clear()
+            self._stable_hashes.clear()
+            self._first_seen.clear()
+            self._total_tokens_saved = 0
+
     def get_stats(self) -> dict:
         """Return cache statistics."""
         with self._lock:

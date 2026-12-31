@@ -2411,6 +2411,20 @@ class TestNewlineContract:
         }
 
 
+@pytest.mark.parametrize("trusted", [True, False])
+def test_git_probe_never_starts_a_git_shipped_by_the_checkout(monkeypatch, tmp_path, trusted):
+    from headroom.learn import writer
+    from tests._checkout_path import enter_checkout_subdir
+
+    git = enter_checkout_subdir(monkeypatch, tmp_path, "git", trusted=trusted)
+    started: list[str] = []
+    monkeypatch.setattr(writer, "run", lambda argv, **kwargs: started.append(argv[0]))
+
+    writer._git(tmp_path, "status")
+
+    assert started == ([str(git)] if trusted else [])
+
+
 def _symlink_or_skip(target: Path, link: Path, *, target_is_directory: bool = False) -> None:
     try:
         link.symlink_to(target, target_is_directory=target_is_directory)

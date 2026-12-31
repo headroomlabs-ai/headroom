@@ -29,7 +29,7 @@ from headroom.proxy.retrieval_stream import (  # noqa: E402
     NOT_RUN_OUTPUT,
     body_carries_ccr_marker,
 )
-from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app  # noqa: E402
 
 # A tool output the proxy compressed on an earlier turn: the bytes the client
 # sent then, which a retrieval must hand back exactly.
@@ -60,7 +60,8 @@ def _sse_response(raw: bytes) -> MagicMock:
     async def aiter_bytes(raw: bytes = raw):
         # Split mid-frame so the filter has to reassemble events.
         yield raw[:37]
-        yield raw[37:]
+        for start in range(37, len(raw), 8192):
+            yield raw[start : start + 8192]
 
     response.aiter_bytes = aiter_bytes
     response.aread = AsyncMock(return_value=b"")
@@ -426,6 +427,33 @@ def test_retrieval_is_served_in_stream_and_never_reaches_the_client(
         assert model_turn["parts"][-1]["thoughtSignature"] == "sig-1", (
             "the signed call goes back as sent"
         )
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_continuation_round_over_the_buffer_cap_still_bills_its_usage(
+    marker: str, dialect: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import headroom.proxy.helpers as helpers
+
+    outcomes: list[Any] = []
+    monkeypatch.setattr(
+        HeadroomProxy, "_record_request_outcome", AsyncMock(side_effect=outcomes.append)
+    )
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 20_000)
+    _, _, _, make_round, usage = DIALECTS[dialect]
+    padding = b": keep-alive\n\n" * 5_000
+    _turns(
+        dialect,
+        marker,
+        [
+            [
+                make_round("", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage),
+                padding + make_round("Line 2: E0425.", [], usage),
+            ]
+        ],
+    )
+
+    assert [outcome.output_tokens for outcome in outcomes] == [14]
 
 
 @pytest.mark.parametrize("dialect", sorted(DIALECTS))
