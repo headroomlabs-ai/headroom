@@ -21,17 +21,21 @@ from headroom.proxy.helpers import (
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
     _path_for_log,
+    apply_openai_api_key_fallback,
     jitter_delay_ms,
     overload_retry_is_futile,
     parse_sse_events_from_byte_buffer,
     retry_after_ms,
 )
+from headroom.proxy.output_arm_key import remember_response_arm_key
 from headroom.proxy.provider_usage import (
     anthropic_cache_ttl_buckets,
     billed_input_for_provider,
     usage_int,
 )
+from headroom.proxy.sse_byte_buffer_policy import append_bounded_sse_bytes
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 
 if TYPE_CHECKING:
     from fastapi.responses import Response, StreamingResponse
@@ -42,12 +46,22 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.copilot_auth import apply_copilot_api_auth
+from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    format_receipt,
 )
-from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.retrieval_stream import RetrievalStreamFilter, retrieval_filter_for
+from headroom.proxy.stream_output_tokens import StreamOutputCounter, estimate_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -149,14 +163,21 @@ _ROUND_USAGE_KEYS = (
 )
 
 
-def _add_round_usage(stream_state: dict[str, Any], response: dict[str, Any] | None) -> None:
+def _new_round_state(sse_dialect: str) -> dict[str, Any]:
+    """Parser state for one server-side continuation round."""
+    return {
+        "sse_buffer": bytearray(),
+        "sse_dialect": sse_dialect,
+        "gemini_candidate_count": 1,
+        "usage": {},
+    }
+
+
+def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
     """Add a server-side continuation round's usage to the turn's totals."""
-    usage = response.get("usage") if isinstance(response, dict) else None
-    if not isinstance(usage, dict):
-        return
-    for key in _ROUND_USAGE_KEYS:
-        value = usage.get(key)
-        if isinstance(value, int):
+    for key, value in round_usage.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # Gemini may report a counter as null; it adds nothing.
             stream_state[key] = (stream_state.get(key) or 0) + value
 
 
@@ -293,7 +314,8 @@ class StreamingMixin:
         located. Invalid UTF-8 in a *complete* event raises (operator-
         visible diagnostic, not silent corruption).
         """
-        from headroom.proxy.helpers import parse_sse_events_from_byte_buffer
+        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE, parse_sse_events_from_byte_buffer
+        from headroom.proxy.sse_byte_buffer_policy import MAX_SSE_EVENT_SIZE
 
         buffer = stream_state["sse_buffer"]
         usage_found: dict[str, int] = {}
@@ -303,7 +325,15 @@ class StreamingMixin:
         # place, leaving partial-event tail bytes for the next chunk —
         # since ``buffer`` is the same ``bytearray`` object held by
         # ``stream_state``, no reassignment is needed.
-        events = parse_sse_events_from_byte_buffer(buffer)
+        scan_state = stream_state.get("sse_scan_state")
+        if not isinstance(scan_state, dict):
+            scan_state = {}
+            stream_state["sse_scan_state"] = scan_state
+        events = parse_sse_events_from_byte_buffer(
+            buffer,
+            scan_state,
+            max_event_size=min(MAX_SSE_BUFFER_SIZE, MAX_SSE_EVENT_SIZE),
+        )
         for _event_name, data_str in events:
             failed, terminal = _sse_event_outcome(
                 _event_name,
@@ -324,6 +354,10 @@ class StreamingMixin:
                 continue
             if not isinstance(data, dict):
                 continue
+
+            output_counter = stream_state.get("output_counter")
+            if output_counter is not None:
+                output_counter.add(data)
 
             if provider == "gemini":
                 finished = stream_state.setdefault("gemini_finished_candidates", set())
@@ -383,11 +417,14 @@ class StreamingMixin:
                                 usage_found[key] = value
 
             elif provider == "openai":
+                response = data.get("response")
+                if isinstance(response, dict) and isinstance(response.get("id"), str):
+                    # Responses ``response.*`` events: the id a next turn's
+                    # ``previous_response_id`` names.
+                    stream_state["response_id"] = response["id"]
                 chunk_usage = data.get("usage")
-                if not isinstance(chunk_usage, dict):
-                    response = data.get("response")
-                    if isinstance(response, dict):
-                        chunk_usage = response.get("usage")
+                if not isinstance(chunk_usage, dict) and isinstance(response, dict):
+                    chunk_usage = response.get("usage")
                 if isinstance(chunk_usage, dict):
                     # Chat Completions streams report prompt/completion tokens.
                     # Responses streams report input/output tokens under
@@ -498,6 +535,11 @@ class StreamingMixin:
 
         return render_anthropic_sse_response(response)
 
+    def _absorb_round_chunk(self, round_state: dict[str, Any], chunk: bytes, provider: str) -> None:
+        """Read a continuation round's usage as it streams, whatever its length."""
+        round_state["sse_buffer"].extend(chunk)
+        round_state["usage"].update(self._parse_sse_usage_from_buffer(round_state, provider) or {})
+
     async def _continue_memory_tool_stream(
         self,
         memory_filter: MemoryToolStreamFilter,
@@ -512,6 +554,7 @@ class StreamingMixin:
         stream_state: dict[str, Any],
         request_id: str,
         serve_retrieval: bool = False,
+        history: Any = None,
     ) -> AsyncIterator[bytes]:
         """Execute withheld proxy tool calls and stream continuation rounds.
 
@@ -529,6 +572,8 @@ class StreamingMixin:
         round that retrieved alongside a client tool is continued without the
         unrun client calls, for the model to re-issue with the content in
         hand. That is what the buffered path does with the same round.
+        ``history`` is the client's original messages, which retrieval
+        falls back to when the store misses.
         """
         from headroom.ccr.tool_injection import CCR_TOOL_NAME
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
@@ -584,6 +629,43 @@ class StreamingMixin:
 
         # Usage of rounds whose message_delta the client never receives.
         prior_usage: dict[str, int] = {}
+        # Hidden calls the proxy ran this turn and their results, across every
+        # round, for the client-visible receipt (GH #4888).
+        ran_calls: list[dict[str, Any]] = []
+        ran_results: list[dict[str, Any]] = []
+
+        def _receipt_text() -> str | None:
+            """One line naming this turn's hidden calls, or None when off/empty."""
+            if getattr(self.config, "memory_tool_receipts", "text") != "text":
+                return None
+            return format_receipt(ran_calls, ran_results)
+
+        def _receipt_and_close() -> list[bytes]:
+            """Client-bound receipt block (when any) followed by the held tail.
+
+            Held blocks are released first: they are what the client saw
+            before the receipt, and the index the receipt takes must come
+            after theirs. The recorded client message already holds them (it
+            is built from the parsed round, not from what was streamed), so
+            releasing first keeps the client's block order identical to the
+            history the prefix tracker compares it against.
+            """
+            frames: list[bytes] = memory_filter.release_held()
+            text = _receipt_text()
+            if text:
+                frames.extend(memory_filter.receipt_frames(text))
+                # Keep the proxy's own view of the client message in step:
+                # the prefix tracker compares it against what the client
+                # sends back on the next turn.
+                client_message = stream_state.get("memory_client_message")
+                if isinstance(client_message, dict):
+                    client_message["content"] = [
+                        *(client_message.get("content") or []),
+                        {"type": "text", "text": text},
+                    ]
+            frames.extend(memory_filter.closing_frames(prior_usage=prior_usage))
+            return frames
+
         while True:
             content: list[Any] = []
             if response is not None:
@@ -592,7 +674,7 @@ class StreamingMixin:
 
             if not memory_filter.hid_tool_calls:
                 record_visible(response, content, dropped_client_calls=False)
-                for frame in memory_filter.closing_frames(prior_usage=prior_usage):
+                for frame in _receipt_and_close():
                     yield frame
                 return
 
@@ -620,13 +702,21 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(retrieval_calls)
+                # Off the event loop: a store miss hashes the request's history.
+                retrieval_results = await asyncio.to_thread(
+                    ccr_handler.serve_withheld_retrievals,
+                    retrieval_calls,
+                    history=history,
+                    client_calls=sum(1 for block in content if is_client_call(block)),
+                )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(
                     f"[{request_id}] CCR: Served {len(retrieval_results)}/"
                     f"{len(retrieval_calls)} headroom_retrieve call(s) withheld from "
                     "the SSE stream"
                 )
+            ran_calls.extend(memory_calls)
+            ran_results.extend(tool_results)
 
             replayable = response is not None and len(tool_results) == sum(
                 1 for block in content if is_proxy_call(block)
@@ -660,7 +750,7 @@ class StreamingMixin:
                         "continuation; ending the turn after running its proxy calls"
                     )
                 record_visible(response, content, dropped_client_calls=False)
-                for frame in memory_filter.closing_frames(prior_usage=prior_usage):
+                for frame in _receipt_and_close():
                     yield frame
                 return
 
@@ -695,6 +785,7 @@ class StreamingMixin:
             )
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
+            stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
@@ -713,6 +804,7 @@ class StreamingMixin:
                 # Same cap as the first round's buffer; past it the round is
                 # still streamed, just not rebuilt for a further continuation.
                 round_bytes: bytearray | None = bytearray()
+                round_state = _new_round_state("anthropic")
                 async for chunk in upstream.aiter_bytes():
                     if round_bytes is not None:
                         round_bytes.extend(chunk)
@@ -724,15 +816,138 @@ class StreamingMixin:
                             round_bytes = None
                     for frame in memory_filter.feed(chunk):
                         yield frame
+                    self._absorb_round_chunk(round_state, chunk, "anthropic")
             response = (
                 self._parse_sse_to_response(round_bytes.decode("utf-8"), "anthropic")
                 if round_bytes is not None
                 else None
             )
-            _add_round_usage(stream_state, response)
+            _add_round_usage(stream_state, round_state["usage"])
             logger.info(f"[{request_id}] Memory: Continuation round {rounds} streamed")
 
     _MEMORY_CONTINUATION_MAX_ROUNDS = 4
+
+    async def _continue_retrieval_stream(
+        self,
+        retrieval_filter: RetrievalStreamFilter,
+        *,
+        url: str,
+        outbound_headers: dict[str, str],
+        outbound_bytes: bytes,
+        provider: str,
+        stream_state: dict[str, Any],
+        request_id: str,
+        history: Any = None,
+    ) -> AsyncIterator[bytes]:
+        """Serve withheld ``headroom_retrieve`` calls and stream continuation rounds.
+
+        ``retrieval_filter`` has forwarded one chat, Responses or Gemini round
+        to the client minus the retrieval calls, anything after a client tool
+        call, and the closing frames. While a round ends on retrievals, answer
+        them from the CCR store, send the round and the answers upstream as the
+        next streaming request, and forward that round into the same client
+        answer. Then close with the last round's closing frames, carrying the
+        usage of every round. ``history`` (the client's original messages,
+        or its request bytes) is what retrieval falls back to on a store miss.
+        """
+        from headroom.proxy.retrieval_stream import add_counts
+
+        try:
+            body = json.loads(outbound_bytes)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        headers = {k: v for k, v in outbound_headers.items() if k.lower() != "content-length"}
+        ccr_handler = getattr(self, "ccr_response_handler", None)
+        max_rounds = getattr(getattr(ccr_handler, "config", None), "max_retrieval_rounds", 0)
+        prior_usage: dict[str, Any] = {}
+        rounds = 0
+        while True:
+            calls = retrieval_filter.retrieval_calls()
+            results = None
+            if (
+                calls
+                and retrieval_filter.completed
+                and ccr_handler is not None
+                and rounds < max_rounds
+            ):
+                if isinstance(history, (bytes, bytearray)):
+                    history = await asyncio.to_thread(json.loads, history)
+                # Off the event loop: the store may be remote, and a miss hashes
+                # the request's history.
+                results = await asyncio.to_thread(
+                    ccr_handler.serve_retrieval_calls,
+                    calls,
+                    retrieval_filter.provider,
+                    history=history,
+                    client_calls=retrieval_filter.client_call_count,
+                )
+            next_body = (
+                retrieval_filter.continuation_body(body, results)
+                if results is not None and isinstance(body, dict)
+                else None
+            )
+            if next_body is None:
+                if calls:
+                    logger.warning(
+                        f"[{request_id}] CCR: ending the stream with {len(calls)} "
+                        f"headroom_retrieve call(s) unanswered after {rounds} round(s)"
+                    )
+                if (
+                    calls
+                    and retrieval_filter.completed
+                    and not retrieval_filter.delivers_without_retrieval
+                ):
+                    # The round ended on retrievals alone: closing it as a
+                    # normal finish would report a turn with no answer as a
+                    # success. A round that also calls a client tool still
+                    # delivers that call below.
+                    yield retrieval_filter.error_frame(
+                        f"{len(calls)} CCR retrieval call(s) left unanswered after "
+                        f"{rounds} continuation round(s) (ccr_max_retrieval_rounds="
+                        f"{max_rounds}); retry the request or raise the limit"
+                    )
+                    return
+                for frame in retrieval_filter.closing_frames(prior_usage=prior_usage):
+                    yield frame
+                return
+            logger.info(
+                f"[{request_id}] CCR: Served {len(calls)} headroom_retrieve call(s) "
+                f"withheld from the {stream_state['sse_dialect']} stream"
+            )
+            for frame in retrieval_filter.release_held(drop_client_calls=True):
+                yield frame
+            if retrieval_filter.usage:
+                prior_usage = add_counts(prior_usage, retrieval_filter.usage)
+            body = next_body
+            assert self.http_client is not None
+            client = self._select_streaming_client(url)
+            continuation = await client.send(
+                client.build_request("POST", url, content=json.dumps(body), headers=headers),
+                stream=True,
+            )
+            rounds += 1
+            retrieval_filter = retrieval_filter.next_round()
+            round_state = _new_round_state(stream_state["sse_dialect"])
+            async with contextlib.aclosing(continuation) as upstream:
+                if upstream.status_code >= 400:
+                    await upstream.aread()
+                    logger.warning(
+                        f"[{request_id}] CCR: continuation round {rounds} failed "
+                        f"with upstream status {upstream.status_code}"
+                    )
+                    yield retrieval_filter.error_frame(
+                        f"Upstream continuation failed with status {upstream.status_code}"
+                    )
+                    return
+                async for chunk in upstream.aiter_bytes():
+                    for frame in retrieval_filter.feed(chunk):
+                        yield frame
+                    self._absorb_round_chunk(round_state, chunk, provider)
+            _add_round_usage(stream_state, round_state["usage"])
+            if round_state.get("response_id"):
+                # The client's response.completed names this round's id.
+                stream_state["response_id"] = round_state["response_id"]
+            logger.info(f"[{request_id}] CCR: continuation round {rounds} streamed")
 
     def _record_ccr_feedback_from_response(
         self, response: dict, provider: str, request_id: str
@@ -882,15 +1097,16 @@ class StreamingMixin:
         pipeline_timing: dict[str, float] | None = None,
         prefix_tracker: Any | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         full_sse_data: str = "",
+        full_sse_truncated: bool = False,
         parsed_response: dict[str, Any] | None = None,
         client: str | None = None,
         waste_signals: dict[str, int] | None = None,
         status_code: int = 200,
         # Set only by paths whose ``tokens_saved`` is the CONVERSATION's
-        # running total rather than this turn's -- OpenAI ``/v1/responses``,
-        # which re-sends and recompresses the whole transcript every turn.
-        # See ``conversation_savings``.
+        # running total rather than this turn's: every handler that receives
+        # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
@@ -921,8 +1137,13 @@ class StreamingMixin:
             # so its error tracked how chattily the answer was chunked instead
             # of how long the answer was. Falls back to the byte heuristic only
             # when no text could be recovered at all.
+            # Counted per event as the stream arrived, never from
+            # ``full_sse_data``, which is cut at the buffer cap.
             output_tokens, output_tokens_source = estimate_output_tokens(
-                sse_text=full_sse_data,
+                stream_state.get("output_counter") or StreamOutputCounter(),
+                events_dropped=bool(
+                    stream_state.get("sse_scan_state", {}).get("oversized_events_dropped")
+                ),
                 total_bytes=stream_state["total_bytes"],
                 # The provider body as sent, so a turn stopped by its output
                 # ceiling can be counted exactly instead of estimated. Matters
@@ -947,6 +1168,11 @@ class StreamingMixin:
 
         outcome_tags = dict(tags or {})
         outcome_tags["output_tokens_source"] = output_tokens_source
+        # Extra model requests the proxy made inside this turn. Their usage is
+        # already summed into the turn's (see _add_round_usage), so a reader
+        # that wants one request's size or a call count needs to know.
+        if stream_state.get("continuation_rounds"):
+            outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
@@ -1004,8 +1230,7 @@ class StreamingMixin:
 
             forwarded_messages = body.get("messages", [])
             strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-            if callable(strip_expansion) and provider == "anthropic":
-                forwarded_messages = strip_expansion(forwarded_messages)
+            apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
             if not forwarded_messages and provider == "gemini":
                 # Gemini bodies carry contents[] rather than messages[] (Cloud
                 # Code Assist nests the payload under body["request"]).
@@ -1016,10 +1241,27 @@ class StreamingMixin:
                     _gemini_payload.get("contents", []),
                     _gemini_payload.get("systemInstruction"),
                 )
+            # Strip memory before removing Anthropic expansion blocks: the
+            # verified injection location is against the forwarded messages,
+            # and expansion removal can shift indices onto a later client quote.
+            forwarded_for_counts = (
+                strip_expansion(forwarded_messages) if apply_expansion_strip else forwarded_messages
+            )
+            stripped_forwarded = strip_injected_memory_for_snapshot(
+                forwarded_messages, injected_memory_text
+            )
+            snapshot_ambiguous = stripped_forwarded is None
+            if snapshot_ambiguous:
+                forwarded_messages = forwarded_for_counts
+            elif apply_expansion_strip:
+                forwarded_messages = strip_expansion(stripped_forwarded)
+            else:
+                forwarded_messages = stripped_forwarded
             next_forwarded = _copy.deepcopy(forwarded_messages)
             next_original = _copy.deepcopy(original_messages or forwarded_messages)
+            assistant_messages: list[dict[str, Any]] = []
 
-            if full_sse_data and provider == "anthropic":
+            if full_sse_data and not full_sse_truncated and provider == "anthropic":
                 _parsed = (
                     parsed_response
                     if parsed_response is not None
@@ -1028,6 +1270,7 @@ class StreamingMixin:
                 if _parsed:
                     asst_msg = self._assistant_message_from_response_json(_parsed)
                     if asst_msg is not None:
+                        assistant_messages.append(asst_msg)
                         next_forwarded.append(_copy.deepcopy(asst_msg))
                         next_original.append(_copy.deepcopy(asst_msg))
 
@@ -1039,9 +1282,11 @@ class StreamingMixin:
             # `hasattr` guard: stub trackers in tests may implement only the
             # freeze API, not the full PrefixCacheTracker surface.
             if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                miss = prefix_tracker.classify_cache_miss(
-                    cache_read_tokens=cache_read_tokens,
-                    current_forwarded_messages=forwarded_messages,
+                miss = note_cache_attribution(
+                    prefix_tracker.classify_cache_miss(
+                        cache_read_tokens=cache_read_tokens,
+                        current_forwarded_messages=forwarded_messages,
+                    )
                 )
                 if miss.is_miss:
                     logger.info(
@@ -1062,12 +1307,23 @@ class StreamingMixin:
                 # cache-write concept (#3394).
                 tracker_cache_write = max(effective_optimized_tokens - cache_read_tokens, 0)
 
-            prefix_tracker.update_from_response(
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=tracker_cache_write,
-                messages=next_forwarded,
-                original_messages=next_original,
-            )
+            if not snapshot_ambiguous:
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    prefix_tracker,
+                    forwarded_for_counts,
+                    injected_memory_text,
+                    extra_messages=tuple(assistant_messages),
+                )
+                prefix_tracker.update_from_response(
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=tracker_cache_write,
+                    messages=next_forwarded,
+                    message_token_counts=message_token_counts,
+                    original_messages=next_original,
+                    max_frozen_messages=max_frozen_messages_for_injected_memory(
+                        injected_memory_text
+                    ),
+                )
 
         # Active-compression denominator (``attempted_input_tokens``) is
         # derived inside ``RequestOutcome.from_stream`` as
@@ -1148,6 +1404,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None = None,
         body_mutated: bool = True,
         mutation_reasons: list[str] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         memory_request_ctx: Any | None = None,
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
@@ -1158,6 +1415,8 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1197,6 +1456,7 @@ class StreamingMixin:
                 original_body_bytes=original_body_bytes,
                 body_mutated=body_mutated,
                 mutation_reasons=mutation_reasons,
+                injected_memory_text=injected_memory_text,
                 memory_request_ctx=memory_request_ctx,
                 outcome_provider=outcome_provider,
                 waste_signals=waste_signals,
@@ -1207,6 +1467,8 @@ class StreamingMixin:
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
+                output_arm_key=output_arm_key,
+                declared_context_limit=declared_context_limit,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1233,6 +1495,7 @@ class StreamingMixin:
         original_body_bytes: bytes | None,
         body_mutated: bool,
         mutation_reasons: list[str] | None,
+        injected_memory_text: InjectedMemory | str | None,
         memory_request_ctx: Any | None,
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
@@ -1243,6 +1506,8 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1267,6 +1532,13 @@ class StreamingMixin:
         # Before the guard: its learned-limit lookup is keyed on the credential
         # actually sent, the same one the 400 learning below keys on.
         headers = await apply_copilot_api_auth(headers, url=url)
+        if provider == "openai":
+            headers = apply_openai_api_key_fallback(
+                headers,
+                upstream_url=url,
+                config=self.config,
+                request_id=request_id,
+            )
 
         # Context-limit guard (see headroom/proxy/context_guard.py): rewrites
         # only the client-bound message_start bytes when the forwarded request
@@ -1286,7 +1558,14 @@ class StreamingMixin:
 
             try:
                 if context_guard_enabled():
-                    _guard_model_limit = self.anthropic_provider.get_context_limit(model)
+                    # The window the client declared for this model
+                    # (x-headroom-model-context) is the one compression used,
+                    # so the gauge must follow it too, not the registry's.
+                    _guard_model_limit = (
+                        declared_context_limit
+                        if declared_context_limit is not None
+                        else self.anthropic_provider.get_context_limit(model)
+                    )
                     _guard_beta = headers.get("anthropic-beta")
                     _guard_scope = credential_scope_from_headers(headers)
                     context_guard = StreamUsageGuard(
@@ -1333,6 +1612,7 @@ class StreamingMixin:
             codex_wire_debug_enabled,
             log_outbound_request,
         )
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         outbound = select_outbound_body(
             body=body,
@@ -1341,6 +1621,7 @@ class StreamingMixin:
             mutation_reasons=list(mutation_reasons or []),
         )
         outbound_bytes, outbound_source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
         log_outbound_request(
             forwarder="streaming",
@@ -1396,6 +1677,7 @@ class StreamingMixin:
             # found, so multi-byte characters split across TCP reads do
             # not corrupt downstream parsing.
             "sse_buffer": bytearray(),
+            "output_counter": StreamOutputCounter(),
             "ttfb_ms": None,  # Time to first byte from upstream
             "stream_failed": False,
             "stream_terminal": False,
@@ -1418,20 +1700,23 @@ class StreamingMixin:
             and provider == "anthropic"
             and bool(server_memory_tool_names)
         )
-        # Withholding headroom_retrieve needs the Anthropic SSE shape the
-        # filter and the continuation round are written for.
+        # Anthropic withholds headroom_retrieve through the memory filter;
+        # chat, Responses and Gemini streams through a RetrievalStreamFilter.
+        serve_retrieval_other_dialect = serve_ccr_retrieval and provider in ("openai", "gemini")
         serve_ccr_retrieval = serve_ccr_retrieval and provider == "anthropic"
 
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
-        streaming_client = self._select_streaming_client(url)
         try:
             retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             upstream_response = None
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                # Resolved per attempt: a watchdog expiry may have swapped the
+                # clients, and the retry belongs on the fresh one.
+                streaming_client = self._select_streaming_client(url)
                 request_trace = RequestWriteTrace()
                 try:
                     _upstream_req = streaming_client.build_request(
@@ -1544,7 +1829,7 @@ class StreamingMixin:
             self._cleanup_mid_turn_stream(session_key)
             return StreamingResponse(
                 _error_gen(),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="text/event-stream",
             )
 
@@ -1679,6 +1964,7 @@ class StreamingMixin:
                 pipeline_timing=pipeline_timing,
                 prefix_tracker=prefix_tracker,
                 original_messages=original_messages,
+                injected_memory_text=injected_memory_text,
                 client=client,
                 waste_signals=waste_signals,
                 status_code=upstream_response.status_code,
@@ -1739,14 +2025,15 @@ class StreamingMixin:
         async def generate():
             nonlocal body, memory_enabled  # May need to modify for continuation requests
 
-            # For memory mode, we buffer the response to check for tool calls
-            buffered_chunks: list[bytes] = []
             # Bytes-level mirror of the SSE stream for memory/prefix
             # tracking. PR-A8 / P1-8: keep this as bytes too — we
             # decode only after a complete `\n\n`-terminated event has
             # been collected, so split UTF-8 bytes never produce
-            # corrupted strings.
+            # corrupted strings. Bounded by MAX_SSE_BUFFER_SIZE; once it
+            # overflows it keeps only a prefix/suffix and full-stream
+            # consumers are disabled.
             full_sse_bytes = bytearray()
+            full_sse_truncated = False
             parsed_response = None  # Set by memory block; used by CCR + prefix tracker
             completed_normally = False
             # Set when the client hangs up after the terminal event; it marks
@@ -1776,13 +2063,18 @@ class StreamingMixin:
             )
             # A withheld retrieval needs the round rebuilt for its continuation.
             retrieval_tracking = serve_ccr_retrieval
+            retrieval_filter: RetrievalStreamFilter | None = (
+                retrieval_filter_for(stream_state["sse_dialect"], model)
+                if serve_retrieval_other_dialect
+                else None
+            )
 
             def _client_frame(frame: bytes) -> bytes:
                 """``_guard_client_bytes``, noting when the terminal event goes out."""
                 nonlocal client_got_terminal
                 guarded = _guard_client_bytes(frame)
                 if guarded and not client_got_terminal:
-                    if memory_filter is None:
+                    if memory_filter is None and retrieval_filter is None:
                         # Unfiltered, the client gets each whole chunk once it
                         # is parsed, so every event the parser has seen.
                         client_got_terminal = stream_state["stream_terminal"]
@@ -1808,20 +2100,9 @@ class StreamingMixin:
                         # PR-A8 / P1-8: append bytes verbatim. The
                         # buffer is a ``bytearray`` and event boundaries
                         # are located in bytes; decoding happens per
-                        # complete event in the SSE splitter helper.
+                        # complete event in the SSE splitter helper. The
+                        # shared parser drops oversized unterminated events.
                         stream_state["sse_buffer"].extend(chunk)
-
-                        # Safety: prevent unbounded buffer growth.
-                        if len(stream_state["sse_buffer"]) > MAX_SSE_BUFFER_SIZE:
-                            logger.error(
-                                "SSE buffer exceeded maximum size (%d bytes), "
-                                "truncating to prevent memory exhaustion",
-                                MAX_SSE_BUFFER_SIZE,
-                            )
-                            # Keep the most recent half so an in-flight
-                            # event is more likely to survive.
-                            tail = bytes(stream_state["sse_buffer"][-MAX_SSE_BUFFER_SIZE // 2 :])
-                            stream_state["sse_buffer"] = bytearray(tail)
 
                         if _codex_wire_debug:
                             capture_codex_wire_debug(
@@ -1845,17 +2126,17 @@ class StreamingMixin:
                             or retrieval_tracking
                             or (prefix_tracker is not None and provider == "anthropic")
                         )
-                        if _track_sse:
-                            if memory_enabled:
-                                buffered_chunks.append(chunk)
-                            full_sse_bytes.extend(chunk)
-                            if len(full_sse_bytes) > MAX_SSE_BUFFER_SIZE:
+                        if _track_sse and not full_sse_truncated:
+                            if append_bounded_sse_bytes(full_sse_bytes, chunk, MAX_SSE_BUFFER_SIZE):
                                 logger.warning(
-                                    "Memory-mode SSE buffer exceeded maximum size, "
-                                    "disabling memory detection for this request"
+                                    "[%s] Full-stream SSE buffer exceeded maximum size "
+                                    "(%d bytes), disabling full-stream consumers",
+                                    request_id,
+                                    MAX_SSE_BUFFER_SIZE,
                                 )
                                 memory_enabled = False
                                 retrieval_tracking = False
+                                full_sse_truncated = True
 
                         # Parse complete SSE events from buffer. A failure (e.g.
                         # invalid UTF-8) is raised once the chunk is forwarded:
@@ -1895,9 +2176,12 @@ class StreamingMixin:
                         # Yielded only after the chunk is parsed: a client may
                         # hang up on the terminal event (Codex does), closing
                         # this generator at the yield.
-                        client_frames = (
-                            [chunk] if memory_filter is None else memory_filter.feed(chunk)
-                        )
+                        if memory_filter is not None:
+                            client_frames = memory_filter.feed(chunk)
+                        elif retrieval_filter is not None:
+                            client_frames = retrieval_filter.feed(chunk)
+                        else:
+                            client_frames = [chunk]
                         for frame in client_frames:
                             guarded_frame = _client_frame(frame)
                             if guarded_frame:
@@ -1913,8 +2197,12 @@ class StreamingMixin:
                 # decode here in one shot now that the stream is
                 # complete (the entire payload is a closed sequence of
                 # complete events). Invalid UTF-8 at this point would
-                # be an upstream protocol violation — surface loudly.
-                full_sse_data: str = full_sse_bytes.decode("utf-8") if full_sse_bytes else ""
+                # be an upstream protocol violation — surface loudly,
+                # except for a truncated bounded prefix/suffix splice.
+                if full_sse_bytes and full_sse_truncated:
+                    full_sse_data = full_sse_bytes.decode("utf-8", errors="replace")
+                else:
+                    full_sse_data = full_sse_bytes.decode("utf-8") if full_sse_bytes else ""
 
                 if (memory_enabled or retrieval_tracking) and full_sse_data:
                     # Check for Claude Code credential error
@@ -1950,6 +2238,7 @@ class StreamingMixin:
                             stream_state=stream_state,
                             request_id=request_id,
                             serve_retrieval=serve_ccr_retrieval,
+                            history=original_messages,
                         ):
                             guarded_frame = _client_frame(frame)
                             if guarded_frame:
@@ -1974,10 +2263,31 @@ class StreamingMixin:
                         stream_state=stream_state,
                         request_id=request_id,
                         serve_retrieval=serve_ccr_retrieval,
+                        history=original_messages,
                     ):
                         guarded_frame = _client_frame(frame)
                         if guarded_frame:
                             yield guarded_frame
+
+                if retrieval_filter is not None:
+                    async for frame in self._continue_retrieval_stream(
+                        retrieval_filter,
+                        url=url,
+                        outbound_headers=outbound_headers,
+                        outbound_bytes=outbound_bytes,
+                        provider=provider,
+                        stream_state=stream_state,
+                        request_id=request_id,
+                        history=(
+                            original_messages
+                            if original_messages is not None
+                            else original_body_bytes
+                        ),
+                    ):
+                        guarded_frame = _client_frame(frame)
+                        if guarded_frame:
+                            yield guarded_frame
+                    retrieval_filter = None
 
                 # A stream that ended before its first complete event may
                 # leave held-back bytes in the context guard; release them,
@@ -1993,7 +2303,7 @@ class StreamingMixin:
                 # CCR Feedback: Record headroom_retrieve tool calls for TOIN learning.
                 # In streaming mode, the client handles actual retrieval, but we
                 # still need to record the event so TOIN learns which fields matter.
-                if self.config.ccr_inject_tool and full_sse_data:
+                if self.config.ccr_inject_tool and full_sse_data and not full_sse_truncated:
                     ccr_parsed = (
                         parsed_response
                         if parsed_response
@@ -2006,7 +2316,7 @@ class StreamingMixin:
                         parsed_response
                         if parsed_response
                         else self._parse_sse_to_response(full_sse_data, provider)
-                        if full_sse_data
+                        if full_sse_data and not full_sse_truncated
                         else None
                     )
                     capture_codex_wire_debug(
@@ -2020,7 +2330,10 @@ class StreamingMixin:
                         body=_debug_parsed_response,
                         raw_text=full_sse_data,
                         status_code=upstream_response.status_code,
-                        metadata={"total_bytes": stream_state["total_bytes"]},
+                        metadata={
+                            "total_bytes": stream_state["total_bytes"],
+                            "raw_text_truncated": full_sse_truncated,
+                        },
                     )
                 completed_normally = (
                     stream_state["stream_terminal"] and not stream_state["stream_failed"]
@@ -2034,7 +2347,7 @@ class StreamingMixin:
                 )
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-                logger.error(f"[{request_id}] Connection error to upstream API: {e}")
+                logger.error(f"[{request_id}] Connection error to upstream API: {e!r}")
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail
@@ -2054,13 +2367,24 @@ class StreamingMixin:
             except MemoryToolStreamOverflowError as e:
                 # The filter dropped what it withheld; end the stream rather
                 # than forward it.
+                if retrieval_filter is not None:
+                    logger.error(f"[{request_id}] CCR: {e}; ending the stream")
+                    yield retrieval_filter.error_frame("Internal error")
+                    return
                 logger.error(f"[{request_id}] Memory: {e}; ending the stream")
                 error_event = public_errors.anthropic_error_body(
                     public_errors.INTERNAL_ERROR, request_id=request_id
                 )
                 yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
             except Exception as e:
-                logger.error(f"[{request_id}] Unexpected streaming error: {e}")
+                # Name the type and where it was raised: httpx transport errors
+                # raised mid-stream often have an empty str(), which logged as a
+                # bare "error:" line. Messages and the full traceback can quote
+                # request or response content, so describe_exception includes
+                # them only with HEADROOM_DEBUG_DUMP=full.
+                logger.error(
+                    "[%s] Unexpected streaming error: %s", request_id, describe_exception(e)
+                )
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail
@@ -2083,9 +2407,12 @@ class StreamingMixin:
                 # diagnostic-grade fallback so the finalization log
                 # line still emits.
                 try:
-                    _final_full_sse_data: str = (
-                        full_sse_bytes.decode("utf-8") if full_sse_bytes else ""
-                    )
+                    if full_sse_bytes and full_sse_truncated:
+                        _final_full_sse_data: str = full_sse_bytes.decode("utf-8", errors="replace")
+                    else:
+                        _final_full_sse_data = (
+                            full_sse_bytes.decode("utf-8") if full_sse_bytes else ""
+                        )
                 except UnicodeDecodeError:
                     logger.warning(
                         f"[{request_id}] Final SSE buffer contained invalid UTF-8; "
@@ -2113,7 +2440,9 @@ class StreamingMixin:
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=prefix_tracker,
                     original_messages=original_messages,
+                    injected_memory_text=injected_memory_text,
                     full_sse_data=_final_full_sse_data,
+                    full_sse_truncated=full_sse_truncated,
                     parsed_response=parsed_response,
                     client=client,
                     waste_signals=waste_signals,
@@ -2125,6 +2454,8 @@ class StreamingMixin:
                     conversation_tokens_saved=conversation_tokens_saved,
                     savings_measure=savings_measure,
                 )
+                # A next turn naming this response keeps this request's arm.
+                remember_response_arm_key(stream_state.get("response_id"), output_arm_key)
                 if supports_mid_turn_coalescing(client) and pending_messages:
                     pending_event = json.dumps(
                         {"type": "headroom_pending_messages", "messages": pending_messages}
@@ -2173,7 +2504,10 @@ class StreamingMixin:
         original_messages: list[dict] | None = None,
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2190,6 +2524,7 @@ class StreamingMixin:
         """
         from fastapi.responses import StreamingResponse
 
+        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
         from headroom.proxy.outcome import RequestOutcome
 
         # ``backend`` lets the caller serve this one request from somewhere
@@ -2216,7 +2551,7 @@ class StreamingMixin:
         # Bytes-level mirror of the SSE stream, used only to reconstruct
         # the final assistant message for the prefix tracker once the
         # stream closes (see finally: block below). Not on the hot path
-        # for anything the client sees.
+        # for anything the client sees. Bounded by MAX_SSE_BUFFER_SIZE.
         full_sse_bytes = bytearray()
         completed_normally = False
         stream_failed = False
@@ -2224,6 +2559,7 @@ class StreamingMixin:
 
         async def generate():
             nonlocal completed_normally, stream_failed, stream_terminal
+            full_sse_truncated = False
             try:
                 assert backend is not None
 
@@ -2275,8 +2611,15 @@ class StreamingMixin:
                     else:
                         sse_line = f"event: {event.event_type}\ndata: {json.dumps(event.data)}\n\n"
                         chunk_bytes = sse_line.encode()
-                    if prefix_tracker is not None:
-                        full_sse_bytes.extend(chunk_bytes)
+                    if prefix_tracker is not None and not full_sse_truncated:
+                        if append_bounded_sse_bytes(
+                            full_sse_bytes, chunk_bytes, MAX_SSE_BUFFER_SIZE
+                        ):
+                            logger.warning(
+                                f"[{request_id}] Bedrock SSE mirror exceeded maximum size "
+                                f"({MAX_SSE_BUFFER_SIZE} bytes), disabling response tracking"
+                            )
+                            full_sse_truncated = True
 
                     # Track usage from message_start event
                     if event.event_type == "message_start":
@@ -2358,24 +2701,46 @@ class StreamingMixin:
                         else body.get("messages", [])
                     )
                     strip_expansion = getattr(self, "_without_proactive_expansion_messages", None)
-                    if callable(strip_expansion) and provider == "anthropic":
-                        tracker_messages = strip_expansion(tracker_messages)
+                    apply_expansion_strip = callable(strip_expansion) and provider == "anthropic"
+                    # Strip memory before removing Anthropic expansion blocks:
+                    # the verified injection location is against the forwarded
+                    # messages, and expansion removal can shift indices onto a
+                    # later client quote.
+                    forwarded_for_counts = (
+                        strip_expansion(tracker_messages)
+                        if apply_expansion_strip
+                        else tracker_messages
+                    )
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
+                    )
+                    snapshot_ambiguous = stripped_tracker_messages is None
+                    if snapshot_ambiguous:
+                        tracker_messages = forwarded_for_counts
+                    elif apply_expansion_strip:
+                        tracker_messages = strip_expansion(stripped_tracker_messages)
+                    else:
+                        tracker_messages = stripped_tracker_messages
                     next_forwarded = _copy.deepcopy(tracker_messages)
                     next_original = _copy.deepcopy(original_messages or tracker_messages)
-                    if full_sse_bytes:
+                    assistant_messages: list[dict[str, Any]] = []
+                    if full_sse_bytes and not full_sse_truncated:
                         parsed = self._parse_sse_to_response(
                             full_sse_bytes.decode("utf-8", errors="replace"), provider
                         )
                         asst_msg = self._assistant_message_from_response_json(parsed)
                         if asst_msg is not None:
+                            assistant_messages.append(asst_msg)
                             next_forwarded.append(_copy.deepcopy(asst_msg))
                             next_original.append(_copy.deepcopy(asst_msg))
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
                     cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
                     if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                        miss = prefix_tracker.classify_cache_miss(
-                            cache_read_tokens=cache_read_tokens,
-                            current_forwarded_messages=tracker_messages,
+                        miss = note_cache_attribution(
+                            prefix_tracker.classify_cache_miss(
+                                cache_read_tokens=cache_read_tokens,
+                                current_forwarded_messages=tracker_messages,
+                            )
                         )
                         if miss.is_miss:
                             logger.info(
@@ -2386,12 +2751,23 @@ class StreamingMixin:
                                 f"ttl_exceeded={miss.ttl_exceeded}"
                             )
                             await self.metrics.record_cache_miss_attribution(provider, miss.reason)
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=next_forwarded,
-                        original_messages=next_original,
-                    )
+                    if not snapshot_ambiguous:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            injected_memory_text,
+                            extra_messages=tuple(assistant_messages),
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=next_forwarded,
+                            message_token_counts=message_token_counts,
+                            original_messages=next_original,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
+                        )
 
                 # Active-compression denominator derived inside
                 # ``from_stream`` as ``optimized + saved``. Bedrock
@@ -2432,9 +2808,16 @@ class StreamingMixin:
                     cache_write_tokens=stream_state["cache_creation_input_tokens"],
                     cache_write_5m_tokens=stream_state["cache_creation_ephemeral_5m_input_tokens"],
                     cache_write_1h_tokens=stream_state["cache_creation_ephemeral_1h_input_tokens"],
+                    # The reported tail completes the cache mix, so a crossing
+                    # is judged on the whole billed prompt, not its cached part.
+                    uncached_input_tokens=(
+                        max(_bedrock_input, 0) if isinstance(_bedrock_input, int) else 0
+                    ),
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
@@ -2461,7 +2844,10 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
+        injected_memory_text: InjectedMemory | str | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -2499,6 +2885,7 @@ class StreamingMixin:
         from fastapi.responses import StreamingResponse
 
         from headroom.proxy.handlers.openai import _infer_openai_cache_write_tokens
+        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
         from headroom.proxy.outcome import RequestOutcome
 
         # ``backend`` lets the caller serve this one request from somewhere
@@ -2519,8 +2906,9 @@ class StreamingMixin:
             # Bytes-level mirror of the SSE stream so we can parse the
             # final response shape for CCR feedback after the stream
             # closes (cheap, no buffering of in-flight chunks back to
-            # the client).
+            # the client). Bounded by MAX_SSE_BUFFER_SIZE.
             full_sse_bytes = bytearray()
+            full_sse_truncated = False
             completed_normally = False
             stream_failed = False
 
@@ -2543,7 +2931,14 @@ class StreamingMixin:
                 async for sse_chunk in backend.stream_openai_message(body, headers):
                     chunk_bytes = sse_chunk.encode() if isinstance(sse_chunk, str) else sse_chunk
                     stream_state["sse_buffer"].extend(chunk_bytes)
-                    full_sse_bytes.extend(chunk_bytes)
+                    if not full_sse_truncated and append_bounded_sse_bytes(
+                        full_sse_bytes, chunk_bytes, MAX_SSE_BUFFER_SIZE
+                    ):
+                        logger.warning(
+                            f"[{request_id}] Backend SSE mirror exceeded maximum size "
+                            f"({MAX_SSE_BUFFER_SIZE} bytes), disabling CCR response tracking"
+                        )
+                        full_sse_truncated = True
                     _absorb(self._parse_sse_usage_from_buffer(stream_state, "openai"))
                     yield chunk_bytes
                 stream_failed = stream_state.get("stream_failed", False)
@@ -2619,18 +3014,34 @@ class StreamingMixin:
                         if optimized_messages is not None
                         else body.get("messages", [])
                     )
-                    prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=tracker_messages,
-                        original_messages=original_messages,
+                    forwarded_for_counts = tracker_messages
+                    stripped_tracker_messages = strip_injected_memory_for_snapshot(
+                        tracker_messages, injected_memory_text
                     )
+                    if stripped_tracker_messages is not None:
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker, forwarded_for_counts, injected_memory_text
+                        )
+                        prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=stripped_tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                injected_memory_text
+                            ),
+                        )
 
                 # CCR Feedback: record headroom_retrieve tool calls so
                 # TOIN learns which fields matter. Streaming path can't
                 # do request-level intercept (would require buffering
                 # the full stream), so we just close the feedback loop.
-                if self.config.ccr_inject_tool and len(full_sse_bytes) > 0:
+                if (
+                    self.config.ccr_inject_tool
+                    and len(full_sse_bytes) > 0
+                    and not full_sse_truncated
+                ):
                     try:
                         full_sse_data = full_sse_bytes.decode("utf-8", errors="replace")
                         self._record_ccr_feedback_from_openai_sse(full_sse_data, request_id)
@@ -2675,12 +3086,14 @@ class StreamingMixin:
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,
                     waste_signals=waste_signals,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens) via {backend.name} [stream]"
                     )
 

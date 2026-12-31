@@ -4,7 +4,7 @@
  */
 
 import { HeadroomClient } from "./client.js";
-import type { HeadroomClientOptions, CompressResult } from "./types.js";
+import type { HeadroomClientOptions } from "./types.js";
 
 export interface ContextEntry {
   key: string;
@@ -34,6 +34,12 @@ export interface SharedContextOptions extends HeadroomClientOptions {
 
 export class SharedContext {
   private entries = new Map<string, ContextEntry>();
+  // The order in which entries were written. `timestamp` only has millisecond
+  // resolution, and Map.set on an existing key keeps its original position, so
+  // without this a rewrite in its predecessor's millisecond reads as the older
+  // of the two and is evicted first.
+  private writeOrder = new WeakMap<ContextEntry, number>();
+  private writes = 0;
   private client: HeadroomClient;
   private model: string;
   private ttl: number;
@@ -61,26 +67,10 @@ export class SharedContext {
     content: string,
     options?: { agent?: string },
   ): Promise<ContextEntry> {
-    this.evictExpired();
-    this.evictIfFull();
-
     const messages = [{ role: "user" as const, content }];
-    let result: CompressResult;
-    try {
-      result = await this.client.compress(messages, { model: this.model });
-    } catch {
-      // If proxy unavailable, store uncompressed
-      result = {
-        messages,
-        tokensBefore: content.length / 4, // rough estimate
-        tokensAfter: content.length / 4,
-        tokensSaved: 0,
-        compressionRatio: 1.0,
-        transformsApplied: [],
-        ccrHashes: [],
-        compressed: false,
-      };
-    }
+    // The client handles retries and fallback. A rejected write must not
+    // replace an entry or evict another key.
+    const result = await this.client.compress(messages, { model: this.model });
 
     const compressed = result.compressed
       ? typeof result.messages[0]?.content === "string"
@@ -104,6 +94,12 @@ export class SharedContext {
           : 0,
     };
 
+    // Evict immediately before inserting, after the await above, so the size
+    // check and the insert are one synchronous step: concurrent puts cannot
+    // all pass the check and then overflow the bound. An update does not grow
+    // the map, so it must not evict an unrelated entry.
+    this.evictIfFull(key);
+    this.writeOrder.set(entry, this.writes++);
     this.entries.set(key, entry);
     return entry;
   }
@@ -185,11 +181,32 @@ export class SharedContext {
     }
   }
 
-  private evictIfFull(): void {
+  private evictIfFull(incomingKey?: string): void {
+    this.evictExpired();
+    if (incomingKey !== undefined && this.entries.has(incomingKey)) {
+      return;
+    }
     while (this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break; // nothing left to evict
-      this.entries.delete(oldest);
+      // Evict the entry written longest ago, like the Python implementation,
+      // not the first key inserted: re-writing a key keeps its Map position.
+      let oldestKey: string | undefined;
+      let oldestTimestamp = Infinity;
+      let oldestWrite = Infinity;
+      for (const [key, entry] of this.entries) {
+        // Ties on `timestamp` fall back to write order: two writes can share a
+        // millisecond, and the later one must not look older.
+        const write = this.writeOrder.get(entry) ?? 0;
+        if (
+          entry.timestamp < oldestTimestamp ||
+          (entry.timestamp === oldestTimestamp && write < oldestWrite)
+        ) {
+          oldestTimestamp = entry.timestamp;
+          oldestWrite = write;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === undefined) break; // nothing left to evict
+      this.entries.delete(oldestKey);
     }
   }
 }

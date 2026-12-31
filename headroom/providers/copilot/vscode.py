@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import click
 
@@ -29,10 +30,18 @@ _CAPI_KEY = "github.copilot.advanced.debug.overrideCapiUrl"
 # conclusion that the override mechanism had stopped working.
 _AUTH_KEY = "github.copilot.advanced.debug.overrideAuthType"
 # A chat on VS Code's "Copilot harness" (Agent Host, the bundled Copilot SDK
-# runtime) ignores both endpoint overrides and never reaches the proxy. Both
-# settings default to false but are tagged `experiment: startup`, so a rollout
-# can flip them per user; only an explicit user value pins the Local harness.
-_COPILOT_HARNESS_KEYS = ("chat.defaultToCopilotHarness", "chat.editor.preferCopilotHarness")
+# runtime) ignores both endpoint overrides and never reaches the proxy. These
+# user settings pin new chats to the Local harness, which honours them. By
+# VS Code 1.147 both harness preferences default to true, and the Local agent
+# itself is tagged `experiment: startup`, so a rollout can switch it off; only
+# an explicit user value holds against either.
+LOCAL_HARNESS_SETTINGS: Mapping[str, bool] = MappingProxyType(
+    {
+        "chat.defaultToCopilotHarness": False,
+        "chat.editor.preferCopilotHarness": False,
+        "chat.editor.localAgent.enabled": True,
+    }
+)
 
 
 def _read_settings(path: Path) -> str:
@@ -93,11 +102,18 @@ def _strip_jsonc_comments(value: str) -> str:
             index += 1
             continue
         if value.startswith("//", index):
-            newline = value.find("\n", index)
-            if newline < 0:
+            next_lf = value.find("\n", index)
+            next_cr = value.find("\r", index)
+            breaks = [pos for pos in (next_lf, next_cr) if pos >= 0]
+            if not breaks:
                 break
-            result.append("\n")
-            index = newline + 1
+            boundary = min(breaks)
+            if value.startswith("\r\n", boundary):
+                result.append("\r\n")
+                index = boundary + 2
+            else:
+                result.append(value[boundary])
+                index = boundary + 1
             continue
         if value.startswith("/*", index):
             end = value.find("*/", index + 2)
@@ -111,6 +127,15 @@ def _strip_jsonc_comments(value: str) -> str:
         result.append(char)
         index += 1
     return "".join(result)
+
+
+def _code_end(value: str) -> int:
+    """Return the offset just past the last JSONC token that is not a comment."""
+    end = 0
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/|\S', value, re.DOTALL):
+        if not match.group().startswith(("//", "/*")):
+            end = match.end()
+    return end
 
 
 def _parse_settings(raw: str) -> object:
@@ -142,6 +167,25 @@ def _managed_block(
     return f"\t{marker}{line_sep}{entries}{line_sep}\t{_MARKER_END}"
 
 
+def _line_span(value: str, start: int, end: int) -> tuple[int, int]:
+    """Return the span of the lines overlapping ``[start, end)``.
+
+    A bare carriage return is a line break, the same as ``\\n``. ``\\r\\n``
+    stays one break, so a Windows line is not split and the byte after it
+    is kept.
+    """
+    line_start = max(value.rfind("\n", 0, start), value.rfind("\r", 0, start)) + 1
+    next_lf = value.find("\n", end)
+    next_cr = value.find("\r", end)
+    breaks = [index for index in (next_lf, next_cr) if index >= 0]
+    if not breaks:
+        return line_start, len(value)
+    boundary = min(breaks)
+    if value.startswith("\r\n", boundary):
+        boundary += 1
+    return line_start, boundary + 1
+
+
 def remove_vscode_proxy_settings(path: Path) -> bool:
     """Remove Headroom's marker-owned settings without reformatting user content."""
     if not path.exists():
@@ -155,16 +199,16 @@ def remove_vscode_proxy_settings(path: Path) -> bool:
         return False
     if start_count != 1 or end_count != 1 or end < start:
         raise click.ClickException(f"Incomplete Headroom marker block in {path}; refusing to edit.")
-    line_start = raw.rfind("\n", 0, start) + 1
-    line_end = raw.find("\n", end)
-    line_end = len(raw) if line_end < 0 else line_end + 1
+    # The block can begin right after a bare CR. Scanning back only to LF
+    # then deletes the user setting that shares that break.
+    line_start, line_end = _line_span(raw, start, end)
     prefix = raw[:line_start]
     suffix = raw[line_end:]
     # The installer owns a preceding comma only when it had to add one.
-    marker_line = raw[line_start : raw.find("\n", start)]
-    trimmed = prefix.rstrip()
-    if "(comma-added)" in marker_line and trimmed.endswith(","):
-        prefix = trimmed[:-1] + prefix[len(trimmed) :]
+    marker_line = raw[line_start : _line_span(raw, start, start)[1]]
+    code_end = _code_end(prefix)
+    if "(comma-added)" in marker_line and prefix[:code_end].endswith(","):
+        prefix = prefix[: code_end - 1] + prefix[code_end:]
     updated = prefix + suffix
     _validate_settings(updated, path)
     fsutil.write_text(path, updated)
@@ -185,34 +229,52 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
     if had_managed_block:
         remove_vscode_proxy_settings(path)
         raw = _read_settings(path)
-    elif _PROXY_KEY in raw or _CAPI_KEY in raw or _AUTH_KEY in raw:
+    # Parsed top-level keys, not the raw text: a key name listed in
+    # settingsSync.ignoredSettings or commented out is not an override.
+    elif any(key in _validate_settings(raw, path) for key in (_PROXY_KEY, _CAPI_KEY, _AUTH_KEY)):
         raise click.ClickException(
             f"{path} already configures a Copilot endpoint override outside Headroom's "
             "managed block; refusing to replace it. Remove it or use --no-configure."
         )
     user_settings = _validate_settings(raw, path)
     managed: dict[str, object] = {_PROXY_KEY: proxy_url, _CAPI_KEY: proxy_url}
-    managed.update({key: False for key in _COPILOT_HARNESS_KEYS if key not in user_settings})
+    managed.update(
+        {key: value for key, value in LOCAL_HARNESS_SETTINGS.items() if key not in user_settings}
+    )
 
-    close = raw.rfind("}")
-    if close < 0:
-        raise click.ClickException(f"Could not locate the root object in {path}.")
-    before = raw[:close].rstrip()
+    # The root object's brace is the last token outside comments; a "}" in a
+    # trailing comment is not it. The file already parsed as an object.
+    close = _code_end(raw) - 1
+    prefix_raw = raw[:close]
+    # Trailing spaces on a comment, and a blank line before the brace, are
+    # user text. rstrip() dropped both, so removal rewrote the file. Whitespace
+    # that shares the brace's own line is still dropped: the block has to start
+    # on the next line, and that layout was already not restored byte for byte.
+    stripped = prefix_raw.rstrip()
+    trailing = prefix_raw[len(stripped) :]
+    before = prefix_raw if trailing.endswith(("\n", "\r")) else stripped
     after = raw[close:]
-    inner = _strip_jsonc_comments(before).rstrip()
-    needs_comma = not inner.endswith("{") and not inner.endswith(",")
+    # The separator goes right after the last token: appended after a trailing
+    # line comment it would be commented out.
+    code_end = _code_end(before)
+    needs_comma = not before[:code_end].endswith(("{", ","))
     separator = "," if needs_comma else ""
     line_sep = "\r\n" if "\r\n" in raw else "\n"
     newline = "" if before.endswith(("\n", "\r")) else line_sep
     updated = (
-        before
+        before[:code_end]
         + separator
+        + before[code_end:]
         + newline
         + _managed_block(managed, owns_preceding_comma=needs_comma, line_sep=line_sep)
         + line_sep
         + after
     )
-    _validate_settings(updated, path)
+    written = _validate_settings(updated, path)
+    if any(written.get(key) != value for key, value in managed.items()):
+        raise click.ClickException(
+            f"Could not add active settings to {path}. Headroom did not overwrite it."
+        )
     fsutil.write_text(path, updated)
     return "updated" if had_managed_block else "added"
 
@@ -220,7 +282,9 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
 def copilot_harness_settings_enabled(path: Path) -> list[str]:
     """Return the harness settings in ``path`` that send new chats around Headroom."""
     settings = _validate_settings(_read_settings(path), path)
-    return [key for key in _COPILOT_HARNESS_KEYS if settings.get(key) is True]
+    return [
+        key for key, local in LOCAL_HARNESS_SETTINGS.items() if settings.get(key) is (not local)
+    ]
 
 
 def unrouted_vscode_profiles(user_dir: Path) -> list[tuple[str, Path]]:

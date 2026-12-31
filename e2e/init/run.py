@@ -69,7 +69,7 @@ def _expected_headroom_mcp_calls(proxy_url: str) -> list[list[str]]:
     ]
     variants = [
         [*prefix, *resolve_headroom_command(), "mcp", "serve"],
-        [*prefix, sys.executable, "-m", "headroom.cli", "mcp", "serve"],
+        [*prefix, sys.executable, "-P", "-m", "headroom.cli", "mcp", "serve"],
     ]
     deduped: list[list[str]] = []
     for variant in variants:
@@ -130,8 +130,12 @@ def _verify_claude_local(ctx: CaseContext) -> None:
             f"Claude init should register the claude target, got {manifest['targets']}"
         )
 
+    # `claude --version` is a read-only probe: init runs it to decide whether
+    # to print the Remote Control warning (#4950). Only install calls count.
     claude_calls = [
-        record["argv"] for record in _read_jsonl(ctx.shim_log) if record["tool"] == "claude"
+        record["argv"]
+        for record in _read_jsonl(ctx.shim_log)
+        if record["tool"] == "claude" and record["argv"] != ["--version"]
     ]
     # `init` auto-registers the headroom MCP server after the marketplace
     # install (see d9d8972 — keeps `[Retrieve more: hash=…]` markers from

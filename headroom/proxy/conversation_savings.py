@@ -3,36 +3,29 @@
 Providers disagree about what a request's ``tokens_saved`` means, and the
 disagreement only shows up once something sums it.
 
-Anthropic's cached prefix is frozen -- the router leaves it alone so the
-provider's prefix cache keeps hitting -- so a turn's ``tokens_saved`` covers
-only content that newly entered the conversation. Summing across turns counts
+A path whose request carries only the turn's new content reports a
+``tokens_saved`` that is new to the conversation. Summing across turns counts
 each removed token once.
 
-OpenAI's ``/v1/responses`` carries the whole transcript in every request and
-the router recompresses all of it, so a turn's ``tokens_saved`` is the running
-total of everything removed from that conversation so far. Summing across
-turns counts the same removed token once per remaining turn: roughly twenty
-times on a twenty-turn conversation.
+OpenAI's ``/v1/responses`` and Anthropic's ``/v1/messages`` carry the whole raw
+transcript in every request. The router recompresses it (Responses) or replays
+the compressed form of its frozen prefix (Messages), so a turn's
+``tokens_saved`` is the running total of everything removed from that
+conversation so far. Summing across turns counts the same removed token once
+per remaining turn: roughly twenty times on a twenty-turn conversation.
 
-Measured 2026-09-08 across one machine's retained proxy logs: gpt/codex models
-reported 8.10M tokens saved against 3.90M tokens of new input (2.1x, which no
-share of new content can be), where Claude reported 4.18M against 43.3M. Two
-requests from the same machine and the same minute::
+So do OpenAI chat completions and Gemini. Those handlers and the Anthropic one
+key their total on the conversation's prefix-tracker lineage
+(``PrefixCacheTracker.savings_key``), because a Claude Code session and its
+subagents share one session id.
 
-    gpt-6-astra   tok_before=156260 tok_after=80240 tok_saved=76020 cache_read=66304
-    claude-opus-5 tok_before=114024 tok_after=113566 tok_saved=458   cache_read=98503
-
-Every cumulative consumer inherits the inflation: lifetime savings totals, the
-per-model savings percent, the dollar figure (repeat removals priced at the
-full uncached input rate when the alternative was a cache read at ~0.1x), and
-any rate dividing savings by new input, which then has no 100% ceiling.
-
-This module converts the cumulative series into the incremental one. Per
-request descriptions keep the wire truth -- ``tok_before``/``tok_after``, the
-request log and the transformations feed all still say what left this process
--- because those tokens really were removed from this request's payload. Only
-the running totals switch to the novel figure, so a removed token is counted
-once per conversation instead of once per turn.
+Every one of those requests really is that much smaller, so the token totals
+keep the per-request figure. What changes is the price: the funnel splits each
+request's removal into the part new to the conversation, priced as fresh
+input, and the part an earlier turn already removed
+(``replayed_tokens_saved``), priced as cached prefix against the request's own
+cache mix (a read while warm, a re-write when cold). Rates against new input
+count the novel part only.
 """
 
 from __future__ import annotations
@@ -94,8 +87,8 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        the payload is this turn's increment, so ``tokens_saved`` is already
        per-request and must not be differenced.
 
-    Chat-completions bodies (no ``input``) return ``None``: their handlers
-    freeze the cached prefix, so their ``tokens_saved`` is novel-only already.
+    Chat-completions bodies (no ``input``) return ``None``: that handler keys
+    its running total on the prefix-tracker lineage instead.
     """
     if not isinstance(body, dict):
         return None
@@ -166,7 +159,13 @@ class ConversationSavings:
         self._seen: OrderedDict[str, int] = OrderedDict()
         self._lock = threading.Lock()
 
-    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
+    def novel(
+        self,
+        conversation_key: str | None,
+        cumulative: int | None,
+        baseline: int | None = None,
+        floor: int = 0,
+    ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
         ``cumulative`` is the conversation's running removed-token total as of
@@ -174,14 +173,26 @@ class ConversationSavings:
         conversation key and a total, which means "this path does not
         distinguish" -- the funnel then falls back to ``tokens_saved``, which
         is already novel-only on providers that freeze their cached prefix.
+
+        ``baseline`` is the total the conversation is left at, when that is not
+        ``cumulative``: a response that ends out of send order counts its own
+        removals against the old baseline but must not move it away from a
+        newer transcript's total.
+
+        ``floor`` is the credit the request was sent against
+        (:meth:`credit` when it went out), for a response that ends after a
+        newer, shorter one lowered the baseline: its removals are counted
+        against that credit, not the lowered baseline. It is the request's
+        own, so it never reaches a request sent later.
         """
         if not conversation_key or cumulative is None:
             return None
 
         total = max(0, int(cumulative))
         with self._lock:
-            previous = self._seen.get(conversation_key, 0)
-            self._seen[conversation_key] = total
+            previous = max(self._seen.get(conversation_key, 0), int(floor))
+            left = total if baseline is None else max(0, int(baseline))
+            self._seen[conversation_key] = left
             self._seen.move_to_end(conversation_key)
             while len(self._seen) > self._max:
                 self._seen.popitem(last=False)
@@ -191,6 +202,11 @@ class ConversationSavings:
         # for the first time, and the next turn counts from the lower base
         # rather than waiting for the old high-water mark to be re-reached.
         return max(0, total - previous)
+
+    def credit(self, conversation_key: str | None) -> int:
+        """The conversation's baseline now: what a request sent now is compared with."""
+        with self._lock:
+            return self._seen.get(conversation_key, 0) if conversation_key else 0
 
 
 _default = ConversationSavings()

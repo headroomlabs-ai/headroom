@@ -75,29 +75,17 @@ listed. Unset, nothing changes.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from typing import Any
 
 import httpcore
 import httpx
 
 from headroom.proxy.upstream_guard import (
-    allowlisted_destinations,
-    destination_listed,
+    UpstreamPin,
     guarded_pin,
+    proxied_destination_listed,
 )
-
-PROXIED_BASE_URLS_ENV = "HEADROOM_PROXIED_BASE_URLS"
-
-
-def proxied_upstream_listed(url: httpx.URL) -> bool:
-    """Whether the operator listed ``url``'s destination in HEADROOM_PROXIED_BASE_URLS.
-
-    Read per request, like the guard's own allowlist, so a test or an operator
-    changing the environment does not need a new client.
-    """
-    allow = allowlisted_destinations(PROXIED_BASE_URLS_ENV)
-    return allow is not None and destination_listed(allow, url.scheme, url.host, url.port)
 
 
 class UnpinnableUpstreamError(RuntimeError):
@@ -161,11 +149,14 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
             # upstream, an allowlisted host, the proxy itself. Resolve as before.
             return await dial(host)
 
-        if pin.is_expired():
-            # A guarded destination whose judged addresses are too old to
-            # authorise a socket. Resolving the name again is what this module
-            # exists to prevent, so the connection is refused instead.
-            raise _refusal(name, "the addresses it was validated on have expired")
+        async def dial_pinned(address: str) -> httpcore.AsyncNetworkStream:
+            # Checked before every attempt, not once: a failed dial can outlast
+            # the pin, and the next address is no more authorised than the name
+            # once the verdict behind it has expired. Resolving the name again is
+            # what this module exists to prevent, so the connection is refused.
+            if pin.is_expired():
+                raise _refusal(name, "the addresses it was validated on have expired")
+            return await dial(address)
 
         # Try each validated address in turn, in the resolver's own order. A
         # later one is reached only when an earlier one could not be connected
@@ -179,10 +170,10 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
         addresses = pin.addresses
         for address in addresses[:-1]:
             try:
-                return await dial(address)
+                return await dial_pinned(address)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):
                 continue
-        return await dial(addresses[-1])
+        return await dial_pinned(addresses[-1])
 
     async def connect_unix_socket(
         self,
@@ -196,6 +187,99 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
+
+
+_Trace = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def _refuse_headers_past(pin: UpstreamPin, host: str, chained: _Trace | None) -> _Trace:
+    """Return an httpcore ``trace`` hook refusing to write headers on an expired pin.
+
+    The connection checks the pin when it takes the request, but the request can
+    still wait inside it afterwards -- for a free HTTP/2 stream, for the socket
+    and TLS handshake -- and outlive the pin there. Writing the request headers
+    is the last point before the upstream sees anything, so the deadline is
+    enforced again at that moment. ``chained`` (the upstream watchdog's hook)
+    still sees every event.
+    """
+
+    async def trace(event: str, info: dict[str, Any]) -> None:
+        if event.endswith(".send_request_headers.started") and pin.is_expired():
+            raise _refusal(host, "the addresses it was validated on expired before it was sent")
+        if chained is not None:
+            await chained(event, info)
+
+    return trace
+
+
+class PinBoundConnection(httpcore.AsyncConnectionInterface):
+    """A pooled connection that carries a guarded request only within its pin.
+
+    The network backend sees a pin only when a socket opens; a keep-alive
+    connection is reused for any later request to the same origin. Without
+    this, a request whose fresh check pinned new addresses (a DNS cutover) or
+    whose pin lapsed would still go out on a socket dialled for an older
+    verdict, or on one dialled by name for an unguarded request.
+
+    So a guarded request is served only by a connection that was opened for a
+    pin whose addresses its own live pin still accepts. Any other connection
+    retires: it stops taking requests, raises ``ConnectionNotAvailable`` so the
+    pool assigns the request a new connection (dialled through the backend, at
+    the current pin), and is closed by the pool once its in-flight requests
+    finish. Requests run on the task that issued them, so the pin read here is
+    that request's own.
+    """
+
+    def __init__(self, inner: httpcore.AsyncConnectionInterface, host: str) -> None:
+        self._inner = inner
+        self._host = host
+        self._opened = False
+        self._dialled_from: frozenset[str] | None = None
+        self._retired = False
+
+    async def handle_async_request(self, request: httpcore.Request) -> httpcore.Response:
+        pin = guarded_pin(self._host)
+        if not self._opened:
+            # This request opens the socket, through the backend, at its pin.
+            self._opened = True
+            self._dialled_from = None if pin is None else frozenset(pin.addresses)
+        elif pin is not None and (
+            pin.is_expired()
+            or self._dialled_from is None
+            or not self._dialled_from <= frozenset(pin.addresses)
+        ):
+            self._retired = True
+            raise httpcore.ConnectionNotAvailable()
+        if pin is not None:
+            request.extensions = {
+                **request.extensions,
+                "trace": _refuse_headers_past(pin, self._host, request.extensions.get("trace")),
+            }
+        return await self._inner.handle_async_request(request)
+
+    def can_handle_request(self, origin: httpcore.Origin) -> bool:
+        return not self._retired and self._inner.can_handle_request(origin)
+
+    def is_available(self) -> bool:
+        return not self._retired and self._inner.is_available()
+
+    def has_expired(self) -> bool:
+        return self._inner.has_expired() or (self._retired and self._inner.is_idle())
+
+    def is_idle(self) -> bool:
+        return self._inner.is_idle()
+
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
+    def info(self) -> str:
+        return self._inner.info()
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    def __repr__(self) -> str:
+        return f"<PinBoundConnection {self._inner!r}>"
 
 
 class GuardedUpstreamRefusingTransport(httpx.AsyncBaseTransport):
@@ -220,7 +304,7 @@ class GuardedUpstreamRefusingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
         if guarded_pin(host) is not None and not (
-            self._via_proxy and proxied_upstream_listed(request.url)
+            self._via_proxy and proxied_destination_listed(str(request.url))
         ):
             raise _refusal(host, self._reason)
         return await self._inner.handle_async_request(request)
@@ -293,8 +377,21 @@ def _install(transport: Any) -> tuple[Any, bool]:
             ),
             False,
         )
+    create_connection = getattr(pool, "create_connection", None)
+    if create_connection is None:
+        return (
+            GuardedUpstreamRefusingTransport(
+                transport, "its connection pool cannot bind pooled connections to a pin"
+            ),
+            False,
+        )
     if not isinstance(backend, PinnedAddressBackend):
         pool._network_backend = PinnedAddressBackend(backend)
+
+        def create_pin_bound_connection(origin: httpcore.Origin) -> PinBoundConnection:
+            return PinBoundConnection(create_connection(origin), origin.host.decode("ascii"))
+
+        pool.create_connection = create_pin_bound_connection
     return transport, True
 
 

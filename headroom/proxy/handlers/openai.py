@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -18,30 +19,59 @@ import ssl
 import threading
 import time
 import uuid
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.ccr.history_index import HistoryIndex
+from headroom.ccr_files import bind_file_session, bind_http_file_session
+from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, safe_id
-from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
+from headroom.proxy.conversation_savings import (
+    ConversationSavings,
+    get_conversation_savings,
+    savings_conversation_key,
+    turn_conversation_key,
+)
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
     RequestBodyTooLarge,
     _headroom_bypass_enabled,
     _path_for_log,
+    apply_openai_api_key_fallback,
     extract_tags,
+    gateway_kompress_setting,
     invalid_request_body_message,
     jitter_delay_ms,
+    project_key_strategy_from_config,
+    refuse_if_over_budget,
+    resolve_context_limit,
     sanitize_forwarded_response_headers,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
-from headroom.proxy.loopback_guard import is_loopback_host
+from headroom.proxy.loopback_guard import (
+    effective_request_scheme,
+    is_loopback_host,
+    normalize_http_scheme,
+    origin_http_scheme,
+)
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.modes import is_cache_mode
+from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
     anthropic_cache_ttl_buckets,
     billed_input_for_provider,
@@ -49,18 +79,33 @@ from headroom.proxy.provider_usage import (
     usage_int,
 )
 from headroom.proxy.rate_limit_identity import rate_limit_identity
+from headroom.proxy.readiness import WARMING_LABEL as READINESS_WARMING_LABEL
 from headroom.proxy.savings import ItemMeasure, get_item_ledger, prefix_key, responses_items
-from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG
+from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, drain_scope_savings
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
+from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.proxy.tool_schema_savings_policy import (
+    TURN_HOOK_SYSTEM_SAVED_TAG,
+    accumulate_tool_schema_tags,
+    hook_tool_counts,
     net_hook_tool_saving,
     tool_schema_saved_from_tags,
-    without_deferral_flags,
+    tools_before_hook,
 )
-from headroom.proxy.turn_hooks import conversation_from, run_responses_create_hooks
+from headroom.proxy.turn_hooks import (
+    conversation_from,
+    count_system_tokens,
+    run_responses_create_hooks,
+)
+from headroom.proxy.turn_telemetry import (
+    begin_turn,
+    capturing_turn,
+    note_cache_attribution,
+    responses_conversation,
+)
 from headroom.proxy.upstream_guard import (
     guarded_pin,
     is_safe_upstream_url,
@@ -82,8 +127,15 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.cache.prefix_replay import (
+    memo_tenant,
+    prefix_replay_enabled,
+    replay_apply,
+    skipped_in_replay,
+)
 from headroom.ccr.marker_resolution import resolve_markers_in_response
-from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -111,11 +163,13 @@ from headroom.proxy import public_errors
 from headroom.proxy.auth_mode import (
     classify_auth_mode,
     classify_client,
+    is_identified_codex_client,
     should_stamp_codex_client,
 )
 from headroom.proxy.buffered_ccr_response import (
     DEFAULT_BUFFERED_CCR_GRACE_SECONDS,
     OPENAI_ERROR_FORMAT,
+    OPENAI_RESPONSES_ERROR_FORMAT,
     buffered_ccr_asgi_call,
 )
 from headroom.proxy.compression_decision import CompressionDecision
@@ -132,6 +186,7 @@ from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.output_shaper import shaper_enabled_for, steering_allowed_for
 from headroom.proxy.passthrough import (
     CUSTOM_BASE_PROVIDER,
+    is_openai_compatible_passthrough,
     is_opencode_zen_base,
     provider_label_from_model,
 )
@@ -143,12 +198,33 @@ from headroom.proxy.project_context import (
     get_current_project,
     set_current_project,
 )
+from headroom.proxy.retrieval_stream import body_carries_ccr_marker
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_from_usage
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog_timeout
 
 logger = logging.getLogger("headroom.proxy")
 
+# A valid Responses WebSocket stream_id (OpenAI websocket-mode guide).
+_WS_STREAM_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+# The queue for creates whose stream_id upstream refuses; no valid id matches.
+_WS_MALFORMED_LANE = "<malformed stream_id>"
+
+# POST sub-paths a passthrough forwards that the provider bills; GET and
+# metadata calls are not listed, so they keep working once the budget is spent.
+_BILLABLE_PASSTHROUGH_SUFFIXES = (
+    "/completions",
+    "/embeddings",
+    "/images/generations",
+    "/images/edits",
+    "/images/variations",
+    "/audio/speech",
+    "/audio/transcriptions",
+    "/audio/translations",
+    ":embedContent",
+    ":batchEmbedContents",
+)
 _OPENAI_RESPONSES_UNIT_CACHE_MAX_ENTRIES = 10_000
 _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT = 512
 _OPENAI_RESPONSES_UNIT_CACHE_VERSION = "openai_responses_unit_v1"
@@ -169,6 +245,99 @@ _CCR_HASH_RE = re.compile(
     r"(?:Retrieve (?:more|original): hash=|<<ccr:)([a-fA-F0-9]{12,24})(?=[^a-fA-F0-9]|$)"
 )
 _BARE_CCR_HASH_RE = re.compile(r"[a-fA-F0-9]{12,24}")
+
+
+def _leading_system_item(items: Any) -> dict[str, Any] | None:
+    """A Responses ``input``'s leading system or developer item, if it has one."""
+    first = items[0] if isinstance(items, list) and items else None
+    if isinstance(first, dict) and first.get("role") in ("system", "developer"):
+        return first
+    return None
+
+
+def _split_steering(instructions: Any) -> tuple[Any, str | None]:
+    """``instructions`` as (the client's part, the output shaper's tail block).
+
+    The shaper appends its block after the client's text, or sends it alone.
+    Without exactly one block at the tail, all of it is the client's and the
+    block is None; with only the block, the client's part is None.
+    """
+    if not isinstance(instructions, str):
+        return instructions, None
+    text = instructions.strip()
+    start = text.rfind(STEERING_SENTINEL)
+    if start < 0 or not text.endswith(STEERING_SUFFIX) or text.count(STEERING_SENTINEL) != 1:
+        return instructions, None
+    return text[:start].rstrip() or None, text[start:]
+
+
+def _system_item_index(items: Any, item: dict[str, Any]) -> int | None:
+    """Where ``item`` (the input's system or developer item) is in ``items``
+    now that hooks ran, or ``None`` if a hook removed it."""
+    candidates = items if isinstance(items, list) else []
+    # The item itself first: a hook may also have added a copy of it.
+    index = next((i for i, c in enumerate(candidates) if c is item), None)
+    if index is None:
+        index = next(
+            (
+                i
+                for i, c in enumerate(candidates)
+                if isinstance(c, dict)
+                and c.get("role") == item.get("role")
+                and c.get("content") == item.get("content")
+            ),
+            None,
+        )
+    return index
+
+
+def _with_system_baseline(items: Any, item: dict[str, Any], baseline: Any, system: Any) -> Any:
+    """``items`` as their delta is booked: with ``item`` back at its ``baseline``
+    content when a hook's ``system`` differs from it. That system is written over
+    the item and booked as a system delta, so the item's own edit is not sent."""
+    if system == baseline:
+        return items
+    index = _system_item_index(items, item)
+    if index is None:
+        return items
+    return [*items[:index], {**items[index], "content": baseline}, *items[index + 1 :]]
+
+
+def _write_responses_system(
+    body: dict[str, Any],
+    item_key: str | None,
+    item: dict[str, Any] | None,
+    system: Any,
+    *,
+    proxy_steering: bool,
+) -> bool:
+    """Put a turn hook's ``system`` back where it was read from, and say if it was.
+
+    With ``item``, into that item of ``body[item_key]``, found again because a hook
+    may have rebuilt or reordered the list; if it is gone nothing is written, so the
+    model never gets two prompts. Otherwise into ``instructions``, keeping the output
+    shaper's block when ``proxy_steering`` says the proxy added it. ``None`` removes it: an item without content is rejected upstream.
+    """
+    if item is not None:
+        items = body.get(item_key) if item_key else None
+        candidates = items if isinstance(items, list) else []
+        index = _system_item_index(candidates, item)
+        if index is not None:
+            if system is None:
+                body[item_key] = items[:index] + items[index + 1 :]
+            else:
+                candidates[index]["content"] = system
+            return True
+        logger.warning("turn hook rewrote a system prompt whose input item is gone; not sent")
+        return False
+    steering = _split_steering(body.get("instructions"))[1] if proxy_steering else None
+    if steering is not None:
+        body["instructions"] = steering if system is None else f"{system}\n\n{steering}"
+    elif system is None:
+        body.pop("instructions", None)
+    else:
+        body["instructions"] = system
+    return True
 
 
 def _response_ccr_hashes(messages: list[dict[str, Any]], markers: list[str]) -> list[str]:
@@ -214,6 +383,177 @@ def _responses_session_header(headers: Any) -> str | None:
         or headers.get("session_id")
         or headers.get("x-headroom-session-id")
     )
+
+
+def _compress_caller_scope(request: Any) -> str | None:
+    """The caller identity ``/v1/compress`` partitions derived sessions by.
+
+    An installed identity resolver's principal, else the proxy-token identity
+    (or the loopback user). Every caller behind one gateway that presents one
+    proxy token shares this scope, so it separates gateways and tenants, not
+    the gateway's own end users; a ``gateway.principal`` contract field
+    (planned, contract v2) will narrow it to the end user. ``None`` when a
+    resolver is installed but names no principal: the caller then gets no
+    derived session at all.
+    """
+    from headroom.proxy.identity import UnresolvedPrincipalError, resolve_authenticated_principal
+
+    try:
+        return resolve_authenticated_principal(request) or resolve_memory_identity(request)
+    except UnresolvedPrincipalError:
+        logger.debug("compress: identity resolver named no principal; no derived session")
+        return None
+
+
+def _leading_system(body: dict[str, Any]) -> Any:
+    """The system prompt: Anthropic's top-level field, else the leading run of
+    system messages (later ones are reminders interleaved into the history)."""
+    if body.get("system") is not None:
+        return body.get("system")
+    leading = []
+    for message in body.get("messages") or ():
+        if not isinstance(message, dict) or message.get("role") != "system":
+            break
+        leading.append(message.get("content"))
+    return leading
+
+
+def _first_user_message(body: dict[str, Any]) -> Any:
+    for message in body.get("messages") or ():
+        if isinstance(message, dict) and message.get("role") == "user":
+            return message.get("content")
+    return None
+
+
+def _session_ccr_ttl(tracker: Any) -> float:
+    """How long a compress session keeps the CCR originals behind its markers:
+    one and a half retention periods, both for entries a turn creates and for
+    those :func:`_renew_session_ccr` renews. The renewal check runs at most once
+    per half period, and the next one comes at the latest one period after the
+    throttle lets it run, so an entry created right after a check still lives
+    until the next check."""
+    return tracker.retention_seconds() * 1.5
+
+
+def _renew_session_ccr(tracker: Any, messages: list[dict[str, Any]]) -> None:
+    """Keep the CCR originals behind ``messages``' markers alive as long as the
+    session is: a session replays its earlier markers for as long as it stays
+    active, which can be longer than those entries were stored for. Checks at
+    most once per half retention period, so a busy session does not re-read
+    every entry each turn, unless the retention grew since the last check
+    (entries renewed for the shorter period would expire first)."""
+    retention = tracker.retention_seconds()
+    now = time.time()
+    if now - tracker.ccr_renewed_at < retention / 2 and retention <= tracker.ccr_renewed_for:
+        return
+    from headroom.cache.compression_store import get_compression_store
+    from headroom.transforms.content_router import _ccr_marker_hashes
+
+    hashes = _ccr_marker_hashes(json.dumps(messages))
+    if hashes:
+        try:
+            get_compression_store().renew(hashes, _session_ccr_ttl(tracker))
+        except StorageError as exc:
+            # The entries keep their old expiry; the next turn tries again.
+            logger.warning("session CCR renewal failed: %s", describe_exception(exc))
+            return
+    tracker.ccr_renewed_at = now
+    tracker.ccr_renewed_for = retention
+
+
+def _derived_compress_session_id(
+    request: Any, body: dict[str, Any], model: str, *, affinity: bool
+) -> str | None:
+    """A ``/v1/compress`` session id for a gateway turn that sent none.
+
+    Claude Code stamps ``x-claude-code-session-id`` on every request of a
+    session, so a gateway that forwards client headers gets session mode (the
+    frozen, byte-replayed prefix) the way the proxy door does. A gateway that
+    declares ``session_affinity: true`` gets it without the header: it pins
+    the conversation to this replica (or shares the session store), which is
+    what replaying earlier turns needs. The header is
+    shared by a session's subagents and is client-chosen, so it is never the
+    key on its own: the id hashes the caller scope (:func:`_compress_caller_scope`),
+    model, system prompt (without Claude Code's per-request attribution
+    block, :func:`~headroom.cache.prefix_tracker.session_key_system`), the
+    tools that count toward the prompt-cache key, the header and the
+    conversation's first user message. Cache-control placement is ignored, so
+    the id is stable across a conversation's turns.
+
+    Two conversations that still collide (same scope, prompt, tools, header
+    and opening message) cannot blend: a turn whose transcript does not
+    extend the session's stored one resets the session first (see
+    ``handle_compress``). Returns ``None`` (stay stateless) without a usable
+    header or declared affinity, or without a caller scope.
+    """
+    from headroom.cache.prefix_tracker import (
+        cache_key_tools,
+        segment_fingerprint,
+        session_key_system,
+    )
+
+    header = request.headers.get("x-claude-code-session-id")
+    if not isinstance(header, str) or not header.strip() or len(header) > 256:
+        header = None
+    if header is None and not affinity:
+        return None
+    scope = _compress_caller_scope(request)
+    if scope is None:
+        return None
+    material = [
+        scope,
+        model,
+        header,
+        segment_fingerprint(session_key_system(_leading_system(body))),
+        segment_fingerprint(cache_key_tools(body.get("tools"))),
+        segment_fingerprint(_first_user_message(body)),
+    ]
+    digest = hashlib.sha256(json.dumps(material, ensure_ascii=False).encode("utf-8", "ignore"))
+    return "derived-" + digest.hexdigest()[:32]
+
+
+# How many forks of one derived id a conversation follows before it settles
+# for the last one (whose turn then resets on divergence).
+_DERIVED_FORK_DEPTH = 4
+
+
+def _derived_session_fork(
+    session_id: str, messages: list[dict[str, Any]], stored_history: Any
+) -> str:
+    """The derived session this transcript belongs to: ``session_id`` itself,
+    or a fork of it when another conversation already holds that id.
+
+    ``stored_history(session_id)`` returns the original messages the session
+    last recorded (empty when it has none). A transcript that does not extend
+    them is a different conversation behind the same derived id (an identical
+    opening turn); it moves to a fork keyed by its own messages up to the
+    first one that differs. That prefix never changes for either
+    conversation, so every turn, on any replica, finds the same fork, and the
+    two keep their frozen prefixes instead of resetting each other. This runs
+    before the session's locks, so it is advisory: the turn re-checks under
+    the locks and resets on a divergence it still finds.
+    """
+    from headroom.cache.prefix_tracker import (
+        RELATION_DIVERGED,
+        classify_history_relation,
+        segment_fingerprint,
+    )
+
+    for _ in range(_DERIVED_FORK_DEPTH):
+        stored = stored_history(session_id)
+        if not stored or classify_history_relation(messages, stored).kind != RELATION_DIVERGED:
+            return session_id
+        differs = next(
+            (
+                i
+                for i, (ours, theirs) in enumerate(zip(messages, stored))
+                if segment_fingerprint(ours) != segment_fingerprint(theirs)
+            ),
+            min(len(messages), len(stored)) - 1,
+        )
+        material = f"{session_id}\x00{segment_fingerprint(messages[: differs + 1])}"
+        session_id = "derived-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    return session_id
 
 
 def _codex_ws_compression_timeout_seconds() -> float:
@@ -619,19 +959,24 @@ def _is_xai_upstream(upstream_base_url: str) -> bool:
 
 
 def _normalize_origin(origin: str) -> str | None:
-    parsed = urlparse(origin.strip())
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urlparse(origin.strip())
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.scheme or not hostname:
         return None
     scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower()
+    hostname = hostname.lower()
     if scheme not in {"http", "https", "ws", "wss"}:
         return None
-    port = parsed.port
     default_port = (scheme in {"http", "ws"} and port == 80) or (
         scheme in {"https", "wss"} and port == 443
     )
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
     port_part = "" if port is None or default_port else f":{port}"
-    return f"{scheme}://{hostname}{port_part}"
+    return f"{scheme}://{host_part}{port_part}"
 
 
 def _allowed_ws_origins_from_env() -> list[str] | None:
@@ -647,34 +992,10 @@ def _allowed_ws_origins_from_env() -> list[str] | None:
     return [origin for origin in origins if origin != "*"] or None
 
 
-def _is_loopback_ws_origin(origin: str) -> bool:
-    parsed = urlparse(origin.strip())
-    if parsed.scheme.lower() not in {"http", "https", "ws", "wss"}:
-        return False
-    if parsed.hostname is None:
-        return False
-    return is_loopback_host(parsed.hostname)
-
-
-def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
-    """Return True when the WebSocket Origin matches the configured policy.
-
-    Native clients commonly omit Origin, so absence is allowed. When Origin is
-    present, default to loopback-only and allow explicit configured origins via
-    HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS. A ``*`` entry matches nothing.
-    """
-    origin = _header_get(headers, "origin")
-    if not origin:
-        return True
-
-    allowed_origins = _allowed_ws_origins_from_env()
-    if allowed_origins is None:
-        return _is_loopback_ws_origin(origin)
-
+def _origin_matches_env_allowlist(origin: str, allowed_origins: list[str]) -> bool:
     normalized_origin = _normalize_origin(origin)
     if normalized_origin is None:
         return False
-
     normalized_allowed = {
         normalized
         for allowed in allowed_origins
@@ -682,6 +1003,54 @@ def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
         if normalized is not None
     }
     return normalized_origin in normalized_allowed
+
+
+def _is_loopback_ws_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin.strip())
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https", "ws", "wss"}:
+        return False
+    if hostname is None:
+        return False
+    return is_loopback_host(hostname)
+
+
+def _is_allowed_websocket_origin(headers: dict[str, str], *, request_scheme: str = "http") -> bool:
+    """Return True when the WebSocket Origin matches the configured policy.
+
+    Native clients commonly omit Origin, so absence is allowed. An explicit
+    origin configured via HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS is a
+    full-origin grant, independent of the destination scheme. Otherwise the
+    origin must be a loopback origin whose effective scheme (``ws``/``wss``
+    mapped to ``http``/``https``) matches the request's effective scheme and
+    whose authority matches the request's own Host origin. A ``*`` entry
+    matches nothing.
+    """
+    origin = _header_get(headers, "origin")
+    if not origin:
+        return True
+
+    allowed_origins = _allowed_ws_origins_from_env()
+    if allowed_origins is not None:
+        return _origin_matches_env_allowlist(origin, allowed_origins)
+
+    effective_scheme = normalize_http_scheme(request_scheme)
+    if not effective_scheme or origin_http_scheme(origin) != effective_scheme:
+        return False
+    if not _is_loopback_ws_origin(origin):
+        return False
+    host_header = _header_get(headers, "host")
+    if not host_header:
+        return False
+    normalized_origin = _normalize_origin(origin)
+    host_origin = _normalize_origin(f"{effective_scheme}://{host_header.strip()}")
+    if normalized_origin is None or host_origin is None:
+        return False
+    _, _, origin_rest = normalized_origin.partition("://")
+    return f"{effective_scheme}://{origin_rest}" == host_origin
 
 
 def _passthrough_usage_from_json(payload: Any, provider: str | None = None) -> dict[str, int]:
@@ -940,6 +1309,7 @@ def _shape_openai_responses_payload(
     model: str,
     request_id: str,
     output_shaper_enabled: bool | None = None,
+    conversation_key: str | None = None,
 ) -> tuple[list[str], bool]:
     """Output shaping for a Responses payload (opt-in, HEADROOM_OUTPUT_SHAPER).
 
@@ -976,7 +1346,9 @@ def _shape_openai_responses_payload(
             return [], False
 
         holdout = output_holdout_fraction()
-        conversation = conversation_key_from_responses_body(payload)
+        # A caller that shapes the same request twice passes one key, so both
+        # passes land in the same arm.
+        conversation = conversation_key or conversation_key_from_responses_body(payload)
         arm = assign_arm(conversation, holdout)
 
         turn_kind = classify_responses_turn(payload.get("input")).value
@@ -1483,22 +1855,75 @@ def _should_buffer_openai_responses_stream_ccr(
 
 
 def _should_inject_openai_chat_ccr_tool(
-    *, ccr_inject_tool: bool, stream: bool, buffered_eligible: bool = False
+    *, ccr_inject_tool: bool, stream: bool, stream_eligible: bool = False
 ) -> bool:
     """Return whether chat-completions can redeem an injected CCR tool.
 
-    A plain chat streaming turn forwards SSE events immediately and does not run
-    the response continuation loop, so injecting ``headroom_retrieve`` there
-    makes OpenAI-compatible clients attempt an unknown tool call. The
-    non-streaming path can intercept and resolve it; Responses streaming has a
-    separate buffered-CCR path and is unaffected by this predicate.
-
-    ``buffered_eligible`` is the third case: if this turn carries a marker it
-    will run the continuation loop before replying, so the tool is redeemable.
-    If it carries none, the model has no hash to call it with and the tool stays
-    resident only to keep the tools array byte-stable.
+    The non-streaming path intercepts a ``headroom_retrieve`` call and resolves
+    it. A streaming turn can only when ``stream_eligible``
+    (:func:`_can_serve_openai_chat_stream_retrieval`): the call is then withheld
+    from the client and answered in a continuation round. Elsewhere the client
+    would see a call to a tool it never declared.
     """
-    return bool(ccr_inject_tool and (buffered_eligible or not stream))
+    return bool(ccr_inject_tool and (stream_eligible or not stream))
+
+
+def _can_serve_openai_chat_stream_retrieval(
+    *,
+    body: dict[str, Any],
+    ccr_response_handler_enabled: bool,
+    ccr_inject_tool: bool,
+    routed_to_backend: bool,
+) -> bool:
+    """Return whether a streaming chat turn can answer ``headroom_retrieve`` itself.
+
+    Requiring a non-empty client ``tools`` array keeps the rule from #3810: a
+    request with no tools is not an agent harness and must not be handed a tools
+    array it never sent. A backend route streams through its own path, with no
+    continuation loop, and ``n > 1`` streams several answers a continuation
+    round cannot extend.
+    """
+    n = body.get("n")
+    return bool(
+        body.get("stream")
+        and ccr_response_handler_enabled
+        and ccr_inject_tool
+        and body.get("tools")
+        and isinstance(body["tools"], list)
+        and not routed_to_backend
+        and not (isinstance(n, int) and n > 1)
+    )
+
+
+def _responses_result_without_unredeemable_markers(
+    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+) -> tuple[Any, ...]:
+    """A Responses compression result with marker-carrying input items restored.
+
+    The tokens saved it reports shrink by the share of the cut that was undone,
+    so savings are booked only for what went out shortened.
+    """
+    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
+    sent = compressed.get("input") if isinstance(compressed, dict) else None
+    if not isinstance(sent, list):
+        return result
+    restored = restore_unredeemable_markers(
+        sent, client_input, endpoint="/v1/responses", request_id=request_id
+    )
+    if restored is sent:
+        return result
+    compressed = {**compressed, "input": restored}
+    new_after = len(json.dumps(compressed).encode("utf-8"))
+    cut = bytes_before - bytes_after
+    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
+    return (
+        compressed,
+        result[1],
+        int(saved * min(kept_share, 1.0)),
+        *result[3:6],
+        new_after,
+        *result[7:],
+    )
 
 
 def _is_openai_chat_stream_ccr_eligible(
@@ -1512,28 +1937,23 @@ def _is_openai_chat_stream_ccr_eligible(
 ) -> bool:
     """Return whether a streaming chat turn may answer retrievals by buffering.
 
-    Unlike :func:`_should_buffer_openai_responses_stream_ccr` this cannot key on
-    ``headroom_retrieve`` already being in ``tools``: on this path that test is
-    what decides injection, so it would never pass.
+    Opt-in (``enabled``); by default such a turn keeps streaming and the
+    retrieval is answered in-stream. On top of
+    :func:`_can_serve_openai_chat_stream_retrieval`, buffering cannot serve:
 
-    Requiring a non-empty client ``tools`` array keeps the rule from #3810: a
-    request with no tools is not an agent harness and must not be handed a tools
-    array it never sent. The rest are turns buffering cannot serve:
-
-    - A backend route streams through its own path, with no continuation loop.
-    - ``n > 1`` and ``logprobs`` ask for output that resynthesis does not carry.
-    - OpenCode Zen rejects requests Headroom has reshaped (``stream:false`` plus
-      ``accept: application/json``) with ``403 FreeTierError`` (#3656).
+    - ``logprobs``, which resynthesis does not carry.
+    - OpenCode Zen, which rejects requests Headroom has reshaped
+      (``stream:false`` plus ``accept: application/json``) with
+      ``403 FreeTierError`` (#3656).
     """
-    n = body.get("n")
     return bool(
-        body.get("stream")
-        and enabled
-        and ccr_response_handler_enabled
-        and ccr_inject_tool
-        and body.get("tools")
-        and not routed_to_backend
-        and not (isinstance(n, int) and n > 1)
+        enabled
+        and _can_serve_openai_chat_stream_retrieval(
+            body=body,
+            ccr_response_handler_enabled=ccr_response_handler_enabled,
+            ccr_inject_tool=ccr_inject_tool,
+            routed_to_backend=routed_to_backend,
+        )
         and not body.get("logprobs")
         and not is_opencode_zen_base(upstream_base_url)
     )
@@ -1546,17 +1966,8 @@ def _chat_body_has_ccr_marker(body: dict[str, Any]) -> bool:
     injection (#2836). An expired hash can still draw a retrieval call once the
     tool is resident, and only the continuation loop can answer that call.
     """
-    from headroom.ccr.tool_injection import CCRToolInjector
-
     messages = body.get("messages")
-    if not isinstance(messages, list):
-        return False
-    probe = CCRToolInjector(provider="openai", inject_tool=False, inject_system_instructions=False)
-    try:
-        return bool(probe.scan_for_markers(messages))
-    except Exception:  # pragma: no cover - defensive
-        logger.debug("CCR: marker probe failed; keeping the buffered path", exc_info=True)
-        return True
+    return isinstance(messages, list) and body_carries_ccr_marker(messages)
 
 
 def _take_stream_options_for_buffered_chat(body: dict[str, Any]) -> bool:
@@ -1863,8 +2274,12 @@ def _shape_openai_responses_for_output(
     model: str,
     conversation_key: str | None = None,
     output_shaper_enabled: bool | None = None,
+    credit_input_steering: bool = False,
 ) -> Any:
-    """Apply OpenAI Responses output shaping and attach holdout labels."""
+    """Apply OpenAI Responses output shaping and attach holdout labels.
+
+    ``credit_input_steering``: see :func:`shape_openai_responses_request`; HTTP only.
+    """
     from headroom.proxy.output_savings import (
         assign_arm,
         conversation_key_from_body,
@@ -1904,6 +2319,7 @@ def _shape_openai_responses_for_output(
         payload,
         settings=settings,
         level_override=level,
+        credit_input_steering=credit_input_steering,
     )
     shaped.labels = [*result.labels, *(shaped.labels or [])]
     return shaped
@@ -2002,6 +2418,8 @@ COMPRESS_MODES = ("ccr", "lossy_inline", "lossless_then_lossy", "lossless")
 # quarantine. Failing the acquire raises TimeoutError, which maps to the
 # session-mode 503 retry path.
 _SESSION_TURN_LOCK_TIMEOUT_SECONDS = 10.0
+# Retry-After on a session-mode 503 (timeout, or the session busy elsewhere).
+_SESSION_RETRY_AFTER_SECONDS = "2"
 
 
 def _extract_codex_handshake_headers(upstream: Any) -> list[tuple[str, str]]:
@@ -2088,6 +2506,332 @@ def _openai_responses_cache_split(
     )
 
 
+_REWRITTEN_UNKEYED = "\0unkeyed"  # deferred bucket of rewritten frames naming no conversation
+
+
+@dataclass
+class _WsFrame:
+    """A ``response.create`` sent upstream, until its response ends, with what
+    its turn's record books: what compression removed from it and, when
+    compression rewrote it, ``(conversation key, running total)`` (the frame's
+    own figure, as an HTTP request carries its own)."""
+
+    saved: int = 0
+    attempted: int = 0
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    tool_tags: dict[str, int] = field(default_factory=dict)
+    conversation: tuple[str | None, int] | None = None
+    # A record's baseline total, when it is not ``conversation``'s: that of its
+    # conversation's newest-sent frame whose response has ended.
+    baseline: int | None = None
+    # The credit its conversation had when it was sent (``ConversationSavings.credit``).
+    floor: int = 0
+    # A record with no conversation of its own books these deferred conversations:
+    # (key, cap, baseline, floor, saved) of each.
+    parts: list[tuple[str, int, int, int, int]] = field(default_factory=list)
+    seq: int = 0
+    response_id: str | None = None
+    failed: bool = False
+    # The stream_id lane it was sent on (None: the default lane).
+    lane: str | None = None
+
+    def absorb(self, other: _WsFrame) -> None:
+        """Take ``other``'s savings (never its running total)."""
+        self.saved += other.saved
+        self.attempted += other.attempted
+        accumulate_savings(self.rows, other.rows)
+        accumulate_tool_schema_tags(self.tool_tags, other.tool_tags)
+        other.saved, other.attempted, other.rows, other.tool_tags = 0, 0, [], {}
+
+
+class _WsTurnMeasures:
+    """Pairs each ``response.create`` a WebSocket session sends upstream with
+    its own response, so a turn's record books that frame's savings and
+    running total, never those of a frame still awaiting its response.
+
+    Upstream runs each ``stream_id`` lane first-in, first-out while different
+    lanes interleave, so ``response.created`` binds the oldest frame without a
+    response *on its event's lane* to the response id; a terminal event ends
+    the frame bound to its id, whatever else is outstanding. Until an upstream
+    has sent ``response.created`` it is taken not to (fallback): terminal
+    events end the oldest frame on their lane, in send order. An event with no
+    ``stream_id`` (a gateway that does not echo it) takes the default lane's
+    oldest frame, else the oldest of the one lane outstanding; among several
+    named lanes it binds nothing. A standalone
+    ``error`` rejects the oldest frame without a response on its lane, which
+    no later event will name, so it is retired; with every frame there bound,
+    it fails the oldest response in progress on that lane that has not failed
+    yet, which stays outstanding so its terminal event can still follow. An
+    ``invalid_stream_id`` error names no lane: it rejects the oldest frame
+    sent with a malformed ``stream_id`` (``_WS_MALFORMED_LANE``).
+
+    A frame that does not complete with usage is deferred: its savings ride
+    with the next completion with usage on the connection.
+
+    A record carries the completed frame's own ``(conversation, running
+    total)``, so a response that ends out of send order never borrows another
+    conversation's, and books only the deferred savings of that conversation
+    (and of frames compression did not rewrite): the funnel caps a keyed
+    record at its running total, so another conversation's would be lost
+    there. They wait, per conversation, for their own completion. A rewritten
+    frame that names no conversation (``previous_response_id``) waits for the
+    next record with no key, or the residual. A completed frame compression
+    did not rewrite takes the pair of the newest deferred conversation, else
+    of the newest rewritten frame that has ended; never of one still awaiting
+    its response, and a keyed record never takes a pair of another key.
+
+    A keyed record's cap is its own running total, or the largest total of the
+    carried same-conversation bucket's frames if higher; its baseline
+    (``_WsFrame.baseline``) is the total of the conversation's newest-sent frame
+    that has ended (or that bucket's, if higher: those removals are credited
+    now), so a response ending after a newer, shorter one books all its
+    removals and leaves that baseline; an older response ending after it
+    restores what the last record that priced the conversation left (the
+    ledger's credit), whatever kind of record that was. While older frames of the conversation
+    are still awaiting their response, they end against the credit they were
+    sent with (``_WsFrame.floor``) while the baseline is the newest frame's, so a
+    socket that closes first leaves nothing held. A record with no key books every
+    deferred conversation as a part (``_WsFrame.parts``), each priced against its
+    own credit; its other savings are new.
+    Overflow past ``_MAX_DEFERRED_CONVERSATIONS`` waits with the rewritten-
+    unkeyed savings, for a record with no key (no cap) or the residual.
+
+    A failed frame stays listed, so its late terminal event still matches,
+    but only the newest ``_MAX_FAILED_FRAMES`` do: a socket that fails
+    responses without ever sending their terminal events keeps bounded state.
+    """
+
+    _MAX_FAILED_FRAMES = 16
+    _MAX_DEFERRED_CONVERSATIONS = 16
+
+    def __init__(self, ledger: ConversationSavings | None = None) -> None:
+        self._ledger = ledger
+        self._frames: list[_WsFrame] = []
+        self._completed: _WsFrame | None = None
+        # Deferred savings by conversation key (``None``: not rewritten); each
+        # frame's ``conversation`` and ``seq`` are those of its newest frame.
+        self._deferred: dict[str | None, _WsFrame] = {}
+        self._named = False
+        self._sent = 0
+        # Per conversation key, the pair of its newest-sent rewritten frame
+        # whose response has ended: what the funnel's baseline must hold.
+        self._latest: dict[str, _WsFrame] = {}
+
+    def _defer(self, frame: _WsFrame) -> None:
+        if not (frame.saved or frame.attempted or frame.rows or frame.tool_tags):
+            return  # nothing to carry: a zero bucket must not hand out a pair
+        key = frame.conversation[0] if frame.conversation else None
+        if frame.conversation is not None and key is None:
+            key = _REWRITTEN_UNKEYED  # not the same as a frame nothing rewrote
+        bucket = self._deferred.setdefault(key, _WsFrame())
+        if frame.conversation is not None:
+            # The bucket's total is the largest any of its frames carried: it
+            # caps what a record books from it. The newest frame's total is the
+            # baseline (``_latest``), not this.
+            top = max(frame.conversation[1], bucket.conversation[1] if bucket.conversation else 0)
+            bucket.conversation = (frame.conversation[0], top)
+            bucket.seq = max(frame.seq, bucket.seq)
+            bucket.floor = max(frame.floor, bucket.floor)
+        bucket.absorb(frame)
+        keyed = [k for k in self._deferred if k not in (None, _REWRITTEN_UNKEYED)]
+        if len(keyed) > self._MAX_DEFERRED_CONVERSATIONS:
+            # Bound the state: the oldest conversation's savings wait with the
+            # rewritten-unkeyed ones, which only a record that can book them
+            # (no key, so no cap) or the residual takes. Unkeyed buckets are
+            # not counted against the bound.
+            self._deferred.setdefault(_REWRITTEN_UNKEYED, _WsFrame()).absorb(
+                self._deferred.pop(keyed[0])
+            )
+
+    def _end(self, frame: _WsFrame) -> None:
+        key = frame.conversation[0] if frame.conversation else None
+        known = self._latest.get(key) if key is not None else None
+        if key is not None and (known is None or frame.seq > known.seq):
+            self._latest.pop(key, None)
+            self._latest[key] = _WsFrame(conversation=frame.conversation, seq=frame.seq)
+            if len(self._latest) > 512:  # bound: the oldest conversation restarts
+                self._latest.pop(next(iter(self._latest)))
+
+    def _bound(self, response_id: str | None) -> _WsFrame | None:
+        return next((f for f in self._frames if response_id and f.response_id == response_id), None)
+
+    @staticmethod
+    def _oldest_on(frames: list[_WsFrame], lane: str | None) -> _WsFrame | None:
+        """The oldest of ``frames`` on ``lane``. A tagged event matches its
+        lane exactly. An untagged one (a gateway that does not echo
+        ``stream_id``) takes the default lane's oldest, else the oldest of the
+        one lane ``frames`` sit on; with several named lanes it binds nothing
+        rather than guess. A malformed lane never gets a response."""
+        if lane is not None:
+            return next((f for f in frames if f.lane == lane), None)
+        live = [f for f in frames if f.lane != _WS_MALFORMED_LANE]
+        lanes = {f.lane for f in live}
+        if None in lanes:
+            return next(f for f in live if f.lane is None)
+        return live[0] if len(lanes) == 1 else None
+
+    def _oldest_unbound(self, lane: str | None) -> _WsFrame | None:
+        return self._oldest_on([f for f in self._frames if f.response_id is None], lane)
+
+    def sent(self, frame: _WsFrame, lane: str | None = None) -> None:
+        """A ``response.create`` went upstream on ``lane`` (``_ws_create_lane``)."""
+        self._sent += 1
+        frame.seq = self._sent
+        frame.lane = lane
+        if frame.conversation is not None:
+            ledger = self._ledger or get_conversation_savings()
+            frame.floor = ledger.credit(frame.conversation[0])
+        self._frames.append(frame)
+
+    def created(self, response_id: str | None, lane: str | None = None) -> None:
+        frame = self._oldest_unbound(lane)
+        if frame is not None and response_id:
+            frame.response_id = response_id
+            self._named = True
+
+    def ended(self, response_id: str | None, *, completed: bool, lane: str | None = None) -> None:
+        """``response.completed`` (``completed``: with usage), ``.failed`` or
+        ``.incomplete``. An id no frame is bound to ends nothing, except in
+        the fallback, where it ends the oldest frame on ``lane``."""
+        frame = self._bound(response_id)
+        if frame is None and not self._named:
+            frame = self._oldest_unbound(lane)
+        if frame is None:
+            return
+        self._frames.remove(frame)
+        if frame.failed:  # an error already ended it; this is its late terminal event
+            return
+        self._end(frame)
+        if not completed:
+            self._defer(frame)
+            return
+        if self._completed is not None:  # a completion no record took
+            self._defer(self._completed)
+        self._completed = frame
+
+    def errored(
+        self, response_id: str | None, lane: str | None = None, code: str | None = None
+    ) -> None:
+        if lane is None and code == "invalid_stream_id":
+            lane = _WS_MALFORMED_LANE  # upstream cannot name the lane it refused
+        frame = self._bound(response_id)
+        if frame is None:
+            live = [f for f in self._frames if not f.failed]
+            if lane is None:
+                # Untagged: a default-lane frame, queued or running, owns it
+                # before any named lane does; else the one lane outstanding.
+                lanes = {f.lane for f in live if f.lane != _WS_MALFORMED_LANE}
+                if None not in lanes:
+                    if len(lanes) != 1:
+                        return
+                    lane = next(iter(lanes))
+            frame = next((f for f in live if f.response_id is None and f.lane == lane), None)
+            if frame is not None:
+                self._frames.remove(frame)
+            else:
+                frame = next((f for f in live if f.lane == lane), None)
+        if frame is not None:
+            frame.failed = True
+            self._end(frame)
+            self._defer(frame)
+            failed = [f for f in self._frames if f.failed]
+            for old in failed[: -self._MAX_FAILED_FRAMES]:
+                self._frames.remove(old)
+
+    def take_completed(self) -> _WsFrame | None:
+        """What the record of the completion just ended books: the completed
+        frame's savings plus the deferred ones of its conversation (and of
+        unrewritten frames), with the frame's own running total.
+        ``None`` when that response did not complete with usage."""
+        frame, self._completed = self._completed, None
+        if frame is not None:
+            own_key = frame.conversation[0] if frame.conversation else None
+            # A keyed record books its conversation's deferred savings and the
+            # unrewritten frames'; a record with no key has no total to cap
+            # them, so it books every conversation's, rewritten-unkeyed ones
+            # included (they wait for such a record or the residual).
+            credited = 0  # the largest total among the deferred frames booked now
+            for key in (own_key, None) if own_key is not None else list(self._deferred):
+                bucket = self._deferred.pop(key, None)
+                if bucket is None:
+                    continue
+                if (
+                    own_key is None
+                    and key not in (None, _REWRITTEN_UNKEYED)
+                    and bucket.conversation
+                ):
+                    # No conversation of its own: price this one against its own credit.
+                    cap = bucket.conversation[1]
+                    # The ledger holds what the last record that priced it left.
+                    left = (self._ledger or get_conversation_savings()).credit(key)
+                    frame.parts.append((key, cap, max(left, cap), bucket.floor, bucket.saved))
+                frame.absorb(bucket)
+                frame.floor = max(frame.floor, bucket.floor) if own_key is not None else 0
+                if own_key is not None and key == own_key and bucket.conversation:
+                    # What the record books is capped at its running total, so
+                    # the cap covers the same-conversation savings it carries.
+                    credited = bucket.conversation[1]
+                    frame.conversation = (
+                        frame.conversation[0],
+                        max(frame.conversation[1], credited),
+                    )
+            if own_key is not None and own_key in self._latest:
+                # The baseline is the total of the newest-sent frame of this
+                # conversation that has ended, which is not the booking cap
+                # when a newer one ended first. It stays at or above what is
+                # already credited: the deferred frames this record books.
+                latest = self._latest[own_key]
+                newest = latest.conversation
+                # The newest-sent frame to end is re-based onto its own total
+                # (a compaction lowers it). A later, older completion restores
+                # what the last record that priced the conversation left,
+                # whatever kind of record it was (keyed, a deferred part, or
+                # none for a failed frame): a retry sent against that credit
+                # must not be re-priced against a lower one.
+                if latest.seq == frame.seq:
+                    held = newest[1] if newest else 0
+                else:
+                    held = (self._ledger or get_conversation_savings()).credit(own_key)
+                frame.baseline = max(held, credited)
+            # Frames of these conversations older than the newest one that has
+            # ended are still in flight: they end against the credit this
+            # record leaves, which a later, shorter record must not lower.
+            # Frames sent after this record's frame, still in flight, went out
+            # against an older credit: they end against the baseline this
+            # record leaves, as if it had ended before they were sent.
+            if own_key:
+                left = frame.conversation[1] if frame.baseline is None else frame.baseline
+                credit = [(own_key, frame.conversation[1], frame.floor, left)]
+            else:
+                credit = []
+            credit += [(k, cap, floor, base) for k, cap, base, floor, _saved in frame.parts]
+            ledger = self._ledger or get_conversation_savings()
+            for key, cap, floor, left in credit:
+                floor = max(floor, ledger.credit(key))  # before this record prices
+                latest = self._latest.get(key)
+                for f in self._frames:
+                    if f.failed or f.conversation is None or f.conversation[0] != key:
+                        continue
+                    if latest is not None and f.seq < latest.seq:
+                        f.floor = max(f.floor, cap, floor)
+                    elif f.seq > frame.seq:
+                        f.floor = max(0, int(left))
+        return frame
+
+    def close(self) -> _WsFrame:
+        """Session end: the savings no record booked, for the session's
+        residual record."""
+        leftover = _WsFrame()
+        for frame in [*self._frames, *filter(None, [self._completed])]:
+            leftover.absorb(frame)
+        self._frames.clear()
+        self._completed = None
+        for bucket in self._deferred.values():
+            leftover.absorb(bucket)
+        self._deferred.clear()
+        return leftover
+
+
 def _deferrable_savings_delta(input_delta: int, saved_delta: int) -> int:
     """Gate a WS Responses turn's compression-savings delta on input accounting.
 
@@ -2169,6 +2913,36 @@ def _openai_outcome_provider(
     )
 
 
+def _responses_live_user_items(items: list[Any], output_types: Any, *, per_turn: bool) -> set[int]:
+    """Indexes of the user messages a Responses request leaves uncompressed.
+
+    The newest user message stays intact. In replay mode
+    (``HEADROOM_PREFIX_MODE=replay``) so does the newest one of every earlier
+    turn: it was the newest when that turn went out, so it went out intact,
+    and compressing it now would change bytes the provider cached. A turn ends
+    at any item the model produced: an assistant message, or an item that is
+    neither a message nor a tool output (a function call, reasoning).
+    """
+    live: set[int] = set()
+    newest = -1
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        role = item.get("role")
+        if item_type == "message" and role == "user":
+            newest = idx
+        elif per_turn and (
+            role == "assistant" or item_type not in (None, "message", *output_types)
+        ):
+            if newest >= 0:
+                live.add(newest)
+            newest = -1
+    if newest >= 0:
+        live.add(newest)
+    return live
+
+
 class OpenAIHandlerMixin:
     """Mixin providing OpenAI API handler methods for HeadroomProxy."""
 
@@ -2210,6 +2984,10 @@ class OpenAIHandlerMixin:
         return _openai_responses_result_with_cache_hit(result)
 
     def _store_openai_responses_cached_unit(self, key: str, result: Any) -> None:
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return  # HEADROOM_STATE=none: the result holds the unit's text
         lock, cache = self._openai_responses_unit_cache()
         with lock:
             cache[key] = result
@@ -2489,8 +3267,13 @@ class OpenAIHandlerMixin:
         timing: dict[str, float] | None = None,
         deadline_started_at: float | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        resolve_token_counter: Any = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], dict[str, int], list[str], int]:
         """Run ContentRouter on OpenAI Responses text units.
+
+        ``resolve_token_counter`` returns the counter the caller counts this
+        request with; pass it so the router's savings share the caller's unit
+        (#5037). It is called only once the router actually needs a counter.
 
         This is the Responses provider scaffold: it extracts text-bearing
         request slots into provider-neutral ``CompressionUnit`` objects, lets
@@ -2538,7 +3321,11 @@ class OpenAIHandlerMixin:
         compress_user_units = profile_kwargs.get("compress_user_messages") is not False
 
         try:
-            tokenizer = self.openai_provider.get_token_counter(model)
+            tokenizer = (
+                resolve_token_counter()
+                if resolve_token_counter is not None
+                else self.openai_provider.get_token_counter(model)
+            )
         except Exception as exc:
             logger.debug(
                 "[%s] OpenAI Responses ContentRouter tokenizer unavailable: %s",
@@ -2639,6 +3426,9 @@ class OpenAIHandlerMixin:
             for call_id, name in function_name_by_call_id.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
         }
+        files = getattr(self, "file_retrieval", None)
+        if files is not None:
+            headroom_retrieve_call_ids |= files.fetched_call_ids(items)
 
         # Resolve the effective exclude set once (None -> built-in defaults),
         # mirroring ContentRouter's policy. exclude_tools already contains both
@@ -2664,11 +3454,11 @@ class OpenAIHandlerMixin:
             for call_id, fn_name in function_name_by_call_id.items()
             if is_tool_excluded(fn_name, DEFAULT_VERBATIM_EXCLUDE_TOOLS)
         }
-        # A file read is protected from the lossless FOLD only — its bytes come
-        # back as the model's `Edit(old_string=…)` anchor, so a rewrite costs a
-        # missed edit. Deliberately NOT folded into verbatim_excluded_call_ids:
-        # that set also gates the Responses cross-turn dedup below, and dedup
-        # leaves the true bytes in context (see DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS).
+        # A file read is protected from the lossless FOLD — its bytes come back
+        # as the model's `Edit(old_string=…)` anchor, so a rewrite costs a
+        # missed edit — and from the cross-turn dedup below. Kept apart from
+        # verbatim_excluded_call_ids because that set also stops the age-based
+        # lossy fall-through (see DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS).
         byte_exact_call_ids: set[str] = {
             call_id
             for call_id, fn_name in function_name_by_call_id.items()
@@ -2744,15 +3534,8 @@ class OpenAIHandlerMixin:
         # (item_index, slot_ref, folded_text, original_text). Spliced after the
         # normal candidate compression — no ML, byte/data-lossless only.
         lossless_excluded: list[tuple[int, tuple[str, int | None], str, str]] = []
-        last_user_item_idx = max(
-            (
-                idx
-                for idx, item in enumerate(items)
-                if isinstance(item, dict)
-                and item.get("type") == "message"
-                and item.get("role") == "user"
-            ),
-            default=-1,
+        live_user_item_idxs = _responses_live_user_items(
+            items, self.OPENAI_RESPONSES_OUTPUT_TYPES, per_turn=prefix_replay_enabled()
         )
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -2765,7 +3548,10 @@ class OpenAIHandlerMixin:
                 if isinstance(call_id, str) and call_id in read_command_by_call_id:
                     # Finalize by CONTENT (same gate as ContentRouter.apply):
                     # protect unless the output is confidently non-code DATA.
-                    if _read_output_should_be_protected(_responses_part_text(item.get("output"))):
+                    if _read_output_should_be_protected(
+                        _responses_part_text(item.get("output")),
+                        command=read_command_by_call_id[call_id],
+                    ):
                         read_protected_call_ids.add(call_id)
                         continue
                 if isinstance(call_id, str) and call_id in excluded_call_ids:
@@ -2806,7 +3592,7 @@ class OpenAIHandlerMixin:
                 for text, slot_ref in slots:
                     candidates.append((idx, slot_ref, text))
             elif item_type == "message":
-                if item.get("role") == "user" and idx == last_user_item_idx:
+                if idx in live_user_item_idxs:
                     continue
                 slots = _slot_texts(item)
                 for text, slot_ref in slots:
@@ -2849,7 +3635,7 @@ class OpenAIHandlerMixin:
             metadata: dict[str, str] = {}
             if role == "assistant":
                 metadata["compress_assistant"] = "true"
-            if role == "user" and item_idx != last_user_item_idx and compress_user_units:
+            if role == "user" and item_idx not in live_user_item_idxs and compress_user_units:
                 metadata["compress_user"] = "true"
             min_bytes = (
                 self.OPENAI_RESPONSES_MESSAGE_ROUTER_MIN_BYTES
@@ -2907,7 +3693,12 @@ class OpenAIHandlerMixin:
                 )
             else:
                 large_unit_indexes.append(unit_idx)
-        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")):
+        # A continuation (previous_response_id / conversation) carries only
+        # items never forwarded before, so replay may batch them.
+        incremental = bool(payload.get("previous_response_id") or payload.get("conversation"))
+        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")) or (
+            prefix_replay_enabled() and not incremental
+        ):
             # Appending outputs can push an old below-floor unit into a batch.
             # Preserve its first-forwarded bytes instead of retroactively
             # compressing it. Large units retain their per-unit result cache.
@@ -2942,7 +3733,10 @@ class OpenAIHandlerMixin:
             routed: RoutedCompressionUnit,
         ) -> tuple[int, str, tuple[object, Any, float]]:
             slot, result, elapsed_ms = _compress_routed_unit(routed)
-            self._store_openai_responses_cached_unit(cache_key, result)
+            # File pointers expire independently of the Responses cache.
+            # Re-render on later turns so a live tool output renews its file.
+            if not getattr(getattr(router, "config", None), "file_retrieval", None):
+                self._store_openai_responses_cached_unit(cache_key, result)
             return unit_idx, cache_key, (slot, result, elapsed_ms)
 
         def _record_routed_result(
@@ -3135,7 +3929,12 @@ class OpenAIHandlerMixin:
                 updated_items,
                 self.OPENAI_RESPONSES_OUTPUT_TYPES,
                 tokenizer.count_text,
-                protected_call_ids=verbatim_excluded_call_ids | read_protected_call_ids,
+                protected_call_ids=(
+                    headroom_retrieve_call_ids
+                    | verbatim_excluded_call_ids
+                    | byte_exact_call_ids
+                    | read_protected_call_ids
+                ),
             )
             if dd_folded:
                 modified = True
@@ -3165,6 +3964,9 @@ class OpenAIHandlerMixin:
         deadline_started_at: float | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        keep_tool_schemas: bool = False,
+        proxy_steering: bool = False,
+        token_counter: Any = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int]:
         """Compress an OpenAI Responses payload through the shared router.
 
@@ -3172,6 +3974,14 @@ class OpenAIHandlerMixin:
         function is envelope-agnostic: it extracts Responses text slots into
         provider-neutral compression units, lets ContentRouter choose the
         compressor, then splices accepted replacements back into the payload.
+
+        ``proxy_steering``: the output shaper wrote the steering block at the
+        tail of ``instructions``; without it, any such block is the client's.
+
+        ``token_counter`` is the counter the caller counted this request
+        with. A caller that subtracts the returned ``tokens_saved`` from its
+        own count must pass it (#5037); without it one counter is looked up
+        for the whole payload.
         """
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
@@ -3187,12 +3997,39 @@ class OpenAIHandlerMixin:
         working = payload
         modified = False
         tokens_saved = 0
+        # What the turn hooks added (system prompt, tool definitions) and the
+        # tool tokens they removed, netted at the single clamp below.
+        _hook_growth = 0
+        _hook_tool_saved = 0
         transforms: list[str] = []
         reason: str | None = None
 
+        # One counter for the whole payload. Every before/after pair below is
+        # subtracted, and the pairs are summed into tokens_saved, so they must
+        # share one ruler; a fresh provider lookup per count does not promise
+        # that (#5037). Resolved lazily so a payload that counts nothing does
+        # not pay for a lookup, and a failed lookup still fails each count.
+        _resolved_counter: list[Any] = [token_counter] if token_counter is not None else []
+
+        def _counter() -> Any:
+            if not _resolved_counter:
+                _resolved_counter.append(self.openai_provider.get_token_counter(model))
+            return _resolved_counter[0]
+
         tool_compaction_started = time.perf_counter()
+        # Callers set keep_tool_schemas for a caller that identifies itself as
+        # Codex (is_identified_codex_client). Codex sends one standard
+        # instructions+tools prefix that OpenAI keeps cached across sessions.
+        # Rewriting any byte of it costs that hit on every session's first
+        # request. Measured on gpt-6.1-sol, Codex 0.167.0, both over HTTP:
+        # 12,288 tokens cached direct, 0 through the proxy with only this
+        # compaction applied, which saves 360 tokens a request. The opt-in
+        # HEADROOM_TOOL_DESC_MAX_CHARS truncation below still applies: an
+        # operator who sets it chose shorter descriptions over that hit.
         compacted_payload, tools_modified, tools_before_bytes, tools_after_bytes = (
-            _compact_openai_responses_tools(working)
+            (working, False, 0, 0)
+            if keep_tool_schemas
+            else _compact_openai_responses_tools(working)
         )
         _add_timing("compression_tool_schema_compaction", tool_compaction_started)
         if tools_modified:
@@ -3202,7 +4039,7 @@ class OpenAIHandlerMixin:
             transforms.append("openai:responses:tool_schema_compaction")
             try:
                 tool_token_started = time.perf_counter()
-                tokenizer = self.openai_provider.get_token_counter(model)
+                tokenizer = _counter()
                 tokens_saved += max(
                     0,
                     tokenizer.count_text(_json_debug_dumps(payload.get("tools")))
@@ -3236,7 +4073,7 @@ class OpenAIHandlerMixin:
                     modified = True
                     transforms.append("openai:responses:tool_desc_compaction")
                     try:
-                        tokenizer = self.openai_provider.get_token_counter(model)
+                        tokenizer = _counter()
                         tokens_saved += max(
                             0,
                             tokenizer.count_text(_json_debug_dumps(payload.get("tools")))
@@ -3261,11 +4098,14 @@ class OpenAIHandlerMixin:
         # older models / small tool sets / clients already using tool search. The
         # deferred defs still ride in the request body (OpenAI needs them to load
         # on demand), so this is a provider-side context saving, not a request-byte
-        # one — hence a transform tag but no tokens_saved claim.
+        # one — hence a transform tag but no tokens_saved claim. Skipped under
+        # keep_tool_schemas: it rewrites the same cached tools prefix.
         from headroom.proxy.helpers import inject_tool_search_deferral_openai
 
-        _deferred_tools = inject_tool_search_deferral_openai(
-            working.get("tools"), model, client=client
+        _deferred_tools = (
+            working.get("tools")
+            if keep_tool_schemas
+            else inject_tool_search_deferral_openai(working.get("tools"), model, client=client)
         )
         if _deferred_tools is not working.get("tools"):
             if working is payload:
@@ -3289,9 +4129,7 @@ class OpenAIHandlerMixin:
                 record_savings(
                     savings_tags if savings_tags is not None else {},
                     "tool_search",
-                    tokens=self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(deferred)
-                    ),
+                    tokens=_counter().count_text(_json_debug_dumps(deferred)),
                     realized=False,
                     estimated=True,
                 )
@@ -3304,6 +4142,7 @@ class OpenAIHandlerMixin:
         # no context construction) when no hook is registered.
         from headroom.proxy.turn_hooks import (
             TurnContext,
+            accounting_call,
             registered_turn_hooks,
             run_request_hooks,
         )
@@ -3324,30 +4163,63 @@ class OpenAIHandlerMixin:
             _mt_before = 0
             if _msg_key:
                 try:
-                    _mt_before = self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(_msgs_before)
-                    )
+                    _mt_before = _counter().count_text(_json_debug_dumps(_msgs_before))
                 except Exception:
                     _mt_before = 0
+
+            def _count_responses_tools(value: Any) -> int:
+                if not value:
+                    return 0
+                return _counter().count_text(_json_debug_dumps(value))
+
+            # Loading is unreadable on OpenAI: a tool a hook un-defers is charged
+            # as growth (hook_tool_counts), as the hook ledger does.
+            _tools_snapshot = accounting_call(
+                tools_before_hook, working.get("tools"), None, _count_responses_tools, savings_tags
+            )
+            # The Responses system prompt: `instructions`, or a leading system or
+            # developer input item. On a continuation that item is a turn-level
+            # note, and `instructions` holding only the output shaper's block is
+            # not the client's prompt. The hook gets a copy, so an in-place edit
+            # is not also a message delta, and is booked once, as a system delta.
+            # The baseline is a copy too: it must not share the item's content
+            # list, or a hook editing that item through ctx.messages would move
+            # the baseline with it and the unchanged ctx.system would undo the edit.
+            _system_item = (
+                None if working.get("previous_response_id") else _leading_system_item(_msgs_before)
+            )
+            # Steering the shaper appended is not the client's either: the hook
+            # sees and is measured against the client's part, and the block is
+            # kept on write (_write_responses_system).
+            _instructions = working.get("instructions")
+            if proxy_steering:
+                _instructions = _split_steering(_instructions)[0]
+            _system_in_item = _system_item is not None and not _instructions
+            if _system_in_item:
+                _system_before = copy.deepcopy(_system_item.get("content"))
+            else:
+                _system_before = _instructions
             _req_ctx = TurnContext(
                 provider="openai",
                 model=str(model),
                 messages=_msgs_before,
+                system=copy.deepcopy(_system_before),
                 tools=working.get("tools"),
                 config=getattr(self, "config", None),
                 tags=savings_tags if savings_tags is not None else {},
-                count_messages=lambda value: self.openai_provider.get_token_counter(
-                    model
-                ).count_text(_json_debug_dumps(value)),
-                count_tools=lambda value: (
-                    self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(value)
-                    )
-                    if value
-                    else 0
-                ),
+                count_messages=lambda value: _counter().count_text(_json_debug_dumps(value)),
+                count_tools=_count_responses_tools,
                 conversation=conversation,
             )
+
+            # A system item is sent as ctx.system once that differs from the
+            # baseline, overwriting any edit made to the item through the messages:
+            # that edit is not sent, so it is not booked as a message delta either.
+            def _measured_messages(ctx: TurnContext) -> Any:
+                if not _system_in_item or _system_item is None:
+                    return ctx.messages
+                return _with_system_baseline(ctx.messages, _system_item, _system_before, ctx.system)
+
             # Streaming turns get fold-only hooks, same rule as the
             # chat-completions path. A hook that defers work to `on_response`
             # cannot run here: the response side is wired on the buffered branch
@@ -3360,7 +4232,18 @@ class OpenAIHandlerMixin:
             # the client's request rather than the effective one — conservative
             # in the safe direction: at worst a buffered-by-CCR turn misses a
             # saving, never a stranded tool call.
-            run_request_hooks(_req_ctx, stream_safe_only=bool(payload.get("stream")))
+            run_request_hooks(
+                _req_ctx,
+                stream_safe_only=bool(payload.get("stream")),
+                measured_messages=_measured_messages,
+                # A rewrite of a system item the hooks removed is not sent
+                # (_write_responses_system), so the ledger must not book it.
+                system_forwarded=(
+                    (lambda ctx: _system_item_index(ctx.messages, _system_item) is not None)
+                    if _system_in_item and _system_item is not None
+                    else None
+                ),
+            )
             if _req_ctx.tools is not working.get("tools"):
                 working["tools"] = _req_ctx.tools
             # A hook may also fold the messages (replace or in-place). Write back a
@@ -3370,17 +4253,55 @@ class OpenAIHandlerMixin:
                 working[_msg_key] = _req_ctx.messages
             if _msg_key and _mt_before:
                 try:
-                    _mt_after = self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(working.get(_msg_key) or [])
+                    _mt_after = _counter().count_text(
+                        _json_debug_dumps(_measured_messages(_req_ctx) or [])
                     )
-                    if _mt_after < _mt_before:
-                        tokens_saved += _mt_before - _mt_after
+                    # Signed: message text a hook added offsets its other savings.
+                    tokens_saved += _mt_before - _mt_after
                 except Exception as e:
                     logger.debug(
                         "[%s] turn-hook message fold token count failed; savings not counted: %s",
                         request_id,
                         describe_exception(e),
                     )
+            if _req_ctx.system != _system_before:
+                _written = _write_responses_system(
+                    working,
+                    _msg_key,
+                    _system_item if _system_in_item else None,
+                    _req_ctx.system,
+                    proxy_steering=proxy_steering,
+                )
+                _sys_before = count_system_tokens(_req_ctx.count_messages, _system_before)
+                _sys_after = count_system_tokens(_req_ctx.count_messages, _req_ctx.system)
+                if _written and _sys_before is not None and _sys_after is not None:
+                    if _sys_before > _sys_after and savings_tags is not None:
+                        savings_tags[TURN_HOOK_SYSTEM_SAVED_TAG] = (
+                            int(savings_tags.get(TURN_HOOK_SYSTEM_SAVED_TAG, 0) or 0)
+                            + _sys_before
+                            - _sys_after
+                        )
+                    elif _sys_after > _sys_before:
+                        _hook_growth += _sys_after - _sys_before
+            _tool_counts = (
+                accounting_call(
+                    hook_tool_counts,
+                    _tools_snapshot,
+                    working.get("tools"),
+                    None,
+                    _count_responses_tools,
+                )
+                if _tools_snapshot is not None
+                else None
+            )
+            _tools_was, _tools_now = _tool_counts or (0, 0)
+            _hook_growth += max(0, _tools_now - _tools_was)
+            _hook_tool_saved = max(0, _tools_was - _tools_now)
+            if _hook_tool_saved and savings_tags is not None:
+                savings_tags["turn_hook_tools_saved_tokens"] = (
+                    int(savings_tags.get("turn_hook_tools_saved_tokens", 0) or 0) + _hook_tool_saved
+                )
+                transforms.append(f"turn_hook:tools:{_hook_tool_saved}tok")
             modified = True
             transforms.append("openai:responses:turn_hook")
 
@@ -3400,6 +4321,7 @@ class OpenAIHandlerMixin:
             timing=timing_sink,
             deadline_started_at=deadline_started_at,
             tool_names_by_call_id=tool_names_by_call_id,
+            resolve_token_counter=_counter,
         )
         _add_timing("compression_live_units_total", live_units_started)
         if router_modified:
@@ -3422,7 +4344,7 @@ class OpenAIHandlerMixin:
         if tools_modified:
             try:
                 attempted_token_started = time.perf_counter()
-                tokenizer = self.openai_provider.get_token_counter(model)
+                tokenizer = _counter()
                 attempted_input_tokens += tokenizer.count_text(
                     _json_debug_dumps(payload.get("tools"))
                 )
@@ -3436,6 +4358,12 @@ class OpenAIHandlerMixin:
                     request_id,
                     describe_exception(e),
                 )
+
+        # Signed through every stage above, clamped once: a deficit comes off
+        # the hooks' tool and system-prompt tags, then the tool-search credit.
+        tokens_saved = net_hook_tool_saving(
+            tokens_saved - _hook_growth, savings_tags, _hook_tool_saved
+        )
 
         dedupe_started = time.perf_counter()
         deduped: list[str] = []
@@ -3469,11 +4397,26 @@ class OpenAIHandlerMixin:
         savings_tags: dict[str, Any] | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        keep_tool_schemas: bool = False,
+        output_arm_key: str | None = None,
+        token_counter: Any = None,
+        adds_retrieval_tool: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         """``conversation`` is the caller's ``turn_conversation_key``,
         derived before compression rewrites the body; turn hooks see it as
-        ``TurnContext.conversation``."""
+        ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
+        for output shaping, when the caller shapes this request again later.
+        ``token_counter``: see ``_compress_openai_responses_payload``.
+
+        ``adds_retrieval_tool`` tells, from the compressed body, whether the
+        caller will add ``headroom_retrieve`` to it afterwards and answer the
+        calls. Unless it will, or the client's own tools carry a retrieval
+        tool, and ``tool_choice`` lets the model call it, items that gained a
+        CCR marker go out as the client sent them
+        (``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
+        client_input = payload.get("input")
+        client_input = list(client_input) if isinstance(client_input, list) else None
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
         # additional_tools; normalize to the classic top-level array before
@@ -3506,11 +4449,13 @@ class OpenAIHandlerMixin:
             # first frame, WS subsequent frames). Runs inside the executor
             # closure so the extra payload serialization stays off the event
             # loop.
+            _instructions_before = payload.get("instructions")
             shape_labels, shape_mutated = _shape_openai_responses_payload(
                 payload,
                 model=model,
                 request_id=request_id,
                 output_shaper_enabled=(shaper_enabled_for(getattr(self, "config", None))),
+                conversation_key=output_arm_key,
             )
             compression_kwargs: dict[str, Any] = {
                 "model": model,
@@ -3525,6 +4470,12 @@ class OpenAIHandlerMixin:
                 compression_kwargs["conversation"] = conversation
             if tool_names_by_call_id:
                 compression_kwargs["tool_names_by_call_id"] = tool_names_by_call_id
+            if keep_tool_schemas:
+                compression_kwargs["keep_tool_schemas"] = True
+            if payload.get("instructions") != _instructions_before:
+                compression_kwargs["proxy_steering"] = True
+            if token_counter is not None:
+                compression_kwargs["token_counter"] = token_counter
             while True:
                 try:
                     result = self._compress_openai_responses_payload(
@@ -3542,6 +4493,9 @@ class OpenAIHandlerMixin:
                                 "timing",
                                 "deadline_started_at",
                                 "conversation",
+                                "keep_tool_schemas",
+                                "proxy_steering",
+                                "token_counter",
                             )
                             if f"unexpected keyword argument '{name}'" in str(exc)
                             and name in compression_kwargs
@@ -3597,6 +4551,27 @@ class OpenAIHandlerMixin:
                     exc_info=True,
                 )
 
+        # Judged on the body that goes upstream: hooks may change its tools, and
+        # the caller may still add the retrieval tool.
+        if client_input is not None and result and isinstance(result[0], dict):
+            sent = result[0]
+            sent_tools = sent.get("tools")
+            offered = [
+                *(sent_tools if isinstance(sent_tools, list) else ()),
+                # Only Codex's tool-carrier items: a resent earlier call also
+                # has a name, but declares nothing.
+                *(
+                    item
+                    for item in sent.get("input") or []
+                    if isinstance(item, dict) and item.get("type") == "additional_tools"
+                ),
+            ]
+            if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
+                offered.append({"type": "function", "name": CCR_TOOL_NAME})
+            if not retrieval_tool_offered(offered, sent.get("tool_choice")):
+                result = _responses_result_without_unredeemable_markers(
+                    result, client_input, request_id=request_id
+                )
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -3678,6 +4653,10 @@ class OpenAIHandlerMixin:
             )
         model = body.get("model", "unknown")
         messages = body.get("messages", [])
+        from headroom.telemetry.session import record_images
+
+        # Before the soft-limit passthrough below, which skips the image stage.
+        record_images(messages, request_id)
         custom_upstream_base_url = await _resolve_openai_upstream_base_async(request.headers)
         upstream_base_url = self._openai_upstream_from(request, custom_upstream_base_url)
         # Ghost text and next edits: CAPI does not serve these models. A
@@ -3716,6 +4695,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(tags, dialect="openai_chat", inbound=original_body_bytes, model=model)
         client = classify_client(headers)
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
         # headers AFTER `_extract_tags` reads them. Inbound bypass gating
@@ -3821,6 +4801,7 @@ class OpenAIHandlerMixin:
                 upstream_base_url,
                 endpoint_name="chat/completions",
                 provider=openai_chat_outcome_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=passthrough_model,
                 _start_time=start_time,
@@ -3884,6 +4865,7 @@ class OpenAIHandlerMixin:
         # as CompressionDecision + MemoryDecision; locks bypass-respect
         # in tests so a future site can't drift.
         from headroom.proxy.image_compression_decision import ImageCompressionDecision
+        from headroom.telemetry.session import record_image_compression
 
         _image_decision = ImageCompressionDecision.decide(
             headers=request.headers, config=self.config, messages=messages
@@ -3906,6 +4888,7 @@ class OpenAIHandlerMixin:
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
                     if image_result is not None:
+                        record_image_compression(image_result["technique"], request_id)
                         logger.info(
                             f"[{request_id}] Image: {image_result['technique']} "
                             f"({image_result['savings_percent']:.0f}% saved, "
@@ -3977,6 +4960,7 @@ class OpenAIHandlerMixin:
                 project_root_override=(
                     getattr(self.memory_handler.config, "project_root_override", "") or None
                 ),
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
 
         await self._observe_openai_chat_traffic(
@@ -4000,6 +4984,17 @@ class OpenAIHandlerMixin:
             mode_name=get_memory_injection_mode(),
         )
         memory_decision.apply_to_tags(tags)
+        # Memory-affected requests must not share response-cache entries
+        # across scopes: the injected context (or memory-tool answer) is
+        # derived from the caller's memory scope, not the raw request.
+        memory_scope, tracker_partition = resolve_memory_scope(
+            decision=memory_decision,
+            memory_handler=self.memory_handler,
+            user_id=memory_user_id,
+            request_context=memory_request_ctx,
+            mode=getattr(self.config, "mode", None),
+        )
+        memory_context_injectable = tracker_partition is not None
 
         # Snapshot cache-key fields ONCE here (pre-upstream), reused verbatim
         # at the cache.set site below — re-reading body at set risks a mutated
@@ -4035,6 +5030,11 @@ class OpenAIHandlerMixin:
             "verbosity": body.get("verbosity"),
             "modalities": body.get("modalities"),
         }
+        # Voice and output format shape an audio reply as much as modalities
+        # does; without them a voice/format change replays other audio (#4276).
+        # Only keyed when sent, so requests without audio keep their old keys.
+        if body.get("audio") is not None:
+            cache_key_fields["audio"] = body["audio"]
         # Snapshot the lookup messages too. `messages` is the primary cache
         # key component, but the pre_compress hook below reassigns it, so
         # caching the response under the live `messages` would store it under a
@@ -4053,7 +5053,9 @@ class OpenAIHandlerMixin:
         # Only resolved when the cache can be used, so streaming and
         # cache-disabled requests never pay for identity resolution.
         cache_partition = (
-            compute_request_cache_partition(request) if self.cache and not stream else None
+            compute_request_cache_partition(request, memory_scope=memory_scope)
+            if self.cache and not stream and not memory_context_injectable
+            else None
         )
         # Check cache
         if self.cache and not stream and cache_partition is not None:
@@ -4140,7 +5142,8 @@ class OpenAIHandlerMixin:
         # a soft multiplier that several strategies clamp or ignore, so it cannot
         # express "leave this one alone".
         _hook_protect = None
-        if self.config.hooks:
+        # Replay mode skips a hook that sets ``prefix_stable = False``.
+        if self.config.hooks and not skipped_in_replay(self.config.hooks):
             from headroom.hooks import CompressContext, collect_protected
 
             _hook_ctx = CompressContext(model=model, provider="openai")
@@ -4191,8 +5194,12 @@ class OpenAIHandlerMixin:
         openai_session_id = self.session_tracker_store.compute_session_id(
             request, model, original_client_messages
         )
+        await bind_http_file_session(self, request)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
-            openai_session_id, "openai", messages=original_client_messages
+            openai_session_id,
+            "openai",
+            messages=original_client_messages,
+            partition=tracker_partition,
         )
 
         # PR-A6 (P5-50, preps P0-6): session-sticky `OpenAI-Beta` merge.
@@ -4305,7 +5312,7 @@ class OpenAIHandlerMixin:
             )
         if _decision.should_compress:
             try:
-                context_limit = self.openai_provider.get_context_limit(model)
+                context_limit = resolve_context_limit(self.openai_provider, model, request.headers)
 
                 # F2.1 c5/5: per-request CompressionPolicy. Hoisted out of
                 # the is_token_mode branch so the else (non-token) branch
@@ -4315,7 +5322,48 @@ class OpenAIHandlerMixin:
 
                 compression_policy = resolve_policy(getattr(request.state, "auth_mode", None))
 
-                if is_token_mode(self.config.mode):
+                if prefix_replay_enabled():
+                    # Recompute the frozen prefix from the request instead of
+                    # replaying a stored copy (headroom.cache.prefix_replay).
+                    _replay_kwargs = {
+                        "token_counter": tokenizer,
+                        "model_limit": context_limit,
+                        "prefix_replay_guaranteed": True,
+                        "compression_policy": compression_policy,
+                        "cross_turn_dedup_recoverable": _dedup_pointers_recoverable,
+                        **proxy_pipeline_kwargs(self.config),
+                    }
+                    _replay_tenant = memo_tenant(tenant_key, headers)
+
+                    def _replay_turn():  # noqa: ANN202 - (TransformResult, int)
+                        res = replay_apply(
+                            lambda msgs, frozen: self.openai_pipeline.apply(
+                                messages=msgs,
+                                model=model,
+                                context=extract_user_query(msgs),
+                                frozen_message_count=frozen,
+                                biases=_hook_biases,
+                                protect=_hook_protect,
+                                **_replay_kwargs,
+                            ),
+                            messages,
+                            tenant=_replay_tenant,
+                            pipeline="openai",
+                            model=model,
+                            kwargs=_replay_kwargs,
+                            # Hook input is per message; the memo key cannot see it.
+                            use_memo=not (_hook_biases or _hook_protect),
+                        )
+                        # Counted here, off the event loop.
+                        return res, tokenizer.count_messages(res.messages)
+
+                    result, optimized_tokens = await self._run_compression_in_executor(
+                        _replay_turn, timeout=COMPRESSION_TIMEOUT_SECONDS
+                    )
+                    optimized_messages = result.messages
+                    transforms_applied = result.transforms_applied
+                    pipeline_timing = result.timing
+                elif is_token_mode(self.config.mode):
                     comp_cache = self._get_compression_cache(openai_session_id)
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
 
@@ -4368,6 +5416,9 @@ class OpenAIHandlerMixin:
                         lambda: self.openai_pipeline.apply(
                             messages=working_messages,
                             model=model,
+                            # original_tokens was counted with `tokenizer`; the
+                            # pipeline's counts are compared with it (#5037).
+                            token_counter=tokenizer,
                             model_limit=context_limit,
                             context=extract_user_query(working_messages),
                             frozen_message_count=(
@@ -4418,6 +5469,7 @@ class OpenAIHandlerMixin:
                         lambda: self.openai_pipeline.apply(
                             messages=messages,
                             model=model,
+                            token_counter=tokenizer,
                             model_limit=context_limit,
                             context=extract_user_query(messages),
                             frozen_message_count=apply_frozen_count,
@@ -4491,8 +5543,14 @@ class OpenAIHandlerMixin:
         # cached, and reverting to raw originals re-forwards the uncompressed
         # prefix — trading a 90% read discount for a full cache re-write. The
         # nominal "inflation" there is an artifact of comparing the cached
-        # (compressed) forwarding against the raw original count.
-        if optimized_tokens > original_tokens and not _final.replayed:
+        # (compressed) forwarding against the raw original count. Nor in replay
+        # mode: earlier tails are recomputed compressed every turn, so raw
+        # originals would differ from what the provider cached.
+        if (
+            optimized_tokens > original_tokens
+            and not _final.replayed
+            and not prefix_replay_enabled()
+        ):
             logger.warning(
                 f"[{request_id}] Optimization inflated tokens "
                 f"({original_tokens} -> {optimized_tokens}), reverting to original messages"
@@ -4580,51 +5638,68 @@ class OpenAIHandlerMixin:
         from headroom.proxy.route_advice import resolver_for
 
         _ccr_handler = getattr(self, "ccr_response_handler", None)
+        # Both uses are streaming turns, answered in continuation rounds: with
+        # no rounds allowed the handler cannot answer the tool.
+        _chat_ccr_handler_enabled = bool(
+            _ccr_handler
+            and getattr(_ccr_handler.config, "enabled", True)
+            and getattr(_ccr_handler.config, "max_retrieval_rounds", 0) > 0
+        )
+        # Ask the resolver, not the advice: advice it ignores (a Copilot
+        # upstream) leaves this request on the direct path.
+        _chat_routed_to_backend = (
+            resolver_for(self).for_request(
+                request, native_providers=("openai",), upstream_url=upstream_base_url
+            )
+            is not None
+        )
+        chat_stream_retrieval_eligible = _can_serve_openai_chat_stream_retrieval(
+            body=body,
+            ccr_response_handler_enabled=_chat_ccr_handler_enabled,
+            ccr_inject_tool=self.config.ccr_inject_tool,
+            routed_to_backend=_chat_routed_to_backend,
+        )
         chat_stream_ccr_eligible = _is_openai_chat_stream_ccr_eligible(
             body=body,
             enabled=self.config.ccr_buffered_chat_streaming,
-            ccr_response_handler_enabled=bool(
-                _ccr_handler and getattr(_ccr_handler.config, "enabled", True)
-            ),
+            ccr_response_handler_enabled=_chat_ccr_handler_enabled,
             ccr_inject_tool=self.config.ccr_inject_tool,
-            # Ask the resolver, not the advice: advice it ignores (a Copilot
-            # upstream) leaves this request on the direct path.
-            routed_to_backend=resolver_for(self).for_request(
-                request, native_providers=("openai",), upstream_url=upstream_base_url
-            )
-            is not None,
+            routed_to_backend=_chat_routed_to_backend,
             upstream_base_url=upstream_base_url,
         )
         can_inject_ccr_tool = _should_inject_openai_chat_ccr_tool(
             ccr_inject_tool=self.config.ccr_inject_tool,
             stream=stream,
-            buffered_eligible=chat_stream_ccr_eligible,
+            stream_eligible=chat_stream_retrieval_eligible,
         )
+        ccr_tool_injected = False
         if (
             self.config.ccr_inject_tool or self.config.ccr_inject_system_instructions
         ) and not _bypass:
-            if self.config.ccr_inject_tool and stream and not chat_stream_ccr_eligible:
-                logger.info(
-                    f"[{request_id}] CCR: skipping retrieval-tool injection for "
-                    "OpenAI chat streaming; this path cannot intercept tool calls"
-                )
             injector = CCRToolInjector(
                 provider="openai",
                 inject_tool=False,  # routed through sticky helper below
                 inject_system_instructions=(
                     self.config.ccr_inject_system_instructions
-                    and (not stream or chat_stream_ccr_eligible)
+                    and (not stream or chat_stream_retrieval_eligible)
                 ),
             )
             injector.scan_for_markers(optimized_messages)
             # Shape-only scanning also matches markers from other context
             # tools; drop hashes this proxy never actually stored before
-            # they can drive tool injection (issue #2836).
-            injector.verify_ownership()
+            # they can drive tool injection (issue #2836). Off the event loop:
+            # a store miss indexes the whole request's history.
+            await asyncio.to_thread(
+                injector.verify_ownership, history=HistoryIndex(original_client_messages)
+            )
+            # The instructions list this request's retrieval hashes, so a new
+            # hash rewrites the system message; replay sends no frozen copy
+            # back over it, so keep them out and leave the tool markers.
             if (
                 self.config.ccr_inject_system_instructions
-                and (not stream or chat_stream_ccr_eligible)
+                and (not stream or chat_stream_retrieval_eligible)
                 and injector.has_compressed_content
+                and not prefix_replay_enabled()
             ):
                 optimized_messages = injector.inject_into_system_message(
                     optimized_messages, tools=tools
@@ -4665,7 +5740,9 @@ class OpenAIHandlerMixin:
                         f"hashes_seen={len(injector.detected_hashes)})"
                     )
 
-        if is_cache_mode(self.config.mode):
+        # Replay mode already sent every earlier tail as it was first sent;
+        # restoring the client's originals here would undo that.
+        if is_cache_mode(self.config.mode) and not prefix_replay_enabled():
             optimized_messages, restored_count = self._restore_frozen_prefix(
                 original_client_messages,
                 optimized_messages,
@@ -4699,6 +5776,13 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
+        if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+            optimized_messages = restore_unredeemable_markers(
+                optimized_messages,
+                original_client_messages,
+                endpoint="/v1/chat/completions",
+                request_id=request_id,
+            )
 
         from headroom.proxy.helpers import enforce_cache_breakpoint_budget
 
@@ -4725,6 +5809,7 @@ class OpenAIHandlerMixin:
         # prepend. The cache hot zone (system messages) is sacrosanct —
         # invariant I2. See REALIGNMENT/03-phase-A-lockdown.md PR-A3.
         memory_context_injected = False
+        memory_injected_text: InjectedMemory | str | None = None
         memory_tools_injected = False
         # Memory tools this proxy injected and runs itself; every other call,
         # memory-named or not, goes back to the client.
@@ -4795,12 +5880,16 @@ class OpenAIHandlerMixin:
                                 query=None,
                             )
                         else:
+                            previous_messages = optimized_messages
                             new_messages, bytes_appended = append_text_to_latest_user_chat_message(
-                                optimized_messages, memory_context
+                                previous_messages, memory_context
                             )
                             if bytes_appended > 0:
                                 optimized_messages = new_messages
                                 memory_context_injected = True
+                                memory_injected_text = capture_injected_memory(
+                                    previous_messages, new_messages, memory_context
+                                )
                                 log_memory_injection(
                                     request_id=request_id,
                                     session_id=None,
@@ -4943,11 +6032,10 @@ class OpenAIHandlerMixin:
         # `<think>…</think>` (GLM/DeepSeek); no-ops when neither is present (OpenAI's
         # own encrypted models). Deterministic → forwarded prefix stays cache-stable;
         # keep_last_turns protects the active reasoning. Never breaks the request.
-        if os.environ.get("HEADROOM_THINKING_COMPACT", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        ):
+        # Not in replay mode: its cold-turn drop floor is session state.
+        if not prefix_replay_enabled() and os.environ.get(
+            "HEADROOM_THINKING_COMPACT", ""
+        ).strip().lower() in ("1", "true", "yes"):
             try:
                 from headroom.cache.ttl_observations import resolve_learned_ttl
                 from headroom.transforms.cold_prefix import is_cold_prefix
@@ -5064,6 +6152,7 @@ class OpenAIHandlerMixin:
         # saving.
         from headroom.proxy.turn_hooks import (
             TurnContext,
+            accounting_call,
             registered_turn_hooks,
             run_request_hooks,
         )
@@ -5075,12 +6164,14 @@ class OpenAIHandlerMixin:
         )
         if registered_turn_hooks():
             _th_tools_before = body.get("tools")
-            _th_tok_before = (
-                tokenizer.count_text(
-                    json.dumps(without_deferral_flags(_th_tools_before), default=str)
-                )
-                if _th_tools_before
-                else 0
+
+            def _th_count_tools(value: Any) -> int:
+                return tokenizer.count_text(json.dumps(value, default=str)) if value else 0
+
+            # Loading is unreadable here: a tool a hook un-defers is charged
+            # (hook_tool_counts), as the hook ledger does.
+            _th_tools_snapshot = accounting_call(
+                tools_before_hook, _th_tools_before, None, _th_count_tools, tags
             )
             _th_ctx = TurnContext(
                 provider="openai",
@@ -5090,9 +6181,7 @@ class OpenAIHandlerMixin:
                 config=self.config,
                 tags=tags,
                 count_messages=tokenizer.count_messages,
-                count_tools=lambda value: (
-                    tokenizer.count_text(json.dumps(value, default=str)) if value else 0
-                ),
+                count_tools=_th_count_tools,
                 conversation=_th_conversation,
             )
             # Snapshot messages BEFORE the hook (same tokenizer) so we can tell whether
@@ -5103,6 +6192,14 @@ class OpenAIHandlerMixin:
             except Exception:
                 _th_msg_before = None
             run_request_hooks(_th_ctx, stream_safe_only=stream)
+            _th_tool_counts = (
+                accounting_call(
+                    hook_tool_counts, _th_tools_snapshot, _th_ctx.tools, None, _th_count_tools
+                )
+                if _th_tools_snapshot is not None
+                else None
+            )
+            _th_tok_before, _th_tok_after = _th_tool_counts or (0, 0)
             # A hook may either replace ctx.messages/ctx.tools or mutate them in
             # place (the contract allows both). Use object identity only to decide
             # whether body needs reassignment; measure the saving from the FINAL
@@ -5122,14 +6219,7 @@ class OpenAIHandlerMixin:
                 if 0 < tool_tokens_after_compaction < tool_tokens_before_compaction:
                     optimized_tokens += tool_tokens_after_compaction
                 # A tool the hook added is sent too: it reduces the saving.
-                _th_tools_after_count = (
-                    tokenizer.count_text(
-                        json.dumps(without_deferral_flags(_th_ctx.tools), default=str)
-                    )
-                    if _th_ctx.tools
-                    else 0
-                )
-                optimized_tokens += max(0, _th_tools_after_count - _th_tok_before)
+                optimized_tokens += max(0, _th_tok_after - _th_tok_before)
                 _th_raw_saved: int | None = original_tokens - optimized_tokens
                 tokens_saved = max(0, _th_raw_saved)
                 # Attribute to the hook ONLY when the hook itself reduced tokens.
@@ -5137,11 +6227,6 @@ class OpenAIHandlerMixin:
                     transforms_applied.append("turn_hook")
             except Exception:
                 logger.debug("turn-hook token re-count skipped", exc_info=True)
-            _th_tok_after = (
-                tokenizer.count_text(json.dumps(without_deferral_flags(_th_ctx.tools), default=str))
-                if _th_ctx.tools
-                else 0
-            )
             _th_saved = max(0, _th_tok_before - _th_tok_after)
             if _th_saved > 0:
                 tags["turn_hook_tools_saved_tokens"] = (
@@ -5152,6 +6237,18 @@ class OpenAIHandlerMixin:
             # tool definitions it removed.
             if _th_raw_saved is not None:
                 tokens_saved = net_hook_tool_saving(_th_raw_saved, tags, _th_saved)
+
+        # The client re-sends the raw transcript every turn, so this diff is
+        # the conversation's running total: the funnel prices only its growth as
+        # fresh input.
+        _savings_key = getattr(openai_prefix_tracker, "savings_key", None)
+        chat_conversation_key = (
+            f"openai-chat:{_savings_key}" if isinstance(_savings_key, str) else None
+        )
+        # None on a turn that was not compressed, so it does not reset the total.
+        chat_conversation_saved = (
+            max(0, original_tokens - optimized_tokens) if _decision.should_compress else None
+        )
 
         # Compatibility shim: GPT-5 / o-series chat models REJECT the legacy
         # `max_tokens` ("Unsupported parameter … Use 'max_completion_tokens'
@@ -5272,8 +6369,11 @@ class OpenAIHandlerMixin:
                         waste_signals=waste_signals_dict,
                         prefix_tracker=openai_prefix_tracker,
                         optimized_messages=optimized_messages,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         backend=request_backend,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 else:
                     # Non-streaming: use send_openai_message() → JSON
@@ -5381,6 +6481,7 @@ class OpenAIHandlerMixin:
                                 tools,
                                 api_call_fn,
                                 provider="openai",
+                                history=original_client_messages,
                             )
                             # Turn hooks (opt-in extensions) may inspect the turn
                             # or re-drive the model before we hand back the
@@ -5487,23 +6588,35 @@ class OpenAIHandlerMixin:
                     # (hit / ttl_expiry / prefix_change) and record it BEFORE
                     # update_from_response overwrites the prior-turn state. Feeds the
                     # offline TTL learner (HEADROOM_CACHE_TTL_LEARN); best-effort.
+                    stripped_snapshot = strip_injected_memory_for_snapshot(
+                        optimized_messages, memory_injected_text
+                    )
+                    snapshot_ambiguous = stripped_snapshot is None
+                    tracker_messages = (
+                        optimized_messages if snapshot_ambiguous else stripped_snapshot
+                    )
+                    message_token_counts = message_token_counts_for_stripped_snapshot(
+                        openai_prefix_tracker, optimized_messages, memory_injected_text
+                    )
                     try:
                         from headroom.cache.ttl_observations import (
                             observations_enabled,
                             record_cache_observation,
                         )
 
-                        # Only run the extra attribution when learning is enabled —
-                        # otherwise this path adds nothing over the base proxy.
-                        if observations_enabled() and hasattr(
+                        # Only run the extra attribution when something reads
+                        # it: the TTL learner, or this turn's telemetry.
+                        if (observations_enabled() or capturing_turn()) and hasattr(
                             openai_prefix_tracker, "classify_cache_miss"
                         ):
                             record_cache_observation(
                                 provider="openai",
                                 model=model,
-                                attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=optimized_messages,
+                                attribution=note_cache_attribution(
+                                    openai_prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cache_read_tokens,
+                                        current_forwarded_messages=tracker_messages,
+                                    )
                                 ),
                             )
                     except Exception as e:
@@ -5513,12 +6626,17 @@ class OpenAIHandlerMixin:
                             describe_exception(e),
                         )
 
-                    openai_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        messages=optimized_messages,
-                        original_messages=original_client_messages,
-                    )
+                    if not snapshot_ambiguous:
+                        openai_prefix_tracker.update_from_response(
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            messages=tracker_messages,
+                            message_token_counts=message_token_counts,
+                            original_messages=original_client_messages,
+                            max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                memory_injected_text
+                            ),
+                        )
 
                     await self._record_request_outcome(
                         RequestOutcome(
@@ -5551,12 +6669,14 @@ class OpenAIHandlerMixin:
                             if getattr(self.config, "log_full_messages", False)
                             else None,
                             client=client,
+                            conversation_key=chat_conversation_key,
+                            conversation_tokens_saved=chat_conversation_saved,
                         )
                     )
 
                     if tokens_saved > 0:
                         logger.info(
-                            f"[{request_id}] {model}: {original_tokens:,} → {optimized_tokens:,} "
+                            f"[{request_id}] {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                             f"(saved {tokens_saved:,} tokens) via {request_backend.name}"
                         )
 
@@ -5641,8 +6761,16 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=openai_prefix_tracker,
+                    injected_memory_text=memory_injected_text,
                     original_messages=original_client_messages,
                     outcome_provider=openai_chat_outcome_provider,
+                    conversation_key=chat_conversation_key,
+                    conversation_tokens_saved=chat_conversation_saved,
+                    # The proxy's own headroom_retrieve is withheld from the
+                    # client and answered in a continuation round, on every
+                    # turn it is declared: a model may call it for a marker
+                    # an earlier turn carried.
+                    serve_ccr_retrieval=ccr_tool_injected,
                 )
 
             async def _direct_chat_turn() -> Response:
@@ -5651,6 +6779,12 @@ class OpenAIHandlerMixin:
                 # a non-streaming one instead of through a second copy.
                 nonlocal headers, buffered_chat_continuation_status
                 headers = await apply_copilot_api_auth(headers, url=url)
+                headers = apply_openai_api_key_fallback(
+                    headers,
+                    upstream_url=upstream_base_url,
+                    config=self.config,
+                    request_id=request_id,
+                )
                 response = await self._retry_request("POST", url, headers, body)
 
                 # Turn hooks: a registered extension may re-drive this turn
@@ -5778,8 +6912,8 @@ class OpenAIHandlerMixin:
                     logger.warning(
                         f"[{request_id}] UPSTREAM_ERROR "
                         f"status={response.status_code} "
-                        f"error_type={err_type} "
-                        f"error_msg={err_msg!r} "
+                        f"error_type={upstream_text_for_log(str(err_type))} "
+                        f"error_msg={upstream_text_for_log(repr(err_msg))} "
                         f"model={safe_id(model)} "
                         f"compressed={'yes' if transforms_applied else 'no'} "
                         f"transforms={transforms_applied} "
@@ -5940,6 +7074,7 @@ class OpenAIHandlerMixin:
                                 tools,
                                 _ccr_api_call_fn,
                                 provider="openai",
+                                history=original_client_messages,
                             )
                             # `handle_response` swallows a continuation failure
                             # and hands back the response it already had, so a
@@ -6024,21 +7159,31 @@ class OpenAIHandlerMixin:
                 )
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
+                stripped_snapshot = strip_injected_memory_for_snapshot(
+                    optimized_messages, memory_injected_text
+                )
+                snapshot_ambiguous = stripped_snapshot is None
+                tracker_messages = optimized_messages if snapshot_ambiguous else stripped_snapshot
+                message_token_counts = message_token_counts_for_stripped_snapshot(
+                    openai_prefix_tracker, optimized_messages, memory_injected_text
+                )
                 try:
                     from headroom.cache.ttl_observations import (
                         observations_enabled,
                         record_cache_observation,
                     )
 
-                    if observations_enabled() and hasattr(
+                    if (observations_enabled() or capturing_turn()) and hasattr(
                         openai_prefix_tracker, "classify_cache_miss"
                     ):
                         record_cache_observation(
                             provider="openai",
                             model=model,
-                            attribution=openai_prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=optimized_messages,
+                            attribution=note_cache_attribution(
+                                openai_prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cache_read_tokens,
+                                    current_forwarded_messages=tracker_messages,
+                                )
                             ),
                         )
                 except Exception as e:
@@ -6048,12 +7193,17 @@ class OpenAIHandlerMixin:
                         describe_exception(e),
                     )
 
-                openai_prefix_tracker.update_from_response(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    messages=optimized_messages,
-                    original_messages=original_client_messages,
-                )
+                if not snapshot_ambiguous:
+                    openai_prefix_tracker.update_from_response(
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
+                        messages=tracker_messages,
+                        message_token_counts=message_token_counts,
+                        original_messages=original_client_messages,
+                        max_frozen_messages=max_frozen_messages_for_injected_memory(
+                            memory_injected_text
+                        ),
+                    )
 
                 # OpenAI has no write penalty — uncached = total - cached
                 uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
@@ -6065,6 +7215,7 @@ class OpenAIHandlerMixin:
                 # Memory: handle memory tool calls in OpenAI Chat Completions response.
                 # After executing tools, send a continuation request so the model
                 # can produce a final user-facing response (not just tool_calls).
+                _memory_continued = False
                 if (
                     self.memory_handler
                     and memory_user_id
@@ -6099,6 +7250,7 @@ class OpenAIHandlerMixin:
                             if cont_response.status_code == 200:
                                 resp_json = cont_response.json()
                                 response = cont_response
+                                _memory_continued = True
 
                             logger.info(
                                 f"[{request_id}] Memory: Handled {len(tool_results)} "
@@ -6106,6 +7258,22 @@ class OpenAIHandlerMixin:
                             )
                     except Exception as e:
                         logger.warning(f"[{request_id}] Memory tool handling failed: {e}")
+
+                # The body the client gets: CCR-resolved when retrieval ran,
+                # else the upstream bytes. The cache stores the same bytes, so
+                # a replay answers like the first caller was answered, and a
+                # reply still asking for headroom_retrieve is never stored.
+                _reply_body = (
+                    json.dumps(_ccr_final_json).encode()
+                    if _ccr_final_json is not None
+                    else response.content
+                )
+                _ccr_unresolved = bool(
+                    self.ccr_response_handler is not None
+                    and isinstance(resp_json, dict)
+                    and resp_json
+                    and self.ccr_response_handler.has_ccr_tool_calls(resp_json, "openai")
+                )
 
                 # Cache response under the SAME key it was looked up by:
                 # cache_lookup_messages is the raw pre-mutation snapshot, not
@@ -6120,11 +7288,15 @@ class OpenAIHandlerMixin:
                     and not stream
                     and cache_partition is not None
                     and response.status_code == 200
+                    and not _ccr_unresolved
+                    # A memory continuation replaced `response` after CCR resolved the
+                    # reply: the client got the CCR body, so no stored body matches it.
+                    and not (_memory_continued and _ccr_final_json is not None)
                 ):
                     await self.cache.set(
                         cache_lookup_messages,
                         model,
-                        response.content,
+                        _reply_body,
                         dict(response.headers),
                         tokens_saved,
                         partition=cache_partition,
@@ -6184,12 +7356,14 @@ class OpenAIHandlerMixin:
                         if getattr(self.config, "log_full_messages", False)
                         else None,
                         client=client,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 )
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens)"
                     )
 
@@ -6227,11 +7401,7 @@ class OpenAIHandlerMixin:
                     )
 
                 return Response(
-                    content=(
-                        json.dumps(_ccr_final_json).encode()
-                        if _ccr_final_json is not None
-                        else response.content
-                    ),
+                    content=_reply_body,
                     status_code=response.status_code,
                     headers=response_headers,
                 )
@@ -6276,6 +7446,13 @@ class OpenAIHandlerMixin:
                 provider=openai_chat_outcome_provider,
                 model=model,
             )
+            if is_watchdog_timeout(e):
+                return JSONResponse(
+                    status_code=504,
+                    content=public_errors.openai_error_body(
+                        public_errors.UPSTREAM_TIMEOUT, request_id=str(request_id)
+                    ),
+                )
             # Return sanitized error message to client (don't expose internal details)
             return JSONResponse(
                 status_code=502,
@@ -6389,6 +7566,17 @@ class OpenAIHandlerMixin:
             body=body,
             metadata={"path": request.url.path, "stream": body.get("stream", False)},
         )
+        # One holdout arm per request. Output shaping runs in the compression
+        # pass and again before the send; deriving the key twice (from
+        # different body views) could put one request in both arms, and the
+        # ledger reads the first. Derived from the body as the client sent it,
+        # before the create hooks below, which is the body headroom-kiro
+        # decides its steering on; a hook that drops ``instructions`` or
+        # steers the user turn then cannot move the arm. Bypassed requests
+        # are never shaped, so they derive no key.
+        from headroom.proxy.output_arm_key import output_arm_key, remember_response_arm_key
+
+        _output_arm_key = None if _bypass else output_arm_key(body, request.headers)
         # Before every stage that reads the body, so a hook's replacement is
         # what compression, deferral, token counting, pricing and the
         # stream/buffered dispatch all see.
@@ -6414,6 +7602,9 @@ class OpenAIHandlerMixin:
             body_mutation_tracker.mark_mutated("responses_web_search_history")
         input_data = body.get("input", "")
         instructions = body.get("instructions")
+        from headroom.telemetry.session import record_images
+
+        record_images(input_data, request_id)
 
         messages: list[dict[str, Any]] = []
         if instructions:
@@ -6441,6 +7632,20 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
+        begin_turn(
+            tags,
+            dialect="openai_responses",
+            inbound=original_body_bytes,
+            model=model,
+            # The outcome carries a conversation key only for a turn whose
+            # savings are booked against one. Called by the read job on the
+            # client's bytes; the tenant is read now, from this request.
+            conversation=functools.partial(
+                responses_conversation,
+                session_id=_responses_session_header(request.headers),
+                tenant=get_current_tenant_key(),
+            ),
+        )
         client = classify_client(headers)
 
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
@@ -6559,6 +7764,7 @@ class OpenAIHandlerMixin:
                 openai_upstream_base_url,
                 endpoint_name="responses",
                 provider=passthrough_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=model if isinstance(model, str) else "unknown",
                 _start_time=start_time,
@@ -6587,6 +7793,7 @@ class OpenAIHandlerMixin:
                 headers=dict(request.headers),
                 body=body,
                 project_root_override=codex_project_root_override,
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
             tags["codex_project_context"] = codex_project.reason
             if codex_project.project_key and classify_project(request.headers) is None:
@@ -6629,6 +7836,7 @@ class OpenAIHandlerMixin:
             body.get("tools")
         ) or _client_can_receive_memory_tools(memory_client)
         if _ensure_chatgpt_responses_store_false(body, is_chatgpt_auth=is_chatgpt_auth):
+            body_mutation_tracker.mark_mutated("chatgpt_store_false")
             logger.info(f"[{request_id}] Responses: forced store=false for ChatGPT auth")
         # Streamed Responses turns do not execute memory tool calls; keep tools off.
         responses_memory_tools_allowed = (
@@ -6644,6 +7852,7 @@ class OpenAIHandlerMixin:
         _responses_session_id = self.session_tracker_store.compute_session_id(
             request, model, messages
         )
+        await bind_http_file_session(self, request)
         from headroom.proxy.helpers import (
             get_session_beta_tracker as _get_session_beta_tracker_resp,
         )
@@ -6694,6 +7903,7 @@ class OpenAIHandlerMixin:
                 system_prompt=_extract_sys_prompt(body),
                 base_user_id=memory_user_id,
                 project_root_override=resolved_project_root_override,
+                key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
             )
 
         # The shared learner cannot isolate project state. Scoped Codex turns
@@ -6991,6 +8201,44 @@ class OpenAIHandlerMixin:
             body, session_id=_responses_session_header(request.headers)
         )
 
+        _ccr_response_handler = getattr(self, "ccr_response_handler", None)
+        _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
+        _ccr_response_handler_enabled = bool(
+            _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
+        )
+
+        def _adds_retrieval_tool(candidate: dict[str, Any]) -> bool:
+            """Whether ``candidate`` gets ``headroom_retrieve`` added below.
+
+            It stays resident for the session so the tools array is
+            byte-stable. A streaming call to it is withheld from the client
+            and answered in a continuation round, which resends the whole
+            input: a turn that names a stored response (previous_response_id /
+            conversation) cannot be continued that way. Codex's code-mode-only
+            models (gpt-6.x) send no tools array, only an `additional_tools`
+            input item of `namespace` groups: they get the tool as a top-level
+            function beside it. A body with no tools at all is not handed one,
+            and a handler allowed no retrieval rounds cannot answer the tool.
+            """
+            items = candidate.get("input")
+            return bool(
+                getattr(self.config, "ccr_inject_tool", True)
+                and _ccr_response_handler_enabled
+                and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
+                and codex_project_features_allowed
+                and isinstance(items, list)
+                and isinstance(candidate.get("tools") or [], list)
+                and (
+                    candidate.get("tools")
+                    or any(
+                        isinstance(item, dict) and item.get("type") == "additional_tools"
+                        for item in items
+                    )
+                )
+                and not candidate.get("previous_response_id")
+                and not candidate.get("conversation")
+            )
+
         # The standalone Rust proxy has native /v1/responses item handling,
         # but the default CLI runtime is this Python proxy. Compress the
         # Python runtime path here by extracting mutable Responses text into
@@ -7020,6 +8268,15 @@ class OpenAIHandlerMixin:
                     client=client,
                     savings_tags=tags,
                     conversation=_turn_conversation,
+                    keep_tool_schemas=is_identified_codex_client(
+                        request.headers,
+                        stamped=bool(request.scope.get("headroom_codex_client_stamped")),
+                    ),
+                    output_arm_key=_output_arm_key,
+                    # tokens_saved is subtracted from original_tokens, which
+                    # was counted with `tokenizer` (#5037).
+                    token_counter=tokenizer,
+                    adds_retrieval_tool=_adds_retrieval_tool,
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _transforms:
@@ -7112,17 +8369,15 @@ class OpenAIHandlerMixin:
                     ) from _e
 
         if not _bypass:
-            _http_conversation_key = request.headers.get("x-headroom-session-id")
             _shape_result = _shape_openai_responses_for_output(
                 body,
                 input_tokens=message_input_tokens,
                 model=str(model or ""),
-                conversation_key=(
-                    f"header:x-headroom-session-id:{_http_conversation_key}"
-                    if _http_conversation_key
-                    else None
-                ),
+                conversation_key=_output_arm_key,
                 output_shaper_enabled=(shaper_enabled_for(getattr(self, "config", None))),
+                # One request, one outcome: safe to credit a turn an extension
+                # steered (Kiro puts the block in the user turn).
+                credit_input_steering=True,
             )
             _append_unique_transforms(transforms_applied, _shape_result.labels)
             if _shape_result.changed:
@@ -7155,38 +8410,90 @@ class OpenAIHandlerMixin:
         # Waste-signal detection for the Responses path (#820). The transform
         # pipeline never runs here (compression goes through CompressionUnits),
         # so parse a telemetry-only message conversion directly, behind the
-        # same >100 saved-token gate as TransformPipeline.apply.
+        # same >100 saved-token gate as TransformPipeline.apply and the same
+        # 100k-token limit, plus a body-byte cap: this text is untrusted and
+        # the parse must stay bounded however large the request is.
+        #
+        # Off the event loop: parse_messages tokenizes, scans and hashes the
+        # whole re-sent conversation (~40 ms/MB), and Codex re-sends multi-MB
+        # inputs every turn. Inline, that stalled every other in-flight
+        # request on the process for the duration of a statistic.
         waste_signals_dict: dict[str, int] | None = None
         if tokens_saved > 100:
             try:
-                from headroom.parser import parse_messages
+                from headroom.parser import MAX_WASTE_SIGNAL_BODY_BYTES, parse_messages
+                from headroom.transforms.pipeline import MAX_WASTE_SIGNAL_DETECTION_TOKENS
 
-                _, _, _waste = parse_messages(
-                    _responses_input_to_waste_messages(instructions, input_data),
-                    tokenizer,
+                if len(original_body_bytes) <= MAX_WASTE_SIGNAL_BODY_BYTES:
+
+                    def _responses_waste_signals() -> dict[str, int] | None:
+                        waste_messages = _responses_input_to_waste_messages(
+                            instructions, input_data
+                        )
+                        if (
+                            tokenizer.count_messages(waste_messages)
+                            > MAX_WASTE_SIGNAL_DETECTION_TOKENS
+                        ):
+                            return None
+                        _, _, _waste = parse_messages(waste_messages, tokenizer)
+                        return _waste.to_dict() if _waste.total() > 0 else None
+
+                    waste_signals_dict = await asyncio.to_thread(_responses_waste_signals)
+            except Exception as exc:
+                logger.debug(
+                    "[%s] /v1/responses waste-signal detection skipped: %s",
+                    request_id,
+                    describe_exception(exc),
                 )
-                if _waste.total() > 0:
-                    waste_signals_dict = _waste.to_dict()
-            except Exception:
-                pass
 
-        # CCR: a stream:true request whose tool list carries headroom_retrieve
-        # can't be intercepted mid-SSE-stream without full event-level
-        # splicing (#1877 proposals B/C, out of scope here). Instead, force
-        # a buffered stream:false upstream call so retrieval can be resolved
-        # server-side, then reconstruct a minimal SSE stream for the client.
-        # Mirrors AnthropicHandler's buffered_stream_ccr decision.
-        _ccr_response_handler = getattr(self, "ccr_response_handler", None)
-        _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
-        _ccr_response_handler_enabled = bool(
-            _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
-        )
+        client_response_tools = body.get("tools")
+        responses_retrieval_eligible = not _bypass and _adds_retrieval_tool(body)
+        responses_ccr_tool_injected = False
+        if responses_retrieval_eligible:
+            from headroom.proxy.helpers import (
+                apply_session_sticky_ccr_tool,
+                history_references_ccr_tool,
+            )
+
+            _resp_tools, responses_ccr_tool_injected = apply_session_sticky_ccr_tool(
+                provider="openai_responses",
+                session_id=_responses_session_id,
+                request_id=request_id,
+                existing_tools=client_response_tools,
+                has_compressed_content_this_turn=body_carries_ccr_marker(body.get("input")),
+                history_has_ccr_reference=history_references_ccr_tool(body.get("input")),
+                allow_eager=bool(getattr(self.config, "optimize", False)),
+            )
+            if responses_ccr_tool_injected:
+                body["tools"] = _resp_tools
+                body_mutation_tracker.mark_mutated("responses_ccr_tool")
+        serve_responses_retrieval_in_stream = stream and responses_ccr_tool_injected
+        if (
+            body.get("store") is False
+            and not _bypass
+            and (responses_ccr_tool_injected or has_ccr_retrieve_tool(client_response_tools))
+        ):
+            # A continuation replays this round's reasoning, which an unstored
+            # response can carry only encrypted.
+            include = body.get("include")
+            if include is None:
+                body["include"] = ["reasoning.encrypted_content"]
+                body_mutation_tracker.mark_mutated("responses_ccr_encrypted_reasoning")
+            elif isinstance(include, list) and "reasoning.encrypted_content" not in include:
+                body["include"] = [*include, "reasoning.encrypted_content"]
+                body_mutation_tracker.mark_mutated("responses_ccr_encrypted_reasoning")
+
+        # A client that declares headroom_retrieve itself (not one this proxy
+        # injected) gets the older treatment: a buffered stream:false upstream
+        # call so retrieval can be resolved server-side, then a minimal SSE
+        # stream reconstructed for the client. Mirrors AnthropicHandler's
+        # buffered_stream_ccr decision.
         buffered_stream_ccr = _should_buffer_openai_responses_stream_ccr(
             stream=stream,
             ccr_response_handler_enabled=(
                 _ccr_response_handler_enabled and codex_project_features_allowed
             ),
-            tools=body.get("tools"),
+            tools=client_response_tools,
             is_chatgpt_auth=is_chatgpt_auth,
             upstream_base_url=upstream_base_url,
         )
@@ -7261,12 +8568,20 @@ class OpenAIHandlerMixin:
                     conversation_key=responses_conversation_key,
                     conversation_tokens_saved=tokens_saved,
                     savings_measure=savings_measure,
+                    output_arm_key=_output_arm_key,
+                    serve_ccr_retrieval=serve_responses_retrieval_in_stream,
                 )
             else:
 
                 async def _buffered_ccr_operation():
                     nonlocal headers
                     headers = await apply_copilot_api_auth(headers, url=url)
+                    headers = apply_openai_api_key_fallback(
+                        headers,
+                        upstream_url=url,
+                        config=self.config,
+                        request_id=request_id,
+                    )
                     response = await self._retry_request(
                         "POST",
                         url,
@@ -7514,6 +8829,14 @@ class OpenAIHandlerMixin:
                             items: list[dict[str, Any]],
                             tls: list[dict[str, Any]] | None,
                         ) -> dict[str, Any]:
+                            if body.get("store") is False:
+                                # This turn's unstored reasoning replays only
+                                # encrypted; the client's own input is kept.
+                                sent = len(_responses_input_to_items(body.get("input")))
+                                items = [
+                                    *items[:sent],
+                                    *_responses_stateless_output_items(items[sent:]),
+                                ]
                             continuation_body = {**body, "input": items}
                             if tls is not None:
                                 continuation_body["tools"] = tls
@@ -7562,6 +8885,10 @@ class OpenAIHandlerMixin:
                                 body.get("tools"),
                                 api_call_fn,
                                 provider="openai_responses",
+                                answer_client_calls=not (
+                                    body.get("previous_response_id") or body.get("conversation")
+                                ),
+                                history=json.loads(original_body_bytes),
                             )
                             resp_json = final_resp_json
                             # Remove encoding headers since content is now
@@ -7702,6 +9029,9 @@ class OpenAIHandlerMixin:
                     # it correctly.
                     from headroom.proxy.helpers import compute_turn_id
 
+                    # A next turn naming this response keeps this arm.
+                    if isinstance(resp_json, dict):
+                        remember_response_arm_key(resp_json.get("id"), _output_arm_key)
                     await self._record_request_outcome(
                         RequestOutcome(
                             request_id=request_id,
@@ -7738,7 +9068,7 @@ class OpenAIHandlerMixin:
                     )
 
                     logger.info(
-                        f"[{request_id}] /v1/responses {model}: {total_input_tokens:,} tokens"
+                        f"[{request_id}] /v1/responses {safe_id(model)}: {total_input_tokens:,} tokens"
                     )
 
                     # Capture Codex rate-limit window data from response headers
@@ -7771,18 +9101,15 @@ class OpenAIHandlerMixin:
                                 "handling; failing closed"
                             )
 
-                            async def _residual_ccr_error_sse():
-                                error_event = {
-                                    "type": "error",
-                                    "error": {
-                                        "message": "Unable to safely complete streamed CCR retrieval.",
-                                    },
-                                }
-                                yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
-
-                            return StreamingResponse(
-                                _residual_ccr_error_sse(),
-                                media_type="text/event-stream",
+                            # Same split as the Chat twin: a plain JSON error
+                            # works on both sides of the commit. The wrapper
+                            # turns it into the typed stream event if SSE is
+                            # already on the wire.
+                            return Response(
+                                content=OPENAI_RESPONSES_ERROR_FORMAT.json_body(
+                                    "Unable to safely complete streamed CCR retrieval."
+                                ),
+                                media_type="application/json",
                                 headers=sse_headers,
                                 status_code=502,
                             )
@@ -7844,7 +9171,7 @@ class OpenAIHandlerMixin:
                 # differs. See headroom/proxy/buffered_ccr_response.py (#3079).
                 _buffered_call = buffered_ccr_asgi_call(
                     operation=operation,
-                    fmt=OPENAI_ERROR_FORMAT,
+                    fmt=OPENAI_RESPONSES_ERROR_FORMAT,
                     grace_seconds=getattr(
                         self.config,
                         "buffered_ccr_grace_seconds",
@@ -7863,6 +9190,13 @@ class OpenAIHandlerMixin:
         except Exception as e:
             await self.metrics.record_failed(provider="openai")
             log_request_failure(request_id, "OpenAI responses request", e, model=model)
+            if is_watchdog_timeout(e):
+                return JSONResponse(
+                    status_code=504,
+                    content=public_errors.openai_error_body(
+                        public_errors.UPSTREAM_TIMEOUT, request_id=str(request_id)
+                    ),
+                )
             return JSONResponse(
                 status_code=502,
                 content={
@@ -7873,6 +9207,25 @@ class OpenAIHandlerMixin:
                     }
                 },
             )
+
+    def _notify_ws_upstream_observers(
+        self, url: str, headers: dict[str, str], payload: str
+    ) -> None:
+        """Tell each registered observer about a frame just sent upstream on a
+        Responses WebSocket: its URL, the upstream headers (credentials
+        included) and the frame as sent, after compression. This is the only
+        place an extension can see what a WebSocket turn sent upstream; HTTP
+        turns are visible on ``http_client``. Observers are plain callables in
+        ``self.ws_upstream_observers`` and must return at once."""
+        for observer in getattr(self, "ws_upstream_observers", ()):
+            try:
+                observer(url, headers, payload)
+            except Exception:  # noqa: BLE001 - an extension must not break the user's turn
+                logger.warning(
+                    "WS upstream observer %s failed",
+                    getattr(observer, "__qualname__", type(observer).__name__),
+                    exc_info=True,
+                )
 
     async def handle_openai_responses_ws(self, websocket: WebSocket) -> None:
         """WebSocket proxy for /v1/responses (Codex gpt-5.4+).
@@ -7911,6 +9264,8 @@ class OpenAIHandlerMixin:
         ws_sessions: WebSocketSessionRegistry | None = getattr(self, "ws_sessions", None)
         session_handle: WSSessionHandle | None = None
         termination_cause: TerminationCause = "unknown"
+        client_close_code: int | None = None
+        upstream_close_code: int | None = None
 
         # Forward client headers to upstream, adding required OpenAI-Beta header
         ws_headers = dict(websocket.headers)
@@ -7919,7 +9274,9 @@ class OpenAIHandlerMixin:
         _ws_path = getattr(_ws_url_obj, "path", "") if _ws_url_obj is not None else ""
         if not _ws_path:
             _ws_path = "/v1/responses"
-        if not _is_allowed_websocket_origin(ws_headers):
+        if not _is_allowed_websocket_origin(
+            ws_headers, request_scheme=effective_request_scheme(websocket)
+        ):
             logger.warning(
                 "event=websocket_origin_not_allowed request_id=%s session_id=%s path=%s origin=%r",
                 request_id,
@@ -7955,6 +9312,7 @@ class OpenAIHandlerMixin:
         # Identify the WS harness before downstream auth/header rewrites.
         # Captured in closure so per-turn RequestOutcome can stamp it.
         client = classify_client(ws_headers)
+        codex_identified = is_identified_codex_client(ws_headers, stamped=codex_client_was_stamped)
         # WS sessions bypass the HTTP middleware, so bind the project here;
         # per-turn outcome emission inside this task inherits the context. An
         # explicit X-Headroom-Project header wins; otherwise fall back to the
@@ -7995,12 +9353,16 @@ class OpenAIHandlerMixin:
         # handshake. Returns `{}` when no tags are present.
         _extract_ws_tags = getattr(self, "_extract_tags", None)
         ws_tags = _extract_ws_tags(ws_headers) if callable(_extract_ws_tags) else {}
-        # Savings attribution rows (turn hooks, tool-search deferral) from frames
-        # that were rewritten and sent, waiting for the next turn's outcome. Each
-        # frame compresses into its own dict: a timed-out compression thread
-        # keeps running and must not book rows for a frame sent uncompressed.
-        # Coalesced per source by ``accumulate_savings``, so it stays small.
+        # Savings attribution rows (turn hooks, tool-search deferral) of the frame
+        # being rewritten, until ``_ws_frame`` moves them onto its ``_WsFrame``
+        # to book with that frame's response. Each frame compresses into its
+        # own dict: a timed-out compression thread keeps running and must not
+        # book rows for a frame sent uncompressed. Coalesced per source by
+        # ``accumulate_savings``, so it stays small.
         ws_turn_savings: list[dict[str, Any]] = []
+        # The same frame's tool-schema savings tags (TOOL_SCHEMA_SAVINGS_TAGS),
+        # summed. Additive to ``tokens_saved``; they travel the same way.
+        ws_turn_tool_tags: dict[str, int] = {}
 
         # Extract subprotocol from client — this is an application-level negotiation
         # that MUST be forwarded end-to-end (unlike sec-websocket-key which is per-connection).
@@ -8481,18 +9843,24 @@ class OpenAIHandlerMixin:
                 nonlocal ws_tool_context_exhausted
                 if ws_tool_context_exhausted or not isinstance(item, dict):
                     return
-                if item.get("type") not in {"function_call", "custom_tool_call"}:
-                    return
-                call_id = item.get("call_id")
-                name = item.get("name")
-                if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
-                    return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
-                name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
-                if not is_tool_excluded(name, ("headroom_retrieve",)):
-                    ws_tool_names_by_call_id.pop(call_id, None)
-                    return
+                files = getattr(self, "file_retrieval", None)
+                if files is not None and files.fetched_call_ids([item]):
+                    # A fetched original: exempt the same way. Includes
+                    # local_shell_call, which carries no tool name.
+                    call_id, name = item.get("call_id"), "headroom_retrieve"
+                else:
+                    if item.get("type") not in {"function_call", "custom_tool_call"}:
+                        return
+                    call_id = item.get("call_id")
+                    name = item.get("name")
+                    if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
+                        return
+                    name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
+                    if not is_tool_excluded(name, ("headroom_retrieve",)):
+                        ws_tool_names_by_call_id.pop(call_id, None)
+                        return
                 if (
                     call_id not in ws_tool_names_by_call_id
                     and len(ws_tool_names_by_call_id) >= _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT
@@ -8519,10 +9887,41 @@ class OpenAIHandlerMixin:
             # figure is the whole transcript's removals as of that turn. The
             # conversation's running total is therefore the LAST frame's
             # figure, not the sum -- that is what the funnel differences to
-            # count a removed token once (see ``conversation_savings``).
+            # count a removed token once (see ``conversation_savings``). A
+            # turn's record carries the last frame whose response has ended
+            # (``_WsTurnMeasures``); the session-end residual, the last frame's.
 
             ws_conversation_key: str | None = None
             ws_conversation_tokens_saved: int | None = None
+            # A reconnect re-sends the transcript on a new socket: the session
+            # header names the conversation across sockets, as on HTTP.
+            ws_savings_identity = _responses_session_header(ws_headers) or f"ws:{session_id}"
+            # The running-total pair of the frame being rewritten, when
+            # compression rewrote it; ``_ws_frame`` moves it onto that frame.
+            ws_frame_conversation: tuple[str | None, int] | None = None
+            # Each response.create sent upstream with its savings, paired with
+            # its own response: a turn's record books the frame that completed.
+            ws_measures = _WsTurnMeasures()
+
+            def _ws_frame() -> _WsFrame:
+                """The client frame about to go upstream: what compression found
+                in it since the previous client frame."""
+                nonlocal ws_framed_tokens_saved_total, ws_framed_attempted_input_tokens_total
+                nonlocal ws_frame_conversation
+                frame = _WsFrame(
+                    saved=tokens_saved - ws_framed_tokens_saved_total,
+                    attempted=attempted_input_tokens_total - ws_framed_attempted_input_tokens_total,
+                    rows=list(ws_turn_savings),
+                    tool_tags=dict(ws_turn_tool_tags),
+                    conversation=ws_frame_conversation,
+                )
+                ws_framed_tokens_saved_total = tokens_saved
+                ws_framed_attempted_input_tokens_total = attempted_input_tokens_total
+                ws_frame_conversation = None
+                ws_turn_savings.clear()
+                ws_turn_tool_tags.clear()
+                return frame
+
             try:
                 body = json.loads(first_msg_raw)
             except json.JSONDecodeError:
@@ -8566,8 +9965,9 @@ class OpenAIHandlerMixin:
             ws_recorded_cache_read_tokens_total = 0
             ws_recorded_cache_write_tokens_total = 0
             ws_recorded_uncached_input_tokens_total = 0
-            ws_recorded_tokens_saved_total = 0
-            ws_recorded_attempted_input_tokens_total = 0
+            # Compression savings already attached to a sent frame (_ws_frame).
+            ws_framed_tokens_saved_total = 0
+            ws_framed_attempted_input_tokens_total = 0
             ws_response_create_frames = 1
             # Per-connection traffic-learner dedup: tool-call ids already
             # observed on this WS, so a replayed transcript (each turn resends
@@ -8767,6 +10167,9 @@ class OpenAIHandlerMixin:
                         body=frame_body,
                         pinned_cwd=ws_pinned_project_cwd,
                         project_root_override=ws_project_root_override,
+                        key_strategy=project_key_strategy_from_config(
+                            getattr(self, "config", None)
+                        ),
                     )
                     ws_tags["codex_project_context"] = resolved_project.reason
                     frame_project_scope_required = (
@@ -8810,6 +10213,9 @@ class OpenAIHandlerMixin:
                         system_prompt=str(ws_response_body.get("instructions") or ""),
                         base_user_id=memory_user_id_candidate,
                         project_root_override=resolved_project_root_override,
+                        key_strategy=project_key_strategy_from_config(
+                            getattr(self, "config", None)
+                        ),
                     )
 
                 if (
@@ -9044,7 +10450,118 @@ class OpenAIHandlerMixin:
                     logger.warning(f"[{request_id}] WS Memory injection failed: {e!r}")
                     return frame_raw
 
+            from headroom.telemetry.session import record_images, settle_image_turn
+
+            # Each response.create stages its images under its own key, since
+            # the turns' outcomes share this connection's id. Upstream runs
+            # each stream_id lane (None: the default lane) first-in, first-out,
+            # while different lanes run concurrently and their events
+            # interleave. So a create queues its key on its lane,
+            # response.created binds the lane's oldest key to that response,
+            # and a terminal event settles the key of the response it ends.
+            # A create whose stream_id upstream will refuse queues on
+            # _WS_MALFORMED_LANE, a name no valid stream_id can take.
+            ws_image_queued: dict[str | None, deque[str]] = {}
+            # Lane -> key of the response running on it (one at a time).
+            ws_image_running: dict[str | None, str] = {}
+            # Response id -> its lane, for events that omit stream_id.
+            ws_image_lane_of: dict[str, str | None] = {}
+
+            def _ws_lane(frame: Any) -> str | None:
+                """The stream_id a server event names, None for the default
+                lane (events only ever name valid lanes)."""
+                if isinstance(frame, dict):
+                    for holder in (frame, frame.get("response")):
+                        if isinstance(holder, dict):
+                            lane = holder.get("stream_id")
+                            if isinstance(lane, str) and lane:
+                                return lane
+                return None
+
+            def _ws_create_lane(frame: Any) -> str | None:
+                """The lane a create queues on: its stream_id, None when it
+                omits one, _WS_MALFORMED_LANE when upstream will refuse it."""
+                if isinstance(frame, dict):
+                    for holder in (frame, frame.get("response")):
+                        if isinstance(holder, dict) and holder.get("stream_id") is not None:
+                            lane = holder["stream_id"]
+                            if isinstance(lane, str) and _WS_STREAM_ID_RE.fullmatch(lane):
+                                return lane
+                            return _WS_MALFORMED_LANE
+                return None
+
+            def _ws_response_id(event: dict[str, Any]) -> str | None:
+                response = event.get("response")
+                rid = response.get("id") if isinstance(response, dict) else None
+                return rid if isinstance(rid, str) and rid else None
+
+            def _ws_dequeue(lane: str | None) -> str | None:
+                """Pop the lane's oldest queued key, dropping the lane once
+                empty so a connection's many short-lived lanes don't pile up."""
+                queue = ws_image_queued.get(lane)
+                if not queue:
+                    return None
+                key = queue.popleft()
+                if not queue:
+                    del ws_image_queued[lane]
+                return key
+
+            def _stage_ws_images(frame: Any, key: str | None = None) -> None:
+                """Queue a create's turn on its lane; `key` names a turn that
+                stages no images (a memory continuation)."""
+                staged = key is None
+                if key is None:
+                    key = f"{request_id}:turn{ws_response_create_frames}"
+                ws_image_queued.setdefault(_ws_create_lane(frame), deque()).append(key)
+                create = frame.get("response", frame) if isinstance(frame, dict) else None
+                if staged and isinstance(create, dict):
+                    record_images(create.get("input"), key)
+
+            def _ws_image_turn_started(event: dict[str, Any]) -> None:
+                lane = _ws_lane(event)
+                previous = ws_image_running.pop(lane, None)
+                if previous is not None:
+                    # A lane runs one response at a time: one that never sent a
+                    # terminal event has ended and records no outcome.
+                    settle_image_turn(previous, None)
+                key = _ws_dequeue(lane)
+                if key is not None:
+                    ws_image_running[lane] = key
+                rid = _ws_response_id(event)
+                if rid is not None:
+                    ws_image_lane_of[rid] = lane
+
+            def _ws_image_turn_ended(event: dict[str, Any]) -> str | None:
+                """The key of the turn whose response `event` ends."""
+                rid = _ws_response_id(event)
+                if rid is not None and rid in ws_image_lane_of:
+                    lane = ws_image_lane_of.pop(rid)
+                else:
+                    lane = _ws_lane(event)
+                key = ws_image_running.pop(lane, None)
+                if key is None:
+                    # Ended without response.created.
+                    key = _ws_dequeue(lane)
+                return key
+
+            def _ws_image_create_rejected(event: dict[str, Any]) -> None:
+                """An error on a lane with no running response rejected that
+                lane's oldest create: it gets no response, so drop its images."""
+                lane = _ws_lane(event)
+                error = event.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if lane is None and code == "invalid_stream_id":
+                    # Upstream cannot name the lane it refused: the refused
+                    # create is the oldest with a malformed stream_id. With
+                    # none queued, no valid lane is guessed at.
+                    lane = _WS_MALFORMED_LANE
+                if lane not in ws_image_running:
+                    key = _ws_dequeue(lane)
+                    if key is not None:
+                        settle_image_turn(key, None)
+
             if first_frame_is_create:
+                _stage_ws_images(body)
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -9102,6 +10619,7 @@ class OpenAIHandlerMixin:
                         _compression_started = time.perf_counter()
                         _frame_savings: dict[str, Any] = {}
                         try:
+                            await bind_file_session(self, f"ws:{session_id}")
                             (
                                 _new_inner,
                                 _modified,
@@ -9120,6 +10638,7 @@ class OpenAIHandlerMixin:
                                 if client == "codex"
                                 else COMPRESSION_TIMEOUT_SECONDS,
                                 client=client,
+                                keep_tool_schemas=codex_identified,
                                 savings_tags=_frame_savings,
                                 conversation=turn_conversation_key(
                                     _inner, session_id=_responses_session_header(ws_headers)
@@ -9175,9 +10694,14 @@ class OpenAIHandlerMixin:
                                 accumulate_savings(
                                     ws_turn_savings, savings_from_tags(_frame_savings)
                                 )
+                                accumulate_tool_schema_tags(ws_turn_tool_tags, _frame_savings)
                                 ws_conversation_tokens_saved = int(_ws_saved)
                                 ws_conversation_key = savings_conversation_key(
-                                    _send_body, session_id=f"ws:{session_id}"
+                                    _send_body, session_id=ws_savings_identity
+                                )
+                                ws_frame_conversation = (
+                                    ws_conversation_key,
+                                    ws_conversation_tokens_saved,
                                 )
                                 attempted_input_tokens_total += int(_ws_attempted_tokens)
                                 logger.info(
@@ -9372,7 +10896,21 @@ class OpenAIHandlerMixin:
                             await upstream.close()
                         return
                 async with upstream:
-                    await upstream.send(_strip_codex_lite_metadata(first_msg_raw))
+
+                    async def _send_upstream(payload: str) -> None:
+                        nonlocal upstream_close_code
+                        try:
+                            await upstream.send(payload)
+                        except Exception as exc:
+                            upstream_close_code = getattr(upstream, "close_code", None) or getattr(
+                                getattr(exc, "rcvd", None), "code", None
+                            )
+                            raise
+                        self._notify_ws_upstream_observers(upstream_url, upstream_headers, payload)
+
+                    if first_frame_is_create:
+                        ws_measures.sent(_ws_frame(), _ws_create_lane(body))
+                    await _send_upstream(_strip_codex_lite_metadata(first_msg_raw))
 
                     # Unit 3: flag the upstream side flips on seeing
                     # ``response.completed`` so the outer cause
@@ -9386,6 +10924,7 @@ class OpenAIHandlerMixin:
                     # even though the halves swallow and log.
                     upstream_relay_error: BaseException | None = None
                     client_relay_error: BaseException | None = None
+                    closing_client_from_upstream = False
 
                     async def _maybe_compress_response_create_frame(
                         raw_msg: str,
@@ -9406,6 +10945,7 @@ class OpenAIHandlerMixin:
                         """
                         nonlocal tokens_saved, transforms_applied, attempted_input_tokens_total
                         nonlocal ws_conversation_key, ws_conversation_tokens_saved
+                        nonlocal ws_frame_conversation
                         nonlocal ws_frames_compressed
                         _preflight_started = time.perf_counter()
                         try:
@@ -9509,6 +11049,7 @@ class OpenAIHandlerMixin:
                             _compression_started = time.perf_counter()
                             frame_savings: dict[str, Any] = {}
                             try:
+                                await bind_file_session(self, f"ws:{session_id}")
                                 (
                                     new_inner,
                                     modified,
@@ -9527,6 +11068,7 @@ class OpenAIHandlerMixin:
                                     if client == "codex"
                                     else COMPRESSION_TIMEOUT_SECONDS,
                                     client=client,
+                                    keep_tool_schemas=codex_identified,
                                     savings_tags=frame_savings,
                                     conversation=turn_conversation_key(
                                         inner_payload,
@@ -9683,10 +11225,12 @@ class OpenAIHandlerMixin:
                         _record_ws_compression_overhead(_rewrite_ms)
                         tokens_saved += int(frame_saved)
                         accumulate_savings(ws_turn_savings, savings_from_tags(frame_savings))
+                        accumulate_tool_schema_tags(ws_turn_tool_tags, frame_savings)
                         ws_conversation_tokens_saved = int(frame_saved)
                         ws_conversation_key = savings_conversation_key(
-                            new_inner, session_id=f"ws:{session_id}"
+                            new_inner, session_id=ws_savings_identity
                         )
+                        ws_frame_conversation = (ws_conversation_key, ws_conversation_tokens_saved)
                         attempted_input_tokens_total += int(frame_attempted_tokens)
                         ws_frames_compressed += 1
                         logger.info(
@@ -9707,6 +11251,7 @@ class OpenAIHandlerMixin:
                         nonlocal ws_client_frames_total, ws_cancel_frames
                         nonlocal ws_frames_compressed
                         nonlocal ws_last_client_frame_type, ws_client_disconnect_seen
+                        nonlocal client_close_code
                         nonlocal current_response_input
                         nonlocal current_response_template
                         nonlocal termination_cause
@@ -9793,6 +11338,7 @@ class OpenAIHandlerMixin:
                                         if isinstance(inbound_response, dict)
                                         else None
                                     )
+                                    _stage_ws_images(_inbound_frame_body)
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,
@@ -9876,7 +11422,11 @@ class OpenAIHandlerMixin:
                                         "transforms_applied": transforms_applied,
                                     },
                                 )
-                                await upstream.send(_strip_codex_lite_metadata(msg))
+                                if ws_last_client_frame_type == "response.create":
+                                    ws_measures.sent(
+                                        _ws_frame(), _ws_create_lane(_inbound_frame_body)
+                                    )
+                                await _send_upstream(_strip_codex_lite_metadata(msg))
                         except asyncio.CancelledError:
                             # Explicit cancel from the outer
                             # orchestrator — re-raise so
@@ -9896,6 +11446,8 @@ class OpenAIHandlerMixin:
                                 )
                             else:
                                 ws_client_disconnect_seen = True
+                                if not closing_client_from_upstream:
+                                    client_close_code = getattr(relay_err, "code", None)
                                 logger.info(
                                     "[%s] WS client disconnected session_id=%s "
                                     "frames=%d cancels=%d last_type=%s",
@@ -9927,6 +11479,8 @@ class OpenAIHandlerMixin:
                         # over ``upstream_disconnect``.
                         nonlocal response_completed_seen
                         nonlocal upstream_relay_error
+                        nonlocal client_close_code, upstream_close_code
+                        nonlocal closing_client_from_upstream
                         nonlocal ws_memory_response_pending
                         nonlocal ws_input_tokens_total, ws_output_tokens_total
                         nonlocal ws_cache_read_tokens_total, ws_cache_write_tokens_total
@@ -9936,7 +11490,6 @@ class OpenAIHandlerMixin:
                         nonlocal ws_recorded_cache_read_tokens_total
                         nonlocal ws_recorded_cache_write_tokens_total
                         nonlocal ws_recorded_uncached_input_tokens_total
-                        nonlocal ws_recorded_tokens_saved_total
                         nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
                         nonlocal ws_upstream_frames_total, ws_last_upstream_frame_type
                         nonlocal ws_ttfb_ms
@@ -9964,19 +11517,33 @@ class OpenAIHandlerMixin:
                             response_output_items.clear()
 
                         response_started_ms: float | None = None
+                        # Image turn of the response the current terminal
+                        # event ends, settled with that response's outcome.
+                        ended_image_turn: str | None = None
                         completed_response_model = "unknown"
+                        # Output of hidden memory-tool completions, waiting for
+                        # the continuation's final completion: the output-savings
+                        # ledger observes the logical turn once, not per request.
+                        hidden_output_tokens = 0
 
-                        async def _record_ws_response_metrics() -> None:
-                            """Record one completed Responses turn on long-lived WS sessions."""
+                        async def _record_ws_response_metrics(hidden: bool = False) -> None:
+                            """Record one completed Responses turn on long-lived WS sessions.
+
+                            ``hidden`` marks a memory-tool completion Headroom
+                            answers itself: billed and booked like any request,
+                            but its output joins the final completion's ledger
+                            observation instead of being a sample of its own.
+                            """
+                            nonlocal hidden_output_tokens
                             nonlocal ws_recorded_input_tokens_total
                             nonlocal ws_recorded_output_tokens_total
                             nonlocal ws_recorded_cache_read_tokens_total
                             nonlocal ws_recorded_cache_write_tokens_total
                             nonlocal ws_recorded_uncached_input_tokens_total
-                            nonlocal ws_recorded_tokens_saved_total
-                            nonlocal ws_recorded_attempted_input_tokens_total
                             nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
 
+                            if ended_image_turn is not None:
+                                settle_image_turn(ended_image_turn, request_id)
                             input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
                             output_delta = ws_output_tokens_total - ws_recorded_output_tokens_total
                             cache_read_delta = (
@@ -9989,20 +11556,24 @@ class OpenAIHandlerMixin:
                                 ws_uncached_input_tokens_total
                                 - ws_recorded_uncached_input_tokens_total
                             )
-                            # Usage-less turn (cancelled/failed before
-                            # response.completed): defer its savings — see
-                            # _deferrable_savings_delta. The recorded total
-                            # advances by the recorded delta below, so
-                            # deferred savings stay pending and land with the
-                            # next usage-carrying turn.
-                            saved_delta = _deferrable_savings_delta(
-                                input_delta,
-                                tokens_saved - ws_recorded_tokens_saved_total,
+                            # The frame whose response just completed with
+                            # usage, plus the savings of every frame deferred
+                            # before it (_WsTurnMeasures). A response without
+                            # usage books none: its frame was deferred.
+                            booking = ws_measures.take_completed()
+                            saved_delta = booking.saved if booking else 0
+                            attempted_delta = booking.attempted if booking else 0
+                            booking_key, booking_total = (
+                                booking.conversation
+                                if booking and booking.conversation
+                                else (None, None)
                             )
-                            attempted_delta = (
-                                attempted_input_tokens_total
-                                - ws_recorded_attempted_input_tokens_total
-                            )
+                            shaped_output: int | None = None
+                            if hidden:
+                                hidden_output_tokens += max(0, output_delta)
+                            elif hidden_output_tokens:
+                                shaped_output = hidden_output_tokens + max(0, output_delta)
+                                hidden_output_tokens = 0
                             (
                                 overhead_delta_ms,
                                 ttfb_for_record_ms,
@@ -10042,15 +11613,34 @@ class OpenAIHandlerMixin:
                             # at the WS upgrade) so dashboards can
                             # slice WS turns by tag — same surface
                             # as HTTP turns.
-                            # Same gate as ``saved_delta``: a usage-less turn
-                            # leaves its rows pending for a usage-carrying one.
+                            # Rows and tool-schema tags travel with their frame,
+                            # like ``saved_delta``. Labels are per turn: the
+                            # output-savings ledger reads a shaping label as
+                            # "this outcome's output was shaped", so a label
+                            # must not repeat on later turns. A usage-less
+                            # turn's labels are dropped, not carried: they
+                            # describe an output nobody measured, and the next
+                            # turn's own labels describe its output.
                             turn_tags = ws_tags
-                            if ws_turn_savings and input_delta > 0:
-                                turn_tags = {
-                                    **ws_tags,
-                                    SAVINGS_ATTRIBUTION_TAG: list(ws_turn_savings),
-                                }
-                                ws_turn_savings.clear()
+                            turn_transforms: tuple[str, ...] = ()
+                            if booking:
+                                # What an extension recorded on this socket's scope
+                                # (record_scope_savings) since the last turn rides
+                                # with the frame this record books.
+                                accumulate_savings(
+                                    booking.rows,
+                                    drain_scope_savings(getattr(websocket, "scope", None)),
+                                )
+                                turn_tags = {**ws_tags, **booking.tool_tags}
+                                if booking.rows:
+                                    turn_tags[SAVINGS_ATTRIBUTION_TAG] = booking.rows
+                            if input_delta > 0:
+                                turn_transforms = tuple(
+                                    label
+                                    for label in transforms_applied
+                                    if not (hidden and label.startswith("output_shaper:"))
+                                )
+                            transforms_applied.clear()
                             await self._record_request_outcome(
                                 RequestOutcome(
                                     # Per-emission ids keep dashboard request-log keys unique.
@@ -10075,15 +11665,21 @@ class OpenAIHandlerMixin:
                                     overhead_ms=overhead_delta_ms,
                                     ttfb_ms=ttfb_for_record_ms,
                                     pipeline_timing=dashboard_pipeline_timing,
-                                    transforms_applied=tuple(transforms_applied),
+                                    transforms_applied=turn_transforms,
+                                    shaped_output_tokens=shaped_output,
                                     num_messages=len(
                                         body.get("messages") or body.get("input") or []
                                     )
                                     if isinstance(body, dict)
                                     else 0,
                                     tags=turn_tags,
-                                    conversation_key=ws_conversation_key,
-                                    conversation_tokens_saved=ws_conversation_tokens_saved,
+                                    conversation_key=booking_key,
+                                    conversation_tokens_saved=booking_total,
+                                    conversation_baseline_tokens_saved=(
+                                        booking.baseline if booking else None
+                                    ),
+                                    conversation_floor_tokens_saved=booking.floor if booking else 0,
+                                    conversation_parts=tuple(booking.parts) if booking else (),
                                     client=client,
                                     project=ws_turn_project_key,
                                 )
@@ -10099,14 +11695,6 @@ class OpenAIHandlerMixin:
                             ws_recorded_cache_read_tokens_total = ws_cache_read_tokens_total
                             ws_recorded_cache_write_tokens_total = ws_cache_write_tokens_total
                             ws_recorded_uncached_input_tokens_total = ws_uncached_input_tokens_total
-                            # Advance by the recorded delta, not to the live
-                            # total: when the usage-less guard above zeroed
-                            # saved_delta, the un-recorded savings must stay
-                            # pending for the next usage-carrying turn.
-                            # Equivalent to `= tokens_saved` whenever the
-                            # delta was recorded as computed.
-                            ws_recorded_tokens_saved_total += saved_delta
-                            ws_recorded_attempted_input_tokens_total = attempted_input_tokens_total
                             ws_recorded_overhead_ms_total = _current_ws_overhead_ms()
                             ws_recorded_compression_timing_totals.update(
                                 ws_compression_timing_totals
@@ -10198,7 +11786,9 @@ class OpenAIHandlerMixin:
                                     else "unknown"
                                 )
 
+                                ended_image_turn = None
                                 if event_type == "response.created":
+                                    _ws_image_turn_started(event)
                                     response_started_ms = time.perf_counter() * 1000.0
                                     response_memory_generation = ws_memory_generation
                                     response_memory_user_id = memory_user_id
@@ -10211,7 +11801,10 @@ class OpenAIHandlerMixin:
                                     "response.failed",
                                     "response.incomplete",
                                 }:
+                                    ended_image_turn = _ws_image_turn_ended(event)
                                     ws_memory_response_pending = False
+                                elif event_type == "error":
+                                    _ws_image_create_rejected(event)
                                 (
                                     usage_input_tokens,
                                     usage_output_tokens,
@@ -10227,8 +11820,46 @@ class OpenAIHandlerMixin:
                                     ws_cache_read_tokens_total += usage_cache_read_tokens
                                     ws_cache_write_tokens_total += usage_cache_write_tokens
                                     ws_uncached_input_tokens_total += usage_uncached_tokens
+                                response_id = (
+                                    str(response.get("id") or "") or None
+                                    if isinstance(response, dict)
+                                    else None
+                                )
+                                if event_type == "response.created":
+                                    ws_measures.created(response_id, _ws_lane(event))
+                                elif event_type in {
+                                    "response.completed",
+                                    "response.failed",
+                                    "response.incomplete",
+                                }:
+                                    ws_measures.ended(
+                                        response_id,
+                                        completed=event_type == "response.completed"
+                                        and usage_input_tokens > 0,
+                                        lane=_ws_lane(event),
+                                    )
+                                elif event_type == "error":
+                                    _ws_error = event.get("error")
+                                    ws_measures.errored(
+                                        response_id,
+                                        _ws_lane(event),
+                                        _ws_error.get("code")
+                                        if isinstance(_ws_error, dict)
+                                        else None,
+                                    )
 
                                 if event_type in {"response.failed", "response.incomplete"}:
+                                    # No outcome is recorded for this turn, so
+                                    # its labels would ride on the next turn's
+                                    # outcome. Rows and tool-schema tags stay
+                                    # pending: that request was sent, billed
+                                    # usage lands with the next outcome. A
+                                    # failed continuation ends its logical
+                                    # turn, so hidden output is dropped too.
+                                    transforms_applied.clear()
+                                    hidden_output_tokens = 0
+                                    if ended_image_turn is not None:
+                                        settle_image_turn(ended_image_turn, None)
                                     for buffered_event in event_buffer:
                                         await websocket.send_text(buffered_event)
                                     _reset()
@@ -10312,7 +11943,11 @@ class OpenAIHandlerMixin:
                                     continue
 
                                 response_completed_seen = True
-                                await _record_ws_response_metrics()
+                                # Recording clears the turn's labels, but the
+                                # continuation below re-sends the same shaped
+                                # template, so its outcome carries them too.
+                                turn_labels = list(transforms_applied)
+                                await _record_ws_response_metrics(hidden=True)
 
                                 logger.info(
                                     f"[{request_id}] WS Memory: Executing "
@@ -10357,6 +11992,8 @@ class OpenAIHandlerMixin:
                                     )
 
                                 if response_memory_generation != ws_memory_generation:
+                                    # No continuation is sent: the turn ends here.
+                                    hidden_output_tokens = 0
                                     for buffered_event in event_buffer:
                                         await websocket.send_text(buffered_event)
                                     _reset()
@@ -10382,15 +12019,27 @@ class OpenAIHandlerMixin:
                                 }
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
-                                await upstream.send(
+                                # Headroom's own frame
+                                ws_measures.sent(_WsFrame(), _ws_create_lane(cont))
+                                # The continuation runs on the hidden response's
+                                # lane, so its terminal event must settle its own
+                                # turn, not a later client turn. It stages
+                                # nothing: the images went with the hidden outcome.
+                                _stage_ws_images(cont, key=f"{request_id}:continuation")
+                                await _send_upstream(
                                     _normalize_ws_response_create_for_upstream(continuation_raw)
                                 )
+                                _append_unique_transforms(transforms_applied, turn_labels)
                                 logger.info(
                                     f"[{request_id}] WS Memory: Sent continuation "
                                     f"with {len(tool_outputs)} result(s)"
                                 )
                                 _reset()
 
+                            # The upstream iterator exits normally on a clean close.
+                            # Ignore the handshake started by the client relay's cleanup.
+                            if not ws_client_disconnect_seen:
+                                upstream_close_code = getattr(upstream, "close_code", None)
                         except asyncio.CancelledError:
                             raise
                         except Exception as relay_err:
@@ -10400,7 +12049,7 @@ class OpenAIHandlerMixin:
                                 # distinguished from a clean
                                 # upstream disconnect.
                                 upstream_relay_error = relay_err
-                                _upstream_close_code = getattr(relay_err, "code", None) or getattr(
+                                upstream_close_code = getattr(relay_err, "code", None) or getattr(
                                     getattr(relay_err, "rcvd", None), "code", None
                                 )
                                 _upstream_close_reason = (
@@ -10412,7 +12061,7 @@ class OpenAIHandlerMixin:
                                     "[%s] WS upstream→client relay ended: %s code=%s reason=%s",
                                     request_id,
                                     type(relay_err).__name__,
-                                    _upstream_close_code,
+                                    upstream_close_code,
                                     _upstream_close_reason,
                                 )
                                 if os.environ.get(
@@ -10424,17 +12073,21 @@ class OpenAIHandlerMixin:
                                     "on",
                                 ):
                                     _client_close_code = (
-                                        int(_upstream_close_code)
-                                        if isinstance(_upstream_close_code, int)
-                                        and 1000 <= int(_upstream_close_code) <= 4999
+                                        int(upstream_close_code)
+                                        if isinstance(upstream_close_code, int)
+                                        and 1000 <= int(upstream_close_code) <= 4999
                                         else 1011
                                     )
+                                    closing_client_from_upstream = True
                                     with contextlib.suppress(Exception):
                                         await websocket.close(
                                             code=_client_close_code,
                                             reason=str(_upstream_close_reason)[:120],
                                         )
+                            else:
+                                client_close_code = getattr(relay_err, "code", None)
                         finally:
+                            closing_client_from_upstream = True
                             with contextlib.suppress(Exception):
                                 await websocket.close()
 
@@ -10599,7 +12252,9 @@ class OpenAIHandlerMixin:
                     if resp_body:
                         from headroom.proxy.helpers import safe_decode_for_logging
 
-                        _ws_detail += f" | {safe_decode_for_logging(resp_body, max_bytes=300)}"
+                        _ws_detail += " | " + upstream_text_for_log(
+                            safe_decode_for_logging(resp_body, max_bytes=300)
+                        )
                 logger.warning(
                     f"[{request_id}] WS upstream failed ({_ws_detail}), "
                     f"falling back to HTTP POST streaming"
@@ -10660,19 +12315,22 @@ class OpenAIHandlerMixin:
                 0,
                 ws_uncached_input_tokens_total - ws_recorded_uncached_input_tokens_total,
             )
-            # Savings deferred from usage-less turns (per-turn guard in
-            # _record_ws_response_metrics) land here when the session closes
-            # before another usage frame arrives. With no residual input there
-            # is no spend to pair them with — drop them rather than write the
-            # savings-with-zero-spend checkpoint the per-turn guard prevents.
+            # Savings no per-turn record booked: frames still outstanding,
+            # frames deferred after the last completion with usage, and
+            # compression of a frame never sent over the socket (the HTTP
+            # fallback's). With no residual input there is no spend to pair them
+            # with: drop them rather than write a savings-with-zero-spend
+            # checkpoint.
+            # Scope savings no turn drained are the session's.
+            accumulate_savings(
+                ws_turn_savings, drain_scope_savings(getattr(websocket, "scope", None))
+            )
+            unbooked = ws_measures.close()
+            unbooked.absorb(_ws_frame())
             residual_tokens_saved = _deferrable_savings_delta(
-                residual_input_tokens,
-                max(0, tokens_saved - ws_recorded_tokens_saved_total),
+                residual_input_tokens, max(0, unbooked.saved)
             )
-            residual_attempted_input_tokens = max(
-                0,
-                attempted_input_tokens_total - ws_recorded_attempted_input_tokens_total,
-            )
+            residual_attempted_input_tokens = max(0, unbooked.attempted)
             (
                 final_overhead_delta_ms,
                 final_ttfb_ms,
@@ -10699,10 +12357,13 @@ class OpenAIHandlerMixin:
                 "cache_write_tokens": str(ws_cache_write_tokens_total),
                 "uncached_input_tokens": str(ws_uncached_input_tokens_total),
             }
-            if ws_turn_savings and residual_input_tokens > 0:
-                # Rows no per-turn record claimed ride with the residual, under
-                # the same input-usage gate as ``residual_tokens_saved``.
-                ws_session_tags[SAVINGS_ATTRIBUTION_TAG] = list(ws_turn_savings)
+            # Rows, tool-schema tags and labels no per-turn record claimed ride
+            # with the residual, under the same input-usage gate as
+            # ``residual_tokens_saved``.
+            if residual_input_tokens > 0:
+                ws_session_tags.update(unbooked.tool_tags)
+                if unbooked.rows:
+                    ws_session_tags[SAVINGS_ATTRIBUTION_TAG] = unbooked.rows
             if (
                 residual_input_tokens > 0
                 or residual_output_tokens > 0
@@ -10756,10 +12417,18 @@ class OpenAIHandlerMixin:
                         overhead_ms=final_overhead_delta_ms,
                         ttfb_ms=final_ttfb_ms,
                         pipeline_timing=final_pipeline_timing,
-                        transforms_applied=tuple(transforms_applied),
+                        transforms_applied=tuple(transforms_applied)
+                        if residual_input_tokens > 0
+                        else (),
                         tags=ws_session_tags,
-                        conversation_key=ws_conversation_key,
-                        conversation_tokens_saved=ws_conversation_tokens_saved,
+                        # Without input usage the residual books no savings
+                        # (above), so it must not move the conversation's
+                        # baseline either: the key and total ride only with
+                        # usage, as the HTTP fallback's do.
+                        conversation_key=ws_conversation_key if residual_input_tokens > 0 else None,
+                        conversation_tokens_saved=(
+                            ws_conversation_tokens_saved if residual_input_tokens > 0 else None
+                        ),
                         client=client,
                         project=ws_turn_project_key,
                         request_messages=ws_messages_for_log
@@ -10778,6 +12447,7 @@ class OpenAIHandlerMixin:
 
         except Exception as e:
             if "WebSocketDisconnect" in type(e).__name__:
+                client_close_code = getattr(e, "code", None)
                 # Unit 3: client dropped the socket before or during
                 # relay. The registry classifier may already have set
                 # ``client_disconnect`` via the relay task exit path;
@@ -10794,8 +12464,8 @@ class OpenAIHandlerMixin:
                         if body_bytes:
                             from headroom.proxy.helpers import safe_decode_for_logging
 
-                            error_detail += (
-                                f" | body: {safe_decode_for_logging(body_bytes, max_bytes=500)}"
+                            error_detail += " | body: " + upstream_text_for_log(
+                                safe_decode_for_logging(body_bytes, max_bytes=500)
                             )
                     except Exception:
                         pass
@@ -10851,12 +12521,14 @@ class OpenAIHandlerMixin:
                     )
             logger.info(
                 "event=proxy_inbound_websocket_closed request_id=%s session_id=%s "
-                "path=%s cause=%s duration_ms=%.2f",
+                "path=%s cause=%s duration_ms=%.2f client_close_code=%s upstream_close_code=%s",
                 request_id,
                 session_id,
                 _ws_path,
                 termination_cause,
                 (time.perf_counter() - session_started_at) * 1000.0,
+                client_close_code,
+                upstream_close_code,
             )
             await emit_stage_timings_log(
                 path="openai_responses_ws",
@@ -11021,7 +12693,7 @@ class OpenAIHandlerMixin:
                             error_text = safe_decode_for_logging(error_body)
                             logger.error(
                                 f"[{request_id}] WS→HTTP fallback got {response.status_code}: "
-                                f"{error_text[:500]}"
+                                f"{upstream_text_for_log(error_text[:500])}"
                             )
                             # Send error as WS message so client sees it
                             error_event = {
@@ -11107,8 +12779,22 @@ class OpenAIHandlerMixin:
                 await websocket.close()
         return tuple(fallback_usage)  # type: ignore[return-value]
 
-    def _derived_compress_pipeline(self, key: str, **overrides: Any) -> Any:
+    def _derived_compress_pipeline(
+        self, key: str, *, gateway_kompress: bool | None = None, **overrides: Any
+    ) -> Any:
         """Cached ``/v1/compress`` pipeline derived from the live OpenAI router.
+
+        In-request Kompress is off here unless ``HEADROOM_GATEWAY_KOMPRESS=1``
+        (or ``gateway_kompress=True``, for a mode whose whole point is Kompress).
+        With the env unset, an explicit Kompress choice (``compressors``
+        naming ``kompress``, or ``force_kompress_all``) keeps it on; an explicit
+        ``HEADROOM_GATEWAY_KOMPRESS=0`` turns it off regardless.
+        On the gateway path it cost seconds per call on a CPU sidecar (~10 ms a
+        word, up to 14 s on one request) for about 0.3% of the tokens saved;
+        tool-description condensing, which also uses the model, runs at startup
+        or from stored answers and is not affected. It still respects the
+        operator's own switches: it never turns Kompress back on where
+        ``HEADROOM_DISABLE_KOMPRESS*`` turned it off.
 
         ``overrides`` are applied to the live ContentRouter's config, so the
         derived pipeline inherits every operator setting (Kompress on/off,
@@ -11160,6 +12846,17 @@ class OpenAIHandlerMixin:
         base = find_content_router(self.openai_pipeline)
         if base is None:  # ponytail: nothing to derive from — use default pipeline
             return self.openai_pipeline
+        if gateway_kompress is None:
+            gateway_kompress = gateway_kompress_setting()
+        if gateway_kompress is None:
+            # Unset: an operator who chose Kompress by name (`--compressor
+            # kompress`, or forced all text through it) keeps it here too.
+            gateway_kompress = bool(
+                "kompress" in (getattr(self.config, "compressors", None) or ())
+                or getattr(self.config, "force_kompress_all", False)
+            )
+        if not gateway_kompress:
+            overrides["enable_kompress"] = False
         pipeline = TransformPipeline(
             transforms=[ContentRouter(replace(base.config, **overrides), observer=self.metrics)],
             provider=None,  # per-model registry tokenizer — see docstring
@@ -11207,10 +12904,12 @@ class OpenAIHandlerMixin:
         remainder (``lossless_then_lossy``), marker-free like
         :meth:`_no_ccr_pipeline`. Kept as a distinct mode because the
         fold-then-Kompress ordering is a different compression posture, not a
-        different CCR setting.
+        different CCR setting. The one ``/v1/compress`` mode that runs Kompress
+        without ``HEADROOM_GATEWAY_KOMPRESS``: the request names it.
         """
         return self._derived_compress_pipeline(
             "lossy_inline",
+            gateway_kompress=True,  # the caller asked for Kompress by name
             lossless=False,  # lossy mode (not lossless-only)
             lossless_then_lossy=True,  # fold first, then Kompress the remainder
             ccr_inject_marker=False,  # inline, marker-free everywhere
@@ -11275,14 +12974,42 @@ class OpenAIHandlerMixin:
         # executor, add response fields (`finish`) and take ownership of the
         # outcome (`commit`). With none claiming it — legacy mode — nothing
         # below this comment changes behaviour.
-        from headroom.proxy.compress_turn import CompressTurnError, begin_compress_turn
+        from headroom.proxy.compress_turn import (
+            CompressTurnError,
+            begin_compress_turn,
+            run_turn_transform,
+        )
         from headroom.proxy.gateway_native import attach_view as attach_native_view
-        from headroom.proxy.gateway_native import native_count, view_count, view_recent, view_shape
+        from headroom.proxy.gateway_native import (
+            native_count,
+            view_breaks,
+            view_count,
+            view_recent,
+            view_recent_at,
+            view_shape,
+        )
         from headroom.proxy.gateway_responses import build_view as build_responses_view
+        from headroom.proxy.gateway_responses import carries_view as carries_responses_view
         from headroom.proxy.gateway_responses import is_responses_body
+        from headroom.proxy.gateway_responses import lift_additional_tools as lift_responses_tools
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
         from headroom.proxy.gateway_turn import provider_for_body
         from headroom.proxy.helpers import RequestBodyTooLarge, _read_request_json
+        from headroom.tokenizers.base import hook_token_counts
+
+        def _compress_response(
+            payload: dict[str, Any], headers: dict[str, str] | None = None
+        ) -> JSONResponse:
+            # Only omit the legacy projection when the negotiated response
+            # includes the complete provider body, including on bypass.
+            echo = payload.get("gateway")
+            if (
+                isinstance(echo, dict)
+                and echo.get("compact_response") is True
+                and isinstance(payload.get("body"), dict)
+            ):
+                payload.pop("messages", None)
+            return JSONResponse(payload, headers=headers)
 
         def _gateway_invalid(e: CompressTurnError) -> JSONResponse:
             return JSONResponse(
@@ -11300,8 +13027,9 @@ class OpenAIHandlerMixin:
                 client=classify_client(dict(request.headers)),
             )
 
-        # Check bypass header
-        if request.headers.get("x-headroom-bypass", "").lower() == "true":
+        # Bypass headers: ``x-headroom-bypass: true`` or, as on the proxy door,
+        # ``x-headroom-mode: passthrough`` (GW-209).
+        if self._headroom_bypass_enabled(request.headers):
             try:
                 body = await _read_request_json(request)
             except RequestBodyTooLarge:
@@ -11327,7 +13055,7 @@ class OpenAIHandlerMixin:
                 return _gateway_invalid(e)
             if _bypass_turn is not None:
                 _bypass_payload.update(_bypass_turn.fail_open_fields(messages))
-            return JSONResponse(_bypass_payload)
+            return _compress_response(_bypass_payload)
 
         try:
             body = await _read_request_json(request)
@@ -11352,6 +13080,7 @@ class OpenAIHandlerMixin:
         # Gemini `contents` and Bedrock Converse get the same kind of view;
         # see `gateway_native`.
         if is_responses_body(body):
+            lift_responses_tools(body)
             body["messages"] = build_responses_view(body).messages
             mark_responses_view(body)
         elif isinstance(body, dict):
@@ -11387,6 +13116,30 @@ class OpenAIHandlerMixin:
         except CompressTurnError as e:
             return _gateway_invalid(e)
 
+        def _skipped(reason: str) -> JSONResponse:
+            # The caller's messages, untouched, as a complete answer: zeroed
+            # metrics, the skip reason, and (gateway mode) the contract keys.
+            payload = {
+                "messages": messages,
+                "tokens_before": 0,
+                "tokens_after": 0,
+                "tokens_saved": 0,
+                "compression_ratio": 1.0,
+                "transforms_applied": [],
+                "transforms_summary": {},
+                "ccr_hashes": [],
+                "compression_skipped": True,
+                "skip_reason": reason,
+            }
+            if _turn is not None:
+                payload.update(_turn.fail_open_fields(messages))
+            return _compress_response(payload)
+
+        # ``config.optimize: false`` (GW-209): forward this turn as sent.
+        _config = body.get("config")
+        if isinstance(_config, dict) and _config.get("optimize") is False:
+            return _skipped("compression_disabled")
+
         if not messages:
             _empty_payload = {
                 "messages": [],
@@ -11399,15 +13152,34 @@ class OpenAIHandlerMixin:
             }
             if _turn is not None:
                 _empty_payload.update(_turn.fail_open_fields([]))
-            return JSONResponse(_empty_payload)
+            return _compress_response(_empty_payload)
 
         start_time = time.time()
         headers = dict(request.headers)
         tags = extract_tags(headers)
+        # Served before the readiness sequence finished (Kompress loading,
+        # primes running): answered as usual, labelled so it shows in the log.
+        _readiness = getattr(self, "readiness", None)
+        _warming = bool(_readiness is not None and _readiness.warming)
+        if _warming:
+            tags[READINESS_WARMING_LABEL] = "1"
         client = classify_client(headers)
         # Initialized before the try so the TimeoutError handler can branch on
         # it even if the failure happened before session parsing.
         session_id = None
+        derived_session = False
+        # A timed-out session turn must not record state the caller never
+        # received: the worker checks ``abandoned`` under ``commit_lock``
+        # before it records, and the timeout handler sets it under the same
+        # lock. A turn that was already recording when its deadline passed
+        # (a slow shared-store publish) is answered with what it recorded,
+        # never a 503: ``committed`` holds its return value.
+        abandoned = threading.Event()
+        commit_lock = threading.Lock()
+        committed: list[Any] = []
+        # Allocated before the executor so the extension stages it emits and
+        # the turn's outcome share one id.
+        compress_request_id: str | None = None
 
         try:
             # Use OpenAI pipeline (messages are in OpenAI format from TS SDK)
@@ -11494,6 +13266,23 @@ class OpenAIHandlerMixin:
                 "HEADROOM_COMPRESS_SESSION_FROM_HEADER", ""
             ).lower() in ("1", "true"):
                 session_id = request.headers.get("x-headroom-session-id")
+            # A gateway turn (a claimed contract: it forwards the returned body
+            # verbatim and retries a 503) from Claude Code, or from a gateway
+            # that declares session affinity, runs in session mode, as on the
+            # proxy door. The affinity default does not count: only an
+            # explicit ``true`` says the gateway pins the conversation. Legacy
+            # callers and user-message rewrites (refused in session mode
+            # below) stay stateless.
+            if session_id is None and _turn is not None and not compress_user_messages:
+                _gateway_block = body.get("gateway")
+                session_id = _derived_compress_session_id(
+                    request,
+                    body,
+                    model_name,
+                    affinity=isinstance(_gateway_block, dict)
+                    and _gateway_block.get("session_affinity") is True,
+                )
+                derived_session = session_id is not None
             if session_id is not None and (
                 not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 256
             ):
@@ -11588,9 +13377,11 @@ class OpenAIHandlerMixin:
                 "model_limit": context_limit,
                 **proxy_pipeline_kwargs(self.config),
             }
-            # A native body's pipeline numbers view messages, so a dedup
-            # pointer would name a message the model does not see.
-            if mode == "lossless" or native:
+            # A native or Responses body's pipeline numbers view messages, so a
+            # dedup pointer would name a message the model does not see: on
+            # Codex, `same as msg 10` pointed at a reasoning item while the
+            # original read was input item 9, and nothing numbers items.
+            if mode == "lossless" or native or carries_responses_view(body):
                 pipeline_kwargs["cross_turn_dedup_recoverable"] = False
             if compress_user_messages:
                 pipeline_kwargs["compress_user_messages"] = True
@@ -11602,6 +13393,10 @@ class OpenAIHandlerMixin:
                 pipeline_kwargs["protect_recent"] = view_recent(body, int(protect_recent))
             if protect_analysis_context is not None:
                 pipeline_kwargs["protect_analysis_context"] = bool(protect_analysis_context)
+            # A native model message with no view content still ends a turn.
+            turn_breaks = view_breaks(body)
+            if turn_breaks:
+                pipeline_kwargs["turn_breaks"] = turn_breaks
             if frozen_message_count is not None:
                 frozen_message_count = view_count(body, frozen_message_count)
                 pipeline_kwargs["frozen_message_count"] = frozen_message_count
@@ -11622,21 +13417,82 @@ class OpenAIHandlerMixin:
             # provider cache than local state does.
             comp_cache = None
             session_tracker = None
-            if session_id:
-                # Namespaced with a NUL separator so sidecar sessions can
-                # never collide with proxy-path session ids: NUL cannot
-                # appear in an HTTP header value, so no client-supplied
-                # x-headroom-session-id on the proxy path can spoof its way
-                # into a sidecar session's tracker or replay cache (the same
-                # trick SessionTrackerStore uses for its synthetic lineage
-                # keys). A plain "compress:" string prefix was spoofable.
-                _session_key = f"compress\x00{session_id}"
+            _session_cache_ttl: int | None = None
+            _replay = prefix_replay_enabled()
+            if _replay:
+                _replay_tenant = memo_tenant(resolve_tenant_key(request)[0], request.headers)
+            from headroom.ccr_http import legacy_references, session_key
+
+            # A replay turn stores no history, so there is no other
+            # conversation to fork away from: the derived id stands.
+            if derived_session and not _replay:
+
+                def _stored_history(candidate: str) -> Any:
+                    key = session_key(candidate)
+                    tracker = self.session_tracker_store.peek(key)
+                    shared = self.shared_compress_sessions
+                    if shared is not None:
+                        tracker = shared.fetch(self.session_tracker_store, key, tracker) or tracker
+                    return tracker.get_last_original_messages() if tracker is not None else None
+
+                # The lookup reads the shared session store (Redis): off the
+                # event loop. Advisory, so a timeout keeps the derived id and
+                # the turn's own check under the session locks still applies.
+                try:
+                    session_id = await self._run_compression_in_executor(
+                        functools.partial(
+                            _derived_session_fork, session_id, messages, _stored_history
+                        ),
+                        timeout=COMPRESSION_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "[compress:%s] derived-session fork lookup timed out; "
+                        "using the derived id as is",
+                        safe_id(session_id),
+                    )
+            # Namespaced with a NUL separator so sidecar sessions can
+            # never collide with proxy-path session ids: NUL cannot
+            # appear in an HTTP header value, so no client-supplied
+            # x-headroom-session-id on the proxy path can spoof its way
+            # into a sidecar session's tracker or replay cache (the same
+            # trick SessionTrackerStore uses for its synthetic lineage
+            # keys). A plain "compress:" string prefix was spoofable.
+            _session_key = session_key(session_id) if session_id else None
+            if _session_key is not None and not _replay:
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
-                session_tracker = self.session_tracker_store.get_or_create(
-                    _session_key, _tracker_provider
-                )
+                # Keep the session as long as the provider keeps its cache: a
+                # 1h-cached Claude Code session idle past the 600 s default
+                # would be recompressed and bust a live cache.
+                if _tracker_provider == "anthropic":
+                    from headroom.transforms.cold_prefix import anthropic_cache_ttl_seconds
 
+                    _session_cache_ttl = anthropic_cache_ttl_seconds(
+                        model_name, messages, body.get("system")
+                    )
+                session_tracker = self.session_tracker_store.get_or_create(
+                    _session_key, _tracker_provider, _session_cache_ttl
+                )
+                # With the idle gap since the last turn, the cache TTL lets the
+                # net-cost gate (off unless HEADROOM_NET_COST_POLICY) see a
+                # provider cache that has lapsed, as on the proxy door.
+                pipeline_kwargs["idle_seconds"] = getattr(
+                    session_tracker, "_idle_seconds_at_fetch", 0.0
+                )
+                pipeline_kwargs["cache_ttl_seconds"] = _session_cache_ttl
+                # The user's question lets transforms keep the tool-output
+                # rows relevant to it, as on the proxy door. It changes every
+                # turn, so only a session turn gets it: the session replays
+                # what it returned before, where a stateless turn would
+                # recompress earlier tool output under the new question and
+                # rewrite bytes the provider cached.
+                from headroom.utils import extract_user_query
+
+                pipeline_kwargs["context"] = extract_user_query(messages)
+                _loop = asyncio.get_running_loop()
+
+            await bind_file_session(self, _session_key)
             # A claimed turn prepares its executor-side work here (tokenizer,
             # hooks, scope binding) — CPU-bound parts run inside the closures
             # below with the rest of the turn.
@@ -11651,15 +13507,62 @@ class OpenAIHandlerMixin:
                         )
                 _turn.prepare(model_name=model_name, tags=tags, config=self.config)
 
+            compress_request_id = (
+                await self._next_request_id()
+                if hasattr(self, "_next_request_id")
+                else f"compress_{int(time.time())}"
+            )
+
+            def _emit_send_stages(final, result, *, prefix_stable_only=False):
+                # The proxy door's INPUT_COMPRESSED and PRE_SEND stages, so
+                # stage-based extensions (codecs, recorders) see gateway turns
+                # too, after compression and before turn hooks as on the
+                # proxy. Unlike the proxy they run on the compression executor
+                # thread, not the event loop: a session turn must record the
+                # bytes they return under its lock, which the loop could only
+                # do by holding a thread lock across an await. Tools and
+                # headers are not offered: the gateway turn owns those.
+                for stage, metadata in (
+                    (
+                        PipelineStage.INPUT_COMPRESSED,
+                        {
+                            "tokens_before": result.tokens_before,
+                            "tokens_after": result.tokens_after,
+                            "transforms_applied": result.transforms_applied,
+                            # Read-only reference for recording extensions.
+                            "original_messages": messages,
+                        },
+                    ),
+                    (PipelineStage.PRE_SEND, {"path": "/v1/compress", "stream": False}),
+                ):
+                    event = self.pipeline_extensions.emit(
+                        stage,
+                        operation="proxy.compress",
+                        request_id=compress_request_id or "",
+                        provider=provider_for_body(body, model_name),
+                        model=model_name,
+                        messages=final,
+                        metadata=metadata,
+                        prefix_stable_only=prefix_stable_only,
+                    )
+                    if event.messages is not None:
+                        final = event.messages
+                return final
+
             # Whether the returned ``tokens_after`` was counted over the FINAL,
             # post-hook messages (so it already includes any text a hook added).
             # Set by whichever closure runs; read after the executor.
             _after_counts_hook = [False]
 
+            @hook_token_counts()
             def _run_stateless():
                 result = pipeline.apply(messages=messages, model=model, **pipeline_kwargs)
-                final = result.messages
+                final = _emit_send_stages(result.messages, result)
                 tokens_after = result.tokens_after
+                if final is not result.messages:
+                    from headroom.tokenizers import get_tokenizer
+
+                    tokens_after = get_tokenizer(model_name).count_messages(final)
                 if _turn is not None:
                     final = _turn.transform(final)
                     if _turn.folded_messages:
@@ -11673,6 +13576,7 @@ class OpenAIHandlerMixin:
                     None,
                 )
 
+            @hook_token_counts()
             def _run_session_turn():
                 # One sidecar turn as a single executor-side block: every step
                 # here is CPU-bound (content hashing, deep compares, token
@@ -11703,26 +13607,80 @@ class OpenAIHandlerMixin:
                         f"session turn lock busy for {session_id!r} "
                         "(a previous turn for this session is still running)"
                     )
+                shared = self.shared_compress_sessions
+                shared_lock = ""
                 try:
                     nonlocal session_tracker
+                    from headroom.cache.compression_store import ccr_ttl_at_least
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
 
-                    shared = self.shared_compress_sessions
                     if shared is not None:
+                        # The in-process lock covers this replica only; with a
+                        # shared store another replica may run this session too.
+                        shared_lock = shared.lock(
+                            _session_key,
+                            _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                            COMPRESSION_TIMEOUT_SECONDS + _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                        )
                         # Another replica may have served this session's last
                         # turn: take its tracker when it is newer than ours.
                         newer = shared.fetch(
                             self.session_tracker_store, _session_key, session_tracker
                         )
                         if newer is not None:
-                            # The key is present (get_or_create above).
-                            self.session_tracker_store.install(_session_key, newer)
+                            # Published on the event loop, which owns admission
+                            # and eviction, and only while the tracker this turn
+                            # started from is still the one under the key: a
+                            # session evicted meanwhile stays evicted.
+                            _loop.call_soon_threadsafe(
+                                self.session_tracker_store.install_if_current,
+                                _session_key,
+                                session_tracker,
+                                newer,
+                            )
                             session_tracker = newer
-                    seed_restored_compression_cache(session_tracker, comp_cache)
+                            # The last turn ran on another replica: the idle gap
+                            # is since then, not since this replica's fetch.
+                            pipeline_kwargs["idle_seconds"] = newer.seconds_since_activity()
+                    session_tracker.observe_cache_ttl(_session_cache_ttl)
                     prev_original = session_tracker.get_last_original_messages()
                     prev_returned = session_tracker.get_last_forwarded_messages()
+                    # Under both session locks: a derived session whose stored
+                    # history this transcript does not extend (a fork race, or
+                    # a tracker that expired before its compression cache)
+                    # starts over, so nothing learned for another conversation
+                    # is replayed. The turn runs on an empty cache and the
+                    # session's own is cleared only when the turn records, so
+                    # a timed-out turn leaves it as it was.
+                    reset = False
+                    if derived_session:
+                        from headroom.cache.prefix_tracker import (
+                            RELATION_DIVERGED,
+                            classify_history_relation,
+                        )
+
+                        if prev_original:
+                            reset = (
+                                classify_history_relation(messages, prev_original).kind
+                                == RELATION_DIVERGED
+                            )
+                        else:
+                            reset = comp_cache.get_stats()["entries"] > 0
+                    turn_cache = comp_cache
+                    if reset:
+                        from headroom.cache.compression_cache import CompressionCache
+
+                        logger.info(
+                            "[compress:%s] transcript does not extend the session's; "
+                            "resetting its replay state",
+                            session_id,
+                        )
+                        turn_cache = CompressionCache()
+                        prev_original = prev_returned = None
+                    else:
+                        seed_restored_compression_cache(session_tracker, comp_cache)
                     prep = prepare_turn(
-                        comp_cache,
+                        turn_cache,
                         messages,
                         policy=FREEZE_POLICY_REPLAYABLE,
                         explicit_frozen=frozen_message_count,
@@ -11733,9 +13691,10 @@ class OpenAIHandlerMixin:
                     # which is what lets the router compress the final
                     # message's cache_control tool_result (contract 1).
                     pipeline_kwargs["prefix_replay_guaranteed"] = True
-                    result = pipeline.apply(
-                        messages=prep.pipeline_input, model=model, **pipeline_kwargs
-                    )
+                    with ccr_ttl_at_least(_session_ccr_ttl(session_tracker)):
+                        result = pipeline.apply(
+                            messages=prep.pipeline_input, model=model, **pipeline_kwargs
+                        )
                     # Replay last turn's exact returned prefix over any drift
                     # the pipeline introduced — byte-identical is the contract
                     # the caller forwards on.
@@ -11754,14 +13713,17 @@ class OpenAIHandlerMixin:
                         client_messages=messages,
                         place_unmarked=False,
                     )
+                    final = _emit_send_stages(final, result)
                     if _turn is not None:
                         # AFTER the replay overlay, BEFORE update_from_result /
                         # record_returned: the turn's output is what the caller
                         # forwards, so it must be what next turn's snapshot
-                        # replays. A transform that is not a pure function of
-                        # its input busts the prefix here as it would on the
-                        # proxy.
-                        final = _turn.transform(final)
+                        # replays. A hook that is not a pure function of its
+                        # input would bust the prefix here, so the turn puts
+                        # back any message it changed inside what last turn
+                        # returned (before its history repair runs).
+                        final = run_turn_transform(_turn, final, sent=prev_returned)
+                    _renew_session_ccr(session_tracker, final)
                     # Savings are reported against the caller's RAW payload,
                     # not the cache-swapped pipeline input: on a warm turn the
                     # swap has already shrunk the input before the pipeline
@@ -11790,38 +13752,157 @@ class OpenAIHandlerMixin:
                         )
                         raw_tokens_before = result.tokens_before
                         final_tokens_after = result.tokens_after
-                    comp_cache.update_from_result(messages, final)
-                    # Record this turn's result as the new "last returned" —
-                    # the sidecar equivalent of "last forwarded", captured at
-                    # return time because whatever we hand back IS what the
-                    # caller sends upstream.
-                    session_tracker.record_returned(messages, final)
-                    if shared is not None:
-                        shared.publish(self.session_tracker_store, _session_key, session_tracker)
-                    info = {
-                        "id": session_id,
-                        "frozen_message_count": native_count(body, session_frozen),
-                        "cached_prefix_replayed": turn.replayed,
-                    }
-                    return result, final, raw_tokens_before, final_tokens_after, info
+                    with commit_lock:
+                        if abandoned.is_set():
+                            raise TimeoutError(
+                                f"session turn for {session_id!r} finished after its deadline; "
+                                "nothing recorded"
+                            )
+                        if reset:
+                            comp_cache.clear()
+                        comp_cache.update_from_result(messages, final)
+                        # Record this turn's result as the new "last returned"
+                        # — the sidecar equivalent of "last forwarded",
+                        # captured at return time because whatever we hand
+                        # back IS what the caller sends upstream.
+                        session_tracker.record_returned(messages, final)
+                        if shared is not None:
+                            shared.publish(
+                                self.session_tracker_store, _session_key, session_tracker
+                            )
+                        info = {
+                            "id": session_id,
+                            "frozen_message_count": native_count(body, session_frozen),
+                            "cached_prefix_replayed": turn.replayed,
+                        }
+                        committed.append(
+                            (result, final, raw_tokens_before, final_tokens_after, info)
+                        )
+                    return committed[0]
                 finally:
-                    comp_cache.session_turn_lock.release()
+                    try:
+                        if shared is not None:
+                            shared.unlock(_session_key, shared_lock)
+                    finally:
+                        comp_cache.session_turn_lock.release()
 
+            def _run_replay_turn():
+                # HEADROOM_PREFIX_MODE=replay: no session memory. Earlier tails
+                # are recomputed from the request (headroom.cache.prefix_replay).
+                # An explicit frozen_message_count is ignored: a frozen message
+                # would go out raw where an earlier turn sent it compressed.
+                # The breaks grow every turn, so they stay out of the memo scope;
+                # the memo key already follows the tail boundaries they set.
+                kwargs = {
+                    k: v
+                    for k, v in pipeline_kwargs.items()
+                    if k not in ("frozen_message_count", "turn_breaks")
+                }
+                kwargs["prefix_replay_guaranteed"] = True
+                # A native body's protect_recent counts native messages: each
+                # earlier turn gets the view window it had when it was latest.
+                native_recent = (
+                    int(protect_recent) if native and protect_recent is not None else None
+                )
+
+                def apply(msgs, frozen):  # noqa: ANN001, ANN202
+                    call = {**kwargs, "turn_breaks": turn_breaks}
+                    if native_recent is not None:
+                        call["protect_recent"] = view_recent_at(body, native_recent, len(msgs))
+                    return pipeline.apply(
+                        messages=msgs, model=model, frozen_message_count=frozen, **call
+                    )
+
+                result = replay_apply(
+                    apply,
+                    messages,
+                    tenant=_replay_tenant,
+                    pipeline=f"compress:{mode}",
+                    model=model,
+                    kwargs=kwargs,
+                    # The window depends on native boundaries the memo key
+                    # (view messages only) cannot see.
+                    use_memo=native_recent is None,
+                    breaks=turn_breaks,
+                )
+                # No stored copy says what an earlier turn sent, so send stages
+                # and hooks run again over the whole history. That returns the
+                # same prefix as long as each one's output for message i
+                # depends only on messages 0..i; the ones that declare
+                # ``prefix_stable = False`` are skipped.
+                final = _emit_send_stages(result.messages, result, prefix_stable_only=True)
+                if _turn is not None:
+                    final = run_turn_transform(_turn, final, sent=None)
+                from headroom.tokenizers import get_tokenizer
+
+                tok = get_tokenizer(model_name)
+                _after_counts_hook[0] = True
+                # Same keys as a tracked session: nothing is frozen by count and
+                # nothing is replayed from storage.
+                info = (
+                    {
+                        "id": session_id,
+                        "frozen_message_count": 0,
+                        "cached_prefix_replayed": False,
+                        "prefix_mode": "replay",
+                    }
+                    if session_id
+                    else None
+                )
+                return (
+                    result,
+                    final,
+                    tok.count_messages(messages),
+                    tok.count_messages(final),
+                    info,
+                )
+
+            if _replay:
+                _runner = _run_replay_turn
+            else:
+                _runner = _run_session_turn if session_id else _run_stateless
+            _input_references = legacy_references(messages)
             # Offload the CPU-bound work to the bounded compression executor
             # (mirrors the request handlers above). Running it inline blocked
             # the single event loop on a large payload, so even GET /health
             # stalled until it finished (#718). The executor also enforces a
             # timeout so a too-large body fails fast instead of hanging.
-            (
-                result,
-                final_messages,
-                tokens_before,
-                tokens_after,
-                session_info,
-            ) = await self._run_compression_in_executor(
-                _run_session_turn if session_id else _run_stateless,
-                timeout=COMPRESSION_TIMEOUT_SECONDS,
-            )
+            try:
+                (
+                    result,
+                    final_messages,
+                    tokens_before,
+                    tokens_after,
+                    session_info,
+                ) = await self._run_compression_in_executor(
+                    _runner,
+                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                # Only a tracked turn records; a replay or stateless turn has
+                # nothing to answer with.
+                if not session_id or _replay:
+                    raise
+
+                def _abandon_or_take() -> Any:
+                    # Waits out a commit in progress; then either the turn
+                    # recorded (answer with it) or it never will.
+                    with commit_lock:
+                        if committed:
+                            return committed[0]
+                        abandoned.set()
+                        return None
+
+                late = await asyncio.to_thread(_abandon_or_take)
+                if late is None:
+                    raise
+                logger.warning(
+                    "[compress:%s] session turn passed its %.0f s deadline while "
+                    "recording; answered with what it recorded",
+                    safe_id(session_id),
+                    COMPRESSION_TIMEOUT_SECONDS,
+                )
+                result, final_messages, tokens_before, tokens_after, session_info = late
 
             ccr_hashes = _response_ccr_hashes(final_messages, result.markers_inserted)
 
@@ -11836,17 +13917,27 @@ class OpenAIHandlerMixin:
                 if 0 < _compacted_after < _compacted_before:
                     tokens_before += _compacted_before
                     tokens_after += _compacted_after
+                # A hook's system-prompt rewrite (Anthropic): a cut is a
+                # prefix-priced tag, what it added reduces the saving.
+                _system_cut = int(getattr(_turn, "system_tokens_before", 0) or 0) - int(
+                    getattr(_turn, "system_tokens_after", 0) or 0
+                )
+                if _system_cut > 0:
+                    tags[TURN_HOOK_SYSTEM_SAVED_TAG] = (
+                        int(tags.get(TURN_HOOK_SYSTEM_SAVED_TAG, 0) or 0) + _system_cut
+                    )
+                else:
+                    tokens_after -= _system_cut
                 tokens_after += max(0, int(getattr(_turn, "tool_growth_tokens", 0) or 0))
                 # Only a count of pre-hook messages lacks the text a hook added;
                 # a recount of the final messages (stateless fold, session) has it.
                 if not _after_counts_hook[0]:
                     tokens_after += max(0, int(getattr(_turn, "message_growth_tokens", 0) or 0))
                 _hook_tool_saved = int(getattr(_turn, "hook_tool_saved_tokens", 0) or 0)
-            tokens_saved = net_hook_tool_saving(
-                tokens_before - tokens_after, tags, _hook_tool_saved
-            )
             latency_ms = (time.time() - start_time) * 1000
             _transforms_applied = list(result.transforms_applied or ())
+            if _warming:
+                _transforms_applied.append(READINESS_WARMING_LABEL)
             # The claimed turn adds its labels and response fields BEFORE the
             # outcome is built, so the outcome's transforms carry them.
             _finished = None
@@ -11861,18 +13952,43 @@ class OpenAIHandlerMixin:
                 _transforms_applied = list(_finished.transforms)
                 if _finished.messages is not None:
                     final_messages = _finished.messages
+            # Settle once, after finish: the signed delta less what the proxy
+            # added (steering), so no tool credit is spent twice.
+            # The forwarded body carries it, so it is in ``tokens_after`` too.
+            _proxy_cost = _finished.proxy_cost_tokens if _finished is not None else 0
+            tokens_after += _proxy_cost
+            tokens_saved = net_hook_tool_saving(
+                tokens_before - tokens_after,
+                tags,
+                _hook_tool_saved,
+                proxy_cost=_proxy_cost,
+            )
+            # A session turn counts its saving against the raw payload, and a
+            # stateless Responses body recompresses the whole transcript, so
+            # both report the conversation's running total: keyed by
+            # conversation, the funnel books only what is new this turn (see
+            # conversation_savings). A Responses body that continues a
+            # provider-held conversation sends only its increment, which is
+            # already per-turn, and stays unkeyed.
+            if session_id:
+                _session_scope = f"compress\x00{session_id}"
+                _conversation_key = (
+                    savings_conversation_key(body, session_id=_session_scope)
+                    if "input" in body
+                    else turn_conversation_key(body, session_id=_session_scope)
+                )
+            else:
+                _conversation_key = savings_conversation_key(body)
             _outcome = RequestOutcome(
-                request_id=(
-                    await self._next_request_id()
-                    if hasattr(self, "_next_request_id")
-                    else f"compress_{int(time.time())}"
-                ),
+                request_id=compress_request_id,
                 provider="compress",
                 model=model if isinstance(model, str) else str(model),
                 original_tokens=tokens_before,
                 optimized_tokens=tokens_after,
                 output_tokens=0,
                 tokens_saved=tokens_saved,
+                conversation_key=_conversation_key,
+                conversation_tokens_saved=tokens_saved if _conversation_key else None,
                 attempted_input_tokens=tokens_before,
                 total_latency_ms=latency_ms,
                 overhead_ms=latency_ms,
@@ -11893,7 +14009,7 @@ class OpenAIHandlerMixin:
             if _turn is not None:
                 _deferred = _turn.commit(
                     _outcome,
-                    session_key=(_session_key if session_id else None),
+                    session_key=(_session_key if comp_cache is not None else None),
                     session_id=session_id,
                 )
             if not _deferred:
@@ -11915,6 +14031,17 @@ class OpenAIHandlerMixin:
             }
             if session_info is not None:
                 _payload["session"] = session_info
+            if (
+                mode == "ccr"
+                and getattr(self, "gateway_retrieval", None) is not None
+                and not (legacy_references(final_messages) - _input_references)
+            ):
+                # Every reference this compression added is a gateway URL: none is
+                # hash-keyed (the renderer leaves e.g. role "function" results and
+                # the diff compressor's "Retrieve full diff" as they are). Text the
+                # caller already sent is not ours. The LiteLLM callback uses the
+                # result only when this is set.
+                _payload["ccr_retrieval"] = "http"
             if _turn is not None:
                 # Tool definitions kept out of the context (deferral, a hook's
                 # tool shrink), which the message counts never see. The headline
@@ -11930,17 +14057,23 @@ class OpenAIHandlerMixin:
                 _payload["tool_tokens_deferred"] = max(0, _deferred)
             if _finished is not None and _finished.fields:
                 _payload.update(_finished.fields)
-            return JSONResponse(_payload)
+            return _compress_response(_payload, headers=_finished.headers if _finished else None)
         except TimeoutError:
             self.metrics.record_compression_failed("timeout")
             if session_id:
+
+                def _abandon() -> None:
+                    with commit_lock:
+                        abandoned.set()
+
+                # Off the loop: the worker may hold the lock while it records.
+                await asyncio.to_thread(_abandon)
                 # Fail-open-with-originals is WRONG for a session call: the
-                # timed-out worker cannot be cancelled and may still finish
-                # and record its compressed result as "last returned" — while
-                # the caller, handed the originals, forwards those instead.
-                # The desynced snapshot then busts the next turn. A 503 tells
-                # the gateway to retry; the retry lands on whatever state the
-                # straggler recorded and replays it consistently.
+                # caller would forward bytes the replay state does not know
+                # about. A 503 tells the gateway to retry; the timed-out
+                # worker cannot be cancelled, but once ``abandoned`` is set
+                # it records nothing, so the retry starts from the state the
+                # previous completed turn left.
                 logger.warning(
                     "Compression timed out after %.0fs for session %r; "
                     "returning 503 (session mode cannot fail open without "
@@ -11955,7 +14088,8 @@ class OpenAIHandlerMixin:
                 _timeout_latency_ms = (time.time() - start_time) * 1000
                 await self._record_request_outcome(
                     RequestOutcome(
-                        request_id=(
+                        request_id=compress_request_id
+                        or (
                             await self._next_request_id()
                             if hasattr(self, "_next_request_id")
                             else f"compress_{int(time.time())}"
@@ -11976,6 +14110,7 @@ class OpenAIHandlerMixin:
                 )
                 return JSONResponse(
                     status_code=503,
+                    headers={"Retry-After": _SESSION_RETRY_AFTER_SECONDS},
                     content={
                         "error": {
                             "type": "compression_timeout",
@@ -11993,7 +14128,8 @@ class OpenAIHandlerMixin:
             latency_ms = (time.time() - start_time) * 1000
             await self._record_request_outcome(
                 RequestOutcome(
-                    request_id=(
+                    request_id=compress_request_id
+                    or (
                         await self._next_request_id()
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"
@@ -12012,21 +14148,7 @@ class OpenAIHandlerMixin:
                     client=client,
                 )
             )
-            _timeout_payload = {
-                "messages": messages,
-                "tokens_before": 0,
-                "tokens_after": 0,
-                "tokens_saved": 0,
-                "compression_ratio": 1.0,
-                "transforms_applied": [],
-                "transforms_summary": {},
-                "ccr_hashes": [],
-                "compression_skipped": True,
-                "skip_reason": "compression_timeout",
-            }
-            if _turn is not None:
-                _timeout_payload.update(_turn.fail_open_fields(messages))
-            return JSONResponse(content=_timeout_payload)
+            return _skipped("compression_timeout")
         except Exception as e:
             logger.exception("Compression failed: %s", e)
             await self.metrics.record_failed(provider="compress")
@@ -12121,13 +14243,22 @@ class OpenAIHandlerMixin:
                 "must be non-negative integers when present."
             )
 
+        if prefix_replay_enabled():
+            # Replay mode keeps no per-session tracker: the freeze comes from
+            # the request itself, so there is nothing for the relay to feed.
+            return JSONResponse(
+                {"session_id": session_id, "applied": False, "reason": "prefix_replay"}
+            )
+
         # Same NUL-separated namespace as handle_compress: unspoofable from
         # any HTTP header. peek() (never get_or_create) so a flood of novel
         # session ids cannot grow the tracker store — an unknown or expired
         # session is answered without leaving a footprint, and the session
         # keeps the provider its compress call inferred rather than a default
         # from here.
-        _session_key = f"compress\x00{session_id}"
+        from headroom.ccr_http import session_key
+
+        _session_key = session_key(session_id)
         tracker = self.session_tracker_store.peek(_session_key)
         shared = self.shared_compress_sessions
         if shared is not None:
@@ -12165,6 +14296,19 @@ class OpenAIHandlerMixin:
                     tracker = current
         if tracker is None:
             return self._compress_usage_unknown_session(session_id)
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            # HEADROOM_STATE=none keeps no transcript to apply usage against;
+            # the session is live, so say "not applied" rather than 404.
+            return JSONResponse(
+                {
+                    "session_id": session_id,
+                    "frozen_message_count": tracker.get_frozen_message_count(),
+                    "applied": False,
+                    "reason": "no_transcript_retained",
+                }
+            )
         # No create, no LRU bump: the cache is only needed for its turn lock.
         comp_cache = self._peek_compression_cache(_session_key)
 
@@ -12428,6 +14572,7 @@ class OpenAIHandlerMixin:
         provider: str | None = None,
         *,
         verbatim: bool = False,
+        openai_key_fallback: bool = False,
         _upstream_request: httpx.Request | None = None,
         _model: str | None = None,
         _start_time: float | None = None,
@@ -12441,6 +14586,8 @@ class OpenAIHandlerMixin:
             provider: Optional provider name for stats (e.g., "openai", "anthropic", "gemini")
             verbatim: Skip the opt-in ``compress_passthrough`` Responses
                 compressor, so the body reaches the upstream unchanged.
+            openai_key_fallback: Apply the destination-scoped ``OPENAI_API_KEY``
+                fallback after Copilot auth (native OpenAI handlers only).
         """
         from fastapi.responses import Response
 
@@ -12458,6 +14605,8 @@ class OpenAIHandlerMixin:
 
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
+        if request.method == "POST" and path.endswith(_BILLABLE_PASSTHROUGH_SUFFIXES):
+            refuse_if_over_budget(self.cost_tracker)
         if provider == "anthropic" and endpoint_name == "models" and path.startswith("/v1/models/"):
             from headroom.providers.anthropic import sanitize_anthropic_model_id
 
@@ -12472,7 +14621,11 @@ class OpenAIHandlerMixin:
         # passthrough prefixes; joining those paths onto the base URL's own
         # path would double or misroot the upstream URL.
         origin_passthrough_url = resolve_origin_passthrough_url(base_url, path)
-        url = origin_passthrough_url or build_copilot_upstream_url(base_url, path)
+        url = origin_passthrough_url or build_copilot_upstream_url(
+            base_url,
+            path,
+            openai_compatible=is_openai_compatible_passthrough(provider, request.headers),
+        )
 
         # Preserve query string parameters
         if request.url.query:
@@ -12558,6 +14711,10 @@ class OpenAIHandlerMixin:
                     headers.pop(_hk, None)
 
         headers = await apply_copilot_api_auth(headers, url=url)
+        if openai_key_fallback:
+            headers = apply_openai_api_key_fallback(
+                headers, upstream_url=url, config=getattr(self, "config", None)
+            )
         # Cloudflare bot-management challenges our HTTP/2 fingerprint on
         # ChatGPT's sensitive account endpoints (/backend-api/me,
         # /backend-api/accounts/check), returning a 403 challenge page instead
@@ -12610,7 +14767,7 @@ class OpenAIHandlerMixin:
                 request.method,
                 path,
                 _path_for_log(url),
-                e,
+                repr(e),
             )
             from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
@@ -12623,7 +14780,7 @@ class OpenAIHandlerMixin:
                         hint=tls_hint,
                     )
                 ),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="application/json",
             )
         except httpx.RemoteProtocolError as e:
@@ -12753,11 +14910,13 @@ class OpenAIHandlerMixin:
         """Stream pass-through responses without buffering the upstream body."""
         from fastapi.responses import Response, StreamingResponse
 
-        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
-
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
-        url = build_copilot_upstream_url(base_url, path)
+        url = build_copilot_upstream_url(
+            base_url,
+            path,
+            openai_compatible=is_openai_compatible_passthrough(provider, request.headers),
+        )
         if request.url.query:
             url = f"{url}?{request.url.query}"
 
@@ -12823,7 +14982,7 @@ class OpenAIHandlerMixin:
                     request.method,
                     path,
                     _path_for_log(url),
-                    e,
+                    repr(e),
                 )
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
@@ -12836,7 +14995,7 @@ class OpenAIHandlerMixin:
                             hint=tls_hint,
                         )
                     ),
-                    status_code=502,
+                    status_code=gateway_timeout_status(e, 502),
                     media_type="application/json",
                 )
         else:
@@ -12886,10 +15045,9 @@ class OpenAIHandlerMixin:
                         if stream_state["ttfb_ms"] is None:
                             stream_state["ttfb_ms"] = (time.time() - start_time) * 1000
                         stream_state["total_bytes"] += len(chunk)
+                        # The shared SSE buffer parser drops oversized
+                        # unterminated events instead of keeping a sliding tail.
                         stream_state["sse_buffer"].extend(chunk)
-                        if len(stream_state["sse_buffer"]) > MAX_SSE_BUFFER_SIZE:
-                            tail = bytes(stream_state["sse_buffer"][-MAX_SSE_BUFFER_SIZE // 2 :])
-                            stream_state["sse_buffer"] = bytearray(tail)
 
                         _absorb_usage(
                             self._parse_sse_usage_from_buffer(stream_state, stream_provider)

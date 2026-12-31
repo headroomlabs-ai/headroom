@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "The directory listing below was produced by the build step.\n-rw-r--r--  1  builder  staff    1000  Nov  1 10:00  artifact_0.tar\n-rw-r--r--  1  builder  staff    1037  Nov  2 10:01  artifact_1.tar\n-rw-r--r--  1  builder  staff    1074  Nov  3 10:02  artifact_2.tar\n-rw-r--r--  1  builder  staff    1111  Nov  4 10:03  artifact_3.tar\n-rw-r--r--  1  builder  staff    1148  Nov  5 10:04  artifact_4.tar\n-rw-r--r--  1  builder  staff    1185  Nov  6 10:05  artifact_5.tar\nEvery artifact above is uploaded to the release bucket once the checksums have been verified by the signing service and the tag exists.",
+  "input_sha256": "0b7ed3cf4ed28c459026541f29e9f13bc946ca352049bf358e8b1b3ceb80f3fe",
+  "output": {
+    "cache_key": null,
+    "compressed": "directory listing below produced by build step.\n-rw-r--r-- 1 builder staff 1000 Nov 1 10:00 artifact_0.tar\n-rw-r--r-- 1 builder staff 1037 Nov 2 10:01 artifact_1.tar\n-rw-r--r-- 1 builder staff 1074 Nov 3 10:02 artifact_2.tar\n-rw-r--r-- 1 builder staff 1111 Nov 4 10:03 artifact_3.tar\n-rw-r--r-- 1 builder staff 1148 Nov 5 10:04 artifact_4.tar\n-rw-r--r-- 1 builder staff 1185 Nov 6 10:05 artifact_5.tar\nEvery artifact above uploaded release bucket once checksums been verified signing service and tag exists.",
+    "compressed_tokens": 76,
+    "compression_ratio": 0.8735632183908046,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "The directory listing below was produced by the build step.\n-rw-r--r--  1  builder  staff    1000  Nov  1 10:00  artifact_0.tar\n-rw-r--r--  1  builder  staff    1037  Nov  2 10:01  artifact_1.tar\n-rw-r--r--  1  builder  staff    1074  Nov  3 10:02  artifact_2.tar\n-rw-r--r--  1  builder  staff    1111  Nov  4 10:03  artifact_3.tar\n-rw-r--r--  1  builder  staff    1148  Nov  5 10:04  artifact_4.tar\n-rw-r--r--  1  builder  staff    1185  Nov  6 10:05  artifact_5.tar\nEvery artifact above is uploaded to the release bucket once the checksums have been verified by the signing service and the tag exists.",
+    "original_tokens": 87
+  },
+  "recorded_at": "2026-11-30T22:17:17.393252+00:00",
+  "transform": "kompress"
+}

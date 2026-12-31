@@ -1494,8 +1494,11 @@ def test_openai_responses_adapter_excludes_custom_tool_beside_compressed_functio
     assert new_payload["input"][3]["output"] == "compressed tool output"
 
 
-def test_openai_responses_cache_mode_never_batches_old_small_outputs():
-    """Cache mode: an appended output must not pull earlier outputs into a batch.
+@pytest.mark.parametrize("mode, prefix_mode", [("cache", "track"), ("token", "replay")])
+def test_openai_responses_cache_mode_never_batches_old_small_outputs(
+    monkeypatch, mode, prefix_mode
+):
+    """Cache mode or prefix replay: an appended output must not pull earlier outputs into a batch.
 
     Turn 1 forwards four small outputs raw (under the batch floor). Turn 2
     appends two more, crossing the floor. Batching then would rewrite the
@@ -1521,7 +1524,8 @@ def test_openai_responses_cache_mode_never_batches_old_small_outputs():
 
     router.compress = MethodType(compress, router)
     handler = _handler_with_router(router)
-    handler.config = SimpleNamespace(mode="cache")
+    handler.config = SimpleNamespace(mode=mode)
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
 
     def turn(count: int) -> dict:
         return {
@@ -1542,6 +1546,55 @@ def test_openai_responses_cache_mode_never_batches_old_small_outputs():
     assert calls == []
     assert modified is False
     assert second["input"][:4] == first["input"]
+
+
+def test_openai_responses_replay_batches_small_outputs_of_an_incremental_continuation(
+    monkeypatch,
+):
+    """Prefix replay: a ``previous_response_id`` body carries only new outputs.
+
+    None of them was forwarded before, so batching them cannot rewrite bytes
+    the provider already holds; six small outputs crossing the batch floor
+    are compressed together.
+    """
+    router = ContentRouter()
+    calls: list[str] = []
+    floor = OpenAIHandlerMixin.OPENAI_RESPONSES_ROUTER_MIN_BYTES
+    outputs = [" ".join(f"unit{index}_{token}" for token in range(12)) for index in range(6)]
+    assert all(len(output.encode("utf-8")) < floor for output in outputs)
+    assert sum(len(output.encode("utf-8")) for output in outputs) >= floor
+
+    def compress(self, content: str, **_kwargs):
+        calls.append(content)
+        compressed = content
+        for output in outputs:
+            compressed = compressed.replace(output, "x")
+        return RouterCompressionResult(
+            compressed=compressed,
+            original=content,
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+
+    router.compress = MethodType(compress, router)
+    handler = _handler_with_router(router)
+    handler.config = SimpleNamespace(mode="token")
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    payload = {
+        "model": "gpt-5",
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "local_shell_call_output", "call_id": f"c{index}", "output": output}
+            for index, output in enumerate(outputs)
+        ],
+    }
+
+    new_payload, modified, *_ = handler._compress_openai_responses_live_text_units_with_router(
+        payload, model="gpt-5", request_id="req_continuation"
+    )
+
+    assert len(calls) == 1
+    assert modified is True
+    assert new_payload["input"] != payload["input"]
 
 
 def test_openai_responses_adapter_compresses_historical_messages_not_current_user():

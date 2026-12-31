@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, cast
@@ -16,9 +17,18 @@ from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
-from .litellm import _convert_anthropic_tool, _convert_tool_choice
+from .litellm import (
+    _anthropic_usage_from_litellm,
+    _convert_anthropic_tool,
+    _convert_tool_choice,
+)
 
 logger = logging.getLogger(__name__)
+
+# Whole-phrase matches only: bare "rate"/"limit"/"model" also occur inside
+# "generate", "context length limit", "This model's maximum ...".
+_RATE_LIMIT_RE = re.compile(r"\brate[ _-]?limit|\btoo many requests\b|\b429\b")
+_NOT_FOUND_RE = re.compile(r"\bnot found\b|\b404\b")
 
 try:
     from any_llm import AnyLLM
@@ -27,6 +37,44 @@ try:
 except ImportError:
     ANYLLM_AVAILABLE = False
     AnyLLM = None  # type: ignore
+
+try:
+    from any_llm.providers.openai.base import BaseOpenAIProvider
+except ImportError:
+    BaseOpenAIProvider = None  # type: ignore
+
+
+def _accepts_stream_options(llm: Any) -> bool:
+    """Whether the any-llm adapter forwards ``stream_options`` to an OpenAI-style API.
+
+    Only adapters built on any-llm's OpenAI-compatible base are known to accept
+    it; native-SDK adapters (e.g. Groq/xAI in any-llm 1.12) pass unknown kwargs
+    straight to their SDK, which rejects them and breaks the stream.
+    """
+    return BaseOpenAIProvider is not None and isinstance(llm, BaseOpenAIProvider)
+
+
+def _status_of(exc: BaseException) -> int | None:
+    """Return a structured 4xx status carried by ``exc``, if any."""
+    response = getattr(exc, "response", None)
+    for value in (
+        getattr(exc, "status_code", None),
+        getattr(exc, "status", None),
+        getattr(response, "status_code", None),
+    ):
+        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 499:
+            return value
+    return None
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """``exc`` plus the provider exception any-llm wraps (original_exception/__cause__)."""
+    chain: list[BaseException] = []
+    nxt: BaseException | None = exc
+    while nxt is not None and nxt not in chain and len(chain) < 5:
+        chain.append(nxt)
+        nxt = getattr(nxt, "original_exception", None) or nxt.__cause__
+    return chain
 
 
 class AnyLLMBackend(Backend):
@@ -297,6 +345,10 @@ class AnyLLMBackend(Backend):
                 "messages": messages,
                 "stream": True,
             }
+            if _accepts_stream_options(self.llm):
+                # Ask for the trailing usage chunk; without it OpenAI-compatible
+                # providers report no token usage on a streamed turn.
+                kwargs["stream_options"] = {"include_usage": True}
 
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
@@ -351,8 +403,17 @@ class AnyLLMBackend(Backend):
             tool_calls: dict[int, dict[str, Any]] = {}
             tool_order: list[int] = []
             stop_reason = "end_turn"
+            # Real usage from the provider's trailing usage chunk (choices=[]),
+            # mapped like the non-streaming LiteLLM path; the per-delta
+            # ``output_tokens`` count above is only a fallback.
+            final_usage: dict[str, Any] | None = None
+            # An explicit completion_tokens=0 is a real count, not a missing one.
+            reported_output = False
 
             async for chunk in cast(AsyncIterator[Any], stream_response):
+                if getattr(chunk, "usage", None):
+                    final_usage = _anthropic_usage_from_litellm(chunk.usage)
+                    reported_output = getattr(chunk.usage, "completion_tokens", None) is not None
                 if not (hasattr(chunk, "choices") and chunk.choices):
                     continue
                 choice = chunk.choices[0]
@@ -452,12 +513,21 @@ class AnyLLMBackend(Backend):
                     data={"type": "content_block_stop", "index": current_block_index},
                 )
 
+            delta_usage: dict[str, Any] = {"output_tokens": output_tokens}
+            if final_usage is not None:
+                delta_usage = {
+                    **final_usage,
+                    "output_tokens": (
+                        final_usage["output_tokens"] if reported_output else output_tokens
+                    ),
+                }
+
             yield StreamEvent(
                 event_type="message_delta",
                 data={
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                    "usage": {"output_tokens": output_tokens},
+                    "usage": delta_usage,
                 },
             )
 
@@ -574,13 +644,32 @@ class AnyLLMBackend(Backend):
         # to the public vocabulary (see proxy/public_errors).
         error_message = client_message(e, format_exception_message(e))
         error_str = str(e).lower()
-        if "authentication" in error_str or "api_key" in error_str or "api key" in error_str:
+        # A status carried by the exception, or by the provider exception it
+        # wraps, wins over matching its text.
+        chain = _exception_chain(e)
+        upstream = next((s for s in map(_status_of, chain) if s is not None), None)
+        if upstream is not None:
+            status_code = upstream
+            error_type = {
+                401: "invalid_api_key" if openai_format else "authentication_error",
+                404: "model_not_found" if openai_format else "not_found_error",
+                429: "rate_limit_exceeded" if openai_format else "rate_limit_error",
+            }.get(upstream, "invalid_request_error")
+        elif "authentication" in error_str or "api_key" in error_str or "api key" in error_str:
             error_type = "invalid_api_key" if openai_format else "authentication_error"
             status_code = 401
-        elif "rate" in error_str or "limit" in error_str:
+        elif any(c.__name__ == "RateLimitError" for x in chain for c in type(x).__mro__):
+            # Typed throttling without a usable status (any-llm's RateLimitError).
             error_type = "rate_limit_exceeded" if openai_format else "rate_limit_error"
             status_code = 429
-        elif "not found" in error_str or "model" in error_str:
+        elif any(c.__name__ == "ModelNotFoundError" for x in chain for c in type(x).__mro__):
+            # Typed unknown model without a usable status (any-llm's ModelNotFoundError).
+            error_type = "model_not_found" if openai_format else "not_found_error"
+            status_code = 404
+        elif _RATE_LIMIT_RE.search(error_str):
+            error_type = "rate_limit_exceeded" if openai_format else "rate_limit_error"
+            status_code = 429
+        elif _NOT_FOUND_RE.search(error_str):
             error_type = "model_not_found" if openai_format else "not_found_error"
             status_code = 404
 

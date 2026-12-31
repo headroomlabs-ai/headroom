@@ -18,7 +18,6 @@ import time
 from collections.abc import Mapping
 from csv import DictWriter
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from typing import Any
 from headroom import paths as _paths
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.price_table_generation import complete_prices, generation_cached
 from headroom.proxy import project_name_policy
 from headroom.proxy.persistent_metrics import (
     MAX_LABEL_LENGTH,
@@ -334,7 +334,7 @@ def _normalize_model(value: Any) -> str:
 _MODEL_RESOLUTION_CACHE_MAXSIZE = 256
 
 
-@lru_cache(maxsize=_MODEL_RESOLUTION_CACHE_MAXSIZE)
+@generation_cached(maxsize=_MODEL_RESOLUTION_CACHE_MAXSIZE)
 def _resolve_litellm_model(model: str) -> str:
     """Resolve model name to one LiteLLM recognizes.
 
@@ -345,7 +345,7 @@ def _resolve_litellm_model(model: str) -> str:
     only when it maps to a priced model_cost key; otherwise falls through to the
     bare-prefix logic below. Fail-soft: pricing never breaks bookkeeping.
 
-    Bounded LRU cache, keyed by model name — see
+    Bounded LRU cache, keyed by model name and price-table generation — see
     ``_MODEL_RESOLUTION_CACHE_MAXSIZE`` above. Tests that mock the LiteLLM
     module across calls with the same model name must call
     ``_resolve_litellm_model.cache_clear()`` between cases, or results from
@@ -354,10 +354,9 @@ def _resolve_litellm_model(model: str) -> str:
     litellm = _get_litellm_module()
     if litellm is None:
         return model
+    from headroom.pricing.litellm_pricing import call_litellm, resolve_litellm_model
 
     try:
-        from headroom.pricing.litellm_pricing import resolve_litellm_model
-
         resolved = resolve_litellm_model(model)
         info = litellm.model_cost.get(resolved)
         if info and info.get("input_cost_per_token") is not None:
@@ -371,9 +370,9 @@ def _resolve_litellm_model(model: str) -> str:
 
     # litellm raises a bare Exception for a model it has not mapped, so this is
     # the narrowest catch that works. A miss means "not this spelling, try the
-    # provider prefixes next". Runs once per model (lru_cache above).
+    # provider prefixes next". Runs once per model and table (cache above).
     try:
-        litellm.cost_per_token(model=model, prompt_tokens=1, completion_tokens=0)
+        call_litellm(litellm.cost_per_token, model=model, prompt_tokens=1, completion_tokens=0)
         return model
     except Exception as exc:
         logger.debug(
@@ -392,7 +391,8 @@ def _resolve_litellm_model(model: str) -> str:
         if model.startswith(pattern):
             candidate = f"{prefix}{model}"
             try:
-                litellm.cost_per_token(
+                call_litellm(
+                    litellm.cost_per_token,
                     model=candidate,
                     prompt_tokens=1,
                     completion_tokens=0,
@@ -423,6 +423,7 @@ def _log_unpriced_model_once(model: str, field: str) -> None:
         )
 
 
+@complete_prices()
 def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
     """Estimate compression savings in USD from saved input tokens."""
     litellm = _get_litellm_module()
@@ -452,6 +453,7 @@ def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:
         return float(tokens_saved) * float(DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN)
 
 
+@complete_prices()
 def _estimate_output_savings_usd(model: str, tokens_saved: int) -> float:
     """Estimate output-shaping savings in USD from saved *output* tokens.
 
@@ -496,6 +498,7 @@ def _estimate_output_cost_usd(model: str, output_tokens: int) -> float:
     return _estimate_output_savings_usd(model, output_tokens)
 
 
+@complete_prices()
 def _estimate_cache_savings_usd(model: str, cache_read_tokens: int) -> float:
     """Estimate cache-read savings in USD — the discount delta vs list price.
 
@@ -541,6 +544,7 @@ def estimate_request_savings_usd(
     model: str,
     *,
     compression_tokens_saved: int = 0,
+    replayed_tokens_saved: int = 0,
     tool_schema_tokens_saved: int = 0,
     output_tokens_saved: int = 0,
     output_tokens: int = 0,
@@ -564,6 +568,11 @@ def estimate_request_savings_usd(
     :mod:`headroom.pricing.counterfactual`):
 
     * ``compression`` — live-zone content, which was never a cache read.
+      ``replayed_tokens_saved`` is the share of ``compression_tokens_saved``
+      that an earlier turn of the same conversation already removed. It is
+      priced as conversation history against this request's own cache mix: a
+      read to the extent the request was read from cache. With no mix it earns
+      nothing, because a read cannot be told from a re-write.
     * ``tool_schema`` — prefix content, which on a warm turn was *entirely* a
       cache read.
 
@@ -591,6 +600,7 @@ def estimate_request_savings_usd(
         Region,
         long_context_premium_avoided_usd,
         long_context_threshold,
+        price_deferred_tool_savings,
         price_savings,
         weakest_basis,
     )
@@ -608,9 +618,14 @@ def estimate_request_savings_usd(
     # Compression that kept the prompt under the threshold avoided the long
     # card on the whole request: the removed tokens are priced at that card,
     # and the forwarded input and generated output premiums are added on top.
-    forwarded = max(mix.billed, max(_coerce_int(local_input_tokens), 0))
+    # Decided on the billed count where the provider reported one, since its
+    # tier is what the premium is avoided against; the local count stands in
+    # only without a breakdown. A local count already over the threshold must
+    # not rule out a crossing the billed prompt made.
+    forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
     crossed = (
-        not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
+        forwarded <= threshold
+        and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
     def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
@@ -621,16 +636,28 @@ def estimate_request_savings_usd(
             region=region,
             long_context=long_tier,
             provider=provider,
-            # Matches the blended rate the flat estimators fall back to, so an
-            # unpriceable model reports the same dollars it always has.
+            # The blended rate the flat estimators fall back to. For a model the
+            # catalog lacks, it is split by the model family's cache ratios when
+            # the request reported a cache breakdown, and charged flat otherwise.
             fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
         )
 
+    compression_tokens = max(_coerce_int(compression_tokens_saved), 0)
+    replayed_tokens = min(max(_coerce_int(replayed_tokens_saved), 0), compression_tokens)
     compression = _price(
-        compression_tokens_saved, Region.LIVE_ZONE, long_tier=long_context or crossed
+        compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
-    tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
-    compression_usd = compression.usd
+    tool_schema = price_deferred_tool_savings(
+        max(_coerce_int(tool_schema_tokens_saved), 0),
+        model=model,
+        mix=mix,
+        provider=provider,
+        fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+    )
+    # Same tier as the fresh share: the uncompressed prompt would have carried
+    # both across the threshold.
+    replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)
+    compression_usd = compression.usd + (replayed.usd if mix.has_signal() else 0.0)
     if crossed:
         compression_usd += long_context_premium_avoided_usd(
             model,
@@ -642,7 +669,7 @@ def estimate_request_savings_usd(
 
     return {
         "compression": compression_usd,
-        "compression_list": compression.usd_list,
+        "compression_list": compression.usd_list + replayed.usd_list,
         "tool_schema": tool_schema.usd,
         "tool_schema_list": tool_schema.usd_list,
         "output_shaping": _estimate_output_savings_usd(
@@ -656,11 +683,13 @@ def estimate_request_savings_usd(
         # had no mix to work with reports the weaker of the two.
         "basis": weakest_basis(
             compression.basis if compression.tokens else None,
+            replayed.basis if replayed.tokens else None,
             tool_schema.basis if tool_schema.tokens else None,
         ),
     }
 
 
+@complete_prices()
 def _estimate_input_cost_usd(
     model: str,
     input_tokens: int,
@@ -668,15 +697,17 @@ def _estimate_input_cost_usd(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     uncached_input_tokens: int = 0,
+    cache_inferred: bool = False,
 ) -> float:
     """Estimate input spend in USD for a request.
 
     Uses provider cache pricing when a complete cache breakdown is available and
-    otherwise falls back to list-price input tokens.
+    otherwise falls back to list-price input tokens. Inferred cache writes are
+    the same tokens as uncached input, so they are not priced as a second bucket.
     """
     total_input_tokens = _coerce_int(input_tokens)
     cache_read = _coerce_int(cache_read_tokens)
-    cache_write = _coerce_int(cache_write_tokens)
+    cache_write = 0 if cache_inferred else _coerce_int(cache_write_tokens)
     uncached = _coerce_int(uncached_input_tokens)
 
     # Prefer the breakdown when callers supply segmented token counts.
@@ -1169,6 +1200,9 @@ class SavingsTracker:
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
         uncached_input_tokens: int = 0,
+        # True when the write count duplicates uncached input rather than a
+        # separately billed provider bucket.
+        cache_inferred: bool = False,
         total_input_tokens: int | None = None,
         total_input_cost_usd: float | None = None,
         # Mixed value types: per-layer dollars plus the string `basis` label
@@ -1176,8 +1210,12 @@ class SavingsTracker:
         # ``estimate_request_savings_usd``, which produces it.
         estimated_savings_usd: Mapping[str, Any] | None = None,
         timestamp: datetime | str | None = None,
+        # False for usage that belongs to a request already counted (a late
+        # gateway usage relay): tokens and cost move, request counts do not.
+        count_request: bool = True,
     ) -> bool:
         """Persist a canonical display-session update for every request."""
+        n = int(count_request)
         timestamp_dt = (
             _parse_timestamp(timestamp)
             if isinstance(timestamp, str)
@@ -1297,6 +1335,7 @@ class SavingsTracker:
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
             uncached_input_tokens=uncached_input_tokens,
+            cache_inferred=cache_inferred,
         )
 
         with self._lock:
@@ -1330,7 +1369,7 @@ class SavingsTracker:
                 6,
             )
 
-            lifetime["requests"] += 1
+            lifetime["requests"] += n
             lifetime["tokens_saved"] += delta_tokens_saved
             lifetime["compression_savings_usd"] = round(
                 lifetime["compression_savings_usd"] + delta_savings_usd,
@@ -1389,7 +1428,7 @@ class SavingsTracker:
                 session["started_at"] = _to_utc_iso(timestamp_dt)
                 self._state["display_session"] = session
 
-            session["requests"] += 1
+            session["requests"] += n
             session["tokens_saved"] += delta_tokens_saved
             session["compression_savings_usd"] = round(
                 session["compression_savings_usd"] + delta_savings_usd,
@@ -1427,7 +1466,7 @@ class SavingsTracker:
 
             self._record_by_model_locked(
                 model,
-                requests_delta=1,
+                requests_delta=n,
                 tokens_saved_delta=delta_tokens_saved,
                 tool_tokens_saved_delta=delta_tool_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
@@ -1438,7 +1477,7 @@ class SavingsTracker:
             self._record_project_locked(
                 project,
                 timestamp_dt=timestamp_dt,
-                requests_delta=1,
+                requests_delta=n,
                 tokens_saved_delta=delta_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
                 input_tokens_delta=delta_input_tokens,
@@ -1511,6 +1550,7 @@ class SavingsTracker:
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
             ),
         )
         # Cache-aware, like every other savings figure as of v6. ``tokens_saved``
@@ -1708,6 +1748,16 @@ class SavingsTracker:
             )
             result[model] = view
         return result
+
+    def lifetime_totals(self) -> dict[str, Any]:
+        """The persisted lifetime counters alone, without history or projects."""
+        with self._lock:
+            return dict(self._state["lifetime"])
+
+    @property
+    def persisted(self) -> bool:
+        """Whether the totals survive a restart (False in stateless mode)."""
+        return not self._stateless
 
     def lifetime_response(self) -> dict[str, Any]:
         """Return the durable aggregate used only by ``/stats-lifetime``."""
@@ -2261,7 +2311,7 @@ class SavingsTracker:
                 "by_model": self._state.get("by_model", {}),
                 "lifetime_metrics": lifetime_metrics,
             }
-            json_data = json.dumps(payload, indent=2)
+            json_data = json.dumps(payload, separators=(",", ":"))
 
             fd, tmp_path = tempfile.mkstemp(
                 dir=self._path.parent,

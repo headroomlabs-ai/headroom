@@ -51,6 +51,13 @@ pub trait CcrStore: Send + Sync {
     /// return 0 — see backend-specific docs.
     fn len(&self) -> usize;
 
+    /// Most entries the store keeps before evicting, when it has such a
+    /// bound; `None` when it has none or cannot say. A writer that needs
+    /// several entries to survive together checks this first.
+    fn capacity(&self) -> Option<usize> {
+        None
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

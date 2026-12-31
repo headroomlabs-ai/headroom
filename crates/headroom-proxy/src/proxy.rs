@@ -54,6 +54,11 @@ use headroom_core::compression_policy::CompressionPolicy;
 pub struct AppState {
     pub config: Arc<Config>,
     pub client: reqwest::Client,
+    /// Same settings as `client`, but never through an outbound proxy
+    /// (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, system settings). Every
+    /// request carrying the front relay proof goes through it, so the
+    /// proof reaches the configured Python upstream directly or not at all.
+    pub relay_client: reqwest::Client,
     /// PR-D1: AWS credentials source (the `aws-config` default chain,
     /// asked again before the cached credentials expire; see
     /// `bedrock::credentials`). `None` when the proxy boots
@@ -104,6 +109,30 @@ pub struct AppState {
 /// overhead).
 const DRIFT_DETECTOR_CAPACITY: usize = 1000;
 
+/// The upstream HTTP client. `direct` turns off every outbound proxy,
+/// environment and system alike; the generic client keeps honoring them.
+fn upstream_client(config: &Config, direct: bool) -> Result<reqwest::Client, ProxyError> {
+    let mut builder = reqwest::Client::builder();
+    // Corporate roots handed over as PEM files, added on top of the
+    // bundled + OS roots (see `crate::tls`).
+    for cert in crate::tls::extra_root_certificates() {
+        builder = builder.add_root_certificate(cert);
+    }
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .connect_timeout(config.upstream_connect_timeout)
+        .timeout(config.upstream_timeout)
+        // Don't auto-follow redirects: pass them through verbatim.
+        .redirect(reqwest::redirect::Policy::none())
+        // Pool needs to be allowed to be idle for long-lived streams.
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        // Both HTTP/1.1 and HTTP/2 negotiated via ALPN.
+        .build()
+        .map_err(ProxyError::Upstream)
+}
+
 impl AppState {
     pub fn new(config: Config) -> Result<Self, ProxyError> {
         // Two rustls crypto providers are linked into this binary (ring via
@@ -112,22 +141,8 @@ impl AppState {
         // dependency — would panic without one. Pin it before the first TLS
         // client is built. Idempotent; see `crate::tls`.
         crate::tls::install_process_crypto_provider();
-        let mut builder = reqwest::Client::builder();
-        // Corporate roots handed over as PEM files, added on top of the
-        // bundled + OS roots (see `crate::tls`).
-        for cert in crate::tls::extra_root_certificates() {
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder
-            .connect_timeout(config.upstream_connect_timeout)
-            .timeout(config.upstream_timeout)
-            // Don't auto-follow redirects: pass them through verbatim.
-            .redirect(reqwest::redirect::Policy::none())
-            // Pool needs to be allowed to be idle for long-lived streams.
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            // Both HTTP/1.1 and HTTP/2 negotiated via ALPN.
-            .build()
-            .map_err(ProxyError::Upstream)?;
+        let client = upstream_client(&config, false)?;
+        let relay_client = upstream_client(&config, true)?;
 
         // PR-D4: lazy ADC token source. Provider resolution is
         // deferred to first `bearer()` call so proxy startup stays
@@ -148,6 +163,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             client,
+            relay_client,
             bedrock_credentials: None,
             drift_state: DriftState::new(DRIFT_DETECTOR_CAPACITY),
             beta_sticky: cache_stabilization::beta_sticky::BetaStickyState::new(
@@ -556,12 +572,11 @@ pub(crate) async fn forward_http(
     // (not just auth_mode) in extensions lets downstream stages read
     // the gate they need directly — no per-stage `for_mode` call.
     //
-    // c3/6: when `auth_mode_policy_enforcement` is `Disabled` (default
-    // until c6/6), force the policy to PAYG regardless of classifier
-    // output. This means c4/6 + c5/6 only ship behaviour change when
-    // an operator opts in via the env var, so the PR sequence is
-    // safely landed in main without flipping the live wire on default
-    // users until the final commit.
+    // When `auth_mode_policy_enforcement` is `Disabled`, force the
+    // policy to PAYG regardless of classifier output. The default is
+    // `Enabled` (see `config.rs`); operators opt out via
+    // `HEADROOM_PROXY_AUTH_MODE_POLICY_ENFORCEMENT=disabled`, the same
+    // env var the Python proxy reads.
     let policy = if state.config.auth_mode_policy_enforcement.is_enabled() {
         CompressionPolicy::for_mode(auth_mode)
     } else {
@@ -623,6 +638,20 @@ pub(crate) async fn forward_http(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    let non_local = req
+        .extensions()
+        .get::<crate::inbound_auth::NonLocalCaller>()
+        .is_some();
+    // A same-host TLS terminator connects over loopback and an off-host one
+    // from a configured trusted gateway CIDR; honor their X-Forwarded-Proto
+    // for the browser-facing scheme. Any other remote peer gets plaintext
+    // `http`, not a client-supplied header.
+    let forwarded_proto = crate::headers::forwarded_proto_for_peer(
+        req.headers(),
+        client_addr.ip(),
+        &state.config.trusted_gateway_cidrs,
+    );
+
     // Build the outgoing headers off the incoming ones, then optionally drop
     // Host (rewrite_host=true => let reqwest set its own Host for the upstream).
     // PR-A5 (P5-49): strip internal `x-headroom-*` from upstream-bound
@@ -636,7 +665,7 @@ pub(crate) async fn forward_http(
     let mut outgoing_headers = build_forward_request_headers(
         req.headers(),
         client_addr.ip(),
-        "http",
+        forwarded_proto,
         forwarded_host.as_deref(),
         &request_id,
         strip_internal,
@@ -660,7 +689,12 @@ pub(crate) async fn forward_http(
              internal x-headroom-* headers forwarded to upstream"
         );
     }
-    if !state.config.rewrite_host {
+    // A local browser request relayed to the Python proxy must keep the
+    // authority the browser addressed (the front port, not the backend port),
+    // or the Python same-origin gate sees Origin != Host. Local callers are
+    // loopback peer + loopback Host (or hostless HTTP/1.0), and the non-local
+    // override below still replaces any host it relays for a remote caller.
+    if !state.config.rewrite_host || (!non_local && state.config.python_upstream) {
         if let Some(h) = req.headers().get(http::header::HOST) {
             outgoing_headers.insert(http::header::HOST, h.clone());
         }
@@ -668,18 +702,39 @@ pub(crate) async fn forward_http(
     // The upstream (the Python proxy) sees this process as a loopback
     // peer; never also hand it a loopback Host for a caller that is not
     // local here, or its local-only routes would treat that caller as local.
-    if req
-        .extensions()
-        .get::<crate::inbound_auth::NonLocalCaller>()
-        .is_some()
-    {
+    if non_local {
         if let Some(host) = crate::inbound_auth::host_override_for_non_local(
             outgoing_headers.get(http::header::HOST),
             &state.config.upstream,
+            state.config.python_upstream,
         ) {
             outgoing_headers.insert(http::header::HOST, host);
+            // The Python upstream can no longer judge this request's origin
+            // against the address the browser used, so judge it here.
+            if state.config.python_upstream {
+                crate::browser_origin::drop_verified_provenance(
+                    &mut outgoing_headers,
+                    forwarded_proto,
+                    forwarded_host.as_deref(),
+                    &state.config.trusted_browser_origins,
+                );
+            }
         }
     }
+    crate::inbound_auth::insert_relay_identity(
+        &mut outgoing_headers,
+        req.extensions(),
+        &state.config.upstream,
+        state.config.python_upstream,
+    );
+    // The proof only ever travels straight to the configured upstream: an
+    // outbound proxy from the environment would be one more party holding it.
+    let upstream_client = if outgoing_headers.contains_key(crate::inbound_auth::RELAY_PROOF_HEADER)
+    {
+        &state.relay_client
+    } else {
+        &state.client
+    };
 
     // ─── COMPRESSION GATE ──────────────────────────────────────────────
     //
@@ -1170,8 +1225,7 @@ pub(crate) async fn forward_http(
         // sets its own Content-Length from the body bytes — the
         // existing `build_forward_request_headers` already strips
         // the client-supplied Content-Length for us.
-        match state
-            .client
+        match upstream_client
             .request(reqwest_method, upstream_url.clone())
             .headers(outgoing_headers)
             .body(body_to_send)
@@ -1191,8 +1245,7 @@ pub(crate) async fn forward_http(
         let body_stream =
             TryStreamExt::map_err(req.into_body().into_data_stream(), std::io::Error::other);
         let reqwest_body = reqwest::Body::wrap_stream(body_stream);
-        match state
-            .client
+        match upstream_client
             .request(reqwest_method, upstream_url.clone())
             .headers(outgoing_headers)
             .body(reqwest_body)

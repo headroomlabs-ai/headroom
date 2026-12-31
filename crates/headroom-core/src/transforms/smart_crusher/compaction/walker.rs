@@ -37,6 +37,7 @@ use super::classifier::{classify_cell, CellClass};
 use super::compactor::{compact_with_store, CompactConfig};
 use super::formatter::{CsvSchemaFormatter, Formatter};
 use super::ir::OpaqueKind;
+use super::verify::decodes_to_with_ccr;
 use crate::ccr::CcrStore;
 
 use sha2::{Digest, Sha256};
@@ -121,9 +122,20 @@ fn walk_array(items: Vec<Value>, ctx: &DocumentCompactor) -> Value {
     // opaque cells with `<<ccr:HASH,…>>` markers, and without the store
     // those markers point at a key nothing ever wrote — `headroom_retrieve`
     // 404s and the cell's bytes are gone for good (#2694).
+    //
+    // A render replaces the array only if it decodes back to exactly
+    // `inner` (order, types and key order included), so the walker never
+    // emits a block that reads back as something else. Its CCR cells are
+    // checked against the payloads they stand for.
     let c = compact_with_store(&inner, &ctx.config, ctx.ccr_store.as_ref());
-    if c.was_compacted() {
-        Value::String(ctx.formatter.format(&c))
+    if !c.was_compacted() {
+        return Value::Array(inner);
+    }
+    let rendered = ctx.formatter.format(&c);
+    let store = ctx.ccr_store.clone();
+    let resolve = move |hash: &str| store.as_ref().and_then(|s| s.get(hash));
+    if ctx.formatter.name() != "csv-schema" || decodes_to_with_ccr(&rendered, &inner, &resolve) {
+        Value::String(rendered)
     } else {
         Value::Array(inner)
     }
@@ -155,6 +167,9 @@ fn walk_string(s: String, ctx: &DocumentCompactor) -> Value {
 /// or `[`) AND parses cleanly to Object/Array. Returns None otherwise —
 /// we don't recurse on bare scalars even if they parse.
 pub fn try_parse_json_container(s: &str) -> Option<Value> {
+    if super::unique_keys::has_serde_private_key(s) {
+        return None; // serde_json would not parse it to what it says
+    }
     let trimmed = s.trim_start();
     if !matches!(trimmed.chars().next(), Some('{') | Some('[')) {
         return None;

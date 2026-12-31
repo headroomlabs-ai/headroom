@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, cast
 from headroom.providers.claude import DEFAULT_API_URL as DEFAULT_ANTHROPIC_API_URL
 from headroom.providers.codex import DEFAULT_API_URL as DEFAULT_OPENAI_API_URL
 from headroom.providers.gemini import DEFAULT_API_URL as DEFAULT_GEMINI_API_URL
-from headroom.proxy.upstream_guard import is_safe_upstream_url
 
 DEFAULT_CLOUDCODE_API_URL = "https://cloudcode-pa.googleapis.com"
 DEFAULT_VERTEX_API_URL = "https://us-central1-aiplatform.googleapis.com"
@@ -93,22 +92,21 @@ class ProxyProviderRuntime:
             return self.api_targets.anthropic
         if headers.get("x-goog-api-key"):
             return self.api_targets.gemini
-        if headers.get("api-key"):
-            azure_base = headers.get("x-headroom-base-url", "")
-            # Same SSRF guard as `proxy_targets.select_passthrough_base_url`;
-            # both resolve a caller-named upstream (CVE-2026-77775).
-            if azure_base and is_safe_upstream_url(azure_base):
-                return azure_base.rstrip("/")
         return self.api_targets.openai
 
 
-def _normalize_api_url(url: str | None, *, default: str) -> str:
+def _normalize_api_url(url: str | None, *, default: str, keep_versioned_v1: bool = False) -> str:
     if not url:
         return default
 
     normalized = url.rstrip("/")
     if normalized.endswith("/v1"):
-        normalized = normalized[:-3]
+        from headroom.copilot_auth import _ends_in_version_segment
+
+        # ``https://gw/api/v3/v1``: the /v1 is part of a vendor path that is already
+        # versioned, so stripping it would send traffic to ``/api/v3`` instead.
+        if not (keep_versioned_v1 and _ends_in_version_segment(normalized[:-3])):
+            normalized = normalized[:-3]
     return normalized
 
 
@@ -179,7 +177,9 @@ def resolve_api_targets(overrides: ProviderApiOverrides) -> ProviderApiTargets:
     """Resolve normalized upstream provider targets from configured overrides."""
     from headroom.copilot_auth import is_copilot_upstream_url
 
-    openai = _normalize_api_url(overrides.openai, default=DEFAULT_OPENAI_API_URL)
+    openai = _normalize_api_url(
+        overrides.openai, default=DEFAULT_OPENAI_API_URL, keep_versioned_v1=True
+    )
 
     # GitHub Copilot serves BOTH its OpenAI surface (``/chat/completions``,
     # ``/responses``) and its Anthropic surface (``/v1/messages``, for Claude

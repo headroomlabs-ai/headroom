@@ -48,7 +48,8 @@ The command:
    `github.copilot.advanced.debug.overrideProxyUrl` (inline completions) and
    `github.copilot.advanced.debug.overrideCapiUrl` (chat), plus
    `chat.defaultToCopilotHarness` and `chat.editor.preferCopilotHarness` set to
-   `false` so new chats stay on VS Code's Local harness;
+   `false` and `chat.editor.localAgent.enabled` set to `true` so new chats stay
+   on VS Code's Local harness;
 4. keeps running until `Ctrl+C` so the local proxy is available to VS Code.
 
 Continue using Copilot's normal model picker. The request body—and therefore the
@@ -76,8 +77,10 @@ Copilot UI: user selects model M
 A chat running on VS Code's Copilot harness (Agent Host) ignores the endpoint
 overrides and bypasses Headroom, so the managed block keeps new chats on the
 Local harness. A chat keeps the engine it started with: start a new chat after
-running `headroom wrap vscode`. If you already set either harness setting
-yourself, Headroom leaves your value alone and warns when it is `true`.
+running `headroom wrap vscode`. VS Code 1.147 defaults both harness preferences
+to `true` and can switch the Local agent off by experiment, so all three are
+pinned. If you already set one yourself, Headroom leaves your value alone and
+warns when it sends chats to the Copilot harness.
 
 ## Safe settings lifecycle
 
@@ -195,7 +198,10 @@ or `GITHUB_COPILOT_ENTERPRISE_DOMAIN` before both `copilot-auth login` and
   about each such profile and prints the `--settings-file` path to configure it.
 - If only some chats are missing, they are running on the Copilot harness: start
   a new chat, and set `chat.defaultToCopilotHarness` and
-  `chat.editor.preferCopilotHarness` to `false` if you had set them to `true`.
+  `chat.editor.preferCopilotHarness` to `false` and `chat.editor.localAgent.enabled`
+  to `true` if you had set them otherwise. An organization policy
+  (`ChatEditorPreferCopilotHarness`, or managed sandbox enforcement) can force the
+  Copilot harness; the `ChatTemporaryDefaultToLocalHarness` policy forces the Local one.
 - Use `--port 8788` when the default port is occupied; settings update safely.
 - If Headroom refuses settings, repair the reported JSONC/marker conflict or use
   `--no-configure` and apply the printed settings manually.

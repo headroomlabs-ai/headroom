@@ -541,6 +541,7 @@ class HierarchicalMemory:
         new_content: str,
         supersede_time: datetime | None = None,
         auto_embed: bool = True,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Supersede an existing memory with a new version.
 
@@ -552,6 +553,7 @@ class HierarchicalMemory:
             new_content: Content for the new memory.
             supersede_time: When the supersession occurred (default: now).
             auto_embed: Whether to embed the new content.
+            metadata: Overlaid onto the old version's metadata for the new one.
 
         Returns:
             The new Memory that supersedes the old one.
@@ -572,6 +574,9 @@ class HierarchicalMemory:
             raise ValueError(f"Memory {old_memory_id} not found")
 
         # Create new memory with same scope
+        new_metadata = old_memory.metadata.copy()
+        if metadata:
+            new_metadata.update(metadata)
         new_memory = Memory(
             content=new_content,
             user_id=old_memory.user_id,
@@ -580,7 +585,7 @@ class HierarchicalMemory:
             turn_id=old_memory.turn_id,
             importance=old_memory.importance,
             entity_refs=old_memory.entity_refs.copy(),
-            metadata=old_memory.metadata.copy(),
+            metadata=new_metadata,
         )
 
         # Embed new content

@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
-import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import unquote
 
-from headroom._subprocess import pid_alive, run
+from headroom._subprocess import pid_alive, python_child_env, run
+from headroom.binaries import which_outside_cwd
 
 from ..proxy.bind_policy import OPEN_BIND_ACK_ENV
 from .health import probe_ready
@@ -24,6 +27,14 @@ from .state import load_manifest
 
 _STOP_POLL_ATTEMPTS = 30
 _STOP_POLL_DELAY = 0.1
+
+# Seconds each D-Bus socket connect may block. Kept small: the probe runs
+# inline before the readiness timeout, so a hung connect must fail fast and
+# let the caller fall back to a plain detached spawn.
+_BUS_PROBE_TIMEOUT_SECONDS = 1.0
+# One throwaway ``systemd-run --scope`` costs a manager round trip; bound it so
+# a wedged manager cannot hold up `headroom install start`.
+_SCOPE_PROBE_TIMEOUT_SECONDS = 5.0
 
 # Inside the container the proxy must listen on every interface so the
 # host-side published port (127.0.0.1:<port>) can reach it. The proxy refuses
@@ -81,14 +92,23 @@ def _container_runtime_is_podman() -> bool:
     override = os.environ.get("HEADROOM_CONTAINER_RUNTIME", "").strip().lower()
     if override:
         return override == "podman"
-    resolved = shutil.which("docker")
-    if not resolved:
+    found = which_outside_cwd("docker")
+    if not found:
         return False
+    resolved = str(found)
     try:
         real = os.path.realpath(resolved)
     except OSError:
         real = resolved
     return "podman" in os.path.basename(real).lower()
+
+
+def _docker_command() -> str:
+    """Resolve the docker CLI outside the cwd; fail closed when absent."""
+    found = which_outside_cwd("docker")
+    if found is None:
+        raise FileNotFoundError("docker was not found on PATH outside the current directory")
+    return str(found)
 
 
 def _deployment_env(manifest: DeploymentManifest) -> dict[str, str]:
@@ -102,16 +122,22 @@ def _deployment_env(manifest: DeploymentManifest) -> dict[str, str]:
 
 
 def resolve_headroom_command() -> list[str]:
-    """Resolve the most reliable command to invoke headroom."""
+    """Resolve the most reliable command to invoke headroom.
 
-    headroom_bin = shutil.which("headroom")
+    Only an absolute PATH hit outside the caller's working directory is
+    trusted, so a repo-planted ``headroom`` executable can never be persisted
+    into hooks, MCP specs, or supervisor scripts.
+    """
+
+    headroom_bin = which_outside_cwd("headroom")
     if headroom_bin:
-        return [headroom_bin]
-    return [sys.executable, "-m", "headroom.cli"]
+        return [str(headroom_bin)]
+    # -P: never import a `headroom/` folder from the caller's working directory.
+    return [sys.executable, "-P", "-m", "headroom.cli"]
 
 
 def _runtime_env(manifest: DeploymentManifest) -> dict[str, str]:
-    env = os.environ.copy()
+    env = python_child_env()
     env.update(manifest.base_env)
     env.update(_deployment_env(manifest))
     return env
@@ -135,17 +161,19 @@ def _mount_source(home: str, subdir: str) -> str:
     return f"{home}/{subdir}"
 
 
-def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
+def build_runtime_command(
+    manifest: DeploymentManifest, *, preserved_env: Mapping[str, str] | None = None
+) -> list[str]:
     """Build the raw foreground command that runs the proxy."""
 
     if manifest.runtime_kind == RuntimeKind.PYTHON.value:
-        return [sys.executable, "-m", "headroom.cli", "proxy", *manifest.proxy_args]
+        return [sys.executable, "-P", "-m", "headroom.cli", "proxy", *manifest.proxy_args]
 
     _ensure_host_dirs()
     home = str(Path.home())
     container_home = "/tmp/headroom-home"
     command = [
-        "docker",
+        _docker_command(),
         "run",
         "--rm",
         "--name",
@@ -222,6 +250,22 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
         # `--env HEADROOM_BACKEND=<value>`, diverging the container from its
         # deployment config.
         if name.startswith(PASSTHROUGH_ENV_PREFIXES) and name not in runtime_env:
+            command.extend(["--env", name])
+    # Env preserved from the previous container (see start_persistent_docker):
+    # bare `--env NAME` reads the value from the docker run subprocess env, so
+    # secrets never land in argv. Append before the image, never by position.
+    explicit_env = {
+        *runtime_env,
+        OPEN_BIND_ACK_ENV,
+        "HOME",
+        "HF_HOME",
+        "XDG_CACHE_HOME",
+        "PYTHONUNBUFFERED",
+        "HEADROOM_WORKSPACE_DIR",
+        "HEADROOM_CONFIG_DIR",
+    }
+    for name in sorted(preserved_env or ()):
+        if name not in explicit_env and name not in os.environ:
             command.extend(["--env", name])
     # The image ENTRYPOINT already runs `headroom proxy` (see Dockerfile), so
     # the args appended after the image name are only the proxy flags — never
@@ -408,6 +452,48 @@ def _process_identity(pid: int, manifest: DeploymentManifest) -> bool | None:
     )
 
 
+def _process_is_exiting(pid: int) -> bool:
+    """Return whether a process is exiting or already a zombie.
+
+    In that window the process image is torn down before the PID is reaped,
+    so the argv the identity check matches on is gone: ``ps`` reports a
+    placeholder such as ``(python3.13)`` or ``<defunct>`` instead, and psutil
+    raises ``ZombieProcess`` for the command line. The process is stopping,
+    not replaced by a different one (#4891).
+    """
+    try:
+        import psutil  # type: ignore[import-untyped]  # optional dependency
+
+        # Early return ONLY on a positive zombie match: a non-zombie psutil
+        # status must not short-circuit the native probes below — on macOS
+        # an exiting process reports ps state ``?E`` while psutil still sees
+        # it as running, and that is exactly the #4891 window.
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return True
+    except Exception:
+        pass
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.exists():
+        try:
+            state = proc_stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return False
+        return state in {"Z", "X"}
+    if sys.platform == "darwin":
+        try:
+            result = run(
+                ["ps", "-p", str(pid), "-o", "stat="],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        state = result.stdout.strip()
+        return result.returncode == 0 and ("Z" in state or "E" in state)
+    return False
+
+
 def _clear_pid(profile: str, *, expected_pid: int | None = None) -> None:
     path = pid_path(profile)
     if expected_pid is not None and _read_pid(profile) != expected_pid:
@@ -511,10 +597,164 @@ def run_foreground(manifest: DeploymentManifest) -> int:
             _clear_pid(manifest.profile, expected_pid=proc.pid)
 
 
+def _connect_unix(path: str) -> None:
+    """Connect to a Unix socket path, raising OSError if it is unreachable.
+
+    The connect is bounded so a socket whose accept queue is full (the
+    connect would block indefinitely) cannot stall the probe before the
+    readiness timeout starts.
+    """
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        # Without AF_UNIX we cannot verify any socket, so treat it as
+        # unreachable rather than silently claiming success.
+        raise OSError("AF_UNIX is unavailable; socket reachability cannot be probed")
+    with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
+        sock.settimeout(_BUS_PROBE_TIMEOUT_SECONDS)
+        sock.connect(path)
+
+
+def _unix_bus_paths(address: str) -> list[str]:
+    """Extract bounded Unix paths from a D-Bus address.
+
+    D-Bus addresses are comma-separated key=value fields; ``unix:path`` may be
+    percent-encoded and may carry options such as ``guid``. Multiple addresses
+    are separated by semicolons and tried in order.
+    """
+    paths: list[str] = []
+    for candidate in address.split(";"):
+        fields = candidate.split(",")
+        if not fields[0].startswith("unix:path="):
+            continue
+        path = unquote(fields[0].removeprefix("unix:path="))
+        if path:
+            paths.append(path)
+    return paths[:4]
+
+
+def _connect_bus(address: str) -> None:
+    """Probe the D-Bus address with bounded AF_UNIX connects."""
+    paths = _unix_bus_paths(address)
+    if not paths:
+        raise OSError("no verifiable Unix socket path in the D-Bus address")
+    errors: list[OSError] = []
+    for path in paths:
+        try:
+            _connect_unix(path)
+        except OSError as exc:
+            errors.append(exc)
+        else:
+            return
+    raise errors[0]
+
+
+def _user_bus_reachable() -> bool:
+    """A user systemd manager can be asked to create a scope."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        for path in (
+            Path(runtime_dir) / "bus",
+            Path(runtime_dir) / "systemd" / "private",
+        ):
+            try:
+                _connect_unix(str(path))
+            except OSError:
+                continue
+            return True
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not address:
+        return False
+    try:
+        _connect_bus(address)
+    except OSError:
+        return False
+    return True
+
+
+def _system_bus_reachable() -> bool:
+    """The system manager is reachable and we may talk to it.
+
+    A path that merely exists is not a manager: ping the socket, the same way
+    the user bus is probed, so a stale or foreign socket does not get picked.
+    """
+    getuid = getattr(os, "geteuid", None)
+    if getuid is None or getuid() != 0:
+        return False
+    try:
+        _connect_unix("/run/systemd/private")
+    except OSError:
+        return False
+    return True
+
+
+def _manager_can_create_scope(systemd_run: str, *, user: bool) -> bool:
+    """Whether this manager actually accepts a transient scope.
+
+    A reachable socket is not evidence: the manager can still refuse scopes
+    (no cgroup delegation, ``--user`` bus without a user manager, read-only
+    systemd, permissions), and then ``systemd-run`` exits before starting the
+    runner while the caller waits forever for a readiness that never comes.
+    Asking for the operation itself is the only check that answers the
+    question, so probe with a throwaway scope around a no-op command.
+    """
+    command = [systemd_run]
+    if user:
+        command.append("--user")
+    command += ["--scope", "--collect", "--quiet", "--", sys.executable, "-P", "-c", ""]
+    try:
+        probe = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_SCOPE_PROBE_TIMEOUT_SECONDS,
+            check=False,
+            env=python_child_env(),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _escape_caller_cgroup(command: list[str]) -> list[str]:
+    """Wrap ``command`` so it runs in a systemd scope of its own.
+
+    ``start_new_session`` leaves the session but not the caller's cgroup, so
+    when the caller is a systemd unit (e.g. ``Type=oneshot`` with the default
+    ``KillMode=control-group``) the child is killed the moment that unit
+    stops. ``systemd-run --scope`` puts it in a transient scope unit, which
+    the caller's teardown does not reach; scope mode also inherits the
+    caller's environment, unlike a transient service.
+
+    Left alone unless we are inside a systemd unit (``INVOCATION_ID``) *and*
+    a manager we can actually reach exists. Picking a manager that is not
+    reachable is worse than not escaping: ``systemd-run`` would exit before
+    starting the runner, and the caller waits for a readiness that never
+    comes. A system-level service has no user bus, so it only tries the
+    system manager, and only as root.
+    """
+    if _is_windows() or not os.environ.get("INVOCATION_ID"):
+        return command
+    found = which_outside_cwd("systemd-run")
+    if found is None:
+        return command
+    systemd_run = str(found)
+    if _user_bus_reachable() and _manager_can_create_scope(systemd_run, user=True):
+        manager = [systemd_run, "--user"]
+    elif _system_bus_reachable() and _manager_can_create_scope(systemd_run, user=False):
+        manager = [systemd_run]
+    else:
+        # No manager can create a scope: keep the direct spawn so the caller
+        # still starts the runner instead of waiting on a launch that failed.
+        return command
+    return [*manager, "--scope", "--collect", "--quiet", "--", *command]
+
+
 def start_detached_agent(profile: str) -> subprocess.Popen[str]:
     """Start `headroom install agent run` detached for the given profile."""
 
-    command = [*resolve_headroom_command(), "install", "agent", "run", "--profile", profile]
+    command = _escape_caller_cgroup(
+        [*resolve_headroom_command(), "install", "agent", "run", "--profile", profile]
+    )
     log_file_path = log_path(profile)
     log_file_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_file_path, "a", encoding="utf-8", errors="replace")  # noqa: SIM115
@@ -530,7 +770,7 @@ def start_detached_agent(profile: str) -> subprocess.Popen[str]:
     else:
         kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(command, **kwargs)
+        proc = subprocess.Popen(command, env=python_child_env(), **kwargs)
     finally:
         # The child has inherited the log file descriptor, so the parent's
         # copy is dead weight. Closing it (even when Popen raises) avoids
@@ -540,12 +780,125 @@ def start_detached_agent(profile: str) -> subprocess.Popen[str]:
     return proc
 
 
-def start_persistent_docker(manifest: DeploymentManifest) -> None:
+def pull_persistent_docker_image(manifest: DeploymentManifest) -> None:
+    """Pull the deployment's image so the next container recreate picks up new code."""
+
+    pull = run(
+        [_docker_command(), "pull", manifest.image],
+        capture_output=True,
+        text=True,
+    )
+    if pull.returncode != 0:
+        raise RuntimeError(f"docker pull failed: {_command_output(pull)}")
+
+
+def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
+    """Environment recorded on the deployment's current container, if any."""
+
+    try:
+        inspect = run(
+            [
+                _docker_command(),
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                "{{json .Config.Env}}",
+                manifest.container_name,
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return {}
+    if inspect.returncode != 0:
+        return {}
+    try:
+        entries = json.loads(inspect.stdout or "[]")
+    except ValueError:
+        return {}
+    env: dict[str, str] = {}
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, str) and "=" in entry:
+                name, value = entry.split("=", 1)
+                env[name] = value
+    return env
+
+
+# Env vars that form one rotating credential set. A member that would be
+# supplied with a different value (via the manifest or the caller's env) means
+# the set rotated: keeping other members from the previous container would pair
+# new AWS keys with an old AWS_SESSION_TOKEN, which makes Bedrock select
+# temporary-credential auth and reject every request. Supplied values equal to
+# the snapshot are unchanged credentials, so snapshot-only members such as the
+# matching session token are kept.
+_CREDENTIAL_ENV_GROUPS = (("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"),)
+
+
+def _preserved_env_to_pass(
+    manifest: DeploymentManifest, existing: Mapping[str, str]
+) -> dict[str, str]:
+    """Prefixed env the old container had that a rebuild would otherwise drop.
+
+    The run command is rebuilt from the manifest plus the caller's environment,
+    so a token or key exported only where the container was first started (e.g.
+    ``HEADROOM_PROXY_TOKEN``) vanished on restart/update. Values are passed to
+    Docker through the process env (``--env NAME``), never argv.
+    """
+
+    runtime_env = {**manifest.base_env, **_deployment_env(manifest)}
+
+    def supplied(name: str) -> str | None:
+        # build_runtime_command pins the manifest value and skips a host
+        # passthrough for the same name, so the manifest wins here too.
+        for source in (runtime_env, os.environ):
+            value = str(source.get(name) or "")
+            if value.strip():
+                return value
+        return None
+
+    rotated: set[str] = set()
+    for group in _CREDENTIAL_ENV_GROUPS:
+        supplied_group = {name: value for name in group if (value := supplied(name)) is not None}
+        if supplied_group and any(
+            existing.get(name) != value for name, value in supplied_group.items()
+        ):
+            rotated.update(group)
+    return {
+        name: value
+        for name, value in existing.items()
+        if name.startswith(PASSTHROUGH_ENV_PREFIXES)
+        and name not in runtime_env
+        and name not in os.environ
+        and name not in rotated
+    }
+
+
+def capture_persistent_docker_env(manifest: DeploymentManifest) -> dict[str, str]:
+    """Snapshot the current container's env before the container is removed."""
+
+    return _existing_container_env(manifest)
+
+
+def start_persistent_docker(
+    manifest: DeploymentManifest, *, existing_env: Mapping[str, str] | None = None
+) -> None:
     """Start a persistent Docker container with restart policy."""
 
-    command = build_runtime_command(manifest)
+    if existing_env is None:
+        existing_env = _existing_container_env(manifest)
+    preserved = _preserved_env_to_pass(manifest, existing_env)
+    command = build_runtime_command(manifest, preserved_env=preserved)
+    docker_bin = command[0]
+    passed_names = {
+        command[index + 1]
+        for index, part in enumerate(command)
+        if part == "--env" and index + 1 < len(command) and "=" not in command[index + 1]
+    }
+    run_env_values = {name: value for name, value in preserved.items() if name in passed_names}
     docker_cmd = [
-        "docker",
+        docker_bin,
         "run",
         "-d",
         "--restart",
@@ -555,26 +908,28 @@ def start_persistent_docker(manifest: DeploymentManifest) -> None:
         *command[5:],  # drop initial `docker run --rm --name ...`
     ]
     remove = run(
-        ["docker", "rm", "-f", manifest.container_name],
+        [docker_bin, "rm", "-f", manifest.container_name],
         capture_output=True,
         text=True,
     )
     _require_docker_success(remove, "docker rm")
-    subprocess.run(docker_cmd, check=True)
+    run_env = {**os.environ, **run_env_values} if run_env_values else None
+    subprocess.run(docker_cmd, check=True, env=run_env)
 
 
 def stop_runtime(manifest: DeploymentManifest) -> None:
     """Stop the raw runtime for the deployment."""
 
     if runtime_ownership(manifest) == "docker-supervisor":
+        docker_bin = _docker_command()
         stop = run(
-            ["docker", "stop", manifest.container_name],
+            [docker_bin, "stop", manifest.container_name],
             capture_output=True,
             text=True,
         )
         _require_docker_success(stop, "docker stop")
         remove = run(
-            ["docker", "rm", "-f", manifest.container_name],
+            [docker_bin, "rm", "-f", manifest.container_name],
             capture_output=True,
             text=True,
         )
@@ -606,7 +961,20 @@ def stop_runtime(manifest: DeploymentManifest) -> None:
         if not pid_alive(pid):
             _clear_pid(manifest.profile, expected_pid=pid)
             return
-        if _process_identity(pid, manifest) is False:
+        # After SIGTERM the exiting process briefly stops matching its own
+        # argv while the kernel tears it down (#4891); like the absent-task
+        # tolerance in stop_supervisor (#4468), that counts as stopping, not
+        # as a different process. The identity and exiting probes can also
+        # straddle the reap itself: if the PID is already gone by the time
+        # they run, that is stopped too. A live process that is not exiting
+        # and does not match still means the PID was reused. The same
+        # second liveness check also decides the final poll: if the PID is
+        # reaped between the poll's first check and this one, the stop is
+        # complete even though no further poll will run.
+        if _process_identity(pid, manifest) is False and not _process_is_exiting(pid):
+            if not pid_alive(pid):
+                _clear_pid(manifest.profile, expected_pid=pid)
+                return
             raise RuntimeError(
                 f"Cannot stop deployment '{manifest.profile}': runtime identity changed"
             )
@@ -675,8 +1043,12 @@ def runtime_status(manifest: DeploymentManifest) -> str:
     """Return a short status string for the deployment runtime."""
 
     if runtime_ownership(manifest) == "docker-supervisor":
+        try:
+            docker_bin = _docker_command()
+        except FileNotFoundError:
+            return "unknown"
         result = run(
-            ["docker", "ps", "--format", "{{.Names}}"],
+            [docker_bin, "ps", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
         )
@@ -745,7 +1117,7 @@ def _spawn_detached_restart(profile: str) -> None:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     else:
         popen_kwargs["start_new_session"] = True
-    subprocess.Popen(command, **popen_kwargs)
+    subprocess.Popen(command, env=python_child_env(), **popen_kwargs)
 
 
 def restart_current_deployment() -> dict[str, Any]:

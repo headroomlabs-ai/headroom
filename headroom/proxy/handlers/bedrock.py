@@ -84,6 +84,7 @@ class BedrockHandlerMixin:
             _strip_internal_headers,
             extract_tags,
             read_request_json_with_bytes,
+            refuse_if_over_budget,
         )
         from headroom.proxy.modes import is_cache_mode
         from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
@@ -91,6 +92,11 @@ class BedrockHandlerMixin:
 
         start_time = time.time()
         request_id = await self._next_request_id()  # type: ignore[attr-defined]
+
+        # An InvokeModel call bills the upstream gateway, so this route honours
+        # the same spend budget as the generation routes (#5149): refuse before
+        # the body is read or the upstream is contacted.
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
 
         base = self._bedrock_upstream_base()
         if base is None:
@@ -324,9 +330,10 @@ class BedrockHandlerMixin:
         except (httpx.ConnectError, httpx.TimeoutException) as err:
             logger.warning("[%s] %s upstream connect failed: %s", request_id, LOG_TAG, err)
             from headroom.proxy import public_errors
+            from headroom.proxy.upstream_watchdog import gateway_timeout_status
 
             return JSONResponse(
-                status_code=502,
+                status_code=gateway_timeout_status(err, 502),
                 content=public_errors.openai_error_body(
                     public_errors.classify_or_internal(err),
                     request_id=str(request_id),

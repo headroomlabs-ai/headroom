@@ -244,6 +244,8 @@ class ProxyConfig:
     ccr_context_tracking: bool = True
     ccr_proactive_expansion: bool = True
     ccr_max_proactive_expansions: int = 2
+    # Compressing turns after which a tracked context is no longer expanded (#709).
+    ccr_max_turn_distance: int = 10
 
     # Code-aware compression (disabled by default — use code graph tools instead)
     code_aware_enabled: bool = False
@@ -393,10 +395,11 @@ class ProxyConfig:
     # identical to today. When a set is given, only the named recognized
     # built-ins {smart_crusher, kompress, code_aware, search, log, tabular,
     # config, html, image} stay enabled and the rest are disabled at the
-    # ContentRouterConfig `enable_*` seam; `"*"` enables all. Names that are
-    # not recognized built-ins are ignored here (reserved for the
-    # `headroom.compressor` registry). CLI: --compressor <name1,name2>
-    # (repeatable); env: HEADROOM_COMPRESSORS.
+    # ContentRouterConfig `enable_*` seam; `"*"` enables all. Third-party
+    # `headroom.compressor` entry points are opted in explicitly as
+    # `entrypoint:<entry-point-name>`; bare names that are not recognized
+    # built-ins are rejected with a migration warning and never loaded. CLI:
+    # --compressor <name1,name2> (repeatable); env: HEADROOM_COMPRESSORS.
     compressors: set[str] | None = None
 
     # Timeouts
@@ -429,6 +432,13 @@ class ProxyConfig:
     # Probes go every 10s and give up after 6, so a dead link fails over after
     # about this + 60s. See headroom/proxy/tcp_keepalive.py.
     upstream_tcp_keepalive_seconds: int = 30
+    # Seconds a request may take to get its headers onto an upstream connection
+    # (pool wait, connect, TLS, HTTP/2 stream slot) before the watchdog fails it
+    # with 504 and recycles the shared client (0 disables). httpx's timeouts do
+    # not bound httpcore's internal HTTP/2 waits, so without this one jammed
+    # connection parks every request indefinitely. Never shorter than the
+    # request's own pool + connect timeouts. See headroom/proxy/upstream_watchdog.py.
+    upstream_watchdog_seconds: int = 60
     # Anthropic buffered reads can legitimately run longer than the generic
     # proxy request cap. Keep the generic timeout unchanged elsewhere.
     anthropic_buffered_request_timeout_seconds: int = 600
@@ -460,6 +470,10 @@ class ProxyConfig:
     memory_enabled: bool = False
     memory_backend: Literal["local", "qdrant-neo4j"] = "local"
     memory_db_path: str = ""  # Empty = auto: {cwd}/.headroom/memory.db
+    # Explicit directory holding the per-project memory stores (one subdir per
+    # project). Empty = derive from the strategy and, when the operator named
+    # one, from memory_db_path. See helpers.memory_storage_root_from_config.
+    memory_storage_root: str = ""
     # Per-project memory routing (GH #462). ``project`` (the new default)
     # gives each resolved workspace its own SQLite DB so cross-project
     # bleed becomes structurally impossible. ``user`` partitions by
@@ -467,7 +481,17 @@ class ProxyConfig:
     # behaviour (existing memories remain reachable here).
     memory_storage_mode: Literal["project", "user", "global"] = "project"
     memory_project_root_override: str = ""
+    # GH #4712: how a resolved cwd becomes a project key. ``cwd`` (default)
+    # is today's per-directory key. ``git`` keys on the repository's common
+    # git dir so linked worktrees and subdirectories of one repo share one
+    # memory DB.
+    memory_project_key_strategy: Literal["cwd", "git"] = "cwd"
     memory_inject_tools: bool = True
+    # GH #4888: proxy-run memory calls are withheld from the client, so the
+    # client's history shows the model's own text with no tool call behind it
+    # and the model saves again. ``text`` (default) appends a short receipt
+    # text block naming the calls that ran; ``off`` leaves the stream clean.
+    memory_tool_receipts: Literal["off", "text"] = "text"
     traffic_learning_enabled: bool = False
     traffic_learning_agent_type: str = "unknown"  # Which agent is being wrapped
     # Minimum evidence count before a learned pattern is persisted to memory.

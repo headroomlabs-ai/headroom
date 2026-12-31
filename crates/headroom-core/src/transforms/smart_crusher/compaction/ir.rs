@@ -15,6 +15,8 @@
 //! [`TabularCompactor`]: super::compactor::TabularCompactor
 //! [`Formatter`]: super::formatter::Formatter
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 /// What kind of opaque payload was substituted by CCR.
@@ -44,7 +46,8 @@ pub struct FieldSpec {
     pub name: String,
     /// Inferred type tag. One of: `"int"`, `"float"`, `"string"`,
     /// `"bool"`, `"null"`, `"json"` (cells render as JSON literals —
-    /// last-resort), `"ccr"` (cells are CCR pointers).
+    /// last-resort), `"table"` (every present, non-null cell is a
+    /// [`CellValue::Nested`] sub-compaction).
     pub type_tag: String,
     /// True if at least one row had this field absent or `null`.
     pub nullable: bool,
@@ -85,20 +88,68 @@ pub enum CellValue {
     Missing,
 }
 
-/// A row of a tabular compaction. Order and length match the parent
-/// table's [`Schema::fields`].
-#[derive(Debug, Clone)]
-pub struct Row(pub Vec<CellValue>);
+/// A row of a tabular compaction, stored sparsely as `(column, value)`
+/// pairs in ascending column order. Columns absent from the list are
+/// [`CellValue::Missing`], so a sparse row costs only the cells it holds
+/// instead of a dense `rows × columns` matrix.
+///
+/// Invariant (maintained by the constructors and the compactor): column
+/// indices are strictly increasing, in range for the parent table's
+/// [`Schema::fields`], and no entry is [`CellValue::Missing`].
+#[derive(Debug, Clone, Default)]
+pub struct Row(pub Vec<(usize, CellValue)>);
 
 impl Row {
+    /// Build a row from one cell per column, in column order; a
+    /// `Missing` cell leaves its column absent.
     pub fn new(cells: Vec<CellValue>) -> Self {
+        let cells = cells
+            .into_iter()
+            .enumerate()
+            .filter(|(_, cell)| !matches!(cell, CellValue::Missing))
+            .collect();
         Self(cells)
     }
+
+    /// Build a sparse row from `(column, value)` pairs, dropping any
+    /// `Missing` entries and sorting by column. Duplicate columns violate
+    /// the [`Row`] invariant.
+    pub fn from_sparse(mut cells: Vec<(usize, CellValue)>) -> Self {
+        cells.retain(|(_, cell)| !matches!(cell, CellValue::Missing));
+        cells.sort_by_key(|(column, _)| *column);
+        debug_assert!(
+            cells.windows(2).all(|w| w[0].0 < w[1].0),
+            "Row columns must be unique: {cells:?}"
+        );
+        Self(cells)
+    }
+
+    /// Number of present cells in the row.
     pub fn len(&self) -> usize {
         self.0.len()
     }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The cell at `col`, or `None` when the column is absent
+    /// ([`CellValue::Missing`]).
+    pub fn get(&self, col: usize) -> Option<&CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(&self.0[i].1)
+    }
+
+    /// Mutable access to the cell at `col`, if present.
+    pub fn get_mut(&mut self, col: usize) -> Option<&mut CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(&mut self.0[i].1)
+    }
+
+    /// Remove and return the cell at `col`, if present.
+    pub fn remove(&mut self, col: usize) -> Option<CellValue> {
+        let i = self.0.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(self.0.remove(i).1)
     }
 }
 
@@ -135,6 +186,9 @@ pub enum Compaction {
         buckets: Vec<Bucket>,
         /// Total rows across all buckets BEFORE row-dropping.
         original_count: usize,
+        /// Bucket index (into `buckets`) of each input row, in input
+        /// order. Lets a decoder put the rows back where they were.
+        order: Vec<usize>,
     },
     /// Single CCR pointer — top-level opaque content. Rare; usually
     /// CCR refs live inside table cells, not at the top.
@@ -149,6 +203,38 @@ pub enum Compaction {
 }
 
 impl Compaction {
+    /// The CCR hashes of every opaque blob in this tree, nested tables
+    /// included: what a render of it references, whatever the format
+    /// (text markers or structured `_ccr` cells). Sorted, so a writer
+    /// that walks it stores them in the same order every time.
+    pub fn opaque_hashes(&self) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![self];
+        while let Some(c) = stack.pop() {
+            let rows: Box<dyn Iterator<Item = &Row>> = match c {
+                Compaction::Table { rows, .. } => Box::new(rows.iter()),
+                Compaction::Buckets { buckets, .. } => {
+                    Box::new(buckets.iter().flat_map(|b| b.rows.iter()))
+                }
+                Compaction::OpaqueRef { ccr_hash, .. } => {
+                    out.insert(ccr_hash.as_str());
+                    continue;
+                }
+                Compaction::Untouched(_) => continue,
+            };
+            for (_, cell) in rows.flat_map(|r| r.0.iter()) {
+                match cell {
+                    CellValue::OpaqueRef { ccr_hash, .. } => {
+                        out.insert(ccr_hash.as_str());
+                    }
+                    CellValue::Nested(sub) => stack.push(sub),
+                    CellValue::Scalar(_) | CellValue::Missing => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Total kept rows in this compaction (sum across buckets if
     /// applicable). 0 for `OpaqueRef` and `Untouched`.
     pub fn kept_row_count(&self) -> usize {
@@ -237,6 +323,7 @@ mod tests {
                 },
             ],
             original_count: 10,
+            order: vec![0, 0, 1],
         };
         assert_eq!(c.kept_row_count(), 3);
         assert_eq!(c.original_row_count(), 10);

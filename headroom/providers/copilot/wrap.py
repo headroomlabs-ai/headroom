@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import click
@@ -39,6 +40,8 @@ def query_proxy_config(port: int) -> dict[str, Any] | None:
     except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError):
         return None
 
+    if not isinstance(payload, dict):
+        return None
     config = payload.get("config")
     if not isinstance(config, dict):
         return None
@@ -125,10 +128,22 @@ def _normalized_model_name(model: str | None) -> str:
     return value
 
 
+#: ``gpt-<major>`` with major >= 5 (gpt-5.4, gpt-6.1-sol, gpt-6-luna, ...).
+_GPT_MAJOR_RE = re.compile(r"gpt-(\d+)")
+
+
 def model_prefers_responses_api(model: str | None) -> bool:
-    """Return True for OpenAI reasoning models served via /responses."""
+    """Return True for OpenAI reasoning models served via /responses.
+
+    Copilot serves every GPT-5 and later model on ``/responses`` only, so the
+    check is on the major version rather than a fixed prefix list that a new
+    generation (``gpt-6.1-sol``) silently falls outside of.
+    """
     value = _normalized_model_name(model)
-    return value.startswith(("gpt-5", "o1", "o3"))
+    if value.startswith(("o1", "o3", "o4")):
+        return True
+    match = _GPT_MAJOR_RE.match(value)
+    return match is not None and int(match.group(1)) >= 5
 
 
 def copilot_model_from_args(
@@ -146,8 +161,39 @@ def copilot_model_from_args(
     return source.get("COPILOT_MODEL") or source.get("COPILOT_PROVIDER_MODEL_ID")
 
 
-def default_wire_api_for_model(model: str | None) -> str:
-    """Choose the Copilot OpenAI-compatible wire API for a model."""
+def _wire_api_from_supported_endpoints(endpoints: object) -> str | None:
+    """Map a Copilot ``/models`` entry's ``supported_endpoints`` to a wire API.
+
+    ``None`` when the entry lists both OpenAI wires (or neither): the family
+    rule then decides, matching the path the proxy itself picks.
+    """
+    if not isinstance(endpoints, list):
+        return None
+    chat = "/chat/completions" in endpoints
+    responses = "/responses" in endpoints
+    if chat == responses:
+        return None
+    return "responses" if responses else "completions"
+
+
+def default_wire_api_for_model(
+    model: str | None, models: Sequence[Mapping[str, Any]] | None = None
+) -> str:
+    """Choose the Copilot OpenAI-compatible wire API for a model.
+
+    ``models`` is Copilot's ``/models`` ``data`` list. A model served on only
+    one OpenAI wire gets that wire; otherwise the per-family rule (GPT-5+ and
+    o-series on ``responses``) applies. The proxy re-routes chat bodies by the
+    same family rule (``model_prefers_responses_api``), so the listing mainly
+    matters for models outside the GPT family (e.g. ``grok-*``).
+    """
+    wanted = _normalized_model_name(model)
+    for entry in models or ():
+        if str(entry.get("id", "")).lower() == wanted:
+            wire = _wire_api_from_supported_endpoints(entry.get("supported_endpoints"))
+            if wire is not None:
+                return wire
+            break
     return "responses" if model_prefers_responses_api(model) else "completions"
 
 

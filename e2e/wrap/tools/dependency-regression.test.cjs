@@ -20,7 +20,7 @@ if (process.argv[2] === '--serve') {
   const test = require('node:test');
   const assert = require('node:assert/strict');
   const http = require('node:http');
-  const { fork } = require('node:child_process');
+  const { fork, spawnSync } = require('node:child_process');
 
   // Bundled copies npm does not let overrides reach, so the npm pin itself has
   // to carry the fix. 12.2.2 is the first release that does.
@@ -34,6 +34,37 @@ if (process.argv[2] === '--serve') {
     }
     return true;
   };
+
+  test('the lockfile audits every installed npm bundled package', (t) => {
+    const locked = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package-lock.json'), 'utf8')).packages;
+    let count = 0;
+    function visit(nodeModules) {
+      if (!fs.existsSync(nodeModules)) return;
+      function check(directory) {
+        const manifest = path.join(directory, 'package.json');
+        if (!fs.existsSync(manifest)) return;
+        const installed = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        const key = path.relative(process.cwd(), directory).split(path.sep).join('/');
+        assert.ok(locked[key], `${key} is installed but absent from the audit lock`);
+        assert.equal(locked[key].version, installed.version, `${key} audit/install version mismatch`);
+        assert.equal(locked[key].inBundle, true, `${key} must be recorded as bundled`);
+        count++;
+        visit(path.join(directory, 'node_modules'));
+      }
+      for (const entry of fs.readdirSync(nodeModules, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const directory = path.join(nodeModules, entry.name);
+        if (entry.name.startsWith('@')) {
+          for (const child of fs.readdirSync(directory, { withFileTypes: true })) {
+            if (child.isDirectory()) check(path.join(directory, child.name));
+          }
+        } else check(directory);
+      }
+    }
+    visit(path.join(process.cwd(), 'node_modules', 'npm', 'node_modules'));
+    assert.ok(count > 0, 'no bundled npm packages were inspected');
+    t.diagnostic(`${count} installed bundled package entries match the audit lock`);
+  });
 
   test('npm bundles the fixed undici and ip-address instead of excepting them', () => {
     const exceptions = JSON.parse(
@@ -63,28 +94,57 @@ if (process.argv[2] === '--serve') {
     );
   });
 
+  test('OpenClaw reads and extracts a gzip tar archive', async () => {
+    const os = require('node:os');
+    const { execFileSync } = require('node:child_process');
+    const { pathToFileURL } = require('node:url');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-openclaw-archive-'));
+    const archive = path.join(directory, 'archive.tgz');
+    const extracted = path.join(directory, 'extracted');
+    try {
+      // GNU tar pads its output. Give gzip enough non-repeating data to stay
+      // below OpenClaw's expansion limit on both GNU tar and bsdtar.
+      const { randomBytes } = require('node:crypto');
+      const manifestText = JSON.stringify({ version: 1, fixture: randomBytes(512).toString('base64') });
+      fs.writeFileSync(path.join(directory, 'manifest.json'), manifestText);
+      fs.mkdirSync(extracted);
+      execFileSync('tar', ['-czf', archive, '-C', directory, 'manifest.json']);
+      const dist = path.join(process.cwd(), 'node_modules', 'openclaw', 'dist');
+      const workerModule = fs.readdirSync(dist).find((name) => name.startsWith('worker-bundle-archive-') && name.endsWith('.mjs'));
+      assert.ok(workerModule, 'installed OpenClaw worker archive module is missing');
+      const { n: readWorkerBundleArchiveManifest } = await import(pathToFileURL(path.join(dist, workerModule)).href);
+      const manifest = await readWorkerBundleArchiveManifest(archive, { maxEntries: 10, maxExpandedBytes: 1024 });
+      assert.equal(manifest.length, 1);
+      assert.equal(manifest[0].path, 'manifest.json');
+      assert.equal(manifest[0].size, Buffer.byteLength(manifestText));
+      const { extractArchive } = await import('openclaw/plugin-sdk/archive');
+      await extractArchive({ archivePath: archive, destDir: extracted, timeoutMs: 5000 });
+      assert.equal(fs.readFileSync(path.join(extracted, 'manifest.json'), 'utf8'), manifestText);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test('minimatch bounds the **/.. expansion instead of comparing every pair (GHSA-g3hv-75wg-m249)', () => {
     // The copy OpenClaw resolves, which the openclaw override pins.
     const fromOpenclaw = createRequire(
       path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'),
     );
-    const { Minimatch } = fromOpenclaw('minimatch');
-    const { partsMatch } = Minimatch.prototype;
-    assert.equal(typeof partsMatch, 'function', 'minimatch internals changed: rewrite this check');
-    let calls = 0;
-    Minimatch.prototype.partsMatch = function countedPartsMatch(...args) {
-      calls++;
-      return partsMatch.apply(this, args);
-    };
-    try {
-      // Each `**/../x/y` doubles the expanded pattern parts: 4096 here.
+    // Exercise public behavior in a bounded child process. Patched minimatch
+    // uses private methods, so instrumenting partsMatch no longer works.
+    const result = spawnSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
+      const { Minimatch } = require(process.argv[1]);
       const mm = new Minimatch('**/../x/y/'.repeat(12) + 'z', { optimizationLevel: 2 });
       assert.equal(mm.match('x/y/'.repeat(12) + 'z'), true);
-    } finally {
-      Minimatch.prototype.partsMatch = partsMatch;
-    }
-    // minimatch 10.2.6 compares every pair of parts: 8,386,560 calls.
-    assert.ok(calls < 100000, `${calls} pairwise part comparisons`);
+      assert.equal(mm.match('x/y/'.repeat(12) + 'not-z'), false);
+      assert.throws(
+        () => new Minimatch('**/../x/y/'.repeat(16) + 'z', { optimizationLevel: 2 }),
+        { name: 'RangeError', message: /too many patterns/ },
+      );
+    `, fromOpenclaw.resolve('minimatch')], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.error, undefined, `glob expansion exceeded its time bound: ${result.error}`);
+    assert.equal(result.status, 0, result.stderr);
   });
 
   test('unsupported charset with invalid gzip leaves the Express process healthy', async (t) => {

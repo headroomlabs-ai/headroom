@@ -43,6 +43,7 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -436,6 +437,17 @@ class LangConfig:
     # descendants individually while the top-level pass re-emits the whole
     # wrapper verbatim, duplicating content. Prefer the false negative.
     opaque_node_types: frozenset[str] | None = None
+    # Optional wrappers that prefix exactly one declaration (C++
+    # `template <...>`). The prefix is kept verbatim and the declaration it
+    # wraps is compressed, so the two stay attached.
+    prefix_wrapper_node_types: frozenset[str] | None = None
+    # Emit the output in source order instead of grouped by kind. C and C++
+    # declare before use: grouping moved a namespace above the `#define` or
+    # `constexpr` it uses, leaving output that parses but no longer compiles.
+    # JavaScript and TypeScript evaluate top-level code in order: grouping put
+    # `export const name = Base.name;` above `export class Base`, which reads
+    # the class before it exists.
+    source_ordered: bool = False
 
 
 _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
@@ -463,11 +475,12 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("function ", "const ", "let ", "var ", "export ", "require("),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.TYPESCRIPT: LangConfig(
         import_nodes=frozenset({"import_statement", "import_declaration"}),
         function_nodes=frozenset({"function_declaration", "method_definition"}),
-        class_nodes=frozenset({"class_declaration"}),
+        class_nodes=frozenset({"class_declaration", "abstract_class_declaration"}),
         type_nodes=frozenset({"interface_declaration", "type_alias_declaration"}),
         body_node_types=frozenset({"statement_block"}),
         decorator_node=None,
@@ -475,6 +488,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("interface ", "type ", ": string", ": number", ": boolean"),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.GO: LangConfig(
         import_nodes=frozenset({"import_declaration"}),
@@ -499,6 +513,12 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("fn ", "struct ", "impl ", "mod ", "use "),
         class_body_node_types=frozenset({"declaration_list"}),
+        # Inline modules (`mod tests { ... }`); `mod name;` has no body and
+        # is kept as written.
+        container_node_types=frozenset({"mod_item"}),
+        # `macro_rules!` is textually scoped: grouping moved a function or
+        # module above the macro it invokes.
+        source_ordered=True,
     ),
     CodeLanguage.JAVA: LangConfig(
         import_nodes=frozenset({"import_declaration"}),
@@ -523,6 +543,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         comment_prefix="//",
         uses_colon_after_signature=False,
         detection_hints=("#include", "typedef ", "int main("),
+        source_ordered=True,
     ),
     CodeLanguage.CPP: LangConfig(
         import_nodes=frozenset({"preproc_include"}),
@@ -534,7 +555,12 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         comment_prefix="//",
         uses_colon_after_signature=False,
         detection_hints=("#include", "namespace ", "class ", "::"),
-        class_body_node_types=frozenset({"field_declaration_list"}),
+        # `declaration_list` is the member list of namespaces and
+        # `extern "C" { ... }` blocks; classes use `field_declaration_list`.
+        class_body_node_types=frozenset({"field_declaration_list", "declaration_list"}),
+        container_node_types=frozenset({"namespace_definition", "linkage_specification"}),
+        prefix_wrapper_node_types=frozenset({"template_declaration"}),
+        source_ordered=True,
     ),
     CodeLanguage.PERL: LangConfig(
         import_nodes=frozenset({"use_statement", "use_version_statement"}),
@@ -647,6 +673,9 @@ class CodeStructure:
     # moves a definition across executable code, changing class bases,
     # decorators, or default expressions evaluated at definition time.
     reorder_unsafe: bool = False
+    # (start_byte, end_byte, text) per emitted top-level fragment, filled for
+    # languages with ``LangConfig.source_ordered``.
+    source_order: list[tuple[int, int, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -1002,6 +1031,33 @@ class _SymbolAnalysis:
     ref_counts: dict[str, int] = field(default_factory=dict)
     body_line_counts: dict[str, int] = field(default_factory=dict)
     bare_names: dict[str, str] = field(default_factory=dict)  # qname -> short_name
+    # Short name -> first qualified key in `calls` ending in `.short_name`,
+    # built on first use. `calls` is complete before the analysis is built.
+    _calls_by_short_name: dict[str, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def call_key(self, func_name: str) -> str | None:
+        """The `calls` key for a function: its own name, else the first
+        qualified key ending in `.func_name` (insertion order).
+
+        Scanning every key for each compressed body was quadratic in the
+        number of functions; the index makes it a lookup.
+        """
+        if func_name in self.calls:
+            return func_name
+        if "." in func_name:
+            # Not a bare identifier: keep the plain suffix scan.
+            suffix = f".{func_name}"
+            return next((k for k in self.calls if k.endswith(suffix)), None)
+        index = self._calls_by_short_name
+        if index is None:
+            index = {}
+            for key in self.calls:
+                if "." in key:
+                    index.setdefault(key.rsplit(".", 1)[1], key)
+            self._calls_by_short_name = index
+        return index.get(func_name)
 
 
 class CodeAwareCompressor(Transform):
@@ -1444,11 +1500,31 @@ class CodeAwareCompressor(Transform):
 
             # Verify syntax validity (checks both ERROR and MISSING nodes)
             syntax_valid = self._verify_syntax(compressed, detected_lang)
-            original_syntax_valid = True
 
-            if not syntax_valid and detected_lang == CodeLanguage.PYTHON:
-                original_syntax_valid = self._verify_syntax(code, detected_lang)
-                if original_syntax_valid:
+            if not syntax_valid:
+                # Blame the compressor only for input that parsed. Fragments
+                # (a Read with an offset, a file cut mid-function, grep
+                # context) were invalid before compression; counting them
+                # would warn about the grammar and trip the breaker, pausing
+                # compression of valid files in that language.
+                if not self._verify_syntax(code, detected_lang):
+                    logger.debug(
+                        "Code input for %s (%d tokens) is not valid syntax, returning original",
+                        detected_lang.value,
+                        original_tokens,
+                    )
+                    return CodeCompressionResult(
+                        compressed=code,
+                        original=code,
+                        original_tokens=original_tokens,
+                        compressed_tokens=original_tokens,
+                        compression_ratio=1.0,
+                        language=detected_lang,
+                        language_confidence=confidence,
+                        # The original goes back unchanged and it does not parse.
+                        syntax_valid=False,
+                    )
+                if detected_lang == CodeLanguage.PYTHON:
                     compressed, structure, symbol_scores = self._compress_with_ast(
                         code,
                         detected_lang,
@@ -1499,28 +1575,48 @@ class CodeAwareCompressor(Transform):
                     syntax_valid=True,
                 )
 
-            # Store in CCR if significant compression
+            # Every cut needs a stored original behind its marker. A cut the
+            # marker eats up, or one the store refuses, sends the code back whole.
             cache_key = None
-            if self.config.enable_ccr and ratio < 0.8:
-                cache_key = self._store_in_ccr(code, compressed, original_tokens)
-                if cache_key:
-                    from .compression_summary import summarize_compressed_code
+            if self.config.enable_ccr and compressed != code:
+                from .compression_summary import summarize_compressed_code
 
-                    code_summary = summarize_compressed_code(
-                        structure.function_bodies,
-                        len(structure.function_bodies),
-                    )
-                    summary_str = f" {code_summary}." if code_summary else ""
+                code_summary = summarize_compressed_code(
+                    structure.function_bodies,
+                    len(structure.function_bodies),
+                )
+                summary_str = f" {code_summary}." if code_summary else ""
+                ttl_min = max(1, self.config.ccr_ttl // 60)
+                comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
 
-                    # Use the actual config attribute (not the wrong name)
-                    ttl_min = max(1, self.config.ccr_ttl // 60)
-                    comment_prefix = _LANG_CONFIGS[detected_lang].comment_prefix
-                    compressed += (
-                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens compressed."
-                        f"{summary_str}"
-                        f" Retrieve more: hash={cache_key}."
+                def _marker(key: str) -> str:
+                    return (
+                        f"\n{comment_prefix} [{original_tokens - compressed_tokens} tokens"
+                        f" compressed.{summary_str} Retrieve more: hash={key}."
                         f" Expires in {ttl_min}m.]"
                     )
+
+                # The store key is SHA-256(original)[:24], so the final marker
+                # is sized with its real hash before anything is stored: a
+                # stand-in of equal length can tokenize differently.
+                key = hashlib.sha256(code.encode()).hexdigest()[:24]
+                marked_tokens = self._estimate_tokens(compressed + _marker(key), tokenizer)
+                if marked_tokens < original_tokens:
+                    cache_key = self._store_in_ccr(code, compressed, original_tokens)
+                if cache_key != key:
+                    return CodeCompressionResult(
+                        compressed=code,
+                        original=code,
+                        original_tokens=original_tokens,
+                        compressed_tokens=original_tokens,
+                        compression_ratio=1.0,
+                        language=detected_lang,
+                        language_confidence=confidence,
+                        syntax_valid=True,
+                    )
+                compressed += _marker(cache_key)
+                compressed_tokens = marked_tokens
+                ratio = compressed_tokens / max(original_tokens, 1)
 
             return CodeCompressionResult(
                 compressed=compressed,
@@ -1554,6 +1650,26 @@ class CodeAwareCompressor(Transform):
             )
 
     def _compress_with_ast(
+        self,
+        code: str,
+        language: CodeLanguage,
+        context: str,
+        tokenizer: Tokenizer | None = None,
+        recover_invalid_python_nodes: bool = False,
+    ) -> tuple[str, CodeStructure, dict[str, float]]:
+        """`_compress_with_ast_body`, then drop the per-thread source cache.
+
+        `_code_bytes` / `_code_lines` cache the file being compressed; clearing
+        them here keeps an idle worker thread from holding its last file.
+        """
+        try:
+            return self._compress_with_ast_body(
+                code, language, context, tokenizer, recover_invalid_python_nodes
+            )
+        finally:
+            _clear_source_cache()
+
+    def _compress_with_ast_body(
         self,
         code: str,
         language: CodeLanguage,
@@ -1624,7 +1740,10 @@ class CodeAwareCompressor(Transform):
             return code, structure, {}
 
         # Assemble compressed code
-        compressed = self._assemble_compressed(structure, language)
+        if lang_config and lang_config.source_ordered:
+            compressed = _assemble_in_source_order(structure, code)
+        else:
+            compressed = self._assemble_compressed(structure, language)
 
         # Expose scores with short names for the public API
         symbol_scores: dict[str, float] = {}
@@ -1694,14 +1813,41 @@ class CodeAwareCompressor(Transform):
                 # Check if this export wraps a function or class
                 has_func_or_class = False
                 for child in node.children:
-                    if (
-                        child.type in lang_config.function_nodes
-                        or child.type in lang_config.class_nodes
-                    ):
+                    # A class goes through the class path so its methods
+                    # compress: the function path looks for a function body,
+                    # finds a class body and keeps the class whole.
+                    # `export default class {}` is an anonymous `class` node.
+                    is_class = child.type in lang_config.class_nodes or child.type == "class"
+                    if child.type in lang_config.function_nodes or is_class:
                         has_func_or_class = True
-                        compressed = self._compress_function_ast(
-                            child, code, language, lang_config, body_limits, analysis
-                        )
+                        # A one-line class has nothing to compress, and the
+                        # class path's line-based rebuild repeats its body.
+                        multi_line = child.start_point[0] != child.end_point[0]
+                        if is_class and multi_line:
+                            # The export owns what follows the class (a
+                            # comment, a `;`): `export_suffix` below copies it
+                            # once, as `_compress_prefix_wrapper` does.
+                            compressed = self._compress_class_ast(
+                                child,
+                                code,
+                                language,
+                                lang_config,
+                                body_limits,
+                                analysis,
+                                owns_terminator=False,
+                            )
+                        else:
+                            # The export owns what follows the definition here
+                            # too (`export default class {} // note`).
+                            compressed = self._compress_function_ast(
+                                child,
+                                code,
+                                language,
+                                lang_config,
+                                body_limits,
+                                analysis,
+                                trailing_comments=False,
+                            )
                         # Reconstruct export with compressed inner definition
                         export_prefix = _slice_code_bytes(code, node.start_byte, child.start_byte)
                         export_suffix = _slice_code_bytes(code, child.end_byte, node.end_byte)
@@ -1765,11 +1911,36 @@ class CodeAwareCompressor(Transform):
                 captured_byte_ranges.append((node.start_byte, node.end_byte))
                 return
 
+            if (
+                lang_config.prefix_wrapper_node_types
+                and node_type in lang_config.prefix_wrapper_node_types
+            ):
+                wrapped = self._compress_prefix_wrapper(
+                    node, code, language, lang_config, body_limits, analysis
+                )
+                if wrapped is None:
+                    # Nothing compressible inside (a template alias or
+                    # prototype): leave it uncaptured, unvisited, so the
+                    # top-level sweep keeps it verbatim.
+                    return
+                compressed, wraps_class = wrapped
+                leading = _get_leading_comment_text(node, code, captured_byte_ranges)
+                target = (
+                    structure.class_definitions if wraps_class else structure.function_signatures
+                )
+                target.append(leading + _validated_candidate(node, compressed))
+                captured_byte_ranges.append((node.start_byte, node.end_byte))
+                return
+
             if lang_config.container_node_types and node_type in lang_config.container_node_types:
+                # Attributes and doc comments stay on the container
+                # (`#[cfg(test)]` on `mod tests`); detached, a dangling
+                # attribute would decorate whatever came next.
+                leading = _get_leading_comment_text(node, code, captured_byte_ranges)
                 compressed = self._compress_class_ast(
                     node, code, language, lang_config, body_limits, analysis
                 )
-                structure.class_definitions.append(_validated_candidate(node, compressed))
+                structure.class_definitions.append(leading + _validated_candidate(node, compressed))
                 captured_byte_ranges.append((node.start_byte, node.end_byte))
                 return
 
@@ -1824,7 +1995,46 @@ class CodeAwareCompressor(Transform):
             for child in node.children:
                 visit(child)
 
-        visit(root)
+        # Visit each top-level node with a rollback point. A wrapper no handler
+        # recognizes (a C/C++ include guard or `#ifdef`, a TypeScript
+        # `namespace`, a Python `if` block) is recursed into, so declarations
+        # inside it get captured and compressed on their own, while the sweep
+        # below re-emits the uncaptured wrapper verbatim: the output would hold
+        # its content twice. When that happens, undo the nested captures and
+        # let the wrapper go out verbatim, once. Only the root needs this: the
+        # sweep is the one place uncaptured nodes are re-emitted.
+        list_fields = [
+            name
+            for name, value in vars(structure).items()
+            if isinstance(value, list) and name != "source_order"
+        ]
+        for child in root.children:
+            # Lengths, not copies: the buckets and `import_entries` only grow
+            # while a root node is visited, so truncating undoes it. Copying
+            # them per root node made a 16,000-line barrel file take seconds.
+            lengths_before = {name: len(getattr(structure, name)) for name in list_fields}
+            captured_before = len(captured_byte_ranges)
+            imports_before = len(import_entries)
+            visit(child)
+            child_range = (child.start_byte, child.end_byte)
+            nested_captures = any(
+                child.start_byte <= start and end <= child.end_byte
+                for start, end in captured_byte_ranges[captured_before:]
+            )
+            # Only this visit can have captured the root node's own range, so
+            # look in its additions: a lookup in the whole list was quadratic.
+            if nested_captures and child_range not in captured_byte_ranges[captured_before:]:
+                for name, length in lengths_before.items():
+                    del getattr(structure, name)[length:]
+                del captured_byte_ranges[captured_before:]
+                # Dicts keep insertion order, so the visit's entries are last.
+                while len(import_entries) > imports_before:
+                    import_entries.popitem()
+            elif lang_config.source_ordered:
+                # Whatever this root node added to the buckets is its text.
+                for name in list_fields:
+                    for text in getattr(structure, name)[lengths_before[name] :]:
+                        structure.source_order.append((child.start_byte, child.end_byte, text))
 
         # Capture top-level code that wasn't handled by any of the above.
         # This preserves global variables, constants, if __name__ blocks,
@@ -1844,9 +2054,11 @@ class CodeAwareCompressor(Transform):
         if lang_config.decorator_node:
             declaration_nodes = declaration_nodes | {lang_config.decorator_node}
         saw_top_level_code = False
+        # A set: a list lookup per root node made this sweep quadratic.
+        captured_ranges = set(captured_byte_ranges)
         for child in root.children:
             child_range = (child.start_byte, child.end_byte)
-            if child_range in captured_byte_ranges:
+            if child_range in captured_ranges:
                 # Python runs top-level statements in source order. An import
                 # that follows executable code cannot be hoisted above it:
                 # `import sys; sys.path.insert(0, 'vendor'); import plugin`
@@ -1882,6 +2094,8 @@ class CodeAwareCompressor(Transform):
                 else:
                     structure.top_level_code.append(text)
                     saw_top_level_code = True
+                if lang_config.source_ordered:
+                    structure.source_order.append((child.start_byte, child.end_byte, text))
 
         if demoted_import_starts:
             # Python only: the import branch above is the sole producer of
@@ -1906,11 +2120,17 @@ class CodeAwareCompressor(Transform):
         lang_config: LangConfig,
         body_limits: dict[str, int],
         analysis: _SymbolAnalysis,
+        *,
+        trailing_comments: bool = True,
     ) -> str:
         """Compress a function/class/impl block using AST body detection.
 
         Uses the AST to find the body node directly instead of string-scanning
         for '{' or ':'. Works for all languages via lang_config.body_node_types.
+
+        `trailing_comments=False` stops the output at the node's own end, for
+        a caller that copies what follows it (`export default class {} // c`
+        holds the comment as a child of the export, not of the class).
 
         Key insight: tree-sitter byte offsets may not include leading whitespace
         on the first line. We use LINE-based slicing from the original code to
@@ -1919,9 +2139,9 @@ class CodeAwareCompressor(Transform):
         # Use line-based slicing from original code (not byte offsets) to
         # preserve indentation. This is critical for nested definitions
         # (methods inside classes).
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
-        node_lines = _get_node_lines(node, code_lines)
+        node_lines = _get_exact_node_lines(node, code_lines, trailing_comments=trailing_comments)
         node_text = "\n".join(node_lines)
 
         func_name = _get_definition_name(node)
@@ -1985,7 +2205,12 @@ class CodeAwareCompressor(Transform):
                 # than starting one of its own.
                 opening_brace_line = body_lines[0]
                 body_lines = body_lines[1:]
-            if body_lines and body_lines[-1].strip().endswith("}"):
+            # The parsed `}` also finds the closer when a comment follows it on
+            # its row (`} // end work`, `return t; } // done`). The grammar
+            # puts such a comment inside the body, after the `}`.
+            if body_lines and (
+                body_lines[-1].strip().endswith("}") or _ends_with_closing_brace(body_node)
+            ):
                 closing_brace_line = body_lines[-1]
                 body_lines = body_lines[:-1]
 
@@ -2109,6 +2334,19 @@ class CodeAwareCompressor(Transform):
                 continue
             body_stmts.append((child.start_point[0], child.end_point[0]))
 
+        # A statement on the signature row (`work() { this.start();`) is already
+        # in the signature line, and one on the closing-brace row
+        # (`return t; }`) in the closing line: keep only their other rows, or
+        # the shared row is emitted twice.
+        if _brace_in_signature or closing_brace_line is not None:
+            first_free = body_start_line + 1 if _brace_in_signature else -1
+            last_free = body_end_line - 1 if closing_brace_line is not None else body_end_line
+            body_stmts = [
+                (max(start_row, first_free), min(end_row, last_free))
+                for start_row, end_row in body_stmts
+                if max(start_row, first_free) <= min(end_row, last_free)
+            ]
+
         # Statements can share a physical line (`a = 1; b = 2`). Lines are kept
         # whole, so merge overlapping ranges into one entry: keeping both would
         # duplicate the shared line, and dropping the later range would lose
@@ -2191,18 +2429,23 @@ class CodeAwareCompressor(Transform):
         lang_config: LangConfig,
         body_limits: dict[str, int],
         analysis: _SymbolAnalysis,
+        *,
+        owns_terminator: bool = True,
     ) -> str:
         """Compress a class by individually compressing each method.
 
         Preserves class-level attributes, type annotations, and decorators
         while compressing method bodies individually. This ensures correct
         indentation for each method's omitted-body comment.
+
+        `owns_terminator=False` stops the output at the class's own end: a
+        prefix wrapper (`template <class T> class A {...} /* note */;`) holds
+        the comment and `;` as its children and emits them itself.
         """
         # Use line-based extraction to preserve indentation
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
         node_lines = _get_node_lines(node, code_lines)
-        node_text = "\n".join(node_lines)
 
         # Find the class/member container. For some languages this is not the
         # same node type as a function body's executable block.
@@ -2213,8 +2456,35 @@ class CodeAwareCompressor(Transform):
                 body_node = child
                 break
 
-        if body_node is None:
-            return node_text
+        # Bodiless declarations (`mod a;`, `extern "C" int f();`) and one-line
+        # ones (`mod ffi { pub struct Handle; }`) have nothing to compress:
+        # keep exactly their own text. The line-based rebuild below would
+        # repeat a one-line body after its header, and take in any sibling on
+        # the same line.
+        # C++ `class S {};`: the `;` is a sibling of the class node, and the
+        # extractor marks it captured with the class, so it must be emitted
+        # here or the output loses it and fails validation.
+        # A body that opens and closes on the class's first row has nothing
+        # to compress either, even when the node runs on past it (C++
+        # `class S {} __attribute__((` / `aligned(32)));`): the rebuild below
+        # renders the rows after the body only when the body closes on a
+        # later row, so it would keep the first row and drop the rest.
+        semicolon = _get_same_line_trailing_semicolon(node) if owns_terminator else None
+        if (
+            body_node is None
+            or node.start_point[0] == node.end_point[0]
+            or body_node.end_point[0] == node.start_point[0]
+        ):
+            if semicolon is not None and not _is_top_level(node):
+                # In a body the comments stay with the class, on both sides
+                # of the `;`: `class S {} /* note */; ///< docs`.
+                return "\n".join(_get_exact_node_lines(node, code_lines, end_node=semicolon))
+            text = "\n".join(
+                _get_exact_node_lines(node, code_lines, trailing_comments=owns_terminator)
+            )
+            if semicolon is not None:
+                text += ";"
+            return text
 
         # Class header (signature) — everything before the body
         node_start_line = node.start_point[0]
@@ -2241,25 +2511,72 @@ class CodeAwareCompressor(Transform):
         # Process each child of the class body individually
         body_parts: list[str] = []
         processed_ranges: list[tuple[int, int]] = []
-        last_processed_end = -1
+        # Rows the header already emitted: a member on the brace line
+        # (`namespace a { int x;`) is in the header text and must not be
+        # emitted again.
+        last_processed_end = node.start_point[0] + len(header_lines) - 1
+        # The closing-brace row is emitted whole after the members, so a member
+        # that ends on it (`int f() { return 1; } }`) must not be emitted again.
+        closing_row: int | None = None
+        if (
+            not lang_config.uses_colon_after_signature
+            and body_node.end_point[0] != node.start_point[0]
+        ):
+            closing_row = body_node.end_point[0]
 
+        def _rows(member: Any) -> tuple[int, int]:
+            first, last = member.start_point[0], member.end_point[0]
+            if member.end_point[1] == 0 and last > first:
+                last -= 1
+            return first, last
+
+        # Rows are emitted whole and each row at most once. Members that share
+        # a row (`void ping() {} int version = 1;`, `x = 1; y = 2`) form one
+        # group: compressing one of them on its own would cut its siblings out
+        # of the shared row, so the group's rows are kept verbatim instead. A
+        # trailing comment on a member's last row stays with that member.
+        # A `;` on a row of its own separates members (`x = 1` / `;` /
+        # `["y"] = 2;`): dropping its row joins the next member onto the
+        # previous initializer. A `;` on a member's row is emitted with it.
+        groups: list[tuple[list[Any], int, int]] = []
         for child in body_node.children:
             if not child.is_named:
+                if child.type != ";" or (groups and child.start_point[0] <= groups[-1][2]):
+                    continue
+            first, last = _rows(child)
+            if groups and first <= groups[-1][2]:
+                members, group_first, group_last = groups[-1]
+                members.append(child)
+                groups[-1] = (members, group_first, max(group_last, last))
+            else:
+                groups.append(([child], first, last))
+
+        for members, group_first, group_last in groups:
+            owns_rows = (
+                members[0].type not in _COMMENT_NODE_TYPES
+                and all(m.type in _COMMENT_NODE_TYPES for m in members[1:])
+                # A trailing comment that runs past the member's last row
+                # (`int x = 1; /* a` ... `b */`) is cut if the member is
+                # rendered alone, and a later `*/` would then close it.
+                and _rows(members[0])[1] == group_last
+                and group_first > last_processed_end
+                and (closing_row is None or group_last < closing_row)
+            )
+            if not owns_rows:
+                verbatim_first = max(group_first, last_processed_end + 1)
+                verbatim_last = group_last
+                if closing_row is not None and verbatim_last >= closing_row:
+                    verbatim_last = closing_row - 1
+                if verbatim_first <= verbatim_last:
+                    body_parts.append("\n".join(code_lines[verbatim_first : verbatim_last + 1]))
+                    for member in members:
+                        processed_ranges.append((member.start_byte, member.end_byte))
+                last_processed_end = max(last_processed_end, group_last)
                 continue
 
-            # Use line-based extraction for children too
-            child_start = child.start_point[0]
-            child_end = child.end_point[0]
-            if child.end_point[1] == 0 and child_end > child_start:
-                child_end -= 1
-            # Statements can share a physical line (`x = 1; y = 2`). The line
-            # slice already carries all of them; skip only rows already
-            # emitted, keeping any continuation lines of this node.
-            if child_start <= last_processed_end:
-                child_start = last_processed_end + 1
-                if child_start > child_end:
-                    continue
-            last_processed_end = child_end
+            child = members[0]
+            child_start, child_end = _rows(child)
+            last_processed_end = group_last
             child_text = "\n".join(code_lines[child_start : child_end + 1])
 
             # Methods/functions inside the class — compress individually
@@ -2288,6 +2605,16 @@ class CodeAwareCompressor(Transform):
                     body_parts.append(method_compressed)
                 else:
                     body_parts.append(child_text)
+                processed_ranges.append((child.start_byte, child.end_byte))
+            # Prefixed declarations (C++ `template <...>`) inside a container
+            elif (
+                lang_config.prefix_wrapper_node_types
+                and child.type in lang_config.prefix_wrapper_node_types
+            ):
+                wrapped = self._compress_prefix_wrapper(
+                    child, code, language, lang_config, body_limits, analysis
+                )
+                body_parts.append(wrapped[0] if wrapped is not None else child_text)
                 processed_ranges.append((child.start_byte, child.end_byte))
             # Nested classes / containers (e.g. nested namespaces) — recurse
             elif child.type in lang_config.class_nodes or (
@@ -2320,15 +2647,144 @@ class CodeAwareCompressor(Transform):
         if not lang_config.uses_colon_after_signature:
             if body_end_line != start_row:
                 closing_line = code_lines[body_end_line]
-                closing_text = closing_line[: body_node.end_point[1]]
-                if _get_same_line_trailing_semicolon(node) is not None:
-                    closing_text += ";"
-                if closing_text.strip():
+                closing_text = closing_line[: _char_col(closing_line, body_node.end_point[1])]
+                if node.end_byte > body_node.end_byte and node.end_point[0] == body_end_line:
+                    # The TS/JS grammars put a same-row comment after the body
+                    # inside the class node (`class C {...} // note`). It is
+                    # the class's own text, so nothing else emits it.
+                    closing_text = closing_line[: _char_col(closing_line, node.end_point[1])]
+                # A comment (`} /* note` / `continued */`) or a C++ attribute
+                # (`} __attribute__((` / `aligned(32)))`) that starts there
+                # and ends on a later row is inside the class node too: keep
+                # its rows, cut at the node's end.
+                tail_rows: list[str] = []
+                if node.end_byte > body_node.end_byte and node.end_point[0] > body_end_line:
+                    closing_text = closing_line
+                    end_row = node.end_point[0]
+                    tail_rows = code_lines[body_end_line + 1 : end_row]
+                    last_row = code_lines[end_row]
+                    last_text = last_row[: _char_col(last_row, node.end_point[1])]
+                    if semicolon is not None:
+                        # The `;` sits on the node's last row, so the
+                        # terminator rules below apply to that row.
+                        if _is_top_level(node):
+                            last_text += ";"
+                        else:
+                            last_text = last_row[
+                                : _trailing_comment_end(
+                                    semicolon,
+                                    last_row,
+                                    _char_col(last_row, semicolon.end_point[1]),
+                                )
+                            ]
+                    tail_rows.append(last_text)
+                elif semicolon is not None:
+                    if _is_top_level(node):
+                        # A comment before the `;` is emitted on its own.
+                        closing_text += ";"
+                    else:
+                        # In a body the comments stay with the class, on
+                        # both sides of the `;`: `} /* note */; // why`.
+                        closing_text = closing_line[
+                            : _trailing_comment_end(
+                                semicolon,
+                                closing_line,
+                                _char_col(closing_line, semicolon.end_point[1]),
+                            )
+                        ]
+                elif (
+                    owns_terminator
+                    and not _is_top_level(node)
+                    and node.end_point[0] == body_end_line
+                ):
+                    # No `;`: in a body the comments after the `}` still stay
+                    # with the member (`} // inner namespace`); nothing else
+                    # emits them. A wrapper that holds this class owns them
+                    # instead (`owns_terminator=False`).
+                    closing_text = closing_line[
+                        : _trailing_comment_end(
+                            node, closing_line, _char_col(closing_line, node.end_point[1])
+                        )
+                    ]
+                header_row = body_end_line - node_start_line
+                if header_row < len(header_lines):
+                    # The body closes on a header row (`@sealed` / `class C {}
+                    # // note`): the header already holds that row whole, so
+                    # it gets the closing text in place and is emitted once.
+                    result_parts[header_row] = closing_text
+                elif closing_text.strip():
                     result_parts.append(closing_text)
+                result_parts.extend(tail_rows)
         elif after_lines:
             result_parts.extend(after_lines)
 
         return "\n".join(result_parts)
+
+    def _compress_prefix_wrapper(
+        self,
+        node: Any,
+        code: str,
+        language: CodeLanguage,
+        lang_config: LangConfig,
+        body_limits: dict[str, int],
+        analysis: _SymbolAnalysis,
+    ) -> tuple[str, bool] | None:
+        """Compress the declaration a prefix wrapper holds, keeping the prefix.
+
+        Returns ``(text, wraps_class)``, or ``None`` when the wrapper holds no
+        function, class or container (the caller keeps it verbatim).
+        """
+        inner = None
+        for child in node.named_children:
+            if (
+                child.type in lang_config.function_nodes
+                or child.type in lang_config.class_nodes
+                or (
+                    lang_config.container_node_types
+                    and child.type in lang_config.container_node_types
+                )
+            ):
+                inner = child
+                break
+        if inner is None:
+            return None
+        wraps_class = inner.type not in lang_config.function_nodes
+        if wraps_class:
+            # The wrapper owns what follows the class (`/* note */;`): it is
+            # copied once, as the suffix below.
+            compressed = self._compress_class_ast(
+                inner,
+                code,
+                language,
+                lang_config,
+                body_limits,
+                analysis,
+                owns_terminator=False,
+            )
+        else:
+            compressed = self._compress_function_ast(
+                inner, code, language, lang_config, body_limits, analysis
+            )
+        prefix = _slice_code_bytes(code, node.start_byte, inner.start_byte)
+        if "\n" in prefix:
+            # The compressed declaration starts with its whole first line,
+            # indentation included; keep that indentation once.
+            prefix = prefix.rstrip(" \t")
+        suffix = _slice_code_bytes(code, inner.end_byte, node.end_byte)
+        if wraps_class and not _is_top_level(node):
+            # In a body the comments after the wrapper stay with it, as they
+            # do for any member (`} /* note */; // why`). Only a held class
+            # leaves them to the wrapper: a held function keeps its own
+            # trailing comments (`_get_exact_node_lines`), so appending them
+            # here would repeat them.
+            last_line = _code_lines(code)[node.end_point[0]]
+            end_col = _char_col(last_line, node.end_point[1])
+            suffix += last_line[end_col : _trailing_comment_end(node, last_line, end_col)]
+        first_line = _code_lines(code)[node.start_point[0]]
+        indent = first_line[: _char_col(first_line, node.start_point[1])]
+        if indent.strip():
+            indent = ""
+        return indent + prefix + compressed + suffix, wraps_class
 
     def _extract_generic_structure(self, root: Any, code: str) -> CodeStructure:
         """Extract structure from generic/unknown code.
@@ -2613,9 +3069,49 @@ class CodeAwareCompressor(Transform):
 # =========================================================================
 
 
+_source_cache = threading.local()
+
+
+def _code_bytes(code: str) -> bytes:
+    """Return the UTF-8 bytes of ``code``, encoding each source string once.
+
+    Tree-sitter offsets are byte offsets, so every node slice needs the
+    encoded file. Encoding it per slice made extraction quadratic in file
+    size. One entry per thread, keyed on the string's identity (the entry
+    holds the string, so its id can't be reused while cached): a different
+    string, even an equal one, is simply encoded again.
+    """
+    entry: tuple[str, bytes] | None = getattr(_source_cache, "entry", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    encoded = code.encode("utf-8")
+    _source_cache.entry = (code, encoded)
+    return encoded
+
+
+def _clear_source_cache() -> None:
+    """Drop this thread's cached source bytes and lines."""
+    _source_cache.__dict__.clear()
+
+
+def _code_lines(code: str) -> list[str]:
+    """Return ``code.split("\\n")``, splitting each source string once.
+
+    Each function and class body used to split the whole file again, which
+    was quadratic in the number of definitions. Cached like `_code_bytes`.
+    Callers must not modify the list (the line helpers copy before editing).
+    """
+    entry: tuple[str, list[str]] | None = getattr(_source_cache, "lines", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    lines = code.split("\n")
+    _source_cache.lines = (code, lines)
+    return lines
+
+
 def _slice_code_bytes(code: str, start_byte: int, end_byte: int) -> str:
     """Extract source text using tree-sitter UTF-8 byte offsets."""
-    return code.encode("utf-8")[start_byte:end_byte].decode("utf-8")
+    return _code_bytes(code)[start_byte:end_byte].decode("utf-8")
 
 
 def _get_node_text(node: Any, code: str) -> str:
@@ -2683,23 +3179,172 @@ def _get_node_lines(node: Any, code_lines: list[str]) -> list[str]:
     duplicating it. Trim the sibling prefix from the first line when it's not
     pure whitespace; keep the whole line (indentation intact) otherwise.
     """
-    start_row, start_col = node.start_point
+    start_row, start_byte_col = node.start_point
     end_row = node.end_point[0]
     node_lines = list(code_lines[start_row : end_row + 1])
-    if node_lines and node_lines[0][:start_col].strip():
-        node_lines[0] = node_lines[0][start_col:]
+    if node_lines:
+        start_col = _char_col(node_lines[0], start_byte_col)
+        if node_lines[0][:start_col].strip():
+            node_lines[0] = node_lines[0][start_col:]
     return node_lines
 
 
+def _assemble_in_source_order(structure: CodeStructure, code: str) -> str:
+    """Join top-level fragments in their original order.
+
+    A blank line separates two fragments when the source had one between
+    them, so the output keeps the file's grouping.
+    """
+    # Encode once: tree-sitter offsets are UTF-8 bytes, and slicing through
+    # `_slice_code_bytes` would re-encode the whole file per fragment.
+    code_bytes = code.encode("utf-8")
+    parts: list[str] = []
+    previous: tuple[int, int] | None = None
+    for start, end, text in sorted(structure.source_order, key=lambda entry: entry[0]):
+        if previous is not None:
+            # Some nodes (C `#include`, `#define`) end after their newline.
+            gap_start = previous[1]
+            if previous[1] > previous[0] and code_bytes[previous[1] - 1 : previous[1]] == b"\n":
+                gap_start -= 1
+            # `\r` too: a CRLF file's blank line is `\r\n\r\n`.
+            if re.search(rb"\n[ \t\r]*\n", code_bytes[gap_start:start]):
+                parts.append("")
+        parts.append(text.rstrip("\n"))
+        previous = (start, end)
+    return "\n".join(parts)
+
+
+def _char_col(line: str, byte_col: int) -> int:
+    """Convert a tree-sitter column (a UTF-8 byte offset) to a str index.
+
+    Slicing a Python str with a byte column cuts a line after any non-ASCII
+    character too far right: `template <typename Größe> bool f()` lost the
+    `bo` of `bool`.
+    """
+    if line.isascii():
+        return byte_col
+    return len(line.encode("utf-8")[:byte_col].decode("utf-8", errors="ignore"))
+
+
+def _get_exact_node_lines(
+    node: Any,
+    code_lines: list[str],
+    *,
+    end_node: Any | None = None,
+    trailing_comments: bool = True,
+) -> list[str]:
+    """Like `_get_node_lines`, but also drop code after the node's end.
+
+    A declaration kept as written must not carry a sibling that shares its
+    last line (`mod a; mod b;`, `extern "C" int f(); extern "C" int g();`):
+    the sibling is emitted on its own as well, so the output would hold it
+    twice. The same goes for a sibling behind a block comment
+    (`mod a; /* note */ mod b;`).
+
+    At the top level every sibling is emitted on its own, comments included,
+    so the line is cut at the node's end. Inside a class or module body a
+    trailing comment stays with its member, up to the comment's own end.
+
+    `end_node` (a sibling on the node's last row, such as the `;` after a C++
+    class) moves the cut past that sibling. `trailing_comments=False` cuts at
+    the end exactly, for a caller that emits what follows itself.
+    """
+    node_lines = _get_node_lines(node, code_lines)
+    if not node_lines:
+        return node_lines
+    end_node = node if end_node is None else end_node
+    end_row, end_byte_col = end_node.end_point
+    last_line = code_lines[end_row]
+    end_col = _char_col(last_line, end_byte_col)
+    if trailing_comments and not _is_top_level(end_node):
+        end_col = _trailing_comment_end(end_node, last_line, end_col)
+    rest = last_line[end_col:]
+    if rest.strip():
+        # The first line may already be trimmed at the node's start column.
+        keep = len(node_lines[-1]) - len(rest)
+        node_lines[-1] = node_lines[-1][:keep].rstrip()
+    return node_lines
+
+
+def _is_top_level(node: Any) -> bool:
+    """Whether a node is, or ends together with, a child of the root.
+
+    `export function f() {}` ends where its `export_statement` does, so the
+    function counts as top level too.
+    """
+    current = node
+    parent = getattr(current, "parent", None)
+    while parent is not None and getattr(parent, "parent", None) is not None:
+        if parent.end_byte != node.end_byte:
+            return False
+        current, parent = parent, parent.parent
+    return parent is not None
+
+
+def _next_sibling_after(node: Any) -> Any | None:
+    """The sibling after `node`, or after the wrapper that ends with it.
+
+    `template <class T> void f();` ends where its `template_declaration`
+    does, so a comment after it is that wrapper's sibling.
+    """
+    current = node
+    while True:
+        sibling = getattr(current, "next_sibling", None)
+        if sibling is not None:
+            return sibling
+        parent = getattr(current, "parent", None)
+        if parent is None or parent.end_byte != current.end_byte:
+            return None
+        current = parent
+
+
+def _is_comment(node: Any) -> bool:
+    return node.type in _COMMENT_NODE_TYPES
+
+
+def _trailing_comment_end(node: Any, last_line: str, end_col: int) -> int:
+    """Column in `last_line` just past the comments that follow `node` on it.
+
+    Uses the parsed comment nodes, not a scan for `*/`: Rust block comments
+    nest (`/* outer /* nested */ tail */`), so the first `*/` is not always
+    the end. A comment that runs past the line (a line comment, or a block
+    comment closed on a later row) keeps the rest of the line.
+    """
+    row = node.end_point[0]
+    sibling = _next_sibling_after(node)
+    while sibling is not None and _is_comment(sibling) and sibling.start_point[0] == row:
+        if sibling.end_point[0] != row:
+            return len(last_line)
+        end_col = _char_col(last_line, sibling.end_point[1])
+        sibling = sibling.next_sibling
+    return end_col
+
+
+def _ends_with_closing_brace(body_node: Any) -> bool:
+    """Whether a body's last token, ignoring trailing comments, is `}`."""
+    for child in reversed(body_node.children):
+        if child.type not in _COMMENT_NODE_TYPES:
+            return bool(child.type == "}")
+    return False
+
+
 def _get_same_line_trailing_semicolon(node: Any) -> Any | None:
-    """Return a trailing semicolon sibling that belongs to this declaration."""
-    next_sibling = getattr(node, "next_sibling", None)
-    if (
-        next_sibling is not None
-        and next_sibling.type == ";"
-        and next_sibling.start_point[0] == node.end_point[0]
+    """Return a trailing semicolon sibling that belongs to this declaration.
+
+    Same-row block comments in between are stepped over: in
+    `class S {} /* note */;` the `;` still ends the class declaration.
+    """
+    row = node.end_point[0]
+    sibling = getattr(node, "next_sibling", None)
+    while (
+        sibling is not None
+        and _is_comment(sibling)
+        and sibling.start_point[0] == row
+        and sibling.end_point[0] == row
     ):
-        return next_sibling
+        sibling = sibling.next_sibling
+    if sibling is not None and sibling.type == ";" and sibling.start_point[0] == row:
+        return sibling
     return None
 
 
@@ -2782,19 +3427,14 @@ def _make_omitted_comment(
 ) -> str:
     """Build omitted comment with call information from analysis."""
     calls_info = ""
-    if analysis and func_name:
-        for key in (
-            func_name,
-            *(k for k in analysis.calls if k.endswith(f".{func_name}")),
-        ):
-            if key in analysis.calls:
-                called = analysis.calls[key]
-                if called:
-                    sorted_calls = sorted(called)[:5]
-                    calls_info = "; calls: " + ", ".join(sorted_calls)
-                    if len(called) > 5:
-                        calls_info += f" +{len(called) - 5} more"
-                break
+    key = analysis.call_key(func_name) if analysis and func_name else None
+    if analysis and key is not None:
+        called = analysis.calls[key]
+        if called:
+            sorted_calls = sorted(called)[:5]
+            calls_info = "; calls: " + ", ".join(sorted_calls)
+            if len(called) > 5:
+                calls_info += f" +{len(called) - 5} more"
     return f"{indent}{comment_prefix} [{omitted_count} lines omitted{calls_info}]"
 
 

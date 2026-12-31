@@ -167,7 +167,11 @@ by default). For Claude Code, Serena is registered for the wrapped project only
 (as a `local`-scope MCP server in `~/.claude.json`); use `--code-memory-scope user`
 to make it available in every project. `headroom unwrap` removes either registration.
 
-`headroom wrap ...` is session-scoped: its proxy exits with the wrapped agent.
+`headroom wrap ...` is session-scoped: a proxy that wrap started stops itself
+once no wrapped agent is still running and it has seen no HTTP or WebSocket
+traffic (from any client) for a grace period, 15 minutes by default
+(`HEADROOM_WRAP_ORPHAN_GRACE_SECONDS`, minimum 60), so expect it to keep
+listening for a while after the agent quits.
 For a proxy that survives reboots, use the turnkey `headroom deploy` command.
 Use `headroom install apply` when you need to choose a specific persistent
 service, scheduled task, Docker runtime, scope, or provider target; see the
@@ -501,8 +505,10 @@ Granular extras: `[proxy]`, `[mcp]`, `[ml]` (Kompress-v2-base), `[code]`,
 > separately: `pip install "headroom-ai[langchain]"`, and likewise `[agno]`,
 > `[strands]`, `[anyllm]`, `[bedrock]`.
 
-→ [Installation guide](https://docs.headroomlabs.ai/docs/installation) — Docker
-tags, persistent service, PowerShell, devcontainers.
+→ [Installation guide](https://docs.headroomlabs.ai/docs/installation) — Python,
+npm, Docker tags, PowerShell, and native build prerequisites.
+→ [Persistent installs](https://docs.headroomlabs.ai/docs/persistent-installs) —
+background services, scheduled watchdog tasks, and restartable Docker deployments.
 
 <details>
 <summary><b>uv, pipx, and MCP clients that don't inherit your PATH</b></summary>

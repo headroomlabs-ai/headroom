@@ -6,6 +6,8 @@ These are real tests that:
 - Test MCP server initialization (when MCP SDK is available)
 """
 
+import os
+import shutil
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -188,6 +190,7 @@ class TestMCPServeCommand:
         assert "host" in result.output
         assert "port" in result.output
         assert "path" in result.output
+        assert "token" in result.output
         assert "proxy-url" in result.output
         assert "debug" in result.output
 
@@ -229,6 +232,8 @@ class TestMCPServeCommand:
                     "9191",
                     "--path",
                     "/mcp",
+                    "--token",
+                    "test-token",
                 ],
             )
 
@@ -239,8 +244,127 @@ class TestMCPServeCommand:
             port=9191,
             path="/mcp",
             debug=False,
+            token="test-token",
         )
         fake_server.cleanup.assert_awaited_once()
+
+    def test_serve_http_refuses_non_loopback_bind_without_token(self, monkeypatch):
+        """A non-loopback HTTP bind with no token fails closed before serving."""
+        monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_stdio = AsyncMock()
+        fake_server.run_streamable_http = AsyncMock()
+        fake_server.cleanup = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main, ["mcp", "serve", "--transport", "http", "--host", "0.0.0.0"]
+            )
+
+        assert result.exit_code != 0, result.output
+        assert "Refusing to bind '0.0.0.0'" in result.output
+        assert "HEADROOM_MCP_TOKEN" in result.output
+        assert "HEADROOM_ALLOW_UNAUTHENTICATED_BIND" in result.output
+        assert "Traceback" not in result.output
+        fake_server.run_streamable_http.assert_not_awaited()
+        fake_server.cleanup.assert_not_awaited()
+
+    def test_serve_http_empty_host_normalizes_to_loopback(self, monkeypatch):
+        """An empty --host must bind the loopback default, not all interfaces."""
+        monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_stdio = AsyncMock()
+        fake_server.run_streamable_http = AsyncMock()
+        fake_server.cleanup = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(main, ["mcp", "serve", "--transport", "http", "--host", ""])
+
+        assert result.exit_code == 0, result.output
+        fake_server.run_streamable_http.assert_awaited_once_with(
+            host="127.0.0.1",
+            port=8788,
+            path="/mcp",
+            debug=False,
+            token=None,
+        )
+
+    @pytest.mark.parametrize("bad_token", ["team€2026", "has space"])
+    def test_serve_http_refuses_unusable_token(self, monkeypatch, bad_token):
+        """A token that cannot appear in an Authorization header fails startup."""
+        monkeypatch.delenv("HEADROOM_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_stdio = AsyncMock()
+        fake_server.run_streamable_http = AsyncMock()
+        fake_server.cleanup = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main,
+                [
+                    "mcp",
+                    "serve",
+                    "--transport",
+                    "http",
+                    "--host",
+                    "0.0.0.0",
+                    "--token",
+                    bad_token,
+                ],
+            )
+
+        assert result.exit_code != 0, result.output
+        assert "ASCII Bearer token" in result.output
+        assert bad_token not in result.output
+        assert "Traceback" not in result.output
+        fake_server.run_streamable_http.assert_not_awaited()
+
+    def test_serve_http_refuses_unusable_env_token(self, monkeypatch):
+        monkeypatch.setenv("HEADROOM_MCP_TOKEN", "team€2026")
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_streamable_http = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main, ["mcp", "serve", "--transport", "http", "--host", "0.0.0.0"]
+            )
+
+        assert result.exit_code != 0, result.output
+        assert "ASCII Bearer token" in result.output
+        assert "team€2026" not in result.output
+        fake_server.run_streamable_http.assert_not_awaited()
+
+    def test_serve_http_reads_token_from_env(self, monkeypatch):
+        """HEADROOM_MCP_TOKEN satisfies the non-loopback bind policy."""
+        monkeypatch.setenv("HEADROOM_MCP_TOKEN", "env-token")
+        monkeypatch.delenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", raising=False)
+        fake_server = MagicMock()
+        fake_server.run_stdio = AsyncMock()
+        fake_server.run_streamable_http = AsyncMock()
+        fake_server.cleanup = AsyncMock()
+
+        runner = CliRunner()
+        with patch("headroom.ccr.mcp_server.create_ccr_mcp_server", return_value=fake_server):
+            result = runner.invoke(
+                main, ["mcp", "serve", "--transport", "http", "--host", "0.0.0.0"]
+            )
+
+        assert result.exit_code == 0, result.output
+        fake_server.run_streamable_http.assert_awaited_once_with(
+            host="0.0.0.0",
+            port=8788,
+            path="/mcp",
+            debug=False,
+            token="env-token",
+        )
 
 
 @pytest.mark.skipif(not MCP_AVAILABLE, reason="MCP SDK not installed")
@@ -311,3 +435,66 @@ class TestMCPUninstallWithRegistrars:
         assert result.exit_code == 0
         assert "nothing to uninstall" in result.output.lower()
         assert registrar.removed == []
+
+    def test_uninstall_reports_incomplete_cleanup_and_exits_nonzero(self, tmp_path, monkeypatch):
+        # Issue #5129: an Antigravity cache that could not be deleted was
+        # reported as "removed" with exit code 0.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        def deny(path):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            raise PermissionError(13, "Permission denied", str(path))
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            with monkeypatch.context() as patched:
+                patched.setattr(shutil, "rmtree", deny)
+                failed = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert failed.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache" in failed.output
+        assert str(cache_dir) in failed.output
+        assert "removed" not in failed.output.replace("a removed server", "")
+        assert "nothing to uninstall" not in failed.output.lower()
+
+        assert retried.exit_code == 0
+        assert "Antigravity IDE: removed headroom" in retried.output
+        assert not cache_dir.exists()
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="needs POSIX permissions that the current user cannot bypass",
+    )
+    def test_uninstall_reports_a_cache_it_is_not_allowed_to_look_at(self, tmp_path):
+        # A cache whose parent denies traversal is not "no cache": the lookup
+        # fails with PermissionError and the directory is still there.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            cache_dir.parent.chmod(0o000)
+            try:
+                denied = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            finally:
+                cache_dir.parent.chmod(0o755)
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert denied.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache for 'headroom'" in denied.output
+        assert str(cache_dir) in denied.output
+        assert "Permission denied" in denied.output
+
+        assert retried.exit_code == 0
+        assert not cache_dir.exists()

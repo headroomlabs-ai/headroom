@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cb5dc70d77a224f6d475f89f2eb8d4a9f8c8eefbef64671bfdc75e23fcd83429 # shrinks to items = [Object {"kind": String("b")}, Object {"kind": String("a")}, Object {"kind": String("a")}, Object {"kind": String("a"), "v": Array [Object {"b": Null, "c": Null}, Object {"c": Null, "b": Null}]}]

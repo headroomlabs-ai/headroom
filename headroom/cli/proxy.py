@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 import click
 
 from headroom import paths as _paths
+from headroom._subprocess import python_child_env
 from headroom.providers.registry import (
     BackendUnavailableError,
     preflight_backend,
@@ -50,8 +51,6 @@ def ensure_proxy_dependencies() -> None:
     ]
     if _proxy_requires_onnx_backends():
         required_modules.extend(["magika", "onnxruntime"])
-    if sys.implementation.name != "pypy":
-        required_modules.append("orjson")
 
     try:
         missing = next((module for module in required_modules if find_spec(module) is None), None)
@@ -175,7 +174,13 @@ def _reexec_with_malloc_tuning() -> None:
     if not missing:
         return
     os.environ.update(missing)
-    os.execv(sys.executable, [sys.executable, "-m", "headroom.cli", *sys.argv[1:]])
+    # -P keeps the working directory off sys.path and the env filter drops
+    # relative PYTHONPATH entries; both could otherwise shadow the package.
+    os.execve(
+        sys.executable,
+        [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]],
+        python_child_env(),
+    )
 
 
 def _get_env_int_optional(name: str) -> int | None:
@@ -242,6 +247,40 @@ def _tcp_port_in_use(host: str, port: int, *, workers: int) -> tuple[OSError, An
 
 
 _WILDCARD_PROBE_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
+
+
+def _client_base_url(host: str, port: int) -> str:
+    """The base URL to tell clients on this machine. ``http://0.0.0.0:8787``
+    is a bind address, not a destination, so a wildcard bind names loopback
+    of the same family: it reaches the proxy here (also through a container
+    port published on host loopback) and is exempt from the proxy token."""
+    host = _WILDCARD_PROBE_HOSTS.get(host, host)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _banner_usage_lines(host: str, port: int, *, gateway: bool) -> list[str]:
+    """Client recipes for the startup banner; *gateway* adds where a gateway
+    in front (LiteLLM guardrail, Kong plugin) points. Which name reaches this
+    host from the gateway is not knowable here, so a wildcard bind says so."""
+    base = _client_base_url(host, port)
+    lines = [
+        f"  Claude Code:   ANTHROPIC_BASE_URL={base} claude",
+        f"  Codex / OpenAI: OPENAI_BASE_URL={base}/v1 your-app",
+    ]
+    if gateway:
+        remote = (
+            f"http://<host the gateway reaches>:{port}"
+            if host in _WILDCARD_PROBE_HOSTS
+            else _client_base_url(host, port)
+        )
+        lines.append(
+            f"  Gateway:       Kong compressor_url={remote}/v1/compress,"
+            f" LiteLLM guardrail api_base={remote}"
+            " (with HEADROOM_PROXY_TOKEN as X-Headroom-Proxy-Token)"
+        )
+    return lines
 
 
 def _probe_host_for(address: Any) -> str | None:
@@ -338,7 +377,36 @@ def dashboard(port: int | None, no_open: bool) -> None:
             pass
 
 
+def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    """Fill in --preset / HEADROOM_PRESET before Click reads other options' env vars.
+
+    Validation waits for the resolved flags (--no-telemetry, --stateless) in
+    the proxy command, before any startup work.
+    """
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    if value:
+        os.environ[presets.PRESET_ENV] = value
+    try:
+        presets.fill_preset()
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
+
+
 @main.command()
+@click.option(
+    "--preset",
+    envvar="HEADROOM_PRESET",
+    is_eager=True,
+    expose_value=False,
+    callback=_apply_preset_option,
+    help=(
+        "Configure Headroom for a deployment type: laptop, provider, provider-zdr or "
+        "gateway-stateless. Explicit settings win, except values provider-zdr refuses "
+        "(env: HEADROOM_PRESET)"
+    ),
+)
 @click.option(
     "--headroom-deployment-profile",
     hidden=True,
@@ -621,7 +689,9 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "Repeat the flag or pass a comma-separated list; recognized names are "
         "smart_crusher, kompress, code_aware, search, log, tabular, config, "
         "html, image. Unselected built-ins are disabled; '*' selects all. "
-        "Omit to keep every compressor enabled (default). "
+        "Third-party compressors are selected by their headroom.compressor "
+        "entry-point name as 'entrypoint:<entry-point-name>' (bare external "
+        "names are not loaded). Omit to keep every compressor enabled (default). "
         "Env: HEADROOM_COMPRESSORS."
     ),
 )
@@ -719,6 +789,18 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "probes it (default: 30, 0 disables). A link that dies without a reset "
         "then fails over after about this + 60s instead of waiting out the read "
         "timeout. Env: HEADROOM_UPSTREAM_TCP_KEEPALIVE_SECONDS."
+    ),
+)
+@click.option(
+    "--upstream-watchdog-seconds",
+    type=click.IntRange(min=0),
+    default=None,
+    envvar="HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+    help=(
+        "Seconds a request may wait to get onto an upstream connection before "
+        "it fails with 504 and the shared upstream client is replaced "
+        "(default: 60, 0 disables). Catches HTTP/2 connection stalls that the "
+        "other timeouts cannot see. Env: HEADROOM_UPSTREAM_WATCHDOG_SECONDS."
     ),
 )
 @click.option(
@@ -982,6 +1064,20 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-storage-root",
+    default="",
+    envvar="HEADROOM_MEMORY_STORAGE_ROOT",
+    help=(
+        "Directory holding the per-project memory stores (one subdirectory per "
+        "project). Used in --memory-storage=project/user; wins over "
+        "--memory-db-path. Default: the directory of an explicit "
+        "--memory-db-path, else ~/.headroom/memory in --memory-project-key=git "
+        "and {cwd}/.headroom/memories otherwise. Ignored in "
+        "--memory-storage=global, which uses the DB path itself. "
+        "Env: HEADROOM_MEMORY_STORAGE_ROOT."
+    ),
+)
+@click.option(
     "--memory-storage",
     type=click.Choice(["project", "user", "global"], case_sensitive=False),
     default="project",
@@ -1006,12 +1102,44 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-project-key",
+    type=click.Choice(["cwd", "git"], case_sensitive=False),
+    default="cwd",
+    show_default=True,
+    envvar="HEADROOM_MEMORY_PROJECT_KEY",
+    help=(
+        "How a resolved cwd becomes the per-project memory key (GH #4712). "
+        "cwd (default): key on the directory itself — two sessions in different "
+        "directories of one repo get different DBs. git: key on the repository's "
+        "common git dir, so the main checkout, linked worktrees, and subdirectories "
+        "share one DB per repo; non-git and non-local paths fall back to the cwd key. "
+        "In git mode per-project stores live under ~/.headroom/memory unless "
+        "--memory-storage-root names a directory (or --memory-db-path seeds one), "
+        "so every launch from any worktree reaches the same store. "
+        "Env: HEADROOM_MEMORY_PROJECT_KEY."
+    ),
+)
+@click.option(
     "--no-memory-tools",
     is_flag=True,
     envvar="HEADROOM_NO_MEMORY_TOOLS",
     help=(
         "Disable automatic injection of memory_save/memory_search tools into requests. "
         "Env: HEADROOM_NO_MEMORY_TOOLS."
+    ),
+)
+@click.option(
+    "--memory-tool-receipts",
+    type=click.Choice(["off", "text"], case_sensitive=False),
+    default="text",
+    show_default=True,
+    envvar="HEADROOM_MEMORY_TOOL_RECEIPTS",
+    help=(
+        "How to record proxy-run memory tool calls in the client stream. The calls are "
+        "hidden from the client (GH #2195), so without a receipt later turns cannot tell a "
+        "save ran and save again (GH #4888). text (default): append a short receipt text "
+        "block, e.g. '[headroom memory] memory_save ok id=7f58fdac'; off: leave the stream "
+        "clean. Env: HEADROOM_MEMORY_TOOL_RECEIPTS."
     ),
 )
 @click.option(
@@ -1274,6 +1402,7 @@ def proxy(
     connect_timeout_seconds: int | None,
     write_timeout_seconds: int | None,
     upstream_tcp_keepalive_seconds: int | None,
+    upstream_watchdog_seconds: int | None,
     anthropic_buffered_request_timeout_seconds: int | None,
     anthropic_pre_upstream_concurrency: int | None,
     anthropic_pre_upstream_acquire_timeout_seconds: float | None,
@@ -1299,9 +1428,12 @@ def proxy(
     read_maturation_min_size_bytes: int,
     memory: bool,
     memory_db_path: str,
+    memory_storage_root: str,
     memory_storage: str,
     memory_project_root: str,
+    memory_project_key: str,
     no_memory_tools: bool,
+    memory_tool_receipts: str,
     no_memory_context: bool,
     memory_top_k: int,
     memory_qdrant_url: str | None,
@@ -1499,13 +1631,14 @@ def proxy(
         mode or os.environ.get("HEADROOM_MODE") or PROXY_MODE_CACHE
     )
 
-    # Stateless mode: CLI flag or env var
-    is_stateless = stateless or os.environ.get("HEADROOM_STATELESS", "").lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
-    )
+    # Stateless mode: CLI flag or env var. HEADROOM_STATE=none implies it.
+    from headroom.exceptions import ConfigurationError
+
+    try:
+        _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    is_stateless = stateless or _paths.process_is_stateless()
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
     # forces it off. If both are passed, the explicit opt-out wins (fail-closed).
@@ -1519,6 +1652,22 @@ def proxy(
         os.environ["HEADROOM_CODEX_WIRE_DEBUG_DIR"] = codex_wire_debug_dir or str(
             _paths.codex_wire_debug_dir()
         )
+
+    # provider-zdr also refuses the content-keeping CLI flags (--telemetry
+    # and --codex-wire-debug wrote their env vars just above).
+    from headroom import presets
+
+    # Only the --stateless flag overrides HEADROOM_STATELESS here: a state
+    # level that implies stateless mode must not hide an exported opt-out.
+    resolved_flags = {
+        **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {}),
+        **({"HEADROOM_STATELESS": "1"} if stateless else {}),
+    }
+    try:
+        presets.refuse_loosening({**os.environ, **resolved_flags})
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    presets.log_active_preset()
 
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and
@@ -1566,7 +1715,7 @@ def proxy(
         omlx_target_api_url=resolve_omlx_target_api_url(omlx_api_url, os.environ),
         mode=effective_mode,
         optimize=not no_optimize,
-        cache_enabled=not no_cache,
+        cache_enabled=not no_cache and _paths.state_level() == "full",
         rate_limit_enabled=not no_rate_limit,
         rate_limit_requests_per_minute=rpm if rpm is not None else 60,
         rate_limit_tokens_per_minute=tpm,
@@ -1644,6 +1793,9 @@ def proxy(
         upstream_tcp_keepalive_seconds=(
             upstream_tcp_keepalive_seconds if upstream_tcp_keepalive_seconds is not None else 30
         ),
+        upstream_watchdog_seconds=(
+            upstream_watchdog_seconds if upstream_watchdog_seconds is not None else 60
+        ),
         anthropic_buffered_request_timeout_seconds=(
             anthropic_buffered_request_timeout_seconds
             if anthropic_buffered_request_timeout_seconds is not None
@@ -1693,9 +1845,12 @@ def proxy(
         # Stateless mode disables memory (requires SQLite on disk)
         memory_enabled=False if is_stateless else (memory or (learn and not no_learn)),
         memory_db_path=memory_db_path,
+        memory_storage_root=memory_storage_root,
         memory_storage_mode=cast(Literal["project", "user", "global"], memory_storage.lower()),
         memory_project_root_override=memory_project_root,
+        memory_project_key_strategy=cast(Literal["cwd", "git"], memory_project_key.lower()),
         memory_inject_tools=not no_memory_tools,
+        memory_tool_receipts=cast(Literal["off", "text"], memory_tool_receipts.lower()),
         memory_inject_context=not no_memory_context,
         memory_top_k=memory_top_k,
         **qdrant_overrides,
@@ -1787,7 +1942,7 @@ IMPORTANT for {provider_config.display_name} users:
   1. Set credentials: {env_vars_str}
   2. Set a dummy Anthropic key: ANTHROPIC_API_KEY="sk-ant-dummy"
      (Headroom ignores this - it uses your {provider_config.display_name} credentials)
-  3. Set base URL: ANTHROPIC_BASE_URL=http://{config.host}:{config.port}"""
+  3. Set base URL: ANTHROPIC_BASE_URL={_client_base_url(config.host, config.port)}"""
         if provider_config.model_format_hint:
             backend_section += f"\n  4. Use model names: {provider_config.model_format_hint}"
         backend_section += "\n"
@@ -1849,12 +2004,12 @@ Memory (Multi-Provider):
     # Discover proxy extensions (third-party packages registered via the
     # `headroom.proxy_extension` entry-point group). Surfaced in the banner
     # so operators can see what's available + what's currently opted-in.
-    # Discovery does NOT run extension code; only the explicitly-enabled
-    # set in config.proxy_extensions actually installs.
+    # Listing reads entry-point metadata only: no extension module is imported,
+    # and only the explicitly-enabled set in config.proxy_extensions installs.
     try:
-        from headroom.proxy.extensions import discover as _discover_extensions
+        from headroom.proxy.extensions import available_names
 
-        _ext_available = sorted(name for name, _ in _discover_extensions())
+        _ext_available = available_names()
     except Exception:  # noqa: BLE001 — banner must never crash startup
         _ext_available = []
     _ext_enabled = config.proxy_extensions or []
@@ -1936,9 +2091,10 @@ Memory (Multi-Provider):
     else:
         listen_display = f"http://{config.host}:{config.port}"
         usage_section = "\n".join(
-            (
-                f"  Claude Code:   ANTHROPIC_BASE_URL=http://{config.host}:{config.port} claude",
-                f"  Codex / OpenAI: OPENAI_BASE_URL=http://{config.host}:{config.port}/v1 your-app",
+            _banner_usage_lines(
+                config.host,
+                config.port,
+                gateway=_get_env_bool("HEADROOM_COMPRESS_ALLOW_REMOTE", False),
             )
         )
 

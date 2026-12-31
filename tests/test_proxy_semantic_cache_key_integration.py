@@ -226,3 +226,222 @@ def test_different_custom_upstream_not_served_from_cache(monkeypatch) -> None:
         "https://gateway-a.example/v1/messages",
         "https://gateway-b.example/v1/messages",
     ]
+
+
+def _json_schema(field: str) -> dict:
+    return {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {field: {"type": "string"}},
+            "required": [field],
+            "additionalProperties": False,
+        },
+    }
+
+
+# Output-shaping request fields the handler forwards upstream. Each pair is two
+# values that ask for a different reply to the same messages.
+_OUTPUT_SHAPING_CASES = {
+    "output_format": (_json_schema("city"), _json_schema("country")),
+    "mcp_servers": (
+        [{"type": "url", "url": "https://tickets.example/mcp", "name": "tickets"}],
+        [{"type": "url", "url": "https://billing.example/mcp", "name": "billing"}],
+    ),
+    "container": (
+        {"skills": [{"type": "anthropic", "skill_id": "pptx", "version": "latest"}]},
+        {"skills": [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]},
+    ),
+    "context_management": (
+        {
+            "edits": [
+                {"type": "clear_tool_uses_20250919", "keep": {"type": "tool_uses", "value": 1}}
+            ]
+        },
+        {
+            "edits": [
+                {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}}
+            ]
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("field", list(_OUTPUT_SHAPING_CASES))
+def test_different_output_shaping_field_not_served_from_cache(field: str) -> None:
+    """Same system + messages, a different structured-output schema, MCP server
+    set, skill container, or context-editing strategy -> B must reach the
+    upstream with its own value, not be served A's cached reply. A request that
+    omits the field is a third, separate entry, and a repeat of A still hits."""
+    first_value, second_value = _OUTPUT_SHAPING_CASES[field]
+    seen: list[object] = []
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(body.get(field))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"msg_{len(seen)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"resp-{len(seen)}"}],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 3,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+        def body(value: object) -> dict:
+            request = _body("You are helpful.")
+            if value is not None:
+                request[field] = value
+            return request
+
+        a = client.post("/v1/messages", headers=headers, json=body(first_value))
+        b = client.post("/v1/messages", headers=headers, json=body(second_value))
+        plain = client.post("/v1/messages", headers=headers, json=body(None))
+        a2 = client.post("/v1/messages", headers=headers, json=body(first_value))
+        plain2 = client.post("/v1/messages", headers=headers, json=body(None))
+
+    responses = (a, b, plain, a2, plain2)
+    assert [r.status_code for r in responses] == [200] * 5
+    # Before the fix B and the field-less request were served "resp-1" and the
+    # upstream saw only A's value.
+    assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-3", "resp-1", "resp-3"]
+    assert seen == [first_value, second_value, None]
+
+
+def _schema(*names: str) -> dict:
+    """An object schema that lists its properties in ``names`` order."""
+    return {
+        "type": "object",
+        "properties": {name: {"type": "string"} for name in names},
+        "required": ["city", "country"],
+        "additionalProperties": False,
+    }
+
+
+# The two Anthropic fields that carry a structured-output schema.
+_SCHEMA_FIELDS = {
+    "output_format": lambda names: {"type": "json_schema", "schema": _schema(*names)},
+    "output_config": lambda names: {"format": {"type": "json_schema", "schema": _schema(*names)}},
+}
+
+
+@pytest.mark.parametrize("field", list(_SCHEMA_FIELDS))
+def test_reordered_schema_properties_not_served_from_cache(field: str) -> None:
+    """Structured outputs emit keys in the order the schema lists them, so a
+    schema that only reorders its properties asks for a different reply. It
+    must reach the upstream rather than replay the other order, and a repeat
+    of either order still hits its own entry."""
+    make = _SCHEMA_FIELDS[field]
+    seen: list[list[str]] = []
+
+    def property_order(value: dict) -> list[str]:
+        schema = value["schema"] if "schema" in value else value["format"]["schema"]
+        return list(schema["properties"])
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(property_order(body[field]))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"msg_{len(seen)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"resp-{len(seen)}"}],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 3,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+        def body(names: tuple[str, ...]) -> dict:
+            request = _body("You are helpful.")
+            request[field] = make(names)
+            return request
+
+        city_first = ("city", "country")
+        country_first = ("country", "city")
+        responses = [
+            client.post("/v1/messages", headers=headers, json=body(order))
+            for order in (city_first, country_first, city_first, country_first)
+        ]
+
+    assert [r.status_code for r in responses] == [200] * 4
+    # Before the fix the reordered schema was served "resp-1" and the upstream
+    # only ever saw the first order.
+    assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-1", "resp-2"]
+    assert seen == [list(city_first), list(country_first)]
+
+
+def test_tool_defaults_of_different_json_types_not_served_from_cache() -> None:
+    """A tool default that is an object and one that is a list of the same
+    pairs are different requests: the second must reach the upstream, and a
+    repeat of the first still hits its own entry."""
+    seen: list[object] = []
+
+    def tools(default: object) -> list[dict]:
+        schema = {
+            "type": "object",
+            "properties": {"config": {"type": "object", "default": default}},
+        }
+        return [{"name": "lookup", "description": "Look up a value", "input_schema": schema}]
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(body["tools"][0]["input_schema"]["properties"]["config"]["default"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"msg_{len(seen)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"resp-{len(seen)}"}],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 3,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+        def body(default: object) -> dict:
+            request = _body("You are helpful.")
+            request["tools"] = tools(default)
+            return request
+
+        as_object = {"properties": {"a": 1}}
+        as_pairs = {"properties": [["a", 1]]}
+        responses = [
+            client.post("/v1/messages", headers=headers, json=body(default))
+            for default in (as_object, as_pairs, as_object)
+        ]
+
+    assert [r.status_code for r in responses] == [200] * 3
+    assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-1"]
+    assert seen == [as_object, as_pairs]

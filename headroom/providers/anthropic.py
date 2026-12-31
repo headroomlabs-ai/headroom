@@ -27,6 +27,7 @@ from typing import Any, cast
 from headroom import paths as _paths
 from headroom.log_safety import safe_id
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.price_table_generation import price_table_generation, stale_lookups_in_flight
 from headroom.pricing.deepseek_tiers import (
     LEGACY_MODEL_IDS,
     OFF_PEAK_RATES_PER_1M,
@@ -69,13 +70,29 @@ logger = logging.getLogger(__name__)
 _FALLBACK_WARNING_SHOWN = False
 _UNKNOWN_MODEL_WARNINGS: set[str] = set()
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-_DANGLING_ANSI_STYLE_SUFFIX_RE = re.compile(r"(?:\[[0-9;]*m\])+$")
+_ANSI_STYLE_MARKER_RE = re.compile(r"\[[0-9;]*m\]")
+
+
+def _strip_dangling_style_markers(text: str) -> str:
+    """Drop the run of ``[<digits;>m]`` markers at the end of ``text``.
+
+    Walks back one marker at a time. A ``(?:...)+$`` regex does the same job,
+    but its backtracking is quadratic in the length of the client-supplied
+    model id (CodeQL py/polynomial-redos).
+    """
+    end = len(text)
+    while text.endswith("m]", 0, end):
+        start = text.rfind("[", 0, end - 2)
+        if start < 0 or not _ANSI_STYLE_MARKER_RE.fullmatch(text, start, end):
+            break
+        end = start
+    return text[:end]
 
 
 def sanitize_anthropic_model_id(model: str) -> str:
     """Return an Anthropic model id without terminal styling artifacts."""
     cleaned = _ANSI_ESCAPE_RE.sub("", str(model)).strip()
-    return _DANGLING_ANSI_STYLE_SUFFIX_RE.sub("", cleaned)
+    return _strip_dangling_style_markers(cleaned)
 
 
 # `[1m]` is not only an ANSI artifact: Claude Code appends it to a model id to
@@ -84,13 +101,12 @@ def sanitize_anthropic_model_id(model: str) -> str:
 # keep stripping it before forwarding (#2027) — but the tier it encodes has to
 # be read off the id *before* that happens, or a 1M request gets budgeted as if
 # it were the base model's window.
-_CONTEXT_1M_SUFFIX_RE = re.compile(r"(?:\[1m\])+$")
 CONTEXT_1M_TOKENS = 1_000_000
 
 
 def has_context_1m_suffix(model: str) -> bool:
     """Return True if ``model`` carries Claude Code's ``[1m]`` 1M-tier marker."""
-    return bool(_CONTEXT_1M_SUFFIX_RE.search(_ANSI_ESCAPE_RE.sub("", str(model)).strip()))
+    return _ANSI_ESCAPE_RE.sub("", str(model)).strip().endswith("[1m]")
 
 
 def sanitize_anthropic_model_metadata(value: Any) -> Any:
@@ -112,9 +128,14 @@ def sanitize_anthropic_model_metadata(value: Any) -> Any:
 # Anthropic model context limits
 # All Claude 3+ models have 200K context
 ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
-    # Claude Fable 5.1 / Fable 5 - 1M context
+    # Claude Fable 5.2 / 5.1 / 5 - 1M context
+    "claude-fable-5-2": 1000000,
     "claude-fable-5-1": 1000000,
     "claude-fable-5": 1000000,
+    # Claude Mythos 5.2 / 5.1 / 5 - 1M context (same specs as Fable)
+    "claude-mythos-5-2": 1000000,
+    "claude-mythos-5-1": 1000000,
+    "claude-mythos-5": 1000000,
     # Claude Opus 5.5 / Opus 5 - 1M context
     "claude-opus-5-5": 1000000,
     "claude-opus-5": 1000000,
@@ -156,16 +177,23 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
 
 # Fallback pricing - LiteLLM is preferred source
 # NOTE: These are ESTIMATES. Always verify against actual Anthropic billing.
-# Last updated: 2026-09-29 (platform.claude.com/docs/en/about-claude/pricing)
+# Last updated: 2026-11-17 (platform.claude.com/docs/en/about-claude/pricing)
 #
 # Newer ids still come before their prefixes, but order no longer decides a
 # match: `_is_release_of` refuses to read "claude-sonnet-5-5-..." as a release
 # of "claude-sonnet-5".
 ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
+    # Claude Fable 5.2: $8 in / $40 out, cache read $0.20 (0.025x input).
+    "claude-fable-5-2": {"input": 8.00, "output": 40.00, "cached_input": 0.20},
     # Claude Fable 5.1: $10 in / $50 out, cache read $0.25 (0.025x input).
     "claude-fable-5-1": {"input": 10.00, "output": 50.00, "cached_input": 0.25},
     # Claude Fable 5 (anthropic.com/pricing): $10 in / $50 out, cache read $1.
     "claude-fable-5": {"input": 10.00, "output": 50.00, "cached_input": 1.00},
+    # Claude Mythos 5.2 / 5.1 / 5: priced the same as the Fable release of the
+    # same number.
+    "claude-mythos-5-2": {"input": 8.00, "output": 40.00, "cached_input": 0.20},
+    "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cached_input": 0.25},
+    "claude-mythos-5": {"input": 10.00, "output": 50.00, "cached_input": 1.00},
     # Claude Opus 5.5: $4 in / $20 out, cache read $0.20 (0.05x input).
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cached_input": 0.20},
     # Claude Opus 5: $5 in / $25 out, cache read $0.50.
@@ -260,7 +288,9 @@ def _is_release_of(model: str, known_model: str) -> bool:
 
     An id one version segment away is a different model and does not match:
     ``claude-haiku-5`` is not ``claude-haiku-5-5``, and ``claude-sonnet-5-5``
-    is not ``claude-sonnet-5``.
+    is not ``claude-sonnet-5``. The match must also end at a boundary, so a
+    dated base release is not read as the next point release:
+    ``claude-fable-5-20260901`` is ``claude-fable-5``, not ``claude-fable-5-2``.
     """
     if model == known_model:
         return True
@@ -269,7 +299,10 @@ def _is_release_of(model: str, known_model: str) -> bool:
     at = model.find(known_model)
     if at < 0:
         return False
-    return not _VERSION_SEGMENT_RE.match(model, at + len(known_model))
+    rest = model[at + len(known_model) :]
+    if rest[:1].isalnum():
+        return False
+    return not _VERSION_SEGMENT_RE.match(rest)
 
 
 def _apply_long_context_premium(
@@ -342,6 +375,11 @@ _PATTERN_DEFAULTS = {
         "pricing": {"input": 3.00, "output": 15.00, "cached_input": 0.30},
     },
     "haiku": {"context": 200000, "pricing": {"input": 0.80, "output": 4.00, "cached_input": 0.08}},
+    # Every Fable release has a 1M window; rates follow the newest one (5.2).
+    "fable": {
+        "context": 1000000,
+        "pricing": {"input": 8.00, "output": 40.00, "cached_input": 0.20},
+    },
 }
 
 # Fallback for completely unknown Claude models
@@ -507,7 +545,7 @@ def _load_custom_model_config() -> dict[str, Any]:
 
 
 def _infer_model_tier(model: str) -> str | None:
-    """Infer the model tier (opus/sonnet/haiku) from model name.
+    """Infer the model tier (opus/sonnet/haiku/fable) from model name.
 
     Uses pattern matching to handle future model releases.
     """
@@ -520,8 +558,26 @@ def _infer_model_tier(model: str) -> str | None:
         return "sonnet"
     elif "haiku" in model_lower:
         return "haiku"
+    elif "fable" in model_lower:
+        return "fable"
 
     return None
+
+
+def _warn_no_client_once(stacklevel: int) -> None:
+    """Advise SDK callers once per process that counting is approximate."""
+    global _FALLBACK_WARNING_SHOWN
+
+    if _FALLBACK_WARNING_SHOWN:
+        return
+    warnings.warn(
+        "AnthropicProvider: No client provided, using tiktoken approximation. "
+        "For accurate counting, pass an Anthropic client: "
+        "AnthropicProvider(client=Anthropic())",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    _FALLBACK_WARNING_SHOWN = True
 
 
 class AnthropicTokenCounter(TokenCounter):
@@ -546,23 +602,14 @@ class AnthropicTokenCounter(TokenCounter):
             warn: If False, suppresses the no-client UserWarning (useful for
                   internal proxy usage where approximation is intentional).
         """
-        global _FALLBACK_WARNING_SHOWN
-
         self.model = model
         self._client = client
         self._encoding: Any = None
         self._count_cache = TokenCountCache()
         self._use_api = client is not None
 
-        if not self._use_api and warn and not _FALLBACK_WARNING_SHOWN:
-            warnings.warn(
-                "AnthropicProvider: No client provided, using tiktoken approximation. "
-                "For accurate counting, pass an Anthropic client: "
-                "AnthropicProvider(client=Anthropic())",
-                UserWarning,
-                stacklevel=4,
-            )
-            _FALLBACK_WARNING_SHOWN = True
+        if not self._use_api and warn:
+            _warn_no_client_once(stacklevel=5)
 
         # Load tiktoken as fallback — bounded, so a stalled vocab download can't
         # hang token counting inside a request (tiktoken's downloader has no
@@ -797,7 +844,7 @@ class AnthropicProvider(Provider):
         """
         self._client = client
         self._warn = warn
-        self._token_counters: dict[str, AnthropicTokenCounter] = {}
+        self._token_counters: dict[str, TokenCounter] = {}
 
         # Build context limits: defaults -> config file -> env var -> explicit
         self._context_limits = {**ANTHROPIC_CONTEXT_LIMITS}
@@ -813,8 +860,10 @@ class AnthropicProvider(Provider):
             self._context_limits.update(context_limits)
 
         # Dynamically resolved limits belong to an exact model id. Keep them
-        # separate from the configured entries used for release/alias matching.
-        self._context_limit_cache: dict[str, int] = {}
+        # separate from the configured entries used for release/alias matching,
+        # each with the price-table generation it was resolved at: a refreshed
+        # table may list another window.
+        self._context_limit_cache: dict[str, tuple[int, int]] = {}
 
     @property
     def name(self) -> str:
@@ -823,16 +872,35 @@ class AnthropicProvider(Provider):
     def get_token_counter(self, model: str) -> TokenCounter:
         """Get token counter for a model.
 
-        If a client was provided to the provider, uses the Token Count API.
-        Otherwise falls back to tiktoken approximation.
+        With a client, counts through Anthropic's Token Count API
+        (``AnthropicTokenCounter``): that is Claude's real tokenizer, so it
+        stays distinct from every local approximation.
+
+        Without a client, defers to the tokenizer registry
+        (``headroom.tokenizers.get_tokenizer``), which prices Claude against
+        tiktoken ``o200k_base`` (see ``TokenizerRegistry._create_anthropic``).
+        Proxy handlers count with the registry, and the proxy pipeline counts
+        with this provider, so a second local approximation here
+        (``cl100k_base`` x 1.1) made ``tokens_saved`` a difference of two
+        rulers, about 10% apart on identical messages (#5037). This mirrors
+        ``OpenAIProvider.get_token_counter`` (#2761): one local ruler per model.
         """
         model = sanitize_anthropic_model_id(model)
         if model not in self._token_counters:
-            self._token_counters[model] = AnthropicTokenCounter(
-                model=model,
-                client=self._client,
-                warn=self._warn,
-            )
+            if self._client is not None:
+                self._token_counters[model] = AnthropicTokenCounter(
+                    model=model,
+                    client=self._client,
+                    warn=self._warn,
+                )
+            else:
+                if self._warn:
+                    # Same frame the AnthropicTokenCounter path reports: the
+                    # caller of whoever asked for the counter.
+                    _warn_no_client_once(stacklevel=4)
+                from headroom.tokenizers import get_tokenizer
+
+                self._token_counters[model] = cast(Any, get_tokenizer(model))
         return self._token_counters[model]
 
     def get_context_limit(self, model: str) -> int:
@@ -844,7 +912,7 @@ class AnthropicProvider(Provider):
         3. ~/.headroom/models.json config file
         4. LiteLLM model info (if available)
         5. Built-in ANTHROPIC_CONTEXT_LIMITS
-        6. Pattern-based inference (opus/sonnet/haiku)
+        6. Pattern-based inference (opus/sonnet/haiku/fable)
         7. Default fallback (200K for any Claude model)
 
         A ``[1m]`` suffix raises the result to at least 1M: the caller asked for
@@ -861,9 +929,18 @@ class AnthropicProvider(Provider):
         # Check explicit and loaded limits
         if model in self._context_limits:
             return self._context_limits[model]
-        if model in self._context_limit_cache:
-            return self._context_limit_cache[model]
+        generation = price_table_generation()
+        cached = self._context_limit_cache.get(model)
+        if cached is not None and cached[0] == generation:
+            return cached[1]
+        stale = stale_lookups_in_flight()  # see GenerationCached.__call__
+        limit = self._resolve_context_limit(model)
+        if not stale:
+            self._context_limit_cache[model] = (generation, limit)
+        return limit
 
+    def _resolve_context_limit(self, model: str) -> int:
+        """Resolve a limit nobody configured for exactly ``model``: steps 4-7 above."""
         # Releases and aliases of a known id (e.g. "claude-3-5-sonnet" matches
         # "claude-3-5-sonnet-20241022"); see `_is_release_of`.
         for known_model, limit in self._context_limits.items():
@@ -874,16 +951,14 @@ class AnthropicProvider(Provider):
         _, litellm_get_model_info = _get_litellm_clients()
         if litellm_get_model_info is not None:
             try:
-                info = litellm_get_model_info(model)
+                from headroom.pricing.litellm_pricing import call_litellm, catalog_key
+
+                info = call_litellm(litellm_get_model_info, catalog_key(model) or model)
                 if info:
                     if "max_input_tokens" in info and info["max_input_tokens"] is not None:
-                        limit = int(info["max_input_tokens"])
-                        self._context_limit_cache[model] = limit
-                        return limit
+                        return int(info["max_input_tokens"])
                     if "max_tokens" in info and info["max_tokens"] is not None:
-                        limit = int(info["max_tokens"])
-                        self._context_limit_cache[model] = limit
-                        return limit
+                        return int(info["max_tokens"])
             except Exception as e:
                 logger.debug(f"LiteLLM get_model_info failed for {model}: {e}")
 
@@ -892,21 +967,17 @@ class AnthropicProvider(Provider):
         if tier and tier in _PATTERN_DEFAULTS:
             limit = cast(int, _PATTERN_DEFAULTS[tier]["context"])
             self._warn_unknown_model(model, limit, f"inferred from '{tier}' tier")
-            # Cache for future calls
-            self._context_limit_cache[model] = limit
             return limit
 
         # Fallback for unknown Claude models
         if model.startswith("claude"):
             limit = cast(int, _UNKNOWN_CLAUDE_DEFAULT["context"])
             self._warn_unknown_model(model, limit, "using default Claude limit")
-            self._context_limit_cache[model] = limit
             return limit
 
         # Non-Claude model - use conservative default
         limit = 128000
         self._warn_unknown_model(model, limit, "unknown provider, using conservative default")
-        self._context_limit_cache[model] = limit
         return limit
 
     def _warn_unknown_model(self, model: str, limit: int, reason: str) -> None:

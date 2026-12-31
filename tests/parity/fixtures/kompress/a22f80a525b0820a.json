@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. ",
+  "input_sha256": "a22f80a525b0820a632d208e90416b1fb06b77b9cc7ad020bd6c7fef7ffd901c",
+  "output": {
+    "cache_key": null,
+    "compressed": "Installation requires Python three point ten or newer along with optional machine learning extra pulls onnxruntime and transformers for token compression model used by proxy at request time. Installation requires Python three point ten or newer along with optional machine learning extra pulls onnxruntime and transformers for token compression model used by proxy at request time. Installation requires Python three point ten or newer along with optional machine learning extra pulls onnxruntime and transformers for token compression model used by proxy at request time.",
+    "compressed_tokens": 84,
+    "compression_ratio": 0.875,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. Installation requires Python three point ten or newer along with the optional machine learning extra which pulls onnxruntime and transformers for the token compression model used by the proxy at request time. ",
+    "original_tokens": 96
+  },
+  "recorded_at": "2026-11-30T22:17:16.579534+00:00",
+  "transform": "kompress"
+}

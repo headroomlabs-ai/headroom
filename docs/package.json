@@ -3,43 +3,42 @@
 	"version": "0.0.0",
 	"private": true,
 	"engines": {
-		"node": ">=22"
+		"node": "^22.15.0 || >=23.5.0"
 	},
 	"scripts": {
 		"build": "next build",
 		"dev": "next dev",
 		"start": "next start",
-		"types:check": "fumadocs-mdx && next typegen && tsc --noEmit",
-		"postinstall": "fumadocs-mdx"
+		"types:check": "next typegen && tsc --noEmit"
 	},
 	"dependencies": {
-		"@radix-ui/react-slot": "1.5.0",
+		"@radix-ui/react-slot": "1.5.5",
 		"class-variance-authority": "0.7.1",
 		"clsx": "2.1.1",
 		"dotted-map": "^3.1.0",
-		"fumadocs-core": "16.18.3",
-		"fumadocs-mdx": "15.5.2",
-		"fumadocs-twoslash": "^4.0.4",
-		"fumadocs-typescript": "^5.6.0",
-		"fumadocs-ui": "16.18.3",
-		"lucide-react": "^1.66.0",
-		"next": "^16.4.5",
+		"fumadocs-core": "16.20.4",
+		"fumadocs-mdx": "16.1.2",
+		"fumadocs-twoslash": "^4.0.8",
+		"fumadocs-typescript": "^5.6.5",
+		"fumadocs-ui": "16.20.4",
+		"lucide-react": "^1.96.0",
+		"next": "^16.5.3",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
-		"recharts": "^3.10.1",
-		"tailwind-merge": "^3.7.0"
+		"recharts": "^3.11.3",
+		"tailwind-merge": "^3.7.3"
 	},
 	"devDependencies": {
-		"@ai-sdk/openai": "^4.0.111",
-		"@anthropic-ai/sdk": "^1.6.0",
+		"@ai-sdk/openai": "^4.0.145",
+		"@anthropic-ai/sdk": "^1.25.0",
 		"@tailwindcss/postcss": "^4.3.5",
 		"@types/mdx": "^2.0.14",
-		"@types/node": "^26.6.6",
-		"@types/react": "^19.3.0",
+		"@types/node": "^26.6.12",
+		"@types/react": "^19.3.4",
 		"@types/react-dom": "^19.3.0",
-		"ai": "7.0.166",
-		"openai": "^7.53.0",
-		"postcss": "^8.5.32",
+		"ai": "7.1.21",
+		"openai": "^7.82.1",
+		"postcss": "^8.5.35",
 		"tailwindcss": "^4.2.2",
 		"typescript": "^7.0.2"
 	},

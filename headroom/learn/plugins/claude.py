@@ -307,6 +307,12 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
             total_input_tokens=total_input_tokens,
             total_output_tokens=total_output_tokens,
             source=source,
+            # Nested transcripts live at <project>/<parent uuid>/subagents/**.
+            parent_session_id=next(
+                (d.parent.name for d in jsonl_path.parents if d.name == "subagents"), ""
+            )
+            if source != "main"
+            else "",
         )
 
     def _extract_tool_uses(self, d: dict, tool_uses: dict[str, tuple[str, dict]]) -> None:
@@ -346,7 +352,15 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
 
             tc_id = block.get("tool_use_id", "")
             result_content = block.get("content", "")
-            if not isinstance(result_content, str):
+            if isinstance(result_content, list):
+                # MCP, Agent and image Read results are a list of blocks. Keep
+                # their text: str() of the list counts an image's base64 as output.
+                result_content = "\n".join(
+                    sub["text"]
+                    for sub in result_content
+                    if isinstance(sub, dict) and isinstance(sub.get("text"), str)
+                )
+            elif not isinstance(result_content, str):
                 result_content = str(result_content)
 
             if tc_id not in tool_uses:

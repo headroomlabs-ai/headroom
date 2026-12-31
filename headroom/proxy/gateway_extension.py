@@ -30,7 +30,9 @@ from headroom.proxy.compress_turn import (
     registered_compress_turn_extensions,
 )
 from headroom.proxy.gateway_native import view_shape
+from headroom.proxy.gateway_replicas import REPLICA_HEADER, open_replica_directory
 from headroom.proxy.gateway_responses import carries_view
+from headroom.proxy.gateway_shared_turns import open_shared_turns
 from headroom.proxy.gateway_turn import (
     OBLIGATION_RELAY_USAGE,
     GatewayCapabilities,
@@ -40,16 +42,19 @@ from headroom.proxy.gateway_turn import (
     arm_ccr_redrive,
     compute_obligations,
     gateway_response_fields,
+    gateway_upstream_accepts_tool_search,
     handle_compress_response,
     new_turn_id,
     on_turn_expired,
     parse_gateway_block,
+    place_unmarked_breakpoint,
     provider_for_body,
     provider_for_model,
     register_pending_turn,
     shape_gateway_body,
 )
 from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.turn_hooks import count_system_tokens
 
 log = logging.getLogger(__name__)
 
@@ -98,9 +103,15 @@ class GatewayTurn:
         self._obligations: list[str] = []
         self._turn_id: str | None = None
         self._ccr_armed = False
+        self._steering_block: str | None = None
+        self._breakpoint_placed = False
         # Set by the compress handler from the session id (see CompressTurn);
         # hooks see it as ``TurnContext.conversation``.
         self.conversation: str | None = None
+
+    def _new_turn_id(self) -> str:
+        directory = getattr(self.proxy, "gateway_replica", None)
+        return directory.new_turn_id() if directory is not None else new_turn_id()
 
     # -- fail-open ---------------------------------------------------------
     def fail_open_fields(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -112,7 +123,7 @@ class GatewayTurn:
             messages=messages,
             tools=self.body.get("tools"),
             obligations=[],
-            turn_id=new_turn_id(),
+            turn_id=self._new_turn_id(),
         )
         if self.native_shape and "messages" in fields["body"]:
             # I-BODY, as in `finish`: a Converse answer's `messages` is its own list.
@@ -137,14 +148,26 @@ class GatewayTurn:
             tags=tags,
             # No re-drive for native shapes, so only stream-safe hooks run.
             caps=replace(self.caps, can_redrive=False) if self.native_shape else self.caps,
+            # Turn hooks see Anthropic's top-level system prompt, as on the
+            # /v1/messages path; a native body (Gemini, Converse) keeps its own.
+            system=(
+                self.body.get("system")
+                if self.provider == "anthropic" and not self.native_shape
+                else None
+            ),
             conversation=self.conversation,
+            tool_search_upstream_ok=None
+            if self.native_shape
+            else gateway_upstream_accepts_tool_search(self.caps.upstream),
         )
 
     # -- executor side -----------------------------------------------------
-    def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def transform(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
         if self._transformer is None:
             return messages
-        return self._transformer.run(messages)
+        return self._transformer.run(messages, sent=sent)
 
     @property
     def folded_messages(self) -> bool:
@@ -174,6 +197,14 @@ class GatewayTurn:
     @property
     def compaction_tokens_after(self) -> int:
         return self._transformer.compaction_tokens_after if self._transformer is not None else 0
+
+    @property
+    def system_tokens_before(self) -> int:
+        return self._transformer.system_tokens_before if self._transformer is not None else 0
+
+    @property
+    def system_tokens_after(self) -> int:
+        return self._transformer.system_tokens_after if self._transformer is not None else 0
 
     # -- event-loop side ---------------------------------------------------
     def finish(
@@ -209,7 +240,7 @@ class GatewayTurn:
             self.caps,
             redrive_armed=not self.native_shape and (result.redrive_armed or self._ccr_armed),
         )
-        self._turn_id = new_turn_id()
+        self._turn_id = self._new_turn_id()
         self._fields = gateway_response_fields(
             request=self.request,
             body=self.body,
@@ -220,14 +251,40 @@ class GatewayTurn:
             turn_id=self._turn_id,
             headers=result.headers,
         )
+        if (
+            not self.native_shape
+            and self.provider == "anthropic"
+            and result.system is not self.body.get("system")
+        ):
+            # A hook replaced the system prompt (in-place edits are already in).
+            if result.system is None:
+                self._fields["body"].pop("system", None)
+            else:
+                self._fields["body"]["system"] = result.system
+        steering_tokens = 0
         if not self.native_shape:
-            shape_gateway_body(
+            system_before_shaping = self._fields["body"].get("system")
+            instructions_before_shaping = self._fields["body"].get("instructions")
+            self._steering_block = shape_gateway_body(
                 self._fields["body"],
                 provider=self.provider,
                 model_name=self.model_name,
                 config=self.proxy.config,
                 input_tokens=tokens_before,
                 transforms=transforms,
+            )
+            steering_tokens = (
+                self._responses_steering_tokens(instructions_before_shaping)
+                if self.responses_shape
+                else self._steering_tokens(system_before_shaping)
+            )
+        if (
+            self.caps.place_breakpoint
+            and not (self.responses_shape or self.native_shape)
+            and self.provider == "anthropic"
+        ):
+            self._breakpoint_placed = place_unmarked_breakpoint(
+                self._fields["body"], self.body.get("messages")
             )
         if not (self.responses_shape or self.native_shape) and "anthropic" in (
             self.provider,
@@ -260,11 +317,59 @@ class GatewayTurn:
         # at all (its transcript went back into `input`), so the top-level
         # field falls back to the list this turn actually transformed: the two
         # still describe the same content, which is what the invariant is for.
+        directory = getattr(self.proxy, "gateway_replica", None)
         return FinishedTurn(
             fields=self._fields,
             transforms=transforms,
             messages=self._fields["body"].get("messages", messages),
+            proxy_cost_tokens=steering_tokens,
+            # A balancer that hashes on this header sends the response half home.
+            headers={REPLICA_HEADER: directory.replica_id} if directory is not None else {},
         )
+
+    def _steering_tokens(self, system_before: Any) -> int:
+        """Tokens output steering added to the system prompt of a hook turn.
+
+        A hook that changed the system prompt, the messages or the tools has
+        its savings settled before the steering block is appended, so the
+        handler charges the block's tokens whatever the hook changed. A turn
+        no hook changed keeps its prompt out of the counts, and the block
+        appended to it as well."""
+        system_after = self._fields["body"].get("system") if self._fields else None
+        transformer = self._transformer
+        result = transformer.result if transformer is not None else None
+        if (
+            self.provider != "anthropic"
+            or transformer is None
+            or result is None
+            or not transformer.hook_changed_request
+            or system_after is system_before
+        ):
+            return 0
+        count = result.ctx.count_messages if result.ctx else None
+        before = count_system_tokens(count, system_before)
+        after = count_system_tokens(count, system_after)
+        if before is None or after is None:
+            return 0
+        return max(0, after - before)
+
+    def _responses_steering_tokens(self, instructions_before: Any) -> int:
+        """Tokens output steering added to a Responses body's ``instructions``.
+
+        ``instructions`` is the system message of the counted Responses view,
+        so the block is forwarded on top of ``tokens_after`` whether or not a
+        hook changed the turn."""
+        transformer = self._transformer
+        instructions_after = self._fields["body"].get("instructions") if self._fields else None
+        if transformer is None or instructions_after == instructions_before:
+            return 0
+
+        def count(messages: list[dict[str, Any]]) -> int:
+            return transformer.count_messages(messages, 0)
+
+        before = count_system_tokens(count, instructions_before) or 0
+        after = count_system_tokens(count, instructions_after) or 0
+        return max(0, after - before)
 
     def commit(
         self,
@@ -281,7 +386,7 @@ class GatewayTurn:
         defer = OBLIGATION_RELAY_USAGE in self._obligations
         register_pending_turn(
             self.proxy,
-            turn_id=self._turn_id or new_turn_id(),
+            turn_id=self._turn_id or self._new_turn_id(),
             session_key=session_key,
             session_id=session_id,
             provider=self.provider,
@@ -294,6 +399,10 @@ class GatewayTurn:
             client=self.client,
             ccr_armed=self._ccr_armed,
             wire_shape="openai_responses" if self.responses_shape else None,
+            ttl_seconds=self.caps.turn_ttl_seconds,
+            history=self.body,
+            steering_block=self._steering_block,
+            breakpoint_placed=self._breakpoint_placed,
         )
         return defer
 
@@ -332,6 +441,12 @@ def install(app: Any, config: Any, *, route_dependencies: list[Any] | None = Non
         proxy.gateway_turns = PendingTurnRegistry(
             on_expire=lambda turn: on_turn_expired(proxy, turn)
         )
+        # Usage-only turns also go to the shared session store, so any replica
+        # can book their relay (None without HEADROOM_COMPRESS_SESSION_STORE).
+        proxy.gateway_shared_turns = open_shared_turns(proxy)
+        # Re-drive turns cannot move: their turn_id names this replica, and a
+        # response half that lands elsewhere is forwarded here when possible.
+        proxy.gateway_replica = open_replica_directory(proxy)
     if not any(
         getattr(ext, "name", None) == EXTENSION_NAME
         for ext in registered_compress_turn_extensions(proxy)

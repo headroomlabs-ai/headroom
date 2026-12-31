@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "tiny input",
+  "input_sha256": "9f8929852506b6f9ff18532b878ab3dcc559dfad7050c56f582a4bdcfa4571c2",
+  "output": {
+    "cache_key": null,
+    "compressed": "tiny input",
+    "compressed_tokens": 2,
+    "compression_ratio": 1.0,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "tiny input",
+    "original_tokens": 2
+  },
+  "recorded_at": "2026-11-30T22:17:09.710180+00:00",
+  "transform": "kompress"
+}

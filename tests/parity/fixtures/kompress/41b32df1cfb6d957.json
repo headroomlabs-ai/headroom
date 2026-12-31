@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "tokens   with\tirregular\n\nwhitespace   runs   and\ttabs   scattered throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here ",
+  "input_sha256": "41b32df1cfb6d95701b6da5f1246d37f3d50986c8cdaaaa7a0852e54b1696585",
+  "output": {
+    "cache_key": null,
+    "compressed": "tokens   with\tirregular\n\nwhitespace   runs   and\ttabs   scattered throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here ",
+    "compressed_tokens": 63,
+    "compression_ratio": 1.0,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "tokens   with\tirregular\n\nwhitespace   runs   and\ttabs   scattered throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here throughout the body of the text repeatedly again and again here ",
+    "original_tokens": 63
+  },
+  "recorded_at": "2026-11-30T22:17:12.216358+00:00",
+  "transform": "kompress"
+}

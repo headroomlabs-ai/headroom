@@ -195,6 +195,73 @@ class TestLearnedLimitHygiene:
         assert scope and scope != credential_scope("sk-ant-other-value")
         assert credential_scope(None) == credential_scope("") == ""
 
+    def test_credential_scope_is_random_and_stable_while_cached(self):
+        import hashlib
+
+        credential = "sk-ant-secret-value"
+        scope = credential_scope(credential)
+        assert scope == credential_scope(credential) == credential_scope(f" {credential} ")
+        assert scope != credential_scope("sk-ant-secret-valuf")
+        assert credential not in scope and "sk-ant" not in scope
+        for algo in ("sha256", "sha1", "md5"):
+            assert scope not in hashlib.new(algo, credential.encode()).hexdigest()
+
+    def test_credential_scope_cache_stays_bounded(self):
+        from headroom.proxy import context_guard
+
+        first = credential_scope("sk-first")
+        context_guard._learned_limits[("claude-sonnet-4-5", False, first)] = (150_000, 0.0)
+        for index in range(context_guard._SCOPE_CACHE_MAX + 50):
+            credential_scope(f"sk-filler-{index}")
+        assert len(context_guard._scope_tags) == context_guard._SCOPE_CACHE_MAX
+        # An evicted tag can never be looked up again, so its caps go with it.
+        assert not [k for k in context_guard._learned_limits if k[2] == first]
+        assert credential_scope("sk-first") != first  # evicted: a fresh tag
+
+    def test_late_learning_under_an_evicted_tag_is_not_stored(self):
+        # A prompt-too-long reply can arrive after its request's tag was
+        # evicted. Nothing can look that tag up again, so nothing is kept.
+        from headroom.proxy import context_guard
+
+        late = credential_scope("sk-late")
+        for index in range(context_guard._SCOPE_CACHE_MAX):
+            credential_scope(f"sk-filler-{index}")
+        learned = note_prompt_too_long(
+            "claude-sonnet-4-5",
+            None,
+            "prompt is too long: 213021 tokens > 200000 maximum",
+            scope=late,
+        )
+        assert learned is None
+        assert not [k for k in context_guard._learned_limits if k[2] == late]
+
+    def test_learned_limit_survives_churn_while_its_credential_is_live(self):
+        from headroom.proxy import context_guard
+
+        body = "prompt is too long: 213021 tokens > 200000 maximum"
+        note_prompt_too_long("claude-sonnet-4-5", None, body, scope=credential_scope("sk-kept"))
+        for index in range(context_guard._SCOPE_CACHE_MAX * 2):
+            credential_scope(f"sk-filler-{index}")
+            credential_scope("sk-kept")  # still in use, so never evicted
+        scope = credential_scope("sk-kept")
+        assert effective_context_limit("claude-sonnet-4-5", 400_000, None, scope=scope) == 200_000
+
+    def test_learned_limit_store_is_bounded_on_its_own(self, monkeypatch):
+        # Stale entries only go when looked up, so shapes nobody asks about
+        # again would otherwise pile up; the oldest lesson goes first.
+        from headroom.proxy import context_guard
+
+        monkeypatch.setattr(context_guard, "_LEARNED_LIMITS_MAX", 3)
+        body = "prompt is too long: 213021 tokens > 200000 maximum"
+        for model in ("m-0", "m-1", "m-2"):
+            note_prompt_too_long(model, None, body)
+        note_prompt_too_long("m-0", None, body)  # relearned: now the newest
+        note_prompt_too_long("m-3", None, body)
+        assert len(context_guard._learned_limits) == 3
+        assert effective_context_limit("m-1", 400_000, None) == 400_000  # oldest, dropped
+        for model in ("m-0", "m-2", "m-3"):
+            assert effective_context_limit(model, 400_000, None) == 200_000
+
     def test_learned_limit_expires(self, monkeypatch):
         # Entitlements get provisioned and gateways get repointed; a lesson
         # from an hour ago must not hold the budget down forever.
@@ -292,6 +359,35 @@ class TestStreamUsageGuard:
         assert out.endswith(b"\r\n\r\n")
         assert b"\n" not in out.replace(b"\r\n", b"")
         assert _parse_usage(out)["input_tokens"] == int(1_000_000 * REPORT_FRACTION)
+
+    def test_cr_only_rewritten_frames_keep_three_independent_events(self):
+        # A CR-only stream frames on b"\r\r". The usage guard rewrites
+        # message_start and message_delta; both must keep both CRs or an SSE
+        # client reads one event carrying three JSON payloads (#4252).
+        guard = StreamUsageGuard(believed_limit=2_000, effective_limit=1_000)
+
+        def frame(payload: dict) -> bytes:
+            return b"data: " + json.dumps(payload).encode() + b"\r\r"
+
+        start = frame(
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 900}},
+            }
+        )
+        delta = frame({"type": "message_delta", "usage": {"input_tokens": 900}})
+        stop = frame({"type": "message_stop"})
+        out = guard.feed(start + delta + stop)
+
+        assert out.count(b"\r\r") == 3
+        decoded = [json.loads(line[len(b"data:") :].strip()) for line in out.split(b"\r\r") if line]
+        assert [payload["type"] for payload in decoded] == [
+            "message_start",
+            "message_delta",
+            "message_stop",
+        ]
+        assert decoded[0]["message"]["usage"]["input_tokens"] == 1_900
+        assert decoded[1]["usage"]["input_tokens"] == 1_900
 
     def test_a_chunk_over_the_buffer_cap_still_gets_its_message_start_read(self):
         guard = StreamUsageGuard(believed_limit=1_000_000, effective_limit=200_000)

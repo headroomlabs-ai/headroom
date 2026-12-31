@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "first paragraph of the release notes describes the new cache layer\r\n\r\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\n",
+  "input_sha256": "3fad92c610b9bd045a1c5d4d7b5d4931ce57d9e123a6f3a9c6beacb4446d61c7",
+  "output": {
+    "cache_key": null,
+    "compressed": "first paragraph release notes describes new cache layer\nsecond paragraph explains how cache is warmed on startup and evicted under memory pressure without blocking requests again\nsecond paragraph explains how cache is warmed on startup and evicted under memory pressure without blocking requests again\nsecond paragraph explains how cache is warmed on startup and evicted under memory pressure without blocking requests again\nsecond paragraph explains how cache is warmed on startup and evicted under memory pressure without blocking requests again",
+    "compressed_tokens": 80,
+    "compression_ratio": 0.9195402298850575,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "first paragraph of the release notes describes the new cache layer\r\n\r\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\nsecond paragraph explains how the cache is warmed on startup and evicted under memory pressure without blocking requests\u001f again\n",
+    "original_tokens": 87
+  },
+  "recorded_at": "2026-11-30T22:17:17.242620+00:00",
+  "transform": "kompress"
+}

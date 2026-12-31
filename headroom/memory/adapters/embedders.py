@@ -24,7 +24,11 @@ import numpy as np
 
 from headroom.models.config import ML_MODEL_DEFAULTS
 from headroom.offline import OFFLINE_ENV, OfflineEgressBlocked, guard_egress
-from headroom.onnx_runtime import create_cpu_session_options, hf_hub_download_local_first
+from headroom.onnx_runtime import (
+    create_cpu_session_options,
+    hf_hub_download_local_first,
+    shrink_cpu_arena_after_each_run,
+)
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -386,7 +390,11 @@ class LocalEmbedder:
                 # Configure the private copy before concurrent query encodes.
                 self._query_tokenizer.encode("", add_special_tokens=False, truncation=False)
             tokenizer = self._query_tokenizer
-            available = max(0, self._model.max_seq_length - tokenizer.num_special_tokens_to_add())
+            # Some sentence-transformers models declare no sequence limit.
+            limit = self._model.max_seq_length
+            if limit is None:
+                limit = self.max_tokens
+            available = max(0, limit - tokenizer.num_special_tokens_to_add())
         return await asyncio.get_event_loop().run_in_executor(
             self._executor,
             lambda: _fit_query_to_window(
@@ -550,6 +558,7 @@ class OnnxLocalEmbedder:
         self._session = ort.InferenceSession(
             model_path, sess_options, providers=["CPUExecutionProvider"]
         )
+        shrink_cpu_arena_after_each_run(self._session)
         self._tokenizer = Tokenizer.from_file(tok_path)
         self._tokenizer.enable_truncation(max_length=self._max_length)
         self._tokenizer.enable_padding(length=self._max_length)

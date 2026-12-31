@@ -295,6 +295,62 @@ class TestDeepSeekLiteLLMInjection:
         finally:
             litellm.model_cost["deepseek-flash"] = saved
 
+    def test_injection_survives_litellm_cost_map_reload(self):
+        """Overrides survive litellm's async cost-map swap (litellm >= 1.113)."""
+        from headroom.pricing.litellm_pricing import LITELLM_AVAILABLE, litellm
+
+        if not LITELLM_AVAILABLE:
+            pytest.skip("litellm not available")
+
+        import litellm.utils as litellm_utils
+
+        import headroom.pricing.litellm_pricing as lp
+
+        reapply = getattr(litellm_utils, "reapply_runtime_model_cost_registrations", None)
+        if not callable(reapply):
+            pytest.skip("litellm version does not expose reapply_runtime_model_cost_registrations")
+
+        original_map = litellm.model_cost
+        try:
+            lp._inject_deepseek_pricing()
+            # Simulate litellm's background refresh replacing model_cost wholesale
+            # with upstream peak rows and replaying registered overrides on top.
+            litellm.model_cost = {
+                "deepseek-flash": {
+                    "input_cost_per_token": 0.30 / 1_000_000,
+                    "output_cost_per_token": 1.20 / 1_000_000,
+                    "litellm_provider": "deepseek",
+                    "supports_vision": True,
+                },
+                "deepseek/deepseek-flash": {
+                    "input_cost_per_token": 0.30 / 1_000_000,
+                    "output_cost_per_token": 1.20 / 1_000_000,
+                    "litellm_provider": "deepseek",
+                    "supports_vision": True,
+                },
+                "deepseek-v4-pro": {
+                    "input_cost_per_token": 1.32 / 1_000_000,
+                    "output_cost_per_token": 3.96 / 1_000_000,
+                    "litellm_provider": "deepseek",
+                },
+                "deepseek/deepseek-v4-pro": {
+                    "input_cost_per_token": 1.32 / 1_000_000,
+                    "output_cost_per_token": 3.96 / 1_000_000,
+                    "litellm_provider": "deepseek",
+                },
+            }
+            reapply()
+
+            for key in ("deepseek-flash", "deepseek/deepseek-flash"):
+                assert litellm.model_cost[key]["input_cost_per_token"] == 0.15 / 1_000_000
+                assert litellm.model_cost[key]["output_cost_per_token"] == 0.60 / 1_000_000
+                assert litellm.model_cost[key]["supports_vision"] is True
+            for key in ("deepseek-v4-pro", "deepseek/deepseek-v4-pro"):
+                assert litellm.model_cost[key]["input_cost_per_token"] == 0.66 / 1_000_000
+                assert litellm.model_cost[key]["output_cost_per_token"] == 1.98 / 1_000_000
+        finally:
+            litellm.model_cost = original_map
+
 
 class TestDeepSeekAnthropicProviderFallback:
     """Tests that Anthropic provider's _get_pricing handles DeepSeek models."""

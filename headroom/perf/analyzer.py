@@ -11,10 +11,13 @@ Anthropic), not the full input price.  This prevents overstating dollar savings.
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import os
 import re
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -37,8 +40,12 @@ DEFAULT_SLOW_OPTIMIZATION_MS = 500.0
 _PERF_LOG_FILE_RE = re.compile(r"proxy(?:-\d+){0,2}\.log(?:\.\d+)?$")
 
 # Matches: 2026-03-07 13:38:31,009 - headroom.proxy - INFO - [hr_...] PERF model=... ...
+# Anchored on the record header so "PERF" must open the message: a record whose
+# message merely quotes "[id] PERF ..." (a client value, an upstream error) is
+# not a PERF record and must not book savings.
 _PERF_RE = re.compile(
-    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+) .* \[(?P<rid>[^\]]+)\] PERF (?P<kv>.+)$"
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+) - [\w.]+ - [A-Z]+ - "
+    r"\[(?P<rid>[^\]]+)\] PERF (?P<kv>.+)$"
 )
 
 # Matches: content_router: 51 msgs — ...
@@ -101,9 +108,12 @@ def _parse_kv(kv_str: str) -> dict[str, str]:
     Everything after ``transforms=`` is captured as a single value.
     """
     result: dict[str, str] = {}
-    # Handle transforms= specially since its value contains spaces
-    if "transforms=" in kv_str:
-        before, transforms_val = kv_str.split("transforms=", 1)
+    # Handle transforms= specially since its value contains spaces. Match it
+    # only as a field of its own (after a space), never inside another value:
+    # "model=transforms=x" must not shift every later field.
+    padded = f" {kv_str}"
+    if " transforms=" in padded:
+        before, transforms_val = padded.split(" transforms=", 1)
         transform_parts: list[str] = []
         for part in transforms_val.split():
             if "=" in part:
@@ -247,7 +257,59 @@ def _parse_log_ts(ts: str | None) -> datetime | None:
         return None
 
 
-def parse_log_files(last_n_hours: float = 168.0) -> PerfReport:
+@contextmanager
+def _open_log_tail(log_file: Path, max_tail_bytes: int | None) -> Iterator[Iterable[str]]:
+    """Yield log lines, optionally only those inside the last N bytes.
+
+    Without a cap this is a plain full-file text read.
+
+    With a cap, one bounded window is read, ending at the size observed on
+    entry. Reading the window up front rather than seeking and then streaming
+    to EOF is what keeps the promise the cap makes: a single log line can be
+    arbitrarily long (the proxy log carries untruncated wire previews), so a
+    seek followed by an unbounded ``readline`` can pull in far more than the
+    cap, and streaming to EOF would also keep following a file that is being
+    appended to while the report is built.
+
+    Seeking happens on the raw binary stream because a byte offset is not a
+    valid ``TextIOWrapper.seek`` cookie. One byte before the window is read
+    too, so an offset that already sits on a line start is distinguishable
+    from one that landed inside a line; only the latter discards a partial
+    record. Without that extra byte an aligned offset silently drops the
+    first complete record in the window.
+    """
+    if not max_tail_bytes or max_tail_bytes <= 0:
+        with open(log_file, encoding="utf-8", errors="replace") as text:
+            yield text
+        return
+
+    with open(log_file, "rb", buffering=0) as raw:
+        size = os.fstat(raw.fileno()).st_size
+        offset = max(0, size - max_tail_bytes)
+        start = max(0, offset - 1)
+        raw.seek(start)
+        window = raw.read(size - start)
+
+    if offset == 0:
+        yield io.StringIO(window.decode("utf-8", errors="replace"), newline=None)
+        return
+
+    if window[:1] == b"\n":
+        window = window[1:]
+    else:
+        _, newline, window = window.partition(b"\n")
+        if not newline:
+            # The window is one unterminated line, so it holds no complete
+            # record. Parsing its tail would invent a truncated one.
+            window = b""
+    yield io.StringIO(window.decode("utf-8", errors="replace"))
+
+
+def parse_log_files(
+    last_n_hours: float = 168.0,
+    *,
+    max_tail_bytes_per_file: int | None = None,
+) -> PerfReport:
     """Parse all proxy log files and return structured records.
 
     Args:
@@ -256,6 +318,12 @@ def parse_log_files(last_n_hours: float = 168.0) -> PerfReport:
             window in the report header reflects the actual timestamps that
             survived the filter, so the user can see whether the log went
             back far enough.
+        max_tail_bytes_per_file: Optional per-file cap on how many trailing
+            bytes are read. ``None`` (the default, used by the CLI reports)
+            reads every file in full. Callers that need a bounded latency
+            more than a complete history — the live dashboard /stats
+            throughput probe — pass a cap so one multi-hundred-megabyte
+            proxy log cannot stall the request.
 
     Returns:
         PerfReport with all parsed records.
@@ -337,7 +405,7 @@ def parse_log_files(last_n_hours: float = 168.0) -> PerfReport:
     for log_file in log_files:
         report.log_files_read += 1
         try:
-            with open(log_file, encoding="utf-8", errors="replace") as f:
+            with _open_log_tail(log_file, max_tail_bytes_per_file) as f:
                 for line in f:
                     report.total_lines_parsed += 1
                     line = line.rstrip()
@@ -518,6 +586,13 @@ def _as_number(value: object, cast: type) -> int | float:
     if isinstance(out, float) and not math.isfinite(out):
         return cast(0)  # type: ignore[call-arg,no-any-return]
     return out  # type: ignore[no-any-return]
+
+
+# Stage-level Transform lines must account for at least this share of the
+# PERF message total before the human report shows Transform Effectiveness.
+# Below it the table describes a sliver of the savings and its row percentages
+# mislead more than the rows inform (#5348).
+_MIN_TRANSFORM_TABLE_SHARE = 0.10
 
 
 def format_report(report: PerfReport) -> str:
@@ -772,8 +847,20 @@ def format_report(report: PerfReport) -> str:
             lines.append(f"  Avg msgs:  {sum(msg_counts) // len(msg_counts)}")
             lines.append("")
 
-    # Transform effectiveness (from transform_records)
-    if report.transform_records:
+    # Transform effectiveness (from transform_records).
+    #
+    # Transform lines only cover engines that emit them (today: the SDK
+    # TransformPipeline), while PERF's tok_saved is the per-request running
+    # total across every path. When the stage lines account for only a small
+    # slice of that total, rendering the table invites the wrong conclusion
+    # ("content_router: 0.0% avg reduction" against 10M saved) — omit it
+    # instead (#5348).
+    perf_total = sum(r.tokens_saved for r in report.perf_records)
+    table_total = sum(r.tokens_saved for r in report.transform_records)
+    show_transform_table = bool(report.transform_records) and not (
+        perf_total > 0 and table_total < perf_total * _MIN_TRANSFORM_TABLE_SHARE
+    )
+    if show_transform_table:
         lines.append("Transform Effectiveness")
         lines.append("-" * 40)
         by_name: dict[str, list[TransformRecord]] = {}
@@ -803,8 +890,6 @@ def format_report(report: PerfReport) -> str:
         # byte-lock still logs its "saved" here while the request's PERF line
         # correctly reports 0. So "table covers X of Y" would be a false subset
         # claim in both directions; report the two sums and let the reader judge.
-        table_total = sum(r.tokens_saved for r in report.transform_records)
-        perf_total = sum(r.tokens_saved for r in report.perf_records)
         if table_total != perf_total:
             lines.append(
                 f"  ! stage-level total {table_total:,} != PERF message total {perf_total:,} "

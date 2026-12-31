@@ -642,6 +642,45 @@ class TestMultiWorkerSafety:
         assert not reopened.exists("old")  # swept at open
         assert reopened.exists("fresh")
 
+    @staticmethod
+    def _bytes_on_disk(db_path, canary: bytes) -> int:
+        """Count canary occurrences in the db and its WAL after a full checkpoint."""
+        return sum(
+            p.read_bytes().count(canary)
+            for p in (db_path, db_path.with_name(db_path.name + "-wal"))
+            if p.exists()
+        )
+
+    def test_open_sweep_overwrites_expired_originals(self, db_path):
+        canary = "EXPIRED-ORIGINAL-CANARY"
+        b = SQLiteBackend(db_path)
+        b.set("old", make_entry(content=canary * 20, ttl=1))
+        _close(b)
+        # Age the row in place: set() itself purges expired rows, so an entry
+        # saved already-expired would never reach the open-time sweep.
+        raw = sqlite3.connect(db_path)
+        raw.execute("UPDATE ccr_entries SET created_at = created_at - 100")
+        raw.commit()
+        assert raw.execute("SELECT count(*) FROM ccr_entries").fetchone()[0] == 1
+        raw.close()
+
+        reopened = SQLiteBackend(db_path)  # the open-time sweep deletes the row
+        assert not reopened.exists("old")
+        reopened._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _close(reopened)
+
+        assert self._bytes_on_disk(db_path, canary.encode()) == 0
+
+    def test_delete_overwrites_removed_original(self, db_path):
+        canary = "DELETED-ORIGINAL-CANARY"
+        b = SQLiteBackend(db_path)
+        b.set("gone", make_entry("gone", content=canary * 20))
+        assert b.delete("gone")
+        b._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _close(b)
+
+        assert self._bytes_on_disk(db_path, canary.encode()) == 0
+
     @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
     def test_database_file_is_private(self, db_path):
         SQLiteBackend(db_path)

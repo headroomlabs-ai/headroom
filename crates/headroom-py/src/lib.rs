@@ -15,12 +15,14 @@
 
 use std::collections::BTreeMap;
 
+mod lossless;
+
 use headroom_core::signals::{
     ImportanceCategory, ImportanceContext, KeywordDetector, KeywordRegistry, LineImportanceDetector,
 };
 use headroom_core::transforms::pipeline::JsonMinifier;
 use headroom_core::transforms::smart_crusher::compaction::{
-    ClassifyConfig, CompactConfig, DocumentCompactor,
+    has_serde_private_key, ClassifyConfig, CompactConfig, DocumentCompactor,
 };
 use headroom_core::transforms::smart_crusher::{
     CrushResult as RustCrushResult, SmartCrusher as RustSmartCrusher,
@@ -47,8 +49,12 @@ use headroom_core::transforms::{
     TextCrusher as RustTextCrusher, TextCrusherConfig as RustTextCrusherConfig,
     TextCrusherResult as RustTextCrusherResult,
 };
+use headroom_core::turn_features::{
+    extract as rust_extract_turn_features, extract_forwarded as rust_extract_forwarded,
+    fold_outcomes as rust_fold_outcomes, Dialect as RustTurnDialect,
+};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedStr;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBytes, PyDict};
 
 /// Identity stub used by the Python smoke test to verify linkage.
@@ -62,6 +68,44 @@ fn hello() -> &'static str {
 fn minify_json(py: Python<'_>, content: PyBackedStr) -> PyResult<Option<String>> {
     py.detach(|| JsonMinifier.minify(content.as_str()))
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
+/// The Rust csv-schema decoder, for cross-language checks: the array
+/// `text` decodes to, serialized as JSON (number tokens as written), or
+/// `None`. Must agree with `headroom.transforms.compaction_codec`.
+/// Test-only: exposed as `_core._compaction_decode`.
+#[pyfunction(name = "_compaction_decode")]
+fn compaction_decode(py: Python<'_>, text: &str) -> Option<String> {
+    let text = text.to_string();
+    py.detach(move || {
+        headroom_core::transforms::smart_crusher::compaction::decode(&text)
+            .map(|rows| serde_json::Value::Array(rows).to_string())
+    })
+}
+
+/// The csv-schema render of a JSON array of objects under the default
+/// compaction config (no CCR markers), and whether the text alone decodes
+/// back to exactly that array. For cross-language checks and fuzzing.
+/// Test-only: exposed as `_core._compaction_render`.
+#[pyfunction(name = "_compaction_render")]
+fn compaction_render(py: Python<'_>, items_json: &str) -> PyResult<(String, bool)> {
+    use headroom_core::transforms::smart_crusher::compaction::{
+        compact, decodes_to, CompactConfig, CsvSchemaFormatter, Formatter,
+    };
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("items_json: {e}")))?;
+    Ok(py.detach(move || {
+        let cfg = CompactConfig {
+            classify: ClassifyConfig {
+                emit_opaque_markers: false,
+                ..ClassifyConfig::default()
+            },
+            ..CompactConfig::default()
+        };
+        let rendered = CsvSchemaFormatter::new().format(&compact(&items, &cfg));
+        let exact = decodes_to(&rendered, &items);
+        (rendered, exact)
+    }))
 }
 
 fn type_name(v: &serde_json::Value) -> &'static str {
@@ -826,6 +870,18 @@ impl PySmartCrusher {
         let query = query.to_string();
         let (kept_json, ccr_hash, dropped_summary, strategy_info, compacted, compaction_kind) = py
             .detach(|| {
+                // serde_json reads `$serde_json::private::*` keys as numbers
+                // or raw values; leave such input as it is.
+                if has_serde_private_key(&items_json) {
+                    return (
+                        items_json.clone(),
+                        None,
+                        String::new(),
+                        "skip:serde_private_keys".to_string(),
+                        None,
+                        None,
+                    );
+                }
                 let parsed: serde_json::Value = serde_json::from_str(&items_json)
                     .unwrap_or_else(|e| panic!("items_json must be JSON: {e}"));
                 let items = match parsed {
@@ -873,6 +929,9 @@ impl PySmartCrusher {
         // re-serialize. None of it touches Python; release the GIL.
         let doc_json = doc_json.to_string();
         py.detach(|| {
+            if has_serde_private_key(&doc_json) {
+                return doc_json; // parsing would not keep what it says
+            }
             let parsed: serde_json::Value = serde_json::from_str(&doc_json)
                 .unwrap_or_else(|e| panic!("doc_json must be JSON: {e}"));
             let mut dc = DocumentCompactor::new().with_config(CompactConfig {
@@ -1605,7 +1664,7 @@ fn known_html_tag_names() -> Vec<&'static str> {
 #[pyo3(signature = (body, auth_mode = "payg", model = ""))]
 fn compress_openai_responses_live_zone(
     py: Python<'_>,
-    body: &[u8],
+    body: &Bound<'_, PyBytes>,
     auth_mode: &str,
     model: &str,
 ) -> (Py<PyBytes>, bool, u64, Vec<String>, Option<String>) {
@@ -1621,7 +1680,9 @@ fn compress_openai_responses_live_zone(
         model
     };
 
-    match rust_compress_openai_responses_live_zone(body, mode, model_str) {
+    let bytes = body.as_bytes();
+    let outcome = py.detach(|| rust_compress_openai_responses_live_zone(bytes, mode, model_str));
+    match outcome {
         Ok(LiveZoneOutcome::NoChange { manifest }) => {
             let saved = manifest.tokens_saved() as u64;
             let transforms: Vec<String> = manifest
@@ -1631,7 +1692,7 @@ fn compress_openai_responses_live_zone(
                 .collect();
             let reason = rust_summarize_openai_responses_no_change_reason(&manifest).to_string();
             (
-                PyBytes::new(py, body).unbind(),
+                body.clone().unbind(),
                 false,
                 saved,
                 transforms,
@@ -1660,7 +1721,7 @@ fn compress_openai_responses_live_zone(
             // BodyNotJson / NoMessagesArray are non-fatal: nothing to
             // compress, fall through to passthrough byte-for-byte.
             (
-                PyBytes::new(py, body).unbind(),
+                body.clone().unbind(),
                 false,
                 0,
                 Vec::new(),
@@ -1809,6 +1870,101 @@ impl PyTextCrusher {
     }
 }
 
+/// Content-free features of one model request, for the telemetry beacon.
+///
+/// `inbound` is the body the client sent, `outbound` the body the proxy
+/// forwarded, `dialect` one of `anthropic`, `openai_chat`,
+/// `openai_responses`. Returns a dict of counts and token estimates:
+///
+/// - `messages`, `context`: of the forwarded body. `context` is `(system,
+///   tool_defs, text, tool_use, tool_result, thinking, opaque, media_blocks)`.
+/// - `assistant_index`, `tool_calls`, `tool_categories`, `retrievals`,
+///   `new_results`: of the client's body.
+/// - `folds`: one `(tokens_in, tokens_out, kind, new_marker_hashes)` per new
+///   tool result, for at most the first 256, or `None` when the two bodies
+///   cannot be paired.
+/// - `breakpoints`, `cache_ttl` (0 none, 1 five minutes, 2 one hour, 3 other),
+///   `system_digest`, `tools_digest`: of the forwarded body.
+/// - `history_digests`: a running digest of the forwarded history after each
+///   of its messages. `model`: the model id the forwarded body names, raw.
+///
+/// `retrievals`, the marker hashes, `system_digest`, `tools_digest`,
+/// `history_digests` and `model` are for matching in memory and must not be
+/// exported. Raises `ValueError` for an unknown dialect or a body that cannot
+/// be read; the message says where the parser stopped and quotes none of the
+/// body. Releases the GIL while it reads the bodies.
+#[pyfunction]
+fn turn_features<'py>(
+    py: Python<'py>,
+    inbound: PyBackedBytes,
+    outbound: PyBackedBytes,
+    dialect: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dialect = RustTurnDialect::from_name(dialect).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown turn dialect {dialect:?}; expected anthropic, openai_chat or openai_responses"
+        ))
+    })?;
+    let (client, forwarded, history) = py
+        .detach(move || {
+            let client = rust_extract_turn_features(&inbound, dialect)?;
+            // The same bytes object: forwarded untouched, read it once.
+            let forwarded = if std::ptr::eq::<[u8]>(&*outbound, &*inbound) {
+                client.clone()
+            } else {
+                rust_extract_forwarded(&outbound, dialect, &client)?
+            };
+            let history = headroom_core::turn_features::history_digests(&outbound);
+            Ok::<_, headroom_core::turn_features::TurnFeaturesError>((client, forwarded, history))
+        })
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+
+    let context = forwarded.context;
+    let folds = rust_fold_outcomes(&client, &forwarded).map(|outcomes| {
+        outcomes
+            .into_iter()
+            .map(|fold| {
+                (
+                    fold.tokens_in,
+                    fold.tokens_out,
+                    fold.kind as u8,
+                    fold.new_markers,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let result = PyDict::new(py);
+    result.set_item("messages", forwarded.messages)?;
+    result.set_item(
+        "context",
+        (
+            context.system,
+            context.tool_defs,
+            context.text,
+            context.tool_use,
+            context.tool_result,
+            context.thinking,
+            context.opaque,
+            context.media_blocks,
+        ),
+    )?;
+    result.set_item("assistant_index", client.assistant_index)?;
+    result.set_item("tool_calls", client.tool_calls)?;
+    result.set_item("tool_categories", client.tool_categories.to_vec())?;
+    result.set_item("retrievals", client.retrievals)?;
+    result.set_item("new_results", client.new_results)?;
+    result.set_item("folds", folds)?;
+    // The forwarded body is what the provider caches.
+    result.set_item("breakpoints", forwarded.breakpoints)?;
+    result.set_item("cache_ttl", forwarded.cache_ttl as u8)?;
+    result.set_item("system_digest", forwarded.system_digest)?;
+    result.set_item("tools_digest", forwarded.tools_digest)?;
+    result.set_item("history_digests", history)?;
+    result.set_item("model", forwarded.model)?;
+    Ok(result)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Bridge Rust diagnostics into Python's `logging`. headroom-core emits
@@ -1824,6 +1980,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(hello, m)?)?;
     m.add_function(wrap_pyfunction!(minify_json, m)?)?;
+    lossless::register(m)?;
+    m.add_function(wrap_pyfunction!(turn_features, m)?)?;
+    m.add_function(wrap_pyfunction!(compaction_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(compaction_render, m)?)?;
     m.add_class::<PyDiffCompressorConfig>()?;
     m.add_class::<PyDiffCompressionResult>()?;
     m.add_class::<PyDiffCompressorStats>()?;

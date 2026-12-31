@@ -240,7 +240,13 @@ def fetch_latest_version(*, allow_pre: bool = False, timeout: float = 4.0) -> st
 
 
 def should_check(now: float | None = None) -> bool:
-    """True when the cache is stale (older than the TTL) or absent."""
+    """True unless the cache records a check within the last TTL window.
+
+    Only a probe rewrites the cache, so a ``last_check`` that is not a usable
+    past timestamp (ahead of the clock after skew, or ``NaN``/``Infinity``/a
+    huge number in a damaged file) has to count as stale, or the check would
+    never run again.
+    """
     cache = read_cache()
     if not cache:
         return True
@@ -248,7 +254,9 @@ def should_check(now: float | None = None) -> bool:
     if not isinstance(last, (int, float)):
         return True
     now = now if now is not None else time.time()
-    return (now - last) >= _CHECK_TTL_SECONDS
+    # Compared, not subtracted: every comparison with NaN is False, and an int
+    # too large for a float raises OverflowError on subtraction.
+    return not (now - _CHECK_TTL_SECONDS < last <= now)
 
 
 def run_check(*, allow_pre: bool = False, now: float | None = None) -> str | None:

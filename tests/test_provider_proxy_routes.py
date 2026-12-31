@@ -11,7 +11,6 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from headroom.providers.codex.runtime import CodexRoutingDecision
-from headroom.proxy import upstream_guard
 from headroom.proxy.project_context import get_current_project
 from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app
 
@@ -470,21 +469,13 @@ def test_proxy_route_helpers_prefer_legacy_targets_and_gemini_passthrough() -> N
     assert proxy_routes._select_passthrough_base_url(proxy, {"x-goog-api-key": "test"}) == (
         "https://legacy.gemini.test"
     )
-    # The azure branch honours the override, but only after the SSRF guard
-    # clears the destination (CVE-2026-77775). `azure.example` does not
-    # resolve, and the guard fails closed on resolution failure, so pin a
-    # public answer to keep this assertion about target *precedence*.
-    with patch.object(
-        upstream_guard.socket,
-        "getaddrinfo",
-        return_value=[(None, None, None, None, ("20.10.10.10", 443))],
-    ):
-        assert (
-            proxy_routes._select_passthrough_base_url(
-                proxy, {"api-key": "azure", "x-headroom-base-url": "https://azure.example/base/"}
-            )
-            == "https://azure.example/base"
+    # A caller-named upstream is the route's business, never this helper's.
+    assert (
+        proxy_routes._select_passthrough_base_url(
+            proxy, {"api-key": "azure", "x-headroom-base-url": "https://azure.example/base/"}
         )
+        == "https://legacy.anthropic.test"
+    )
     assert proxy_routes._select_passthrough_base_url(proxy, {"api-key": "azure"}) == (
         "https://legacy.anthropic.test"
     )
@@ -1448,6 +1439,66 @@ def test_anthropic_messages_strips_ansi_model_id_before_upstream() -> None:
 
     assert response.status_code == 200
     assert fake_http_client.bodies[0]["model"] == "claude-opus-4-8"
+
+
+def test_model_catalog_route_forwards_to_configured_upstream(monkeypatch) -> None:
+    """Vibe's catalog endpoint reaches the configured Mistral upstream, not a 404."""
+    calls: list[tuple[str, str, str, str, str, str]] = []
+
+    async def fake_passthrough(self, request, base_url, sub_path="", provider_name=""):  # type: ignore[no-untyped-def]
+        calls.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query,
+                base_url,
+                sub_path,
+                provider_name,
+            )
+        )
+        return JSONResponse({"models": []})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_passthrough", fake_passthrough)
+
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            anthropic_api_url="https://api.anthropic.test",
+            openai_api_url="https://api.mistral.ai",
+        )
+    )
+    with TestClient(app) as client:
+        response = client.get(
+            "/v1/model-catalog?surface=vibe-code",
+            headers={"authorization": "Bearer oidc-token"},
+        )
+        prefixed = client.get(
+            "/p/my-project/v1/model-catalog?surface=vibe-code",
+            headers={"authorization": "Bearer oidc-token"},
+        )
+
+    assert response.status_code == 200
+    assert prefixed.status_code == 200
+    assert calls == [
+        (
+            "GET",
+            "/v1/model-catalog",
+            "surface=vibe-code",
+            "https://api.mistral.ai",
+            "model-catalog",
+            "openai",
+        ),
+        (
+            "GET",
+            "/v1/model-catalog",
+            "surface=vibe-code",
+            "https://api.mistral.ai",
+            "model-catalog",
+            "openai",
+        ),
+    ]
 
 
 def test_model_metadata_routes_honor_the_custom_base_url(monkeypatch) -> None:

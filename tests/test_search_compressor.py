@@ -730,7 +730,8 @@ a_file.py:1:content
 m_file.py:1:content
 z_file.py:2:later content
 """
-        compressor = SearchCompressor()
+        # With CCR on, an unmarked regrouping goes back verbatim.
+        compressor = SearchCompressor(SearchCompressorConfig(enable_ccr=False))
         result = compressor.compress(content)
 
         lines = [
@@ -827,3 +828,43 @@ src/file.py:3:more normal code
         result = compressor.compress(content)
 
         assert result.cache_key is None
+
+    def test_oversized_row_does_not_cancel_bounded_cut_marker(self):
+        """One >64 KiB row must not push a 10-match input below the CCR
+        retrieval threshold; the bounded cut still emits a marker."""
+        oversized = "x" * (64 * 1024 + 1)
+        lines = [f"src/file.py:{i}:line {i}" for i in range(1, 10)]
+        lines.append(f"src/file.py:10:{oversized}")
+        content = "\n".join(lines)
+
+        compressor = SearchCompressor(
+            config=SearchCompressorConfig(
+                min_matches_for_ccr=10,
+                enable_ccr=True,
+            )
+        )
+        result = compressor.compress(content)
+
+        assert result.cache_key is not None
+        assert result.compressed != content
+        assert "Retrieve more: hash=" in result.compressed
+        assert result.original_match_count == 10
+
+    def test_oversized_non_match_does_not_open_retrieval_gate(self):
+        """An unrecognized oversized diagnostic must not count toward
+        min_matches_for_ccr and make the wrapper hide itself."""
+        diagnostic = "ERROR " + "x" * (64 * 1024 + 1)
+        lines = [f"src/file.py:{i}:line {i}" for i in range(1, 10)]
+        lines.append(diagnostic)
+        content = "\n".join(lines)
+
+        compressor = SearchCompressor(
+            config=SearchCompressorConfig(
+                min_matches_for_ccr=10,
+                enable_ccr=True,
+            )
+        )
+        result = compressor.compress(content)
+
+        assert result.cache_key is None
+        assert result.compressed == content

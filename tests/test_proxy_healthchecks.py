@@ -1,3 +1,4 @@
+import logging
 import os
 from types import SimpleNamespace
 
@@ -279,37 +280,167 @@ def test_readyz_upstream_check_disabled_by_env_var(monkeypatch):
     assert data["checks"]["upstream"]["ready"] is True
 
 
-def test_readyz_upstream_check_failure_returns_503(monkeypatch):
-    """A failed upstream probe makes /readyz return HTTP 503."""
-    from unittest.mock import AsyncMock, patch
-
+def test_unreachable_upstream_is_degraded_not_unready(monkeypatch):
+    """An upstream that fails HEAD and GET degrades the check but keeps /readyz ready."""
     import httpx
 
-    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    def refuse(request):
+        raise httpx.ConnectError("connection refused (test)")
 
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
     )
-    app = create_app(config)
+    with TestClient(create_app(config)) as test_client:
+        test_client.app.state.proxy.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(refuse)
+        )
+        response = test_client.get("/readyz")
 
-    # Patch the proxy's shared http_client.head so the probe uses the same
-    # client as real traffic (which also means TLS/CA config is consistent).
-    with TestClient(app) as test_client:
-        with patch.object(
-            test_client.app.state.proxy.http_client,
-            "head",
-            new=AsyncMock(side_effect=httpx.ConnectError("connection refused (test)")),
-        ):
-            response = test_client.get("/readyz")
-
-    assert response.status_code == 503
+    assert response.status_code == 200
     data = response.json()
-    assert data["ready"] is False
-    assert data["checks"]["upstream"]["ready"] is False
-    assert "connection refused" in data["checks"]["upstream"]["error"]
+    assert data["ready"] is True
+    upstream = data["checks"]["upstream"]
+    assert upstream["ready"] is False
+    assert upstream["status"] == "degraded"
+    assert upstream["error"] == "HEAD ConnectError; GET ConnectError"
+
+
+def test_upstream_check_falls_back_to_get_when_head_is_dropped(monkeypatch):
+    """Zscaler drops HEAD but passes GET: a GET 404 proves the upstream reachable,
+    even when its body never arrives."""
+    import asyncio
+
+    import httpx
+
+    class StalledBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(3600)
+            yield b""
+
+    seen = []
+
+    def upstream(request):
+        seen.append((request.method, str(request.url)))
+        if request.method == "HEAD":
+            raise httpx.RemoteProtocolError("Server disconnected")
+        return httpx.Response(404, stream=StalledBody())
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(optimize=False, cache_enabled=False, rate_limit_enabled=False)
+    with TestClient(create_app(config)) as test_client:
+        test_client.app.state.proxy.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream)
+        )
+        response = test_client.get("/readyz")
+
+    assert response.status_code == 200
+    upstream_check = response.json()["checks"]["upstream"]
+    assert upstream_check["status"] == "healthy"
+    assert upstream_check["error"] is None
+    assert [method for method, _ in seen] == ["HEAD", "GET"]
+    assert seen[1][1].rstrip("/") == "https://api.anthropic.com"
+
+
+@pytest.mark.parametrize(
+    ("openai_url", "anthropic_url", "expected_probe"),
+    [
+        (None, None, "https://api.anthropic.com"),
+        ("https://llm.example/v1", None, "https://llm.example"),
+        ("https://llm.example/v1", "https://claude.example/v1", "https://claude.example"),
+    ],
+)
+def test_readyz_probes_the_configured_primary_upstream(
+    monkeypatch, openai_url, anthropic_url, expected_probe
+):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    monkeypatch.delenv("ANTHROPIC_TARGET_API_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_FOUNDRY_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_TARGET_API_URL", raising=False)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        openai_api_url=openai_url,
+        anthropic_api_url=anthropic_url,
+    )
+    with TestClient(create_app(config)) as client:
+        probe = AsyncMock(return_value=SimpleNamespace(status_code=200))
+        monkeypatch.setattr(client.app.state.proxy.http_client, "head", probe)
+        response = client.get("/readyz")
+
+    assert response.status_code == 200
+    assert response.json()["checks"]["upstream"]["url"] == expected_probe
+    probe.assert_awaited_once_with(expected_probe, timeout=5.0)
+
+
+def test_readiness_probe_uses_its_own_diagnostics(monkeypatch, caplog):
+    import asyncio
+
+    import httpx
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(openai_api_url="https://llm.example", optimize=False)
+    requests = []
+
+    def upstream(request):
+        requests.append(request.method)
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(upstream)
+
+    def ordinary_get():
+        with httpx.Client(transport=transport) as client:
+            client.get("https://llm.example")
+
+    async def head(url, **kwargs):
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await client.head(url, **kwargs)
+        # The probe is still active while unrelated traffic logs independently.
+        await asyncio.get_running_loop().run_in_executor(None, ordinary_get)
+        return result
+
+    with TestClient(create_app(config)) as client:
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            monkeypatch.setattr(client.app.state.proxy.http_client, "head", head)
+            response = client.get("/readyz")
+
+    assert response.status_code == 200
+    assert response.json()["checks"]["upstream"]["ready"] is True
+    assert requests == ["HEAD", "GET"]
+    httpx_logs = [record.getMessage() for record in caplog.records if record.name == "httpx"]
+    assert any("HTTP Request: GET https://llm.example" in message for message in httpx_logs)
+    assert all("HTTP Request: HEAD" not in message for message in httpx_logs)
+
+
+def test_readyz_does_not_expose_upstream_url_details(monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    monkeypatch.setenv("HEADROOM_DEBUG_DUMP", "full")
+    url = "https://test-user:test-password@llm.example/test-route?token=test-query"
+    config = ProxyConfig(openai_api_url=url, optimize=False)
+    probed = []
+
+    def refuse(request):
+        probed.append(request.method)
+        raise httpx.ConnectError("Could not reach " + url)
+
+    with TestClient(create_app(config)) as client:
+        client.app.state.proxy.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(refuse)
+        )
+        response = client.get("/readyz")
+
+    assert response.json()["checks"]["upstream"]["url"] == "https://llm.example/<path>?<redacted>"
+    assert response.json()["checks"]["upstream"]["error"] == "HEAD ConnectError; GET ConnectError"
+    assert probed == ["HEAD", "GET"]
 
 
 def test_health_includes_upstream_check_result(monkeypatch):

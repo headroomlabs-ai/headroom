@@ -52,6 +52,7 @@ import hashlib
 import inspect
 import logging
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +66,17 @@ from headroom.memory.ports import MemorySearchResult
 from headroom.offline import guard_egress
 
 logger = logging.getLogger(__name__)
+
+# Neo4j cannot bind a relationship type as a query parameter, so the type is
+# written into the Cypher text. Each non-word character becomes "_" (one for
+# one, matching the old space -> "_" mapping), so the value can only ever be a
+# single identifier and labels that were already valid keep their stored type.
+_REL_TYPE_NON_WORD = re.compile(r"\W")
+
+
+def _relationship_type(raw: str) -> str:
+    """Normalise a relationship label to a Cypher-safe identifier."""
+    return _REL_TYPE_NON_WORD.sub("_", raw.lower())
 
 
 def _utcnow() -> datetime:
@@ -530,10 +542,14 @@ class DirectMem0Adapter:
         # Normalize relationships
         normalized_rels = []
         for rel in relationships:
+            rel_type = _relationship_type(rel["relationship"])
+            if not rel_type:
+                logger.warning("Skipping relationship with an empty type")
+                continue
             normalized_rels.append(
                 {
                     "source": rel["source"].lower().replace(" ", "_"),
-                    "relationship": rel["relationship"].lower().replace(" ", "_"),
+                    "relationship": rel_type,
                     "destination": rel["destination"].lower().replace(" ", "_"),
                 }
             )
@@ -576,9 +592,9 @@ class DirectMem0Adapter:
                     WITH source, dest
                     CALL db.create.setNodeVectorProperty(dest, 'embedding', $dest_embedding)
                     WITH source, dest
-                    MERGE (source)-[r:"""
+                    MERGE (source)-[r:`"""
                         + relationship
-                        + """]->(dest)
+                        + """`]->(dest)
                     ON CREATE SET
                         r.created = timestamp(),
                         r.mentions = 1
@@ -938,6 +954,7 @@ class DirectMem0Adapter:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -947,6 +964,7 @@ class DirectMem0Adapter:
             reason: Reason for the update.
             user_id: When given, only a memory owned by this user is updated;
                 any other id is treated as not found.
+            metadata: Overlaid onto the stored payload's metadata by mem0.
 
         Returns:
             Updated Memory object.
@@ -959,14 +977,18 @@ class DirectMem0Adapter:
         if user_id is not None and not await self._is_owned_by(memory_id, user_id):
             raise ValueError(f"Memory {memory_id} not found")
 
+        update_kwargs: dict[str, Any] = {"memory_id": memory_id, "data": new_content}
+        if metadata:
+            update_kwargs["metadata"] = metadata
+
         try:
-            await asyncio.to_thread(
-                self._mem0_client.update,
-                memory_id=memory_id,
-                data=new_content,
-            )
+            await asyncio.to_thread(self._mem0_client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e
+
+        stored_metadata: dict[str, Any] = {"update_reason": reason} if reason else {}
+        if metadata:
+            stored_metadata.update(metadata)
 
         return Memory(
             id=memory_id,
@@ -975,7 +997,7 @@ class DirectMem0Adapter:
             importance=0.5,
             created_at=_utcnow(),
             valid_from=_utcnow(),
-            metadata={"update_reason": reason} if reason else {},
+            metadata=stored_metadata,
         )
 
     async def delete_memory(

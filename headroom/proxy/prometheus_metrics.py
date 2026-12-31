@@ -13,6 +13,7 @@ import asyncio
 import logging
 import threading
 from collections import defaultdict
+from collections.abc import Hashable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
 from headroom import savings_ledger
 from headroom.observability import get_otel_metrics
+from headroom.proxy.row_write import commit_row
 from headroom.proxy.savings_attribution import UNFOLDED_SOURCES, event_count
 from headroom.proxy.savings_tracker import SavingsTracker, estimate_request_savings_usd
 
@@ -30,6 +32,7 @@ logger = logging.getLogger("headroom.proxy")
 # Sentinel label value that models past MAX_DISTINCT_MODELS collapse into, so
 # client-supplied model cardinality stays bounded (see record_request).
 _OTHER_MODEL = "other"
+_MAX_MODEL_LENGTH = 128
 
 # Same idea for inbound request paths (see record_inbound_request). ``path`` is
 # client-controlled and effectively unbounded — ID-bearing passthrough routes
@@ -64,6 +67,12 @@ RATE_LIMIT_SOURCES = (RATE_LIMIT_SOURCE_HEADROOM, RATE_LIMIT_SOURCE_UPSTREAM)
 # Bucket for a failure with no attributed provider. Also seeded at zero so
 # headroom_requests_failed_total always exports at least one sample.
 _PROVIDER_UNKNOWN = "unknown"
+
+
+def _valid_model_key(model: str) -> bool:
+    return len(model) <= _MAX_MODEL_LENGTH and not any(
+        ord(char) < 32 or 127 <= ord(char) < 160 for char in model
+    )
 
 
 def _rate_limit_source(source: str | None) -> str:
@@ -360,8 +369,10 @@ class PrometheusMetrics:
                 "bust_write_tokens": 0,
             }
         )
-        # Track per-model cache request count to distinguish cold starts from busts
-        self._cache_requests_by_model: dict[str, int] = defaultdict(int)
+        # Track per-model cache request count to distinguish cold starts from busts.
+        # Keys are the caller's model values, not the display-coerced strings,
+        # so int 123 and str "123" keep separate histories.
+        self._cache_requests_by_model: dict[Any, int] = defaultdict(int)
 
         # New-input basis. The cohort is every request that newly BILLED input
         # (uncached or cache-write tokens), which is not the same set as the
@@ -864,6 +875,77 @@ class PrometheusMetrics:
             "by_status": dict(self.inbound_responses_by_status),
         }
 
+    async def record_usage_correction(
+        self,
+        provider: str,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        cache_inferred: bool = False,
+        input_provider_reported: bool = False,
+        project: str | None = None,
+        client: str | None = None,
+    ) -> None:
+        """Usage that arrived after its request was booked (a late gateway
+        relay): token totals and the persisted savings ledgers, with nothing
+        saved and no request, latency or failure counters. The durable
+        ``headroom savings`` event log is not written: it records savings
+        events, and a correction saves nothing."""
+        billed_write_tokens = 0 if cache_inferred else cache_write_tokens
+        async with self._lock:
+            commit_row()
+            self.tokens_input_total += input_tokens
+            if input_provider_reported:
+                self.tokens_input_provider_reported_total += input_tokens
+            self.tokens_output_total += output_tokens
+            if cache_read_tokens > 0 or cache_write_tokens > 0:
+                pc = self.cache_by_provider[provider]
+                pc["cache_read_tokens"] += cache_read_tokens
+                pc["cache_write_tokens"] += billed_write_tokens
+                pc["cache_write_5m_tokens"] += cache_write_5m_tokens
+                pc["cache_write_1h_tokens"] += cache_write_1h_tokens
+                pc["uncached_input_tokens"] += uncached_input_tokens
+            self.savings_tracker.record_lifetime_request(
+                persist=False,
+                provider=provider,
+                stack=None,
+                record_stack=False,
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                tokens_saved=0,
+                cache_write_5m_tokens=cache_write_5m_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+            total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
+            self.savings_tracker.record_request(
+                model=model,
+                input_tokens=input_tokens,
+                tokens_saved=0,
+                provider=provider,
+                agent=client,
+                project=project,
+                total_input_tokens=total_input_tokens,
+                total_input_cost_usd=total_input_cost_usd,
+                output_tokens=output_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+
     async def record_request(
         self,
         provider: str,
@@ -889,6 +971,10 @@ class PrometheusMetrics:
         project: str | None = None,
         client: str | None = None,
         tool_search_saved: int = 0,
+        # The share of ``tokens_saved`` an earlier turn of the conversation
+        # already removed. Counted as tokens like the rest, priced against the
+        # cached prefix, and kept out of the new-input rate.
+        replayed_tokens_saved: int = 0,
         local_input_tokens: int | None = None,
         savings_attribution: list[dict[str, Any]] | None = None,
         # True when ``cache_write_tokens`` was DERIVED by a handler rather than
@@ -943,6 +1029,7 @@ class PrometheusMetrics:
         savings_usd = estimate_request_savings_usd(
             model,
             compression_tokens_saved=tokens_saved,
+            replayed_tokens_saved=replayed_tokens_saved,
             tool_schema_tokens_saved=tool_search_saved,
             output_tokens_saved=output_tokens_saved,
             output_tokens=output_tokens,
@@ -958,6 +1045,7 @@ class PrometheusMetrics:
             provider=provider,
         )
         async with self._lock:
+            commit_row()
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -967,8 +1055,15 @@ class PrometheusMetrics:
             # (the sentinel docs/observability.md documents for `tier`), mirroring
             # the requests_by_stack cap. Membership test, never a defaultdict index:
             # indexing would materialize the key and defeat the cap.
-            if model in self.requests_by_model or len(self.requests_by_model) < MAX_DISTINCT_MODELS:
-                bounded_model = model
+            model_key = str(model)
+            model_key_valid = _valid_model_key(model_key)
+            if not model_key_valid:
+                bounded_model = _OTHER_MODEL
+            elif (
+                model_key in self.requests_by_model
+                or len(self.requests_by_model) < MAX_DISTINCT_MODELS
+            ):
+                bounded_model = model_key
             else:
                 bounded_model = _OTHER_MODEL
                 if not self._model_cardinality_warned:
@@ -1033,7 +1128,9 @@ class PrometheusMetrics:
             # New-input cohort, on the same predicate the ledger uses below.
             if uncached_input_tokens > 0 or cache_write_tokens > 0:
                 self.new_input_tokens_total += new_input_tokens
-                self.new_input_saved_tokens_total += max(0, int(tokens_saved))
+                self.new_input_saved_tokens_total += max(
+                    0, int(tokens_saved) - max(0, int(replayed_tokens_saved))
+                )
 
             # Track provider-specific prefix cache metrics
             if cache_read_tokens > 0 or cache_write_tokens > 0:
@@ -1054,18 +1151,41 @@ class PrometheusMetrics:
                 # is always a cold start (100% write, 0% read) — not a bust.
                 # Only flag as bust when a previously-warm model suddenly has
                 # high write ratio, indicating prefix invalidation.
-                # bounded_model can be "other" once the cardinality cap trips, which
-                # mixes distinct models in this bust heuristic. That is acceptable:
-                # it only happens past MAX_DISTINCT_MODELS distinct models on cached
-                # anthropic traffic, the worst case is a mis-attributed bust stat,
-                # and it keeps _cache_requests_by_model bounded.
-                model_req_num = self._cache_requests_by_model[bounded_model]
-                self._cache_requests_by_model[bounded_model] += 1
-                if provider == "anthropic" and model_req_num > 0:
-                    total_cached = cache_read_tokens + cache_write_tokens
-                    if total_cached > 0 and cache_write_tokens > total_cached * 0.5:
-                        pc["bust_count"] += 1
-                        pc["bust_write_tokens"] += cache_write_tokens
+                # An invalid model key never warms _cache_requests_by_model:
+                # it counts under "other" in requests_by_model only. Warming
+                # the shared "other" entry would make a later genuine "other"
+                # model's first write look like a bust. Only valid names past
+                # the cardinality cap still attribute to "other" here; that
+                # mixing is confined to past-MAX_DISTINCT_MODELS traffic and
+                # keeps _cache_requests_by_model bounded.
+                # Cache-history identity is the caller's model value, not the
+                # display-coerced string: int 123 and str "123" are distinct
+                # models (as on main) and must not share one cache entry.
+                # Unhashable values fall back to the display key.
+                if model_key_valid:
+                    if bounded_model == model_key and isinstance(model, Hashable):
+                        cache_model = model
+                    else:
+                        cache_model = bounded_model
+                    # Bound cache history independently of the display map:
+                    # raw keys can outnumber display keys (int/str pairs
+                    # share one bucket; distinct NaNs all display as "nan"),
+                    # so admit a new raw key only while the map still has
+                    # room below the cap; beyond that, attribute to "other".
+                    # The cap reserves one slot for "other", so the map never
+                    # exceeds MAX_DISTINCT_MODELS + 1 entries.
+                    if (
+                        cache_model not in self._cache_requests_by_model
+                        and len(self._cache_requests_by_model) >= MAX_DISTINCT_MODELS
+                    ):
+                        cache_model = _OTHER_MODEL
+                    model_req_num = self._cache_requests_by_model[cache_model]
+                    self._cache_requests_by_model[cache_model] += 1
+                    if provider == "anthropic" and model_req_num > 0:
+                        total_cached = cache_read_tokens + cache_write_tokens
+                        if total_cached > 0 and cache_write_tokens > total_cached * 0.5:
+                            pc["bust_count"] += 1
+                            pc["bust_write_tokens"] += cache_write_tokens
 
             self.latency_sum_ms += latency_ms
             self.latency_min_ms = min(self.latency_min_ms, latency_ms)
@@ -1142,6 +1262,7 @@ class PrometheusMetrics:
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
                 total_input_tokens=total_input_tokens,
                 total_input_cost_usd=total_input_cost_usd,
                 output_tokens_saved=output_tokens_saved,
@@ -1213,6 +1334,7 @@ class PrometheusMetrics:
                 # why the pre-v2 ledger could not be corrected in place.
                 saved_compression=tokens_saved,
                 saved_tool_schema=deferral_saved,
+                saved_replayed=replayed_tokens_saved,
                 # The observed cache mix. Storing the MIX rather than only the
                 # dollar it produced is the point of ledger v2: a stored dollar
                 # bakes in whatever basis was current when it was written, and
@@ -1409,6 +1531,7 @@ class PrometheusMetrics:
         """
         source = _rate_limit_source(source)
         async with self._lock:
+            commit_row()
             self.requests_rate_limited += 1
             self.requests_rate_limited_by_source[source] = (
                 self.requests_rate_limited_by_source.get(source, 0) + 1
@@ -1422,6 +1545,7 @@ class PrometheusMetrics:
 
     async def record_failed(self, *, provider: str | None = None, model: str | None = None):
         async with self._lock:
+            commit_row()
             self.requests_failed += 1
             self.requests_failed_by_provider[provider or _PROVIDER_UNKNOWN] += 1
         self.savings_tracker.record_lifetime_failed(provider=provider, model=model)

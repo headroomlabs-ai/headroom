@@ -1,0 +1,43 @@
+{
+  "config": {
+    "ccr_ttl": 300,
+    "compress_comments": true,
+    "docstring_mode": "first_line",
+    "enable_ccr": false,
+    "fallback_to_kompress": false,
+    "language_hint": null,
+    "max_body_lines": 5,
+    "min_tokens_for_compression": 100,
+    "preserve_decorators": true,
+    "preserve_imports": true,
+    "preserve_signatures": true,
+    "preserve_type_annotations": true,
+    "semantic_analysis": true,
+    "target_compression_rate": 0.2
+  },
+  "input": "import { render } from './render';\n\nexport class Widget {\n    constructor(name) {\n        this.name = name;\n        this.count = 0;\n    }\n\n    draw(ctx) {\n        ctx.clear();\n        ctx.draw(this.name);\n        this.count += 1;\n        render(ctx, this.count);\n        return ctx;\n    }\n}\n\nexport default class Panel {\n    open(ctx) {\n        for (const w of this.widgets) {\n            if (!w) {\n                continue;\n            }\n            w.draw(ctx);\n        }\n        return ctx;\n    }\n}\n",
+  "input_sha256": "9b6af7a83e9617fd541c8d040f63ad05a8a40095402bfdf8d4f0c7452a7d0752",
+  "output": {
+    "cache_key": null,
+    "compressed": "import { render } from './render';\n\nexport class Widget {\n    constructor(name) {\n        this.name = name;\n        // [1 lines omitted]\n    }\n    draw(ctx) {\n        ctx.clear();\n        ctx.draw(this.name);\n        // [3 lines omitted]\n    }\n}\n\nexport default class Panel {\n    open(ctx) {\n        for (const w of this.widgets) {\n            if (!w) {\n                continue;\n            }\n            w.draw(ctx);\n        }\n        // [1 lines omitted; calls: draw]\n    }\n}",
+    "compressed_bodies": 0,
+    "compressed_tokens": 119,
+    "compression_ratio": 0.952,
+    "language": "javascript",
+    "language_confidence": 1.0,
+    "original": "import { render } from './render';\n\nexport class Widget {\n    constructor(name) {\n        this.name = name;\n        this.count = 0;\n    }\n\n    draw(ctx) {\n        ctx.clear();\n        ctx.draw(this.name);\n        this.count += 1;\n        render(ctx, this.count);\n        return ctx;\n    }\n}\n\nexport default class Panel {\n    open(ctx) {\n        for (const w of this.widgets) {\n            if (!w) {\n                continue;\n            }\n            w.draw(ctx);\n        }\n        return ctx;\n    }\n}\n",
+    "original_tokens": 125,
+    "preserved_imports": 1,
+    "preserved_signatures": 2,
+    "symbol_scores": {
+      "Panel": 0.5,
+      "Widget": 0.5,
+      "constructor": 0.0,
+      "draw": 1.0,
+      "open": 0.25
+    },
+    "syntax_valid": true
+  },
+  "recorded_at": "2026-11-30T11:13:50.074855+00:00",
+  "transform": "code_aware_compressor"
+}
