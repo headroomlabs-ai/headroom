@@ -3622,3 +3622,250 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
     for i in range(45, 300):
         row = reloaded_merge.session_response(f"a-{i:03d}")
         assert row is not None and row["requests"] == 1
+
+
+def test_anthropic_tool_result_nested_media_falls_back_to_estimated_basis(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.anthropic import (
+        _anthropic_has_non_text_media,
+        _complete_anthropic_local_input_tokens,
+    )
+
+    class _StubTokenizer:
+        def count_text(self, _text: str) -> int:
+            return 0
+
+    tokenizer = _StubTokenizer()
+    image_block = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "abc"},
+    }
+    doc_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": "pdf"},
+    }
+
+    direct_image = {"messages": [{"role": "user", "content": [image_block]}]}
+    direct_doc = {"messages": [{"role": "user", "content": [doc_block]}]}
+    tool_result_image_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_img_list",
+                        "content": [{"type": "text", "text": "screenshot"}, image_block],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_image_dict = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_img_dict",
+                        "content": image_block,
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_doc_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_doc_list",
+                        "content": [doc_block],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_doc_dict = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_doc_dict",
+                        "content": doc_block,
+                    }
+                ],
+            }
+        ]
+    }
+    nested_container_doc = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_nested_doc",
+                        "content": [
+                            {
+                                "type": "web_fetch_result",
+                                "content": doc_block,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    nested_tool_result_image = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_outer",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu_inner",
+                                "content": [image_block],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    for media_body in (
+        direct_image,
+        direct_doc,
+        tool_result_image_list,
+        tool_result_image_dict,
+        tool_result_doc_list,
+        tool_result_doc_dict,
+        nested_container_doc,
+        nested_tool_result_image,
+    ):
+        assert _anthropic_has_non_text_media(media_body) is True
+        assert (
+            _complete_anthropic_local_input_tokens(
+                tokenizer, 600, media_body, deferred_billed_eagerly=True
+            )
+            is None
+        )
+
+    tool_result_text_str = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_txt", "content": "ok"}],
+            }
+        ]
+    }
+    tool_result_text_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_txt_list",
+                        "content": [{"type": "text", "text": "ok"}],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_use_image_input = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "render",
+                        "input": {"type": "image"},
+                    }
+                ],
+            }
+        ]
+    }
+    for text_body in (tool_result_text_str, tool_result_text_list, tool_use_image_input):
+        assert _anthropic_has_non_text_media(text_body) is False
+        assert (
+            _complete_anthropic_local_input_tokens(
+                tokenizer, 600, text_body, deferred_billed_eagerly=True
+            )
+            == 600
+        )
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "anthropic_media.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        for session_id, req_id, media_body in (
+            ("anth-tool-result-image", "req-anth-tr-img", tool_result_image_list),
+            ("anth-tool-result-doc", "req-anth-tr-doc", tool_result_doc_list),
+        ):
+            local_tokens = _complete_anthropic_local_input_tokens(
+                tokenizer, 600, media_body, deferred_billed_eagerly=True
+            )
+            assert local_tokens is None
+            asyncio.run(
+                emit_request_outcome(
+                    proxy,
+                    RequestOutcome(
+                        request_id=req_id,
+                        provider="anthropic",
+                        model="claude-sonnet-4-5",
+                        original_tokens=1000,
+                        optimized_tokens=600,
+                        provider_input_tokens=1600,
+                        session_local_input_tokens=local_tokens,
+                        output_tokens=20,
+                        tokens_saved=400,
+                        attempted_input_tokens=1000,
+                        tags={SESSION_TAG: session_id},
+                    ),
+                )
+            )
+            row = proxy.metrics.savings_tracker.session_response(session_id)
+            assert row is not None
+            assert row["savings_percent_basis"] == "estimated"
+            assert row["total_input_tokens"] == 1600
+            assert row["savings_percent"] == pytest.approx(20.0)
+
+        text_local_tokens = _complete_anthropic_local_input_tokens(
+            tokenizer, 600, tool_result_text_list, deferred_billed_eagerly=True
+        )
+        assert text_local_tokens == 600
+        asyncio.run(
+            emit_request_outcome(
+                proxy,
+                RequestOutcome(
+                    request_id="req-anth-tr-text",
+                    provider="anthropic",
+                    model="claude-sonnet-4-5",
+                    original_tokens=1000,
+                    optimized_tokens=600,
+                    provider_input_tokens=1600,
+                    session_local_input_tokens=text_local_tokens,
+                    output_tokens=20,
+                    tokens_saved=400,
+                    attempted_input_tokens=1000,
+                    tags={SESSION_TAG: "anth-tool-result-text"},
+                ),
+            )
+        )
+        text_row = proxy.metrics.savings_tracker.session_response("anth-tool-result-text")
+        assert text_row is not None
+        assert text_row["savings_percent_basis"] == "local"
+        assert text_row["savings_percent"] == pytest.approx(40.0)

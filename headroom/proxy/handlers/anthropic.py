@@ -584,24 +584,45 @@ def _count_system_tokens(tokenizer: Any, system_val: object) -> int:
     return int(tokenizer.count_text(json.dumps(system_val, default=str)))
 
 
+_ANTHROPIC_NON_TEXT_BLOCK_TYPES = frozenset({"image", "document"})
+
+
+def _anthropic_content_has_non_text_media(value: Any) -> bool:
+    """Return True when an Anthropic content value contains image or document blocks."""
+    stack: list[Any] = [value]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            if current.get("type") in _ANTHROPIC_NON_TEXT_BLOCK_TYPES:
+                return True
+            nested = current.get("content")
+            if isinstance(nested, (Mapping, list, tuple)):
+                stack.append(nested)
+        elif isinstance(current, (list, tuple)):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(current)
+    return False
+
+
 def _anthropic_has_non_text_media(body: Mapping[str, Any]) -> bool:
-    """Return True when an Anthropic body carries image or document blocks."""
-    for container in (body.get("system"),):
-        if isinstance(container, list):
-            for block in container:
-                if isinstance(block, dict) and block.get("type") in ("image", "document"):
-                    return True
+    """Return True when an Anthropic body carries direct or nested image or document blocks."""
+    if _anthropic_content_has_non_text_media(body.get("system")):
+        return True
     messages = body.get("messages")
-    if isinstance(messages, list):
+    if isinstance(messages, (list, tuple)):
         for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if not isinstance(content, list):
-                continue
-            for block in content:
-                if isinstance(block, dict) and block.get("type") in ("image", "document"):
-                    return True
+            if isinstance(msg, Mapping) and _anthropic_content_has_non_text_media(
+                msg.get("content")
+            ):
+                return True
     return False
 
 
