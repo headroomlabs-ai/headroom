@@ -75,7 +75,9 @@ def install_fake_docker(monkeypatch, tmp_path: Path) -> FakeDocker:
     fake = FakeDocker()
     monkeypatch.setattr("headroom.install.runtime.run", fake.run)
     monkeypatch.setattr("headroom.install.runtime.subprocess.run", fake.run)
-    monkeypatch.setattr("headroom.cli.install.shutil.which", lambda name: "docker")
+    # Resolve docker without a host install; FakeDocker matches on the bare name.
+    for module in ("headroom.install.runtime", "headroom.cli.install", "headroom.cli.update"):
+        monkeypatch.setattr(f"{module}.which_outside_cwd", lambda name: Path("docker"))
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda manifest, timeout_seconds=45, **kwargs: True

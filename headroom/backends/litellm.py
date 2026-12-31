@@ -31,6 +31,7 @@ from headroom.offline import (
 )
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
+from headroom.proxy.upstream_trust import operator_upstream_bearer
 from headroom.stream_events import UPSTREAM_ANSWERED
 from headroom.utils import format_exception_message
 
@@ -1164,6 +1165,8 @@ class LiteLLMBackend(Backend):
         self.profile_name = profile_name
         self.kwargs = kwargs
         self._bedrock_runtime: Any = None  # boto3 client, built on first count_tokens
+        # True when route advice, not the operator's --backend, chose the provider.
+        self.from_route_advice = False
 
         # Get provider config from registry
         self._config = get_provider_config(provider)
@@ -1216,6 +1219,13 @@ class LiteLLMBackend(Backend):
     @property
     def name(self) -> str:
         return f"litellm-{self.provider}"
+
+    def _is_bearer_for_another_upstream(self, key: str) -> bool:
+        """True for a bearer minted for the operator's upstream, on an advised provider.
+
+        LiteLLM then uses that provider's own configured key.
+        """
+        return self.from_route_advice and key == operator_upstream_bearer.get()
 
     def map_model_id(self, anthropic_model: str) -> str:
         """Map Anthropic model ID to LiteLLM model string.
@@ -1302,8 +1312,10 @@ class LiteLLMBackend(Backend):
             # Otherwise prepend provider/
             return f"{self.provider}/{anthropic_model}"
 
-        # If already has provider prefix, use as-is
-        if "/" in anthropic_model:
+        # Only the configured provider's own prefix may pass through untouched.
+        # Any other slash-qualified string would let a client-supplied model
+        # select a different LiteLLM provider (and egress host).
+        if anthropic_model.startswith(f"{self.provider}/"):
             return anthropic_model
 
         # Fallback: construct provider/model format
@@ -1851,7 +1863,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             logger.debug(f"LiteLLM request: model={litellm_model}")
@@ -1979,7 +1995,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -2454,7 +2474,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             logger.debug(f"LiteLLM OpenAI request: model={litellm_model}")
@@ -2669,7 +2693,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             # Bounded, always: an upstream that never answers must not

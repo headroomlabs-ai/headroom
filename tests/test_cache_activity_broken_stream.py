@@ -754,10 +754,10 @@ def test_a_large_chunk_of_events_is_not_rescanned_for_each_one(
     scanned = 0
     real = policy.find_sse_event_terminator
 
-    def _count(buffer: bytearray) -> tuple[int, int] | None:
+    def _count(buffer: bytearray, start: int = 0) -> tuple[int, int] | None:
         nonlocal scanned
-        scanned += len(buffer)
-        return real(buffer)
+        scanned += len(buffer) - start
+        return real(buffer, start)
 
     monkeypatch.setattr(policy, "find_sse_event_terminator", _count)
     headers = {"content-type": "text/event-stream"}

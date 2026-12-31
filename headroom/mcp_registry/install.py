@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from headroom.binaries import which_outside_cwd
+from headroom.exceptions import ConfigurationError
 from headroom.install.runtime import resolve_headroom_command
 
 from .antigravity import AntigravityRegistrar
@@ -62,10 +64,20 @@ def build_serena_spec(context: str) -> ServerSpec:
     user's local config. The dashboard backend still runs and remains
     reachable at http://localhost:24282/dashboard/ for anyone who wants it —
     only the automatic browser-open is disabled.
+
+    Raises :class:`ConfigurationError` when no trusted ``uvx`` exists. A bare
+    ``uvx`` would be looked up again by the MCP client, which does accept the
+    relative PATH entries :func:`which_outside_cwd` skips.
     """
+    uvx = which_outside_cwd("uvx")
+    if uvx is None:
+        raise ConfigurationError(
+            "uvx was not found in an absolute PATH directory outside the current one; "
+            "install uv to use Serena"
+        )
     return ServerSpec(
         name="serena",
-        command="uvx",
+        command=str(uvx),
         args=(
             # The PyPI package (serena-agent) ships prebuilt wheels; the git
             # source forced a from-source build that fails under proot-based

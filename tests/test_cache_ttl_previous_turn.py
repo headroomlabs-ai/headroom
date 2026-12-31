@@ -264,6 +264,7 @@ def _gateway_proxy(store: SessionTrackerStore):  # noqa: ANN202
     return SimpleNamespace(
         gateway_turns=PendingTurnRegistry(ttl_seconds=60.0),
         session_tracker_store=store,
+        shared_compress_sessions=None,
         _peek_compression_cache=lambda key: None,
         _run_compression_in_executor=_run_in_executor,
     )

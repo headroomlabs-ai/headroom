@@ -401,8 +401,10 @@ def test_native_responses_route_carries_the_client_decision(
         assert transport.call_count == 1, response.text
         assert response.status_code == 200, response.text
         assert seen, "the Responses compressor was never reached"
-        excluded = {"timing", "savings_tags", "token_counter"}
+        excluded = {"timing", "savings_tags", "token_counter", "adds_retrieval_tool"}
         assert {k: v for k, v in seen[0].items() if k not in excluded} == expected
+        # The route tells the compressor when it will add headroom_retrieve.
+        assert callable(seen[0]["adds_retrieval_tool"])
         # The compressor counts with the handler's counter (#5037): the same
         # ruler the handler uses for this model, not a second lookup.
         from headroom.tokenizers import get_tokenizer
