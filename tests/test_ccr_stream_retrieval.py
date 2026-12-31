@@ -383,7 +383,7 @@ def test_a_hash_named_only_in_a_summary_is_answered_by_the_proxy(owned_marker: s
     assert _tool_names(events) == ["Bash"]
     answer = json.loads(sent[1]["messages"][-1]["content"][0]["content"])
     assert "original_content" not in answer
-    assert "Run the tool that produced it again" in answer["history"]
+    assert "run the original tool again" in answer["history"]
 
 
 def test_without_a_marker_a_client_that_declares_the_tool_answers_it(owned_marker: str) -> None:
