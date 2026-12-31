@@ -904,9 +904,11 @@ class TestStreamingMemoryContinuation:
         proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("published", [False, True])
+    @pytest.mark.parametrize(
+        ("published", "empty_stop"), [(False, False), (False, True), (True, False)]
+    )
     async def test_mixed_memory_read_sse_error_before_or_after_replacement(
-        self, published: bool
+        self, published: bool, empty_stop: bool
     ) -> None:
         read = {**SAVE, "id": "read", "name": "memory_search", "input": {"query": "region"}}
         result = {
@@ -937,6 +939,8 @@ class TestStreamingMemoryContinuation:
                         "delta": {"type": "text_delta", "text": "replacement"},
                     }
                 )
+            if empty_stop:
+                yield b"event: message_stop\n\n"
             yield error[:17]
             yield error[17:]
 

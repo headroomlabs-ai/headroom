@@ -252,7 +252,7 @@ async def _probe_memory_stream(
                     holding |= block.get("type") == "tool_use"
                 elif kind == "content_block_delta":
                     block = _sse_dict(event.get("delta"))
-                elif kind == "message_stop":
+                elif kind == "message_stop" and event.get("type") == "message_stop":
                     block = {}
                 else:
                     continue
