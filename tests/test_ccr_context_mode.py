@@ -100,6 +100,30 @@ def test_server_side_history_is_not_cut_without_the_late_copy(monkeypatch) -> No
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [{"previous_response_id": "r"}, {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}],
+)
+def test_what_needs_a_copy_is_cut_only_when_all_copies_fit(monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "10")
+    assert _run(_request(**extra)) == {"refused": True}
+
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    second = "another output\n" * 300
+    body = {"messages": [{"role": "user", "content": t} for t in (ORIGINAL, second)], **extra}
+    token = context_mode._state.set(context_mode.RequestState(path="/v1/responses"))
+    try:
+        context_mode.note_request(json.dumps(body).encode(), body)
+        store = get_compression_store()
+        store.store(ORIGINAL, "short")
+        with pytest.raises(StorageError):
+            store.store(second, "short")
+    finally:
+        context_mode._state.reset(token)
+    assert context_mode.SAVED.keys() == [KEY]
+
+
 def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     _run(_request())

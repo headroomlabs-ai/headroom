@@ -189,21 +189,21 @@ class RequestState:
     _history: HistoryIndex | None = None
 
     @property
-    def keep_originals(self) -> bool:
-        """True when a cut could not be given back once this request ends."""
-        if late_copy():
-            return False
-        return self.no_resend or (self.must_copy and not self.copy_for_them)
+    def must_copy(self) -> bool:
+        """True when only a copy can give a cut back once this request ends."""
+        return self.no_resend or self.own_tool or self.compression_only
 
     @property
     def copy_for_them(self) -> bool:
         """By default, those who cannot read the request keep today's copy."""
-        wanted = self.must_copy or self.same_named_tool
+        wanted = self.own_tool or self.compression_only or self.same_named_tool
         return wanted and _setting() == "" and state_level() != "none"
 
     @property
-    def must_copy(self) -> bool:
-        return self.own_tool or self.compression_only
+    def keep_originals(self) -> bool:
+        if late_copy():
+            return False
+        return self.no_resend or (self.must_copy and not self.copy_for_them)
 
     @property
     def history(self) -> HistoryIndex:
@@ -303,8 +303,8 @@ class ContextBackend:
 
     @staticmethod
     def _copied(state: RequestState, hash_key: str, entry: CompressionEntry) -> bool:
-        """False when a caller that needs a copy cannot have one: it did not fit."""
-        if not state.copy_for_them:
+        """False when a cut that needs a copy cannot have one: it did not fit."""
+        if not (state.copy_for_them or (late_copy() and state.must_copy)):
             return True
         return SAVED.put(hash_key, entry, protect=state.entries) or not state.must_copy
 
@@ -448,7 +448,4 @@ class ContextMiddleware:
         try:
             await self.app(scope, receive, watched_send if late_copy() else send)
         finally:
-            if state.no_resend and late_copy():
-                for hash_key in list(state.entries):
-                    _save(state, hash_key)
             _state.reset(token)
