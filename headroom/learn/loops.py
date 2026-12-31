@@ -169,7 +169,7 @@ _COMMAND_WORDS: dict[str, _Words] = {
     "wc": _Words(),
 }
 # Words before a command that leave it the same command: `LC_ALL=C cat 0`,
-# `sudo -u app cat 0`; each wrapper lists its options that take a value.
+# `sudo -u app cat 0`, `then cat 0`; each lists its options that take a value.
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
 _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
     "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
@@ -180,23 +180,26 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
     "command": frozenset(),
     "builtin": frozenset(),
     "exec": frozenset({"-a"}),
+    # Shell keywords a command may follow: `if cat 0; then`, `do cat 0`.
+    **dict.fromkeys(("{", "!", "if", "elif", "then", "else", "do", "while", "until"), frozenset()),
 }
-# An operator word ends its command: what follows is another one. A
+# An operator word ends its command: what follows is another one. So does a
+# parenthesis: `<(head -n 10 a)` and `$(cat 0)` hold commands of their own. A
 # redirection does not: it and its target are no operands of the command, but
 # the file an input redirection reads is named all the same (`cat <0`).
-_OPERATOR_RE = re.compile(r"[|&;<>]+")
+_OPERATOR_RE = re.compile(r"[|&;<>]+|[()]")
 _REDIRECTION_RE = re.compile(r"&?[<>]+[&|]?")
 _INPUT_REDIRECTIONS = frozenset({"<", "<>"})
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
 # Words of a shell command. Each line break is a word of its own, and so is
-# each run of operators outside quotes, spaced or not: `cat 0|head` is
-# `cat 0 | head`. A quoted part, or a character after `\` or a backtick, stays
+# each run of operators and each parenthesis outside quotes, spaced or not:
+# `cat 0|head` is `cat 0 | head`. A quoted part, or a character after `\` or a backtick, stays
 # in its word (`grep 'a|b'`, `\;`). A lone escape before a line break, or a
 # quote that is never closed, is a word by itself.
 _SHELL_WORD_RE = re.compile(
-    r"""\n|[|&;<>]+"""
-    r"""|(?:[^\s|&;<>'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
+    r"""\n|[|&;<>]+|[()]"""
+    r"""|(?:[^\s|&;<>()'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
     r"""|[\\`'"]"""
 )
 # A line ending in one of these continues on the next (`\` in sh, a backtick in PowerShell).

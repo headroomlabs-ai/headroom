@@ -1026,6 +1026,9 @@ class TestShellCallsNameTheirFiles:
             # The file an input redirection reads is named, for any command.
             [(f"cat <{n}|head", "/repo") for n in range(3)],
             [(f"python run.py < {n}", "/repo") for n in range(3)],
+            # A command in parentheses or after a shell keyword names its files too.
+            [(f"lines=$(cat {n})", "/repo") for n in range(3)],
+            [(f"if cat {n}; then echo ok; fi", "/repo") for n in range(3)],
         ],
         ids=[
             "numbered-files",
@@ -1059,6 +1062,8 @@ class TestShellCallsNameTheirFiles:
             "quoted-pipe-in-pattern",
             "input-redirection",
             "input-redirection-of-any-command",
+            "command-substitution",
+            "after-a-shell-keyword",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1098,6 +1103,8 @@ class TestShellCallsNameTheirFiles:
             [(f"cat <0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
             # An output redirection does not end the read: its limit still collapses.
             [(f"tail -n {10 * (n + 1)} 0 2>&1|less", "/repo") for n in range(3)],
+            # A process substitution is a command of its own: its limit is no operand.
+            [(f"grep Headroom <(head -n {10 * (n + 1)} README.md)", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1121,6 +1128,7 @@ class TestShellCallsNameTheirFiles:
             "unspaced-pipe-to-growing-head-dash",
             "input-redirection-to-growing-head",
             "growing-limit-before-redirection",
+            "growing-limit-in-process-substitution",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
