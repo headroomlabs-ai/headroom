@@ -126,6 +126,64 @@ class FileRetrieval:
     def _hint(self, path: Path) -> str:
         return f"{FILE_HINT_PREFIX}{path}"
 
+    def _link_root(self) -> str:
+        return f"{self.agent_root}/"
+
+    def fetched_call_ids(self, messages: list[Any]) -> set[str]:
+        """Ids of the tool calls whose arguments name one of our own originals.
+
+        Their results are the original the agent asked for. Compressing one
+        only hands back another link to follow. Decided from the call alone,
+        so every turn, restart and replica agrees on the same bytes.
+        """
+        link = re.compile(
+            re.escape(self._link_root()) + r"[a-f0-9]{64}\.(?:json|txt)(?![A-Za-z0-9])"
+        )
+
+        def names_link(value: Any) -> bool:
+            if isinstance(value, str):
+                return link.search(value) is not None
+            if isinstance(value, dict):
+                return any(map(names_link, value.values()))
+            return isinstance(value, list) and any(map(names_link, value))
+
+        def arguments(raw: Any) -> Any:
+            # A JSON argument string may escape the slashes of a URL.
+            if isinstance(raw, str):
+                try:
+                    return json.loads(raw)
+                except (ValueError, RecursionError):
+                    pass
+            return raw
+
+        ids: set[str] = set()
+
+        def add(call_id: Any, raw: Any) -> None:
+            if isinstance(call_id, str) and call_id and names_link(arguments(raw)):
+                ids.add(call_id)
+
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            # Responses items.
+            if item.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+                add(
+                    item.get("call_id"),
+                    [arguments(item.get("arguments")), item.get("input"), item.get("action")],
+                )
+            if item.get("role") != "assistant":
+                continue
+            content = item.get("content")
+            # A Responses call in the /v1/compress view (gateway_responses).
+            add(item.get("tool_call_id"), content)
+            for call in item.get("tool_calls") or []:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    add(call.get("id"), call["function"].get("arguments"))
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    add(block.get("id"), block.get("input"))
+        return ids
+
     def _publish(self, text: str) -> Path:
         data = text.encode()
         name = self._file_name(text)

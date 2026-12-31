@@ -289,6 +289,10 @@ def build_view(body: dict[str, Any]) -> ResponsesView:
         call_field = CALL_INPUT_FIELDS.get(kind or "")
         if call_field is not None:
             value = item.get(call_field)
+            if kind == "local_shell_call" and isinstance(item.get("action"), dict):
+                # Shown so its result can be classified. Never written back:
+                # `_json_safe` refuses a field that is not a string.
+                call_field, value = "action", json.dumps(item["action"])
             if isinstance(value, str) and value:
                 call_id = item.get("call_id")
                 emit(
