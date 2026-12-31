@@ -705,12 +705,12 @@ def _restore_after_failed_removal(manifest: DeploymentManifest, *, had_mutations
     except Exception as exc:
         return (
             f" Restoring the previous supervisor also failed: {exc}. "
-            f"Re-run `headroom install apply --profile {manifest.profile}`."
+            "Re-run your original install command with the same options."
         )
     if routing_lost:
         return (
             " The previous supervisor was restored, but tool routing was not because the "
-            f"proxy is not ready. Run `headroom install apply --profile {manifest.profile}`."
+            "proxy is not ready. Re-run your original install command with the same options."
         )
     return f" The previous supervisor was restored.{note}"
 
