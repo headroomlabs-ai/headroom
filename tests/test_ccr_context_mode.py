@@ -24,6 +24,7 @@ from headroom.cache.compression_store import (  # noqa: E402
 from headroom.ccr import context_mode  # noqa: E402
 from headroom.ccr.dead_ids import NOTICE, drop_dead_references  # noqa: E402
 from headroom.exceptions import StorageError  # noqa: E402
+from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig  # noqa: E402
 
 ORIGINAL = "canary-7f3a line\n" * 300
 KEY = hashlib.sha256(ORIGINAL.encode()).hexdigest()[:24]
@@ -188,6 +189,14 @@ def test_decisions_do_not_change_as_the_history_grows() -> None:
 def test_without_a_request_nothing_is_cut() -> None:
     with pytest.raises(StorageError):
         get_compression_store().store(ORIGINAL, "short")
+
+
+def test_rows_are_not_dropped_without_a_request_to_read_them_back_from() -> None:
+    """WebSocket traffic has no request state, so nothing it loses can be fetched."""
+    rows = json.dumps([f"Record {i}: owner=account-{i}, some unique text" for i in range(200)])
+    config = SmartCrusherConfig(max_items_after_crush=12)
+    result = SmartCrusher(config, with_compaction=False).crush(rows)
+    assert result.compressed == rows and not result.was_modified
 
 
 def test_reused_results_and_own_tools_follow_the_same_rules(monkeypatch) -> None:

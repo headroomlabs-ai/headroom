@@ -617,6 +617,7 @@ class SmartCrusher(Transform):
             strategy=strategy,
             query_context=query,
             tool_name=None,
+            rust=rust,
         ):
             return CrushResult(compressed=given, original=given, was_modified=False)
         # Re-attach the TOIN learning loop. The retired Python class
@@ -1121,7 +1122,8 @@ class SmartCrusher(Transform):
         """
         protected = self._scan_protected_rows(items_json)
 
-        result: dict[str, Any] = self._rust.crush_array_json(items_json, query, bias)
+        rust = self._rust
+        result: dict[str, Any] = rust.crush_array_json(items_json, query, bias)
 
         if protected:
             result = self._apply_audit_safe_protection(protected, items_json, result)
@@ -1137,13 +1139,14 @@ class SmartCrusher(Transform):
                 strategy=str(result.get("strategy_info") or "smart_crusher_row_drop"),
                 query_context=query,
                 tool_name=None,
+                rust=rust,
             )
         # Opaque-blob substitutions inside the kept items also produce
         # markers. Walk the rendered shape to bridge those too.
         strategy = str(result.get("strategy_info") or "smart_crusher")
         for rendered in (result.get("items"), result.get("compacted")):
             if mirrored and isinstance(rendered, str):
-                mirrored = self._mirror_ccr_to_python_store(rendered, strategy, query, None)
+                mirrored = self._mirror_ccr_to_python_store(rendered, strategy, query, None, rust)
         if not mirrored:
             # A marker the store did not take points nowhere: keep the input.
             return {
@@ -1167,10 +1170,13 @@ class SmartCrusher(Transform):
         Use this when callers want pure document-shape compaction
         without per-array lossy crushing.
         """
-        result: str = self._rust.compact_document_json(doc_json)
+        rust = self._rust
+        result: str = rust.compact_document_json(doc_json)
         # Mirror any opaque-blob markers the walker emitted into the
         # Python store so /v1/retrieve resolves them.
-        if not self._mirror_ccr_to_python_store(result, "smart_crusher_compact_document", "", None):
+        if not self._mirror_ccr_to_python_store(
+            result, "smart_crusher_compact_document", "", None, rust
+        ):
             return doc_json  # a marker the store did not take points nowhere
         return result
 
@@ -1214,7 +1220,8 @@ class SmartCrusher(Transform):
         convenience API. See `_apply_audit_safe_protection_to_content`.
         """
         protected = self._scan_protected_rows(content)
-        crushed, was_modified, info = self._rust.smart_crush_content(content, query_context, bias)
+        rust = self._rust
+        crushed, was_modified, info = rust.smart_crush_content(content, query_context, bias)
         if protected:
             crushed, was_modified, info = self._apply_audit_safe_protection_to_content(
                 protected, content, crushed, was_modified, info
@@ -1228,6 +1235,7 @@ class SmartCrusher(Transform):
             strategy=info or "smart_crusher",
             query_context=query_context,
             tool_name=tool_name,
+            rust=rust,
         ):
             return content, False, "passthrough"
         # Match `crush()`: unchanged values must not train TOIN, even when
@@ -1368,6 +1376,7 @@ class SmartCrusher(Transform):
         strategy: str,
         query_context: str,
         tool_name: str | None,
+        rust: Any = None,
     ) -> bool:
         """Walk `rendered` for any `<<ccr:HASH ...>>` markers and mirror
         each into the Python `compression_store`. Returns whether every
@@ -1376,6 +1385,9 @@ class SmartCrusher(Transform):
         `rendered` may be a JSON string (the standard SmartCrusher
         output format) or arbitrary text. We try the structured walk
         first; if that fails we fall back to a non-regex token scan.
+
+        ``rust`` is the crusher that made the cut and so holds the originals.
+        Outside a request, context mode builds a new one on each access.
         """
         # Cheap pre-filter — most outputs have no marker at all.
         if "<<ccr:" not in rendered:
@@ -1385,6 +1397,7 @@ class SmartCrusher(Transform):
             strategy=strategy,
             query_context=query_context,
             tool_name=tool_name,
+            rust=rust,
         )
 
     def _mirror_ccr_markers_in_text(
@@ -1393,6 +1406,7 @@ class SmartCrusher(Transform):
         strategy: str,
         query_context: str,
         tool_name: str | None,
+        rust: Any = None,
     ) -> bool:
         """Find every distinct `<<ccr:HASH...>>` hash in `rendered` and
         mirror Rust→Python store for each; whether all were stored.
@@ -1418,6 +1432,7 @@ class SmartCrusher(Transform):
                 strategy=strategy,
                 query_context=query_context,
                 tool_name=tool_name,
+                rust=rust,
             )
             for h in hashes
         )
@@ -1479,12 +1494,13 @@ class SmartCrusher(Transform):
         strategy: str,
         query_context: str,
         tool_name: str | None,
+        rust: Any = None,
     ) -> bool:
         """Mirror a single Rust-stored CCR entry into the Python
         compression_store, keyed by `ccr_hash`. False when the store did
         not take it; True when stored or there is nothing to mirror.
         """
-        canonical = self._rust.ccr_get(ccr_hash)
+        canonical = (rust or self._rust).ccr_get(ccr_hash)
         if canonical is None:
             # Rust store doesn't have it — either the marker came from
             # somewhere else (defensive: another transform's marker
