@@ -166,12 +166,16 @@ def test_tool_compaction_bytes_stable_across_sessions(headroom_client) -> None:
 def test_fail_open_stateless_timeout_forwards_original_body(
     headroom_client, fake_provider, make_gateway, monkeypatch
 ) -> None:
-    """Invariant 3: stateless timeout -> 200 + originals; the gateway forwards them."""
+    """Invariant 3: stateless timeout -> 200 + originals; the gateway forwards them.
+
+    Stateless means no declared affinity: a gateway that declares it gets a
+    derived session (GW-202), whose timeout is the 503 below."""
     proxy = headroom_client.app.state.proxy
     monkeypatch.setattr(proxy, "_run_compression_in_executor", AsyncMock(side_effect=TimeoutError))
     fake_provider.script([openai_text_response("still answered")])
     body = _body(tools=openai_tools(), temperature=0.5)
-    result = make_gateway(can_redrive=True, can_relay_response=True).turn(body, None)
+    gateway = make_gateway(can_redrive=True, can_relay_response=True, session_affinity=False)
+    result = gateway.turn(body, None)
     assert result.path == "proxy"
     assert result.compress_response["compression_skipped"] is True
     assert result.compress_response["obligations"] == []

@@ -90,7 +90,7 @@ def _invoke_wrap_claude(repo: Path, *, project_settings: bool = False) -> None:
     if project_settings:
         args.append("--project-settings")
     with (
-        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
         mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
         mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
         mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
@@ -117,7 +117,7 @@ def _invoke_wrap_claude_launch(
         args.append("--project-settings")
     args.extend(extra_args)
     with (
-        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
         mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
         mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
         mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),
@@ -1357,7 +1357,7 @@ def test_wrap_claude_fallback_keeps_file_settings_out_of_argv(
         return SimpleNamespace(returncode=0)
 
     with (
-        mock.patch("headroom.cli.wrap.shutil.which", return_value="claude"),
+        mock.patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/claude"),
         mock.patch("headroom.cli.wrap._ensure_proxy", return_value=(None, 8787)),
         mock.patch("headroom.cli.wrap._setup_headroom_mcp", return_value=None),
         mock.patch("headroom.cli.wrap._setup_coding_compressor", return_value=None),

@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 
+from headroom._subprocess import python_child_env
+
 from .app import QUIT_EXIT_CODE, tray_available
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ def start_tray_for_proxy(host: str, port: int) -> subprocess.Popen[bytes] | None
         child = subprocess.Popen(  # noqa: S603 — fixed argv, our own interpreter
             [
                 sys.executable,
+                "-P",
                 "-m",
                 "headroom.tray",
                 "--host",
@@ -46,6 +49,7 @@ def start_tray_for_proxy(host: str, port: int) -> subprocess.Popen[bytes] | None
             ],
             stdin=subprocess.PIPE,
             creationflags=flags,
+            env=python_child_env(),
         )
     except Exception as exc:
         logger.warning("Tray not started: %s", exc)
