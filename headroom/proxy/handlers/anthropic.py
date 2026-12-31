@@ -114,6 +114,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.upstream_trust import operator_upstream_bearer
 from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
 
@@ -254,6 +255,9 @@ def _notify_subscription_tracker_if_cloud(
     if routed_to_omlx:
         return
     auth_header = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+    minted = operator_upstream_bearer.get()
+    if minted is not None and auth_header == f"Bearer {minted}":
+        return  # minted for the operator's upstream, not a Claude subscription
     if auth_header.startswith("Bearer ") and not auth_header.startswith("Bearer sk-ant-api"):
         from headroom.subscription.tracker import get_subscription_tracker as _get_sub_tracker
 

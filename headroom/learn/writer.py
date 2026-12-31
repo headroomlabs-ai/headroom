@@ -20,6 +20,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 
 from .. import fsutil
 from ..managed_block import sanitize_block_text
@@ -827,9 +828,12 @@ def _strip_marker_block(content: str) -> str:
 
 def _git(repo: Path, *argv: str) -> subprocess.CompletedProcess | None:
     """Run a git command in ``repo``; None when git is absent or hangs."""
+    git_bin = which_outside_cwd("git")
+    if git_bin is None:
+        return None
     try:
         return run(
-            ["git", *argv],
+            [str(git_bin), *argv],
             capture_output=True,
             text=True,
             cwd=repo,

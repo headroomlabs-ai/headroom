@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bedrock;
+pub mod browser_origin;
 pub mod cache_stabilization;
 pub mod compression;
 pub mod config;

@@ -15,9 +15,11 @@ class _ExecCalled(Exception):
 
 
 def _fake_execv(recorder: dict):
-    def _execv(path, argv):  # noqa: ANN001
+    def _execv(path, argv, env=None):  # noqa: ANN001
         recorder["path"] = path
         recorder["argv"] = list(argv)
+        if env is not None:
+            recorder["env"] = dict(env)
         raise _ExecCalled
 
     return _execv
@@ -40,7 +42,7 @@ def _clean_malloc_env(monkeypatch):
 def test_reexec_noop_off_darwin(monkeypatch):
     monkeypatch.setattr(proxy_cli.sys, "platform", "linux")
     rec: dict = {}
-    monkeypatch.setattr(proxy_cli.os, "execv", _fake_execv(rec))
+    monkeypatch.setattr(proxy_cli.os, "execve", _fake_execv(rec))
     proxy_cli._reexec_with_malloc_tuning()  # must not raise / exec
     assert rec == {}
 
@@ -49,7 +51,7 @@ def test_reexec_respects_opt_out(monkeypatch):
     monkeypatch.setattr(proxy_cli.sys, "platform", "darwin")
     monkeypatch.setenv("HEADROOM_MALLOC_TUNING", "0")
     rec: dict = {}
-    monkeypatch.setattr(proxy_cli.os, "execv", _fake_execv(rec))
+    monkeypatch.setattr(proxy_cli.os, "execve", _fake_execv(rec))
     proxy_cli._reexec_with_malloc_tuning()
     assert rec == {}
 
@@ -58,7 +60,7 @@ def test_reexec_guard_prevents_loop(monkeypatch):
     monkeypatch.setattr(proxy_cli.sys, "platform", "darwin")
     monkeypatch.setenv("_HEADROOM_MALLOC_TUNED", "1")
     rec: dict = {}
-    monkeypatch.setattr(proxy_cli.os, "execv", _fake_execv(rec))
+    monkeypatch.setattr(proxy_cli.os, "execve", _fake_execv(rec))
     proxy_cli._reexec_with_malloc_tuning()
     assert rec == {}
 
@@ -72,7 +74,7 @@ def test_reexec_skips_when_operator_already_set_vars(monkeypatch):
     monkeypatch.setenv("MallocAggressiveMadvise", "1")
     monkeypatch.setenv("MallocLargeCache", "0")
     rec: dict = {}
-    monkeypatch.setattr(proxy_cli.os, "execv", _fake_execv(rec))
+    monkeypatch.setattr(proxy_cli.os, "execve", _fake_execv(rec))
     proxy_cli._reexec_with_malloc_tuning()
     # No re-exec (vars present), but the guard is still stamped.
     assert rec == {}
@@ -84,7 +86,8 @@ def test_reexec_sets_vars_and_execs_once(monkeypatch):
     monkeypatch.setattr(proxy_cli.sys, "executable", "/usr/bin/python3")
     monkeypatch.setattr(proxy_cli.sys, "argv", ["headroom", "proxy", "--port", "8787"])
     rec: dict = {}
-    monkeypatch.setattr(proxy_cli.os, "execv", _fake_execv(rec))
+    monkeypatch.setattr(proxy_cli.os, "execve", _fake_execv(rec))
+    monkeypatch.setenv("PYTHONPATH", ".")
 
     with pytest.raises(_ExecCalled):
         proxy_cli._reexec_with_malloc_tuning()
@@ -104,6 +107,8 @@ def test_reexec_sets_vars_and_execs_once(monkeypatch):
         "--port",
         "8787",
     ]
+    assert "PYTHONPATH" not in rec["env"]
+    assert rec["env"]["MallocAggressiveMadvise"] == "1"
 
 
 # --------------------------------------------------------------------------- #

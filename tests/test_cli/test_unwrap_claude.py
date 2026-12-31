@@ -15,6 +15,13 @@ from headroom.cli.main import main
 from headroom.providers.claude.vscode import configure_vscode_claude_settings
 
 
+@pytest.fixture(autouse=True)
+def _installed_uvx(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd", lambda name: Path("/usr/bin/uvx")
+    )
+
+
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()

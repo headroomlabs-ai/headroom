@@ -361,7 +361,9 @@ def test_install_all_aborts_startup_on_bad_config(monkeypatch):
     monkeypatch.setenv("HEADROOM_OAUTH2_TOKEN_URL", "http://idp.example.com/token")  # plain http
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
-    monkeypatch.setattr(headroom_extensions, "discover", lambda: iter([("oauth2", install)]))
+    monkeypatch.setattr(
+        headroom_extensions, "discover", lambda enabled=None: iter([("oauth2", install)])
+    )
 
     with pytest.raises(RuntimeError, match="fail_closed"):
         headroom_extensions.install_all(object(), _cfg("litellm-openai"), enabled=["oauth2"])
@@ -373,7 +375,9 @@ def test_install_all_installs_middleware_with_valid_config(monkeypatch):
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_ID", "c")
     monkeypatch.setenv("HEADROOM_OAUTH2_CLIENT_SECRET", "s")
     monkeypatch.delenv("HEADROOM_OAUTH2_HEADERS", raising=False)
-    monkeypatch.setattr(headroom_extensions, "discover", lambda: iter([("oauth2", install)]))
+    monkeypatch.setattr(
+        headroom_extensions, "discover", lambda enabled=None: iter([("oauth2", install)])
+    )
     added = []
 
     class App:

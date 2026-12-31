@@ -15,12 +15,12 @@ Design:
 
 Usage:
     # Standalone (for testing):
-    python -m headroom.memory.mcp_server --db /path/to/.headroom/memory.db
+    python -P -m headroom.memory.mcp_server --db /path/to/.headroom/memory.db
 
     # Registered in Codex config.toml (done by `headroom wrap codex --memory`):
     [mcp_servers.headroom_memory]
     command = "python"
-    args = ["-m", "headroom.memory.mcp_server", "--user", "alice"]
+    args = ["-P", "-m", "headroom.memory.mcp_server", "--user", "alice"]
     # When --db is omitted, the server resolves .headroom/memory.db from cwd.
 """
 

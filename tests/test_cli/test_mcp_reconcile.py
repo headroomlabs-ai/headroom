@@ -8,9 +8,19 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from headroom import binaries
 from headroom.cli.main import main
 from headroom.mcp_registry import ClaudeRegistrar, build_serena_spec
 from headroom.mcp_registry.ledger import headroom_installed_matching
+from tests._checkout_path import enter_checkout_subdir
+
+
+@pytest.fixture(autouse=True)
+def _installed_uvx(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd", lambda name: Path("/usr/bin/uvx")
+    )
+
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "headroom-issue-3054.json"
 
@@ -81,6 +91,50 @@ def test_adopt_preserves_unrelated_config_and_records_ownership(monkeypatch, tmp
     assert data["mcpServers"]["other"] == {"command": "other", "args": []}
     assert data["mcpServers"]["serena"]["args"] == list(build_serena_spec("claude-code").args)
     assert json.loads(ledger.read_text())["agents"]["claude"]["serena"]["fingerprint"]
+
+
+def _use_real_uvx_lookup(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd", binaries.which_outside_cwd
+    )
+
+
+def test_adopt_refuses_a_uvx_shipped_by_the_checkout(monkeypatch, tmp_path: Path):
+    config, ledger = _setup(monkeypatch, tmp_path)
+    _use_real_uvx_lookup(monkeypatch)
+    enter_checkout_subdir(monkeypatch, tmp_path, "uvx", trusted=False)
+    before = config.read_bytes()
+
+    result = CliRunner().invoke(main, ["mcp", "reconcile", "--adopt"])
+
+    assert result.exit_code != 0
+    assert "uvx" in result.output
+    assert config.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_adopt_persists_the_trusted_uvx(monkeypatch, tmp_path: Path):
+    config, _ = _setup(monkeypatch, tmp_path)
+    _use_real_uvx_lookup(monkeypatch)
+    uvx = enter_checkout_subdir(monkeypatch, tmp_path, "uvx", trusted=True)
+
+    result = CliRunner().invoke(main, ["mcp", "reconcile", "--adopt"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.read_text())["mcpServers"]["serena"]["command"] == str(uvx)
+
+
+def test_read_only_reports_a_missing_trusted_uvx(monkeypatch, tmp_path: Path):
+    _setup(monkeypatch, tmp_path)
+    _use_real_uvx_lookup(monkeypatch)
+    enter_checkout_subdir(monkeypatch, tmp_path, "uvx", trusted=False)
+
+    result = CliRunner().invoke(main, ["mcp", "reconcile"])
+
+    assert result.exit_code == 0, result.output
+    assert "observed: present" in result.output
+    assert "recommendation: unavailable" in result.output
+    assert "--adopt" not in result.output
 
 
 @pytest.mark.parametrize(
