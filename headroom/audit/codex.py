@@ -29,6 +29,7 @@ from headroom.shell_words import (
     is_windows_dir,
     program_name,
     split_powershell,
+    split_statements,
 )
 
 # Programs whose output is file content.
@@ -162,6 +163,10 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
     if edit_path or "apply_patch" in c:
         return "edit", edit_path, False
 
+    if windows:
+        # `gc a.py; gc b.py` is two statements: the first decides, like a pipeline's.
+        c = split_statements(c)[0]
+        toks = _words(c, windows)
     prog = program_name(toks[0], windows)
 
     if prog in (_POWERSHELL_READ_PROGS if windows else _READ_PROGS):

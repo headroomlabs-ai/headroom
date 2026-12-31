@@ -458,6 +458,7 @@ def test_a_powershell_path_array_is_one_read_per_file():
         ("Get-Content 'a;b.txt'", [("read", "a;b.txt")]),
         # Unescaped, `;` ends the statement: `Get-Content a`, then `b.txt`.
         ("Get-Content a;b.txt", [("read", "a")]),
+        ("Get-Content -ErrorAction Stop a.txt; gc b.txt", [("read", "a.txt"), ("read", "b.txt")]),
     ],
 )
 def test_powershell_escaped_semicolon_stays_in_the_filename(command, expected):

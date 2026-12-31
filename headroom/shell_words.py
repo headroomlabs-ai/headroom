@@ -32,6 +32,13 @@ _GET_CONTENT_VALUE_PARAMS = frozenset(
     {
         *("-totalcount", "-head", "-first", "-tail", "-last", "-readcount"),
         *("-encoding", "-delimiter", "-stream", "-filter", "-include", "-exclude"),
+        "-credential",
+        # PowerShell's common parameters that take a value, with their aliases
+        # (`-ErrorAction Stop`): every cmdlet accepts them.
+        *("-erroraction", "-ea", "-warningaction", "-wa", "-informationaction", "-infa"),
+        *("-progressaction", "-proga", "-errorvariable", "-ev", "-warningvariable", "-wv"),
+        *("-informationvariable", "-iv", "-outvariable", "-ov", "-outbuffer", "-ob"),
+        *("-pipelinevariable", "-pv"),
     }
 )
 
@@ -127,3 +134,32 @@ def get_content_paths(args: list[str]) -> list[str]:
             continue
         paths.append(word)
     return [p for joined in paths for p in joined.split(ARRAY_SEP) if p]
+
+
+def split_statements(text: str) -> list[str]:
+    """The statements of a PowerShell command line, split at unquoted ``;`` and newlines.
+
+    A backtick escapes the next character outside single quotes, so
+    ``gc a`;b.txt`` is one statement and a backtick before a newline continues
+    the line. Empty statements are dropped.
+    """
+    statements: list[str] = []
+    start = 0
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "`" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";\n":
+            statements.append(text[start:i])
+            start = i + 1
+        i += 1
+    statements.append(text[start:])
+    return [st.strip() for st in statements if st.strip()]

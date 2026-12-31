@@ -10,6 +10,7 @@ from headroom.shell_words import (
     is_windows_dir,
     program_name,
     split_powershell,
+    split_statements,
 )
 
 
@@ -90,7 +91,25 @@ def test_mark_arrays_marks_only_unquoted_commas():
         ("gc -Filter *.py -Path src", ["src"]),
         ("gc a.py,b.py", ["a.py", "b.py"]),
         ("gc -Path", []),
+        ("gc -ErrorAction Stop notes.txt", ["notes.txt"]),
+        ("gc -EA Stop -WarningVariable w -Raw notes.txt", ["notes.txt"]),
     ],
 )
 def test_get_content_paths(command, paths):
     assert get_content_paths(split_powershell(command, mark_arrays=True)[1:]) == paths
+
+
+@pytest.mark.parametrize(
+    ("text", "statements"),
+    [
+        ("gc a.py; gc b.py", ["gc a.py", "gc b.py"]),
+        ("gc a`;b.txt", ["gc a`;b.txt"]),
+        ("gc 'a;b.txt'; x", ["gc 'a;b.txt'", "x"]),
+        ('gc "a;b`";c.txt"', ['gc "a;b`";c.txt"']),
+        ("gc a.py\ngc b.py", ["gc a.py", "gc b.py"]),
+        ("gc a.py `\n  -Raw", ["gc a.py `\n  -Raw"]),
+        ("; gc a.py ;", ["gc a.py"]),
+    ],
+)
+def test_split_statements(text, statements):
+    assert split_statements(text) == statements
