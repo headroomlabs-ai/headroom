@@ -372,3 +372,28 @@ def test_a_read_result_keeps_its_bytes_because_the_tool_name_is_seen(headroom_cl
 
     native = "contents" if "contents" in sent else "messages"
     assert data["body"][native] == sent[native]
+
+
+def test_a_later_review_does_not_reach_a_paste_before_a_model_turn_with_no_view_content(
+    make_headroom_client,
+):
+    """An image-only reply is not in the view, yet it ended the turn before it."""
+    client = make_headroom_client(disable_kompress=True)
+    paste = "def step(x):\n    return x * 2\n" * 100
+    image = {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    first = {"role": "user", "parts": [{"text": paste}]}
+    review = {"role": "user", "parts": [{"text": "Review this code"}]}
+
+    def judged_as_review(*contents):
+        data = _compress(
+            client,
+            {"model": "gemini-2.5-pro", "contents": list(contents)},
+            mode=None,
+            compress_user_messages=True,
+            protect_recent=0,
+        )
+        return any("analysis_context" in t for t in data["transforms_applied"])
+
+    assert judged_as_review(first, review)
+    assert not judged_as_review(first)
+    assert not judged_as_review(first, {"role": "model", "parts": [image]}, review)

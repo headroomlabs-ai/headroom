@@ -60,6 +60,18 @@ function Ensure-PathEntry {
 function Ensure-ProfileBlock {
     param([string]$PathEntry)
 
+    # Write the PATH block to $PROFILE by default. $PROFILE comes from the
+    # Documents known folder (often OneDrive-redirected), NOT from HOME or
+    # USERPROFILE, and `-NoProfile` only stops it being loaded, not resolved. So
+    # a caller that must not touch the real profile (the installer test suite,
+    # which runs this against a throwaway fake home) sets
+    # HEADROOM_INSTALL_PROFILE_PATH to a file of its own; the block goes there
+    # instead of into the developer's actual profile.
+    $profilePath = $PROFILE
+    if ($env:HEADROOM_INSTALL_PROFILE_PATH) {
+        $profilePath = $env:HEADROOM_INSTALL_PROFILE_PATH
+    }
+
     # $PROFILE is empty when PowerShell cannot resolve the profile path for the
     # current user (a fresh account with no Documents folder, a service/CI
     # context, a redirected profile). Split-Path below would then throw
@@ -68,14 +80,17 @@ function Ensure-ProfileBlock {
     # AFTER the wrapper and persistent User PATH were already written. Skip the
     # profile convenience block instead: Ensure-PathEntry has already persisted
     # the PATH for new sessions.
-    if ([string]::IsNullOrEmpty($PROFILE)) {
+    if ([string]::IsNullOrEmpty($profilePath)) {
         Write-Info 'Skipping PowerShell profile update: $PROFILE is not set in this environment (PATH was still updated for new sessions).'
         return
     }
 
     $markerStart = '# >>> headroom docker-native >>>'
     $markerEnd = '# <<< headroom docker-native <<<'
-    $escapedPathEntry = $PathEntry.Replace("'", "''")
+    # EscapeSingleQuotedStringContent also doubles the typographic single quotes
+    # PowerShell accepts as string delimiters (a home like O<U+2019>Connor), which a
+    # plain .Replace("'", "''") misses, leaving a profile that does not parse.
+    $escapedPathEntry = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($PathEntry)
     $block = @"
 $markerStart
 if (-not ((`$env:Path -split ';') -contains '$escapedPathEntry')) {
@@ -84,17 +99,23 @@ if (-not ((`$env:Path -split ';') -contains '$escapedPathEntry')) {
 $markerEnd
 "@
 
-    $profileDir = Split-Path -Parent $PROFILE
-    if (-not (Test-Path $profileDir)) {
+    $profileDir = Split-Path -Parent $profilePath
+    # -LiteralPath: a profile name may hold [ ], which -Path treats as wildcards.
+    # A bare filename (profile.ps1) has an empty parent: it lives in the current
+    # directory, which already exists, and New-Item rejects an empty -Path.
+    if ($profileDir -and -not (Test-Path -LiteralPath $profileDir)) {
         New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
     }
-    if (-not (Test-Path $PROFILE)) {
-        New-Item -ItemType File -Force -Path $PROFILE | Out-Null
+    if (-not (Test-Path -LiteralPath $profilePath)) {
+        New-Item -ItemType File -Force -Path $profilePath | Out-Null
     }
 
-    $existing = Get-Content -Raw -Path $PROFILE
+    # Get-Content -Raw yields AutomationNull for an empty file (the one just
+    # created above on a first install), and `AutomationNull -notmatch` returns
+    # an empty, falsy array, so the block was never written. Cast to [string].
+    $existing = [string](Get-Content -Raw -LiteralPath $profilePath)
     if ($existing -notmatch [regex]::Escape($markerStart)) {
-        Add-Content -Path $PROFILE -Value "`n$block"
+        Add-Content -LiteralPath $profilePath -Value "`n$block"
     }
 }
 
@@ -145,8 +166,17 @@ function Get-PassthroughEnvArgs {
         'TOGETHER_','COHERE_','OLLAMA_','LITELLM_','OTEL_','SUPABASE_',
         'QDRANT_','NEO4J_','LANGSMITH_'
     )
+    # DO_NOT_TRACK is the provider-agnostic opt-out the beacon honours, so it has
+    # no HEADROOM_ prefix to ride in on. Matched by exact name so a host that set
+    # only this preference keeps it inside the container.
+    $exactNames = @('DO_NOT_TRACK')
 
     foreach ($item in Get-ChildItem Env:) {
+        if ($exactNames -contains $item.Name) {
+            $args.Add('--env')
+            $args.Add($item.Name)
+            continue
+        }
         foreach ($prefix in $prefixes) {
             if ($item.Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $args.Add('--env')
@@ -600,20 +630,49 @@ function Start-PersistentDockerInstall {
     Write-PersistentManifest -Profile $Profile -Image $Image -Port $Port -Backend $Backend -AnyllmProvider $AnyllmProvider -Region $Region -Mode $Mode -Memory $Memory -TelemetryEnabled $TelemetryEnabled -ProxyArgs $proxyArgs
 }
 
+# Stop and delete a persistent container. A container that is already gone
+# counts as removed; any other failure (daemon down, permission denied) throws
+# so no caller reports success or deletes the profile.
+function Remove-PersistentContainer {
+    param(
+        [string]$Profile,
+        [string]$ContainerName
+    )
+
+    # Docker's stderr is captured, not streamed, so an already-absent container
+    # stays a quiet success. Windows PowerShell turns redirected native stderr
+    # into a terminating error under 'Stop', hence 'Continue' in this scope.
+    $ErrorActionPreference = 'Continue'
+    # Graceful shutdown first; a failure here shows up in the rm below.
+    docker stop $ContainerName 2>$null | Out-Null
+    $output = (docker rm -f $ContainerName 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0) {
+        return
+    }
+    # Trust "already gone" only when the daemon answers and does not list it.
+    # Docker names are case-sensitive, so 'headroom-Broken' is not 'headroom-broken'.
+    $names = @(docker ps -a --format '{{.Names}}' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $names -cnotcontains $ContainerName) {
+        return
+    }
+    if (-not $output) {
+        $output = 'no output'
+    }
+    throw "Could not remove container '$ContainerName' for profile '$Profile'; the profile was left in place. Check that Docker is running and that you may use it, then run the same command again. Docker reported: $output"
+}
+
 function Stop-PersistentDockerInstall {
     param([string]$Profile)
 
     $state = Read-PersistentState -Profile $Profile
-    docker stop $state.container_name | Out-Null 2>$null
-    docker rm -f $state.container_name | Out-Null 2>$null
+    Remove-PersistentContainer -Profile $Profile -ContainerName $state.container_name
 }
 
 function Remove-PersistentDockerInstall {
     param([string]$Profile)
 
     $state = Read-PersistentState -Profile $Profile
-    docker stop $state.container_name | Out-Null 2>$null
-    docker rm -f $state.container_name | Out-Null 2>$null
+    Remove-PersistentContainer -Profile $Profile -ContainerName $state.container_name
     $root = Get-PersistentProfileRoot -Profile $Profile
     if (Test-Path $root) {
         Remove-Item -Recurse -Force -Path $root
@@ -895,6 +954,44 @@ function Parse-InstallProfileArgs {
     }
 
     return $profile
+}
+
+function Parse-InstallRestartArgs {
+    param([string[]]$Arguments)
+
+    $profile = 'default'
+    $pull = $false
+    $i = 0
+    while ($i -lt $Arguments.Count) {
+        $arg = $Arguments[$i]
+        switch -Regex ($arg) {
+            '^--profile$' {
+                Require-OptionValue -Arguments $Arguments -Index $i -Option '--profile'
+                $profile = $Arguments[$i + 1]
+                $i += 2
+                continue
+            }
+            '^--profile=' {
+                $profile = $arg -replace '^--profile=', ''
+                $i += 1
+                continue
+            }
+            '^--pull$' {
+                $pull = $true
+                $i += 1
+                continue
+            }
+            '^(--help|-\?)$' {
+                Show-InstallHelp
+                exit 0
+            }
+            default {
+                Fail "Unsupported option for 'headroom install restart': $arg"
+            }
+        }
+    }
+
+    return [pscustomobject]@{ Profile = $profile; Pull = $pull }
 }
 
 function Invoke-WithTemporaryEnv {
@@ -1610,10 +1707,14 @@ switch ($args[0]) {
                 exit 0
             }
             'restart' {
-                $profile = Parse-InstallProfileArgs -Arguments $installArgs
-                $state = Read-PersistentState -Profile $profile
+                $parsedRestart = Parse-InstallRestartArgs -Arguments $installArgs
+                $state = Read-PersistentState -Profile $parsedRestart.Profile
+                if ($parsedRestart.Pull) {
+                    & docker pull $state.image
+                    if ($LASTEXITCODE -ne 0) { Fail "Failed to pull $($state.image)" }
+                }
                 Start-PersistentDockerInstall -Profile $state.profile -Image $state.image -Port $state.port -Backend $state.backend -AnyllmProvider $state.anyllm_provider -Region $state.region -Mode $state.proxy_mode -Memory ([bool]$state.memory_enabled) -TelemetryEnabled ([bool]$state.telemetry_enabled)
-                Write-Host "Restarted docker-native persistent deployment '$profile'."
+                Write-Host "Restarted docker-native persistent deployment '$($parsedRestart.Profile)'."
                 exit 0
             }
             'remove' {

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -15,6 +14,7 @@ import click
 from click.core import ParameterSource
 
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 from headroom.install.health import probe_json, probe_ready
 from headroom.install.models import (
     ArtifactRecord,
@@ -30,6 +30,8 @@ from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
     acquire_runtime_start_lock,
+    capture_persistent_docker_env,
+    pull_persistent_docker_image,
     run_foreground,
     runtime_ownership,
     runtime_status,
@@ -154,17 +156,22 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
-def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool = False) -> None:
+def _start_deployment(
+    manifest: DeploymentManifest,
+    *,
+    assume_start_lock: bool = False,
+    existing_env: Mapping[str, str] | None = None,
+) -> None:
     if not assume_start_lock:
         with acquire_runtime_start_lock(manifest.profile) as acquired:
             if not acquired:
                 click.echo(f"Deployment '{manifest.profile}' start is already in progress.")
                 return
-            _start_deployment(manifest, assume_start_lock=True)
+            _start_deployment(manifest, assume_start_lock=True, existing_env=existing_env)
             return
 
     docker_owned = runtime_ownership(manifest) == "docker-supervisor"
-    if docker_owned and shutil.which("docker") is None:
+    if docker_owned and which_outside_cwd("docker") is None:
         raise click.ClickException(
             "Docker is required for this deployment but 'docker' was not found on PATH."
         )
@@ -184,7 +191,7 @@ def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool =
 
     try:
         if runtime_ownership(manifest) == "docker-supervisor":
-            start_persistent_docker(manifest)
+            start_persistent_docker(manifest, existing_env=existing_env)
         elif manifest.supervisor_kind == SupervisorKind.SERVICE.value:
             start_supervisor(manifest)
         else:
@@ -474,13 +481,17 @@ def _reject_task_lifecycle(manifest: DeploymentManifest, action: str) -> None:
 
 
 def _command_available(command: str) -> bool:
-    return shutil.which(command) is not None
+    return which_outside_cwd(command) is not None
 
 
 def _probe_command(command: list[str]) -> subprocess.CompletedProcess[str] | None:
+    found = which_outside_cwd(command[0])
+    if found is None:
+        return None
+    argv = [str(found), *command[1:]]
     try:
         return run(
-            command,
+            argv,
             capture_output=True,
             check=False,
             text=True,
@@ -1239,14 +1250,34 @@ def install_stop(profile: str) -> None:
 
 @install.command("restart")
 @click.option("--profile", default="default", show_default=True, help="Deployment profile name.")
-def install_restart(profile: str) -> None:
+@click.option(
+    "--pull",
+    "pull_image",
+    is_flag=True,
+    help="Pull the deployment's image before restarting (Docker deployments only).",
+)
+def install_restart(profile: str, pull_image: bool) -> None:
     """Restart a persistent deployment."""
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "restart")
+    if pull_image:
+        if runtime_ownership(manifest) != "docker-supervisor":
+            raise click.ClickException(
+                f"Deployment '{profile}' is not a Docker deployment; --pull only applies to Docker."
+            )
+        try:
+            pull_persistent_docker_image(manifest)
+        except RuntimeError as e:
+            raise click.ClickException(str(e)) from None
+    existing_env = (
+        capture_persistent_docker_env(manifest)
+        if runtime_ownership(manifest) == "docker-supervisor"
+        else None
+    )
     _deactivate_deployment_mutations(manifest)
     _stop_deployment(manifest)
-    _start_deployment(manifest)
+    _start_deployment(manifest, existing_env=existing_env)
     _activate_deployment_mutations(manifest)
     click.echo(f"Restarted deployment '{profile}'.")
 

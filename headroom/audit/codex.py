@@ -44,7 +44,7 @@ _POWERSHELL_PARTIAL_FLAGS = frozenset({"-totalcount", "-head", "-first", "-tail"
 _BUILD_PROGS = frozenset({"python", "python3", "pytest", "cargo", "npm", "make", "uv", "ruff"})
 _RANGE_RE = re.compile(r"^\d+([,:-]\d+)?p?$")
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
-_REDIRECT_RE = re.compile(r"(?:^|\s)(?:>|>>)\s*([^\s;&|]+)")
+_REDIRECT_RE = re.compile(r"(?:^|\s)>>?\s*([^\s;&|]+)")
 
 MATURE_FLOOR = 2048  # ReadMaturationConfig.min_size_bytes
 
