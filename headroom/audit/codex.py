@@ -16,6 +16,7 @@ outputs clear the 2KB maturation floor.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from collections import Counter
@@ -109,6 +110,33 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
     return None
 
 
+_POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"})
+_POWERSHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
+
+
+def extract_codex_command(cmd: object) -> str:
+    """Normalize a Codex shell command string or argv list into a command string.
+
+    Unwraps recognized shell-wrapper invocations (e.g. ``["bash", "-lc", "..."]``)
+    while preserving direct argument vectors (e.g. ``["cat", "README.md"]``).
+    """
+    if isinstance(cmd, str):
+        return cmd
+    if not isinstance(cmd, list) or not cmd:
+        return ""
+    parts = [str(part) for part in cmd]
+    exe = os.path.basename(parts[0].replace("\\", "/")).lower()
+    if len(parts) >= 3:
+        flag = parts[1].lower()
+        if exe in _POSIX_SHELLS and re.fullmatch(r"-[a-z]*c[a-z]*", flag):
+            return parts[-1]
+        if exe in ("cmd", "cmd.exe") and flag in ("/c", "/k"):
+            return parts[-1]
+        if exe in _POWERSHELLS and flag in ("-c", "-command"):
+            return parts[-1]
+    return shlex.join(parts)
+
+
 def classify_codex_call(payload: dict) -> tuple[str, str | None, bool]:
     """Extract the command from either Codex shell tool."""
     try:
@@ -117,10 +145,9 @@ def classify_codex_call(payload: dict) -> tuple[str, str | None, bool]:
         args = {}
     if not isinstance(args, dict):
         args = {}
-    cmd = args.get("cmd" if payload["name"] == "exec_command" else "command")
-    if isinstance(cmd, list):
-        cmd = cmd[-1] if cmd else ""
-    return classify_command(cmd if isinstance(cmd, str) else "", args.get("workdir", ""))
+    raw_cmd = args.get("cmd" if payload["name"] == "exec_command" else "command")
+    cmd = extract_codex_command(raw_cmd)
+    return classify_command(cmd, args.get("workdir", ""))
 
 
 def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool]:

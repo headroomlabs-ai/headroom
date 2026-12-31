@@ -276,6 +276,65 @@ class TestCodexShellCommandSupport:
         assert tool == "Bash"
         assert args["command"] == "pytest -q"
 
+    def test_shell_command_preserves_direct_argv_and_unwraps_shell_wrappers(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+        from headroom.learn.plugins.codex import _normalize_codex_tool
+
+        # Direct argv must keep executable ("cat README.md"), not drop to "README.md"
+        tool_direct, args_direct = _normalize_codex_tool(
+            "shell_command", {"command": ["cat", "README.md"], "workdir": "/repo"}
+        )
+        assert tool_direct == "Bash"
+        assert args_direct["command"] == "cat README.md"
+
+        # Shell wrapper unwraps script argument
+        tool_wrap, args_wrap = _normalize_codex_tool(
+            "shell_command", {"command": ["bash", "-lc", "sed -n '1,20p' README.md"]}
+        )
+        assert tool_wrap == "Bash"
+        assert args_wrap["command"] == "sed -n '1,20p' README.md"
+
+        content = "line\n" * 600
+        lines = [
+            json.dumps(
+                {
+                    "payload": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "a1",
+                        "arguments": json.dumps({"command": ["cat", "README.md"], "workdir": "/repo"}),
+                    }
+                }
+            ),
+            _output("a1", content),
+            json.dumps(
+                {
+                    "payload": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "a2",
+                        "arguments": json.dumps(
+                            {"command": ["bash", "-lc", "sed -n '1,20p' README.md"], "workdir": "/repo"}
+                        ),
+                    }
+                }
+            ),
+            _output("a2", content[:200]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-argv.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.exec_calls == 2
+        assert r.read_calls == 2
+        assert r.reads_partial == 1
+        assert r.rereads_same_path == 1
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
