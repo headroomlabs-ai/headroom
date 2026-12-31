@@ -148,6 +148,7 @@ def test_ensure_proxy_rejects_unhealthy_persistent_deployment(
     except click.ClickException as exc:
         assert "is not healthy" in str(exc)
         assert ("agent ensure --profile default" in str(exc)) is (supervisor_kind == "task")
+        assert ("exit it first" in str(exc)) is (supervisor_kind == "task")
     else:
         raise AssertionError("expected unhealthy persistent deployment to raise")
 

@@ -6694,7 +6694,10 @@ def _ensure_proxy_unlocked(
                         f"Persistent deployment '{manifest.profile}' on port {port} is not healthy."
                     )
                     if manifest.supervisor_kind == SupervisorKind.TASK.value:
-                        message += f" {task_recovery_hint(manifest)}"
+                        message += (
+                            f" If another wrap session started a temporary proxy on port {port}, "
+                            f"exit it first. {task_recovery_hint(manifest)}"
+                        )
                     raise click.ClickException(message)
                 # A foreign (non-Headroom) listener squatting the manifest's
                 # port is treated like a stale deployment: fall through and
