@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from headroom.learn.verbosity import (
     VerbosityProfile,
     VerbositySignals,
@@ -198,6 +200,49 @@ class TestSignalExtraction:
         )
         sig, _ = extract_signals([p])
         assert sig.human_msgs == 1  # only the real ask, not the tool_result
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            {"isMeta": True},
+            {"isCompactSummary": True},
+            {"origin": {"kind": "task-notification"}},
+            {"origin": {"kind": "peer"}},
+        ],
+    )
+    def test_message_written_by_claude_code_is_not_a_human_turn(self, tmp_path, marker):
+        # It lands 1s after a 400-word answer, which would read as a fast skip.
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("explain", ts="2026-01-01T00:00:00Z"),
+                _assistant(LONG, ts="2026-01-01T00:00:01Z"),
+                {**_user("Background task finished", ts="2026-01-01T00:00:02Z"), **marker},
+                _assistant("Noted.", ts="2026-01-01T00:00:03Z"),
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.human_msgs, sig.skip_eligible, sig.fast_skips) == (1, 0, 0)
+
+    def test_user_reply_after_a_machine_message_is_still_paired(self, tmp_path):
+        typed = {**_user("next", ts="2026-01-01T00:00:06Z"), "origin": {"kind": "human"}}
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("explain", ts="2026-01-01T00:00:00Z"),
+                _assistant(LONG, ts="2026-01-01T00:00:01Z"),
+                {
+                    **_user('Summary: "[Request interrupted by user]"', ts="2026-01-01T00:00:02Z"),
+                    "isCompactSummary": True,
+                },
+                typed,
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.human_msgs, sig.skip_eligible, sig.fast_skips) == (2, 1, 1)
+        assert sig.interrupts == 0  # the summary only quotes one
 
 
 class TestRecommendLevel:
