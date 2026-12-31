@@ -18,6 +18,7 @@ import pytest
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    drop_hidden_round_thinking,
     format_receipt,
 )
 from headroom.proxy.server import HeadroomProxy
@@ -1649,3 +1650,20 @@ async def test_receipts_off_is_byte_identical_to_a_stream_without_the_receipt() 
     receipt_indices = _receipt_block_indices(on_raw)
     assert receipt_indices, "the receipts-on stream carried no receipt block"
     assert _drop_blocks(on_raw, receipt_indices) == off_raw
+
+
+def test_only_the_thinking_a_reply_opened_with_is_restored() -> None:
+    """A later block is signed over the text before it, which the final reply lacks."""
+
+    def thinking(signature: str) -> dict[str, Any]:
+        return {"type": "thinking", "thinking": "", "signature": signature}
+
+    text = {"type": "text", "text": "Looking."}
+    first = {"content": [thinking("a"), text, thinking("b")]}
+    answer = {"type": "text", "text": "Done."}
+    hidden = {"content": [thinking("c"), answer]}
+    assert drop_hidden_round_thinking(hidden, first)["content"] == [thinking("a"), answer]
+    # The opening reply handed back, whole or edited by a hook, is left alone.
+    edited = {"content": [thinking("a"), text, thinking("b"), answer]}
+    assert drop_hidden_round_thinking(first, first) is first
+    assert drop_hidden_round_thinking(edited, first) is edited

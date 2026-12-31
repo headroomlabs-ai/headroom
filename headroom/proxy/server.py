@@ -82,8 +82,10 @@ from headroom.ccr import (
     ContextTracker,
     ContextTrackerConfig,
     ResponseHandlerConfig,
+    parse_tool_arguments,
     parse_tool_call,
 )
+from headroom.ccr.response_handler import retrieval_payload
 from headroom.config import (
     DEFAULT_EXCLUDE_TOOLS,
     CacheAlignerConfig,
@@ -7616,12 +7618,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # Retrieval is by hash: always return the full original content.
             entry = store.retrieve(hash_key)
             if entry:
-                retrieval_data = {
-                    "hash": hash_key,
-                    "original_content": entry.original_content,
-                    "original_item_count": entry.original_item_count,
-                    "compressed_item_count": entry.compressed_item_count,
-                }
+                retrieval_data = retrieval_payload(
+                    hash_key,
+                    entry.original_content,
+                    parse_tool_arguments(tool_call, provider),
+                    original_item_count=entry.original_item_count,
+                    compressed_item_count=entry.compressed_item_count,
+                )
             else:
                 miss_status = store.get_entry_status(hash_key, clean_expired=True)
                 retrieval_data = {

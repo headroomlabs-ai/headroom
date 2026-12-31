@@ -124,6 +124,16 @@ def test_what_needs_a_copy_is_cut_only_when_all_copies_fit(monkeypatch, extra: d
     assert context_mode.SAVED.keys() == [KEY]
 
 
+def test_a_continuation_does_not_evict_what_an_earlier_one_saved(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    _run(_request(previous_response_id="r1"))
+    second = "another output\n" * 300
+    later = {"messages": [{"role": "user", "content": second}], "previous_response_id": "r2"}
+    assert _run(later, store_text=second) == {"refused": True}
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+
+
 def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     _run(_request())

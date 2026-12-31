@@ -236,6 +236,27 @@ Limits:
 - **Changed:** after a client compacts, the model can no longer fetch an original whose ID it noted. With the saved store it could, for 30 minutes by default.
 - The compression result cache still holds compressed output on disk; set `HEADROOM_COMPRESSION_CACHE_DISK=0` to keep it in memory.
 
+## Get back only the matching lines (opt-in)
+
+With `HEADROOM_CCR_SLICE=1`, `headroom_retrieve` takes optional arguments. A
+call with only `hash` returns the whole original, as before.
+
+| Argument | Meaning |
+| --- | --- |
+| `query` | Lines containing this text, ignoring case. Plain text, not a regular expression. |
+| `context_lines` | Lines around each match (default 3, at most 50). |
+| `start_line`, `end_line` | A range of lines, counted from 1 in the original. |
+
+Every partial reply says how many lines the original has, how many matched, how
+many are not shown, and how to get the rest. A partial reply carries at most
+100,000 characters of the original. A long line, such as a compact JSON
+document, is shown as excerpts with their character positions: the whole JSON
+record around each match when it is under 4,000 characters, otherwise the text
+next to the match. A higher `context_lines` widens those excerpts.
+
+The setting changes the tool definition, so turning it on costs one prompt
+cache write per running session.
+
 ## Architecture
 
 CCR flows through four phases:
