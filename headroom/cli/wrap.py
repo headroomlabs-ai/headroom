@@ -8718,7 +8718,9 @@ def unwrap_claude(
             "it (pending route confirmation)."
         )
         clean_unwrap = False
-    elif deferred_port is not None and _other_profile_manifest_on_port(stop_port):
+    elif (
+        deferred_port is not None or recorded_init_port is not None
+    ) and _other_profile_manifest_on_port(stop_port):
         click.echo(
             f"  Kept local proxy on port {stop_port} running: a deployment for another "
             "profile is listening on it."

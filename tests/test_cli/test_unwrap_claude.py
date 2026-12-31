@@ -1933,6 +1933,106 @@ def test_unwrap_claude_pending_route_confirmation_keeps_other_profiles_proxy(
     assert stopped_calls == []
 
 
+def test_unwrap_claude_first_interactive_removal_keeps_other_profile_proxy(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    from types import SimpleNamespace
+
+    # First interactive removal: an init hook plus a bare legacy 9200 route,
+    # with no routing record (the port is inferred from the hook/URL, so
+    # deferred_port stays unset).
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        _init_route_settings_payload("http://127.0.0.1:9200"),
+    )
+    records_path = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    if records_path.exists():
+        records_path.unlink()
+
+    other_manifest = SimpleNamespace(
+        profile="init-otherproject-deadbeef",
+        port=9200,
+        targets=["claude"],
+        supervisor_kind="none",
+        mutations=[],
+    )
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: other_manifest)
+    cleanup_calls: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_unwrap_claude_route_cleanup",
+        lambda port: (
+            cleanup_calls.append(port) or {"kind": "local", "status": "stopped", "env_keys": []}
+        ),
+    )
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(live_init_cli, "_legacy_routing_removal_confirmed", lambda u, path: True)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in payload.get("env", {})
+    assert "hooks" not in payload
+    # The foreign project's deployment owns 9200; the inferred hook port must
+    # not authorise stopping it.
+    assert cleanup_calls == []
+    assert "another profile" in result.output
+
+
+def test_unwrap_claude_hook_inferred_port_stops_owned_global_deployment(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
+) -> None:
+    from types import SimpleNamespace
+
+    # Same hook + bare route seed as the foreign-profile case, but the
+    # deployment on 9200 is the user-scope global one: ownership must allow
+    # the inferred shutdown instead of treating every inferred port as foreign.
+    settings = _seed_legacy_claude_profile(
+        tmp_path,
+        monkeypatch,
+        live_init_cli,
+        _init_route_settings_payload("http://127.0.0.1:9200"),
+    )
+    records_path = live_init_cli._claude_routing_records_path(live_init_cli._GLOBAL_PROFILE)
+    if records_path.exists():
+        records_path.unlink()
+
+    global_manifest = SimpleNamespace(
+        profile=live_init_cli._GLOBAL_PROFILE,
+        port=9200,
+        targets=["claude"],
+        supervisor_kind="none",
+        mutations=[],
+    )
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: global_manifest)
+    cleanup_calls: list[int] = []
+    monkeypatch.setattr(
+        wrap_cli,
+        "_unwrap_claude_route_cleanup",
+        lambda port: (
+            cleanup_calls.append(port)
+            or {
+                "kind": "persistent_stopped",
+                "manifest": global_manifest,
+                "env_keys": [],
+            }
+        ),
+    )
+    _make_stdin_interactive(monkeypatch)
+    monkeypatch.setattr(live_init_cli, "_legacy_routing_removal_confirmed", lambda u, path: True)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp"])
+
+    assert result.exit_code == 0, result.output
+    assert "ANTHROPIC_BASE_URL" not in json.loads(settings.read_text(encoding="utf-8")).get(
+        "env", {}
+    )
+    assert cleanup_calls == [9200]
+
+
 def test_unwrap_claude_pending_user_route_does_not_change_project_cleanup_port(
     runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_init_cli: Any
 ) -> None:

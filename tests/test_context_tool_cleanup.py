@@ -379,6 +379,72 @@ def test_stamp_distinguishes_default_mcp_config_from_explicit_claude_config_dir(
     assert json.loads(relocated_config.read_text())["mcpServers"] == {}
 
 
+def test_stamp_identity_follows_resolved_dir_across_profile_symlink_switch(home, monkeypatch):
+    profiles = home / "profiles"
+    work = profiles / "work"
+    personal = profiles / "personal"
+    work.mkdir(parents=True)
+    personal.mkdir(parents=True)
+    current = profiles / "current"
+    try:
+        current.symlink_to(work, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable here")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(current))
+    # Let the first completed purge write its per-identity stamp.
+    paths.bin_dir().parent.mkdir(parents=True, exist_ok=True)
+    bin_dir = paths.bin_dir()
+
+    def seed_profile(profile_dir):
+        script = _write(
+            profile_dir / "hooks" / "lean-ctx-rewrite.sh",
+            f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+        )
+        settings = _write(
+            profile_dir / "settings.json",
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [{"hooks": [{"type": "command", "command": str(script)}]}]
+                    }
+                }
+            ),
+        )
+        mcp_config = _write(
+            profile_dir / ".claude.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "lean-ctx": {
+                            "command": str(bin_dir / "lean-ctx"),
+                            "args": ["mcp"],
+                        }
+                    }
+                }
+            ),
+        )
+        return script, settings, mcp_config
+
+    work_script, work_settings, work_mcp = seed_profile(work)
+    context_tool_cleanup.purge_context_tool_artifacts()
+    assert not work_script.exists()
+    assert "hooks" not in json.loads(work_settings.read_text())
+    assert json.loads(work_mcp.read_text())["mcpServers"] == {}
+
+    # Repoint the same CLAUDE_CONFIG_DIR alias at the personal profile. The
+    # unresolved alias path is unchanged, so an identity hashed from it would
+    # reuse work's stamp and skip personal's retired hooks and MCP entries.
+    current.unlink()
+    current.symlink_to(personal, target_is_directory=True)
+    personal_script, personal_settings, personal_mcp = seed_profile(personal)
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not personal_script.exists()
+    assert "hooks" not in json.loads(personal_settings.read_text())
+    assert json.loads(personal_mcp.read_text())["mcpServers"] == {}
+
+
 def test_leaves_a_users_own_rtk_digest_alone(home):
     """The digest is a hex hash, so it can only follow the script it authenticates."""
     hooks_dir = home / ".claude" / "hooks"

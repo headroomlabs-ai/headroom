@@ -257,6 +257,20 @@ def _purge_invocation_scoped(home: Path, project: Path) -> list[str]:
     return report
 
 
+def _resolved_marker_identity(path: Path) -> str:
+    """Canonical path used in a stamp identity.
+
+    ``absolute()`` keeps an alias spelling such as ``.../current`` even when it
+    is a symlink to a profile directory, so two profiles reached through the
+    same repointed alias would hash to one stamp. Resolve symlinks and ``..``
+    so the identity names the directory and registry file actually cleaned.
+    """
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return os.path.realpath(str(path))
+
+
 def _purge_marker(claude_dir: Path | None = None, config_json: Path | None = None) -> Path:
     """Path of the "already migrated" stamp.
 
@@ -264,17 +278,22 @@ def _purge_marker(claude_dir: Path | None = None, config_json: Path | None = Non
     cannot escape a temporary tree through ``HEADROOM_WORKSPACE_DIR``. The
     default Claude directory and modern ``.claude.json`` keep the original
     stamp name; a relocated pair gets its own stamp so a completed run for one
-    directory does not skip the first cleanup of another.
+    directory does not skip the first cleanup of another. Identity paths are
+    symlink-resolved, so repointing a ``current`` alias from one profile to
+    another gives the new profile its own stamp instead of reusing the old
+    profile's.
     """
     base = paths.bin_dir().parent
     home = Path.home()
-    default_dir = (home / ".claude").absolute()
-    default_json = (home / ".claude.json").absolute()
-    if (claude_dir is None or claude_dir == default_dir) and (
-        config_json is None or config_json == default_json
-    ):
+    default_dir = _resolved_marker_identity(home / ".claude")
+    default_json = _resolved_marker_identity(home / ".claude.json")
+    identity_dir = _resolved_marker_identity(claude_dir) if claude_dir is not None else default_dir
+    identity_json = (
+        _resolved_marker_identity(config_json) if config_json is not None else default_json
+    )
+    if identity_dir == default_dir and identity_json == default_json:
         return base / ".context-tools-purged"
-    identity = f"{claude_dir}\0{config_json}"
+    identity = f"{identity_dir}\0{identity_json}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     return base / f".context-tools-purged-{digest}"
 
