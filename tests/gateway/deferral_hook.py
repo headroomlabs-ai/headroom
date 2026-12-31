@@ -42,6 +42,8 @@ class DeferralHook:
     savings_source: str = "tool_search"
     stream_safe: bool = True
     priority: int = 200
+    # Declared by the tool-search extension: core then skips its own deferral.
+    owns_tool_deferral: bool = False
     # Extra provider headers to request (tests the allowlist).
     extra_headers: dict[str, str] | None = None
     request_calls: int = 0

@@ -31,7 +31,7 @@ def test_wrap_grok_sets_proxy_env(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch("headroom.cli.wrap.shutil.which", return_value="grok"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/grok"):
         with patch("headroom.cli.wrap._setup_headroom_mcp"):
             with patch("headroom.cli.wrap._setup_coding_compressor"):
                 with patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool):

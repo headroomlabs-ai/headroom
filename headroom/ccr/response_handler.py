@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.anthropic_wire import AnthropicSSEEnvelope
+from headroom.proxy.turn_telemetry import note_server_retrieval
 
 from ..cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from .history_index import HistoryIndex
@@ -71,6 +72,16 @@ def _openai_message_extras(message: dict[str, Any]) -> dict[str, Any]:
         for key, value in message.items()
         if key not in ("role", "content", "tool_calls") and value
     }
+
+
+def _note_served(calls: list[CCRToolCall], results: list[Any], client_calls: int) -> None:
+    """Tell turn telemetry which retrievals found their content.
+
+    A hash that has expired or was never stored was asked for, not served.
+    """
+    for call, result in zip(calls, results, strict=True):
+        if result.success:
+            note_server_retrieval(call.hash_key, client_calls)
 
 
 @dataclass
@@ -184,7 +195,11 @@ class CCRResponseHandler:
         self._retrieval_count_lock = __import__("threading").Lock()
 
     def serve_withheld_retrievals(
-        self, tool_calls: list[dict[str, Any]], *, history: Any = None
+        self,
+        tool_calls: list[dict[str, Any]],
+        *,
+        history: Any = None,
+        client_calls: int = 0,
     ) -> list[dict[str, Any]]:
         """Run Anthropic ``headroom_retrieve`` calls withheld from a stream.
 
@@ -193,12 +208,21 @@ class CCRResponseHandler:
         A call without a parsable hash gets no result, so the caller can tell
         the round cannot be replayed. ``history`` is the client's original,
         uncompressed request, searched when the store misses (see HistoryIndex).
+        ``client_calls`` is how many client tool calls the model made in the
+        same turn, for telemetry.
         """
-        message = self.serve_retrieval_calls(tool_calls, "anthropic", history=history)
+        message = self.serve_retrieval_calls(
+            tool_calls, "anthropic", history=history, client_calls=client_calls
+        )
         return list(message.get("content", [])) if message else []
 
     def serve_retrieval_calls(
-        self, tool_calls: list[dict[str, Any]], provider: str, *, history: Any = None
+        self,
+        tool_calls: list[dict[str, Any]],
+        provider: str,
+        *,
+        history: Any = None,
+        client_calls: int = 0,
     ) -> dict[str, Any] | None:
         """Run provider-native ``headroom_retrieve`` calls withheld from a stream.
 
@@ -207,8 +231,9 @@ class CCRResponseHandler:
         parsable hash: a round with an unanswered call cannot be replayed.
         ``history`` is the client's original request, handed through so the
         streamed paths get the same store-miss fallback to the request's own
-        history as the non-streaming ones. Blocking: run it off the
-        event loop.
+        history as the non-streaming ones. ``client_calls`` is how many
+        client tool calls the model made in the same turn, for telemetry.
+        Blocking: run it off the event loop.
         """
         ccr_calls = []
         for call in tool_calls:
@@ -231,8 +256,8 @@ class CCRResponseHandler:
             return None
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
-        index = HistoryIndex(history)
-        results = [self._execute_retrieval(call, index) for call in ccr_calls]
+        results = self._execute_all(ccr_calls, HistoryIndex(history))
+        _note_served(ccr_calls, results, client_calls)
         return self._create_tool_result_message(results, provider)
 
     def has_ccr_tool_calls(
@@ -695,6 +720,7 @@ class CCRResponseHandler:
             # Off the event loop: a store miss hashes the request's history,
             # which must not stall other requests.
             results = await asyncio.to_thread(self._execute_all, ccr_calls, history_index)
+            _note_served(ccr_calls, results, len(other_calls))
 
             # Log retrieval stats
             total_items = sum(r.items_retrieved for r in results)
