@@ -445,6 +445,134 @@ def test_stamp_identity_follows_resolved_dir_across_profile_symlink_switch(home,
     assert json.loads(personal_mcp.read_text())["mcpServers"] == {}
 
 
+def test_purge_marker_uses_target_stamp_when_default_dir_is_symlinked(home, monkeypatch):
+    # The reported default-path variant: CLAUDE_CONFIG_DIR names the default
+    # ~/.claude spelling while ~/.claude itself is a symlink repointed between
+    # profiles, and ~/.claude.json stays a fixed file.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    base = paths.bin_dir().parent
+    base.mkdir(parents=True, exist_ok=True)
+    shared = base / ".context-tools-purged"
+
+    # An ordinary real default directory still uses the machine-wide stamp.
+    (home / ".claude").mkdir()
+    assert context_tool_cleanup._purge_marker() == shared
+
+    work = home / "profiles" / "work"
+    personal = home / "profiles" / "personal"
+    work.mkdir(parents=True)
+    personal.mkdir(parents=True)
+    (home / ".claude").rmdir()
+    link = home / ".claude"
+    link.symlink_to(work, target_is_directory=True)
+    (home / ".claude.json").write_text("{}")
+
+    work_marker = context_tool_cleanup._purge_marker()
+    assert work_marker != shared
+    assert work_marker.name.startswith(".context-tools-purged-")
+    # The explicit default spellings purge() passes with the env unset agree.
+    assert (
+        context_tool_cleanup._purge_marker(
+            (home / ".claude").absolute(),
+            (home / ".claude.json").absolute(),
+        )
+        == work_marker
+    )
+
+    # Repoint the same default path at personal: a different target stamp.
+    link.unlink()
+    link.symlink_to(personal, target_is_directory=True)
+    personal_marker = context_tool_cleanup._purge_marker()
+    assert personal_marker != shared
+    assert personal_marker != work_marker
+
+    # Naming the default dir explicitly via CLAUDE_CONFIG_DIR keeps the same
+    # target-specific behaviour across the work -> personal repoint.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+
+    def env_marker():
+        config_dir = context_tool_cleanup._claude_config_dir(home)
+        config_json = context_tool_cleanup._claude_config_json(home)
+        return context_tool_cleanup._purge_marker(config_dir, config_json)
+
+    link.unlink()
+    link.symlink_to(work, target_is_directory=True)
+    env_work_marker = env_marker()
+    link.unlink()
+    link.symlink_to(personal, target_is_directory=True)
+    env_personal_marker = env_marker()
+    assert env_work_marker != shared
+    assert env_personal_marker != shared
+    assert env_work_marker != env_personal_marker
+
+
+def test_redirected_default_claude_dir_repurges_repointed_profile(home, monkeypatch):
+    # End-to-end form of the same variant: the default ~/.claude directory is
+    # a symlink (work, then personal) while the modern ~/.claude.json registry
+    # is a fixed file. The shared default stamp must not skip personal's hooks.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    base = paths.bin_dir().parent
+    base.mkdir(parents=True, exist_ok=True)
+    bin_dir = paths.bin_dir()
+
+    work = home / "profiles" / "work"
+    personal = home / "profiles" / "personal"
+    work.mkdir(parents=True)
+    personal.mkdir(parents=True)
+    link = home / ".claude"
+    link.symlink_to(work, target_is_directory=True)
+    registry = _write(
+        home / ".claude.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "lean-ctx": {
+                        "command": str(bin_dir / "lean-ctx"),
+                        "args": ["mcp"],
+                    }
+                }
+            }
+        ),
+    )
+
+    def seed_hooks(profile_dir):
+        script = _write(
+            profile_dir / "hooks" / "lean-ctx-rewrite.sh",
+            f'#!/bin/sh\nexec {bin_dir / "lean-ctx"} "$@"\n',
+        )
+        settings = _write(
+            profile_dir / "settings.json",
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [{"hooks": [{"type": "command", "command": str(script)}]}]
+                    }
+                }
+            ),
+        )
+        return script, settings
+
+    work_script, work_settings = seed_hooks(work)
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not work_script.exists()
+    assert "hooks" not in json.loads(work_settings.read_text())
+    assert json.loads(registry.read_text())["mcpServers"] == {}
+    assert not (base / ".context-tools-purged").exists()
+    assert len(list(base.glob(".context-tools-purged-*"))) == 1
+
+    # Repoint the default directory at personal and seed the same leftovers.
+    link.unlink()
+    link.symlink_to(personal, target_is_directory=True)
+    personal_script, personal_settings = seed_hooks(personal)
+
+    context_tool_cleanup.purge_context_tool_artifacts()
+
+    assert not personal_script.exists()
+    assert "hooks" not in json.loads(personal_settings.read_text())
+    assert len(list(base.glob(".context-tools-purged-*"))) == 2
+
+
 def test_leaves_a_users_own_rtk_digest_alone(home):
     """The digest is a hex hash, so it can only follow the script it authenticates."""
     hooks_dir = home / ".claude" / "hooks"
