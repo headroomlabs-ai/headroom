@@ -1017,6 +1017,12 @@ class TestShellCallsNameTheirFiles:
             [(f"sed -ne 1p {n}", "/repo") for n in range(3)],
             [(f"ls {n}", "/repo") for n in range(3)],
             [(f"wc -l {n}", "/repo") for n in range(3)],
+            # Operators end a command with or without spaces around them.
+            [(f"cat {n}|head", "/repo") for n in range(3)],
+            [(f"cat {n};echo done", "/repo") for n in range(3)],
+            [(f"cd src&&cat {n}>out.txt", "/repo") for n in range(3)],
+            # An operator inside quotes is part of the pattern, not the end of grep.
+            [(f"grep 'a|b' {n}", "/repo") for n in range(3)],
         ],
         ids=[
             "numbered-files",
@@ -1044,6 +1050,10 @@ class TestShellCallsNameTheirFiles:
             "sed-script-from-grouped-options",
             "ls-of-numbered-dirs",
             "wc-of-numbered-files",
+            "unspaced-pipe",
+            "unspaced-semicolon",
+            "unspaced-and-and-redirect",
+            "quoted-pipe-in-pattern",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1078,6 +1088,8 @@ class TestShellCallsNameTheirFiles:
             [(f"rg -C {n + 1} TODO src", "/repo") for n in range(3)],
             [(f"sudo tail -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
             [(f"cd src && head -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
+            [(f"cat 0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"cat reports/0.txt|head -{10 * (n + 1)}", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1097,6 +1109,8 @@ class TestShellCallsNameTheirFiles:
             "rg-context",
             "tail-limit-behind-sudo",
             "head-limit-after-cd",
+            "unspaced-pipe-to-growing-head",
+            "unspaced-pipe-to-growing-head-dash",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):

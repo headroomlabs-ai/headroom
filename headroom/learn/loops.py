@@ -181,12 +181,20 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
     "builtin": frozenset(),
     "exec": frozenset({"-a"}),
 }
-# A word holding one of these ends its command: what follows is another one.
-_COMMAND_SEPARATORS = "|;&<>"
+# An operator word ends its command: what follows is another one.
+_OPERATOR_RE = re.compile(r"[|&;<>]+")
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
-# Words of a shell command, with each line break as a word of its own.
-_LINE_WORDS_RE = re.compile(r"\n|[^\s]+")
+# Words of a shell command. Each line break is a word of its own, and so is
+# each run of operators outside quotes, spaced or not: `cat 0|head` is
+# `cat 0 | head`. A quoted part, or a character after `\` or a backtick, stays
+# in its word (`grep 'a|b'`, `\;`). A lone escape before a line break, or a
+# quote that is never closed, is a word by itself.
+_SHELL_WORD_RE = re.compile(
+    r"""\n|[|&;<>]+"""
+    r"""|(?:[^\s|&;<>'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
+    r"""|[\\`'"]"""
+)
 # A line ending in one of these continues on the next (`\` in sh, a backtick in PowerShell).
 _LINE_CONTINUATIONS = frozenset({"\\", "`"})
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
@@ -291,7 +299,7 @@ def _canonical_signature(tc: ToolCall) -> str:
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
         # Newlines stay words, so a read's operands end with its command line.
-        words = _LINE_WORDS_RE.findall(raw)
+        words = _SHELL_WORD_RE.findall(raw)
         kept = _named_word_indices(words)
         # Hide names from the limit patterns (`cat -n 0.txt` reads `0.txt`).
         raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
@@ -323,7 +331,7 @@ def _commands(words: list[str]) -> list[list[int]]:
 
     A line ending in a continuation (``\\`` in sh, a backtick in PowerShell)
     goes on with the same command; the continuation is not one of its words.
-    A word holding an operator ends its command and belongs to none.
+    An operator word ends its command and belongs to none.
     """
     commands: list[list[int]] = []
     current: list[int] = []
@@ -332,7 +340,7 @@ def _commands(words: list[str]) -> list[list[int]]:
             continue
         if word in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
             continue
-        if word != "\n" and not any(ch in word for ch in _COMMAND_SEPARATORS):
+        if word != "\n" and not _OPERATOR_RE.fullmatch(word):
             current.append(i)
             continue
         if current:
@@ -475,7 +483,7 @@ def _reads_only_absolute_paths(command: str) -> bool:
     """Whether ``command`` is one plain read (``cat``, ``Get-Content`` ...) of absolute paths."""
     if _SHELL_SYNTAX_RE.search(command):
         return False
-    words = command.split()
+    words = _SHELL_WORD_RE.findall(command)
     program, operands = _command_operands(words, list(range(len(words))))
     return (
         program in _SIMPLE_READ_PROGRAMS
