@@ -685,20 +685,23 @@ def _restore_after_failed_removal(manifest: DeploymentManifest, *, had_mutations
         # A task job only runs `ensure`, so loading it cannot fight for the port;
         # a service job starts a proxy of its own.
         launchd = sys.platform == "darwin" and restored.supervisor_kind != SupervisorKind.NONE.value
-        if launchd and restored.supervisor_kind == SupervisorKind.TASK.value:
-            start_supervisor(restored)
-        note = ""
-        if not probe_ready(restored.health_url):
-            _start_deployment(restored)
-        elif launchd and restored.supervisor_kind == SupervisorKind.SERVICE.value:
-            note = (
-                " Its launchd job is not loaded; load it with "
-                f"`headroom install restart --profile {manifest.profile}`."
-            )
         routing_lost = had_mutations and not restored.mutations
-        if routing_lost and probe_ready(restored.health_url):
-            _activate_deployment_mutations(restored)
-            routing_lost = False
+        note = ""
+        try:
+            if not probe_ready(restored.health_url):
+                _start_deployment(restored)
+            elif launchd and restored.supervisor_kind == SupervisorKind.SERVICE.value:
+                note = (
+                    " Its launchd job is not loaded; resolve the failure above, then run "
+                    f"`headroom install restart --profile {manifest.profile}`."
+                )
+            if routing_lost and probe_ready(restored.health_url):
+                _activate_deployment_mutations(restored)
+                routing_lost = False
+        finally:
+            # Last, so a launchd error cannot leave tool routing reverted.
+            if launchd and restored.supervisor_kind == SupervisorKind.TASK.value:
+                start_supervisor(restored)
     except Exception as exc:
         return (
             f" Restoring the previous supervisor also failed: {exc}. "
