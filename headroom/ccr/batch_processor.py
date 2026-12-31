@@ -271,6 +271,10 @@ class BatchResultProcessor:
             provider,
         )
 
+        from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
+
+        final_response = drop_hidden_round_thinking(final_response, response)
+
         # Update the result with the final response
         updated_result = self._update_result(
             original_result,

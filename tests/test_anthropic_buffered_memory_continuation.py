@@ -89,7 +89,10 @@ CLIENT_CALL = {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": 
 
 
 def _run(
-    upstream: list[httpx.Response], outcomes: list[Any] | None = None
+    upstream: list[httpx.Response],
+    outcomes: list[Any] | None = None,
+    *,
+    ccr_handler: Any = None,
 ) -> tuple[httpx.Response, list[dict], _MemoryHandler]:
     config = ProxyConfig(
         optimize=False,
@@ -107,6 +110,8 @@ def _run(
     with TestClient(create_app(config)) as client:
         proxy = client.app.state.proxy
         proxy.memory_handler = handler
+        if ccr_handler is not None:
+            proxy.ccr_response_handler = ccr_handler
 
         async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
             sent.append(json.loads(json.dumps(body)))
@@ -180,6 +185,48 @@ def test_memory_only_turn_continues_with_a_result_for_every_call() -> None:
     [helper] = [r for r in rows[-1]["conversations"]["by_role"] if r["role"] == "helper"]
     assert helper["calls"] == [0, 1, 0, 0, 0, 0]
     assert helper["start_tokens_sum"] == 0
+
+
+def _thinking(signature: str) -> dict[str, Any]:
+    return {"type": "thinking", "thinking": "", "signature": signature}
+
+
+def test_only_thinking_from_before_a_hidden_memory_call_is_returned() -> None:
+    """Later thinking is signed over a call the client's history will not have."""
+    first = _message([_thinking("sig-1"), MEMORY_CALL], "tool_use")
+    final = _message([_thinking("sig-2"), {"type": "text", "text": "us-east-1"}], "end_turn")
+    response, sent, _ = _run([httpx.Response(200, json=first), httpx.Response(200, json=final)])
+
+    assert sent[1]["messages"][-2]["content"][0]["signature"] == "sig-1"
+    content = response.json()["content"]
+    assert content[0] == _thinking("sig-1")
+    assert [block["type"] for block in content] == ["thinking", "text", "text"]
+
+
+def test_a_memory_call_after_a_hidden_retrieval_does_not_replay_its_thinking() -> None:
+    """The memory continuation's history lacks the retrieval round too."""
+    after_retrieval = _message([_thinking("sig-2"), MEMORY_CALL], "tool_use")
+    final = _message([{"type": "text", "text": "us-east-1"}], "end_turn")
+
+    class _RetrievalHandler:
+        def has_ccr_tool_calls(self, response: dict[str, Any], provider: str) -> bool:
+            return response["content"][0].get("signature") == "sig-1"
+
+        def residual_ccr_status(self, response: dict[str, Any], provider: str) -> None:
+            return None
+
+        async def handle_response(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return after_retrieval
+
+    first = _message([_thinking("sig-1"), {**MEMORY_CALL, "name": "headroom_retrieve"}], "tool_use")
+    response, sent, _ = _run(
+        [httpx.Response(200, json=first), httpx.Response(200, json=final)],
+        ccr_handler=_RetrievalHandler(),
+    )
+
+    replayed = {"role": "assistant", "content": [_thinking("sig-1"), MEMORY_CALL]}
+    assert sent[1]["messages"][-2] == replayed
+    assert "us-east-1" in response.text
 
 
 def test_failed_continuation_is_not_logged_as_complete(caplog: pytest.LogCaptureFixture) -> None:
