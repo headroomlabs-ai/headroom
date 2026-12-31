@@ -78,32 +78,46 @@ def _path_candidates(tokens: list[str]) -> list[str]:
     ]
 
 
-_SHELL_TWO_CHAR_OPS = frozenset({"||", "&&", ">>", "<<"})
+_SHELL_TWO_CHAR_OPS = frozenset({"||", "&&", ">>", "<<", ">&", "<&"})
 _SHELL_ONE_CHAR_OPS = frozenset({"|", "&", ";", ">", "<"})
 _SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
+
+
+def _is_output_redirect_op(tok: str) -> bool:
+    return bool(re.fullmatch(r"\d*(?:>>?)", tok))
+
+
+def _is_input_redirect_op(tok: str) -> bool:
+    return bool(re.fullmatch(r"\d*<", tok))
+
+
+def _is_any_redirect_op(tok: str) -> bool:
+    return bool(re.fullmatch(r"\d*(?:>>?|<<?|>&|<&)", tok))
 
 
 def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
     """Lex a POSIX shell command into ``(token, is_operator)`` pairs.
 
     Preserves the distinction between unquoted shell operators (``is_operator=True``)
-    and quoted or backslash-escaped literals (``is_operator=False``), and honors
-    POSIX comment rules: ``#`` begins a comment only when unquoted, unescaped,
-    and at the start of a shell word. Embedded hashes such as
-    ``docs/issue#123.md`` or escaped ``\\#notes.md`` remain part of the word.
+    and quoted or backslash-escaped literals (``is_operator=False``), attaches
+    unquoted file-descriptor prefixes (e.g. ``2>``, ``2>&``, ``1>>``) to their
+    redirection operator, and honors POSIX comment rules: ``#`` begins a comment
+    only when unquoted, unescaped, and at the start of a shell word.
     """
     tokens: list[tuple[str, bool]] = []
     buf: list[str] = []
     in_word = False
+    word_quoted_or_escaped = False
     i = 0
     n = len(cmd)
 
     def flush() -> None:
-        nonlocal in_word
+        nonlocal in_word, word_quoted_or_escaped
         if in_word:
             tokens.append(("".join(buf), False))
             buf.clear()
             in_word = False
+            word_quoted_or_escaped = False
 
     while i < n:
         ch = cmd[i]
@@ -120,6 +134,7 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
             continue
         if ch == "'":
             in_word = True
+            word_quoted_or_escaped = True
             i += 1
             while i < n and cmd[i] != "'":
                 buf.append(cmd[i])
@@ -129,6 +144,7 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
             continue
         if ch == '"':
             in_word = True
+            word_quoted_or_escaped = True
             i += 1
             while i < n and cmd[i] != '"':
                 if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
@@ -146,18 +162,33 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
                 i += 2
                 continue
             in_word = True
+            word_quoted_or_escaped = True
             buf.append(cmd[i + 1])
             i += 2
             continue
         two = cmd[i : i + 2]
         if two in _SHELL_TWO_CHAR_OPS:
-            flush()
-            tokens.append((two, True))
+            if two[0] in (">", "<") and in_word and not word_quoted_or_escaped and "".join(buf).isdigit():
+                fd = "".join(buf)
+                buf.clear()
+                in_word = False
+                word_quoted_or_escaped = False
+                tokens.append((fd + two, True))
+            else:
+                flush()
+                tokens.append((two, True))
             i += 2
             continue
         if ch in _SHELL_ONE_CHAR_OPS:
-            flush()
-            tokens.append((ch, True))
+            if ch in (">", "<") and in_word and not word_quoted_or_escaped and "".join(buf).isdigit():
+                fd = "".join(buf)
+                buf.clear()
+                in_word = False
+                word_quoted_or_escaped = False
+                tokens.append((fd + ch, True))
+            else:
+                flush()
+                tokens.append((ch, True))
             i += 1
             continue
         in_word = True
@@ -168,35 +199,41 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
     return tokens
 
 
-def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[list[str]]:
-    """Split ``(token, is_operator)`` pairs into simple command word lists."""
-    segments: list[list[str]] = []
+def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[tuple[list[str], list[str]]]:
+    """Split ``(token, is_operator)`` pairs into ``(words, stdin_targets)`` segments."""
+    segments: list[tuple[list[str], list[str]]] = []
     current: list[str] = []
+    stdins: list[str] = []
     idx = 0
     while idx < len(tokens):
         tok, is_op = tokens[idx]
         if is_op and tok in _SHELL_SEP_TOKENS:
-            if current:
-                segments.append(current)
+            if current or stdins:
+                segments.append((current, stdins))
                 current = []
+                stdins = []
             idx += 1
             continue
-        if is_op and tok in (">", ">>", "<", "<<"):
-            # Skip redirection operator and its target word (if non-operator).
-            idx += 2 if idx + 1 < len(tokens) and not tokens[idx + 1][1] else 1
+        if is_op and _is_any_redirect_op(tok):
+            if idx + 1 < len(tokens) and not tokens[idx + 1][1]:
+                if _is_input_redirect_op(tok):
+                    stdins.append(tokens[idx + 1][0])
+                idx += 2
+            else:
+                idx += 1
             continue
         if not is_op:
             current.append(tok)
         idx += 1
-    if current:
-        segments.append(current)
+    if current or stdins:
+        segments.append((current, stdins))
     return segments
 
 
 def _unquoted_redirect_target(tokens: list[tuple[str, bool]]) -> str | None:
-    """Return the first unquoted shell output-redirection target (`>` or `>>`)."""
+    """Return the first unquoted shell output-redirection target (`>`, `>>`, `1>`, etc.)."""
     for idx, (tok, is_op) in enumerate(tokens):
-        if is_op and tok in (">", ">>") and idx + 1 < len(tokens):
+        if is_op and _is_output_redirect_op(tok) and idx + 1 < len(tokens):
             target, target_is_op = tokens[idx + 1]
             if not target_is_op and target and not target.startswith("&") and target != "/dev/null":
                 return target
@@ -220,16 +257,16 @@ def _extract_edit_path(
         return _resolve_path(redirect_target, workdir)
 
     segments = _split_shell_segments(lexed)
-    for seg in segments:
-        if not seg:
+    for seg_words, _ in segments:
+        if not seg_words:
             continue
-        prog = seg[0].rsplit("/", 1)[-1]
+        prog = seg_words[0].rsplit("/", 1)[-1]
         if prog == "tee":
-            paths = _path_candidates(seg[1:])
+            paths = _path_candidates(seg_words[1:])
             if paths:
                 return _resolve_path(paths[0], workdir)
 
-    first = segments[0] if segments else tokens
+    first = segments[0][0] if segments and segments[0][0] else tokens
     if first:
         prog = first[0].rsplit("/", 1)[-1]
         if prog == "sed" and any(t == "-i" or t.startswith("-i") for t in first[1:]):
@@ -348,19 +385,27 @@ def classify_command(
     """
     c = cmd.strip()
     shell_tokens: list[tuple[str, bool]] | None = None
-    segments: list[list[str]] = []
+    segments: list[tuple[list[str], list[str]]] = []
+    stdin_targets: list[str] = []
     if direct_argv is not None:
         toks = [t for t in direct_argv if t]
     else:
         shell_tokens = _scan_shell_tokens(c)
         segments = _split_shell_segments(shell_tokens)
-        toks = segments[0] if segments else []
+        toks, stdin_targets = segments[0] if segments else ([], [])
     if not toks:
+        if direct_argv is None and shell_tokens is not None:
+            edit_path = _extract_edit_path(c, [], workdir, shell_tokens=shell_tokens)
+            if edit_path:
+                return "edit", edit_path, False
         return "other", None, False
 
     if direct_argv is None:
         edit_path = _extract_edit_path(c, toks, workdir, shell_tokens=shell_tokens)
-        if edit_path or any(seg and seg[0].rsplit("/", 1)[-1] == "apply_patch" for seg in segments):
+        if edit_path or any(
+            seg_words and seg_words[0].rsplit("/", 1)[-1] == "apply_patch"
+            for seg_words, _ in segments
+        ):
             return "edit", edit_path, False
     else:
         prog0 = toks[0].rsplit("/", 1)[-1]
@@ -377,11 +422,12 @@ def classify_command(
 
     if prog in _READ_PROGS:
         candidates = _path_candidates(toks[1:])
-        fpath = (
-            _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
-            if candidates
-            else None
-        )
+        if candidates:
+            fpath = _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
+        elif stdin_targets:
+            fpath = _resolve_path(stdin_targets[0], workdir)
+        else:
+            fpath = None
         partial = (
             prog in ("sed", "head", "tail")
             or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
@@ -395,9 +441,13 @@ def classify_command(
     if prog in _BUILD_PROGS:
         return "build/test", None, False
     if direct_argv is None and len(segments) > 1:
-        for seg in segments[1:]:
-            cat, fpath, partial = classify_command("", workdir, direct_argv=seg)
+        for seg_words, seg_stdins in segments[1:]:
+            if not seg_words:
+                continue
+            cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
             if cat == "read":
+                if fpath is None and seg_stdins:
+                    fpath = _resolve_path(seg_stdins[0], workdir)
                 return cat, fpath, partial
         return "compound", None, False
     return "other", None, False

@@ -543,5 +543,54 @@ class TestCodexShellCommandSupport:
         assert m.rereads_any == 1
 
 
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Descriptor redirections on reads (reviewer regression + variants)
+            ("sed -n 1p src/foo.py 2>/dev/null", ("read", "/repo/src/foo.py", True)),
+            ("sed -n 1p src/foo.py 2> /dev/null", ("read", "/repo/src/foo.py", True)),
+            ("cat src/foo.py 2>&1", ("read", "/repo/src/foo.py", False)),
+            ("cat 2>&1 src/foo.py", ("read", "/repo/src/foo.py", False)),
+            ("sed -n 1p src/foo.py 2>&1 | grep foo", ("read", "/repo/src/foo.py", True)),
+            # Quoted descriptor literal is NOT a redirection
+            ("cat src/foo.py '2>/dev/null'", ("read", "/repo/src/foo.py", False)),
+            # Genuine descriptor output / append redirects
+            ("echo ok 1> docs/out.txt", ("edit", "/repo/docs/out.txt", False)),
+            ("echo ok 1>> docs/out.txt", ("edit", "/repo/docs/out.txt", False)),
+            ("echo ok 2>> docs/err.log", ("edit", "/repo/docs/err.log", False)),
+            # Stdin-redirected reads
+            ("head -n 20 < README.md", ("read", "/repo/README.md", True)),
+            ("sed -n '1,20p' < src/foo.py | grep -f patterns.txt", ("read", "/repo/src/foo.py", True)),
+            # Standalone redirects (no command name)
+            ("> docs/out.txt", ("edit", "/repo/docs/out.txt", False)),
+            (">> docs/out.txt", ("edit", "/repo/docs/out.txt", False)),
+        ],
+    )
+    def test_descriptor_stdin_and_standalone_redirections(self, command, expected):
+        assert classify_command(command, workdir="/repo") == expected
+
+    def test_sed_with_stderr_devnull_preserves_reread_in_audit_and_maturation(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        content = "line\n" * 600
+        lines = [
+            _call("d1", "cat src/foo.py"),
+            _output("d1", content),
+            _call("d2", "sed -n 1p src/foo.py 2>/dev/null"),
+            _output("d2", content[:200]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-fd.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.read_calls == 2
+        assert r.distinct_files_read == 1
+        assert r.rereads_same_path == 1
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
