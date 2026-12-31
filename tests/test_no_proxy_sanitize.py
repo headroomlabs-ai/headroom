@@ -197,3 +197,47 @@ def test_client_empty_no_proxy_mixed_case_bracketed_builds(
     assert _direct(client, "https://[::1]/")
     assert os.environ["NO_PROXY"] == ""
     assert os.environ["No_Proxy"] == "[::1]"
+
+
+def test_client_never_rewrites_env_during_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression: construction used to sanitize NO_PROXY in place and
+    # restore it afterwards, so another thread checking proxy bypass
+    # during a watchdog rebuild saw the rewritten value and could
+    # proxy an excluded destination. Routing now comes from a private
+    # snapshot; the process environment is never touched.
+    import urllib.request
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "[fd00::1]:8080")
+    seen: dict[str, object] = {}
+    original_init = httpx.AsyncHTTPTransport.__init__
+
+    def checking_init(self: httpx.AsyncHTTPTransport, *args: object, **kwargs: object) -> None:
+        seen["bypass_during"] = urllib.request.proxy_bypass("[fd00::1]:8080")
+        seen["env_during"] = os.environ["NO_PROXY"]
+        original_init(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", checking_init)
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    assert seen == {"bypass_during": True, "env_during": "[fd00::1]:8080"}
+    assert os.environ["NO_PROXY"] == "[fd00::1]:8080"
+    assert _direct(client, "https://[fd00::1]:8080/")
+    assert not _direct(client, "https://[fd00::1]:4443/")
+
+
+def test_client_snapshot_keeps_plain_no_proxy_bypasses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The private snapshot must reproduce httpx's environment routing
+    # for the non-bracketed entries too, not just the IPv6 exclusion.
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "localhost,example.com,[::1]")
+    client = tls_diagnostics.build_no_proxy_ipv6_async_client(os.environ)
+    assert _direct(client, "https://localhost/")
+    assert _direct(client, "https://www.example.com/")
+    assert _direct(client, "https://[::1]/")
+    assert not _direct(client, "https://other.example.org/")
