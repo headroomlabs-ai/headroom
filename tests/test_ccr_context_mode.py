@@ -313,6 +313,17 @@ def test_a_batch_is_not_cut_because_its_results_come_in_another_request() -> Non
     assert _run(batch) == {"refused": True}
 
 
+def test_by_default_rows_dropped_without_a_request_are_copied(monkeypatch) -> None:
+    """WebSocket traffic has no request state; its copy is all there is."""
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    rows = [f"Record {i}: owner=account-{i}, some unique text" for i in range(200)]
+    config = SmartCrusherConfig(max_items_after_crush=12)
+    result = SmartCrusher(config, with_compaction=False).crush(json.dumps(rows))
+    key = result.compressed.split("<<ccr:")[1][:12]
+    assert json.loads(get_compression_store().retrieve(key).original_content) == rows
+
+
 def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:
     monkeypatch.delenv("HEADROOM_CCR_RETRIEVAL", raising=False)
     monkeypatch.setattr(context_mode, "_in_proxy", False)
