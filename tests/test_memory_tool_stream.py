@@ -1057,6 +1057,39 @@ def _continue(
 
 class TestContinuationEdgeCases:
     @pytest.mark.asyncio
+    async def test_mixed_read_relays_ping_before_waiting_for_more_tool_input(self) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_search", "input": {"query": "region"}}
+        result = {"type": "tool_result", "tool_use_id": "read", "content": "region: west"}
+        proxy = _proxy([], [result])
+        raw = _sse([read, BASH], "tool_use")
+        flt = MemoryToolStreamFilter(MEMORY_TOOLS, hold_tool_use=True)
+        flt.feed(raw)
+        response = proxy._parse_sse_to_response(raw.decode(), "anthropic")
+        ping = _frame({"type": "ping"})
+        resumed = False
+
+        async def chunks() -> AsyncIterator[bytes]:
+            nonlocal resumed
+            replacement = _sse([{**BASH, "id": "new"}], "tool_use")
+            split = replacement.index(b"event: content_block_delta")
+            yield replacement[:split] + ping[:7]
+            yield ping[7:]
+            resumed = True
+            yield replacement[split:]
+
+        upstream = MagicMock(status_code=200)
+        upstream.aiter_bytes = chunks
+        upstream.aclose = AsyncMock()
+        proxy.http_client.send = AsyncMock(return_value=upstream)
+        stream = _continue(proxy, flt, response)
+        assert await anext(stream) == ping
+        assert not resumed
+        events = await _drain(stream)
+        assert resumed
+        assert not any(e["type"] == "ping" for e in events)
+        assert [e["content_block"]["id"] for e in events if "content_block" in e] == ["new"]
+
+    @pytest.mark.asyncio
     async def test_unrebuilt_round_still_runs_its_memory_calls(self) -> None:
         proxy = _proxy([], SAVE_RESULT)
         flt = MemoryToolStreamFilter(MEMORY_TOOLS)

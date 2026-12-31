@@ -209,55 +209,71 @@ def _sse_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-async def _accepted_memory_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes] | None:
-    """Keep the original mixed turn available until its replacement can be published.
+async def _probe_memory_stream(
+    chunks: AsyncIterator[bytes], accepted: bytearray
+) -> AsyncIterator[bytes]:
+    """Relay pings immediately. Leave accepted empty on failure before replacement.
 
-    An HTTP 200, pings and an empty text block may all precede an SSE error.
-    Tools are held until the round ends, so their input isn't a commit point.
+    A 200 and an empty text block may precede an SSE error. Tool input and
+    everything after it are held by the filter until the round ends.
     """
     from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
+    from headroom.proxy.memory_tool_stream import _parse_frame
+    from headroom.proxy.sse_byte_buffer_policy import SSE_SCAN_OVERLAP, find_sse_event_terminator
 
     holding = False
     prefix = bytearray()
     pending = bytearray()
-    scan: dict[str, Any] = {}
-
-    async def replay() -> AsyncIterator[bytes]:
-        yield bytes(prefix)
-        prefix.clear()
-        async for part in chunks:
-            yield part
-
+    scan_from = 0
     try:
         async for chunk in chunks:
-            if len(prefix) + len(chunk) > MAX_SSE_BUFFER_SIZE:
-                return None
-            prefix.extend(chunk)
+            if len(prefix) + len(pending) + len(chunk) > MAX_SSE_BUFFER_SIZE:
+                return
             pending.extend(chunk)
-            for name, data in parse_sse_events_from_byte_buffer(pending, scan):
-                failed, terminal = _sse_event_outcome(name, data, "anthropic")
-                if failed:
-                    return None
-                if terminal:
-                    return replay()
-                if not data:
+            while (match := find_sse_event_terminator(pending, scan_from)) is not None:
+                end = sum(match)
+                frame = bytes(pending[:end])
+                del pending[:end]
+                scan_from = 0
+                kind, payload = _parse_frame(frame)
+                event = payload or {}
+                if (
+                    kind == "error"
+                    or event.get("type") == "error"
+                    or event.get("error") is not None
+                ):
+                    return
+                if kind == "ping":
+                    yield frame
                     continue
-                event = _sse_dict(json.loads(data))
-                kind = name or event.get("type")
+                prefix.extend(frame)
                 if kind == "content_block_start":
                     block = _sse_dict(event.get("content_block"))
-                    if block.get("type") == "tool_use":
-                        # All subsequent blocks are held by the filter too.
-                        holding = True
-                    elif not holding and (block.get("text") or block.get("thinking")):
-                        return replay()
-                elif kind == "content_block_delta" and not holding:
-                    delta = _sse_dict(event.get("delta"))
-                    if delta.get("text") or delta.get("thinking"):
-                        return replay()
-    except (httpx.TransportError, ssl.SSLError, ValueError):
-        return None
-    return None
+                    holding |= block.get("type") == "tool_use"
+                elif kind == "content_block_delta":
+                    block = _sse_dict(event.get("delta"))
+                elif kind == "message_stop":
+                    block = {}
+                else:
+                    continue
+                if kind == "message_stop" or (
+                    not holding and (block.get("text") or block.get("thinking"))
+                ):
+                    accepted.extend(prefix)
+                    accepted.extend(pending)
+                    return
+            scan_from = max(0, len(pending) - SSE_SCAN_OVERLAP)
+    except (httpx.RequestError, ssl.SSLError, ValueError):
+        return
+
+
+async def _prepend_memory_prefix(
+    prefix: bytearray, chunks: AsyncIterator[bytes]
+) -> AsyncIterator[bytes]:
+    yield bytes(prefix)
+    prefix.clear()
+    async for chunk in chunks:
+        yield chunk
 
 
 class StreamingMixin:
@@ -853,8 +869,10 @@ class StreamingMixin:
                     return
                 chunks = upstream.aiter_bytes()
                 if can_fall_back:
-                    accepted = await _accepted_memory_stream(chunks)
-                    if accepted is None:
+                    accepted = bytearray()
+                    async for ping in _probe_memory_stream(chunks, accepted):
+                        yield ping
+                    if not accepted:
                         logger.warning(
                             f"[{request_id}] Memory: Stream failed before replacement; returning client calls"
                         )
@@ -862,7 +880,7 @@ class StreamingMixin:
                         for frame in _receipt_and_close():
                             yield frame
                         return
-                    chunks = accepted
+                    chunks = _prepend_memory_prefix(accepted, chunks)
                 rounds += 1
                 stream_state["continuation_rounds"] = rounds
                 record_visible(response, content, dropped_client_calls=drop_client_calls)
