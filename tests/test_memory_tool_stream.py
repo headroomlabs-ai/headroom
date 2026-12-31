@@ -839,6 +839,37 @@ class TestStreamingMemoryContinuation:
         assert state["continuation_rounds"] == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["memory_search", "memory_list"])
+    @pytest.mark.parametrize("client_first", [False, True])
+    async def test_mixed_memory_read_reaches_model_before_client_tool(
+        self, name: str, client_first: bool
+    ) -> None:
+        read = {
+            "type": "tool_use",
+            "id": "read",
+            "name": name,
+            "input": {"query": "region"} if name == "memory_search" else {},
+        }
+        blocks = [BASH, read] if client_first else [read, BASH]
+        results = [{"type": "tool_result", "tool_use_id": "read", "content": "region: west"}]
+        reissued = {**BASH, "id": "after_read"}
+        proxy = _proxy([_sse(blocks, "tool_use"), _sse([reissued], "tool_use")], results)
+
+        events = await _client_view(proxy, server_memory_tool_names=frozenset({name}))
+
+        assert proxy.http_client.send.await_count == 2
+        messages = json.loads(proxy.http_client.build_request.call_args.kwargs["content"])[
+            "messages"
+        ]
+        assert messages[-2:] == [
+            {"role": "assistant", "content": [read]},
+            {"role": "user", "content": results},
+        ]
+        assert [e["content_block"]["id"] for e in events if "content_block" in e] == ["after_read"]
+        assert "region: west" not in json.dumps(events)
+        proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_client_tool_in_same_round_returns_turn_to_client(self) -> None:
         proxy = _proxy([_sse([SAVE, BASH], "tool_use")], SAVE_RESULT)
         events = await _client_view(proxy, server_memory_tool_names=MEMORY_TOOLS)

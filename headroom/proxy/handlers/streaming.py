@@ -155,6 +155,8 @@ def _sse_event_outcome(event_name: str | None, data_str: str, dialect: str) -> t
     return failed, terminal
 
 
+_MEMORY_READ_TOOLS = frozenset({"memory_search", "memory_list"})
+
 _ROUND_USAGE_KEYS = (
     "input_tokens",
     "output_tokens",
@@ -562,16 +564,13 @@ class StreamingMixin:
         the proxy-owned tool calls and the message tail. When the round
         stopped on proxy tool calls alone, run them, send the results upstream
         as the next turn, and stream that round's blocks into the same client
-        message. Otherwise end the client message. A round that also called a
-        client tool still has its memory calls executed, but the turn goes back
-        to the client, which cannot carry the memory results.
+        message. Otherwise end the client message.
 
-        With ``serve_retrieval``, ``headroom_retrieve`` is a proxy tool too: the
-        client never declared it, so a call that reached it would fail (#3587).
-        The filter then holds client tool calls until the round ends, and a
-        round that retrieved alongside a client tool is continued without the
-        unrun client calls, for the model to re-issue with the content in
-        hand. That is what the buffered path does with the same round.
+        When memory reads or ``headroom_retrieve`` are available, hold
+        client calls until the round ends. A read can change which tools
+        the model needs, so continue without unrun client calls and let
+        the model re-issue them with the results in hand. A write alone
+        still returns the client calls without a continuation.
         ``history`` is the client's original messages, which retrieval
         falls back to when the store misses.
         """
@@ -721,10 +720,11 @@ class StreamingMixin:
             replayable = response is not None and len(tool_results) == sum(
                 1 for block in content if is_proxy_call(block)
             )
-            # Unrun client calls can be dropped only while the client has not
-            # seen them, and only for a retrieval: memory results alone do not
-            # give the model a reason to decide again.
-            drop_client_calls = bool(retrieval_calls) and memory_filter.holds_client_tool_use
+            # Only drop unrun calls the client has not seen (#5454).
+            has_read = bool(retrieval_calls) or any(
+                call.get("name") in _MEMORY_READ_TOOLS for call in memory_calls
+            )
+            drop_client_calls = has_read and memory_filter.holds_client_tool_use
             can_continue = (
                 memory_filter.stop_reason == "tool_use"
                 and not memory_filter.visible_tool_use
@@ -762,7 +762,7 @@ class StreamingMixin:
                 yield frame
             if drop_client_calls:
                 logger.info(
-                    f"[{request_id}] CCR: Round called headroom_retrieve alongside a "
+                    f"[{request_id}] Round called a proxy read alongside a "
                     "client tool; serving the retrieval and dropping the unrun client "
                     "call(s) for the model to re-issue"
                 )
@@ -799,7 +799,8 @@ class StreamingMixin:
                     proxy_tool_names,
                     index_offset=memory_filter.next_index,
                     forward_message_start=False,
-                    hold_tool_use=serve_retrieval,
+                    hold_tool_use=serve_retrieval
+                    or not _MEMORY_READ_TOOLS.isdisjoint(proxy_tool_names),
                 )
                 # Same cap as the first round's buffer; past it the round is
                 # still streamed, just not rebuilt for a further continuation.
@@ -2057,7 +2058,11 @@ class StreamingMixin:
                 frozenset({CCR_TOOL_NAME}) if serve_ccr_retrieval else frozenset()
             )
             memory_filter = (
-                MemoryToolStreamFilter(proxy_tool_names, hold_tool_use=serve_ccr_retrieval)
+                MemoryToolStreamFilter(
+                    proxy_tool_names,
+                    hold_tool_use=serve_ccr_retrieval
+                    or not _MEMORY_READ_TOOLS.isdisjoint(proxy_tool_names),
+                )
                 if proxy_tool_names
                 else None
             )
