@@ -71,6 +71,25 @@ def _empty_assistant(*, ts: str) -> dict:
     }
 
 
+def _reply_lines(
+    message_id: str, blocks: list[dict], *, ts: list[str], out_tokens: int, in_tokens: int = 5000
+) -> list[dict]:
+    """One reply as Claude Code stores it: a line per content block, same id and usage."""
+    return [
+        {
+            "type": "assistant",
+            "timestamp": stamp,
+            "message": {
+                "id": message_id,
+                "model": "claude-opus-4-8",
+                "content": [block],
+                "usage": {"input_tokens": in_tokens, "output_tokens": out_tokens},
+            },
+        }
+        for block, stamp in zip(blocks, ts, strict=True)
+    ]
+
+
 LONG = " ".join(["word"] * 400)  # well above the long-output floor
 
 
@@ -169,6 +188,153 @@ class TestSignalExtraction:
         mean, _, n = baseline.lookup("opus|new_user_ask|s|notools")
         assert n == 1
         assert mean == 420.0
+
+    def test_reply_split_over_lines_is_one_response(self, tmp_path):
+        # thinking + text + two tool calls share one message id and one usage.
+        # The second tool call lands after the first tool's result, as it does
+        # when Claude Code runs calls while the reply is still streaming.
+        thinking, text, call_1, call_2 = _reply_lines(
+            "msg_1",
+            [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "I will read both files"},
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                {"type": "tool_use", "id": "t2", "name": "Read", "input": {}},
+            ],
+            ts=[f"2026-01-01T00:00:0{i}Z" for i in (1, 2, 3, 5)],
+            out_tokens=900,
+        )
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("task", ts="2026-01-01T00:00:00Z"),
+                thinking,
+                text,
+                call_1,
+                _tool_result(ts="2026-01-01T00:00:04Z"),
+                call_2,
+                _tool_result(ts="2026-01-01T00:00:06Z"),
+                _assistant("done", ts="2026-01-01T00:00:07Z", out_tokens=100),
+            ],
+        )
+        responses, _, _ = _parse_session(p)
+        assert [(r.words, r.output_tokens) for r in responses] == [(5, 900), (1, 100)]
+
+        sig, baseline = extract_signals([p])
+        assert sig.asst_responses == 2
+        assert {k: (a.n, a.mean) for k, a in baseline.strata.items()} == {
+            "opus|new_user_ask|s|tools": (1, 900.0),
+            "opus|mechanical_continuation|s|tools": (1, 100.0),
+        }
+
+    def test_split_reply_keeps_fast_skip_pairing(self, tmp_path):
+        # The answer's text is followed by a tool call in the same reply, and the
+        # gap is measured from the reply's last line. The second, slow reply
+        # shows that the two passes over the file stay in step.
+        blocks = [
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": LONG},
+            {"type": "tool_use", "id": "t1", "name": "ExitPlanMode", "input": {}},
+        ]
+        first = _reply_lines(
+            "msg_1", blocks, ts=[f"2026-01-01T00:00:0{i}Z" for i in (1, 2, 3)], out_tokens=600
+        )
+        second = _reply_lines(
+            "msg_2", blocks, ts=[f"2026-01-01T00:01:0{i}Z" for i in (1, 2, 3)], out_tokens=600
+        )
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("plan it", ts="2026-01-01T00:00:00Z"),
+                *first,
+                _user("go on", ts="2026-01-01T00:00:05Z"),
+                *second,
+                _user("a considered reply", ts="2026-01-01T00:05:00Z"),
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.asst_responses, sig.long_outputs) == (2, 2)
+        assert (sig.skip_eligible, sig.fast_skips) == (2, 1)
+
+    def test_reply_continuing_after_a_human_message_keeps_its_time(self, tmp_path):
+        # The user reacts slowly to the text while the same reply goes on to
+        # call a tool. The later line must not move the reply past the reaction.
+        text, call = _reply_lines(
+            "msg_1",
+            [
+                {"type": "text", "text": LONG},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+            ],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:05:10Z"],
+            out_tokens=600,
+        )
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("explain", ts="2026-01-01T00:00:00Z"),
+                text,
+                _user("a considered reply", ts="2026-01-01T00:05:00Z"),
+                call,
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.asst_responses, sig.skip_eligible, sig.fast_skips) == (1, 1, 0)
+
+    def test_text_after_the_reaction_is_not_a_fast_skip(self, tmp_path):
+        short, rest = _reply_lines(
+            "msg_1",
+            [{"type": "text", "text": "OK"}, {"type": "text", "text": LONG}],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"],
+            out_tokens=600,
+        )
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                _user("explain", ts="2026-01-01T00:00:00Z"),
+                short,
+                _user("wait", ts="2026-01-01T00:00:02Z"),
+                rest,
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.asst_responses, sig.fast_skips) == (1, 0)
+
+    def test_last_line_without_usage_still_ends_the_reply(self, tmp_path):
+        text, call = _reply_lines(
+            "msg_1",
+            [
+                {"type": "text", "text": LONG},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+            ],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:00:30Z"],
+            out_tokens=600,
+        )
+        call["message"]["usage"] = {}
+        p = _write_session(tmp_path, "s", [text, call, _user("next", ts="2026-01-01T00:00:50Z")])
+        sig, _ = extract_signals([p])
+        assert sig.fast_skips == 1
+
+    def test_turn_kind_comes_from_the_first_line_even_without_usage(self, tmp_path):
+        call, text = _reply_lines(
+            "msg_1",
+            [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                {"type": "text", "text": "done"},
+            ],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"],
+            out_tokens=300,
+        )
+        call["message"]["usage"] = {}
+        result = _tool_result(ts="2026-01-01T00:00:02Z")
+        p = _write_session(
+            tmp_path, "s", [_user("explain", ts="2026-01-01T00:00:00Z"), call, result, text]
+        )
+        responses, _, _ = _parse_session(p)
+        assert [r.turn_kind for r in responses] == ["new_user_ask"]
 
     def test_tool_result_makes_session_have_tools(self, tmp_path):
         p = _write_session(
