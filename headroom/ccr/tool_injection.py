@@ -13,6 +13,7 @@ The LLM can then call the tool or follow instructions to retrieve more data.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from . import context_mode
 from .history_index import HistoryIndex
+from .slicing import SLICE_DESCRIPTION, SLICE_PROPERTIES, slicing_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,22 @@ class _HashOwnershipStore(Protocol):
 
 
 def create_ccr_tool_definition(
+    provider: str = "anthropic",
+) -> dict[str, Any]:
+    """:func:`_base_tool_definition` plus whatever is switched on.
+
+    Fixed for the life of the process, so the tools array stays byte-stable.
+    """
+    definition = _base_tool_definition(provider)
+    holder = definition.get("function", definition)
+    if slicing_enabled():
+        schema = holder.get("input_schema") or holder["parameters"]
+        schema["properties"].update(copy.deepcopy(SLICE_PROPERTIES))
+        holder["description"] += SLICE_DESCRIPTION
+    return definition
+
+
+def _base_tool_definition(
     provider: str = "anthropic",
 ) -> dict[str, Any]:
     """Create the CCR retrieval tool definition.
@@ -713,19 +731,7 @@ class CCRToolInjector:
         return updated_messages, updated_tools if updated_tools else None, was_injected
 
 
-def parse_tool_call(
-    tool_call: dict[str, Any],
-    provider: str = "anthropic",
-) -> str | None:
-    """Parse a CCR tool call to extract the content hash.
-
-    Args:
-        tool_call: The tool call object from the LLM response.
-        provider: The provider type for format detection.
-
-    Returns:
-        The hash key, or None if this is not a (valid) CCR tool call.
-    """
+def _name_and_arguments(tool_call: dict[str, Any], provider: str) -> tuple[Any, Any]:
     # Get tool name and input data based on provider format
     if provider == "anthropic":
         name = tool_call.get("name")
@@ -764,6 +770,29 @@ def parse_tool_call(
         # Generic fallback
         name = tool_call.get("name")
         input_data = tool_call.get("input", tool_call.get("args", {}))
+    return name, input_data
+
+
+def parse_tool_arguments(tool_call: dict[str, Any], provider: str) -> dict[str, Any]:
+    """The decoded arguments of a tool call, or ``{}`` when they are no object."""
+    arguments = _name_and_arguments(tool_call, provider)[1]
+    return arguments if isinstance(arguments, dict) else {}
+
+
+def parse_tool_call(
+    tool_call: dict[str, Any],
+    provider: str = "anthropic",
+) -> str | None:
+    """Parse a CCR tool call to extract the content hash.
+
+    Args:
+        tool_call: The tool call object from the LLM response.
+        provider: The provider type for format detection.
+
+    Returns:
+        The hash key, or None if this is not a (valid) CCR tool call.
+    """
+    name, input_data = _name_and_arguments(tool_call, provider)
 
     if name != CCR_TOOL_NAME:
         return None

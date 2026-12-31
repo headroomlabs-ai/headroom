@@ -22,9 +22,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.anthropic_wire import AnthropicSSEEnvelope
+from headroom.proxy.turn_telemetry import note_server_retrieval
 
 from ..cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from .history_index import HistoryIndex
+from .slicing import slice_original, slicing_enabled
 from .tool_calls import (
     CCRToolCall,
     drop_tool_calls,
@@ -35,7 +37,7 @@ from .tool_calls import (
     responses_not_run_outputs,
     tool_call_id_for_provider,
 )
-from .tool_injection import CCR_TOOL_NAME, parse_tool_call
+from .tool_injection import CCR_TOOL_NAME, parse_tool_arguments, parse_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,16 @@ def _openai_message_extras(message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _note_served(calls: list[CCRToolCall], results: list[Any], client_calls: int) -> None:
+    """Tell turn telemetry which retrievals found their content.
+
+    A hash that has expired or was never stored was asked for, not served.
+    """
+    for call, result in zip(calls, results, strict=True):
+        if result.success:
+            note_server_retrieval(call.hash_key, client_calls)
+
+
 @dataclass
 class CCRToolResult:
     """Result of handling a CCR tool call."""
@@ -101,6 +113,16 @@ class ResponseHandlerConfig:
     continuation_timeout_ms: int = 120000
 
 
+def retrieval_payload(
+    hash_key: str, original: str, arguments: dict[str, Any], **extra: Any
+) -> dict[str, Any]:
+    """The body of a successful retrieval: the whole original, or the part asked for."""
+    if slicing_enabled():
+        original, notes = slice_original(original, arguments)
+        extra.update(notes)
+    return {"hash": hash_key, "original_content": original, **extra}
+
+
 def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRToolResult | None:
     """The original from the request's own history, or None.
 
@@ -126,7 +148,7 @@ def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRT
         content=json.dumps(
             # No original_item_count: history holds the text, not the
             # producer's item count (zero for prose, the array length for JSON).
-            {"hash": ccr_call.hash_key, "original_content": original},
+            retrieval_payload(ccr_call.hash_key, original, ccr_call.arguments),
             indent=2,
         ),
         success=True,
@@ -185,7 +207,11 @@ class CCRResponseHandler:
         self._retrieval_count_lock = __import__("threading").Lock()
 
     def serve_withheld_retrievals(
-        self, tool_calls: list[dict[str, Any]], *, history: Any = None
+        self,
+        tool_calls: list[dict[str, Any]],
+        *,
+        history: Any = None,
+        client_calls: int = 0,
     ) -> list[dict[str, Any]]:
         """Run Anthropic ``headroom_retrieve`` calls withheld from a stream.
 
@@ -194,12 +220,21 @@ class CCRResponseHandler:
         A call without a parsable hash gets no result, so the caller can tell
         the round cannot be replayed. ``history`` is the client's original,
         uncompressed request, searched when the store misses (see HistoryIndex).
+        ``client_calls`` is how many client tool calls the model made in the
+        same turn, for telemetry.
         """
-        message = self.serve_retrieval_calls(tool_calls, "anthropic", history=history)
+        message = self.serve_retrieval_calls(
+            tool_calls, "anthropic", history=history, client_calls=client_calls
+        )
         return list(message.get("content", [])) if message else []
 
     def serve_retrieval_calls(
-        self, tool_calls: list[dict[str, Any]], provider: str, *, history: Any = None
+        self,
+        tool_calls: list[dict[str, Any]],
+        provider: str,
+        *,
+        history: Any = None,
+        client_calls: int = 0,
     ) -> dict[str, Any] | None:
         """Run provider-native ``headroom_retrieve`` calls withheld from a stream.
 
@@ -208,8 +243,9 @@ class CCRResponseHandler:
         parsable hash: a round with an unanswered call cannot be replayed.
         ``history`` is the client's original request, handed through so the
         streamed paths get the same store-miss fallback to the request's own
-        history as the non-streaming ones. Blocking: run it off the
-        event loop.
+        history as the non-streaming ones. ``client_calls`` is how many
+        client tool calls the model made in the same turn, for telemetry.
+        Blocking: run it off the event loop.
         """
         ccr_calls = []
         for call in tool_calls:
@@ -226,14 +262,15 @@ class CCRResponseHandler:
                     tool_call_id=tool_call_id_for_provider(call, provider),
                     hash_key=hash_key,
                     tool_name=tool_name,
+                    arguments=parse_tool_arguments(call, provider),
                 )
             )
         if not ccr_calls:
             return None
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
-        index = HistoryIndex(history)
-        results = [self._execute_retrieval(call, index) for call in ccr_calls]
+        results = self._execute_all(ccr_calls, HistoryIndex(history))
+        _note_served(ccr_calls, results, client_calls)
         return self._create_tool_result_message(results, provider)
 
     def has_ccr_tool_calls(
@@ -359,11 +396,12 @@ class CCRResponseHandler:
             entry = store.retrieve(ccr_call.hash_key)
             if entry:
                 content = json.dumps(
-                    {
-                        "hash": ccr_call.hash_key,
-                        "original_content": entry.original_content,
-                        "original_item_count": entry.original_item_count,
-                    },
+                    retrieval_payload(
+                        ccr_call.hash_key,
+                        entry.original_content,
+                        ccr_call.arguments,
+                        original_item_count=entry.original_item_count,
+                    ),
                     indent=2,
                 )
                 return CCRToolResult(
@@ -696,6 +734,7 @@ class CCRResponseHandler:
             # Off the event loop: a store miss hashes the request's history,
             # which must not stall other requests.
             results = await asyncio.to_thread(self._execute_all, ccr_calls, history_index)
+            _note_served(ccr_calls, results, len(other_calls))
 
             # Log retrieval stats
             total_items = sum(r.items_retrieved for r in results)

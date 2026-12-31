@@ -12,12 +12,12 @@
 		"types:check": "next typegen && tsc --noEmit"
 	},
 	"dependencies": {
-		"@radix-ui/react-slot": "1.5.5",
+		"@radix-ui/react-slot": "1.5.6",
 		"class-variance-authority": "0.7.1",
 		"clsx": "2.1.1",
 		"dotted-map": "^3.1.0",
 		"fumadocs-core": "16.20.4",
-		"fumadocs-mdx": "16.1.2",
+		"fumadocs-mdx": "16.1.7",
 		"fumadocs-twoslash": "^4.0.8",
 		"fumadocs-typescript": "^5.6.5",
 		"fumadocs-ui": "16.20.4",

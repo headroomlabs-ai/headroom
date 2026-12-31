@@ -35,6 +35,7 @@ from headroom.proxy.provider_usage import (
 )
 from headroom.proxy.sse_byte_buffer_policy import append_bounded_sse_bytes
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 
 if TYPE_CHECKING:
     from fastapi.responses import Response, StreamingResponse
@@ -54,6 +55,7 @@ from headroom.proxy.memory_scope import (
     strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.memory_tool_stream import (
+    THINKING_BLOCK_TYPES,
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
     format_receipt,
@@ -553,6 +555,7 @@ class StreamingMixin:
         stream_state: dict[str, Any],
         request_id: str,
         serve_retrieval: bool = False,
+        hold_client_calls: bool = True,
         history: Any = None,
     ) -> AsyncIterator[bytes]:
         """Execute withheld proxy tool calls and stream continuation rounds.
@@ -571,6 +574,8 @@ class StreamingMixin:
         round that retrieved alongside a client tool is continued without the
         unrun client calls, for the model to re-issue with the content in
         hand. That is what the buffered path does with the same round.
+        ``hold_client_calls`` False streams client tool calls live, for a turn
+        that carries nothing to retrieve: a retrieval beside one is then dropped.
         ``history`` is the client's original messages, which retrieval
         falls back to when the store misses.
         """
@@ -603,6 +608,9 @@ class StreamingMixin:
                 and not is_proxy_call(block)
             )
 
+        def is_thinking(block: Any) -> bool:
+            return isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES
+
         rounds = 0
         # What the client received across rounds; the prefix tracker must see
         # this, not round one, because it is what the client sends back.
@@ -619,7 +627,9 @@ class StreamingMixin:
             visible_content.extend(
                 block
                 for block in round_content
-                if not is_proxy_call(block) and not (dropped_client_calls and is_client_call(block))
+                if not is_proxy_call(block)
+                and not (dropped_client_calls and is_client_call(block))
+                and not (rounds and is_thinking(block))
             )
             stream_state["memory_client_message"] = {
                 **round_response,
@@ -703,7 +713,10 @@ class StreamingMixin:
             if retrieval_calls and ccr_handler is not None:
                 # Off the event loop: a store miss hashes the request's history.
                 retrieval_results = await asyncio.to_thread(
-                    ccr_handler.serve_withheld_retrievals, retrieval_calls, history=history
+                    ccr_handler.serve_withheld_retrievals,
+                    retrieval_calls,
+                    history=history,
+                    client_calls=sum(1 for block in content if is_client_call(block)),
                 )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(
@@ -795,7 +808,8 @@ class StreamingMixin:
                     proxy_tool_names,
                     index_offset=memory_filter.next_index,
                     forward_message_start=False,
-                    hold_tool_use=serve_retrieval,
+                    hold_tool_use=serve_retrieval and hold_client_calls,
+                    hide_thinking=True,
                 )
                 # Same cap as the first round's buffer; past it the round is
                 # still streamed, just not rebuilt for a further continuation.
@@ -875,6 +889,7 @@ class StreamingMixin:
                     calls,
                     retrieval_filter.provider,
                     history=history,
+                    client_calls=retrieval_filter.client_call_count,
                 )
             next_body = (
                 retrieval_filter.continuation_body(body, results)
@@ -1277,9 +1292,11 @@ class StreamingMixin:
             # `hasattr` guard: stub trackers in tests may implement only the
             # freeze API, not the full PrefixCacheTracker surface.
             if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                miss = prefix_tracker.classify_cache_miss(
-                    cache_read_tokens=cache_read_tokens,
-                    current_forwarded_messages=forwarded_messages,
+                miss = note_cache_attribution(
+                    prefix_tracker.classify_cache_miss(
+                        cache_read_tokens=cache_read_tokens,
+                        current_forwarded_messages=forwarded_messages,
+                    )
                 )
                 if miss.is_miss:
                     logger.info(
@@ -1408,6 +1425,7 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        hold_client_calls: bool = True,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
@@ -1460,6 +1478,7 @@ class StreamingMixin:
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
+                hold_client_calls=hold_client_calls,
                 output_arm_key=output_arm_key,
                 declared_context_limit=declared_context_limit,
             )
@@ -1499,6 +1518,7 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        hold_client_calls: bool = True,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
@@ -1605,6 +1625,7 @@ class StreamingMixin:
             codex_wire_debug_enabled,
             log_outbound_request,
         )
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         outbound = select_outbound_body(
             body=body,
@@ -1613,6 +1634,7 @@ class StreamingMixin:
             mutation_reasons=list(mutation_reasons or []),
         )
         outbound_bytes, outbound_source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
         log_outbound_request(
             forwarder="streaming",
@@ -2048,7 +2070,9 @@ class StreamingMixin:
                 frozenset({CCR_TOOL_NAME}) if serve_ccr_retrieval else frozenset()
             )
             memory_filter = (
-                MemoryToolStreamFilter(proxy_tool_names, hold_tool_use=serve_ccr_retrieval)
+                MemoryToolStreamFilter(
+                    proxy_tool_names, hold_tool_use=serve_ccr_retrieval and hold_client_calls
+                )
                 if proxy_tool_names
                 else None
             )
@@ -2229,6 +2253,7 @@ class StreamingMixin:
                             stream_state=stream_state,
                             request_id=request_id,
                             serve_retrieval=serve_ccr_retrieval,
+                            hold_client_calls=hold_client_calls,
                             history=original_messages,
                         ):
                             guarded_frame = _client_frame(frame)
@@ -2254,6 +2279,7 @@ class StreamingMixin:
                         stream_state=stream_state,
                         request_id=request_id,
                         serve_retrieval=serve_ccr_retrieval,
+                        hold_client_calls=hold_client_calls,
                         history=original_messages,
                     ):
                         guarded_frame = _client_frame(frame)
@@ -2727,9 +2753,11 @@ class StreamingMixin:
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
                     cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
                     if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                        miss = prefix_tracker.classify_cache_miss(
-                            cache_read_tokens=cache_read_tokens,
-                            current_forwarded_messages=tracker_messages,
+                        miss = note_cache_attribution(
+                            prefix_tracker.classify_cache_miss(
+                                cache_read_tokens=cache_read_tokens,
+                                current_forwarded_messages=tracker_messages,
+                            )
                         )
                         if miss.is_miss:
                             logger.info(

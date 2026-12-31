@@ -726,12 +726,12 @@ fn read(
     match dialect {
         Dialect::AnthropicMessages => {
             walk.system_prompt(&body.system);
-            walk.anthropic(&body.messages);
+            walk.anthropic(&Items::read(body.messages)?);
         }
-        Dialect::OpenAiChat => walk.openai_chat(&body.messages),
+        Dialect::OpenAiChat => walk.openai_chat(&Items::read(body.messages)?),
         Dialect::OpenAiResponses => {
             walk.system_prompt(&body.instructions);
-            walk.openai_responses(&body.input);
+            walk.openai_responses(&Items::read(body.input)?);
         }
     }
     // Set on the request itself, the provider places the breakpoint on the
@@ -785,9 +785,9 @@ struct Body<'a> {
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     model: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
-    messages: Content<'a>,
+    messages: Option<&'a RawValue>,
     #[serde(borrow, default)]
-    input: Content<'a>,
+    input: Option<&'a RawValue>,
     #[serde(borrow, default, deserialize_with = "lenient_node")]
     cache_control: Option<Box<Node<'a>>>,
 }
@@ -806,10 +806,6 @@ struct Node<'a> {
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     refusal: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
-    stdout: Option<Cow<'a, str>>,
-    #[serde(borrow, default, deserialize_with = "lenient_str")]
-    stderr: Option<Cow<'a, str>>,
-    #[serde(borrow, default, deserialize_with = "lenient_str")]
     thinking: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     signature: Option<Cow<'a, str>>,
@@ -826,9 +822,6 @@ struct Node<'a> {
     ttl: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     content: Content<'a>,
-    /// Responses tool output.
-    #[serde(borrow, default, deserialize_with = "tool_output")]
-    output: Content<'a>,
     /// Responses reasoning summary.
     #[serde(borrow, default)]
     summary: Content<'a>,
@@ -855,6 +848,9 @@ struct Node<'a> {
     tool_calls: Content<'a>,
     #[serde(borrow, default, deserialize_with = "lenient_node")]
     function: Option<Box<Node<'a>>>,
+    /// Chat Completions call of a tool that takes free text.
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    custom: Option<Box<Node<'a>>>,
     /// Chat Completions before `tool_calls`: one call, on the message.
     #[serde(borrow, default, deserialize_with = "lenient_node")]
     function_call: Option<Box<Node<'a>>>,
@@ -874,9 +870,11 @@ impl Node<'_> {
 }
 
 /// Content parts that carry an image, a file, audio or video, in any dialect.
-const MEDIA_PARTS: [&str; 12] = [
+const MEDIA_PARTS: [&str; 15] = [
     "image",
     "document",
+    "audio",
+    "video",
     "image_url",
     "input_audio",
     "audio_url",
@@ -885,6 +883,7 @@ const MEDIA_PARTS: [&str; 12] = [
     "input_image",
     "input_file",
     "input_video",
+    "input_video_reference",
     "output_image",
     "computer_screenshot",
 ];
@@ -909,28 +908,11 @@ impl<'a> Content<'a> {
 
 impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ContentVisitor {
-            object_as_node: false,
-            borrow: PhantomData,
-        })
+        deserializer.deserialize_any(ContentVisitor(PhantomData))
     }
 }
 
-/// A Responses tool output, which is a single object for a computer screenshot.
-fn tool_output<'de: 'a, 'a, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Content<'a>, D::Error> {
-    deserializer.deserialize_any(ContentVisitor {
-        object_as_node: true,
-        borrow: PhantomData,
-    })
-}
-
-struct ContentVisitor<'a> {
-    /// Read an object as a list of that one node, instead of as nothing.
-    object_as_node: bool,
-    borrow: PhantomData<&'a ()>,
-}
+struct ContentVisitor<'a>(PhantomData<&'a ()>);
 
 impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
     type Value = Content<'a>;
@@ -963,11 +945,6 @@ impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        if self.object_as_node {
-            spend_node::<A::Error>()?;
-            let node = Node::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-            return Ok(Content::Nodes(vec![node]));
-        }
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
         Ok(Content::Empty)
     }
@@ -1082,6 +1059,288 @@ fn lenient_node<'de: 'a, 'a, D: Deserializer<'de>>(
     })
 }
 
+/// The messages or items of a request, each beside the JSON it was read from.
+struct Items<'a> {
+    list: Content<'a>,
+    /// One per node of `list`.
+    raw: Vec<&'a RawValue>,
+}
+
+impl<'a> Items<'a> {
+    fn read(list: Option<&'a RawValue>) -> Result<Self, serde_json::Error> {
+        let Some(list) = list.map(RawValue::get) else {
+            return Ok(Self {
+                list: Content::Empty,
+                raw: Vec::new(),
+            });
+        };
+        Ok(Self {
+            list: serde_json::from_str(list)?,
+            raw: raw_nodes(list),
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Node<'a>, &'a str)> {
+        self.list
+            .nodes()
+            .iter()
+            .zip(self.raw.iter().map(|raw| raw.get()))
+    }
+}
+
+/// The elements of a JSON list that [`Content`] reads as nodes, as they are
+/// spelled. Call it on a list that was read within [`MAX_NODES`].
+fn raw_nodes(list: &str) -> Vec<&RawValue> {
+    let mut elements: Vec<&RawValue> = serde_json::from_str(list).unwrap_or_default();
+    elements.retain(|element| element.get().starts_with(['{', '"']));
+    elements
+}
+
+/// The JSON of each content block of an Anthropic message.
+fn raw_blocks(message: &str) -> Vec<&RawValue> {
+    #[derive(Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow, default)]
+        content: Option<&'a RawValue>,
+    }
+    serde_json::from_str::<Message<'_>>(message)
+        .ok()
+        .and_then(|message| message.content)
+        .map_or_else(Vec::new, |content| raw_nodes(content.get()))
+}
+
+// --------------------------------------------------------------- item texts --
+//
+// Tool results come in many shapes, and providers keep adding to them. So the
+// text of one is not read from fields known to hold text: every string in it
+// counts, except under the keys below, which hold no prose.
+
+/// Names and states of an item, on the item itself. Deeper down the same keys
+/// are part of what a tool returned.
+const ITEM_KEYS: [&str; 12] = [
+    "id",
+    "call_id",
+    "tool_use_id",
+    "tool_call_id",
+    "approval_request_id",
+    "container_id",
+    "role",
+    "name",
+    "status",
+    "execution",
+    "caller",
+    "fingerprint",
+];
+/// The arguments of a call, which are sized as they are spelled.
+const ARGUMENT_KEYS: [&str; 4] = ["arguments", "input", "action", "operation"];
+/// What a call the provider ran came back with, on the call item itself.
+const RESULT_KEYS: [&str; 5] = ["results", "outputs", "output", "result", "error"];
+/// Tags, cache breakpoints, and what a provider adds about a text beside it.
+const NO_TEXT_KEYS: [&str; 10] = [
+    "type",
+    "cache_control",
+    "prompt_cache_breakpoint",
+    "citations",
+    "annotations",
+    "logprobs",
+    "media_type",
+    "mimeType",
+    "signature",
+    "file_id",
+];
+/// An image, a file or a recording, by address or by content.
+const PAYLOAD_KEYS: [&str; 7] = [
+    "image_url",
+    "audio_url",
+    "video_url",
+    "thumbnail_url",
+    "input_audio",
+    "file_data",
+    "blob",
+];
+/// Lists and objects nested deeper than this are taken as one text each, as
+/// they are spelled: each level reads what is inside it again.
+const MAX_TEXT_DEPTH: usize = 16;
+
+/// Visits the texts of an item in order, each with the key it is under.
+struct Texts<'f> {
+    each: &'f mut dyn FnMut(&str, &str),
+    /// Media parts met on the way.
+    media: u32,
+}
+
+impl Texts<'_> {
+    /// Visit the texts under the keys of `item` that `wanted` accepts, and
+    /// return how many media parts are among them.
+    fn visit(item: &str, wanted: fn(&str) -> bool, each: &mut dyn FnMut(&str, &str)) -> u32 {
+        let mut texts = Texts { each, media: 0 };
+        if item.starts_with('{') {
+            texts.object("", item, 0, wanted);
+        }
+        texts.media
+    }
+
+    fn value(&mut self, key: &str, raw: &str, depth: usize) {
+        match raw.as_bytes().first() {
+            Some(b'"') => {
+                let text = decode_string(raw);
+                let inline = is_data_uri(&text) && !PRINTED_KEYS.contains(&key);
+                if !text.is_empty() && !inline {
+                    (self.each)(key, &text);
+                }
+            }
+            Some(b'[' | b'{') if depth >= MAX_TEXT_DEPTH => (self.each)(key, raw),
+            Some(b'[') => {
+                let list = TextList {
+                    texts: self,
+                    key,
+                    depth,
+                };
+                // Cannot fail: a `RawValue` is valid JSON.
+                let _ = serde_json::Deserializer::from_str(raw).deserialize_seq(list);
+            }
+            Some(b'{') => self.object(key, raw, depth, |_| true),
+            _ => {}
+        }
+    }
+
+    fn object(&mut self, under: &str, raw: &str, depth: usize, wanted: fn(&str) -> bool) {
+        let tag = object_type(raw);
+        let kind = tag.as_deref().unwrap_or_default();
+        // The `source` of an image is part of it, not another one.
+        let is_media = MEDIA_PARTS.contains(&kind) && under != "source";
+        let members = TextMembers {
+            is_media,
+            holds_payload: is_media || matches!(kind, "base64" | "url" | "file"),
+            is_generated_image: kind == "image_generation_call",
+            has_media: is_media,
+            texts: self,
+            depth,
+            wanted,
+        };
+        let has_media = serde_json::Deserializer::from_str(raw)
+            .deserialize_map(members)
+            .unwrap_or(false);
+        self.media += u32::from(has_media);
+    }
+}
+
+/// Keys of what a tool printed or said: text, even when it is a data URI.
+const PRINTED_KEYS: [&str; 6] = ["text", "content", "output", "stdout", "stderr", "logs"];
+
+/// `data:image/png;base64,...` and nothing after it: an attachment, under a
+/// key not known to hold one.
+fn is_data_uri(text: &str) -> bool {
+    text.strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .is_some_and(|(header, payload)| {
+            header.ends_with(";base64")
+                && payload.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
+                })
+        })
+}
+
+/// The `type` of an object. Reads no further than that member, which is nearly
+/// always the first: the object is read in full right after.
+fn object_type(object: &str) -> Option<Cow<'_, str>> {
+    struct Find<'c, 'a>(&'c mut Option<Cow<'a, str>>);
+
+    impl<'de> Visitor<'de> for Find<'_, 'de> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some((key, value)) = map.next_entry::<Cow<'de, str>, &RawValue>()? {
+                if key == "type" {
+                    *self.0 = value
+                        .get()
+                        .starts_with('"')
+                        .then(|| decode_string(value.get()));
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = None;
+    // Stopping early reads as an error; what was found by then is kept.
+    let _ = serde_json::Deserializer::from_str(object).deserialize_map(Find(&mut found));
+    found
+}
+
+/// Keys that hold a text as such, whether it stands alone or in a part.
+fn is_plain_text(key: &str) -> bool {
+    matches!(key, "text" | "content" | "output")
+}
+
+struct TextList<'t, 'f, 'k> {
+    texts: &'t mut Texts<'f>,
+    key: &'k str,
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for TextList<'_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(element) = seq.next_element::<&RawValue>()? {
+            self.texts.value(self.key, element.get(), self.depth + 1);
+        }
+        Ok(())
+    }
+}
+
+struct TextMembers<'t, 'f> {
+    texts: &'t mut Texts<'f>,
+    depth: usize,
+    wanted: fn(&str) -> bool,
+    is_media: bool,
+    /// Its `data` or `url` is an attachment, not a text.
+    holds_payload: bool,
+    is_generated_image: bool,
+    has_media: bool,
+}
+
+impl<'de> Visitor<'de> for TextMembers<'_, '_> {
+    /// Whether the object is or holds an image, a file or a recording.
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
+        while let Some((key, value)) = map.next_entry::<Cow<'de, str>, &RawValue>()? {
+            let key = &*key;
+            let value = value.get();
+            if NO_TEXT_KEYS.contains(&key) || key.starts_with("encrypted_") || !(self.wanted)(key) {
+                continue;
+            }
+            let is_payload = PAYLOAD_KEYS.contains(&key)
+                || (self.holds_payload && matches!(key, "data" | "url" | "file_url"))
+                || (self.is_media && matches!(key, "detail" | "format"))
+                || (self.is_generated_image && matches!(key, "result" | "image_data"));
+            if is_payload {
+                self.has_media |= value.starts_with(['"', '{'])
+                    && (self.is_generated_image
+                        || matches!(key, "image_url" | "audio_url" | "video_url"));
+            } else {
+                self.texts.value(key, value, self.depth + 1);
+            }
+        }
+        Ok(self.has_media)
+    }
+}
+
 // ------------------------------------------------------------------ walking --
 
 /// Retrieval markers the compressors emit, each capturing its hash. Mirrors
@@ -1158,6 +1417,11 @@ const RESPONSES_CLIENT_CALLS: [&str; 6] = [
     "apply_patch_call",
     "computer_call",
 ];
+
+/// Everything an item says, less what only names it.
+fn is_item_content(key: &str) -> bool {
+    !ITEM_KEYS.contains(&key)
+}
 
 struct Walk {
     counter: EstimatingCounter,
@@ -1312,19 +1576,36 @@ impl Walk {
         self.features.context.media_blocks += media as u32;
     }
 
+    /// Tokens of the texts under the keys of `item` that `wanted` accepts. The
+    /// media among them are counted as blocks.
+    fn item_tokens(&mut self, item: &str, wanted: fn(&str) -> bool) -> u64 {
+        let mut tokens = 0;
+        let media = Texts::visit(item, wanted, &mut |_, text| tokens += self.estimate(text));
+        self.features.context.media_blocks += media;
+        tokens
+    }
+
     /// Record one tool output: its tokens everywhere, and its identity when
     /// it arrived after the last assistant turn.
-    fn tool_result(&mut self, content: &Content<'_>, call: &Option<Cow<'_, str>>, is_new: bool) {
-        let tokens = self.content_text_tokens(content)
-            + content
-                .nodes()
-                .iter()
-                .flat_map(|node| [node.stdout.as_deref(), node.stderr.as_deref()])
-                .flatten()
-                .map(|text| self.estimate(text))
-                .sum::<u64>();
+    fn tool_result(&mut self, item: &str, call: &Option<Cow<'_, str>>, is_new: bool) {
+        let mut tokens = 0;
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut markers = Vec::new();
+        let media = Texts::visit(item, is_item_content, &mut |key, text| {
+            tokens += self.estimate(text);
+            if !is_new {
+                return;
+            }
+            // A text that moves between two named fields is a change; a
+            // string made a list of one text part is not.
+            if !is_plain_text(key) {
+                key.hash(&mut hasher);
+            }
+            text.hash(&mut hasher);
+            push_markers(text, &mut markers);
+        });
         self.features.context.tool_result += tokens;
-        self.count_media(content);
+        self.features.context.media_blocks += media;
         if !is_new {
             return;
         }
@@ -1342,30 +1623,6 @@ impl Walk {
                 return;
             }
             self.others += 1;
-        }
-        let mut hasher = std::hash::DefaultHasher::new();
-        let mut markers = Vec::new();
-        match content {
-            Content::Empty => {}
-            Content::Text(text) => {
-                text.hash(&mut hasher);
-                push_markers(text, &mut markers);
-            }
-            Content::Nodes(nodes) => {
-                for node in nodes {
-                    for (stream, text) in [("stdout", &node.stdout), ("stderr", &node.stderr)] {
-                        if let Some(text) = text {
-                            stream.hash(&mut hasher);
-                            text.hash(&mut hasher);
-                            push_markers(text, &mut markers);
-                        }
-                    }
-                }
-                for text in nodes.iter().filter_map(Node::part_text) {
-                    text.hash(&mut hasher);
-                    push_markers(text, &mut markers);
-                }
-            }
         }
         self.features.new_tool_results.push(NewToolResult {
             tokens,
@@ -1392,8 +1649,8 @@ impl Walk {
         }
     }
 
-    fn anthropic(&mut self, messages: &Content<'_>) {
-        let messages = messages.nodes();
+    fn anthropic(&mut self, items: &Items<'_>) {
+        let messages = items.list.nodes();
         let last_assistant = messages
             .iter()
             .rposition(|message| message.role.as_deref() == Some("assistant"));
@@ -1414,7 +1671,7 @@ impl Walk {
                 .rposition(|message| message.role.as_deref() == Some("assistant")),
             other => other,
         };
-        for (index, message) in messages.iter().enumerate() {
+        for (index, (message, raw)) in items.iter().enumerate() {
             let in_last_turn = Some(index) == last_turn;
             let after_last_turn = last_turn.is_some_and(|last| index > last);
             let blocks = match &message.content {
@@ -1424,7 +1681,8 @@ impl Walk {
                     continue;
                 }
             };
-            for block in blocks {
+            for (block, raw) in blocks.iter().zip(raw_blocks(raw)) {
+                let raw = raw.get();
                 self.breakpoint(block);
                 match block.kind.as_deref().unwrap_or_default() {
                     "tool_use" => {
@@ -1432,36 +1690,39 @@ impl Walk {
                     }
                     "tool_result" => {
                         self.breakpoints(&block.content);
-                        self.tool_result(&block.content, &block.tool_use_id, after_last_turn);
+                        self.tool_result(raw, &block.tool_use_id, after_last_turn);
                     }
                     "thinking" | "redacted_thinking" => {
                         self.features.context.thinking += self.estimate_opt(&block.thinking);
                         self.features.context.opaque +=
                             self.estimate_opt(&block.signature) + self.estimate_opt(&block.data);
                     }
-                    "image" | "document" => self.features.context.media_blocks += 1,
                     // Tools the provider runs itself: context, not a client call.
                     kind if kind.ends_with("_tool_use") => {
                         self.tool_call(block.name.as_deref(), block.input, false);
                     }
                     kind if kind.ends_with("_tool_result") => {
-                        self.features.context.tool_result +=
-                            self.content_text_tokens(&block.content);
+                        let tokens = self.item_tokens(raw, is_item_content);
+                        self.features.context.tool_result += tokens;
                     }
-                    _ => self.features.context.text += self.estimate_opt(&block.text),
+                    "text" => self.features.context.text += self.estimate_opt(&block.text),
+                    _ => {
+                        let tokens = self.item_tokens(raw, is_item_content);
+                        self.features.context.text += tokens;
+                    }
                 }
             }
         }
     }
 
-    fn openai_chat(&mut self, messages: &Content<'_>) {
-        let messages = messages.nodes();
+    fn openai_chat(&mut self, items: &Items<'_>) {
+        let messages = items.list.nodes();
         let last_assistant = messages
             .iter()
             .rposition(|message| message.role.as_deref() == Some("assistant"));
         self.features.messages = messages.len() as u32;
         self.features.assistant_index = last_assistant.map(|index| index as u32);
-        for (index, message) in messages.iter().enumerate() {
+        for (index, (message, raw)) in items.iter().enumerate() {
             let in_last_turn = Some(index) == last_assistant;
             let after_last_turn = last_assistant.is_some_and(|last| index > last);
             let role = message.role.as_deref().unwrap_or_default();
@@ -1477,18 +1738,20 @@ impl Walk {
                 "system" | "developer" => self.system_prompt(&message.content),
                 "tool" | "function" => {
                     self.breakpoints(&message.content);
-                    self.tool_result(&message.content, &message.tool_call_id, after_last_turn);
+                    self.tool_result(raw, &message.tool_call_id, after_last_turn);
                 }
                 _ => {
                     self.breakpoints(&message.content);
-                    self.features.context.text += self.content_text_tokens(&message.content);
+                    self.features.context.text += self.content_text_tokens(&message.content)
+                        + self.estimate_opt(&message.refusal);
                     self.count_media(&message.content);
                     let calls = message.tool_calls.nodes().iter();
-                    let functions = calls.map(|call| call.function.as_deref());
+                    let functions =
+                        calls.map(|call| call.function.as_deref().or(call.custom.as_deref()));
                     for function in functions.chain(message.function_call.as_deref().map(Some)) {
                         self.tool_call(
                             function.and_then(|function| function.name.as_deref()),
-                            function.and_then(|function| function.arguments),
+                            function.and_then(|function| function.arguments.or(function.input)),
                             in_last_turn,
                         );
                     }
@@ -1497,8 +1760,8 @@ impl Walk {
         }
     }
 
-    fn openai_responses(&mut self, input: &Content<'_>) {
-        let items = match input {
+    fn openai_responses(&mut self, input: &Items<'_>) {
+        let items = match &input.list {
             Content::Nodes(items) => items,
             other => {
                 self.features.context.text += self.content_text_tokens(other);
@@ -1535,11 +1798,11 @@ impl Walk {
         if turn_start < outputs_start {
             self.features.assistant_index = Some(turn_start as u32);
         }
-        for (index, item) in items.iter().enumerate() {
+        for (index, (item, raw)) in input.iter().enumerate() {
             let kind = item.kind.as_deref().unwrap_or("message");
             self.system_open &= matches!(item.role.as_deref(), Some("system" | "developer"));
             if is_output(item) {
-                self.tool_result(&item.output, &item.call_id, index >= outputs_start);
+                self.tool_result(raw, &item.call_id, index >= outputs_start);
             } else if kind.ends_with("_call") {
                 let client_ran = RESPONSES_CLIENT_CALLS.contains(&kind);
                 let in_last_turn = client_ran && (turn_start..outputs_start).contains(&index);
@@ -1556,9 +1819,27 @@ impl Walk {
                     arguments.or(item.action).or(item.operation),
                     in_last_turn,
                 );
+                // What else the call says, such as the code to run, and, for
+                // a call the provider ran, what came back.
+                self.features.context.tool_use += self.item_tokens(raw, |key| {
+                    is_item_content(key)
+                        && !ARGUMENT_KEYS.contains(&key)
+                        && !RESULT_KEYS.contains(&key)
+                });
+                self.features.context.tool_result +=
+                    self.item_tokens(raw, |key| RESULT_KEYS.contains(&key));
             } else if kind == "reasoning" || kind == "compaction" {
-                self.features.context.thinking += self.content_text_tokens(&item.summary);
+                self.features.context.thinking += self.content_text_tokens(&item.summary)
+                    + self.content_text_tokens(&item.content);
                 self.features.context.opaque += self.estimate_opt(&item.encrypted_content);
+            } else if kind != "message" {
+                let tokens = self.item_tokens(raw, is_item_content);
+                let context = &mut self.features.context;
+                match kind {
+                    "mcp_list_tools" | "additional_tools" => context.tool_defs += tokens,
+                    "program" => context.tool_use += tokens,
+                    _ => context.text += tokens,
+                }
             } else if matches!(item.role.as_deref(), Some("system" | "developer")) {
                 self.system_prompt(&item.content);
             } else {
@@ -2864,6 +3145,306 @@ mod tests {
         assert_ne!(
             short.new_tool_results[0].digest,
             long.new_tool_results[0].digest
+        );
+    }
+
+    /// Every text field `item` holds, changed one at a time, must change what
+    /// `read` reports. A field is a string `@name` in `item`.
+    fn assert_every_text_counts(
+        item: &serde_json::Value,
+        read: impl Fn(serde_json::Value) -> (u64, Option<u64>),
+    ) {
+        let spelled = item.to_string();
+        let names: Vec<&str> = spelled
+            .split("\"@")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(!names.is_empty(), "no text field in {item}");
+        let fill = |long: &str| {
+            let filled = names.iter().fold(spelled.clone(), |body, name| {
+                let text = if *name == long {
+                    "a much longer text than before"
+                } else {
+                    "text"
+                };
+                body.replace(&format!("\"@{name}\""), &format!("\"{text}\""))
+            });
+            read(serde_json::from_str(&filled).expect("still JSON"))
+        };
+        let (tokens, digest) = fill("");
+        for name in &names {
+            let (more, other) = fill(name);
+            assert!(more > tokens, "{name} adds no tokens in {item}");
+            if digest.is_some() {
+                assert_ne!(other, digest, "{name} is not in the digest of {item}");
+            }
+        }
+    }
+
+    fn only_result(found: &TurnFeatures) -> (u64, Option<u64>) {
+        assert_eq!(found.new_tool_results.len(), 1);
+        let result = &found.new_tool_results[0];
+        assert_eq!(found.context.tool_result, result.tokens);
+        (result.tokens, Some(result.digest))
+    }
+
+    #[test]
+    fn an_event_stream_in_a_tool_output_is_text_though_it_starts_like_a_data_uri() {
+        let found = features(
+            json!({"input": [{"type": "shell_call_output", "call_id": "c", "output": [
+                {"stdout": "data: {\"delta\":1}", "stderr": ""},
+            ]}]}),
+            Dialect::OpenAiResponses,
+        );
+        assert!(found.context.tool_result > 0);
+    }
+
+    #[test]
+    fn every_text_in_a_responses_output_item_counts() {
+        for item in [
+            json!({"type": "function_call_output", "output": "@output"}),
+            json!({"type": "function_call_output", "output": [
+                {"type": "input_text", "text": "@text"},
+                {"type": "input_file", "filename": "@filename", "file_id": "f1"},
+            ]}),
+            json!({"type": "custom_tool_call_output", "output": "@output"}),
+            json!({"type": "local_shell_call_output", "id": "l1", "output": "@output"}),
+            json!({"type": "shell_call_output", "output": [
+                {"stdout": "@out", "stderr": "@err", "outcome": {"type": "timeout"}},
+                {"stdout": "@out2", "stderr": "@err2", "outcome": {"type": "exit", "exit_code": 1}},
+            ]}),
+            json!({"type": "apply_patch_call_output", "status": "failed", "output": "@output"}),
+            json!({"type": "computer_call_output",
+                   "output": {"type": "computer_screenshot", "file_id": "f1"},
+                   "acknowledged_safety_checks": [{"id": "s1", "message": "@message"}]}),
+            json!({"type": "clock_call_output", "output": "@output"}),
+            json!({"type": "video_read_call_output", "output": "@error"}),
+            json!({"type": "program_output", "result": "@result"}),
+            json!({"type": "tool_search_output", "tools": [
+                {"type": "function", "name": "@name", "description": "@description",
+                 "parameters": {"properties": {"p": {"description": "@parameter"}}}},
+            ]}),
+            // A shape no version knows yet.
+            json!({"type": "future_call_output", "output": {"report": {"lines": ["@a", "@b"]}},
+                   "notes": "@notes"}),
+        ] {
+            assert_every_text_counts(&item, |mut item| {
+                item["call_id"] = json!("c1");
+                only_result(&features(
+                    json!({"input": [item]}),
+                    Dialect::OpenAiResponses,
+                ))
+            });
+        }
+    }
+
+    #[test]
+    fn every_text_in_a_provider_run_responses_item_counts_as_context() {
+        for item in [
+            json!({"type": "file_search_call", "queries": ["@query"],
+                   "results": [{"filename": "@filename", "text": "@text", "file_id": "f1"}]}),
+            json!({"type": "web_search_call", "action": {"type": "search", "query": "@query"},
+                   "results": [{"type": "text_result", "snippet": "@snippet", "title": "@title"}]}),
+            json!({"type": "code_interpreter_call", "code": "@code",
+                   "outputs": [{"type": "logs", "logs": "@logs"}]}),
+            json!({"type": "mcp_call", "name": "@name", "arguments": "@arguments", "output": "@output"}),
+            json!({"type": "mcp_call", "name": "n", "arguments": "{}",
+                   "error": {"type": "http_error", "code": 500, "message": "@message"}}),
+            json!({"type": "mcp_list_tools", "tools": [{"name": "@name", "description": "@text"}]}),
+            json!({"type": "mcp_approval_response", "approve": false, "reason": "@reason"}),
+            json!({"type": "program", "code": "@code"}),
+            json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "@summary"}],
+                   "content": [{"type": "reasoning_text", "text": "@content"}]}),
+            json!({"type": "future_item", "body": {"prose": "@prose"}}),
+        ] {
+            assert_every_text_counts(&item, |item| {
+                let found = features(json!({"input": [item]}), Dialect::OpenAiResponses);
+                let context = found.context;
+                let tokens = context.tool_defs
+                    + context.text
+                    + context.tool_use
+                    + context.tool_result
+                    + context.thinking;
+                (tokens, None)
+            });
+        }
+    }
+
+    #[test]
+    fn every_text_in_an_anthropic_tool_result_counts() {
+        for content in [
+            json!("@content"),
+            json!([
+                {"type": "text", "text": "@text"},
+                {"type": "search_result", "source": "@source", "title": "@title",
+                 "content": [{"type": "text", "text": "@found"}]},
+                {"type": "document", "title": "@name", "context": "@context",
+                 "source": {"type": "text", "media_type": "text/plain", "data": "@data"}},
+                {"type": "document", "source": {"type": "content", "content": "@inner"}},
+                {"type": "tool_reference", "tool_name": "@tool"},
+            ]),
+        ] {
+            assert_every_text_counts(&content, |content| {
+                only_result(&features(
+                    json!({"messages": [
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read"}]},
+                        {"role": "user", "content": [
+                            7, {"type": "tool_result", "tool_use_id": "t1", "content": content},
+                        ]},
+                    ]}),
+                    Dialect::AnthropicMessages,
+                ))
+            });
+        }
+        for block in [
+            json!({"type": "web_search_tool_result", "content": [
+                {"type": "web_search_result", "title": "@title", "url": "@url", "encrypted_content": "x"}]}),
+            json!({"type": "web_fetch_tool_result", "content": {"type": "web_fetch_result", "url": "@url",
+                "content": {"type": "document", "source": {"type": "text", "data": "@data"}}}}),
+            json!({"type": "code_execution_tool_result", "content": {
+                "type": "code_execution_result", "stdout": "@out", "stderr": "@err", "content": []}}),
+            json!({"type": "bash_code_execution_tool_result", "content": {
+                "type": "bash_code_execution_result", "stdout": "@out", "stderr": "@err"}}),
+            json!({"type": "text_editor_code_execution_tool_result", "content": {
+                "type": "text_editor_code_execution_str_replace_result", "lines": ["@line"]}}),
+            json!({"type": "tool_search_tool_result", "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "@tool"}]}}),
+            json!({"type": "advisor_tool_result", "content": {"type": "advisor_result", "text": "@text"}}),
+            json!({"type": "mcp_tool_result", "content": [{"type": "text", "text": "@text"}]}),
+        ] {
+            assert_every_text_counts(&block, |block| {
+                let found = features(
+                    json!({"messages": [{"role": "assistant", "content": [block]}]}),
+                    Dialect::AnthropicMessages,
+                );
+                (found.context.tool_result, None)
+            });
+        }
+    }
+
+    #[test]
+    fn every_text_in_a_chat_tool_message_and_custom_call_counts() {
+        for content in [
+            json!("@content"),
+            json!([{"type": "text", "text": "@a"}, {"note": "@b"}]),
+        ] {
+            assert_every_text_counts(&content, |content| {
+                only_result(&features(
+                    json!({"messages": [
+                        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f"}}]},
+                        {"role": "tool", "tool_call_id": "c1", "content": content},
+                    ]}),
+                    Dialect::OpenAiChat,
+                ))
+            });
+        }
+        let call =
+            json!({"id": "c1", "type": "custom", "custom": {"name": "@name", "input": "@input"}});
+        assert_every_text_counts(&call, |call| {
+            let found = features(
+                json!({"messages": [{"role": "assistant", "tool_calls": [call]}]}),
+                Dialect::OpenAiChat,
+            );
+            assert_eq!(found.tool_calls, 1);
+            (found.context.tool_use, None)
+        });
+    }
+
+    #[test]
+    fn media_in_a_tool_result_is_counted_and_its_bytes_are_not_text() {
+        let bytes = "A".repeat(4_000);
+        let uri = format!("data:image/png;base64,{bytes}");
+        for (output, media) in [
+            (json!({"type": "computer_screenshot", "image_url": uri}), 1),
+            (json!([{"type": "input_image", "image_url": uri}]), 1),
+            (json!([{"type": "input_file", "file_data": bytes}]), 1),
+            (json!([{"type": "input_audio", "audio_url": uri}]), 1),
+            (
+                json!([{"type": "image", "data": bytes, "mimeType": "image/png"}]),
+                1,
+            ),
+            (
+                json!([{"type": "image", "source": {"type": "base64", "data": bytes}}]),
+                1,
+            ),
+            (
+                json!([{"type": "document", "source": {"type": "file", "file_id": "f"}}]),
+                1,
+            ),
+            (
+                json!({"frames": [{"image_url": uri}, {"image_url": uri}], "audio": {"audio_url": uri}}),
+                3,
+            ),
+            (json!({"unknown_picture": uri}), 0),
+        ] {
+            let found = features(
+                json!({"input": [{"type": "function_call_output", "call_id": "c", "output": output}]}),
+                Dialect::OpenAiResponses,
+            );
+            assert_eq!(found.context.media_blocks, media, "{output}");
+            assert_eq!(found.context.tool_result, 0, "{output}");
+        }
+        for key in ["result", "image_data"] {
+            let generated = features(
+                json!({"input": [{"type": "image_generation_call", "id": "i", key: bytes}]}),
+                Dialect::OpenAiResponses,
+            );
+            assert_eq!(generated.context.media_blocks, 1, "{key}");
+            assert_eq!(generated.context.tool_result, 0, "{key}");
+            assert_eq!(generated.context.tool_use, 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_printed_data_uri_and_the_text_after_one_are_text() {
+        let read = |field: &str, text: &str| {
+            only_result(&features(
+                json!({"input": [{"type": "shell_call_output", "call_id": "c", "output": [{field: text}]}]}),
+                Dialect::OpenAiResponses,
+            ))
+        };
+        let uri = "data:image/png;base64,AAAA";
+        for field in ["stdout", "stderr", "logs"] {
+            assert!(read(field, uri).0 > 0, "{field}");
+        }
+        let (one, two) = (format!("{uri}\nsaved"), format!("{uri}\nfailed: disk full"));
+        assert_ne!(read("stdout", &one), read("stdout", &two));
+        assert_ne!(read("unknown", &one), read("unknown", &two));
+    }
+
+    #[test]
+    fn a_tool_output_nested_past_the_limit_is_still_compared() {
+        let read = |text: &str| {
+            let nested = format!(r#"{}"{text}"{}"#, "[".repeat(5_000), "]".repeat(5_000));
+            let body = format!(
+                r#"{{"input":[{{"type":"future_call_output","call_id":"c","output":{nested}}}]}}"#
+            );
+            only_result(&extract(body.as_bytes(), Dialect::OpenAiResponses).expect("body parses"))
+        };
+        assert_ne!(read("one").1, read("two").1);
+    }
+
+    #[test]
+    fn moving_a_cache_breakpoint_or_wrapping_a_string_leaves_a_result_unchanged() {
+        let read = |content: serde_json::Value| {
+            only_result(&features(
+                json!({"messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read"}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": content}]},
+                ]}),
+                Dialect::AnthropicMessages,
+            ))
+        };
+        let plain = read(json!("a line"));
+        assert_eq!(read(json!([{"type": "text", "text": "a line"}])), plain);
+        assert_eq!(
+            read(
+                json!([{"type": "text", "text": "a line", "cache_control": {"type": "ephemeral"}}])
+            ),
+            plain
         );
     }
 }
