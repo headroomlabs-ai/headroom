@@ -755,26 +755,14 @@ class StreamingMixin:
                 return
 
             assert response is not None and messages is not None and isinstance(base_body, dict)
-            record_visible(response, content, dropped_client_calls=drop_client_calls)
-            # Blocks held after the first tool call (rarely any but the calls
-            # themselves) still belong to the client's message.
-            for frame in memory_filter.release_held(drop_tool_use=drop_client_calls):
-                yield frame
-            if drop_client_calls:
-                logger.info(
-                    f"[{request_id}] Round called a proxy read alongside a "
-                    "client tool; serving the retrieval and dropping the unrun client "
-                    "call(s) for the model to re-issue"
-                )
-                content = [block for block in content if not is_client_call(block)]
-            round_usage = response.get("usage")
-            if isinstance(round_usage, dict):
-                for key in _ROUND_USAGE_KEYS:
-                    if isinstance(value := round_usage.get(key), int):
-                        prior_usage[key] = prior_usage.get(key, 0) + value
+            replay_content = (
+                [block for block in content if not is_client_call(block)]
+                if drop_client_calls
+                else content
+            )
             messages = [
                 *messages,
-                {"role": "assistant", "content": content},
+                {"role": "assistant", "content": replay_content},
                 {"role": "user", "content": tool_results},
             ]
             continuation_bytes = json.dumps({**base_body, "messages": messages}).encode("utf-8")
@@ -783,7 +771,26 @@ class StreamingMixin:
             continuation_request = continuation_client.build_request(
                 "POST", url, content=continuation_bytes, headers=headers
             )
-            continuation = await continuation_client.send(continuation_request, stream=True)
+            # Keep the original turn intact until the upstream accepts the
+            # memory continuation. A rejected request must not lose a client
+            # call or force a retry of writes that already ran.
+            can_fall_back = drop_client_calls and not retrieval_calls
+            try:
+                continuation = await continuation_client.send(continuation_request, stream=True)
+            except (httpx.TransportError, ssl.SSLError):
+                if not can_fall_back:
+                    raise
+                continuation = None
+            if continuation is None or (can_fall_back and continuation.status_code >= 400):
+                if continuation is not None:
+                    await continuation.aclose()
+                logger.warning(
+                    f"[{request_id}] Memory: Continuation failed; returning client calls"
+                )
+                record_visible(response, content, dropped_client_calls=False)
+                for frame in _receipt_and_close():
+                    yield frame
+                return
             rounds += 1
             stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
@@ -795,6 +802,14 @@ class StreamingMixin:
                     )
                     yield _upstream_error_frame(error_bytes, request_id)
                     return
+                record_visible(response, content, dropped_client_calls=drop_client_calls)
+                for frame in memory_filter.release_held(drop_tool_use=drop_client_calls):
+                    yield frame
+                round_usage = response.get("usage")
+                if isinstance(round_usage, dict):
+                    for key in _ROUND_USAGE_KEYS:
+                        if isinstance(value := round_usage.get(key), int):
+                            prior_usage[key] = prior_usage.get(key, 0) + value
                 memory_filter = MemoryToolStreamFilter(
                     proxy_tool_names,
                     index_offset=memory_filter.next_index,
