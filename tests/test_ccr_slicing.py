@@ -230,3 +230,16 @@ def test_millions_of_matches_on_one_line_cost_no_memory_each() -> None:
     finally:
         tracemalloc.stop()
     assert notes["matches"] == 2_000_000 and peak < 5 * len(line)
+
+
+def test_a_line_whose_matches_do_not_all_fit_is_left_for_the_next_reply() -> None:
+    many = ("needle" + "g" * 10_994) * 10
+    lines = ["c" * 6000] * 20 + ["needle"] + ["c" * 6000] * 3 + [many, "last"]
+    arguments = {"query": "needle", "context_lines": 50}
+    content, notes = slice_original("\n".join(lines), arguments)
+    assert content.startswith("21: needle") and "Continue with start_line=25." in notes["note"]
+    content, _ = slice_original("\n".join(lines), {**arguments, "start_line": 25})
+    assert content.count("needle") == 10
+
+    content, _ = slice_original("\n".join(["c" * 6000] * 8 + [many]), arguments)
+    assert content.count("needle") == 10

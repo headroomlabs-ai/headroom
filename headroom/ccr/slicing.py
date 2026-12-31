@@ -210,6 +210,7 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
     cut: set[int] = set()
     previous = -1
     context_dropped = False
+    began = 0  # where the current line starts in ``parts``
     for i, offset, text in _pieces(lines, wanted, matched, pattern, width):
         if context_dropped and i not in matched:
             continue
@@ -218,11 +219,15 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
         piece = _labelled(i, offset, text, length)
         if previous >= 0 and i > previous + 1:
             piece = "...\n" + piece
-        if used + len(piece) > MAX_CHARS and matched and not shown & matched:
+        if i not in shown:
+            began = len(parts)
+        if used + len(piece) > MAX_CHARS and matched and not (shown & matched) - {i}:
             # The first match matters more than the lines before it.
-            parts, used, shown, previous = [], 0, set(), -1
+            parts = parts[began:]
+            used, shown, began = sum(map(len, parts)), shown & {i}, 0
             context_dropped = i not in matched
             if context_dropped:
+                previous = -1
                 continue
             piece = _labelled(i, offset, text, length)
         if used + len(piece) > MAX_CHARS:
@@ -232,6 +237,9 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
                 parts.append(_labelled(i, offset or 0, text[:room], length))
                 shown.add(i)
                 cut.add(i)
+            elif i in shown and began:  # the next reply starts with this whole line
+                del parts[began:]
+                shown.discard(i)
             elif i in shown:  # stopped between two excerpts of one line
                 cut.add(i)
             break
