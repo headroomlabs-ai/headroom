@@ -31,7 +31,7 @@ from collections.abc import Generator, Iterator
 from typing import Any, NamedTuple
 
 from headroom.paths import state_level
-from headroom.transforms.content_detector import normalize_concatenated_json
+from headroom.transforms.content_detector import _decode_concatenated_json
 
 #: SmartCrusher row-drop marker hashes are this long (``hash_canonical`` in
 #: crates/headroom-core/src/transforms/smart_crusher/crusher.rs).
@@ -244,17 +244,22 @@ class _ArrayRef(NamedTuple):
         return None
 
 
+#: Integers are never looked up, and Python refuses very long ones.
+_INTEGERS_AS_TEXT = json.JSONDecoder(parse_int=str)
+
+
 def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
-    """Strings inside ``text`` (parsed as JSON) long enough to be offloaded."""
-    if len(text) > MAX_JSON_CHARS:
+    """Strings inside ``text`` (parsed as JSON) long enough to be offloaded.
+
+    ``{...} {...}`` counts as JSON, as it does for SmartCrusher.
+    """
+    if len(text) > MAX_JSON_CHARS or text.lstrip()[:1] not in ("[", "{"):
         return
     try:
-        text = normalize_concatenated_json(text) or text  # ``{...} {...}``, as SmartCrusher
-        if len(text) > MAX_JSON_CHARS or text.lstrip()[:1] not in ("[", "{"):
-            return
-        # Integers are never looked up, and Python refuses very long ones.
-        stack = [json.loads(text, parse_int=str)]
-    except (ValueError, RecursionError):
+        stack = _decode_concatenated_json(text, _INTEGERS_AS_TEXT)
+    except RecursionError:
+        return
+    if not stack or (len(stack) > 1 and not all(isinstance(item, dict) for item in stack)):
         return
     while stack:
         node = stack.pop()

@@ -763,3 +763,12 @@ def test_an_entry_larger_than_the_cache_evicts_nothing(monkeypatch: pytest.Monke
     history_index._ids_of(json.dumps([chr(97 + i) * 300 for i in range(10)]))
 
     assert list(history_index._hash_cache) == kept
+
+
+def test_wide_text_beside_a_blob_does_not_count_as_escaped_json() -> None:
+    """Escaped to ASCII, the second object alone would pass MAX_JSON_CHARS."""
+    blob = "v" * 300
+    wide = json.dumps({"page": "\u6f22" * 1_400_000}, ensure_ascii=False)
+    text = json.dumps({"snippet": blob}) + " " + wide
+
+    assert HistoryIndex([text]).get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
