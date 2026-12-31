@@ -1027,10 +1027,18 @@ class StreamingMixin:
                     )
                     return
                 async for chunk in upstream.aiter_bytes():
+                    # Read first, as for round one: a client may hang up at the
+                    # yield. A malformed chunk still reaches it before the raise.
+                    parse_error: Exception | None = None
+                    try:
+                        self._absorb_round_chunk(round_state, chunk, provider)
+                    except Exception as e:
+                        parse_error = e
+                    _note_cache_use(prefix_tracker, round_state["usage"])
                     for frame in retrieval_filter.feed(chunk):
                         yield frame
-                    self._absorb_round_chunk(round_state, chunk, provider)
-                    _note_cache_use(prefix_tracker, round_state["usage"])
+                    if parse_error is not None:
+                        raise parse_error
             _add_round_usage(stream_state, round_state["usage"])
             if round_state.get("response_id"):
                 # The client's response.completed names this round's id.

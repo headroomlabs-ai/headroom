@@ -612,6 +612,73 @@ def test_a_broken_chat_retrieval_round_counts_from_its_own_read(
         assert h.statuses == [502]
 
 
+@pytest.mark.parametrize("dialect", ["chat", "gemini"])
+def test_a_client_that_leaves_a_retrieval_round_keeps_its_read(
+    monkeypatch: pytest.MonkeyPatch, retrieve_call: dict[str, Any], dialect: str
+) -> None:
+    """The client hangs up on the frame that came with the round's cache read."""
+    import asyncio
+
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+    from headroom.proxy.handlers.streaming import _new_round_state
+    from headroom.proxy.retrieval_stream import retrieval_filter_for
+
+    arguments = retrieve_call["input"]
+    question = {"role": "user", "content": "hello"}
+    if dialect == "chat":
+        function = {"name": "headroom_retrieve", "arguments": json.dumps(arguments)}
+        call = {"index": 0, "id": "t1", "type": "function", "function": function}
+        text, stop = _chat(CHAT_USAGE)
+        asks = {**text, "choices": [{"index": 0, "delta": {"tool_calls": [call]}}]}
+        done = {**stop, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        first = _frame(asks) + _frame(done) + b"data: [DONE]\n\n"
+        body: dict[str, Any] = {"model": "gpt-4o", "messages": [question]}
+    else:
+
+        def _candidate(part: dict[str, Any]) -> dict[str, Any]:
+            content = {"role": "model", "parts": [part]}
+            return {"candidates": [{"content": content, "finishReason": "STOP", "index": 0}]}
+
+        first = _frame(
+            _candidate({"functionCall": {"name": "headroom_retrieve", "args": arguments}})
+        )
+        usage = {"promptTokenCount": 5000, "cachedContentTokenCount": 4900}
+        text = {**_candidate({"text": "ok"}), "usageMetadata": usage}
+        del text["candidates"][0]["finishReason"]  # that frame is held to the end
+        body = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+
+    proxy = create_app(ProxyConfig(cache_enabled=False)).state.proxy
+    second = httpx.Response(200, content=_frame(text))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: second))
+    proxy.http_client = client
+    monkeypatch.setattr(proxy, "_select_streaming_client", lambda url: client)
+    tracker = PrefixCacheTracker("openai" if dialect == "chat" else "gemini")
+    withheld = retrieval_filter_for(dialect, "m")
+    assert withheld is not None
+    list(withheld.feed(first))
+
+    async def _leave() -> None:
+        frames = proxy._continue_retrieval_stream(
+            withheld,
+            url="https://upstream.example/v1",
+            outbound_headers={},
+            outbound_bytes=json.dumps(body).encode(),
+            provider="openai" if dialect == "chat" else "gemini",
+            stream_state=_new_round_state(dialect),
+            request_id="r",
+            prefix_tracker=tracker,
+        )
+        async for frame in frames:
+            if b'"ok"' in frame:
+                break
+        else:
+            pytest.fail("round two never reached the client")
+        await frames.aclose()
+
+    asyncio.run(_leave())
+    assert tracker._last_cache_activity is not None
+
+
 def _delta(**delta: Any) -> Any:
     fields = {"content": None, "tool_calls": None, "reasoning_content": None, **delta}
     choice = SimpleNamespace(delta=SimpleNamespace(**fields), finish_reason=None, index=0)
