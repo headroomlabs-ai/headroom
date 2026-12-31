@@ -628,12 +628,17 @@ class CompressionStore:
         self,
         hash_key: str,
         query: str | None = None,
+        *,
+        record: bool = True,
     ) -> CompressionEntry | None:
         """Retrieve original content by hash.
 
         Args:
             hash_key: Hash key returned by store().
             query: Optional query for feedback tracking.
+            record: False for a read nobody asked for. It is not counted or
+                logged as a retrieval, and the compression feedback does not
+                learn from it.
 
         Returns:
             CompressionEntry if found and not expired, None otherwise.
@@ -649,6 +654,9 @@ class CompressionStore:
                 # CRITICAL FIX: Track stale heap entry
                 self._mark_heap_entries_stale()
                 return None
+
+            if not record:
+                return replace(entry, search_queries=list(entry.search_queries))
 
             # Track access for feedback
             entry.record_access(query)

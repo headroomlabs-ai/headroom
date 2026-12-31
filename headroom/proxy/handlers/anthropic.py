@@ -3501,9 +3501,11 @@ class AnthropicHandlerMixin:
                         )
 
             # CCR Proactive Expansion: Check if current query needs expanded context.
-            # Same workspace gate as track_compression above.
+            # Same workspace gate as track_compression above. Not in cache mode:
+            # an appended block would change the next turn's cached prefix.
             if (
                 self.ccr_context_tracker
+                and not is_cache_mode(self.config.mode)
                 and self.config.ccr_proactive_expansion
                 and ccr_workspace_key
             ):
@@ -3537,23 +3539,17 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] CCR: Proactively expanded {len(expansions)} context(s) "
                                 f"based on query relevance"
                             )
-                            if is_cache_mode(self.config.mode):
-                                logger.info(
-                                    f"[{request_id}] CCR: skipping proactive expansion append "
-                                    "in cache mode to preserve next-turn prefix stability"
+                            # After the last cache breakpoint, not into the
+                            # latest user turn: that turn is inside the
+                            # cached prefix (Claude Code's trailing system
+                            # marker sits after it). Mutating it makes the
+                            # next overlay/restart rewrite the conversation.
+                            optimized_messages = (
+                                self._append_proactive_expansion_after_cached_prefix(
+                                    optimized_messages,
+                                    expansion_text,
                                 )
-                            else:
-                                # After the last cache breakpoint, not into the
-                                # latest user turn: that turn is inside the
-                                # cached prefix (Claude Code's trailing system
-                                # marker sits after it). Mutating it makes the
-                                # next overlay/restart rewrite the conversation.
-                                optimized_messages = (
-                                    self._append_proactive_expansion_after_cached_prefix(
-                                        optimized_messages,
-                                        expansion_text,
-                                    )
-                                )
+                            )
 
             # Traffic Learner: Extract patterns from inbound tool results
             if self.traffic_learner and not (
