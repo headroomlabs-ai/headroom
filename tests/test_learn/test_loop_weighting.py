@@ -996,6 +996,7 @@ class TestShellCallsNameTheirFiles:
             # `-q` takes no value, so the number after it is still a file.
             [(f"head -q {n}", "/repo") for n in range(3)],
             [(f"head -qn 5 {n}", "/repo") for n in range(3)],
+            [(f"nl -bn {n}", "/repo") for n in range(3)],
             # After `--` every word is a file: `-n` and a different numbered file.
             [(f"head -- -n {n}", "/repo") for n in range(3)],
             [(f"head -n 5 -- -n {n}", "/repo") for n in range(3)],
@@ -1013,6 +1014,7 @@ class TestShellCallsNameTheirFiles:
             "numeric-names-with-flag",
             "numeric-names-after-switch",
             "numeric-names-after-grouped-limit",
+            "numeric-names-after-attached-value",
             "after-end-of-options",
             "limit-then-end-of-options",
             "end-of-options-continued-line",
@@ -1106,6 +1108,8 @@ class TestShellCallsNameTheirFiles:
             "cat /fixed 0",
             # A real `--`: `-ba` is a relative file in each directory.
             "head -- -ba /etc/hosts",
+            # `-bn` is `-b n` (nl): README.md is a file, relative to each directory.
+            "nl -bn README.md /repo/common.txt",
         ],
     )
     def test_a_relative_operand_beside_an_absolute_one_keeps_the_directory(self, command):

@@ -253,8 +253,15 @@ def _takes_value(program: str, option: str) -> bool:
     options = _READ_VALUE_OPTIONS.get(program, frozenset())
     if option in options or option.lower() in _GET_CONTENT_VALUE_OPTIONS:
         return True
-    # `-qn 10` is `-q -n 10`: in a cluster, only the last letter can take a value.
-    return bool(_SHORT_OPTION_CLUSTER_RE.match(option)) and f"-{option[-1]}" in options
+    if not _SHORT_OPTION_CLUSTER_RE.match(option):
+        return False
+    # Short options written together are read in order, and the first that
+    # takes a value takes the rest of the word: `-bn` is `-b n` (nl). Only
+    # when it is the last letter does it take the next word: `-qn 10`.
+    for position, letter in enumerate(option[1:], start=1):
+        if f"-{letter}" in options:
+            return position == len(option) - 1
+    return False
 
 
 def _read_operands(words: list[str]) -> list[tuple[int, str]]:
