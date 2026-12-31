@@ -7,6 +7,7 @@ answering, except on Anthropic's own API, which reports cache use first.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import time
 from types import SimpleNamespace
@@ -155,10 +156,12 @@ class _Harness:
         self.proxy.http_client_h1 = None
         self.replies: list[httpx.Response] = []
         self.statuses: list[int] = []
+        self.outcomes: list[Any] = []
         real = self.proxy._record_request_outcome
 
         async def _record(outcome):  # noqa: ANN001, ANN202
             self.statuses.append(outcome.status_code)
+            self.outcomes.append(outcome)
             return await real(outcome)
 
         self.proxy._record_request_outcome = _record
@@ -168,7 +171,13 @@ class _Harness:
         self.client.__exit__(None, None, None)
 
     def send(
-        self, events: list[Any], *, stall: float = 0, breaks: bool = False, ttl: str = "5m"
+        self,
+        events: list[Any],
+        *,
+        stall: float = 0,
+        breaks: bool = False,
+        ttl: str = "5m",
+        **extra: Any,
     ) -> str:
         self.plan = (events, stall, breaks)
         body: dict[str, Any] = {
@@ -180,6 +189,7 @@ class _Harness:
         path = "/v1/chat/completions" if self.chat else "/v1/messages"
         if not self.chat:
             body["cache_control"] = {"type": "ephemeral", "ttl": ttl}
+        body.update(extra)
         response = self.client.post(path, headers=HEADERS, json=body)
         assert response.status_code == 200, response.text
         return response.text
@@ -686,10 +696,14 @@ def _delta(**delta: Any) -> Any:
 
 
 def _real_backend(
-    monkeypatch: pytest.MonkeyPatch, name: str, *chunks: Any, refuses: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    *chunks: Any,
+    refuses: bool = False,
+    breaks: bool = True,
 ) -> Any:
-    """A real backend whose upstream sends ``chunks`` and then breaks,
-    or refuses the call."""
+    """A real backend whose upstream sends ``chunks`` and then breaks (unless
+    told not to), or refuses the call."""
     from headroom.backends import anyllm, litellm
 
     async def _stream() -> Any:
@@ -698,7 +712,8 @@ def _real_backend(
                 chunk()
             else:
                 yield chunk
-        raise RuntimeError("broke")
+        if breaks:
+            raise ConnectionError("broke")
 
     async def _acompletion(**kwargs: Any) -> Any:
         if refuses:
@@ -757,6 +772,471 @@ def test_a_break_while_the_backend_holds_chunks_back_counts_as_use(
         assert h.statuses == [200, 502]
         events = [line for line in body.splitlines() if line.startswith("event: ")]
         assert events == ["event: ping", "event: message_start", "event: error"]
+
+
+def _usage(prompt: int = 2000, **counters: Any) -> Any:
+    """A usage-only chunk, as LiteLLM and any-llm hand it on."""
+    usage = SimpleNamespace(prompt_tokens=prompt, completion_tokens=1, **counters)
+    return SimpleNamespace(choices=[], usage=usage, model_dump=lambda **kw: {"choices": []})
+
+
+WROTE = _usage(cache_creation_input_tokens=2000)
+NO_CACHE = _usage(cache_read_input_tokens=0, cache_creation_input_tokens=0)
+# On a block: a translating backend does not forward a top-level marker.
+HOUR_BLOCK = {
+    "type": "text",
+    "text": "hello",
+    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+}
+HOUR = {"messages": [{"role": "user", "content": [HOUR_BLOCK]}]}
+BACKENDS = pytest.mark.parametrize("name", ["bedrock", "openrouter", "anyllm"])
+
+
+@BACKENDS
+def test_a_backend_relays_cache_use_before_the_stream_breaks(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    import asyncio
+
+    backend = _real_backend(monkeypatch, name, WROTE)
+
+    async def _events() -> list[StreamEvent]:
+        body = {"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "x"}]}
+        return [event async for event in backend.stream_message(body, {})]
+
+    events = asyncio.run(_events())
+    assert [e.event_type for e in events] == [
+        "message_start",
+        "upstream_answered",
+        "upstream_answered",
+        "error",
+    ]
+    assert events[2].data["type"] == "upstream_answered"
+    usage = events[2].data["usage"]
+    assert usage["input_tokens"] == 0  # the write is not also counted as input
+    assert usage["cache_read_input_tokens"] == 0
+    assert usage["cache_creation_input_tokens"] == 2000
+
+
+@BACKENDS
+@pytest.mark.parametrize(
+    ("chunks", "ttl", "idle"),
+    [
+        ([WROTE, 900], 3600, 930),
+        ([_delta(content="ok"), 900, WROTE], 3600, 30),
+        # Repeating a count is not another use, nor does a later chunk undo it.
+        ([WROTE, 900, WROTE], 3600, 930),
+        ([WROTE, 900, _usage()], 3600, 930),
+        # A read keeps the TTL of the entry it read.
+        ([_usage(cache_read_input_tokens=2000), 900], 300, 930),
+        # No cache use reported: from the first answer, and the TTL stays.
+        ([NO_CACHE, 900], 300, 930),
+        ([_usage(), 900], 300, 930),
+    ],
+)
+def test_a_backend_stream_that_breaks_keeps_its_cache_use(
+    monkeypatch: pytest.MonkeyPatch, name: str, chunks: list[Any], ttl: int, idle: int
+) -> None:
+    """A one-hour request after a five-minute one."""
+    with _Harness(monkeypatch, "backend", None) as h:
+        h.send(_anthropic(FULL))
+        assert h.tracker._last_turn_cache_ttl_seconds == 300
+        h.clock.offset += 200
+
+        def _stall() -> None:
+            h.clock.offset += 900
+
+        played = [_stall if chunk == 900 else chunk for chunk in chunks]
+        h.proxy.anthropic_backend = _real_backend(monkeypatch, name, *played)
+        body = h.send([], **HOUR)
+        h.clock.offset += 30
+        assert h.tracker._last_turn_cache_ttl_seconds == ttl
+        assert h.idle() == idle
+        assert h.statuses == [200, 502]
+        assert "upstream_answered" not in body
+        assert "event: error" in body
+
+
+@BACKENDS
+@pytest.mark.parametrize(
+    ("last", "counts"),
+    [
+        (WROTE, (0, 0, 2000)),
+        (_usage(3000, cache_creation_input_tokens=2500), (500, 0, 2500)),
+        (_usage(3000), (3000, 0, 0)),
+    ],
+)
+def test_a_finished_backend_stream_books_only_its_final_usage(
+    monkeypatch: pytest.MonkeyPatch, name: str, last: Any, counts: tuple[int, int, int]
+) -> None:
+    with _Harness(monkeypatch, "backend", None) as h:
+        chunks = (WROTE, _delta(content="ok"), WROTE, last)
+        h.proxy.anthropic_backend = _real_backend(monkeypatch, name, *chunks, breaks=False)
+        body = h.send([], **HOUR)
+        (outcome,) = h.outcomes
+        assert outcome.status_code == 200
+        assert (
+            outcome.uncached_input_tokens,
+            outcome.cache_read_tokens,
+            outcome.cache_write_tokens,
+        ) == counts
+        assert outcome.provider_input_tokens == sum(counts)
+        assert h.tracker._last_turn_cache_ttl_seconds == 3600
+        assert "upstream_answered" not in body
+
+
+@BACKENDS
+@pytest.mark.parametrize("breaks", [False, True])
+def test_an_older_backend_stream_does_not_replace_a_newer_ttl(
+    monkeypatch: pytest.MonkeyPatch, name: str, breaks: bool
+) -> None:
+    """A five-minute write is reported, a one-hour turn writes, the first one ends."""
+    with _Harness(monkeypatch, "backend", None) as h:
+        h.send(_anthropic(FULL))
+
+        def _newer_turn() -> None:
+            h.tracker._pending_turn_cache_ttl_seconds = 3600
+            h.tracker.record_cache_activity(0, 4000)
+
+        def _elsewhere() -> None:  # not in the older request's context
+            contextvars.Context().run(_newer_turn)
+
+        chunks = (WROTE, _elsewhere, _delta(content="ok"), WROTE)
+        h.proxy.anthropic_backend = _real_backend(monkeypatch, name, *chunks, breaks=breaks)
+        h.send([])
+        assert h.statuses == [200, 502 if breaks else 200]
+        assert h.tracker._last_turn_cache_ttl_seconds == 3600
+
+
+@BACKENDS
+def test_a_client_that_leaves_a_backend_stream_keeps_its_write(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    import asyncio
+
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    proxy = create_app(ProxyConfig(cache_enabled=False)).state.proxy
+    tracker = PrefixCacheTracker("anthropic")
+    tracker._last_turn_cache_ttl_seconds = 300
+    tracker._pending_turn_cache_ttl_seconds = 3600
+    backend = _real_backend(monkeypatch, name, WROTE, _delta(content="ok"), _delta(content="no"))
+
+    async def _leave() -> None:
+        response = await proxy._stream_response_bedrock(
+            body={"model": "m", "messages": [{"role": "user", "content": "x"}]},
+            headers={},
+            provider="anthropic",
+            model="m",
+            request_id="r",
+            original_tokens=1,
+            optimized_tokens=1,
+            tokens_saved=0,
+            transforms_applied=[],
+            tags={},
+            optimization_latency=0,
+            prefix_tracker=tracker,
+            backend=backend,
+        )
+        frames = response.body_iterator
+        async for frame in frames:
+            if b'"ok"' in frame:
+                break
+        else:
+            pytest.fail("the text never reached the client")
+        await frames.aclose()
+
+    asyncio.run(_leave())
+    assert tracker._last_turn_cache_ttl_seconds == 3600
+
+
+REAL_USAGE = {
+    "prompt_tokens": 2000,
+    "completion_tokens": 1,
+    "total_tokens": 2001,
+    "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 2000},
+}
+_TEXT, _STOP = ({**chunk, "created": 1} for chunk in _chat(None))
+_USAGE_ONLY = {**_TEXT, "choices": [], "usage": REAL_USAGE}
+# LiteLLM provider and what its upstream sends before the connection drops.
+REAL_SHAPES = {
+    "usage-only chunk": ("openrouter", [_TEXT, _USAGE_ONLY]),
+    "usage on a text chunk": ("openrouter", [{**_TEXT, "usage": REAL_USAGE}]),
+    "message_start": (
+        "anthropic",
+        _anthropic({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 2000})[:3],
+    ),
+}
+
+
+class _RealLiteLLM:
+    """The real LiteLLM client on a loopback upstream that sends ``frames``, waits
+    for ``then`` and drops the connection, or ends the stream if there is none.
+
+    LiteLLM takes the usage off the chunks it returns, which the stubs above do not.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, frames: list[Any], then: Any = None
+    ) -> None:
+        litellm = pytest.importorskip("litellm")
+        from headroom.backends import litellm as module
+
+        self.frames, self.then, self.stream = frames, then, None
+
+        async def _acompletion(**kwargs: Any) -> Any:
+            import asyncio
+
+            server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            base = f"http://127.0.0.1:{port}" + ("" if provider == "anthropic" else "/v1")
+            self.stream = await litellm.acompletion(**{**kwargs, "api_base": base, "api_key": "k"})
+            server.close()  # the open connection stays
+            return self.stream
+
+        monkeypatch.setattr(module, "acompletion", _acompletion)
+        self.backend = module.LiteLLMBackend(provider=provider)
+
+    async def _serve(self, reader: Any, writer: Any) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).lower()
+            await reader.readexactly(int(head.split(b"content-length:")[1].split(b"\r\n")[0]))
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n")
+            writer.write(b"transfer-encoding: chunked\r\n\r\n")
+            done = [] if self.then else [b"data: [DONE]\n\n"]
+            for frame in [*self.frames, *done]:
+                if callable(frame):  # something that happens between two frames
+                    await writer.drain()
+                    await frame()
+                    continue
+                data = frame if isinstance(frame, bytes) else _frame(frame)
+                writer.write(b"%x\r\n%s\r\n" % (len(data), data))
+            if not self.then:
+                writer.write(b"0\r\n\r\n")
+            await writer.drain()
+            if self.then:
+                await self.then()
+        finally:
+            writer.close()
+
+    def holds_usage(self) -> bool:
+        return any(getattr(chunk, "usage", None) for chunk in getattr(self.stream, "chunks", ()))
+
+
+async def _until(condition: Any) -> None:
+    """Wait for ``condition``; one that never holds is left to the assertions."""
+    import asyncio
+
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("shape", REAL_SHAPES)
+def test_real_litellm_keeps_the_write_of_a_stream_that_breaks(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    provider, frames = REAL_SHAPES[shape]
+    with _Harness(monkeypatch, "backend", None) as h:
+        h.send(_anthropic(FULL))
+        h.clock.offset += 200
+        # LiteLLM shows nothing for a usage-only chunk until the stream ends.
+        withheld = shape == "usage-only chunk"
+
+        def _received() -> bool:
+            return (
+                real.holds_usage() if withheld else h.tracker._last_turn_cache_ttl_seconds == 3600
+            )
+
+        async def _stall_then_drop() -> None:
+            await _until(_received)
+            h.clock.offset += 900
+
+        real = _RealLiteLLM(monkeypatch, provider, frames, _stall_then_drop)
+        h.proxy.anthropic_backend = real.backend
+        body = h.send([], **HOUR)
+        h.clock.offset += 30
+        assert h.tracker._last_turn_cache_ttl_seconds == 3600
+        assert h.idle() == (30 if withheld else 930)
+        assert h.statuses == [200, 502]
+        assert "event: error" in body
+        assert "upstream_answered" not in body
+
+
+def test_real_litellm_books_a_finished_stream_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Harness(monkeypatch, "backend", None) as h:
+        real = _RealLiteLLM(monkeypatch, "openrouter", [_TEXT, _STOP, _USAGE_ONLY])
+        h.proxy.anthropic_backend = real.backend
+        body = h.send([], **HOUR)
+        (outcome,) = h.outcomes
+        assert (outcome.status_code, outcome.uncached_input_tokens) == (200, 0)
+        assert (outcome.cache_read_tokens, outcome.cache_write_tokens) == (0, 2000)
+        assert h.tracker._last_turn_cache_ttl_seconds == 3600
+        assert "upstream_answered" not in body
+
+
+@pytest.mark.parametrize(
+    ("shape", "leaves"),
+    [
+        *((shape, "cancelled") for shape in REAL_SHAPES),
+        # A stream is closed between chunks, before LiteLLM reads a usage-only one.
+        ("usage on a text chunk", "closed"),
+        ("message_start", "closed"),
+    ],
+)
+def test_real_litellm_keeps_the_write_of_a_client_that_leaves(
+    monkeypatch: pytest.MonkeyPatch, shape: str, leaves: str
+) -> None:
+    import asyncio
+
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    proxy = create_app(ProxyConfig(cache_enabled=False)).state.proxy
+    tracker = PrefixCacheTracker("anthropic")
+    tracker._last_turn_cache_ttl_seconds = 300
+    tracker._pending_turn_cache_ttl_seconds = 3600
+    provider, frames = REAL_SHAPES[shape]
+
+    async def _leave() -> None:
+        left, got = asyncio.Event(), asyncio.Event()
+        real = _RealLiteLLM(monkeypatch, provider, frames, left.wait)
+        response = await proxy._stream_response_bedrock(
+            body={"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "x"}]},
+            headers={},
+            provider="anthropic",
+            model="m",
+            request_id="r",
+            original_tokens=1,
+            optimized_tokens=1,
+            tokens_saved=0,
+            transforms_applied=[],
+            tags={},
+            optimization_latency=0,
+            prefix_tracker=tracker,
+            backend=real.backend,
+        )
+
+        async def _read() -> None:
+            async for frame in response.body_iterator:
+                if b'"ok"' in frame:
+                    got.set()
+                    if leaves == "closed":
+                        break
+
+        reading = asyncio.create_task(_read())
+        try:
+            await asyncio.wait_for(got.wait(), 10)
+            if leaves == "closed":
+                await reading
+                await response.body_iterator.aclose()
+            else:
+                await _until(real.holds_usage)
+                assert real.holds_usage()
+                reading.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reading
+        finally:
+            left.set()
+
+    asyncio.run(_leave())
+    assert tracker._last_turn_cache_ttl_seconds == 3600
+
+
+@pytest.mark.parametrize("ends", ["breaks", "cancelled"])
+@pytest.mark.parametrize("shape", ["usage-only chunk", "usage on a text chunk"])
+def test_real_litellm_chat_stream_counts_from_its_reported_use(
+    monkeypatch: pytest.MonkeyPatch, shape: str, ends: str
+) -> None:
+    """``/v1/chat/completions`` keeps no TTL, only the time of the last cache use."""
+    import asyncio
+
+    with _Harness(monkeypatch, "chat backend", None) as h:
+        h.send(_chat(CHAT_USAGE))
+        h.clock.offset += 200
+        taken: list[Any] = []
+        left = asyncio.Event()
+
+        async def _stall() -> None:  # once the proxy is done with the first chunk
+            await _until(lambda: taken)
+            h.clock.offset += 900
+
+        frames = [_TEXT, _stall, REAL_SHAPES[shape][1][-1]]  # the last one has the usage
+        real = _RealLiteLLM(
+            monkeypatch,
+            "openrouter",
+            frames,
+            left.wait if ends == "cancelled" else lambda: _until(real.holds_usage),
+        )
+        stream = real.backend.stream_openai_message
+
+        async def _spy(body: dict, headers: dict) -> Any:
+            async for item in stream(body, headers):
+                yield item
+                taken.append(item)
+
+        monkeypatch.setattr(real.backend, "stream_openai_message", _spy)
+        h.proxy.anthropic_backend = real.backend
+
+        async def _cancel() -> None:
+            transport = httpx.ASGITransport(app=h.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1"
+            ) as client:
+                body = {
+                    "model": "gpt-4o",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hello"}],
+                }
+                sending = asyncio.create_task(
+                    client.post("/v1/chat/completions", headers=HEADERS, json=body)
+                )
+                await _until(real.holds_usage)
+                assert real.holds_usage()
+                sending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sending
+                left.set()
+
+        if ends == "cancelled":
+            h.client.portal.call(_cancel)
+        else:
+            body = h.send([])
+            assert "upstream_answered" not in body
+            assert h.statuses == [200, 502]
+        h.clock.offset += 30
+        assert h.idle() == 30
+
+
+def test_an_anyllm_chat_stream_that_breaks_counts_from_its_reported_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """any-llm hands each chunk on with its usage, so the forwarded bytes report it."""
+    with _Harness(monkeypatch, "chat backend", None) as h:
+        h.send(_chat(CHAT_USAGE))
+
+        def _stall() -> None:
+            h.clock.offset += 900
+
+        text, used = (
+            SimpleNamespace(model_dump=lambda chunk=chunk, **kw: chunk)
+            for chunk in (_TEXT, _USAGE_ONLY)
+        )
+        h.proxy.anthropic_backend = _real_backend(monkeypatch, "anyllm", text, _stall, used)
+        h.send([])
+        h.clock.offset += 30
+        assert h.idle() == 30
+        assert h.statuses == [200, 502]
+
+
+@pytest.mark.parametrize("chunks", [None, "absent", 7, [object(), {"usage": 1}]])
+def test_a_litellm_stream_without_readable_chunks_reports_nothing(chunks: Any) -> None:
+    from headroom.backends.litellm import _CacheUseRelay
+
+    relay = _CacheUseRelay()
+    assert relay.usage() is None  # refused: there is no stream
+    relay.stream = object() if chunks == "absent" else SimpleNamespace(chunks=chunks)
+    assert relay.usage() is None
 
 
 @pytest.mark.parametrize("breaks", [False, True])

@@ -113,6 +113,19 @@ def _note_cache_use(prefix_tracker: Any, usage: dict[str, Any]) -> None:
             prefix_tracker.record_cache_activity(read, write)
 
 
+def _note_relayed_cache_use(
+    prefix_tracker: Any, stream_state: dict[str, Any], usage: dict[str, Any] | None
+) -> None:
+    """Cache use a translating backend relays as it receives it.
+
+    For the tracker only: the outcome's counts come from the usage sent to the
+    client, which repeats or corrects these.
+    """
+    relayed = {**(usage or {}), "cache_use_noted": stream_state.get("cache_use_noted", 0)}
+    _note_cache_use(prefix_tracker, relayed)
+    stream_state["cache_use_noted"] = relayed["cache_use_noted"]
+
+
 def _note_unreported_cache_use(prefix_tracker: Any, stream_state: dict[str, Any]) -> None:
     """For a stream that broke before reporting any cache use: count it from
     when upstream started answering (``answer_started_at``, set only where cache
@@ -2683,7 +2696,10 @@ class StreamingMixin:
 
                 async for event in backend.stream_message(body, headers):
                     if event.event_type == UPSTREAM_ANSWERED:
-                        stream_state["answer_started_at"] = time.time()
+                        stream_state.setdefault("answer_started_at", time.time())
+                        _note_relayed_cache_use(
+                            prefix_tracker, stream_state, event.data.get("usage")
+                        )
                         continue
 
                     # Record TTFB on first event
@@ -2792,7 +2808,11 @@ class StreamingMixin:
 
                 completed_normally = stream_terminal and not stream_failed
 
-            except (GeneratorExit, asyncio.CancelledError):
+            except (GeneratorExit, asyncio.CancelledError) as e:
+                # What the backend had received but could no longer relay.
+                _note_relayed_cache_use(
+                    prefix_tracker, stream_state, getattr(e, "cache_usage", None)
+                )
                 # A client that hung up after the terminal event got the whole stream.
                 completed_normally = stream_terminal and not stream_failed
                 raise
@@ -3055,6 +3075,11 @@ class StreamingMixin:
 
             try:
                 async for sse_chunk in backend.stream_openai_message(body, headers):
+                    if not isinstance(sse_chunk, (str, bytes)):  # UPSTREAM_ANSWERED
+                        _note_relayed_cache_use(
+                            prefix_tracker, stream_state, sse_chunk.data.get("usage")
+                        )
+                        continue
                     chunk_bytes = sse_chunk.encode() if isinstance(sse_chunk, str) else sse_chunk
                     stream_state["sse_buffer"].extend(chunk_bytes)
                     if not full_sse_truncated and append_bounded_sse_bytes(
@@ -3074,7 +3099,10 @@ class StreamingMixin:
                 completed_normally = (
                     stream_state.get("stream_terminal", False) and not stream_failed
                 )
-            except (GeneratorExit, asyncio.CancelledError):
+            except (GeneratorExit, asyncio.CancelledError) as e:
+                _note_relayed_cache_use(
+                    prefix_tracker, stream_state, getattr(e, "cache_usage", None)
+                )
                 # A client that hung up after the terminal event got the whole stream.
                 stream_failed = stream_state.get("stream_failed", False)
                 completed_normally = (

@@ -90,7 +90,7 @@ class Backend(ABC):
 
         Yields:
             StreamEvent objects in Anthropic SSE format.
-            One ``UPSTREAM_ANSWERED`` may come between them.
+            Internal ``UPSTREAM_ANSWERED`` events may come between them.
         """
         ...
 
@@ -165,7 +165,7 @@ class Backend(ABC):
         self,
         body: dict[str, Any],
         headers: dict[str, str],
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamEvent]:
         """Stream an OpenAI-format chat completion.
 
         Yields SSE-formatted strings: 'data: {...}\\n\\n' for each chunk,
@@ -177,6 +177,7 @@ class Backend(ABC):
 
         Yields:
             SSE-formatted strings ready to send to client.
+            Internal ``UPSTREAM_ANSWERED`` events may come between them.
 
         Raises:
             NotImplementedError: If backend doesn't support OpenAI streaming.

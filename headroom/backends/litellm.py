@@ -701,6 +701,42 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     return usage
 
 
+class _CacheUseRelay:
+    """Finds the cache use a LiteLLM stream has received, whether or not it says so.
+
+    LiteLLM takes ``usage`` off the chunks it returns and sends one total after a
+    clean end, so a stream that breaks never shows it. It keeps what it received
+    in the stream's ``chunks``; each is looked at once.
+    """
+
+    def __init__(self) -> None:
+        self.stream: Any = None
+        self._seen = 0
+
+    def usage(self, *returned: Any) -> dict[str, Any] | None:
+        """Newest cache use since the last call. Never raises: callers may be
+        handling the stream's own exception."""
+        try:
+            kept = getattr(self.stream, "chunks", None)
+            new = kept[self._seen :] if isinstance(kept, list) else []
+            self._seen += len(new)
+            for chunk in (*returned, *reversed(new)):
+                mapped = _anthropic_usage_from_litellm(getattr(chunk, "usage", None))
+                if mapped.get("cache_read_input_tokens") or mapped.get(
+                    "cache_creation_input_tokens"
+                ):
+                    return mapped
+        except Exception as e:
+            logger.debug("Could not read cache use from a LiteLLM stream: %s", e)
+        return None
+
+
+def _cache_use_event(usage: dict[str, Any]) -> StreamEvent:
+    return StreamEvent(
+        event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED, "usage": usage}
+    )
+
+
 def _convert_anthropic_tool(tool: dict[str, Any]) -> dict[str, Any]:
     """Convert Anthropic tool format to OpenAI function format.
 
@@ -1935,6 +1971,7 @@ class LiteLLMBackend(Backend):
         original_model = body.get("model", "claude-3-5-sonnet-20241022")
         litellm_model = self.map_model_id(original_model)
         preserve_thinking = _is_anthropic_family_model(litellm_model)
+        cache_use = _CacheUseRelay()
 
         try:
             messages = self._convert_messages_for_litellm(
@@ -2034,6 +2071,7 @@ class LiteLLMBackend(Backend):
             # block the caller forever. setdefault so an explicit value wins.
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
+            cache_use.stream = response
             output_tokens = 0
             current_block_index = -1
             active_block_type: str | None = None  # only "text"; see _send_tools
@@ -2241,6 +2279,8 @@ class LiteLLMBackend(Backend):
                     yield StreamEvent(
                         event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED}
                     )
+                if (relayed := cache_use.usage(chunk)) is not None:
+                    yield _cache_use_event(relayed)
                 if hasattr(chunk, "usage") and chunk.usage:
                     cu = chunk.usage
                     final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
@@ -2395,7 +2435,13 @@ class LiteLLMBackend(Backend):
                 data={"type": "message_stop"},
             )
 
+        except asyncio.CancelledError as e:
+            # Nothing can be yielded now, so the exception carries it.
+            e.cache_usage = cache_use.usage()  # type: ignore[attr-defined]
+            raise
         except Exception as e:
+            if (relayed := cache_use.usage()) is not None:
+                yield _cache_use_event(relayed)
             error_message = format_exception_message(e)
             logger.error(f"LiteLLM streaming error: {error_message}")
             yield StreamEvent(
@@ -2642,13 +2688,15 @@ class LiteLLMBackend(Backend):
         self,
         body: dict[str, Any],
         headers: dict[str, str],
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamEvent]:
         """Stream OpenAI-format chat completion via LiteLLM.
 
-        Yields SSE-formatted strings ready to send to the client.
+        Yields SSE-formatted strings ready to send to the client, and internal
+        ``UPSTREAM_ANSWERED`` events for the proxy.
         """
         original_model = body.get("model", "gpt-4")
         litellm_model = self.map_model_id(original_model)
+        cache_use = _CacheUseRelay()
 
         try:
             kwargs: dict[str, Any] = {
@@ -2704,8 +2752,11 @@ class LiteLLMBackend(Backend):
             # block the caller forever. setdefault so an explicit value wins.
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
+            cache_use.stream = response
 
             async for chunk in response:
+                if (relayed := cache_use.usage()) is not None:
+                    yield _cache_use_event(relayed)
                 chunk_dict = chunk.model_dump(exclude_none=True, exclude_unset=True)
                 # Report the model the client requested, not the LiteLLM-mapped
                 # provider slug (e.g. "openrouter/qwen3",
@@ -2720,7 +2771,12 @@ class LiteLLMBackend(Backend):
 
             yield "data: [DONE]\n\n"
 
+        except asyncio.CancelledError as e:
+            e.cache_usage = cache_use.usage()  # type: ignore[attr-defined]
+            raise
         except Exception as e:
+            if (relayed := cache_use.usage()) is not None:
+                yield _cache_use_event(relayed)
             error_message = format_exception_message(e)
             logger.error(f"LiteLLM OpenAI streaming error: {error_message}")
             error_data = {
