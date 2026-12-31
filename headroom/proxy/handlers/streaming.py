@@ -192,6 +192,10 @@ def _new_round_state(sse_dialect: str) -> dict[str, Any]:
 def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
     """Add a server-side continuation round's usage to the turn's totals."""
     for key, value in round_usage.items():
+        if key == "cache_usage_reported":
+            # A flag, not a count: a later round's zeros do not fill in
+            # counters the first round left out.
+            continue
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # Gemini may report a counter as null; it adds nothing.
             stream_state[key] = (stream_state.get(key) or 0) + value

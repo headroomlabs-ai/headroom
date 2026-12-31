@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from headroom.cache.prefix_tracker import PrefixCacheTracker
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
@@ -1649,3 +1650,26 @@ async def test_receipts_off_is_byte_identical_to_a_stream_without_the_receipt() 
     receipt_indices = _receipt_block_indices(on_raw)
     assert receipt_indices, "the receipts-on stream carried no receipt block"
     assert _drop_blocks(on_raw, receipt_indices) == off_raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_reports", "claimed"), [(False, False), (True, True)])
+async def test_continuation_zeros_do_not_claim_a_cold_first_round(
+    first_reports: bool, claimed: bool
+) -> None:
+    """A first round without cache counters stays unknown when a later round reports 0/0."""
+    plain = b'"usage": {"input_tokens": 10, "output_tokens": 1}'
+    zeros = plain[:-1] + b', "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}'
+    first = _sse([TEXT, SAVE], "tool_use")
+    second = _sse([{"type": "text", "text": "Saved."}], "end_turn")
+    assert plain in first and plain in second
+    tracker = PrefixCacheTracker("anthropic")
+    proxy = _proxy(
+        [first.replace(plain, zeros) if first_reports else first, second.replace(plain, zeros)],
+        SAVE_RESULT,
+    )
+    await _client_raw(proxy, server_memory_tool_names=MEMORY_TOOLS, prefix_tracker=tracker)
+
+    assert proxy.http_client.send.await_count == 2
+    assert tracker.cache_has_record() is True
+    assert tracker.cache_known_cold() is claimed
