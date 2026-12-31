@@ -26,6 +26,7 @@ from headroom.proxy.turn_telemetry import note_server_retrieval
 
 from ..cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from .history_index import HistoryIndex
+from .slicing import slice_original, slicing_enabled
 from .tool_calls import (
     CCRToolCall,
     drop_tool_calls,
@@ -36,7 +37,7 @@ from .tool_calls import (
     responses_not_run_outputs,
     tool_call_id_for_provider,
 )
-from .tool_injection import CCR_TOOL_NAME, parse_tool_call
+from .tool_injection import CCR_TOOL_NAME, parse_tool_arguments, parse_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,16 @@ class ResponseHandlerConfig:
     continuation_timeout_ms: int = 120000
 
 
+def retrieval_payload(
+    hash_key: str, original: str, arguments: dict[str, Any], **extra: Any
+) -> dict[str, Any]:
+    """The body of a successful retrieval: the whole original, or the part asked for."""
+    if slicing_enabled():
+        original, notes = slice_original(original, arguments)
+        extra.update(notes)
+    return {"hash": hash_key, "original_content": original, **extra}
+
+
 def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRToolResult | None:
     """The original from the request's own history, or None.
 
@@ -137,7 +148,7 @@ def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRT
         content=json.dumps(
             # No original_item_count: history holds the text, not the
             # producer's item count (zero for prose, the array length for JSON).
-            {"hash": ccr_call.hash_key, "original_content": original},
+            retrieval_payload(ccr_call.hash_key, original, ccr_call.arguments),
             indent=2,
         ),
         success=True,
@@ -251,6 +262,7 @@ class CCRResponseHandler:
                     tool_call_id=tool_call_id_for_provider(call, provider),
                     hash_key=hash_key,
                     tool_name=tool_name,
+                    arguments=parse_tool_arguments(call, provider),
                 )
             )
         if not ccr_calls:
@@ -384,11 +396,12 @@ class CCRResponseHandler:
             entry = store.retrieve(ccr_call.hash_key)
             if entry:
                 content = json.dumps(
-                    {
-                        "hash": ccr_call.hash_key,
-                        "original_content": entry.original_content,
-                        "original_item_count": entry.original_item_count,
-                    },
+                    retrieval_payload(
+                        ccr_call.hash_key,
+                        entry.original_content,
+                        ccr_call.arguments,
+                        original_item_count=entry.original_item_count,
+                    ),
                     indent=2,
                 )
                 return CCRToolResult(
