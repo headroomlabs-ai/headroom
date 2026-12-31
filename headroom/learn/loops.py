@@ -176,14 +176,33 @@ def _canonical_signature(tc: ToolCall) -> str:
     return f"{tc.name.lower()}::{raw}"
 
 
-def _group_key(signature: str) -> str:
-    """Fixed-size grouping key for a canonical signature.
+def _group_key(identity: str) -> str:
+    """Fixed-size grouping key for a call identity.
 
-    The signature is lossless, so it can be as large as the tool input itself.
+    The identity is lossless, so it can be as large as the tool input itself.
     Hashing keeps the grouping tables bounded regardless of input size; the
-    digest is never surfaced, only used to bucket identical signatures.
+    digest is never surfaced, only used to bucket identical calls.
     """
-    return hashlib.blake2b(signature.encode("utf-8", "replace"), digest_size=16).hexdigest()
+    return hashlib.blake2b(identity.encode("utf-8", "replace"), digest_size=16).hexdigest()
+
+
+def _call_identity(tc: ToolCall, signature: str) -> str:
+    """What a call must share with another one to count as its repetition.
+
+    That is the signature, except for a successful Edit or Write. Those changed
+    the file, so ten different edits of one file are ten pieces of work and the
+    rest of the input has to match too. Failed ones group by file alone: an
+    agent that cannot match ``old_string`` usually tries a different one each
+    time. The signature itself stays the file, which is what a recommendation
+    about the loop names.
+    """
+    if tc.is_error or tc.name.lower() not in ("edit", "write"):
+        return signature
+    try:
+        rest = json.dumps(tc.input_data, sort_keys=True, default=repr, ensure_ascii=False)
+    except TypeError:  # unorderable keys, see _identity_input
+        rest = str(tc.input_data)
+    return f"{signature}::{rest}"
 
 
 def _fuzzy_signature(signature: str) -> str:
@@ -230,7 +249,7 @@ def detect_loops(
 ) -> list[LoopPattern]:
     """Detect repeated tool-call patterns across sessions.
 
-    Calls are grouped by canonical signature *within each session* (a loop is
+    Calls are grouped by :func:`_call_identity` *within each session* (a loop is
     a within-conversation phenomenon; the same command in two unrelated
     sessions is not a loop). Groups meeting ``min_occurrences`` become
     ``LoopPattern`` results, sorted by measured wasted tokens descending.
@@ -263,7 +282,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(sig)
+            key = _group_key(_call_identity(tc, sig))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by

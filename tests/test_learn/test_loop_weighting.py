@@ -760,6 +760,44 @@ class TestIdentityPreservesFieldBoundaries:
         assert _identity_input(call) == "a b c"
 
 
+class TestEditsOfOneFile:
+    """Different edits of one file are progress; the same or a failing one is not."""
+
+    def _edit(self, index: int, old: str, is_error: bool = False) -> ToolCall:
+        return ToolCall(
+            name="Edit",
+            tool_call_id=f"edit-{index}",
+            input_data={"file_path": "/repo/app.py", "old_string": old, "new_string": "x"},
+            output="x" * 400,
+            is_error=is_error,
+            output_bytes=400,
+            msg_index=index,
+        )
+
+    def _loops(self, calls: list[ToolCall]) -> list[LoopPattern]:
+        return detect_loops([SessionData(session_id="edits", tool_calls=calls)])
+
+    def test_distinct_successful_edits_are_not_a_loop(self):
+        assert self._loops([self._edit(i, f"line {i}") for i in range(5)]) == []
+
+    def test_distinct_successful_writes_are_not_a_loop(self):
+        calls = [
+            _call("Write", f"w-{i}", {"file_path": "/repo/a.md", "content": f"v{i}"}, msg_index=i)
+            for i in range(3)
+        ]
+        assert self._loops(calls) == []
+
+    def test_repeating_one_edit_is_still_a_loop(self):
+        loops = self._loops([self._edit(i, "same") for i in range(3)])
+        assert [(lp.count, lp.is_error_loop) for lp in loops] == [(3, False)]
+        assert loops[0].signature == "edit::/repo/app.py"
+
+    def test_failing_edits_of_one_file_are_still_an_error_loop(self):
+        calls = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
+        calls.append(self._edit(3, "found it"))
+        assert [(lp.count, lp.is_error_loop) for lp in self._loops(calls)] == [(3, True)]
+
+
 def _mixed_calls() -> list[ToolCall]:
     return [
         _call("Read", "call_r0", {"file_path": "/repo/a.py"}, msg_index=0),
