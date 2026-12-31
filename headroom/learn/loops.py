@@ -94,13 +94,24 @@ _READ_VALUE_OPTIONS: dict[str, frozenset[str]] = {
         {"-n", "-c", "--lines", "--bytes", "-s", "--sleep-interval", "--pid"}
         | {"--max-unchanged-stats"}
     ),
-    "nl": frozenset({"-i", "-l", "-v", "-w", "-b", "-d", "-f", "-h", "-n", "-s"}),
-    "less": frozenset({"-b", "-h", "-j", "-x", "-y", "-z"}),
-    "more": frozenset({"-n"}),
+    "nl": frozenset(
+        {"-i", "-l", "-v", "-w", "-b", "-d", "-f", "-h", "-n", "-s"}
+        | {"--line-increment", "--join-blank-lines", "--starting-line-number"}
+        | {"--number-width", "--body-numbering", "--section-delimiter"}
+        | {"--footer-numbering", "--header-numbering", "--number-format", "--number-separator"}
+    ),
+    "less": frozenset(
+        {"-b", "-h", "-j", "-x", "-y", "-z"}
+        | {"--buffers", "--max-back-scroll", "--jump-target", "--tabs", "--max-forw-scroll"}
+        | {"--window", "--shift"}
+    ),
+    "more": frozenset({"-n", "--lines"}),
     "bat": frozenset({"-H", "--highlight-line", "--tabs", "--terminal-width"}),
 }
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
+# Short options written together (`head -qn 10`): the last one may take a value.
+_SHORT_OPTION_CLUSTER_RE = re.compile(r"^-[A-Za-z]{2,}$")
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
 _WINDOWS_DIR_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
 
@@ -233,8 +244,12 @@ def _read_program(words: list[str]) -> str | None:
 
 
 def _takes_value(program: str, option: str) -> bool:
+    """Whether ``option`` consumes the next word, so a number there is a limit."""
     options = _READ_VALUE_OPTIONS.get(program, frozenset())
-    return option in options or option.lower() in _GET_CONTENT_VALUE_OPTIONS
+    if option in options or option.lower() in _GET_CONTENT_VALUE_OPTIONS:
+        return True
+    # `-qn 10` is `-q -n 10`: in a cluster, only the last letter can take a value.
+    return bool(_SHORT_OPTION_CLUSTER_RE.match(option)) and f"-{option[-1]}" in options
 
 
 def _read_operands(words: list[str]) -> list[tuple[int, str]]:

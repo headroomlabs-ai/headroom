@@ -993,6 +993,9 @@ class TestShellCallsNameTheirFiles:
             # Extensionless files named by a number are files, not limits.
             [(f"cat {n}", "/repo") for n in range(3)],
             [(f"cat -n {n}", "/repo") for n in range(3)],
+            # `-q` takes no value, so the number after it is still a file.
+            [(f"head -q {n}", "/repo") for n in range(3)],
+            [(f"head -qn 5 {n}", "/repo") for n in range(3)],
             [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
         ],
         ids=[
@@ -1003,6 +1006,8 @@ class TestShellCallsNameTheirFiles:
             "workdirs",
             "numeric-names",
             "numeric-names-with-flag",
+            "numeric-names-after-switch",
+            "numeric-names-after-grouped-limit",
             "windows-numeric-names",
         ],
     )
@@ -1020,6 +1025,11 @@ class TestShellCallsNameTheirFiles:
             # A limit on a file named by a number still collapses; the name does not.
             [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
             [(f"Get-Content -TotalCount {5 * (n + 1)} 0", "C:\\repo") for n in range(3)],
+            # A limit given through grouped short options or a long option name.
+            [(f"head -qn {10 * (n + 1)} /etc/hosts", "/repo") for n in range(3)],
+            [(f"tail -fn {10 * (n + 1)} logs/app.log", "/repo") for n in range(3)],
+            [(f"more --lines {10 * (n + 1)} notes.txt", "/repo") for n in range(3)],
+            [(f"nl --starting-line-number {n + 1} notes.txt", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1028,6 +1038,10 @@ class TestShellCallsNameTheirFiles:
             "trailing-slash",
             "numeric-name-tail-limit",
             "numeric-name-totalcount",
+            "grouped-short-options",
+            "grouped-short-options-tail",
+            "more-long-lines",
+            "nl-long-option",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
@@ -1058,6 +1072,7 @@ class TestShellCallsNameTheirFiles:
         [
             ("cat /repo/notes.txt", ("/repo", "/repo/src", "/repo/tests")),
             ("tail -n 20 /var/log/app.log", ("/repo", "/tmp", "/srv")),
+            ("head -qn 10 /etc/hosts", ("/repo", "/tmp", "/srv")),
             ("Get-Content C:\\repo\\notes.txt", ("C:\\repo", "C:\\repo\\src", "D:\\")),
         ],
     )
