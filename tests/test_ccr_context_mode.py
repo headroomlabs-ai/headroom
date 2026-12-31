@@ -275,6 +275,7 @@ def test_by_default_callers_that_cannot_read_the_request_keep_a_copy(
     for body, path in [
         (_request(tools=[{"name": "mcp__headroom__headroom_retrieve"}]), "/v1/messages"),
         (_request(), "/v1/compress"),
+        (_request(tools=[{"name": "headroom_retrieve"}]), "/v1/messages"),  # a plugin's own
     ]:
         context_mode.SAVED.clear()
         token = context_mode._state.set(context_mode.RequestState(path=path))
@@ -285,6 +286,17 @@ def test_by_default_callers_that_cannot_read_the_request_keep_a_copy(
             pass
         context_mode._state.reset(token)
         assert (context_mode.SAVED.keys() == [KEY]) is kept
+
+
+@pytest.mark.parametrize("tool, cut", [("mcp__headroom__headroom_retrieve", False), ("", True)])
+def test_a_caller_that_needs_a_copy_is_not_cut_when_it_does_not_fit(
+    monkeypatch, tool: str, cut: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "100")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    seen = _run(_request(tools=[{"name": tool}]))
+    assert ("refused" not in seen) is cut
 
 
 def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:

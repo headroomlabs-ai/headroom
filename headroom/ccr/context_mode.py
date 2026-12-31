@@ -181,6 +181,9 @@ class RequestState:
     no_resend: bool = False
     #: The client's own retrieval tool is answered without this request.
     own_tool: bool = False
+    #: The client sent a tool with the proxy's own name. The proxy answers it, but
+    #: a plugin (openclaw, opencode, hermes) may also fetch by ID itself.
+    same_named_tool: bool = False
     #: A ``/v1/compress`` call: a later retrieval will not see its messages.
     compression_only: bool = False
     _history: HistoryIndex | None = None
@@ -190,14 +193,17 @@ class RequestState:
         """True when a cut could not be given back once this request ends."""
         if late_copy():
             return False
-        unreadable = self.own_tool or self.compression_only
-        return self.no_resend or (unreadable and not self.copy_for_them)
+        return self.no_resend or (self.must_copy and not self.copy_for_them)
 
     @property
     def copy_for_them(self) -> bool:
         """By default, those who cannot read the request keep today's copy."""
-        unreadable = self.own_tool or self.compression_only
-        return unreadable and _setting() == "" and state_level() != "none"
+        wanted = self.must_copy or self.same_named_tool
+        return wanted and _setting() == "" and state_level() != "none"
+
+    @property
+    def must_copy(self) -> bool:
+        return self.own_tool or self.compression_only
 
     @property
     def history(self) -> HistoryIndex:
@@ -216,6 +222,8 @@ def current() -> RequestState | None:
 
 def note_request(raw: bytes, body: dict[str, Any]) -> None:
     """Record the request being served as the source of its originals."""
+    from .tool_calls import has_ccr_retrieve_tool  # imports this module
+
     state = current()
     if state is None or not isinstance(body, dict):
         return
@@ -225,6 +233,7 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
     state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
     state.compression_only = _compression_only(state.path, body)
     state.own_tool = has_own_retrieval_tool(body)
+    state.same_named_tool = has_ccr_retrieve_tool(body.get("tools"))
 
 
 def _compression_only(path: str, body: dict[str, Any]) -> bool:
@@ -284,16 +293,20 @@ class ContextBackend:
         if state is None:  # no request to read it back from
             if _setting() or state_level() == "none":
                 return False
-            SAVED.put(hash_key, entry)
-            return True
+            return SAVED.put(hash_key, entry)
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
-        if state.keep_originals:
+        if state.keep_originals or not self._copied(state, hash_key, entry):
             return False
         state.entries[hash_key] = entry
-        if state.copy_for_them:
-            SAVED.put(hash_key, entry)
         return True
+
+    @staticmethod
+    def _copied(state: RequestState, hash_key: str, entry: CompressionEntry) -> bool:
+        """False when a caller that needs a copy cannot have one: it did not fit."""
+        if not state.copy_for_them:
+            return True
+        return SAVED.put(hash_key, entry, protect=state.entries) or not state.must_copy
 
     def live(self, hash_key: str) -> bool:
         """Whether an already-compressed text carrying this ID may be reused.
@@ -307,9 +320,9 @@ class ContextBackend:
         if entry is None:
             return False
         if state is not None:
+            if not self._copied(state, hash_key, entry):
+                return False
             state.entries[hash_key] = entry
-            if state.copy_for_them:
-                SAVED.put(hash_key, entry)
         return True
 
     def delete(self, hash_key: str) -> bool:

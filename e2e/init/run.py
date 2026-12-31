@@ -45,37 +45,12 @@ from e2e._lib import (  # noqa: E402
     run_cases,
 )
 from headroom.cli import init as init_cli  # noqa: E402
-from headroom.install.runtime import resolve_headroom_command  # noqa: E402
 
 # ----- helpers reused across cases --------------------------------------------
 
 # Docker image builds the workspace at /workspace; the marketplace source
 # falls back to that repo checkout when a local marketplace manifest is found.
 REPO_ROOT_IN_CONTAINER = Path("/workspace")
-
-
-def _expected_headroom_mcp_calls(proxy_url: str) -> list[list[str]]:
-    # The harness restores PATH before assertions, but `headroom init` ran with a
-    # scrubbed PATH where the console-script entrypoint may be unavailable.
-    prefix = [
-        "mcp",
-        "add",
-        "headroom",
-        "-s",
-        "user",
-        "-e",
-        f"HEADROOM_PROXY_URL={proxy_url}",
-        "--",
-    ]
-    variants = [
-        [*prefix, *resolve_headroom_command(), "mcp", "serve"],
-        [*prefix, sys.executable, "-P", "-m", "headroom.cli", "mcp", "serve"],
-    ]
-    deduped: list[list[str]] = []
-    for variant in variants:
-        if variant not in deduped:
-            deduped.append(variant)
-    return deduped
 
 
 def _read_jsonl(path: Path) -> list[dict[str, object]]:
@@ -137,21 +112,13 @@ def _verify_claude_local(ctx: CaseContext) -> None:
         for record in _read_jsonl(ctx.shim_log)
         if record["tool"] == "claude" and record["argv"] != ["--version"]
     ]
-    # `init` auto-registers the headroom MCP server after the marketplace
-    # install (see d9d8972 — keeps `[Retrieve more: hash=…]` markers from
-    # being dead pointers for users who never ran `headroom mcp install`).
-    # The `-e HEADROOM_PROXY_URL=…` arg is only emitted when the proxy
-    # port differs from the 8787 default; this case uses --port 9011.
-    expected_prefix = [
+    # No MCP server: the proxy answers `[Retrieve more: hash=…]` from the
+    # request itself (context mode, the default).
+    expected = [
         ["plugin", "marketplace", "add", str(REPO_ROOT_IN_CONTAINER)],
         ["plugin", "install", "headroom@headroom-marketplace", "--scope", "local"],
     ]
-    expected_mcp_calls = _expected_headroom_mcp_calls("http://127.0.0.1:9011")
-    if (
-        len(claude_calls) != 3
-        or claude_calls[:2] != expected_prefix
-        or claude_calls[2] not in expected_mcp_calls
-    ):
+    if claude_calls != expected:
         raise AssertionError(f"Unexpected Claude install commands: {claude_calls}")
 
 

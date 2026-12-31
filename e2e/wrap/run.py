@@ -598,14 +598,10 @@ def verify_codex_wrap(
         timeout=120,
     )
     config_path = Path(base_env["HOME"]) / ".codex" / "config.toml"
+    durable_config = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     assert_true(
-        config_path.exists(),
-        "Codex wrap should persist its MCP setup in the durable Codex home",
-    )
-    durable_config = config_path.read_text(encoding="utf-8")
-    assert_true(
-        "[mcp_servers.headroom]" in durable_config,
-        "Codex wrap should persist the Headroom MCP server",
+        "[mcp_servers.headroom]" not in durable_config,
+        "Codex wrap should not register the Headroom MCP server in context mode, the default",
     )
     assert_true(
         'model_provider = "headroom"' not in durable_config
