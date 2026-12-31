@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 _BLOCK_EVENTS = ("content_block_start", "content_block_delta", "content_block_stop")
 _TAIL_EVENTS = ("message_delta", "message_stop")
+THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 # Same budget as the proxy's SSE reconstruction buffer. Legitimate streams
 # retain a few KiB at most: one partial frame plus the memory calls' input.
@@ -60,6 +61,34 @@ DEFAULT_MAX_RETAINED_BYTES = 10 * 1024 * 1024
 
 class MemoryToolStreamOverflowError(Exception):
     """The filter would have to retain more than ``max_retained_bytes``."""
+
+
+def drop_hidden_round_thinking(final: Any, first: Any) -> Any:
+    """``final`` without the thinking written after a tool round the client never saw.
+
+    A thinking block is signed over the conversation that produced it. One from
+    a continuation round follows a proxy-run call and result that the client's
+    history lacks, so the client's next request is rejected with a 400 ("bound
+    to a different conversation", or "cannot be modified" when two rounds'
+    blocks end up side by side). Only thinking from ``first``, the reply to the
+    client's own request, can be sent back. Returns ``final`` itself when there
+    is nothing to drop.
+    """
+    if final is first or not isinstance(final, dict) or not isinstance(first, dict):
+        return final
+    content = final.get("content")
+    if not isinstance(content, list):
+        return final
+    replayable = first.get("content")
+    if not isinstance(replayable, list):
+        replayable = []
+    kept = [
+        block
+        for block in content
+        if not (isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES)
+        or block in replayable
+    ]
+    return final if len(kept) == len(content) else {**final, "content": kept}
 
 
 def _parse_frame(frame: bytes) -> tuple[str | None, dict[str, Any] | None]:
@@ -222,6 +251,8 @@ class MemoryToolStreamFilter:
             dropping the client call for the model to re-issue, which is
             only possible while that call has not reached the client.
             Text before the first tool call still streams live.
+        hide_thinking: True for continuation rounds, whose thinking the
+            client could not send back; see ``drop_hidden_round_thinking``.
     """
 
     def __init__(
@@ -232,10 +263,14 @@ class MemoryToolStreamFilter:
         forward_message_start: bool = True,
         max_retained_bytes: int | None = None,
         hold_tool_use: bool = False,
+        hide_thinking: bool = False,
     ) -> None:
         self._tool_names = frozenset(tool_names)
         self._hold_tool_use = hold_tool_use
         self._holding = False
+        self._hide_thinking = hide_thinking
+        # Upstream indices of thinking blocks left out of the client's stream.
+        self._hidden_thinking: set[int] = set()
         # Frames held from the first tool_use on, with their upstream index;
         # client indices are assigned when they are released.
         self._held: list[tuple[str, dict[str, Any], bytes, int]] = []
@@ -420,6 +455,14 @@ class MemoryToolStreamFilter:
                 self._hidden_stopped.discard(upstream_index)
                 self._holding = self._hold_tool_use
                 return None
+            self._hidden_thinking.discard(upstream_index)
+            if (
+                self._hide_thinking
+                and isinstance(block, dict)
+                and block.get("type") in THINKING_BLOCK_TYPES
+            ):
+                self._hidden_thinking.add(upstream_index)
+                return None
             is_tool_use = isinstance(block, dict) and block.get("type") == "tool_use"
             if self._hold_tool_use and (self._holding or is_tool_use):
                 self._holding = True
@@ -431,6 +474,8 @@ class MemoryToolStreamFilter:
                 self._index_map[upstream_index] = self.next_index
                 self.next_index += 1
 
+        if upstream_index in self._hidden_thinking:
+            return None
         if upstream_index in self._hidden:
             delta = payload.get("delta")
             if (
