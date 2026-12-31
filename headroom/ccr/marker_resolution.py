@@ -77,7 +77,11 @@ def resolve_markers_in_response(response: Any, *, store: CompressionStore | None
     if isinstance(response, list):
         return [resolve_markers_in_response(item, store=resolved_store) for item in response]
     if isinstance(response, dict):
-        if response.get("type") in ("thinking", "redacted_thinking"):
+        # By shape, not type alone: a tool's own arguments may use the same type.
+        kind = response.get("type")
+        if (kind == "thinking" and "signature" in response) or (
+            kind == "redacted_thinking" and "data" in response
+        ):
             return response
         return {
             key: resolve_markers_in_response(value, store=resolved_store)
