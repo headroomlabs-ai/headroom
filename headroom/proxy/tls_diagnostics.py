@@ -29,8 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator, Mapping, MutableMapping
-from contextlib import contextmanager
+from collections.abc import Mapping, MutableMapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -636,26 +635,89 @@ def bracketed_ipv6_no_proxy_exclusions(
     return tuple(exclusions)
 
 
-@contextmanager
-def _temporarily_sanitized_no_proxy(
-    environ: MutableMapping[str, str],
-) -> Iterator[list[str]]:
-    """Sanitize ``NO_PROXY`` only while httpx reads it, then restore.
+def _snapshot_proxies(environ: Mapping[str, str]) -> dict[str, str]:
+    """``urllib.request.getproxies_environment`` over a private snapshot.
 
-    httpx parses the environment once, at client construction. Rewriting
-    it permanently broke other consumers: ``urllib.request.proxy_bypass``
-    (and WebSocket proxy discovery built on it) no longer recognised
-    ``[fd00::1]:8080`` once it became ``all://[fd00::1]:8080``. Restoring
-    the original values immediately after construction keeps the
-    operator's exclusion usable process-wide.
+    Same two passes (any case variant first, then names ending in
+    lowercase ``_proxy``, where an empty value clears), plus the CGI
+    ``HTTP_PROXY`` guard, but reading only ``environ`` -- never the
+    process environment.
     """
-    originals = {name: environ[name] for name in environ if name.lower() == "no_proxy"}
-    written = sanitize_no_proxy_env(environ)
-    try:
-        yield written
-    finally:
-        for name, value in originals.items():
-            environ[name] = value
+    proxies: dict[str, str] = {}
+    environment: list[tuple[str, str, str]] = []
+    for name, value in environ.items():
+        if len(name) > 5 and name[-6] == "_" and name[-5:].lower() == "proxy":
+            proxy_name = name[:-6].lower()
+            environment.append((name, value, proxy_name))
+            if value:
+                proxies[proxy_name] = value
+    if "REQUEST_METHOD" in environ:
+        proxies.pop("http", None)
+    for name, value, proxy_name in environment:
+        if name[-6:] == "_proxy":
+            if value:
+                proxies[proxy_name] = value
+            else:
+                proxies.pop(proxy_name, None)
+    return proxies
+
+
+def _snapshot_proxy_mounts(
+    environ: Mapping[str, str], httpx: Any, kwargs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Proxy mounts httpx would build from the environment, from a snapshot.
+
+    Mirrors ``httpx._utils.get_environment_proxies`` (scheme proxies,
+    then ``NO_PROXY`` bypass mounts, ``*`` disabling proxies entirely)
+    but over a private, sanitized copy of ``environ``: the process
+    environment is never rewritten, not even during construction, so
+    other threads keep seeing the operator's original entries (a
+    temporary rewrite made ``urllib.request.proxy_bypass`` return
+    False for an excluded destination while a watchdog rebuild was
+    constructing its client). Bypass entries that are not bracketed
+    IPv6 keep httpx's own mount spellings; bracketed entries are
+    sanitized in the copy only, and the client subclass applies them
+    with effective-port matching.
+    """
+    import ipaddress
+
+    snapshot = dict(environ)
+    sanitize_no_proxy_env(snapshot)
+    proxy_info = _snapshot_proxies(snapshot)
+    proxy_urls: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        if proxy_info.get(scheme):
+            hostname = proxy_info[scheme]
+            proxy_urls[f"{scheme}://"] = hostname if "://" in hostname else f"http://{hostname}"
+    for hostname in (h.strip() for h in proxy_info.get("no", "").split(",")):
+        if hostname == "*":
+            return {}
+        if not hostname:
+            continue
+        if "://" in hostname:
+            proxy_urls[hostname] = None
+            continue
+        try:
+            version = ipaddress.ip_address(hostname).version
+        except ValueError:
+            version = 0
+        if version == 6:
+            proxy_urls[f"all://[{hostname}]"] = None
+        elif version == 4 or hostname.lower() == "localhost":
+            proxy_urls[f"all://{hostname}"] = None
+        else:
+            proxy_urls[f"all://*{hostname}"] = None
+    transport_kwargs = {
+        key: kwargs[key] for key in ("verify", "cert", "http1", "http2", "limits") if key in kwargs
+    }
+    return {
+        pattern: (
+            None
+            if url is None
+            else httpx.AsyncHTTPTransport(proxy=url, trust_env=False, **transport_kwargs)
+        )
+        for pattern, url in proxy_urls.items()
+    }
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
@@ -667,35 +729,53 @@ def build_no_proxy_ipv6_async_client(environ: MutableMapping[str, str], **kwargs
     ``NO_PROXY`` entries without rewriting the process environment.
 
     With no bracketed entries this is a plain ``httpx.AsyncClient``.
-    Otherwise the environment is sanitized only for the construction
-    (httpx cannot parse ``[::1]`` and would kill startup, #5404) and
-    restored immediately after; a client subclass then applies the
-    bracketed exclusions itself, matching the request's *effective*
-    port. That covers what httpx's own mounts cannot: an explicit
-    default port (``[fd00::1]:443``) never matches a request URL whose
-    default port httpx drops, and httpx 0.25 prefixes scheme-qualified
+    Otherwise routing is built from a private snapshot of the
+    environment (httpx cannot parse ``[::1]`` and would kill startup,
+    #5404): proxy mounts are derived from the sanitized copy and
+    passed explicitly with ``trust_env=False``, so httpx never reads
+    -- and this factory never rewrites -- the process environment,
+    not even during construction. Other threads therefore keep
+    seeing the operator's original entries throughout a watchdog
+    rebuild. A client subclass then applies the bracketed exclusions
+    itself, matching the request's *effective* port. That covers
+    what httpx's own mounts cannot: an explicit default port
+    (``[fd00::1]:443``) never matches a request URL whose default
+    port httpx drops, and httpx 0.25 prefixes scheme-qualified
     entries with ``all://*``, so the rewritten entry matches nothing.
-    Non-matching ports fall through to httpx's normal selection, so
-    they keep using the proxy. An explicitly configured proxy (or
-    explicit mounts, or ``trust_env=False``) takes precedence: the
-    exclusions are not applied around a proxy the operator configured
-    directly, e.g. via ``--http-proxy``.
+    Non-matching ports fall through to the snapshot mounts, so they
+    keep using the proxy. An explicitly configured proxy takes
+    precedence: the exclusions are not applied around a proxy the
+    operator configured directly, e.g. via ``--http-proxy``.
+    Explicit mounts keep their precedence over the snapshot mounts.
     """
     import httpx
 
-    if (
-        kwargs.get("proxy") is not None
-        or kwargs.get("mounts") is not None
-        or kwargs.get("trust_env") is False
-    ):
-        # httpx still parses the environment for mounts even then, so
-        # sanitize during construction (restored after) to avoid the
-        # bracketed-entry crash without applying the exclusions.
-        with _temporarily_sanitized_no_proxy(environ):
-            return httpx.AsyncClient(**kwargs)
+    if kwargs.get("proxy") is not None or kwargs.get("trust_env") is False:
+        # httpx does not read the environment for proxies in either
+        # case, so the bracketed entries cannot crash construction.
+        return httpx.AsyncClient(**kwargs)
     exclusions = bracketed_ipv6_no_proxy_exclusions(environ)
     if not exclusions:
+        # httpx parses the effective value fine without bracketed
+        # entries, explicit mounts included.
         return httpx.AsyncClient(**kwargs)
+
+    # Snapshot path: derive routing privately and stop httpx reading
+    # the process environment at all. Preserve httpx's trust_env SSL
+    # behaviour from the same snapshot when verify was left default.
+    if kwargs.get("verify", True) is True:
+        if environ.get("SSL_CERT_FILE"):
+            kwargs["verify"] = ssl.create_default_context(cafile=environ["SSL_CERT_FILE"])
+        elif environ.get("SSL_CERT_DIR"):
+            kwargs["verify"] = ssl.create_default_context(capath=environ["SSL_CERT_DIR"])
+    if kwargs.get("transport") is None:
+        mounts = _snapshot_proxy_mounts(environ, httpx, kwargs)
+        if kwargs.get("mounts") is not None:
+            mounts.update(kwargs["mounts"])
+        kwargs["mounts"] = mounts
+        kwargs["trust_env"] = False
+    # With an explicit transport httpx already ignores environment
+    # proxies, so only the subclass exclusions are added.
 
     global _no_proxy_ipv6_client_cls
     if _no_proxy_ipv6_client_cls is None:
@@ -713,7 +793,6 @@ def build_no_proxy_ipv6_async_client(environ: MutableMapping[str, str], **kwargs
 
         _no_proxy_ipv6_client_cls = _NoProxyIPv6AsyncClient
 
-    with _temporarily_sanitized_no_proxy(environ):
-        client = _no_proxy_ipv6_client_cls(**kwargs)
+    client = _no_proxy_ipv6_client_cls(**kwargs)
     client._no_proxy_ipv6_exclusions = exclusions
     return client
