@@ -82,6 +82,41 @@ def test_scan_survives_null_message_line(tmp_path: Path) -> None:
     assert session.total_input_tokens == 100
 
 
+def test_reply_split_over_lines_counts_its_tokens_once(tmp_path: Path) -> None:
+    # Claude Code writes one line per content block of a reply. Every line has
+    # the reply's message id and repeats its whole usage.
+    def line(message_id: str | None, block: dict, output_tokens: int) -> dict:
+        usage = {
+            "input_tokens": 5,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 100,
+            "output_tokens": output_tokens,
+        }
+        message = {"content": [block], "usage": usage}
+        return {
+            "type": "assistant",
+            "message": message | ({"id": message_id} if message_id else {}),
+        }
+
+    text = {"type": "text", "text": "reading"}
+    call = {"type": "tool_use", "id": "u1", "name": "Read", "input": {"file_path": "/a.py"}}
+    path = tmp_path / "main-uuid.jsonl"
+    lines = [
+        line("msg_1", text, 40),
+        line("msg_1", call, 50),  # an earlier line can hold a lower count
+        line("msg_2", text, 7),
+        line(None, text, 3),  # without an id every line counts
+        line(None, text, 3),
+    ]
+    path.write_text("\n".join(json.dumps(entry) for entry in lines))
+
+    session = ClaudeCodePlugin()._scan_session(path)
+
+    assert session is not None
+    assert session.total_input_tokens == 4 * 1105
+    assert session.total_output_tokens == 50 + 7 + 3 + 3
+
+
 def test_list_tool_result_content_is_read_as_its_text(tmp_path: Path) -> None:
     # MCP, Agent and image Read results are stored as a list of blocks. The
     # output is their text, not the list's repr with an image's base64 in it.
