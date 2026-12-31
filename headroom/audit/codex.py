@@ -2,7 +2,7 @@
 
 Codex has no structured Read tool: it reads files through shell commands
 (``cat``, ``sed -n 'a,bp'``, ``head``/``tail``, ``nl``). This module
-classifies ``exec_command`` calls in Codex session transcripts
+classifies ``exec_command`` and ``shell_command`` calls in Codex session transcripts
 (``~/.codex/sessions/**/*.jsonl``) and measures the read pattern so the
 read-maturation mechanism can be sized for Codex workloads.
 
@@ -109,6 +109,20 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
     return None
 
 
+def classify_codex_call(payload: dict) -> tuple[str, str | None, bool]:
+    """Extract the command from either Codex shell tool."""
+    try:
+        args = json.loads(payload.get("arguments", "{}"))
+    except (json.JSONDecodeError, TypeError):
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    cmd = args.get("cmd" if payload["name"] == "exec_command" else "command")
+    if isinstance(cmd, list):
+        cmd = cmd[-1] if cmd else ""
+    return classify_command(cmd if isinstance(cmd, str) else "", args.get("workdir", ""))
+
+
 def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool]:
     """Classify a shell command: (category, file_path|None, is_partial).
 
@@ -182,14 +196,8 @@ def audit_codex(root: Path) -> CodexAuditReport:
                     saw_lines = True
                     pl = line.get("payload") or {}
                     t = pl.get("type")
-                    if t == "function_call" and pl.get("name") == "exec_command":
-                        try:
-                            args = json.loads(pl.get("arguments", "{}"))
-                        except (json.JSONDecodeError, TypeError):
-                            args = {}
-                        cat, fpath, partial = classify_command(
-                            args.get("cmd", ""), args.get("workdir", "")
-                        )
+                    if t == "function_call" and pl.get("name") in ("exec_command", "shell_command"):
+                        cat, fpath, partial = classify_codex_call(pl)
                         r.exec_calls += 1
                         calls[cat] += 1
                         pending[pl.get("call_id", "")] = cat
@@ -234,7 +242,7 @@ def render_codex_text(r: CodexAuditReport) -> str:
     total = r.total_output_bytes or 1
     out: list[str] = []
     out.append("── codex read-pattern audit ──")
-    out.append(f"  sessions: {r.sessions}, exec_command calls: {r.exec_calls}")
+    out.append(f"  sessions: {r.sessions}, shell calls: {r.exec_calls}")
     out.append(f"  output bytes by category ({total / 1e6:.1f}MB total):")
     for cat, b in r.bytes_by_category.items():
         out.append(f"    {cat:<12} {b / 1e6:>6.2f}MB  {100 * b / total:.1f}%")

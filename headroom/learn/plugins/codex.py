@@ -165,10 +165,10 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                     parsed = {"raw": str(raw_args)}
 
                 # Codex-specific: extract command from shell args
-                if name == "shell" and "command" in parsed:
+                if name in ("shell", "shell_command") and "command" in parsed:
                     cmd = parsed["command"]
                     if isinstance(cmd, list):
-                        parsed["command"] = cmd[-1] if cmd else ""
+                        parsed = {**parsed, "command": cmd[-1] if cmd else ""}
                     name = "Bash"
                 else:
                     name = normalize_tool_name(name)
@@ -311,10 +311,10 @@ def _parse_codex_arguments(payload: dict) -> dict:
 
 def _normalize_codex_tool(name: str, parsed: dict) -> tuple[str, dict]:
     """Normalize modern Codex tool names to the cross-agent schema."""
-    if name == "shell" and "command" in parsed:
+    if name in ("shell", "shell_command") and "command" in parsed:
         cmd = parsed["command"]
         if isinstance(cmd, list):
-            parsed["command"] = cmd[-1] if cmd else ""
+            parsed = {**parsed, "command": cmd[-1] if cmd else ""}
         return "Bash", parsed
 
     if name == "exec_command" and "cmd" in parsed:

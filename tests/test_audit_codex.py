@@ -217,5 +217,65 @@ class TestCli:
         assert json.loads(res.output)["read_calls"] == 3
 
 
+def _shell_command_call(call_id: str, command: str, workdir: str = "/repo") -> str:
+    return json.dumps(
+        {
+            "payload": {
+                "type": "function_call",
+                "name": "shell_command",
+                "call_id": call_id,
+                "arguments": json.dumps(
+                    {"command": command, "workdir": workdir, "timeout_ms": 10000}
+                ),
+            }
+        }
+    )
+
+
+class TestCodexShellCommandSupport:
+    """Regression tests for headroomlabs-ai/headroom#5442 (shell_command support)."""
+
+    def test_audit_and_maturation_count_shell_command_calls(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        content = "line\n" * 600
+        lines = [
+            _shell_command_call("s1", "cat src/foo.py"),
+            _output("s1", content),
+            _shell_command_call("s2", "sed -n '1,50p' src/foo.py"),
+            _output("s2", content[:300]),
+            _shell_command_call("s3", "rg -n 'def ' src/"),
+            _output("s3", "src/foo.py:1:def x():"),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-shell.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.sessions == 1
+        assert r.exec_calls == 3
+        assert r.read_calls == 2
+        assert r.reads_partial == 1
+        assert r.rereads_same_path == 1
+        assert r.calls_by_category["search"] == 1
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
+        assert m.rereads_partial == 1
+        assert m.big_reads == 1
+
+    def test_learn_normalizes_shell_command_to_bash(self):
+        from headroom.learn._shared import normalize_tool_name
+        from headroom.learn.plugins.codex import _normalize_codex_tool
+
+        assert normalize_tool_name("shell_command") == "Bash"
+        tool, args = _normalize_codex_tool(
+            "shell_command", {"command": "pytest -q", "workdir": "/repo", "timeout_ms": 10000}
+        )
+        assert tool == "Bash"
+        assert args["command"] == "pytest -q"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
