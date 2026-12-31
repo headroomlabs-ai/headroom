@@ -1496,7 +1496,7 @@ class PrefixCacheTracker:
         ``cache_has_record``.)
         """
         state = self._request_turn_state()
-        return bool(state[0] > 0 and state[1] <= 0 and len(state) > 6 and state[6])
+        return bool(state[1] <= 0 and len(state) > 6 and state[6])
 
     def cache_has_record(self) -> bool:
         """True when the turn this request resumed has a recorded response.
@@ -1599,20 +1599,29 @@ class PrefixCacheTracker:
             cache_write_tokens,
         )
 
-    def note_unrecorded_cache_use(self, cache_tokens: int) -> None:
-        """Record that a turn whose snapshot is skipped used the cache.
+    def note_unrecorded_cache_use(
+        self, cache_tokens: int, cache_usage_reported: bool = False
+    ) -> None:
+        """Record the cache outcome of a turn whose snapshot is skipped.
 
         The handlers skip ``update_from_response`` when injected memory cannot
-        be stripped from the forwarded messages. If that response read or wrote
-        the cache, its turn is not cold: keep the state it resumed, without the
-        cold mark. The state is recorded even when it had no mark. Otherwise
-        the next request would continue from the live state, which may be a
-        sibling's zero-cache turn.
+        be stripped from the forwarded messages. The turn keeps the state it
+        resumed, messages included, and takes only its cold mark from the
+        response: cold when both counters were reported and are zero
+        (``cache_usage_reported``), otherwise not cold, whether the cache was
+        used or the counters are missing. A cold turn also drops the resumed
+        cached counts, since the provider holds no prefix any more.
+
+        The state is recorded even when nothing changed. Otherwise the next
+        request would continue from the live state, which may be a sibling's.
         """
-        if cache_tokens <= 0:
-            return
-        state = (*self._request_turn_state()[:6], False)
-        self._cache_cold = False
+        cold = bool(cache_usage_reported and cache_tokens <= 0)
+        turn, cached_tokens, cached_messages, *rest = self._request_turn_state()[:6]
+        if cold:
+            cached_tokens = cached_messages = 0
+            self._cached_token_count = self._cached_message_count = 0
+        self._cache_cold = cold
+        state = (turn, cached_tokens, cached_messages, *rest, cold)
         resolved = _resolved_turn.get()
         if resolved is not None and resolved[0] is self and resolved[1] in self._turn_states:
             self._turn_states[resolved[1]] = state

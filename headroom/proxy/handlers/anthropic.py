@@ -197,6 +197,25 @@ def _cache_usage_reported(usage: Any) -> bool:
     )
 
 
+def _cache_confirmed_empty(rounds: list[Any]) -> bool:
+    """True when every upstream reply of a turn reported both cache counters as zero.
+
+    A turn may take several calls (retrieval, memory, a hook re-drive); one that
+    used the cache, or did not say, means the turn is not known cold.
+    """
+    usages = [reply.get("usage") if isinstance(reply, dict) else None for reply in rounds]
+    return bool(usages) and all(
+        _cache_usage_reported(usage)
+        and usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"] == 0
+        for usage in usages
+    )
+
+
+def _rejected_unrun(response: httpx.Response) -> bool:
+    """True for a plain 4xx: the request never ran, so it cannot have used the cache."""
+    return 400 <= response.status_code < 500 and "in_band_error" not in response.extensions
+
+
 def is_omlx_local_model(model: Any) -> bool:
     """Return True only when ``model`` explicitly targets local oMLX inference.
 
@@ -761,6 +780,7 @@ class AnthropicHandlerMixin:
             status_code,
             json=folded,
             headers=sanitize_forwarded_response_headers(response.headers, "content-type"),
+            extensions={"in_band_error": True} if folded.get("type") == "error" else {},
         )
 
     async def _count_tokens_offloaded(self, model, messages):  # noqa: ANN001, ANN201
@@ -4946,7 +4966,10 @@ class AnthropicHandlerMixin:
                                 ),
                             )
                         elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
-                            prefix_tracker.note_unrecorded_cache_use(cr_tokens + cw_tokens)
+                            prefix_tracker.note_unrecorded_cache_use(
+                                cr_tokens + cw_tokens,
+                                cache_usage_reported=_cache_usage_reported(usage),
+                            )
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -5643,6 +5666,13 @@ class AnthropicHandlerMixin:
                         from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
 
                         first_resp_json = resp_json
+                        # Every 2xx reply of this turn, for the prefix tracker's
+                        # cold mark; ``resp_json`` ends up as the last one. A
+                        # continuation holds a None until its reply is read: one
+                        # that fails part way may have written the cache.
+                        cache_rounds: list[Any] = (
+                            [resp_json] if 200 <= response.status_code < 300 else []
+                        )
                         # Extra model requests made below inside this turn: CCR
                         # retrievals, the memory continuation and response-hook
                         # re-drives. The outcome is tagged with the count, as
@@ -5741,6 +5771,7 @@ class AnthropicHandlerMixin:
 
                                 cont_response: httpx.Response | None = None
                                 try:
+                                    cache_rounds.append(None)
                                     cont_response = await self._send_buffered_as_stream(
                                         _post_continuation,
                                         ccr_outbound_headers,
@@ -5755,6 +5786,8 @@ class AnthropicHandlerMixin:
                                         f"status={cont_response.status_code}, "
                                         f"content-encoding={cont_response.headers.get('content-encoding')}"
                                     )
+                                    if _rejected_unrun(cont_response):
+                                        cache_rounds.pop()
                                     if not 200 <= cont_response.status_code < 300:
                                         raise RuntimeError(
                                             "CCR continuation returned non-success status "
@@ -5762,6 +5795,7 @@ class AnthropicHandlerMixin:
                                         )
                                     result: dict[str, Any] = cont_response.json()
                                     logger.info(f"[{request_id}] CCR: Parsed JSON successfully")
+                                    cache_rounds[-1] = result
                                     return result
                                 except Exception as e:
                                     # Status and the upstream request id only:
@@ -5973,6 +6007,7 @@ class AnthropicHandlerMixin:
                                     if tools:
                                         continuation_body["tools"] = tools
 
+                                    cache_rounds.append(None)
                                     cont_response = await self._send_buffered_as_stream(
                                         partial(
                                             self._retry_request,
@@ -5987,6 +6022,9 @@ class AnthropicHandlerMixin:
                                     )
                                     continuation_rounds += 1
 
+                                    if _rejected_unrun(cont_response):
+                                        cache_rounds.pop()
+
                                     # Update response with continuation
                                     resp_json = cont_response.json()
                                     response = cont_response
@@ -5996,6 +6034,7 @@ class AnthropicHandlerMixin:
                                             f"upstream status {cont_response.status_code}"
                                         )
                                     else:
+                                        cache_rounds[-1] = resp_json
                                         logger.info(
                                             f"[{request_id}] Memory: Tool calls handled, "
                                             "continuation complete"
@@ -6061,6 +6100,7 @@ class AnthropicHandlerMixin:
                                 hook_messages: list[dict[str, Any]],
                             ) -> dict[str, Any]:
                                 continuation_body = {**body, "messages": hook_messages}
+                                cache_rounds.append(None)
                                 continuation_response = await self._send_buffered_as_stream(
                                     partial(
                                         self._retry_request,
@@ -6075,6 +6115,8 @@ class AnthropicHandlerMixin:
                                 )
                                 nonlocal continuation_rounds
                                 continuation_rounds += 1
+                                if _rejected_unrun(continuation_response):
+                                    cache_rounds.pop()
                                 if not 200 <= continuation_response.status_code < 300:
                                     raise RuntimeError(
                                         "turn hook re-drive returned non-success status "
@@ -6082,6 +6124,7 @@ class AnthropicHandlerMixin:
                                     )
                                 continuation_json = continuation_response.json()
                                 _hook_usage.record(continuation_json)
+                                cache_rounds[-1] = continuation_json
                                 return continuation_json
 
                             # Hooks re-ask from this reply, so it must be one
@@ -6167,8 +6210,10 @@ class AnthropicHandlerMixin:
                         # Track cache bust: tokens that lost their cache discount due to compression.
                         # If we had X tokens cached last turn and only Y hit cache this turn,
                         # then (X - Y) tokens were busted by our modifications.
+                        # An error reply has no cache counters to compare.
+                        succeeded = 200 <= response.status_code < 300
                         expected_cached = prefix_tracker._cached_token_count
-                        if expected_cached > 0 and tokens_saved > 0:
+                        if succeeded and expected_cached > 0 and tokens_saved > 0:
                             bust_tokens = max(0, expected_cached - cr_tokens)
                             if bust_tokens > 0:
                                 logger.info(
@@ -6224,7 +6269,7 @@ class AnthropicHandlerMixin:
                         # `hasattr` guard: some tests inject a SimpleNamespace stub
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
-                        if hasattr(prefix_tracker, "classify_cache_miss"):
+                        if succeeded and hasattr(prefix_tracker, "classify_cache_miss"):
                             miss = note_cache_attribution(
                                 prefix_tracker.classify_cache_miss(
                                     cache_read_tokens=cr_tokens,
@@ -6250,22 +6295,25 @@ class AnthropicHandlerMixin:
                                     provider_name, miss.reason
                                 )
 
-                        if not snapshot_ambiguous:
+                        # No round got a 2xx: a rejected request says nothing
+                        # about the cache, so the turn is not recorded.
+                        if cache_rounds and not snapshot_ambiguous:
                             prefix_tracker.update_from_response(
                                 cache_read_tokens=cr_tokens,
                                 cache_write_tokens=cw_tokens,
                                 messages=next_forwarded_messages,
                                 message_token_counts=message_token_counts,
                                 original_messages=next_original_messages,
-                                cache_usage_reported=_cache_usage_reported(
-                                    resp_json.get("usage") if isinstance(resp_json, dict) else None
-                                ),
+                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
                                 max_frozen_messages=max_frozen_messages_for_injected_memory(
                                     memory_injected_text
                                 ),
                             )
-                        elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
-                            prefix_tracker.note_unrecorded_cache_use(cr_tokens + cw_tokens)
+                        elif cache_rounds and hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                            prefix_tracker.note_unrecorded_cache_use(
+                                cr_tokens + cw_tokens,
+                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
+                            )
 
                         # Cache response under the SAME key it was looked up by:
                         # cache_lookup_messages is the raw pre-mutation snapshot, not

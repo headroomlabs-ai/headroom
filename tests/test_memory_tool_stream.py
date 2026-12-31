@@ -1654,11 +1654,14 @@ async def test_receipts_off_is_byte_identical_to_a_stream_without_the_receipt() 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first_reports", "claimed"), [(False, False), (True, True)])
-async def test_continuation_zeros_do_not_claim_a_cold_first_round(
-    first_reports: bool, claimed: bool
+@pytest.mark.parametrize(
+    ("first_reports", "second_reports", "claimed"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+async def test_a_continued_turn_is_cold_only_when_every_round_reports_zeros(
+    first_reports: bool, second_reports: bool, claimed: bool
 ) -> None:
-    """A first round without cache counters stays unknown when a later round reports 0/0."""
+    """A round without cache counters leaves the turn unknown, whatever the other reports."""
     plain = b'"usage": {"input_tokens": 10, "output_tokens": 1}'
     zeros = plain[:-1] + b', "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}'
     first = _sse([TEXT, SAVE], "tool_use")
@@ -1666,7 +1669,10 @@ async def test_continuation_zeros_do_not_claim_a_cold_first_round(
     assert plain in first and plain in second
     tracker = PrefixCacheTracker("anthropic")
     proxy = _proxy(
-        [first.replace(plain, zeros) if first_reports else first, second.replace(plain, zeros)],
+        [
+            first.replace(plain, zeros) if first_reports else first,
+            second.replace(plain, zeros) if second_reports else second,
+        ],
         SAVE_RESULT,
     )
     await _client_raw(proxy, server_memory_tool_names=MEMORY_TOOLS, prefix_tracker=tracker)

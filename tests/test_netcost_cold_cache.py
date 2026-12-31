@@ -85,18 +85,50 @@ class TestCacheKnownCold:
         assert _known_cold(store, GROWN) is False
 
 
-@pytest.mark.parametrize(("cache_tokens", "cold"), [(1000, False), (0, True)])
-def test_a_response_with_no_recorded_snapshot_updates_the_cold_mark(cache_tokens, cold):
-    """Turn 1 cached nothing; turn 2's snapshot is skipped, but its cache use counts."""
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+@pytest.mark.parametrize(
+    ("cache_tokens", "reported", "cold"),
+    [
+        (1000, True, False),
+        (1000, False, False),  # One counter present, and it is not zero.
+        (0, True, True),
+        (0, False, False),  # Counters missing, or a lone zero: unknown.
+    ],
+)
+@pytest.mark.parametrize("before", ["warm", "cold", "unknown", "no-record"])
+def test_a_response_with_no_recorded_snapshot_updates_the_cold_mark(
+    tmp_path, before, cache_tokens, reported, cold, restart
+):
+    """Turn 2's snapshot is skipped; its cache counters alone decide the mark."""
     store = SessionTrackerStore()
-    _turn(store, HISTORY, write=0, reported=True)
+    if before != "no-record":
+        _turn(store, HISTORY, write=3200 if before == "warm" else 0, reported=before != "unknown")
     ctx = contextvars.Context()
     tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
-    ctx.run(tracker.note_unrecorded_cache_use, cache_tokens)
-    # A sibling resuming turn 1 must not bring turn 2's mark back.
-    assert _known_cold(store, HISTORY + GROWN[1:2] + [{"role": "user", "content": "side"}]) is True
+    resumed = tracker.get_last_forwarded_messages()
+    ctx.run(tracker.note_unrecorded_cache_use, cache_tokens, cache_usage_reported=reported)
+    if restart:
+        store = _reloaded(store, tmp_path)
     after = GROWN + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
-    assert _known_cold(store, after) is cold
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=after)
+    assert ctx.run(tracker.cache_known_cold) is cold
+    # The skipped turn's messages are not kept, and only a cold turn drops the counts.
+    assert ctx.run(tracker.get_last_forwarded_messages) == resumed
+    assert tracker._cached_token_count == (3200 if before == "warm" and not cold else 0)
+
+
+@pytest.mark.parametrize("before", ["warm", "cold"])
+@pytest.mark.parametrize("reported", [True, False])
+def test_a_turn_with_no_snapshot_leaves_the_turn_it_resumed_alone(before, reported):
+    """A sibling off turn 1 is priced by turn 1, not by turn 2's response."""
+    store = SessionTrackerStore()
+    _turn(store, HISTORY, write=3200 if before == "warm" else 0, reported=True)
+    ctx = contextvars.Context()
+    tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
+    ctx.run(tracker.note_unrecorded_cache_use, 0, cache_usage_reported=reported)
+    side = HISTORY + GROWN[1:2] + [{"role": "user", "content": "side"}]
+    assert _known_cold(store, side) is (before == "cold")
 
 
 def test_a_warm_side_query_off_an_earlier_turn_keeps_the_cold_mark():

@@ -193,6 +193,9 @@ def _new_round_state(sse_dialect: str) -> dict[str, Any]:
 
 def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
     """Add a server-side continuation round's usage to the turn's totals."""
+    if not round_usage.get("cache_usage_reported"):
+        # Zeros claim a cold cache only when every round reported its counters.
+        stream_state["cache_usage_reported"] = False
     for key, value in round_usage.items():
         if key == "cache_usage_reported":
             # A flag, not a count: a later round's zeros do not fill in
@@ -1366,7 +1369,10 @@ class StreamingMixin:
                     ),
                 )
             elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
-                prefix_tracker.note_unrecorded_cache_use(cache_read_tokens + tracker_cache_write)
+                prefix_tracker.note_unrecorded_cache_use(
+                    cache_read_tokens + tracker_cache_write,
+                    cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
+                )
 
         # Active-compression denominator (``attempted_input_tokens``) is
         # derived inside ``RequestOutcome.from_stream`` as
@@ -2827,7 +2833,8 @@ class StreamingMixin:
                         )
                     elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
                         prefix_tracker.note_unrecorded_cache_use(
-                            cache_read_tokens + cache_write_tokens
+                            cache_read_tokens + cache_write_tokens,
+                            cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
                         )
 
                 # Active-compression denominator derived inside
