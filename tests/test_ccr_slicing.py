@@ -206,3 +206,9 @@ def test_a_long_query_is_matched_whole() -> None:
     shared = "p" * 600
     _, notes = slice_original(f"{shared} status=ok", {"query": f"{shared} status=error"})
     assert notes["matches"] == 0
+
+
+def test_long_context_gives_way_to_the_first_match() -> None:
+    lines = ["c" * 6000] * 19 + ["d" * 6000 + " needle " + "e" * 6000, "last"]
+    content, notes = slice_original("\n".join(lines), {"query": "needle", "context_lines": 50})
+    assert " needle " in content and notes["matching_lines_shown"] == 1

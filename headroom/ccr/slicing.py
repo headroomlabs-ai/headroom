@@ -195,11 +195,13 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
     for i, piece in _pieces(lines, wanted, matched, pattern, width):
         if previous >= 0 and i > previous + 1:
             piece = "...\n" + piece
+        if used + len(piece) > MAX_CHARS and i in matched and not shown & matched:
+            # The first match matters more than the lines before it.
+            parts, used, shown = [], 0, set()
         if used + len(piece) > MAX_CHARS:
             stopped_at = i
-            if not shown & matched and (i in matched or not parts):
-                # Nothing asked for is in the reply yet, so show what fits.
-                parts.append(piece[: MAX_CHARS - used])
+            if not parts:  # one piece larger than the limit
+                parts.append(piece[:MAX_CHARS])
                 shown.add(i)
                 cut.add(i)
             elif i in shown:  # stopped between two excerpts of one line
