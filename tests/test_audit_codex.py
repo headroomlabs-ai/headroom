@@ -592,5 +592,23 @@ class TestCodexShellCommandSupport:
         assert m.read_calls == 2
         assert m.rereads_any == 1
 
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Input-only redirect before subsequent command
+            ("< README.md && head -n 1 README.md", ("read", "/repo/README.md", True)),
+            # Extensionless operand must not fall back to /dev/null or stdin redirect
+            ("head -n 1 LICENSE </dev/null", ("read", None, True)),
+            ("head -n 1 LICENSE < other.txt", ("read", None, True)),
+            # Shell-generated stdin (here-string & process substitution) must not invent file paths
+            ("head -n 1 <<< 'sample text'", ("read", None, True)),
+            ("cat <(printf hello)", ("read", None, False)),
+            # Compound command with real stdin-redirected read
+            ("true && head -n 20 < README.md", ("read", "/repo/README.md", True)),
+        ],
+    )
+    def test_input_only_extensionless_and_shell_generated_inputs(self, command, expected):
+        assert classify_command(command, workdir="/repo") == expected
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

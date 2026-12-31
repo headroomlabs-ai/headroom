@@ -78,9 +78,17 @@ def _path_candidates(tokens: list[str]) -> list[str]:
     ]
 
 
+_SHELL_THREE_CHAR_OPS = frozenset({"<<<"})
 _SHELL_TWO_CHAR_OPS = frozenset({"||", "&&", ">>", "<<", ">&", "<&"})
 _SHELL_ONE_CHAR_OPS = frozenset({"|", "&", ";", ">", "<"})
 _SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
+_READ_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
+    "tail": frozenset({"-n", "-c", "--lines", "--bytes"}),
+    "sed": frozenset({"-e", "-f", "--expression", "--file"}),
+    "bat": frozenset({"-r", "--line-range", "--lines", "-l", "--language", "--theme"}),
+    "nl": frozenset({"-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"}),
+}
 
 
 def _is_output_redirect_op(tok: str) -> bool:
@@ -92,7 +100,28 @@ def _is_input_redirect_op(tok: str) -> bool:
 
 
 def _is_any_redirect_op(tok: str) -> bool:
-    return bool(re.fullmatch(r"\d*(?:>>?|<<?|>&|<&)", tok))
+    return bool(re.fullmatch(r"\d*(?:<<<|>>?|<<?|>&|<&)", tok))
+
+
+def _has_positional_operand(prog: str, args: list[str]) -> bool:
+    """Return True if ``args`` contains a positional non-flag operand (including extensionless files)."""
+    value_flags = _READ_VALUE_FLAGS.get(prog, frozenset())
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return i + 1 < len(args)
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if prog == "sed" and _RANGE_RE.match(tok.strip("'\"")):
+            i += 1
+            continue
+        return True
+    return False
 
 
 def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
@@ -166,7 +195,32 @@ def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
             buf.append(cmd[i + 1])
             i += 2
             continue
+        three = cmd[i : i + 3]
+        if three in _SHELL_THREE_CHAR_OPS:
+            if in_word and not word_quoted_or_escaped and "".join(buf).isdigit():
+                fd = "".join(buf)
+                buf.clear()
+                in_word = False
+                word_quoted_or_escaped = False
+                tokens.append((fd + three, True))
+            else:
+                flush()
+                tokens.append((three, True))
+            i += 3
+            continue
         two = cmd[i : i + 2]
+        if two in ("<(", ">("):
+            # Process substitution `<(...)` / `>(...)` is shell-generated input, not a file path.
+            flush()
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if cmd[i] == "(":
+                    depth += 1
+                elif cmd[i] == ")":
+                    depth -= 1
+                i += 1
+            continue
         if two in _SHELL_TWO_CHAR_OPS:
             if two[0] in (">", "<") and in_word and not word_quoted_or_escaped and "".join(buf).isdigit():
                 fd = "".join(buf)
@@ -216,8 +270,9 @@ def _split_shell_segments(tokens: list[tuple[str, bool]]) -> list[tuple[list[str
             continue
         if is_op and _is_any_redirect_op(tok):
             if idx + 1 < len(tokens) and not tokens[idx + 1][1]:
-                if _is_input_redirect_op(tok):
-                    stdins.append(tokens[idx + 1][0])
+                target = tokens[idx + 1][0]
+                if _is_input_redirect_op(tok) and target != "/dev/null":
+                    stdins.append(target)
                 idx += 2
             else:
                 idx += 1
@@ -398,6 +453,22 @@ def classify_command(
             edit_path = _extract_edit_path(c, [], workdir, shell_tokens=shell_tokens)
             if edit_path:
                 return "edit", edit_path, False
+            if len(segments) > 1:
+                for seg_words, seg_stdins in segments[1:]:
+                    if not seg_words:
+                        continue
+                    cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
+                    if cat == "read":
+                        if (
+                            fpath is None
+                            and seg_stdins
+                            and not _has_positional_operand(
+                                seg_words[0].rsplit("/", 1)[-1], seg_words[1:]
+                            )
+                        ):
+                            fpath = _resolve_path(seg_stdins[0], workdir)
+                        return cat, fpath, partial
+                return "compound", None, False
         return "other", None, False
 
     if direct_argv is None:
@@ -424,7 +495,7 @@ def classify_command(
         candidates = _path_candidates(toks[1:])
         if candidates:
             fpath = _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
-        elif stdin_targets:
+        elif stdin_targets and not _has_positional_operand(prog, toks[1:]):
             fpath = _resolve_path(stdin_targets[0], workdir)
         else:
             fpath = None
@@ -446,7 +517,13 @@ def classify_command(
                 continue
             cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
             if cat == "read":
-                if fpath is None and seg_stdins:
+                if (
+                    fpath is None
+                    and seg_stdins
+                    and not _has_positional_operand(
+                        seg_words[0].rsplit("/", 1)[-1], seg_words[1:]
+                    )
+                ):
                     fpath = _resolve_path(seg_stdins[0], workdir)
                 return cat, fpath, partial
         return "compound", None, False
