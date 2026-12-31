@@ -610,5 +610,52 @@ class TestCodexShellCommandSupport:
     def test_input_only_extensionless_and_shell_generated_inputs(self, command, expected):
         assert classify_command(command, workdir="/repo") == expected
 
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Grouped short options & attached/separate option values with stdin redirect
+            ("tail -qn 5 < README.md", ("read", "/repo/README.md", True)),
+            ("head -vn 5 < README.md", ("read", "/repo/README.md", True)),
+            ("head -vn5 < README.md", ("read", "/repo/README.md", True)),
+            ("head --lines=5 < README.md", ("read", "/repo/README.md", True)),
+            ("head --lines 5 < README.md", ("read", "/repo/README.md", True)),
+            ("head -n 5 -- - < README.md", ("read", "/repo/README.md", True)),
+            ("cat - < README.md", ("read", "/repo/README.md", False)),
+            # Sed implicit script & explicit -e/-f scripts with stdin redirect vs file operand
+            ("sed -n '$p' < README.md", ("read", "/repo/README.md", True)),
+            ("sed -n -e '$p' < README.md", ("read", "/repo/README.md", True)),
+            ("sed -n -f rules.sed < README.md", ("read", "/repo/README.md", True)),
+            ("sed -n '$p' - < README.md", ("read", "/repo/README.md", True)),
+            ("sed -n -e '$p' src/foo.py", ("read", "/repo/src/foo.py", True)),
+        ],
+    )
+    def test_grouped_flags_sed_scripts_and_stdin_operands(self, command, expected):
+        assert classify_command(command, workdir="/repo") == expected
+
+    def test_grouped_flags_and_sed_stdin_preserve_rereads_end_to_end(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        content = "line\n" * 600
+        lines = [
+            _call("g1", "cat README.md"),
+            _output("g1", content),
+            _call("g2", "tail -qn 5 < README.md"),
+            _output("g2", content[:100]),
+            _call("g3", "sed -n '$p' < README.md"),
+            _output("g3", content[:50]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-grouped.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.read_calls == 3
+        assert r.distinct_files_read == 1
+        assert r.rereads_same_path == 2
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 3
+        assert m.rereads_any == 2
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

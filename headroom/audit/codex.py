@@ -82,12 +82,48 @@ _SHELL_THREE_CHAR_OPS = frozenset({"<<<"})
 _SHELL_TWO_CHAR_OPS = frozenset({"||", "&&", ">>", "<<", ">&", "<&"})
 _SHELL_ONE_CHAR_OPS = frozenset({"|", "&", ";", ">", "<"})
 _SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
-_READ_VALUE_FLAGS: dict[str, frozenset[str]] = {
-    "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
-    "tail": frozenset({"-n", "-c", "--lines", "--bytes"}),
-    "sed": frozenset({"-e", "-f", "--expression", "--file"}),
-    "bat": frozenset({"-r", "--line-range", "--lines", "-l", "--language", "--theme"}),
-    "nl": frozenset({"-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"}),
+
+_READ_SHORT_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "head": frozenset({"n", "c"}),
+    "tail": frozenset({"n", "c"}),
+    "sed": frozenset({"e", "f"}),
+    "bat": frozenset({"r", "l", "L", "H", "m"}),
+    "nl": frozenset({"b", "d", "f", "h", "i", "l", "n", "s", "v", "w"}),
+}
+_READ_LONG_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "head": frozenset({"--lines", "--bytes"}),
+    "tail": frozenset({"--lines", "--bytes"}),
+    "sed": frozenset({"--expression", "--file"}),
+    "bat": frozenset(
+        {
+            "--line-range",
+            "--lines",
+            "--language",
+            "--theme",
+            "--highlight-line",
+            "--map-syntax",
+            "--style",
+            "--pager",
+            "--tabs",
+            "--wrap",
+            "--color",
+            "--decorations",
+        }
+    ),
+    "nl": frozenset(
+        {
+            "--body-numbering",
+            "--section-delimiter",
+            "--footer-numbering",
+            "--header-numbering",
+            "--line-increment",
+            "--join-blank-lines",
+            "--number-format",
+            "--number-separator",
+            "--starting-line-number",
+            "--number-width",
+        }
+    ),
 }
 
 
@@ -103,25 +139,79 @@ def _is_any_redirect_op(tok: str) -> bool:
     return bool(re.fullmatch(r"\d*(?:<<<|>>?|<<?|>&|<&)", tok))
 
 
-def _has_positional_operand(prog: str, args: list[str]) -> bool:
-    """Return True if ``args`` contains a positional non-flag operand (including extensionless files)."""
-    value_flags = _READ_VALUE_FLAGS.get(prog, frozenset())
+def _read_file_operands(prog: str, args: list[str]) -> list[str]:
+    """Extract positional file operands for a recognized read command.
+
+    Handles grouped short options (``-qn 5``, ``-vn 5``), attached values
+    (``-n5``, ``--lines=5``), ``--`` end-of-options, and ``sed`` implicit vs.
+    explicit (``-e``/``-f``) scripts. Explicit ``-`` stdin operands are omitted
+    so callers may fall back to redirected stdin when present.
+    """
+    short_vals = _READ_SHORT_VALUE_OPTS.get(prog, frozenset())
+    long_vals = _READ_LONG_VALUE_OPTS.get(prog, frozenset())
+    saw_sed_script = False
+    operands: list[str] = []
     i = 0
     while i < len(args):
         tok = args[i]
         if tok == "--":
-            return i + 1 < len(args)
-        if tok in value_flags:
-            i += 2
+            for rest in args[i + 1 :]:
+                if prog == "sed" and not saw_sed_script:
+                    saw_sed_script = True
+                    continue
+                if rest != "-":
+                    operands.append(rest)
+            break
+        if tok.startswith("--"):
+            opt_name = tok.split("=", 1)[0]
+            if prog == "sed" and opt_name in ("--expression", "--file"):
+                saw_sed_script = True
+            if "=" in tok:
+                i += 1
+            elif opt_name in long_vals:
+                i += 2
+            else:
+                i += 1
             continue
-        if tok.startswith("-"):
+        if len(tok) > 1 and tok.startswith("-"):
+            # Handle obsolete `head -50` / `tail -50` and grouped short flags like `-qn 5` or `-qn5`.
+            flags = tok[1:]
+            consumed_next = False
+            for idx, ch in enumerate(flags):
+                if ch in short_vals:
+                    if prog == "sed" and ch in ("e", "f"):
+                        saw_sed_script = True
+                    if idx == len(flags) - 1:
+                        consumed_next = True
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        if prog == "sed" and not saw_sed_script:
+            saw_sed_script = True
             i += 1
             continue
-        if prog == "sed" and _RANGE_RE.match(tok.strip("'\"")):
-            i += 1
-            continue
-        return True
-    return False
+        if tok != "-":
+            operands.append(tok)
+        i += 1
+    return operands
+
+
+def _resolve_read_path(
+    prog: str,
+    args: list[str],
+    stdin_targets: list[str],
+    workdir: str,
+) -> str | None:
+    """Resolve the input file path for a recognized read command without fabricating paths."""
+    operands = _read_file_operands(prog, args)
+    if operands:
+        candidates = _path_candidates(operands)
+        if candidates:
+            return _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
+        return None
+    if stdin_targets:
+        return _resolve_path(stdin_targets[0], workdir)
+    return None
 
 
 def _scan_shell_tokens(cmd: str) -> list[tuple[str, bool]]:
@@ -459,14 +549,13 @@ def classify_command(
                         continue
                     cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
                     if cat == "read":
-                        if (
-                            fpath is None
-                            and seg_stdins
-                            and not _has_positional_operand(
-                                seg_words[0].rsplit("/", 1)[-1], seg_words[1:]
+                        if fpath is None and seg_stdins:
+                            fpath = _resolve_read_path(
+                                seg_words[0].rsplit("/", 1)[-1],
+                                seg_words[1:],
+                                seg_stdins,
+                                workdir,
                             )
-                        ):
-                            fpath = _resolve_path(seg_stdins[0], workdir)
                         return cat, fpath, partial
                 return "compound", None, False
         return "other", None, False
@@ -492,13 +581,7 @@ def classify_command(
     prog = toks[0].rsplit("/", 1)[-1]
 
     if prog in _READ_PROGS:
-        candidates = _path_candidates(toks[1:])
-        if candidates:
-            fpath = _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
-        elif stdin_targets and not _has_positional_operand(prog, toks[1:]):
-            fpath = _resolve_path(stdin_targets[0], workdir)
-        else:
-            fpath = None
+        fpath = _resolve_read_path(prog, toks[1:], stdin_targets, workdir)
         partial = (
             prog in ("sed", "head", "tail")
             or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
@@ -517,14 +600,13 @@ def classify_command(
                 continue
             cat, fpath, partial = classify_command("", workdir, direct_argv=seg_words)
             if cat == "read":
-                if (
-                    fpath is None
-                    and seg_stdins
-                    and not _has_positional_operand(
-                        seg_words[0].rsplit("/", 1)[-1], seg_words[1:]
+                if fpath is None and seg_stdins:
+                    fpath = _resolve_read_path(
+                        seg_words[0].rsplit("/", 1)[-1],
+                        seg_words[1:],
+                        seg_stdins,
+                        workdir,
                     )
-                ):
-                    fpath = _resolve_path(seg_stdins[0], workdir)
                 return cat, fpath, partial
         return "compound", None, False
     return "other", None, False
