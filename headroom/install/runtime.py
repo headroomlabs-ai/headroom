@@ -20,7 +20,7 @@ from headroom._subprocess import pid_alive, python_child_env, run
 from headroom.binaries import which_outside_cwd
 
 from ..proxy.bind_policy import OPEN_BIND_ACK_ENV
-from .health import probe_ready
+from .health import probe_json, probe_ready
 from .models import DeploymentManifest, InstallPreset, RuntimeKind, SupervisorKind
 from .paths import log_path, pid_path, profile_root
 from .state import load_manifest
@@ -917,6 +917,58 @@ def start_persistent_docker(
     subprocess.run(docker_cmd, check=True, env=run_env)
 
 
+def _serving_pid(manifest: DeploymentManifest) -> int | None:
+    """PID of this deployment's proxy as reported by whatever answers its health URL.
+
+    ``/health`` is untrusted input, so the PID counts only when the OS command
+    line of that process also identifies it as this deployment's proxy.
+    """
+    health_url = getattr(manifest, "health_url", None)
+    if not health_url:
+        return None
+    # /health can wait up to 10 s on its own upstream check before answering.
+    payload = probe_json(health_url.replace("/readyz", "/health"), timeout=15) or {}
+    deployment, config = payload.get("deployment"), payload.get("config")
+    if not isinstance(deployment, dict) or deployment.get("profile") != manifest.profile:
+        return None
+    pid = config.get("pid") if isinstance(config, dict) else None
+    if not isinstance(pid, int) or pid <= 1 or not pid_alive(pid):
+        return None
+    return pid if _process_identity(pid, manifest) is True else None
+
+
+def _stop_untracked_runtime(manifest: DeploymentManifest) -> bool:
+    """Stop a proxy that still answers although ``runner.pid`` does not lead to it."""
+
+    pid = _serving_pid(manifest)
+    if pid is None:
+        return False
+    try:
+        if _is_windows():
+            # /T also ends children: Windows does not do that when a parent dies.
+            # Full path: a bare name can resolve to the current directory first.
+            system_root = os.environ.get("SystemRoot", r"C:\Windows")
+            taskkill = str(Path(system_root) / "System32" / "taskkill.exe")
+            run(
+                [taskkill, "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, SystemError, subprocess.SubprocessError):
+        pass  # the liveness poll below decides whether the stop worked
+    for _ in range(_STOP_POLL_ATTEMPTS):
+        if not pid_alive(pid):
+            return True
+        time.sleep(_STOP_POLL_DELAY)
+    raise RuntimeError(
+        f"Cannot stop deployment '{manifest.profile}': proxy PID {pid} is still alive; "
+        "end that process and retry"
+    )
+
+
 def stop_runtime(manifest: DeploymentManifest) -> None:
     """Stop the raw runtime for the deployment."""
 
@@ -935,6 +987,20 @@ def stop_runtime(manifest: DeploymentManifest) -> None:
         )
         _require_docker_success(remove, "docker rm")
         return
+
+    try:
+        _stop_recorded_runtime(manifest)
+    except RuntimeError:
+        # A bad or stale runner.pid must not hide the proxy that is serving.
+        if not _stop_untracked_runtime(manifest):
+            raise
+        _clear_pid(manifest.profile)
+    else:
+        _stop_untracked_runtime(manifest)
+
+
+def _stop_recorded_runtime(manifest: DeploymentManifest) -> None:
+    """Stop the process named in ``runner.pid``, if it is this deployment's proxy."""
 
     pid = _read_pid(manifest.profile)
     if pid is None:

@@ -1340,6 +1340,47 @@ def test_install_apply_old_removal_failure_is_actionable_and_does_not_start_new(
     assert calls == ["snapshot"]
 
 
+def test_install_apply_restores_supervisor_and_routing_when_old_stop_fails(monkeypatch) -> None:
+    # Removal deletes the recovery tasks and reverts tool config even when the
+    # old proxy cannot be stopped, which left the user with neither.
+    previous = SimpleNamespace(
+        profile="default",
+        artifacts=[],
+        mutations=["routing"],
+        health_url="http://127.0.0.1:8787/readyz",
+    )
+    new = SimpleNamespace(profile="default", artifacts=[], mutations=[])
+    calls: list[str] = []
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: previous)
+    monkeypatch.setattr(inst, "_save_recovery_snapshot", lambda *args: None)
+
+    def fail_removal(manifest, **kwargs):
+        manifest.mutations = []
+        raise RuntimeError("owner stop: still answering")
+
+    monkeypatch.setattr(inst, "_remove_deployment", fail_removal)
+    monkeypatch.setattr(
+        inst, "install_supervisor", lambda m, **kwargs: calls.append("supervisor") or []
+    )
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda m: None)
+    monkeypatch.setattr(inst, "probe_ready", lambda url: True)
+    monkeypatch.setattr(inst, "_activate_deployment_mutations", lambda m: calls.append("mutations"))
+    monkeypatch.setattr(inst, "_start_deployment", lambda m: calls.append("start"))
+
+    with pytest.raises(click.ClickException) as exc:
+        inst._apply_manifest(new)
+
+    assert calls == ["supervisor", "mutations"]
+    assert "previous supervisor was restored" in exc.value.message
+
+    # With the old proxy down, routing cannot come back; the error must say so.
+    previous.mutations = ["routing"]
+    monkeypatch.setattr(inst, "probe_ready", lambda url: False)
+    with pytest.raises(click.ClickException) as exc:
+        inst._apply_manifest(new)
+    assert "tool routing was not" in exc.value.message
+
+
 def test_install_apply_uses_requested_profile_for_recovery_snapshot(
     monkeypatch, tmp_path: Path
 ) -> None:

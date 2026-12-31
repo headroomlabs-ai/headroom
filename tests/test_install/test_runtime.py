@@ -55,6 +55,8 @@ def _default_workspace(monkeypatch):
     """These tests point HOME / Path.home() at a tmp dir and read the default
     ``~/.headroom`` layout; the suite-wide workspace override would hide it."""
     monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    # stop_runtime asks the health URL for the serving PID; never ask a real proxy.
+    monkeypatch.setattr("headroom.install.runtime.probe_json", lambda url, **kwargs: None)
 
 
 @pytest.fixture
@@ -2683,3 +2685,62 @@ def test_start_detached_agent_sanitizes_pythonpath(monkeypatch, tmp_path: Path) 
     start_detached_agent("demo")
 
     assert captured["env"]["PYTHONPATH"] == "/opt/worktree"
+
+
+@pytest.mark.parametrize("recorded_pid", [None, _UNUSED_PID, "not-a-pid"])
+def test_stop_kills_answering_proxy_that_runner_pid_does_not_name(
+    monkeypatch, tmp_path: Path, recorded_pid: int | str | None
+) -> None:
+    # A lost or stale runner.pid made stop report success while the proxy kept
+    # the port, so `deploy` over a running install could never replace it.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _python_service_manifest()
+    if recorded_pid is not None:
+        _write_pid("default", recorded_pid)
+    alive = {4242}
+    urls: list[str] = []
+
+    def health(url: str, **kwargs) -> dict:
+        urls.append(url)
+        return {"deployment": {"profile": "default"}, "config": {"pid": 4242}}
+
+    monkeypatch.setattr("headroom.install.runtime.probe_json", health)
+    monkeypatch.setattr("headroom.install.runtime.pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr("headroom.install.runtime._process_identity", lambda pid, m: True)
+    monkeypatch.setattr("headroom.install.runtime._is_windows", lambda: True)
+    commands: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        alive.clear()
+
+    monkeypatch.setattr("headroom.install.runtime.run", fake_run)
+
+    stop_runtime(manifest)
+
+    assert not alive
+    assert commands[0][1:] == ["/F", "/T", "/PID", "4242"]
+    assert urls[0].endswith("/health")
+
+
+@pytest.mark.parametrize(
+    ("profile", "identity"), [("other", True), ("default", False), ("default", None)]
+)
+def test_stop_leaves_unverified_answering_process_alone(
+    monkeypatch, tmp_path: Path, profile: str, identity: bool | None
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(
+        "headroom.install.runtime.probe_json",
+        lambda url, **kwargs: {"deployment": {"profile": profile}, "config": {"pid": 4242}},
+    )
+    monkeypatch.setattr("headroom.install.runtime.pid_alive", lambda pid: True)
+    monkeypatch.setattr("headroom.install.runtime._process_identity", lambda pid, m: identity)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("must not signal an unverified process")
+
+    monkeypatch.setattr("headroom.install.runtime.os.kill", forbidden)
+    monkeypatch.setattr("headroom.install.runtime.run", forbidden)
+
+    stop_runtime(_python_service_manifest())

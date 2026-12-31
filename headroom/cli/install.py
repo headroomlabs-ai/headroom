@@ -462,12 +462,17 @@ def _remove_deployment(
         raise RuntimeError(f"manifest removal: {exc}") from exc
 
 
-def _restore_deployment(manifest: DeploymentManifest) -> None:
+def _restore_supervisor(manifest: DeploymentManifest) -> DeploymentManifest:
     restored = deepcopy(manifest)
     restored.artifacts = [
         artifact for artifact in restored.artifacts if artifact.kind == "opencode-config-backup"
     ] + install_supervisor(restored, start=False)
     _save_apply_manifest(restored)
+    return restored
+
+
+def _restore_deployment(manifest: DeploymentManifest) -> None:
+    restored = _restore_supervisor(manifest)
     _start_deployment(restored)
     _activate_deployment_mutations(restored)
 
@@ -667,11 +672,38 @@ def _capture_passthrough_env(environ: Mapping[str, str]) -> dict[str, str]:
     return captured
 
 
+def _restore_after_failed_removal(manifest: DeploymentManifest, *, had_mutations: bool) -> str:
+    """Put back what a partly failed removal took away; return a note for the error.
+
+    Removal deletes the supervisor (on Windows, the scheduled tasks that recover
+    the proxy) and reverts tool config even when stopping the proxy failed.
+    """
+    try:
+        # Not _restore_deployment: the old proxy may still hold the port.
+        restored = _restore_supervisor(manifest)
+        routing_lost = had_mutations and not restored.mutations
+        if routing_lost and probe_ready(restored.health_url):
+            _activate_deployment_mutations(restored)
+            routing_lost = False
+    except Exception as exc:
+        return (
+            f" Restoring the previous supervisor also failed: {exc}. "
+            f"Re-run `headroom install apply --profile {manifest.profile}`."
+        )
+    if routing_lost:
+        return (
+            " The previous supervisor was restored, but tool routing was not because the "
+            f"proxy is not ready. Run `headroom install apply --profile {manifest.profile}`."
+        )
+    return " The previous supervisor was restored."
+
+
 def _apply_manifest(manifest: DeploymentManifest) -> None:
     profile = manifest.profile
     recovery_saved = False
     active_persistence_failed = False
     existing = None
+    had_mutations = False
     existing_opencode_paths: set[str] = set()
     try:
         try:
@@ -693,9 +725,15 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             )
             _save_recovery_snapshot(existing, profile)
             recovery_saved = True
+            had_mutations = bool(getattr(existing, "mutations", None))
             _remove_deployment(existing)
 
     except Exception as exc:
+        restore_detail = (
+            _restore_after_failed_removal(existing, had_mutations=had_mutations)
+            if recovery_saved and existing is not None
+            else ""
+        )
         recovery_detail = (
             f" Recovery snapshot: {recovery_manifest_path(profile)} is retained; "
             "no new owner was started."
@@ -703,7 +741,7 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             else " No new owner was started."
         )
         raise click.ClickException(
-            f"Failed to prepare deployment '{profile}': {exc}.{recovery_detail}"
+            f"Failed to prepare deployment '{profile}': {exc}.{recovery_detail}{restore_detail}"
         ) from exc
 
     try:
