@@ -26,7 +26,9 @@ _SET_BY_PRESET_ENV = "_HEADROOM_PRESET_SET"
 
 # Kompress inside requests stalls 3-15 s on a CPU. Condensing tool and skill
 # descriptions loads its own model and does not read this variable.
-_NO_IN_REQUEST_KOMPRESS = {"HEADROOM_DISABLE_KOMPRESS": "1"}
+# Kompress-lite's fixed line rules drop known noise in its place, at no such
+# cost. A line they drop is not retrievable; at most a count of them is left.
+_LITE_FOR_KOMPRESS = {"HEADROOM_DISABLE_KOMPRESS": "1", "HEADROOM_LITE": "1"}
 _STATELESS = {
     # No shared store: HEADROOM_STATE=no_content refuses one. A gateway that
     # runs a shared Redis uses the provider preset instead.
@@ -39,10 +41,10 @@ _STATELESS = {
 
 PRESETS: dict[str, dict[str, str]] = {
     "laptop": {},
-    "provider": dict(_NO_IN_REQUEST_KOMPRESS),
-    "gateway-stateless": {**_NO_IN_REQUEST_KOMPRESS, **_STATELESS},
+    "provider": dict(_LITE_FOR_KOMPRESS),
+    "gateway-stateless": {**_LITE_FOR_KOMPRESS, **_STATELESS},
     "provider-zdr": {
-        **_NO_IN_REQUEST_KOMPRESS,
+        **_LITE_FOR_KOMPRESS,
         **_STATELESS,
         "HEADROOM_TELEMETRY": "off",
         "HEADROOM_BEACON": "off",

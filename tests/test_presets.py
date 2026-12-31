@@ -38,6 +38,33 @@ def test_explicit_environment_wins(name):
     assert sources["HEADROOM_DISABLE_KOMPRESS"] == "environment"
 
 
+@pytest.mark.parametrize("name", sorted(presets.PRESETS))
+@pytest.mark.parametrize("operator", [None, "0"])
+def test_a_preset_that_turns_kompress_off_turns_lite_on(name, operator, monkeypatch):
+    """What a proxy under the preset does to installer noise, not just the
+    variable: the router built from the preset's environment cuts it."""
+    from headroom.transforms.content_router import ContentRouter
+
+    env = {presets.PRESET_ENV: name}
+    if operator is not None:
+        env["HEADROOM_LITE"] = operator
+    presets.apply_preset(env)
+    monkeypatch.delenv("HEADROOM_LITE", raising=False)
+    if "HEADROOM_LITE" in env:
+        monkeypatch.setenv("HEADROOM_LITE", env["HEADROOM_LITE"])
+    noise = (
+        "Requirement already satisfied: six in /usr/lib/python3\nSuccessfully installed foo-1.0\n"
+    )
+
+    cut = ContentRouter()._lite_tool_output(noise, "call_1", "Bash", excluded=False)
+
+    if operator is None and "HEADROOM_DISABLE_KOMPRESS" in presets.PRESETS[name]:
+        assert "Successfully installed foo-1.0" in cut
+        assert "Requirement already satisfied" not in cut
+    else:
+        assert cut is None
+
+
 def test_gateway_stateless_keeps_ccr_in_memory():
     # no_content refuses a shared store, so the preset pins CCR to memory.
     env = {presets.PRESET_ENV: "gateway-stateless"}
