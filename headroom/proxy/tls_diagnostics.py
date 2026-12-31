@@ -697,6 +697,7 @@ def _snapshot_proxy_mounts(
         if "://" in hostname:
             proxy_urls[hostname] = None
             continue
+        version: int
         try:
             version = ipaddress.ip_address(hostname).version
         except ValueError:
@@ -714,7 +715,9 @@ def _snapshot_proxy_mounts(
         pattern: (
             None
             if url is None
-            else httpx.AsyncHTTPTransport(proxy=url, trust_env=False, **transport_kwargs)
+            else httpx.AsyncHTTPTransport(
+                proxy=httpx.Proxy(url), trust_env=False, **transport_kwargs
+            )
         )
         for pattern, url in proxy_urls.items()
     }
@@ -750,7 +753,13 @@ def build_no_proxy_ipv6_async_client(environ: MutableMapping[str, str], **kwargs
     """
     import httpx
 
-    if kwargs.get("proxy") is not None or kwargs.get("trust_env") is False:
+    if "proxy" in kwargs and "proxies" not in kwargs:
+        # httpx < 0.26 names the explicit-proxy argument ``proxies``.
+        import inspect
+
+        if "proxy" not in inspect.signature(httpx.AsyncClient.__init__).parameters:
+            kwargs["proxies"] = kwargs.pop("proxy")
+    if kwargs.get("proxy", kwargs.get("proxies")) is not None or kwargs.get("trust_env") is False:
         # httpx does not read the environment for proxies in either
         # case, so the bracketed entries cannot crash construction.
         return httpx.AsyncClient(**kwargs)
