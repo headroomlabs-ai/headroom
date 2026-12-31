@@ -146,8 +146,13 @@ class RetrievalStreamFilter:
     # Wire-format specifics.
 
     @property
-    def has_client_calls(self) -> bool:
+    def client_call_count(self) -> int:
+        """How many calls to the client's own tools the round made."""
         raise NotImplementedError
+
+    @property
+    def has_client_calls(self) -> bool:
+        return self.client_call_count > 0
 
     @property
     def delivers_without_retrieval(self) -> bool:
@@ -194,8 +199,8 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
         self._tail: list[tuple[dict[str, Any] | None, bytes]] = []
 
     @property
-    def has_client_calls(self) -> bool:
-        return any(self._is_client(call) for call in self._calls.values())
+    def client_call_count(self) -> int:
+        return sum(self._is_client(call) for call in self._calls.values())
 
     @staticmethod
     def _is_client(call: dict[str, Any]) -> bool:
@@ -447,8 +452,8 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
         self._dropped_any = False
 
     @property
-    def has_client_calls(self) -> bool:
-        return bool(self._client_calls)
+    def client_call_count(self) -> int:
+        return len(self._client_calls)
 
     def retrieval_calls(self) -> list[dict[str, Any]]:
         return [self._hidden[i] for i in sorted(self._hidden) if i in self._hidden_done]
@@ -624,8 +629,8 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         self._tail: list[tuple[dict[str, Any], bytes]] = []
 
     @property
-    def has_client_calls(self) -> bool:
-        return bool(self._client_calls)
+    def client_call_count(self) -> int:
+        return len(self._client_calls)
 
     @property
     def delivers_without_retrieval(self) -> bool:

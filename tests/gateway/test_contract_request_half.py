@@ -49,7 +49,8 @@ LEGACY_STATELESS_KEYS = {
 GATEWAY_EXTRA_KEYS = {"body", "turn_id", "route", "obligations", "gateway"}
 ROUTE_KEYS = {"model", "provider", "service_tier", "reason"}
 GATEWAY_ECHO_KEYS = {"can_redrive", "can_relay_response", "session_affinity"}
-HEX32 = re.compile(r"^[0-9a-f]{32}$")
+# {replica_id}.{hex}: the replica that holds the turn, then a random part.
+TURN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}\.[0-9a-f]{32}$")
 
 
 class _RecordingHook:
@@ -126,7 +127,7 @@ def test_legacy_mode_registers_no_pending_turn(headroom_client) -> None:
 
 def _assert_contract_shape(data: dict[str, Any], sent: dict[str, Any]) -> None:
     assert GATEWAY_EXTRA_KEYS <= set(data), sorted(data)
-    assert HEX32.match(data["turn_id"]), data["turn_id"]
+    assert TURN_ID.match(data["turn_id"]), data["turn_id"]
     assert set(data["route"]) == ROUTE_KEYS
     assert isinstance(data["obligations"], list)
     assert set(data["gateway"]) == GATEWAY_ECHO_KEYS
@@ -260,6 +261,8 @@ def test_route_provider_inferred_from_model(headroom_client) -> None:
         {"can_relay_response": 1},
         {"session_affinity": "no"},
         {"can_redrive": None},
+        {"turn_ttl_seconds": 0},
+        {"turn_ttl_seconds": "60"},
     ],
     ids=[
         "list",
@@ -270,6 +273,8 @@ def test_route_provider_inferred_from_model(headroom_client) -> None:
         "relay-int",
         "affinity-str",
         "redrive-null",
+        "ttl-zero",
+        "ttl-str",
     ],
 )
 def test_invalid_gateway_block_is_400(headroom_client, gateway: Any) -> None:
@@ -287,6 +292,25 @@ def test_unknown_gateway_keys_are_ignored(headroom_client) -> None:
     )
     assert resp.status_code == 200, resp.text
     assert set(resp.json()["gateway"]) == GATEWAY_ECHO_KEYS
+
+
+@pytest.mark.parametrize("ttl", [float("inf"), float("nan"), -1.0])
+def test_a_non_finite_turn_ttl_hint_is_rejected(ttl: float) -> None:
+    # Not over HTTP: a JSON client refuses to encode NaN/Infinity, but a
+    # server-side JSON parser accepts them.
+    from headroom.proxy.gateway_turn import GatewayRequestError, parse_gateway_block
+
+    with pytest.raises(GatewayRequestError):
+        parse_gateway_block({"gateway": {"turn_ttl_seconds": ttl}})
+
+
+def test_gateway_turn_ttl_hint_is_capped(headroom_client) -> None:
+    """A gateway may ask for a longer pending-turn TTL, up to an hour."""
+    gateway = {"can_relay_response": True, "turn_ttl_seconds": 86400}
+    turn_id = compress(headroom_client, _body(gateway=gateway)).json()["turn_id"]
+    turn = registry_of(headroom_client).get(turn_id)
+    assert turn.ttl_seconds == 3600
+    assert turn.deadline - turn.created_at == pytest.approx(3600)
 
 
 def test_legacy_validation_still_applies_in_gateway_mode(headroom_client) -> None:
@@ -314,7 +338,7 @@ def test_bypass_header_in_gateway_mode_still_returns_contract_keys(headroom_clie
     assert data["tokens_before"] == 0 and data["tokens_saved"] == 0
     assert GATEWAY_EXTRA_KEYS <= set(data)
     assert data["obligations"] == []
-    assert HEX32.match(data["turn_id"])
+    assert TURN_ID.match(data["turn_id"])
     body = data["body"]
     assert body["messages"] == sent["messages"]
     assert canonical(body["tools"]) == canonical(sent["tools"])
@@ -437,6 +461,26 @@ def test_redrive_hook_tools_delta_is_reported(headroom_client) -> None:
     tags = [t for t in data["transforms_applied"] if t.startswith("turn_hook:tools:")]
     assert len(tags) == 1, data["transforms_applied"]
     assert re.match(r"^turn_hook:tools:\d+tok$", tags[0])
+
+
+@pytest.mark.parametrize(
+    ("declares", "shrinks", "armed"),
+    [
+        (True, False, False),  # declared, did nothing this turn: no re-drive
+        (True, True, True),  # declared and shrank: re-drive
+        (False, False, True),  # legacy hook: armed on every turn, as before
+    ],
+)
+def test_redrive_armed_per_turn(
+    headroom_client, declares: bool, shrinks: bool, armed: bool
+) -> None:
+    """I-OBLIG: a hook that declares re-drive per turn arms it only on turns it
+    asked for; a hook that does not declare keeps arming every buffered turn."""
+    redrive_hook_ext.register(declares_redrive=declares)
+    tools = openai_tools(deferred_prefix="deferred_" if shrinks else "kept_")
+    sent = _body(gateway={"can_redrive": True, "session_affinity": True}, tools=tools)
+    data = compress(headroom_client, sent).json()
+    assert ("redrive" in data["obligations"]) is armed, data["obligations"]
 
 
 def test_session_mode_replays_hook_output(headroom_client) -> None:
@@ -662,12 +706,13 @@ def test_chat_body_to_claude_stays_within_the_cache_breakpoint_budget(headroom_c
     assert "cache_breakpoint_budget" in data["transforms_applied"]
 
 
-@pytest.mark.parametrize("bypass", [True, False])
-def test_compact_gateway_returns_provider_body_once(headroom_client, bypass):
-    headers = {"x-headroom-bypass": "true"} if bypass else {}
-    full = compress(headroom_client, _body(gateway={}), headers=headers).json()
+@pytest.mark.parametrize("answer", ["bypass", "disabled", "compressed"])
+def test_compact_gateway_returns_provider_body_once(headroom_client, answer):
+    headers = {"x-headroom-bypass": "true"} if answer == "bypass" else {}
+    extra = {"config": {"optimize": False}} if answer == "disabled" else {}
+    full = compress(headroom_client, _body(gateway={}, **extra), headers=headers).json()
     compact = compress(
-        headroom_client, _body(gateway={"compact_response": True}), headers=headers
+        headroom_client, _body(gateway={"compact_response": True}, **extra), headers=headers
     ).json()
     assert "messages" in full and "messages" not in compact
     assert compact["gateway"]["compact_response"] is True
