@@ -164,6 +164,14 @@ class RequestState:
         return self.no_resend or self.own_tool
 
     @property
+    def protected(self) -> Collection[str]:
+        """Copies that must not make room for another cut of this request.
+
+        With server-side history, an older copy may belong to this conversation.
+        """
+        return SAVED.keys() if self.no_resend else self.entries
+
+    @property
     def keep_originals(self) -> bool:
         return self.must_copy and not late_copy()
 
@@ -264,7 +272,7 @@ class ContextBackend:
     @staticmethod
     def _copied(state: RequestState, hash_key: str, entry: CompressionEntry) -> bool:
         """False when a cut that needs a copy cannot have one: it did not fit."""
-        return not state.must_copy or SAVED.put(hash_key, entry, protect=state.entries)
+        return not state.must_copy or SAVED.put(hash_key, entry, protect=state.protected)
 
     def live(self, hash_key: str) -> bool:
         """Whether an already-compressed text carrying this ID may be reused.
