@@ -27,7 +27,6 @@ EXCERPT_CHARS = 300
 CHARS_PER_CONTEXT_LINE = 100
 #: The largest JSON object or array shown whole around a match.
 MAX_RECORD_CHARS = 4000
-MAX_QUERY_CHARS = 512
 DEFAULT_CONTEXT_LINES = 3
 MAX_CONTEXT_LINES = 50
 
@@ -144,7 +143,7 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
     no part and ``content`` is the whole original.
     """
     query = arguments.get("query")
-    query = query[:MAX_QUERY_CHARS] if isinstance(query, str) and query else None
+    query = query if isinstance(query, str) and query else None
     start = _number(arguments.get("start_line"))
     end = _number(arguments.get("end_line"))
     if query is None and start is None and end is None:
@@ -183,8 +182,9 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
             if len(wanted) > MAX_CHARS // 4:  # more than any reply can hold
                 break
             if i in in_range:
-                wanted.extend(range(max(i - context, upto), min(i + context + 1, total)))
-                upto = max(upto, min(i + context + 1, total))
+                upto_next = min(i + context + 1, in_range.stop)
+                wanted.extend(range(max(i - context, upto, first), upto_next))
+                upto = max(upto, upto_next)
 
     parts: list[str] = []
     used = 0
@@ -197,8 +197,9 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
             piece = "...\n" + piece
         if used + len(piece) > MAX_CHARS:
             stopped_at = i
-            if not parts:  # one line larger than the limit
-                parts.append(piece[:MAX_CHARS])
+            if not shown & matched and (i in matched or not parts):
+                # Nothing asked for is in the reply yet, so show what fits.
+                parts.append(piece[: MAX_CHARS - used])
                 shown.add(i)
                 cut.add(i)
             elif i in shown:  # stopped between two excerpts of one line

@@ -186,3 +186,23 @@ def test_finding_records_does_not_stall_on_text_that_is_not_json() -> None:
     slice_original('needle "' + '\\\\"' * 300_000 + "{" * 300_000, {"query": "needle"})
     slice_original("needle " + '\\\\"' * 300_000, {"query": "needle"})
     assert time.monotonic() - started < 2
+
+
+def test_a_match_too_large_to_show_whole_is_not_crowded_out_by_its_context() -> None:
+    rows = ",".join(f'{{"status":"ok","n":{n}}}' for n in range(9000))
+    content, notes = slice_original(f"header\n[{rows}]", {"query": '"status"'})
+    assert content.count('"status"') > 1000 and len(content) <= MAX_CHARS
+    assert notes["matching_lines_shown"] == 1 and "Stopped at" in notes["note"]
+
+
+def test_context_stays_inside_the_line_range_asked_for() -> None:
+    content, _ = slice_original(ORIGINAL, {"query": "row 50", "start_line": 50, "end_line": 50})
+    assert content == "50: row 50\n"
+    content, _ = slice_original(ORIGINAL, {"query": "row 50", "start_line": 49, "end_line": 51})
+    assert content == "49: row 49\n50: row 50\n51: row 51\n"
+
+
+def test_a_long_query_is_matched_whole() -> None:
+    shared = "p" * 600
+    _, notes = slice_original(f"{shared} status=ok", {"query": f"{shared} status=error"})
+    assert notes["matches"] == 0
