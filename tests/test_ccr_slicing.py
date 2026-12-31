@@ -76,7 +76,6 @@ def test_query_is_plain_text_and_cannot_stall() -> None:
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_the_tool_definition_changes_only_when_switched_on(monkeypatch, provider) -> None:
     monkeypatch.delenv("HEADROOM_CCR_SLICE", raising=False)
-    monkeypatch.delenv("HEADROOM_CCR_FOLLOWUP_NOTE", raising=False)
     off = json.dumps(create_ccr_tool_definition(provider))
 
     monkeypatch.setenv("HEADROOM_CCR_SLICE", "1")
@@ -86,8 +85,6 @@ def test_the_tool_definition_changes_only_when_switched_on(monkeypatch, provider
     monkeypatch.delenv("HEADROOM_CCR_SLICE")
     assert json.dumps(create_ccr_tool_definition(provider)) == off
 
-    monkeypatch.setenv("HEADROOM_CCR_FOLLOWUP_NOTE", "1")
-    assert "still stands" in json.dumps(create_ccr_tool_definition(provider))
 
 
 def test_the_proxy_answers_a_call_with_only_the_part_asked_for(monkeypatch) -> None:
@@ -138,3 +135,55 @@ def test_a_line_shown_in_part_is_said_so_and_never_loops() -> None:
 @pytest.mark.parametrize("bad", ["\u00b2", "9" * 5000, True, 1.5])
 def test_a_bad_line_number_is_ignored(bad: object) -> None:
     assert slice_original(ORIGINAL, {"start_line": bad}) == (ORIGINAL, {})
+
+
+def _services(count: int, runbook_words: int) -> str:
+    return json.dumps(
+        {
+            "services": [
+                {"name": f"svc-{n}", "docs": {"runbook": "step " * runbook_words + f"token-{n}."}}
+                for n in range(count)
+            ]
+        },
+        separators=(",", ":"),
+    )
+
+
+def test_a_match_in_one_line_json_returns_its_whole_record() -> None:
+    """The value asked for sits past any fixed number of characters from the name."""
+    content, _ = slice_original(_services(400, 200), {"query": '"svc-231"'})
+    assert "token-231." in content and "token-229." not in content
+    assert len(content) < 3000
+
+
+def test_a_match_on_a_key_returns_the_object_under_it() -> None:
+    line = json.dumps({f"svc-{n}": {"note": "x" * 900, "port": 9000 + n} for n in range(50)})
+    content, _ = slice_original(line, {"query": "svc-31", "context_lines": 0})
+    assert '"port": 9031' in content
+
+
+def test_brackets_and_quotes_inside_strings_do_not_end_a_record() -> None:
+    rows = [{"id": f"r{n}", "text": 'a "}]" b ' * 60, "end": f"last-{n}"} for n in range(90)]
+    content, _ = slice_original(json.dumps(rows), {"query": '"r40"', "context_lines": 0})
+    assert "last-40" in content
+
+
+def test_a_record_too_large_to_show_can_be_widened() -> None:
+    line = _services(3, 1500)
+    content, notes = slice_original(line, {"query": '"svc-1"'})
+    assert len(content) < 1000 and "raise context_lines" in notes["note"]
+    wider, _ = slice_original(line, {"query": '"svc-1"', "context_lines": 50})
+    assert len(wider) > 9000
+
+
+def test_many_matches_keep_short_excerpts_so_more_of_them_fit() -> None:
+    line = _services(400, 700)
+    content, _ = slice_original(line, {"query": '"name"'})
+    assert content.count('"name"') > 150
+
+
+def test_finding_records_does_not_stall_on_text_that_is_not_json() -> None:
+    started = time.monotonic()
+    slice_original('needle "' + '\\\\"' * 300_000 + "{" * 300_000, {"query": "needle"})
+    slice_original("needle " + '\\\\"' * 300_000, {"query": "needle"})
+    assert time.monotonic() - started < 2

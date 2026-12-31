@@ -223,7 +223,9 @@ call with only `hash` returns the whole original, as before.
 Every partial reply says how many lines the original has, how many matched, how
 many are not shown, and how to get the rest. A partial reply carries at most
 100,000 characters of the original. A long line, such as a compact JSON
-document, is shown as excerpts with their character positions.
+document, is shown as excerpts with their character positions: the whole JSON
+record around each match when it is under 4,000 characters, otherwise the text
+next to the match. A higher `context_lines` widens those excerpts.
 
 The setting changes the tool definition, so turning it on costs one prompt
 cache write per running session.

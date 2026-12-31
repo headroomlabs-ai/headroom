@@ -17,7 +17,6 @@ import copy
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 from collections import OrderedDict
@@ -77,14 +76,6 @@ class _HashOwnershipStore(Protocol):
     def exists(self, hash_key: str, clean_expired: bool = False) -> bool: ...
 
 
-#: Set HEADROOM_CCR_FOLLOWUP_NOTE=1: the proxy answers retrieval calls the
-#: client never sees, and a model may then distrust an answer it gave before.
-_FOLLOWUP_NOTE = (
-    " These lookups are not kept in the conversation you see later; "
-    "an earlier answer that used one still stands."
-)
-
-
 def create_ccr_tool_definition(
     provider: str = "anthropic",
 ) -> dict[str, Any]:
@@ -98,8 +89,6 @@ def create_ccr_tool_definition(
         schema = holder.get("input_schema") or holder["parameters"]
         schema["properties"].update(copy.deepcopy(SLICE_PROPERTIES))
         holder["description"] += SLICE_DESCRIPTION
-    if os.getenv("HEADROOM_CCR_FOLLOWUP_NOTE", "").strip() == "1":
-        holder["description"] += _FOLLOWUP_NOTE
     return definition
 
 
