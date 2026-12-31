@@ -1755,7 +1755,15 @@ def _responses_input_to_waste_messages(instructions: Any, input_data: Any) -> li
 
 _OPENAI_CHAT_NON_TEXT_BLOCK_TYPES = frozenset({"image_url", "input_audio", "file"})
 _RESPONSES_NON_TEXT_BLOCK_TYPES = frozenset(
-    {"input_image", "input_file", "image_url", "input_audio", "audio"}
+    {
+        "input_image",
+        "input_file",
+        "image_url",
+        "input_audio",
+        "audio",
+        "computer_screenshot",
+        "image_generation_call",
+    }
 )
 
 
@@ -1793,24 +1801,21 @@ def _complete_openai_chat_local_input_tokens(
 
 
 def _responses_has_non_text_media(body: Mapping[str, Any]) -> bool:
-    """Return True when a Responses API payload carries image, audio, or file parts."""
-    for key in ("input", "messages"):
-        raw = body.get(key)
-        if not isinstance(raw, list):
-            continue
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") in _RESPONSES_NON_TEXT_BLOCK_TYPES:
+    """Return True when a Responses API payload carries image, audio, or file parts.
+
+    Parts are found directly in ``input`` or ``messages`` and nested under an
+    item's ``content`` or ``output`` (tool-call results).
+    """
+    stack: list[Any] = [body.get("input"), body.get("messages")]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            if current.get("type") in _RESPONSES_NON_TEXT_BLOCK_TYPES:
                 return True
-            content = item.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") in _RESPONSES_NON_TEXT_BLOCK_TYPES
-                    ):
-                        return True
+            stack.append(current.get("content"))
+            stack.append(current.get("output"))
     return False
 
 

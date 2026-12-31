@@ -3957,3 +3957,42 @@ def test_extract_tags_reserves_internal_session_and_headroom_tags(tmp_path, monk
             assert proxy.metrics.savings_tracker.session_response(hdr_val) is None
 
         assert set(proxy.metrics.savings_tracker._sessions_snapshot_locked().keys()) == {"native"}
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "function_call_output", "output": [{"type": "input_image", "file_id": "f"}]},
+        {"type": "function_call_output", "output": [{"type": "input_file", "file_id": "f"}]},
+        {"type": "custom_tool_call_output", "output": [{"type": "input_image", "file_id": "f"}]},
+        {"type": "computer_call_output", "output": {"type": "computer_screenshot", "file_id": "f"}},
+        {"type": "image_generation_call", "result": "aGk="},
+    ],
+)
+def test_responses_media_in_tool_output_falls_back_to_estimated_basis(item):
+    from headroom.proxy.handlers.openai import (
+        _complete_openai_responses_local_input_tokens,
+        _responses_has_non_text_media,
+    )
+
+    body = {"input": [{"call_id": "a", **item}]}
+    assert _responses_has_non_text_media(body) is True
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None, body, base_tokens=600, recount_messages=False, include_tools=False
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("output", ["done", [{"type": "input_text", "text": "done"}]])
+def test_responses_text_tool_output_keeps_local_count(output):
+    from headroom.proxy.handlers.openai import _complete_openai_responses_local_input_tokens
+
+    body = {"input": [{"type": "function_call_output", "call_id": "a", "output": output}]}
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None, body, base_tokens=600, recount_messages=False, include_tools=False
+        )
+        == 600
+    )
