@@ -159,9 +159,13 @@ class RequestState:
     _history: HistoryIndex | None = None
 
     @property
+    def must_copy(self) -> bool:
+        """True when only a copy can give a cut back once this request ends."""
+        return self.no_resend or self.own_tool
+
+    @property
     def keep_originals(self) -> bool:
-        """True when a cut could not be given back once this request ends."""
-        return (self.no_resend or self.own_tool) and not late_copy()
+        return self.must_copy and not late_copy()
 
     @property
     def history(self) -> HistoryIndex:
@@ -252,10 +256,15 @@ class ContextBackend:
             return False
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
-        if state.keep_originals:
+        if state.keep_originals or not self._copied(state, hash_key, entry):
             return False
         state.entries[hash_key] = entry
         return True
+
+    @staticmethod
+    def _copied(state: RequestState, hash_key: str, entry: CompressionEntry) -> bool:
+        """False when a cut that needs a copy cannot have one: it did not fit."""
+        return not state.must_copy or SAVED.put(hash_key, entry, protect=state.entries)
 
     def live(self, hash_key: str) -> bool:
         """Whether an already-compressed text carrying this ID may be reused.
@@ -269,6 +278,8 @@ class ContextBackend:
         if entry is None:
             return False
         if state is not None:
+            if not self._copied(state, hash_key, entry):
+                return False
             state.entries[hash_key] = entry
         return True
 
@@ -395,7 +406,4 @@ class ContextMiddleware:
         try:
             await self.app(scope, receive, watched_send if late_copy() else send)
         finally:
-            if state.no_resend and late_copy():
-                for hash_key in list(state.entries):
-                    _save(state, hash_key)
             _state.reset(token)
