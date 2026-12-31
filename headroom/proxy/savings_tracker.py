@@ -34,6 +34,7 @@ from headroom.proxy.persistent_metrics import (
     PersistentMetricsState,
     bounded_model_key,
 )
+from headroom.proxy.session_policy import sanitize_session_id
 
 # fcntl is Unix-only; on Windows we skip cross-process locking.
 fcntl: Any | None = None
@@ -964,7 +965,7 @@ def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict
     sessions: dict[str, dict[str, Any]] = {}
     idle_cutoff_iso = _to_utc_iso(_utc_now() - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS))
     for session_id, entry in raw.items():
-        key = sanitize_project_name(session_id)
+        key = sanitize_session_id(session_id)
         if key is None or not isinstance(entry, dict):
             continue
         normalized = _empty_session_entry()
@@ -2423,7 +2424,7 @@ class SavingsTracker:
         bounded two ways; see DEFAULT_MAX_SESSIONS and
         DEFAULT_SESSION_INACTIVITY_HOURS at module scope.
         """
-        key = sanitize_project_name(session_id)
+        key = sanitize_session_id(session_id)
         if key is None:
             return
         sessions: dict[str, dict[str, Any]] = self._state.setdefault("sessions", {})
@@ -2795,7 +2796,7 @@ class SavingsTracker:
         Returns the same view as a ``_sessions_snapshot_locked`` row, or
         ``None`` when the session id is unknown or unusable.
         """
-        key = sanitize_project_name(session_id)
+        key = sanitize_session_id(session_id)
         if key is None:
             return None
         with self._lock:

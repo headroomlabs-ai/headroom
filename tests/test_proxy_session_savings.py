@@ -33,6 +33,7 @@ from headroom.proxy.session_policy import (  # noqa: E402
     bind_session_tag,
     classify_session,
     get_current_session,
+    sanitize_session_id,
     session_from_tags,
     set_current_session,
 )
@@ -3190,3 +3191,178 @@ def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_pat
     assert reloaded_d is not None
     assert reloaded_d["requests"] == 28
     assert reloaded_d["tokens_saved"] == 280
+
+
+def test_sanitize_session_id_is_idempotent_and_preserves_percent_escapes():
+    for value in ("run%252F1", "run%2F1", "run/1", "workspace/run%201"):
+        once = sanitize_session_id(value)
+        assert once == value
+        assert sanitize_session_id(once) == value
+
+    assert classify_session({HEADROOM_SESSION_HEADER: "run%252F1"}) == "run%252F1"
+    set_current_session(None)
+    set_current_session(classify_session({HEADROOM_SESSION_HEADER: "run%252F1"}))
+    assert get_current_session() == "run%252F1"
+    set_current_session(None)
+
+    tags: dict[str, object] = {}
+    bind_session_tag(tags, {HEADROOM_SESSION_HEADER: "run%252F1"})
+    assert tags == {SESSION_TAG: "run%252F1"}
+    assert session_from_tags(tags) == "run%252F1"
+
+    observed: list[str | None] = []
+
+    async def _inner(scope, receive, send):
+        observed.append(get_current_session())
+
+    middleware = WebSocketProjectPrefixMiddleware(_inner)
+    scope = {
+        "type": "websocket",
+        "path": "/v1/responses",
+        "headers": [(b"x-headroom-session-id", b"run%252F1")],
+    }
+    asyncio.run(middleware(scope, None, None))
+    assert observed == ["run%252F1"]
+    set_current_session(None)
+
+    assert sanitize_session_id("\x00  run%252F1\n\t ") == "run%252F1"
+    truncated = sanitize_session_id("a" * 127 + "   b")
+    assert truncated == "a" * 127
+    assert sanitize_session_id(truncated) == "a" * 127
+    assert sanitize_session_id("  \x00\n\t  ") is None
+    assert sanitize_session_id(None) is None
+    assert sanitize_session_id(123) is None
+
+
+def test_percent_escaped_and_slash_session_ids_stay_distinct_across_http_reload_and_ledger(
+    tmp_path, monkeypatch
+):
+    import httpx
+
+    savings_path = tmp_path / "savings.json"
+    events_path = tmp_path / "events.jsonl"
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(savings_path))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(events_path))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=True)
+
+    counts = iter([120, 340])
+
+    def _upstream(_request: httpx.Request) -> httpx.Response:
+        prompt_tokens = next(counts)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{prompt_tokens}",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": 5,
+                    "total_tokens": prompt_tokens + 5,
+                },
+            },
+        )
+
+    def _assert_http_lookups(client: TestClient) -> None:
+        resp = client.get("/stats/sessions?session_id=run%25252F1")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["requests"] == 1
+        assert resp.json()["total_input_tokens"] == 120
+
+        for url in (
+            "/stats/sessions?session_id=run%2F1",
+            "/stats/sessions?session_id=run/1",
+            "/stats/sessions/run/1",
+            "/stats/sessions/run%2F1",
+        ):
+            resp = client.get(url)
+            assert resp.status_code == 200, (url, resp.text)
+            assert resp.json()["requests"] == 1
+            assert resp.json()["total_input_tokens"] == 340
+
+        assert client.get("/stats/sessions?session_id=run%252F1").status_code == 404
+
+        # Starlette's TestClient calls unquote(request.url.path), double-decoding percent escapes in scope["path"]; verify the path route with ASGITransport, which decodes raw_path once like uvicorn.
+        async def _check_asgi_paths() -> None:
+            transport = httpx.ASGITransport(app=client.app, client=("127.0.0.1", 12345))
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
+                esc = await ac.get("/stats/sessions/run%25252F1")
+                assert esc.status_code == 200, esc.text
+                assert esc.json()["requests"] == 1
+                assert esc.json()["total_input_tokens"] == 120
+
+                for url in ("/stats/sessions/run/1", "/stats/sessions/run%2F1"):
+                    slash = await ac.get(url)
+                    assert slash.status_code == 200, (url, slash.text)
+                    assert slash.json()["requests"] == 1
+                    assert slash.json()["total_input_tokens"] == 340
+
+                miss = await ac.get("/stats/sessions/run%252F1")
+                assert miss.status_code == 404, miss.text
+
+        asyncio.run(_check_asgi_paths())
+
+    with TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    ) as client:
+        proxy = client.app.state.proxy
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_upstream))
+        for raw_session_id in ("run%252F1", "run/1"):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={
+                    "Authorization": "Bearer sk-test",
+                    HEADROOM_SESSION_HEADER: raw_session_id,
+                },
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert resp.status_code == 200, resp.text
+
+        _assert_http_lookups(client)
+        proxy.metrics.savings_tracker.flush()
+
+    persisted = json.loads(savings_path.read_text(encoding="utf-8"))
+    assert set(persisted["sessions"].keys()) == {"run%252F1", "run/1"}
+    assert persisted["sessions"]["run%252F1"]["total_input_tokens"] == 120
+    assert persisted["sessions"]["run/1"]["total_input_tokens"] == 340
+
+    reloaded = SavingsTracker(path=str(savings_path))
+    esc_row = reloaded.session_response("run%252F1")
+    slash_row = reloaded.session_response("run/1")
+    assert esc_row is not None and esc_row["total_input_tokens"] == 120
+    assert slash_row is not None and slash_row["total_input_tokens"] == 340
+    assert reloaded.session_response("run%2F1") is None
+
+    with TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    ) as reloaded_client:
+        _assert_http_lookups(reloaded_client)
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert [event.get("session") for event in events] == ["run%252F1", "run/1"]
+    assert [event.get("new_input") for event in events] == [120, 340]
+
+    direct_ledger = tmp_path / "direct_events.jsonl"
+    assert L.record_savings_event(
+        tokens_before=500,
+        tokens_after=200,
+        session="run%252F1",
+        path=direct_ledger,
+    )
+    assert L.record_savings_event(
+        tokens_before=700,
+        tokens_after=300,
+        session="run/1",
+        path=direct_ledger,
+    )
+    direct_events = [
+        json.loads(line) for line in direct_ledger.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event.get("session") for event in direct_events] == ["run%252F1", "run/1"]

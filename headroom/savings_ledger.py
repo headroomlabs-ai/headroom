@@ -67,6 +67,7 @@ from headroom.proxy.savings_tracker import (
     _parse_timestamp,
     sanitize_project_name,
 )
+from headroom.proxy.session_policy import sanitize_session_id
 
 # fcntl is Unix-only; on Windows we skip locking (append is still best-effort).
 fcntl: Any | None = None
@@ -416,7 +417,7 @@ def record_savings_event(
     # v3 session attribution. Sanitized to None when unusable and then omitted:
     # absence is the "unattributed" marker, and a sentinel id would invent a
     # bucket every older event also lands in.
-    session_label = sanitize_project_name(session)
+    session_label = sanitize_session_id(session)
     if session_label is not None:
         event["session"] = session_label
     if new_input_tokens is not None:

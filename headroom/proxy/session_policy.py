@@ -21,7 +21,7 @@ from collections.abc import MutableMapping
 from contextvars import ContextVar
 from typing import Any
 
-from headroom.proxy.savings_tracker import sanitize_project_name
+SESSION_ID_MAX_LENGTH = 128
 
 #: Harness-native session header (Claude Code sends it on every request).
 CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
@@ -40,13 +40,20 @@ _current_session: ContextVar[str | None] = ContextVar("headroom_current_session"
 
 
 def sanitize_session_id(value: Any) -> str | None:
-    """Normalize a client-supplied session id; ``None`` when unusable.
+    """Normalize a client-supplied session id without URL-decoding it.
 
-    Same rules as project names (printable characters, length-capped) via the
-    same sanitizer, so a misbehaving client cannot bloat the persisted
-    per-session map or dashboard payloads with arbitrary bytes.
+    Strips non-printable characters, trims surrounding whitespace, and caps
+    length to ``SESSION_ID_MAX_LENGTH`` while preserving literal percent
+    escapes so sanitization is idempotent across classification, context
+    binding, tracker persistence, ledger writes, and HTTP lookups.
     """
-    return sanitize_project_name(value)
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+    cleaned = cleaned[:SESSION_ID_MAX_LENGTH].strip()
+    if not cleaned:
+        return None
+    return cleaned
 
 
 def classify_session(headers: Any) -> str | None:
@@ -107,6 +114,7 @@ __all__ = [
     "CLAUDE_CODE_SESSION_HEADER",
     "HEADROOM_SESSION_HEADER",
     "SESSION_HEADER_TAG_KEY",
+    "SESSION_ID_MAX_LENGTH",
     "SESSION_TAG",
     "bind_session_tag",
     "classify_session",
