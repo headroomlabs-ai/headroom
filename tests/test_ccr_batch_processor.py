@@ -1505,4 +1505,4 @@ async def test_thinking_after_a_hidden_retrieval_is_left_out_of_the_batch_result
         MagicMock(),
         "anthropic",
     )
-    assert processed.result["result"]["message"]["content"] == [answer]
+    assert processed.result["result"]["message"]["content"] == [first["content"][0], answer]

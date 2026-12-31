@@ -458,7 +458,7 @@ def test_cache_hit_never_replays_a_foreign_content_type() -> None:
 
 
 @pytest.mark.parametrize("stream", [True, False])
-def test_a_served_retrieval_returns_no_thinking_the_client_cannot_replay(
+def test_a_served_retrieval_returns_only_thinking_the_client_can_replay(
     ccr_marker: str, stream: bool
 ) -> None:
     """The continuation's thinking is signed over a call the client never sees."""
@@ -524,4 +524,4 @@ def test_a_served_retrieval_returns_no_thinking_the_client_cannot_replay(
     assert len(sent) == 2
     assert "sig-round-1" in json.dumps(sent[1]), "the model gets its own thinking back"
     assert "It is on line 2." in resp.text
-    assert "sig-round-2" not in resp.text
+    assert "sig-round-1" in resp.text and "sig-round-2" not in resp.text

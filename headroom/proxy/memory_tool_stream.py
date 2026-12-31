@@ -39,6 +39,7 @@ import json
 import logging
 import re
 from collections.abc import Collection
+from itertools import takewhile
 from typing import Any
 
 from headroom.proxy.sse_byte_buffer_policy import (
@@ -64,31 +65,36 @@ class MemoryToolStreamOverflowError(Exception):
 
 
 def drop_hidden_round_thinking(final: Any, first: Any) -> Any:
-    """``final`` without the thinking written after a tool round the client never saw.
+    """``final`` with the thinking the client can send back: that of ``first``.
 
     A thinking block is signed over the conversation that produced it. One from
     a continuation round follows a proxy-run call and result that the client's
     history lacks, so the client's next request is rejected with a 400 ("bound
     to a different conversation", or "cannot be modified" when two rounds'
-    blocks end up side by side). Only thinking from ``first``, the reply to the
-    client's own request, can be sent back. Returns ``final`` itself when there
-    is nothing to drop.
+    blocks end up side by side). ``first``, the reply to the client's own
+    request, is the only one whose thinking is valid there, so the blocks it
+    opened with lead the message, as they do when the turn is streamed. One
+    after other content is signed over that content, which ``final`` lacks.
+    Returns ``final`` itself when that changes nothing.
     """
     if final is first or not isinstance(final, dict) or not isinstance(first, dict):
         return final
     content = final.get("content")
     if not isinstance(content, list):
         return final
-    replayable = first.get("content")
-    if not isinstance(replayable, list):
-        replayable = []
-    kept = [
-        block
-        for block in content
-        if not (isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES)
-        or block in replayable
-    ]
-    return final if len(kept) == len(content) else {**final, "content": kept}
+
+    def is_thinking(block: Any) -> bool:
+        return isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES
+
+    opening = first.get("content")
+    if not isinstance(opening, list):
+        opening = []
+    leading = list(takewhile(is_thinking, opening))
+    thinking = [block for block in content if is_thinking(block)]
+    # All from the opening round: the reply itself, handed back or edited by a hook.
+    if all(block in opening for block in thinking) if thinking else not leading:
+        return final
+    return {**final, "content": [*leading, *(b for b in content if not is_thinking(b))]}
 
 
 def _parse_frame(frame: bytes) -> tuple[str | None, dict[str, Any] | None]:

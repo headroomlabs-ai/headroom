@@ -191,14 +191,16 @@ def _thinking(signature: str) -> dict[str, Any]:
     return {"type": "thinking", "thinking": "", "signature": signature}
 
 
-def test_thinking_after_a_hidden_memory_call_is_not_returned() -> None:
-    """It is signed over a call and result the client's history will not have."""
+def test_only_thinking_from_before_a_hidden_memory_call_is_returned() -> None:
+    """Later thinking is signed over a call the client's history will not have."""
     first = _message([_thinking("sig-1"), MEMORY_CALL], "tool_use")
     final = _message([_thinking("sig-2"), {"type": "text", "text": "us-east-1"}], "end_turn")
     response, sent, _ = _run([httpx.Response(200, json=first), httpx.Response(200, json=final)])
 
     assert sent[1]["messages"][-2]["content"][0]["signature"] == "sig-1"
-    assert [block["type"] for block in response.json()["content"]] == ["text", "text"]
+    content = response.json()["content"]
+    assert content[0] == _thinking("sig-1")
+    assert [block["type"] for block in content] == ["thinking", "text", "text"]
 
 
 def test_a_memory_call_after_a_hidden_retrieval_does_not_replay_its_thinking() -> None:
@@ -222,7 +224,8 @@ def test_a_memory_call_after_a_hidden_retrieval_does_not_replay_its_thinking() -
         ccr_handler=_RetrievalHandler(),
     )
 
-    assert sent[1]["messages"][-2] == {"role": "assistant", "content": [MEMORY_CALL]}
+    replayed = {"role": "assistant", "content": [_thinking("sig-1"), MEMORY_CALL]}
+    assert sent[1]["messages"][-2] == replayed
     assert "us-east-1" in response.text
 
 

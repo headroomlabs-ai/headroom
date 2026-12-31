@@ -916,7 +916,7 @@ def test_response_runner_drops_thinking_from_a_round_the_client_never_saw() -> N
         answer = {"type": "text", "text": "done"}
         step = await runner.resume({"id": "r1", "content": [thinking("sig-2"), answer]})
         assert step.kind == "done"
-        assert step.response == {"id": "r1", "content": [answer]}
+        assert step.response == {"id": "r1", "content": [thinking("sig-1"), answer]}
 
     asyncio.run(scenario())
 
