@@ -78,14 +78,36 @@ def _path_candidates(tokens: list[str]) -> list[str]:
     ]
 
 
+def _unquoted_redirect_target(cmd: str) -> str | None:
+    """Return the first unquoted shell output-redirection target (`>` or `>>`).
+
+    Uses ``shlex(..., punctuation_chars="><|&;")`` so ``>`` or ``>>`` inside
+    quoted arguments (e.g. ``sed -n '/a | b > c/p' src/foo.py``) are ignored,
+    while unquoted ``echo ok >> src/foo.py`` or ``echo ok >>src/foo.py`` match.
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars="><|&;")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        match = _REDIRECT_RE.search(cmd)
+        return match.group(1) if match else None
+    for idx, tok in enumerate(tokens):
+        if tok in (">", ">>") and idx + 1 < len(tokens):
+            target = tokens[idx + 1]
+            if not target.startswith("&") and target != "/dev/null":
+                return target
+    return None
+
+
 def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | None:
     patch_match = _PATCH_FILE_RE.search(cmd)
     if patch_match:
         return _resolve_path(patch_match.group(1), workdir)
 
-    redirect_match = _REDIRECT_RE.search(cmd)
-    if redirect_match:
-        return _resolve_path(redirect_match.group(1), workdir)
+    redirect_target = _unquoted_redirect_target(cmd)
+    if redirect_target:
+        return _resolve_path(redirect_target, workdir)
 
     parts = re.split(r"&&|\|", cmd)
     for part in parts:
@@ -111,14 +133,36 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
 
 
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"})
-_POSIX_VALUE_OPTS = frozenset({"-o", "+o", "--rcfile", "--init-file"})
+_POSIX_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
 _POWERSHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
+_SHELL_SEP_TOKENS = frozenset({"|", "||", "&&", ";", "&"})
+
+
+def _first_shell_segment_tokens(cmd: str) -> list[str]:
+    """Tokenize the first simple command in a shell string, respecting quotes.
+
+    Uses ``shlex(..., punctuation_chars=";|&")`` so quoted operators such as
+    ``sed -n '/a | b > c/p' src/foo.py`` stay intact while unquoted ``|``,
+    ``||``, ``&&``, ``;``, or ``&`` end the first command segment.
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";|&")
+        lexer.whitespace_split = True
+        segment: list[str] = []
+        for tok in lexer:
+            if tok in _SHELL_SEP_TOKENS:
+                break
+            segment.append(tok)
+        return segment
+    except ValueError:
+        return cmd.split()
 
 
 def _unwrap_codex_command(cmd: object) -> tuple[str, list[str] | None]:
     """Return ``(command_text, direct_argv)`` for a Codex command string or list.
 
-    When ``cmd`` is a shell-wrapper argv (e.g. ``["bash", "--noprofile", "-c", "..."]``),
+    When ``cmd`` is a shell-wrapper argv (e.g. ``["bash", "--noprofile", "-c", "..."]``,
+    ``["bash", "-c", "--", "..."]``, or ``["bash", "-co", "pipefail", "..."]``),
     returns ``(script_text, None)`` so shell redirection and pipelines are parsed.
     When ``cmd`` is a direct argument vector (e.g. ``["sed", "-n", "/a > b/p", "f.py"]``),
     returns ``(shlex.join(parts), parts)`` so literal arguments are not misread as
@@ -132,20 +176,33 @@ def _unwrap_codex_command(cmd: object) -> tuple[str, list[str] | None]:
     exe = os.path.basename(parts[0].replace("\\", "/")).lower()
     if len(parts) >= 3:
         if exe in _POSIX_SHELLS:
+            saw_c = False
             i = 1
-            while i < len(parts) - 1:
+            while i < len(parts):
                 arg = parts[i]
                 if arg == "--":
+                    i += 1
                     break
-                if arg in _POSIX_VALUE_OPTS:
+                if arg in _POSIX_LONG_VALUE_OPTS:
                     i += 2
                     continue
-                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
-                    return parts[i + 1], None
-                if arg.startswith(("-", "+")):
+                if arg.startswith("--"):
                     i += 1
                     continue
+                if len(arg) >= 2 and arg[0] in ("-", "+") and arg[1:].isalpha():
+                    flags = arg[1:]
+                    if arg[0] == "-" and "c" in flags:
+                        saw_c = True
+                    # `-o` / `+o` consumes the next argument as the option name,
+                    # even when grouped with `-c` (e.g. `-co pipefail`).
+                    if "o" in flags:
+                        i += 2
+                    else:
+                        i += 1
+                    continue
                 break
+            if saw_c and i < len(parts):
+                return parts[i], None
         elif exe in ("cmd", "cmd.exe"):
             i = 1
             while i < len(parts) - 1:
@@ -232,7 +289,8 @@ def classify_command(
     prog = toks[0].rsplit("/", 1)[-1]
 
     if prog in _READ_PROGS:
-        candidates = _path_candidates(toks[1:])
+        seg_toks = toks if direct_argv is not None else _first_shell_segment_tokens(c)
+        candidates = _path_candidates(seg_toks[1:])
         fpath = (
             _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
             if candidates
@@ -240,8 +298,8 @@ def classify_command(
         )
         partial = (
             prog in ("sed", "head", "tail")
-            or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
-            or "--lines" in toks[1:]
+            or any(_RANGE_RE.match(t.strip("'\"")) for t in seg_toks[1:])
+            or "--lines" in seg_toks[1:]
         )
         return "read", fpath, partial
     if prog in _SEARCH_PROGS:

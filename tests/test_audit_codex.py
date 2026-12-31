@@ -431,5 +431,65 @@ class TestCodexShellCommandSupport:
         assert m.read_calls == 2
         assert m.rereads_any == 1
 
-if __name__ == "__main__":
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            # Existing exec_command pipeline regression reported by reviewer
+            ("sed -n '1,20p' src/foo.py | grep -f patterns.txt", ("read", "/repo/src/foo.py", True)),
+            # Quoted pipe and redirect inside sed filter must stay in first segment
+            ("sed -n '/a | b > c/p' src/foo.py | grep -f patterns.txt", ("read", "/repo/src/foo.py", True)),
+            # Direct argv sed filter with > and |
+            (["sed", "-n", "/a | b > c/p", "src/foo.py"], ("read", "/repo/src/foo.py", True)),
+            # Bash -c -- and -co pipefail with and without positional args
+            (["bash", "-c", "--", "cat src/foo.py"], ("read", "/repo/src/foo.py", False)),
+            (["bash", "-co", "pipefail", "cat src/foo.py"], ("read", "/repo/src/foo.py", False)),
+            (["bash", "-co", "pipefail", "--", "cat src/foo.py", "_", "arg1"], ("read", "/repo/src/foo.py", False)),
+            (["bash", "--noprofile", "--norc", "-c", "cat src/foo.py", "_", "arg1"], ("read", "/repo/src/foo.py", False)),
+            (["cmd.exe", "/d", "/c", "cat src/foo.py"], ("read", "/repo/src/foo.py", False)),
+            (["pwsh", "-NoProfile", "-Command", "cat src/foo.py"], ("read", "/repo/src/foo.py", False)),
+            # Shell-wrapped edit still classified as edit
+            (["bash", "-co", "pipefail", "echo ok >> src/foo.py"], ("edit", "/repo/src/foo.py", False)),
+        ],
+    )
+    def test_sed_pipeline_and_bash_option_matrix(self, command, expected):
+        from headroom.audit.codex import classify_codex_call
+        from headroom.learn.plugins.codex import _normalize_codex_tool
+
+        if isinstance(command, str):
+            payload = {
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": command, "workdir": "/repo"}),
+            }
+        else:
+            payload = {
+                "name": "shell_command",
+                "arguments": json.dumps({"command": command, "workdir": "/repo"}),
+            }
+            tool, args = _normalize_codex_tool("shell_command", {"command": command})
+            assert tool == "Bash"
+            assert "src/foo.py" in args["command"]
+        assert classify_codex_call(payload) == expected
+
+    def test_sed_pipeline_preserves_reread_in_audit_and_maturation(self, tmp_path):
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        content = "line\n" * 600
+        lines = [
+            _call("p1", "cat src/foo.py"),
+            _output("p1", content),
+            _call("p2", "sed -n '1,20p' src/foo.py | grep -f patterns.txt"),
+            _output("p2", content[:200]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-pipe.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.read_calls == 2
+        assert r.rereads_same_path == 1
+        assert r.distinct_files_read == 1
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
     pytest.main([__file__, "-v"])
