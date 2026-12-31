@@ -86,7 +86,6 @@ def test_the_tool_definition_changes_only_when_switched_on(monkeypatch, provider
     assert json.dumps(create_ccr_tool_definition(provider)) == off
 
 
-
 def test_the_proxy_answers_a_call_with_only_the_part_asked_for(monkeypatch) -> None:
     from headroom.ccr.response_handler import CCRResponseHandler
 
