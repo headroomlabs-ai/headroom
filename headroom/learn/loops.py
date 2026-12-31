@@ -508,10 +508,15 @@ def _grouping_identity(tc: ToolCall, signature: str, session_cwd: str | None = "
     workdir = tc.input_data.get("workdir")
     paths = _absolute_read_paths(command) if isinstance(command, str) else None
     if paths is not None:
-        drive = _call_drive(workdir, session_cwd)
-        if drive is None or not any(_ROOT_RELATIVE_RE.match(path) for path in paths):
+        if not any(_ROOT_RELATIVE_RE.match(path) for path in paths):
             return signature
-        return f"{signature}\x00{drive}"
+        # Off Windows `/notes.txt` is absolute, but a leading `\` is an escape
+        # (`cat \[slug\]/page.tsx`): that read is relative to its directory.
+        drive = _call_drive(workdir, session_cwd)
+        if drive is not None:
+            return f"{signature}\x00{drive}"
+        if not any(path.startswith("\\") for path in paths):
+            return signature
     where = _call_directory(workdir, session_cwd)
     return signature if where is None else f"{signature}\x00{where}"
 
@@ -537,9 +542,12 @@ def _resolved_directory(workdir: object, session_cwd: str | None) -> str | None:
     if not isinstance(workdir, str) or not workdir.strip():
         return None if base is None else _normalize_directory(base)
     where = workdir.strip()
-    if base is not None and not _ABSOLUTE_RE.match(where):
-        joiner = ntpath.join if _WINDOWS_DIR_RE.match(base) else posixpath.join
-        where = joiner(base, where)
+    if base is not None and _WINDOWS_DIR_RE.match(base):
+        # A Windows `workdir` from the drive root (`/repo`) is on the session's drive.
+        if not _ABSOLUTE_RE.match(where) or _ROOT_RELATIVE_RE.match(where):
+            where = ntpath.join(base, where)
+    elif base is not None and not _ABSOLUTE_RE.match(where):
+        where = posixpath.join(base, where)
     return _normalize_directory(where)
 
 

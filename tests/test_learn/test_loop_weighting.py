@@ -1180,6 +1180,18 @@ class TestShellCallsNameTheirFiles:
         commands = [(command, w) for w in ("C:\\repo", "D:\\repo", "E:\\repo")]
         assert self._loops(commands, cwd="C:\\repo") == []
 
+    def test_a_slash_workdir_in_a_windows_session_is_on_the_session_drive(self):
+        workdirs = ("/repo", "C:\\repo", "C:\\repo\\src")
+        commands = [("Get-Content /notes.txt", w) for w in workdirs]
+        [loop] = self._loops(commands, cwd="C:\\repo")
+        assert loop.count == 3
+
+    def test_an_escaped_posix_path_is_relative_to_its_directory(self):
+        # `\[` escapes the bracket: each directory has its own `[slug]/page.tsx`.
+        workdirs = ("/repo/app/blog", "/repo/app/news", "/repo/app/docs")
+        commands = [("cat \\[slug\\]/page.tsx", w) for w in workdirs]
+        assert self._loops(commands, cwd="/repo") == []
+
     @pytest.mark.parametrize(
         "command",
         [
