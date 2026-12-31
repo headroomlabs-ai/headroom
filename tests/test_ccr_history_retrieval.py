@@ -746,9 +746,11 @@ def test_json_nested_past_the_recursion_limit_reads_as_no_strings() -> None:
 
 def test_a_very_long_integer_does_not_hide_the_strings_beside_it() -> None:
     blob = "u" * 300
-    text = '{"n": ' + "9" * 5000 + ', "data": "' + blob + '"}'
+    digits = "9" * 5000
+    index = HistoryIndex(['{"n": ' + digits + ', "data": "' + blob + '"}'])
 
-    assert HistoryIndex([text]).get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+    assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+    assert index.get(hashlib.sha256(digits.encode()).hexdigest()[:12]) is None
 
 
 def test_an_entry_larger_than_the_cache_evicts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

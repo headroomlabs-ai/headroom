@@ -245,7 +245,7 @@ class _ArrayRef(NamedTuple):
 
 
 #: Integers are never looked up, and Python refuses very long ones.
-_INTEGERS_AS_TEXT = json.JSONDecoder(parse_int=str)
+_WITHOUT_INTEGERS = json.JSONDecoder(parse_int=lambda _digits: None)
 
 
 def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
@@ -256,7 +256,7 @@ def _offloaded_strings(text: str, depth: int = 0) -> Iterator[str]:
     if len(text) > MAX_JSON_CHARS or text.lstrip()[:1] not in ("[", "{"):
         return
     try:
-        stack = _decode_concatenated_json(text, _INTEGERS_AS_TEXT)
+        stack = _decode_concatenated_json(text, _WITHOUT_INTEGERS)
     except RecursionError:
         return
     if not stack or (len(stack) > 1 and not all(isinstance(item, dict) for item in stack)):

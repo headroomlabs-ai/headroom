@@ -173,10 +173,11 @@ def test_only_complete_unanswerable_references_are_replaced() -> None:
 def test_the_diff_compressors_hint_is_replaced_too() -> None:
     hint = f"[100 lines compressed to 10. Retrieve full diff: hash={DEAD}]"
     snapshot = json.dumps({"compressed": f"+ new line\n{hint}"})
-    texts = [hint, f"+ new line\n{hint}", snapshot]
+    texts = [hint, f"+ new line\n{hint}", f"Earlier diff: {hint} was fine", snapshot]
     body = {"messages": [{"role": "user", "content": text} for text in texts]}
-    assert drop_dead_references(body) == 2
-    assert [m["content"] for m in body["messages"]] == [NOTICE, f"+ new line\n{NOTICE}", snapshot]
+    assert drop_dead_references(body) == 3
+    replaced = [text.replace(hint, NOTICE) for text in texts[:3]]
+    assert [m["content"] for m in body["messages"]] == [*replaced, snapshot]
 
 
 def test_decisions_do_not_change_as_the_history_grows() -> None:
