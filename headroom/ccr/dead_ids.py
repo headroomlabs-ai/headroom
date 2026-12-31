@@ -72,12 +72,17 @@ def drop_dead_references(
     ``kept`` answers for IDs held elsewhere (the opt-in late copy). A request
     relying on server-side history is left alone: the provider may still hold
     the original. So is one whose client has its own retrieval tool, which may
-    answer from a store this request cannot show.
+    answer from a store this request cannot show. Messages the caller pinned
+    (``config.frozen_message_count``) are read but never changed.
     """
     if body.get("previous_response_id") or body.get("conversation"):
         return 0
     if has_own_retrieval_tool(body):
         return 0
+    config = body.get("config")
+    frozen = config.get("frozen_message_count") if isinstance(config, dict) else None
+    if not isinstance(frozen, int):  # the handler reports a bad value
+        frozen = 0
     changed = 0
     for name in ("messages", "input", "contents"):
         messages = body.get(name)
@@ -91,7 +96,7 @@ def drop_dead_references(
             return _keyed(key.encode()) in seen or kept(key)
 
         for i, message in enumerate(messages[: cited[-1] + 1] if cited else []):
-            new = _rewrite(message, known)
+            new = message if i < frozen else _rewrite(message, known)
             if i < cited[-1]:
                 for text in _strings(message):
                     seen.update(_ids_of(text))

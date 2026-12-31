@@ -17,6 +17,7 @@ from starlette.responses import StreamingResponse  # noqa: E402
 from starlette.routing import Route  # noqa: E402
 
 from headroom.cache.compression_store import (  # noqa: E402
+    CompressionEntry,
     get_compression_store,
     reset_compression_store,
 )
@@ -109,6 +110,47 @@ def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) ->
     context_mode.SAVED.clear()
     _run(_request(), reply=[KEY])
     assert context_mode.SAVED.keys() == []
+
+
+def test_late_copy_saves_a_cut_no_marker_scan_reported(monkeypatch) -> None:
+    """The Responses handler injects its tool without scanning for markers."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setattr(context_mode, "note_markers", lambda hashes: None)
+    _run(_request(), reply=[f"see {KEY}"])
+    assert context_mode.SAVED.keys() == [KEY]
+
+
+def test_a_copy_that_does_not_fit_is_refused_and_protected_ones_stay(monkeypatch) -> None:
+    def entry(text: str) -> CompressionEntry:
+        return CompressionEntry(
+            hash=text[:12],
+            original_content=text,
+            compressed_content="short",
+            original_tokens=0,
+            compressed_tokens=0,
+            original_item_count=0,
+            compressed_item_count=0,
+            tool_name=None,
+            tool_call_id=None,
+            query_context=None,
+            created_at=time.time(),
+        )
+
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "250")
+    saved = context_mode.SavedCopy()
+    assert not saved.put("big", entry("b" * 300))
+    assert saved.put("one", entry("1" * 100)) and saved.put("two", entry("2" * 100))
+    assert not saved.put("three", entry("3" * 100), protect={"one", "two"})
+    assert saved.keys() == ["one", "two"]
+    assert saved.put("three", entry("3" * 100), protect={"one"})
+    assert saved.keys() == ["one", "three"]
+
+
+def test_messages_the_caller_pinned_are_not_rewritten() -> None:
+    dead = {"role": "user", "content": _marker(DEAD)}
+    body = {"messages": [dict(dead), dict(dead)], "config": {"frozen_message_count": 1}}
+    assert drop_dead_references(body) == 1
+    assert [m["content"] for m in body["messages"]] == [_marker(DEAD), NOTICE]
 
 
 def test_an_explicit_backend_setting_wins(monkeypatch) -> None:
