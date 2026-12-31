@@ -408,6 +408,9 @@ class TurnObservation:
     tenant: str = ""
     system_digest: int = 0
     tools_digest: int = 0
+    # False when the proxy did not talk to the provider (`/v1/compress`): it
+    # cannot tell when the prompt cache was used, nor whether it hit.
+    cache_seen: bool = True
 
 
 @dataclass(frozen=True)
@@ -906,12 +909,14 @@ def fold_turn(
     previous = _refresh_before(state, arrived)
     gap = None if previous is None else arrived - previous.at
     event = _cold_event(state, observation, arrived, previous)
+    if not observation.cache_seen:
+        gap = event = None
     cold = _index(COLD_EVENTS, event or "none")
     state.turn = turn
     # A request the provider refused or failed read and wrote no cache: it
     # leaves the clock and what the conversation was last sent with alone.
     shared = None
-    if kind not in _FAILED_KINDS:
+    if observation.cache_seen and kind not in _FAILED_KINDS:
         shared = _touch_segment(observation, arrived, refreshed)
         _remember_refresh(
             state,

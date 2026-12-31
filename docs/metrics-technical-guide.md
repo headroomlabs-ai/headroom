@@ -289,7 +289,12 @@ OTLP export is refused loudly: with `HEADROOM_OFFLINE=1` set, `HEADROOM_OTEL_MET
 
 Not a dashboard metric: this is what the opt-out usage beacon reports about individual model calls, listed here so every field has one place it is defined. `headroom telemetry --show` prints a real example, and `HEADROOM_BEACON=off`, `DO_NOT_TRACK=1` or `HEADROOM_OFFLINE=1` turns it off along with the rest of the beacon.
 
-A **turn** is one model API call through the proxy. A session event carries a `turns` section when the proxy captured at least one, which it does for Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and OpenAI `/v1/responses` over HTTP. WebSocket, Gemini, batch and MCP traffic counts in `session.turns` and not here.
+A **turn** is one model API call through the proxy. A session event carries a `turns` section when the proxy captured at least one, which it does for Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, OpenAI `/v1/responses` over HTTP and WebSocket (Codex), and `/v1/compress`. Gemini, batch and MCP traffic counts in `session.turns` and not here, and so does a round the proxy adds to a WebSocket session itself.
+
+Two of these see less than the rest:
+
+- **WebSocket.** A frame that names a `previous_response_id` carries only what is new, so its `context` and message count cover that and not the whole conversation.
+- **`/v1/compress`.** The caller talks to the provider, so the proxy does not know when the prompt cache was used or whether it hit. These turns are left out of `gap`, `gap_ratio`, `shared_gap` and `cold`, and their `endpoint` is `other`. Gemini and Converse bodies are not described. A Responses body is described only in gateway mode, where the answer holds the whole request; otherwise its turn is in `skipped`. A gateway turn whose usage is relayed to another replica counts in `session.turns` there and is not described.
 
 The section is read from the request body the client sent and the body the proxy forwarded, after the forwarded bytes are chosen and off the request path. Token figures are estimates (characters per token), good for shares of a context and for before/after ratios, not for billing. Idle time and retrieval lag are measured per conversation, in memory; no conversation identifier is sent.
 
@@ -300,7 +305,7 @@ The section is read from the request body the client sent and the body the proxy
 | `layout` | Version of the row layout below. |
 | `n` | Turns described. |
 | `dropped` | Turns the proxy set out to describe and could not: the body was not read before the response finished, could not be parsed, had more than 100,000 elements, or the reader's queue was full. |
-| `skipped` | Turns it did not set out to describe, because no body went upstream through the HTTP forwarder: the response cache answered, or a translated backend did. A response-cache hit also leaves the conversation's idle clock where it was. A request that never reaches the capture is in neither count: one the proxy refuses, and one over 16 MB, which is forwarded untouched by the plain passthrough. `session.turns` minus `n`, `dropped` and `skipped` is those and the paths that capture nothing. |
+| `skipped` | Turns it did not set out to describe, because no body went upstream through the proxy's own forwarder: the response cache answered, a translated backend did, or `/v1/compress` timed out. A response-cache hit also leaves the conversation's idle clock where it was. A request that never reaches the capture is in neither count: one the proxy refuses, and one over 16 MB, which is forwarded untouched by the plain passthrough. `session.turns` minus `n`, `dropped` and `skipped` is those and the paths that capture nothing. |
 | `compared` | Turns whose forwarded body was compared with the client's. `folds` covers these. |
 | `context.system` · `.tool_defs` · `.text` · `.tool_use` · `.tool_result` · `.thinking` · `.opaque` | Estimated tokens in the forwarded request, by what they are: system prompt, tool definitions, user and assistant prose, tool call names and arguments, tool output, visible thinking, and opaque payloads the client must send back (thinking signatures, encrypted reasoning). |
 | `context.media_blocks` | Images, documents and other parts with no text to estimate. A count. |
@@ -338,7 +343,7 @@ A row is a string of dot-separated integers, in the order named by `rows.fields`
 | `harness` | The harness that sent the turn, from the same fixed list `client_usage` uses: 0 one outside the list, 1 none identified, then 2 aider, 3 anthropic_cli, 4 antigravity, 5 claude, 6 claude_code, 7 claude_vscode, 8 codex, 9 copilot, 10 cursor, 11 droid, 12 grok_build, 13 omp, 14 openclaw, 15 opencode, 16 strands, 17 zed. |
 | `stop` | Stop reason: 0 unknown, 1 end_turn, 2 tool_use, 3 max_tokens, 4 stop_sequence, 5 pause_turn, 6 refusal, 7 other. |
 | `kind` | 0 served from the response cache (never sampled: those turns are in `skipped`), 1 upstream 5xx, 2 4xx, 3 passed through, 4 compression saved nothing, 5 compression saved tokens, 6 nothing to compress. |
-| `gap` | 0 for a conversation's first turn, else 1 + the `gap.edges_s` bucket of the idle time before it, from the previous response to this request's arrival. |
+| `gap` | 0 for a conversation's first turn and for a `/v1/compress` turn, else 1 + the `gap.edges_s` bucket of the idle time before it, from the previous response to this request's arrival. |
 | `miss` | Cache miss cause: 0 none, 1 ttl_expiry, 2 prefix_change, 3 unknown. |
 | `uncached` · `cache_read` · `cache_write` · `output` | Buckets of the provider-reported token counts. |
 | `system` · `tool_defs` · `text` · `tool_use` · `tool_result` · `thinking` · `opaque` | Buckets of the estimated context tokens, as in `context`. |
