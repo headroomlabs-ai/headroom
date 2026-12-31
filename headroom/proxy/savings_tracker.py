@@ -2647,14 +2647,26 @@ class SavingsTracker:
                         is not None
                     ):
                         _update_base_snapshot(pending, prior_saved)
-        if len(sessions) > DEFAULT_MAX_SESSIONS:
-            # Evict the least recently active session (unstamped entries sort
-            # oldest so they remain bounded by the cap).
+        while len(sessions) > DEFAULT_MAX_SESSIONS:
+            # Evict the least recently active session (unstamped entries sort oldest so they remain bounded by the cap).
             evict = min(
                 (other for other in sessions if other != key),
                 key=lambda other: sessions[other]["last_activity_at"] or "",
             )
             del sessions[evict]
+        if not self._stateless:
+            while len(self._pending_session_deltas) > DEFAULT_MAX_SESSIONS:
+                # Prefer evicting deltas already dropped from sessions so pending state stays bounded and aligned across deferred or failed saves.
+                evict_pending = min(
+                    (other for other in self._pending_session_deltas if other != key),
+                    key=lambda other: (
+                        other in sessions,
+                        self._pending_session_deltas[other].get("bridged_activity_at")
+                        or self._pending_session_deltas[other].get("last_activity_at")
+                        or "",
+                    ),
+                )
+                del self._pending_session_deltas[evict_pending]
 
     def _record_by_model_locked(
         self,

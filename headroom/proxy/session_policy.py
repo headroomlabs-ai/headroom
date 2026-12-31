@@ -64,14 +64,30 @@ def classify_session(headers: Any) -> str | None:
     not override it. Header lookup is case-insensitive for plain dicts as well
     as Starlette ``Headers``.
     """
-    get = getattr(headers, "get", None)
-    if get is None:
+    if headers is None:
         return None
-    value = get(CLAUDE_CODE_SESSION_HEADER) or get(HEADROOM_SESSION_HEADER)
-    if not value and hasattr(headers, "items"):
-        lowered = {str(k).lower(): v for k, v in headers.items()}
-        value = lowered.get(CLAUDE_CODE_SESSION_HEADER) or lowered.get(HEADROOM_SESSION_HEADER)
-    return sanitize_session_id(value)
+    items = getattr(headers, "items", None)
+    if callable(items):
+        native: str | None = None
+        fallback: str | None = None
+        for raw_key, raw_value in items():
+            key = str(raw_key).lower()
+            if key == CLAUDE_CODE_SESSION_HEADER:
+                candidate = sanitize_session_id(raw_value)
+                if native is None and candidate is not None:
+                    native = candidate
+            elif key == HEADROOM_SESSION_HEADER:
+                candidate = sanitize_session_id(raw_value)
+                if fallback is None and candidate is not None:
+                    fallback = candidate
+        return native if native is not None else fallback
+    get = getattr(headers, "get", None)
+    if not callable(get):
+        return None
+    native = sanitize_session_id(get(CLAUDE_CODE_SESSION_HEADER))
+    if native is not None:
+        return native
+    return sanitize_session_id(get(HEADROOM_SESSION_HEADER))
 
 
 def set_current_session(session_id: str | None) -> None:

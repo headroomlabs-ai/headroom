@@ -5,6 +5,7 @@ import json
 import os
 import stat
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -3366,3 +3367,258 @@ def test_percent_escaped_and_slash_session_ids_stay_distinct_across_http_reload_
         json.loads(line) for line in direct_ledger.read_text(encoding="utf-8").splitlines()
     ]
     assert [event.get("session") for event in direct_events] == ["run%252F1", "run/1"]
+
+
+def test_classify_session_normalizes_mixed_case_headers_before_native_precedence():
+    from starlette.datastructures import Headers
+
+    assert (
+        classify_session(
+            {
+                "X-Claude-Code-Session-Id": "native",
+                "x-headroom-session-id": "fallback",
+            }
+        )
+        == "native"
+    )
+    assert (
+        classify_session(
+            {
+                "x-headroom-session-id": "fallback",
+                "X-CLAUDE-CODE-SESSION-ID": "native",
+            }
+        )
+        == "native"
+    )
+    assert classify_session({"X-Headroom-Session-Id": "fallback"}) == "fallback"
+    assert (
+        classify_session(
+            {
+                "X-Claude-Code-Session-Id": "   ",
+                "x-headroom-session-id": "fallback",
+            }
+        )
+        == "fallback"
+    )
+    assert (
+        classify_session(
+            {
+                "X-Claude-Code-Session-Id": "   ",
+                "x-claude-code-session-id": "native",
+                "x-headroom-session-id": "fallback",
+            }
+        )
+        == "native"
+    )
+    assert (
+        classify_session(
+            Headers(
+                raw=[
+                    (b"X-Claude-Code-Session-Id", b"native"),
+                    (b"x-headroom-session-id", b"fallback"),
+                ]
+            )
+        )
+        == "native"
+    )
+
+    class _GetOnly:
+        def __init__(self, data: dict[str, str]) -> None:
+            self._data = data
+
+        def get(self, key: str) -> str | None:
+            return self._data.get(key)
+
+    assert (
+        classify_session(
+            _GetOnly(
+                {
+                    CLAUDE_CODE_SESSION_HEADER: "native",
+                    HEADROOM_SESSION_HEADER: "fallback",
+                }
+            )
+        )
+        == "native"
+    )
+    assert (
+        classify_session(
+            _GetOnly(
+                {
+                    CLAUDE_CODE_SESSION_HEADER: "   ",
+                    HEADROOM_SESSION_HEADER: "fallback",
+                }
+            )
+        )
+        == "fallback"
+    )
+
+    observed: list[str | None] = []
+
+    async def _inner(scope, receive, send):
+        observed.append(get_current_session())
+
+    middleware = WebSocketProjectPrefixMiddleware(_inner)
+    scope = {
+        "type": "websocket",
+        "path": "/v1/responses",
+        "headers": [
+            (b"X-Claude-Code-Session-Id", b"native"),
+            (b"x-headroom-session-id", b"fallback"),
+        ],
+    }
+    try:
+        asyncio.run(middleware(scope, None, None))
+        assert observed == ["native"]
+    finally:
+        set_current_session(None)
+
+
+def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_retry_recovery(
+    tmp_path, monkeypatch
+):
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+    expected_deferred = {f"d-{i:03d}" for i in range(DEFAULT_MAX_SESSIONS, 512)}
+
+    # Case 1: deferred flushes stay bounded at DEFAULT_MAX_SESSIONS.
+    deferred_path = tmp_path / "deferred.json"
+    deferred = SavingsTracker(path=str(deferred_path), save_flush_every=1000)
+    for i in range(512):
+        deferred.record_request(
+            model="gpt-4o",
+            input_tokens=100 + i,
+            local_input_tokens=100 + i,
+            tokens_saved=10,
+            session_id=f"d-{i:03d}",
+            timestamp=t0 + timedelta(seconds=i),
+        )
+    assert not deferred_path.exists()
+    assert len(deferred._state["sessions"]) == DEFAULT_MAX_SESSIONS
+    assert len(deferred._pending_session_deltas) == DEFAULT_MAX_SESSIONS
+    assert set(deferred._state["sessions"]) == expected_deferred
+    assert set(deferred._pending_session_deltas) == expected_deferred
+
+    deferred.flush()
+    assert len(deferred._pending_session_deltas) == 0
+    reloaded_deferred = SavingsTracker(path=str(deferred_path))
+    assert set(reloaded_deferred._state["sessions"]) == expected_deferred
+
+    # Selective failure wrapper for Path.replace.
+    orig_replace = Path.replace
+    fail_writes = [False]
+    fail_targets: set[Path] = set()
+
+    def _maybe_fail_replace(self: Path, target: Path) -> Path:
+        if fail_writes[0] and Path(target) in fail_targets:
+            raise OSError("simulated disk full")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _maybe_fail_replace)
+
+    # Case 2: persistent save failures stay bounded and recover via automatic retry.
+    path_failed = tmp_path / "failed.json"
+    fail_targets.add(path_failed)
+    fail_writes[0] = True
+    expected_failed = {f"f-{i:03d}" for i in range(DEFAULT_MAX_SESSIONS, 512)}
+    tracker = SavingsTracker(path=str(path_failed), save_flush_every=1)
+    for i in range(512):
+        tracker.record_request(
+            model="gpt-4o",
+            input_tokens=100 + i,
+            local_input_tokens=100 + i,
+            tokens_saved=20,
+            session_id=f"f-{i:03d}",
+            timestamp=t0 + timedelta(seconds=i),
+        )
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=150,
+        local_input_tokens=150,
+        tokens_saved=20,
+        session_id="f-511",
+        timestamp=t0 + timedelta(seconds=512),
+    )
+
+    assert tracker._persistence_healthy is False
+    assert tracker._persistence_error is not None
+    assert len(tracker._state["sessions"]) == DEFAULT_MAX_SESSIONS
+    assert len(tracker._pending_session_deltas) == DEFAULT_MAX_SESSIONS
+    assert set(tracker._state["sessions"]) == expected_failed
+    assert set(tracker._pending_session_deltas) == expected_failed
+    assert tracker.session_response("f-000") is None
+    assert tracker.session_response("f-255") is None
+    f256 = tracker.session_response("f-256")
+    f511 = tracker.session_response("f-511")
+    assert f256 is not None and f256["requests"] == 1
+    assert f511 is not None and f511["requests"] == 2
+
+    fail_writes[0] = False
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=200,
+        local_input_tokens=200,
+        tokens_saved=50,
+        session_id="f-511",
+        timestamp=t0 + timedelta(seconds=513),
+    )
+    assert tracker._persistence_healthy is True
+    assert tracker._persistence_error is None
+    assert len(tracker._pending_session_deltas) == 0
+    assert len(tracker._state["sessions"]) == DEFAULT_MAX_SESSIONS
+    assert path_failed.exists()
+
+    reloaded_failed = SavingsTracker(path=str(path_failed))
+    assert set(reloaded_failed._state["sessions"]) == expected_failed
+    assert reloaded_failed.session_response("f-000") is None
+    assert reloaded_failed.session_response("f-255") is None
+    reloaded_f256 = reloaded_failed.session_response("f-256")
+    reloaded_f511 = reloaded_failed.session_response("f-511")
+    assert reloaded_f256 is not None and reloaded_f256["requests"] == 1
+    assert reloaded_f511 is not None and reloaded_f511["requests"] == 3
+    assert reloaded_f511["tokens_saved"] == 90
+
+    # Case 3: cross-worker failed-save merge recovery keeps retained count bounded.
+    path_merge = tmp_path / "merge_failed.json"
+    fail_targets.add(path_merge)
+    worker_a = SavingsTracker(path=str(path_merge), save_flush_every=1)
+    worker_b = SavingsTracker(path=str(path_merge), save_flush_every=1)
+
+    fail_writes[0] = True
+    for i in range(300):
+        worker_a.record_request(
+            model="gpt-4o",
+            input_tokens=100 + i,
+            local_input_tokens=100 + i,
+            tokens_saved=10,
+            session_id=f"a-{i:03d}",
+            timestamp=t0 + timedelta(seconds=i),
+        )
+    assert worker_a._persistence_healthy is False
+    assert len(worker_a._state["sessions"]) == DEFAULT_MAX_SESSIONS
+    assert len(worker_a._pending_session_deltas) == DEFAULT_MAX_SESSIONS
+
+    fail_writes[0] = False
+    worker_b.record_request(
+        model="gpt-4o",
+        input_tokens=300,
+        local_input_tokens=300,
+        tokens_saved=30,
+        session_id="b-latest",
+        timestamp=t0 + timedelta(seconds=400),
+    )
+    worker_a.flush()
+
+    assert worker_a._persistence_healthy is True
+    assert len(worker_a._pending_session_deltas) == 0
+    assert len(worker_a._state["sessions"]) == DEFAULT_MAX_SESSIONS
+
+    reloaded_merge = SavingsTracker(path=str(path_merge))
+    expected_merge = {"b-latest"} | {f"a-{i:03d}" for i in range(45, 300)}
+    assert len(expected_merge) == DEFAULT_MAX_SESSIONS
+    assert set(reloaded_merge._state["sessions"]) == expected_merge
+    assert reloaded_merge.session_response("a-000") is None
+    assert reloaded_merge.session_response("a-044") is None
+    b_latest = reloaded_merge.session_response("b-latest")
+    assert b_latest is not None and b_latest["requests"] == 1
+    for i in range(45, 300):
+        row = reloaded_merge.session_response(f"a-{i:03d}")
+        assert row is not None and row["requests"] == 1
