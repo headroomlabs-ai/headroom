@@ -9,6 +9,7 @@ failed and searches never returned.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -901,6 +902,81 @@ class TestStreamingMemoryContinuation:
         assert events[-2]["delta"]["stop_reason"] == "tool_use"
         assert events[-1]["type"] == "message_stop"
         proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("published", [False, True])
+    async def test_mixed_memory_read_sse_error_before_or_after_replacement(
+        self, published: bool
+    ) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_search", "input": {"query": "region"}}
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "read",
+            "content": '{"status":"found","count":1}',
+        }
+        proxy = _proxy([_sse([SAVE, read, BASH], "tool_use")], [*SAVE_RESULT, result])
+        proxy._config.memory_tool_receipts = "text"
+        first = next(proxy.http_client.send.side_effect)
+        error = _frame({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield _frame({"type": "message_start", "message": {"role": "assistant"}})
+            yield _frame({"type": "ping"})
+            yield _frame(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }
+            )
+            if published:
+                yield _frame(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "replacement"},
+                    }
+                )
+            yield error[:17]
+            yield error[17:]
+
+        continuation = MagicMock()
+        continuation.status_code = 200
+        continuation.aiter_bytes = chunks
+        continuation.aclose = AsyncMock()
+        proxy.http_client.send = AsyncMock(side_effect=[first, continuation])
+        events = await _client_view(proxy, server_memory_tool_names=MEMORY_TOOLS)
+
+        continuation.aclose.assert_awaited_once()
+        proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
+        ids = [
+            e["content_block"]["id"]
+            for e in events
+            if e.get("content_block", {}).get("type") == "tool_use"
+        ]
+        if published:
+            assert ids == []
+            assert "replacement" in json.dumps(events)
+            assert any(e["type"] == "error" for e in events)
+        else:
+            assert ids == [BASH["id"]]
+            assert "memory_save ok id=7f58fdac" in json.dumps(events)
+            assert not any(e["type"] == "error" for e in events)
+            assert events[-2]["delta"]["stop_reason"] == "tool_use"
+            assert events[-1]["type"] == "message_stop"
+
+    @pytest.mark.asyncio
+    async def test_clean_empty_continuation_does_not_restore_client_call(self) -> None:
+        read = {**SAVE, "id": "read", "name": "memory_list", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": "read", "content": "[]"}
+        proxy = _proxy([_sse([read, BASH], "tool_use"), _sse([], "end_turn")], [result])
+
+        events = await _client_view(proxy, server_memory_tool_names=frozenset({"memory_list"}))
+
+        assert proxy.http_client.send.await_count == 2
+        assert BASH["id"] not in json.dumps(events)
+        assert events[-2]["delta"]["stop_reason"] == "end_turn"
+        assert events[-1]["type"] == "message_stop"
 
     @pytest.mark.asyncio
     async def test_client_tool_in_same_round_returns_turn_to_client(self) -> None:

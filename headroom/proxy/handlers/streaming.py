@@ -209,6 +209,57 @@ def _sse_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+async def _accepted_memory_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes] | None:
+    """Keep the original mixed turn available until its replacement can be published.
+
+    An HTTP 200, pings and an empty text block may all precede an SSE error.
+    Tools are held until the round ends, so their input isn't a commit point.
+    """
+    from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
+
+    holding = False
+    prefix = bytearray()
+    pending = bytearray()
+    scan: dict[str, Any] = {}
+
+    async def replay() -> AsyncIterator[bytes]:
+        yield bytes(prefix)
+        prefix.clear()
+        async for part in chunks:
+            yield part
+
+    try:
+        async for chunk in chunks:
+            if len(prefix) + len(chunk) > MAX_SSE_BUFFER_SIZE:
+                return None
+            prefix.extend(chunk)
+            pending.extend(chunk)
+            for name, data in parse_sse_events_from_byte_buffer(pending, scan):
+                failed, terminal = _sse_event_outcome(name, data, "anthropic")
+                if failed:
+                    return None
+                if terminal:
+                    return replay()
+                if not data:
+                    continue
+                event = _sse_dict(json.loads(data))
+                kind = name or event.get("type")
+                if kind == "content_block_start":
+                    block = _sse_dict(event.get("content_block"))
+                    if block.get("type") == "tool_use":
+                        # All subsequent blocks are held by the filter too.
+                        holding = True
+                    elif not holding and (block.get("text") or block.get("thinking")):
+                        return replay()
+                elif kind == "content_block_delta" and not holding:
+                    delta = _sse_dict(event.get("delta"))
+                    if delta.get("text") or delta.get("thinking"):
+                        return replay()
+    except (httpx.TransportError, ssl.SSLError, ValueError):
+        return None
+    return None
+
+
 class StreamingMixin:
     """Mixin providing streaming response methods for HeadroomProxy."""
 
@@ -791,17 +842,29 @@ class StreamingMixin:
                 for frame in _receipt_and_close():
                     yield frame
                 return
-            rounds += 1
-            stream_state["continuation_rounds"] = rounds
             async with contextlib.aclosing(continuation) as upstream:
                 if upstream.status_code >= 400:
                     error_bytes = await upstream.aread()
                     logger.warning(
-                        f"[{request_id}] Memory: Continuation round {rounds} failed "
+                        f"[{request_id}] Memory: Continuation round {rounds + 1} failed "
                         f"with upstream status {upstream.status_code}"
                     )
                     yield _upstream_error_frame(error_bytes, request_id)
                     return
+                chunks = upstream.aiter_bytes()
+                if can_fall_back:
+                    accepted = await _accepted_memory_stream(chunks)
+                    if accepted is None:
+                        logger.warning(
+                            f"[{request_id}] Memory: Stream failed before replacement; returning client calls"
+                        )
+                        record_visible(response, content, dropped_client_calls=False)
+                        for frame in _receipt_and_close():
+                            yield frame
+                        return
+                    chunks = accepted
+                rounds += 1
+                stream_state["continuation_rounds"] = rounds
                 record_visible(response, content, dropped_client_calls=drop_client_calls)
                 for frame in memory_filter.release_held(drop_tool_use=drop_client_calls):
                     yield frame
@@ -821,7 +884,7 @@ class StreamingMixin:
                 # still streamed, just not rebuilt for a further continuation.
                 round_bytes: bytearray | None = bytearray()
                 round_state = _new_round_state("anthropic")
-                async for chunk in upstream.aiter_bytes():
+                async for chunk in chunks:
                     if round_bytes is not None:
                         round_bytes.extend(chunk)
                         if len(round_bytes) > MAX_SSE_BUFFER_SIZE:
