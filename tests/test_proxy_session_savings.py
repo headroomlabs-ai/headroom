@@ -4049,3 +4049,57 @@ def test_responses_text_tool_output_keeps_local_count(output):
         )
         == 600
     )
+
+
+def test_openai_chat_replayed_assistant_audio_uses_estimated_basis(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "chat.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = False
+
+    class _Tokenizer:
+        def count_messages(self, _messages):
+            return 100
+
+        def count_text(self, _text: str) -> int:
+            return 40
+
+    reply = {
+        "id": "r1",
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 140, "completion_tokens": 5},
+    }
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=json.dumps(reply).encode(),
+        json=lambda: reply,
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_Tokenizer(), 100))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "assistant", "content": None, "audio": {"id": "audio_123"}},
+                    {"role": "user", "content": "repeat"},
+                ],
+            },
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "chat-audio-sess",
+            },
+        )
+        assert response.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("chat-audio-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "estimated"

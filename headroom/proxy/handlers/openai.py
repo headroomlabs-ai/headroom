@@ -1768,12 +1768,18 @@ _RESPONSES_NON_TEXT_BLOCK_TYPES = frozenset(
 
 
 def _openai_chat_has_non_text_media(messages: object) -> bool:
-    """Return True when OpenAI chat messages contain image, audio, or file blocks."""
+    """Return True when OpenAI chat messages carry image, audio, or file input.
+
+    Covers content blocks and the message-level ``audio`` reference that replays
+    earlier assistant audio, whose ID alone cannot establish a token count.
+    """
     if not isinstance(messages, list):
         return False
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        if msg.get("audio"):
+            return True
         content = msg.get("content")
         if not isinstance(content, list):
             continue
