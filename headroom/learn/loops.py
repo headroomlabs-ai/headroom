@@ -68,6 +68,11 @@ _PAGINATION_RE = re.compile("|".join(_PAGINATION_PATTERNS), re.IGNORECASE)
 # Collapse any remaining bare integers so e.g. line numbers / byte offsets in
 # otherwise identical commands do not split a loop into singletons.
 _INT_RE = re.compile(r"\b\d+\b")
+# ...except in a word that names a file (a path separator or an extension):
+# there the number says which file, so `cat reports/0.txt` and
+# `cat reports/1.txt` are two reads, not one re-fetch.
+_PATH_WORD_RE = re.compile(r"[/\\]|\.[A-Za-z]")
+_DIR_SEPARATORS = "/\\"
 
 # A loop's digest line shows its sample input cut to this many chars and its
 # first _DIGEST_MAX_INDICES message indices beside its full repeat count.
@@ -168,12 +173,29 @@ def _canonical_signature(tc: ToolCall) -> str:
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
         raw = _PAGINATION_RE.sub(" ", raw)
-        raw = _INT_RE.sub("N", raw)
+        raw = " ".join(
+            word if _PATH_WORD_RE.search(word) else _INT_RE.sub("N", word) for word in raw.split()
+        )
     # ``" ".join(split())`` collapses whitespace runs and strips, identically to
     # ``re.sub(r"\s+", " ", raw).strip()`` but without the regex engine walking the
     # whole input — the dominant cost now that the signature is the untruncated one.
     raw = " ".join(raw.split()).lower()
     return f"{tc.name.lower()}::{raw}"
+
+
+def _grouping_identity(tc: ToolCall, signature: str) -> str:
+    """``signature`` plus where a shell call ran, for grouping only.
+
+    Codex records a ``workdir`` with each shell call: ``cat a.txt`` in two
+    directories reads two files. It stays out of the stored signature, whose
+    tokens :func:`apply_loop_weighting` matches against recommendations.
+    """
+    if tc.name.lower() in ("bash", "shell") and isinstance(tc.input_data, dict):
+        workdir = tc.input_data.get("workdir")
+        if isinstance(workdir, str) and workdir.strip():
+            where = workdir.strip()
+            return f"{signature}\x00{where.rstrip(_DIR_SEPARATORS) or where}"
+    return signature
 
 
 def _group_key(signature: str) -> str:
@@ -263,7 +285,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(sig)
+            key = _group_key(_grouping_identity(tc, sig))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by

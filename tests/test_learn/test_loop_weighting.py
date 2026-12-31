@@ -961,3 +961,50 @@ class TestSubThresholdSessionsDoNotCombine:
         ]
 
         assert detect_loops(sessions) == []
+
+
+class TestShellCallsNameTheirFiles:
+    """A number in a file name says which file; a pagination limit does not (#5443)."""
+
+    @staticmethod
+    def _shell(commands: list[tuple[str, str]]) -> list[ToolCall]:
+        return [
+            _call("Bash", f"call_{i}", {"command": command, "workdir": workdir}, msg_index=i)
+            for i, (command, workdir) in enumerate(commands)
+        ]
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"cat reports/{n}.txt", "/repo") for n in range(3)],
+            [(f"cat report_{n}.txt", "/repo") for n in range(3)],
+            [(f"ls runs/{n}/", "/repo") for n in range(3)],
+            [(f"Get-Content reports\\{n}.txt", "C:\\repo") for n in range(3)],
+            [("cat notes.txt", f"/repo/pkg{n}") for n in range(3)],
+        ],
+        ids=["numbered-files", "numbered-stems", "numbered-dirs", "windows-files", "workdirs"],
+    )
+    def test_distinct_files_and_directories_are_not_one_loop(self, commands):
+        calls = self._shell(commands)
+        assert detect_loops([SessionData(session_id="s", tool_calls=calls)]) == []
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"tail -n {50 * (n + 1)} reports/0.txt", "/repo") for n in range(3)],
+            [(f"cat reports/0.txt | head -{50 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"git log -n {n + 5}", "/repo") for n in range(3)],
+            [("cat reports/0.txt", workdir) for workdir in ("/repo", "/repo/", "/repo")],
+        ],
+        ids=["tail-limit", "head-limit", "git-log-limit", "trailing-slash"],
+    )
+    def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
+        calls = self._shell(commands)
+        [loop] = detect_loops([SessionData(session_id="s", tool_calls=calls)])
+        assert loop.count == 3
+        # The workdir groups calls but stays out of the signature recommendations match.
+        assert "\x00" not in loop.signature
+
+    def test_signature_keeps_file_numbers_and_collapses_bare_ones(self):
+        [call] = self._shell([("sed -n 12p reports/0.txt && sleep 3", "/repo")])
+        assert _canonical_signature(call) == "bash::sed p reports/0.txt && sleep n"

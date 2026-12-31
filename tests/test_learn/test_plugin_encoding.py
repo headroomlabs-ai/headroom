@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from headroom.learn.lookups import detect_repeated_lookups
+from headroom.learn.loops import detect_loops
 from headroom.learn.models import SessionData
 from headroom.learn.plugins.claude import ClaudeCodePlugin
 from headroom.learn.plugins.codex import CodexPlugin
@@ -156,3 +157,36 @@ def test_codex_shell_command_reads_count_as_repeated_lookups(tmp_path: Path) -> 
 
     [lookup] = detect_repeated_lookups(sessions, (Path("/repo"),))
     assert (lookup.kind, lookup.target, lookup.sessions) == ("read", "README.md", 3)
+
+
+def test_codex_shell_command_reads_of_numbered_files_are_not_a_loop(tmp_path: Path) -> None:
+    # One rollout reading reports/0.txt, 1.txt and 2.txt: three files, not a re-fetch.
+    lines = [{"type": "session_meta", "payload": {"id": "s", "cwd": "/repo"}}]
+    for n in range(3):
+        arguments = {"command": f"cat reports/{n}.txt", "workdir": "/repo", "timeout_ms": 10000}
+        lines += [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": f"c{n}",
+                    "name": "shell_command",
+                    "arguments": json.dumps(arguments),
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": f"c{n}",
+                    "output": "x" * 4000,
+                },
+            },
+        ]
+    jsonl = tmp_path / "rollout.jsonl"
+    jsonl.write_text("\n".join(json.dumps(line) for line in lines))
+    session = CodexPlugin()._scan_jsonl_session(jsonl)
+    assert session is not None
+    assert len(session.tool_calls) == 3
+
+    assert detect_loops([session]) == []
