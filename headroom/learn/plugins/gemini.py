@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from .._shared import classify_error, is_error_content, normalize_tool_name
@@ -28,6 +29,16 @@ def _optional_id(part: dict) -> str | None:
     """Return a call/response ID, treating malformed (non-string) IDs as missing."""
     value = part.get("id")
     return value if isinstance(value, str) else None
+
+
+# The fields Gemini CLI's shell tool puts after the output, up to the end of the
+# result or the line that closes a wrapped or masked one.
+_SHELL_FOOTER_RE = re.compile(
+    r"^(Exit Code: \d+)$"
+    r"(?:\n(?:Signal|Background PIDs|Process Group PGID): .*)*"
+    r"\n*(?:\Z|</untrusted_context>|Output too large\. )",
+    re.MULTILINE,
+)
 
 
 class GeminiPlugin(LearnPlugin, ConversationScanner):
@@ -94,6 +105,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                 continue
 
             project_path = self._detect_project_path(session_files[0])
+            if project_path is None:
+                project_path = self._read_project_root(project_dir)
 
             gemini_md = None
             if project_path and path_exists(project_path):
@@ -104,7 +117,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
             projects.append(
                 ProjectInfo(
                     name=project_path.name if project_path else project_dir.name,
-                    project_path=project_path or Path.cwd(),
+                    # Not the working directory: the sessions may be another project's.
+                    project_path=project_path or project_dir,
                     data_path=chats_dir,
                     context_file=gemini_md,
                     memory_file=None,
@@ -189,6 +203,18 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                         messages.append(entry)
                         continue
 
+                    # Gemini CLI 0.44-0.63 saves a rewritten history this way. Like its own
+                    # reader, skip messages without an id: they can't be matched to the
+                    # copy already read.
+                    update = entry.get("$set")
+                    if isinstance(update, dict) and isinstance(update.get("messages"), list):
+                        messages.extend(
+                            msg
+                            for msg in update["messages"]
+                            if self._is_recorded_message(msg) and _optional_id(msg) is not None
+                        )
+                        continue
+
                     entry_type = entry.get("type", "")
 
                     if entry_type == "session_metadata":
@@ -230,7 +256,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
         already in the API format are returned unchanged.
         """
         # JSONL sessions append a message again, under the same id, when it changes.
-        # Rewound messages are kept: their tool calls did run.
+        # Messages that were rewound or left out of a rewritten history are kept:
+        # their tool calls did run.
         latest: dict[str | int, object] = {}
         for index, msg in enumerate(messages):
             recorded_id = _optional_id(msg) if self._is_recorded_message(msg) else None
@@ -268,6 +295,17 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                     response = part.get("functionResponse") if isinstance(part, dict) else None
                     # A result can also hold the responses of the turn's other calls.
                     if isinstance(response, dict) and response.get("id") == call.get("id"):
+                        body = response.get("response")
+                        if (
+                            call.get("status") in ("error", "cancelled")
+                            and isinstance(body, dict)
+                            and "error" not in body
+                        ):
+                            # Masking replaces the error with a preview under "output".
+                            response = {
+                                **response,
+                                "response": {"error": body.get("output") or call["status"]},
+                            }
                         parts.append({"functionResponse": {**response, "name": name}})
                         break
 
@@ -422,6 +460,10 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                             call_id = f"{call_id}_{ordinal}"
                         # Older Gemini CLI shell results say "Error: (none)" on success.
                         checked = result_content.replace("Error: (none)", "")
+                        footer = _SHELL_FOOTER_RE.search(result_content)
+                        if footer and name == "run_shell_command":
+                            # The checks below read only the start of the output.
+                            checked = f"{footer[1]}\n{checked}"
                         is_err = bool(error) or is_error_content(checked)
                         error_cat = classify_error(checked) if is_err else ErrorCategory.UNKNOWN
 
@@ -453,6 +495,15 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
             total_input_tokens=total_input_tokens,
             total_output_tokens=total_output_tokens,
         )
+
+    @staticmethod
+    def _read_project_root(project_dir: Path) -> Path | None:
+        """Read the owner Gemini CLI (0.29+) records next to a project's chats."""
+        try:
+            root = Path((project_dir / ".project_root").read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeDecodeError):
+            return None
+        return root if root.is_absolute() and path_exists(root) else None
 
     def _detect_project_path(self, session_path: Path) -> Path | None:
         """Try to detect the project path from a session file (JSON or JSONL)."""

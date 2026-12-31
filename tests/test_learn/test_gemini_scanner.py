@@ -126,6 +126,43 @@ class TestProjectDiscovery:
         scanner = GeminiScanner(gemini_dir=gemini_dir)
         assert scanner._detect_project_path(session_path) == project
 
+    def test_native_sessions_belong_to_their_project_root(self, tmp_path, monkeypatch):
+        # Gemini CLI's session header has no path, only .project_root next to chats/.
+        for name in ("app", "library"):
+            (tmp_path / name).mkdir()
+            chats_dir = tmp_path / ".gemini" / "tmp" / name / "chats"
+            chats_dir.mkdir(parents=True)
+            (chats_dir.parent / ".project_root").write_text(str(tmp_path / name))
+            _write_jsonl_session(chats_dir, [{"sessionId": name, "projectHash": "0" * 64}])
+        (tmp_path / "library" / "GEMINI.md").write_text("# Library")
+        monkeypatch.chdir(tmp_path / "app")
+
+        projects = GeminiScanner(gemini_dir=tmp_path / ".gemini").discover_projects()
+
+        assert [(p.name, p.project_path, p.context_file) for p in projects] == [
+            ("app", tmp_path / "app", None),
+            ("library", tmp_path / "library", tmp_path / "library" / "GEMINI.md"),
+        ]
+
+    @pytest.mark.parametrize(
+        "marker", [None, "", "removed"], ids=["no-marker", "empty-marker", "removed-project"]
+    )
+    def test_unowned_sessions_are_not_given_to_the_working_directory(
+        self, tmp_path, monkeypatch, marker
+    ):
+        gemini_dir, chats_dir = _setup_gemini_dir(tmp_path)
+        if marker is not None:
+            owner = str(tmp_path / marker) if marker else ""
+            (chats_dir.parent / ".project_root").write_text(owner)
+        _write_jsonl_session(chats_dir, [{"sessionId": "s1", "projectHash": "0" * 64}])
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        monkeypatch.chdir(checkout)
+
+        [project] = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert (project.name, project.project_path) == ("abc123", chats_dir.parent)
+
 
 # =============================================================================
 # JSON Session Parsing
@@ -779,6 +816,88 @@ class TestRecordedSessionParsing:
         _write_jsonl_session(chats_dir, [header, *messages])
         sessions = scanner.scan_project(scanner.discover_projects()[0])
         assert [len(s.tool_calls) for s in sessions] == [2]
+
+    def test_rewritten_history_replaces_results(self, tmp_path):
+        """Gemini CLI 0.44-0.63 saves a rewritten history in ``$set.messages``."""
+        gemini_dir, chats_dir = _setup_gemini_dir(tmp_path)
+
+        def message(msg_id: str, call: dict) -> dict:
+            return {"id": msg_id, "type": "gemini", "content": "", "toolCalls": [call]}
+
+        def read(call_id: str, response: dict, status: str = "success") -> dict:
+            return _recorded_call(call_id, "read_file", {"file_path": call_id}, response, status)
+
+        dropped = message("m1", read("dropped.py", {"output": "x = 1"}))
+        records = [
+            {"sessionId": "s1", "projectHash": "abc123"},
+            dropped,
+            message("m2", read("big.py", {"output": "y = 2\n" * 500})),
+            message("m3", read("gone.py", {"error": "File not found: gone.py"}, "error")),
+            {
+                "$set": {
+                    "messages": [
+                        # No id, so it can't be matched to the copy above.
+                        {k: v for k, v in dropped.items() if k != "id"},
+                        message("m2", read("big.py", {"output": "[masked big.py]"})),
+                        # Masking moves the error to "output"; the status stays.
+                        message("m3", read("gone.py", {"output": "[masked gone.py]"}, "error")),
+                    ]
+                }
+            },
+            message("m4", read("later.py", {"output": "z = 3"})),
+        ]
+        _write_jsonl_session(chats_dir, records)
+
+        scanner = GeminiScanner(gemini_dir=gemini_dir)
+        [session] = scanner.scan_project(scanner.discover_projects()[0])
+
+        calls = [(tc.input_data["file_path"], tc.output, tc.is_error) for tc in session.tool_calls]
+        assert calls == [
+            ("dropped.py", "x = 1", False),
+            ("big.py", "[masked big.py]", False),
+            ("gone.py", "[masked gone.py]", True),
+            ("later.py", "z = 3", False),
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "result", "is_error"),
+        [
+            ("run_shell_command", "Output: {log}\nExit Code: 2", True),
+            (
+                "run_shell_command",
+                "<untrusted_context>\nOutput: {log}\nExit Code: 2\nProcess Group PGID: 7\n"
+                "</untrusted_context>",
+                True,
+            ),
+            (
+                "run_shell_command",
+                "<tool_output_masked>\nOutput: {log}\nExit Code: 2\nProcess Group PGID: 7\n\n"
+                "Output too large. Full output available at: /tmp/x.txt\n</tool_output_masked>",
+                True,
+            ),
+            (
+                "run_shell_command",
+                "Output: {log}\nError: (none)\nExit Code: 0\nSignal: (none)\n"
+                "Background PIDs: (none)\nProcess Group PGID: 7",
+                False,
+            ),
+            # Text the command printed, not the status of the command.
+            ("run_shell_command", "Output: {log}\nExit Code: 2\nretried, all good", False),
+            ("read_file", "{log}\nExit Code: 2", False),
+        ],
+        ids=["footer", "wrapped", "masked", "exit-0", "printed", "read-file"],
+    )
+    def test_exit_code_after_long_output(self, tmp_path, name, result, is_error):
+        output = result.format(log="compiling module\n" * 100)
+        call = _recorded_call("c1", name, {}, {"output": output}, "success")
+
+        session = GeminiScanner(gemini_dir=tmp_path)._parse_messages(
+            "s1", [{"id": "m1", "type": "gemini", "content": "", "toolCalls": [call]}]
+        )
+
+        [tc] = session.tool_calls
+        assert tc.is_error is is_error
+        assert tc.error_category.value == ("exit_code" if is_error else "unknown")
 
 
 # =============================================================================
