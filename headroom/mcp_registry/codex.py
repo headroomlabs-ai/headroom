@@ -566,7 +566,7 @@ def _trailing_assignment_table(content: str, server_name: str) -> list[str] | No
 
 def _parses(text: str) -> bool:
     try:
-        tomllib.loads(text)
+        loads_codex_config(text)  # accepts TOML 1.1 inline tables, like the user's Codex
     except tomllib.TOMLDecodeError:
         return False
     return True

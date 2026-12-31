@@ -1020,3 +1020,36 @@ def test_refresh_ignores_header_lookalikes_inside_multiline_strings(tmp_path, ki
     assert data["custom"]["CUSTOM_LABEL"] == "keep"
     assert data["tools"] == {}
     assert data["env"] == {"HEADROOM_PROXY_URL": "http://127.0.0.1:9998"}
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+def test_refresh_scopes_trailing_assignments_past_multiline_inline_tables(tmp_path, kind):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(9999)).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    # TOML 1.1: an inline table may span lines and end with a trailing comma.
+    text = text.replace(
+        "[mcp_servers.headroom]\n",
+        "[mcp_servers.headroom]\ntools = {\n  a = 1,\n}\n",
+        1,
+    )
+    config.write_text(
+        text.replace(end, end + '\nCUSTOM_LABEL = "keep"', 1), encoding="utf-8", newline="\n"
+    )
+    before = registrar.get_server("headroom")
+    assert before is not None and before.env["CUSTOM_LABEL"] == "keep"
+
+    result = _refresh(registrar, 9998)
+
+    assert result.ok, result.detail
+    after = registrar.get_server("headroom")
+    assert after is not None
+    assert after.env == {
+        "HEADROOM_PROXY_URL": "http://127.0.0.1:9998",
+        "CUSTOM_LABEL": "keep",
+    }
+    assert after.extra["tools"] == {"a": 1}
