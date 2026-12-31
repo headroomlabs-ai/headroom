@@ -214,8 +214,8 @@ def _canonical_signature(tc: ToolCall) -> str:
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
         words = raw.split()
-        kept = _numeric_file_operands(words)
-        # Hide numeric file names from the limit patterns (`cat -n 0` reads `0`).
+        kept = _literal_file_operands(words)
+        # Hide such file names from the limit patterns (`cat -n 0` reads `0`).
         raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = " ".join(
@@ -255,27 +255,40 @@ def _takes_value(program: str, option: str) -> bool:
 def _read_operands(words: list[str]) -> list[tuple[int, str]]:
     """The file operands of a plain read, with their indices; [] for anything else.
 
-    Stops at the first shell operator: a pipeline's later commands are not files.
+    ``--`` ends the options: after it every word is a file (``head -- -n 0``
+    reads ``-n`` and ``0``). Stops at the first shell operator: a pipeline's
+    later commands are not files.
     """
     program = _read_program(words)
     if program is None:
         return []
     operands: list[tuple[int, str]] = []
+    options_ended = False
     for i in range(1, len(words)):
         word = words[i].strip("'\"")
         if any(ch in words[i] for ch in "|;&<>"):
             break
-        if word.startswith("-") or not word:
+        if not word:
             continue
-        if word.isdigit() and _takes_value(program, words[i - 1].strip("'\"")):
-            continue
+        if not options_ended:
+            if word == "--":
+                options_ended = True
+                continue
+            if word.startswith("-"):
+                continue
+            if word.isdigit() and _takes_value(program, words[i - 1].strip("'\"")):
+                continue
         operands.append((i, word))
     return operands
 
 
-def _numeric_file_operands(words: list[str]) -> set[int]:
-    """Indices of a plain read's file operands that are bare numbers (``cat 0``)."""
-    return {i for i, word in _read_operands(words) if word.isdigit()}
+def _literal_file_operands(words: list[str]) -> set[int]:
+    """Indices of a plain read's file operands the limit patterns would mangle.
+
+    A bare number (``cat 0``) would collapse, and a file named like an option
+    (``head -- -n 0``) would be stripped as a limit.
+    """
+    return {i for i, word in _read_operands(words) if word.isdigit() or word.startswith("-")}
 
 
 def _is_path_operand(word: str) -> bool:

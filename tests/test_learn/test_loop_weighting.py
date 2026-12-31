@@ -996,6 +996,9 @@ class TestShellCallsNameTheirFiles:
             # `-q` takes no value, so the number after it is still a file.
             [(f"head -q {n}", "/repo") for n in range(3)],
             [(f"head -qn 5 {n}", "/repo") for n in range(3)],
+            # After `--` every word is a file: `-n` and a different numbered file.
+            [(f"head -- -n {n}", "/repo") for n in range(3)],
+            [(f"head -n 5 -- -n {n}", "/repo") for n in range(3)],
             [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
         ],
         ids=[
@@ -1008,6 +1011,8 @@ class TestShellCallsNameTheirFiles:
             "numeric-names-with-flag",
             "numeric-names-after-switch",
             "numeric-names-after-grouped-limit",
+            "after-end-of-options",
+            "limit-then-end-of-options",
             "windows-numeric-names",
         ],
     )
@@ -1024,6 +1029,8 @@ class TestShellCallsNameTheirFiles:
             [("cat reports/0.txt", workdir) for workdir in ("/repo", "/repo/", "/repo")],
             # A limit on a file named by a number still collapses; the name does not.
             [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
+            # A growing limit before `--` still collapses; the files after it do not change.
+            [(f"head -n {10 * (n + 1)} -- -n 0", "/repo") for n in range(3)],
             [(f"Get-Content -TotalCount {5 * (n + 1)} 0", "C:\\repo") for n in range(3)],
             # A limit given through grouped short options or a long option name.
             [(f"head -qn {10 * (n + 1)} /etc/hosts", "/repo") for n in range(3)],
@@ -1038,6 +1045,7 @@ class TestShellCallsNameTheirFiles:
             "trailing-slash",
             "numeric-name-tail-limit",
             "numeric-name-totalcount",
+            "growing-limit-before-end-of-options",
             "grouped-short-options",
             "grouped-short-options-tail",
             "more-long-lines",
