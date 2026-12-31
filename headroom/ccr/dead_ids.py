@@ -22,9 +22,9 @@ _HASH = r"(?:[a-f0-9]{24}|[a-f0-9]{12})"
 _REFERENCE = re.compile(
     rf"<<ccr:(?P<row>{_HASH})(?: \d+_(?:rows|items)_offloaded|,[a-z0-9_]{{1,20}},[0-9.]+[KMG]?B)>>"
     rf"|\[[^\[\]\n]{{0,200}}?Retrieve (?:more|original): hash=(?P<bracket>{_HASH})[^\[\]\n]{{0,60}}\]"
-    # The diff compressor writes it after a newline: one after an escaped newline
-    # is in a saved JSON string, which is file content.
-    rf"|(?<!\\n)\[\d+ lines compressed to \d+\. Retrieve full diff: hash=(?P<diff>{_HASH})\]"
+    # The diff compressor writes it after a newline: one after an escaped newline,
+    # a quote or a diff's +/- is file content.
+    rf"|(?<!\\n)(?<![\"'+-])\[\d+ lines compressed to \d+\. Retrieve full diff: hash=(?P<diff>{_HASH})\]"
 )
 #: Quoted syntax (docs, tests, code about the markers) is left alone.
 _CODE_SPAN = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
