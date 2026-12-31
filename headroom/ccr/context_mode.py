@@ -203,9 +203,10 @@ class RequestState:
     def protected(self) -> Collection[str]:
         """Copies that must not make room for a cut of this request.
 
-        All of them: any may be the only original behind a marker in use.
+        With the late copy, all of them: any may be the only original behind a
+        marker in use. The default copy drops its oldest when full, as the store does.
         """
-        return set(SAVED.keys())
+        return set(SAVED.keys()) if late_copy() else self.entries
 
     @property
     def keep_originals(self) -> bool:
