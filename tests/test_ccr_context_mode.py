@@ -170,6 +170,13 @@ def test_only_complete_unanswerable_references_are_replaced() -> None:
     assert body["messages"][1]["content"] == docs
 
 
+def test_the_diff_compressors_hint_is_replaced_too() -> None:
+    hint = f"[100 lines compressed to 10. Retrieve full diff: hash={DEAD}]"
+    body = {"messages": [{"role": "user", "content": hint}]}
+    assert drop_dead_references(body) == 1
+    assert body["messages"][0]["content"] == NOTICE
+
+
 def test_decisions_do_not_change_as_the_history_grows() -> None:
     messages = [
         {"role": "user", "content": _marker(KEY)},  # before its original: dead for good
