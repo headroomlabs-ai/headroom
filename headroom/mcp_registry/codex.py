@@ -548,7 +548,7 @@ def _trailing_assignment_table(content: str, server_name: str) -> list[str] | No
     after = next(
         (
             ln.strip()
-            for ln in content[j + len(end) :].splitlines()
+            for ln in split_toml_lines(content[j + len(end) :])
             if ln.strip() and not ln.strip().startswith("#")
         ),
         "",
@@ -556,7 +556,7 @@ def _trailing_assignment_table(content: str, server_name: str) -> list[str] | No
     if not after or after.startswith("["):
         return None
     last = ["mcp_servers", server_name]
-    for line in content[i:j].splitlines():
+    for line in split_toml_lines(content[i:j]):
         path = _table_path(line)
         if path is not None:
             last = path

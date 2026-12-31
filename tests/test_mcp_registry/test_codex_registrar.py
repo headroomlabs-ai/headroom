@@ -960,3 +960,33 @@ def test_refresh_does_not_redeclare_enabled_set_after_the_end_marker(tmp_path, k
     assert data["command"] == "/new/python"
     assert data["enabled"] is False
     assert config.read_text(encoding="utf-8").count("enabled") == 1
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+def test_refresh_ignores_unicode_line_separators_when_scoping_trailing_assignments(tmp_path, kind):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(9999)).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    text = text.replace("[mcp_servers.headroom]\n", "[mcp_servers.headroom]\ntools = {}\n", 1)
+    # U+2028 is not a TOML line break, so "[fake]" is still part of the comment.
+    config.write_text(
+        text.replace(end, end + '\n# note\u2028[fake]\nCUSTOM_LABEL = "keep"', 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    before = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]
+    assert before["env"]["CUSTOM_LABEL"] == "keep"
+
+    result = _refresh(registrar, 9998)
+
+    assert result.ok, result.detail
+    data = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]
+    assert data["env"] == {
+        "HEADROOM_PROXY_URL": "http://127.0.0.1:9998",
+        "CUSTOM_LABEL": "keep",
+    }
+    assert data["tools"] == {}
