@@ -34,6 +34,7 @@ import hashlib
 import heapq
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -449,7 +450,7 @@ class CompressionStore:
             tool_call_id=tool_call_id,
             query_context=query_context,
             created_at=time.time(),
-            ttl=ttl if ttl is not None else self._default_ttl,
+            ttl=max(ttl if ttl is not None else self._default_ttl, _ttl_floor.get()),
             tool_signature_hash=tool_signature_hash,
             compression_strategy=compression_strategy,
         )
@@ -586,6 +587,42 @@ class CompressionStore:
                 self._rebuild_heap_if_needed()
 
         return hash_key
+
+    def renew(self, hash_keys: Iterable[str], seconds: float) -> int:
+        """Keep every live entry in ``hash_keys`` for at least ``seconds`` more.
+
+        A compress session replays its CCR markers on every turn, but an entry's
+        TTL is set once, when it is stored: without this a long, active session
+        would outlive the originals behind its own markers. An entry already
+        good for ``seconds`` is left alone; a missing or expired one is skipped
+        (it cannot be brought back). A renewed entry starts its feedback
+        counters (retrievals, queries) afresh. Returns how many were renewed.
+        """
+        deadline = time.time() + seconds
+        renewed = 0
+        for hash_key in dict.fromkeys(hash_keys):
+            with self._lock:
+                entry = self._backend.get(hash_key)
+            if entry is None or entry.is_expired() or self._expiration_time(entry) >= deadline:
+                continue
+            # A re-store is the one write path that keeps the expiry index right.
+            self.store(
+                entry.original_content,
+                entry.compressed_content,
+                original_tokens=entry.original_tokens,
+                compressed_tokens=entry.compressed_tokens,
+                original_item_count=entry.original_item_count,
+                compressed_item_count=entry.compressed_item_count,
+                tool_name=entry.tool_name,
+                tool_call_id=entry.tool_call_id,
+                query_context=entry.query_context,
+                tool_signature_hash=entry.tool_signature_hash,
+                compression_strategy=entry.compression_strategy,
+                ttl=max(entry.ttl, math.ceil(seconds)),
+                explicit_hash=hash_key,
+            )
+            renewed += 1
+        return renewed
 
     def retrieve(
         self,
@@ -1451,6 +1488,22 @@ class CompressionStore:
 _request_ccr_store: ContextVar[CompressionStore | None] = ContextVar(
     "headroom_request_ccr_store", default=None
 )
+
+# Lifetime floor for entries stored in this context (see ccr_ttl_at_least).
+_ttl_floor: ContextVar[int] = ContextVar("headroom_ccr_ttl_floor", default=0)
+
+
+@contextmanager
+def ccr_ttl_at_least(seconds: float) -> Iterator[None]:
+    """Entries stored inside this block live at least ``seconds``.
+
+    A compress session's transcript carries CCR markers for as long as the
+    session is kept, so the originals behind them must not expire first."""
+    token = _ttl_floor.set(int(seconds))
+    try:
+        yield
+    finally:
+        _ttl_floor.reset(token)
 
 
 @dataclass

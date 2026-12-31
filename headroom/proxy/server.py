@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,6 +99,7 @@ from headroom.log_safety import (
     redact_url,
     safe_id,
 )
+from headroom.name_selection import normalize_names
 from headroom.observability import (
     LangfuseTracingConfig,
     OTelMetricsConfig,
@@ -168,6 +169,7 @@ from headroom.proxy.helpers import (
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
+    tool_search_deferral_enabled,
 )
 from headroom.proxy.internal_header_policy import FRONT_RELAY_PROOF_HEADER
 from headroom.proxy.kompress_health_detail_policy import (
@@ -179,7 +181,13 @@ from headroom.proxy.kompress_health_detail_policy import (
     public_detail,
 )
 from headroom.proxy.loop_callback_failure_policy import is_known_websocket_callback_failure
-from headroom.proxy.loopback_guard import is_loopback_host, is_loopback_host_header
+from headroom.proxy.loopback_guard import (
+    _normalized_http_origin,
+    effective_request_scheme,
+    is_ip_literal_host_header,
+    is_loopback_host,
+    is_loopback_host_header,
+)
 from headroom.proxy.malloc_trim import trim_periodically
 from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
 
@@ -941,13 +949,17 @@ from headroom.proxy.handlers import (  # noqa: E402
 )
 from headroom.proxy.handlers.openai import (  # noqa: E402
     _is_allowed_websocket_origin,
-    _is_loopback_ws_origin,
     _normalize_origin,
+    _origin_matches_env_allowlist,
 )
 
 
 def _is_cors_listed_origin(origin: str) -> bool:
-    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing)."""
+    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing).
+
+    Explicit CORS entries are a full-origin grant independent of the
+    destination scheme.
+    """
     normalized = _normalize_origin(origin)
     if normalized is None:
         return False
@@ -957,6 +969,48 @@ def _is_cors_listed_origin(origin: str) -> bool:
         if entry.strip() and entry.strip() != "*"
     )
     return normalized in listed
+
+
+def _is_local_peer(request: Request) -> bool:
+    """True for a native loopback peer or a vouched-for container host gateway."""
+    from headroom.proxy.loopback_guard import (
+        _container_gateway_vouched,
+        is_container_host_gateway,
+    )
+
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    if is_loopback_host(peer):
+        return True
+    return is_container_host_gateway(peer) and _container_gateway_vouched(request)
+
+
+def _host_origin_is_allowlisted(request: Request, host_header: str) -> bool:
+    """True when this request's own Host origin is explicitly env-allowlisted."""
+    entries = [
+        entry.strip()
+        for env_name in ("HEADROOM_WS_ORIGINS", "HEADROOM_CORS_ORIGINS")
+        for entry in os.environ.get(env_name, "").split(",")
+        if entry.strip() and entry.strip() != "*"
+    ]
+    if not entries:
+        return False
+    scheme = effective_request_scheme(request)
+    return _origin_matches_env_allowlist(f"{scheme}://{host_header}", entries)
+
+
+def _has_browser_provenance(headers: Any) -> bool:
+    """True when a request carries browser-set Origin/Referer/Sec-Fetch provenance."""
+    return any(
+        headers.get(name)
+        for name in (
+            "referer",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-user",
+        )
+    )
 
 
 #: :data:`FRONT_RELAY_PROOF_HEADER` (imported) is what the Rust front adds to a
@@ -1136,32 +1190,55 @@ def _is_refused_browser_request(request: Request) -> bool:
     proxy token, so a page open in the user's browser must not be able to
     drive it with a "simple" request (``text/plain`` body, no preflight).
 
-    Requests without ``Origin`` (CLI tools, SDKs, coding agents) pass. With
-    ``Origin``, these pass: loopback pages (the dashboard), the origins the
-    WebSocket routes accept (``HEADROOM_WS_ORIGINS`` / ``HEADROOM_CORS_ORIGINS``),
-    and, for a non-loopback peer, a page served from this proxy's own address
-    (a remote dashboard). A loopback peer gets no same-origin pass.
-    A cross-site subresource load (``<img>``, ``<script>``) carries no
-    ``Origin`` on GET, so ``Sec-Fetch-Site: cross-site`` is refused too, except
-    for a top-level navigation. A loopback peer under a foreign ``Host`` is
-    refused before this, by :func:`_refused_loopback_host`.
+    Requests without browser provenance pass. With ``Origin``, an origin
+    listed in ``HEADROOM_WS_ORIGINS`` / ``HEADROOM_CORS_ORIGINS`` passes, as
+    does a page served from this proxy's own scheme/Host origin unless the
+    peer is local with a non-loopback Host or is remote with a non-IP-literal
+    Host (DNS rebinding; the Host origin must be allowlisted instead). Without
+    ``Origin``, a cross-site subresource load is refused unless it is a
+    top-level navigation; any other browser provenance under a Host untrusted
+    for that peer is refused on every method except a cross-site/``none``
+    top-level navigation. Non-browser clients send no provenance and pass.
     """
     headers = request.headers
     origin = headers.get("origin")
+    host_header = headers.get("host")
+    local_peer = _is_local_peer(request)
+
     if origin:
-        if _is_trusted_page_origin(origin):
+        request_scheme = effective_request_scheme(request)
+        if _is_allowed_websocket_origin(
+            dict(headers), request_scheme=request_scheme
+        ) or _is_cors_listed_origin(origin):
             return False
-        client = getattr(request, "client", None)
-        peer = getattr(client, "host", None) if client is not None else None
-        host_header = headers.get("host")
-        return (
-            is_loopback_host(peer)
-            or not host_header
-            or not _request_has_same_origin_or_no_provenance(request, host_header)
-        )
+        if not host_header or (local_peer and not is_loopback_host_header(host_header)):
+            return True
+        if not _request_has_same_origin_or_no_provenance(request, host_header):
+            return True
+        if not local_peer and not is_ip_literal_host_header(host_header):
+            return not _host_origin_is_allowlisted(request, host_header)
+        return False
+
     fetch_site = (headers.get("sec-fetch-site") or "").lower()
     fetch_mode = (headers.get("sec-fetch-mode") or "").lower()
-    return fetch_site == "cross-site" and fetch_mode != "navigate"
+    if fetch_site == "cross-site" and fetch_mode != "navigate":
+        return True
+    if _has_browser_provenance(headers):
+        # Browser provenance under a Host untrusted for this peer is a
+        # DNS-rebinding request. Non-browser clients (the Rust front relaying
+        # remote SDK traffic, tunnels) send none of these, so they still pass.
+        if host_header and _host_origin_is_allowlisted(request, host_header):
+            return False
+        host_trusted = (
+            is_loopback_host_header(host_header)
+            if local_peer
+            else is_ip_literal_host_header(host_header)
+        )
+        if not host_trusted and not (
+            fetch_mode == "navigate" and fetch_site in {"cross-site", "none"}
+        ):
+            return True
+    return False
 
 
 def _is_cors_preflight(request: Request) -> bool:
@@ -1174,15 +1251,6 @@ def _is_cors_preflight(request: Request) -> bool:
         request.method == "OPTIONS"
         and bool(request.headers.get("origin"))
         and "access-control-request-method" in request.headers
-    )
-
-
-def _is_trusted_page_origin(origin: str) -> bool:
-    """A loopback page, or an origin listed in HEADROOM_WS_ORIGINS / HEADROOM_CORS_ORIGINS."""
-    return (
-        _is_loopback_ws_origin(origin)
-        or _is_allowed_websocket_origin({"origin": origin})
-        or _is_cors_listed_origin(origin)
     )
 
 
@@ -1349,12 +1417,20 @@ def _provider_httpx_client_options(
     return config.http2 and not config.http_proxy, client_kwargs
 
 
+#: Opt-in prefix for selecting a third-party ``headroom.compressor`` entry point
+#: in ``--compressor`` / ``HEADROOM_COMPRESSORS``. Bare non-built-in names are
+#: legacy descriptor-name selections: they are rejected with a migration warning
+#: because a descriptor name is only known after loading and could otherwise
+#: load a different plugin whose entry-point name collides.
+EXTERNAL_COMPRESSOR_PREFIX = "entrypoint:"
+
 # Recognized built-in compressor names → the `ContentRouterConfig` `enable_*`
-# flag that gates each one. This is the whole selection surface: a `--compressor`
-# selection is mapped onto these existing flags with ZERO new dispatch logic, so
-# the router's if/elif built-in dispatch stays byte-identical. Names outside this
-# map (e.g. a third-party `headroom.compressor` entry point) are intentionally
-# ignored here — they belong to the registry, not the built-in enable_* seam.
+# flag that gates each one. This is the whole built-in selection surface: a
+# `--compressor` token for a name in this map is mapped onto these existing flags
+# with ZERO new dispatch logic, so the router's if/elif built-in dispatch stays
+# byte-identical. Third-party `headroom.compressor` entry points are opted into
+# explicitly as `entrypoint:<entry-point-name>` (see
+# `_external_compressor_selection`); they belong to the registry, not this seam.
 BUILTIN_COMPRESSOR_FLAGS: dict[str, str] = {
     "smart_crusher": "enable_smart_crusher",
     "kompress": "enable_kompress",
@@ -1378,62 +1454,114 @@ def _apply_compressor_selection(
     keeps its dataclass default, so behavior is byte-identical to today. When a
     selection is given, each recognized built-in in :data:`BUILTIN_COMPRESSOR_FLAGS`
     is enabled iff it (or the wildcard ``"*"``) was selected, and disabled
-    otherwise. Unrecognized names select no flag (reserved for the compressor
-    registry) but are surfaced with a warning, because a typo'd selection is
-    otherwise indistinguishable from "compress nothing" (#2384). This maps a
-    selection onto the existing flags without adding any dispatch logic.
+    otherwise. ``entrypoint:<name>`` tokens select third-party compressors and
+    are ignored here (see :func:`_external_compressor_selection`); bare names
+    outside the built-in map are legacy/typo'd and surfaced with a warning,
+    because they are otherwise indistinguishable from "compress nothing"
+    (#2384). This maps a selection onto the existing flags without adding any
+    dispatch logic.
     """
     if compressors is None:
         return
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return
     select_all = "*" in selected
-    unmatched = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS) - {"*"})
+    builtin_names = set(BUILTIN_COMPRESSOR_FLAGS)
+    prefixed = {name for name in selected if name.startswith(EXTERNAL_COMPRESSOR_PREFIX)}
+    builtin_selected = selected & builtin_names
+    unmatched = sorted(selected - builtin_names - {"*"} - prefixed)
     if unmatched:
-        if select_all or selected & set(BUILTIN_COMPRESSOR_FLAGS):
+        if select_all or builtin_selected:
             logger.warning(
-                "compressor selection: %s match no built-in compressor "
-                "(assumed registry names); built-ins: %s",
+                "compressor selection: %s match no built-in compressor; "
+                "third-party compressors are selected as %s<entry-point-name>; "
+                "built-ins: %s",
                 ", ".join(unmatched),
+                EXTERNAL_COMPRESSOR_PREFIX,
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
             )
         else:
             logger.warning(
                 "compressor selection %s matches no built-in compressor — every "
                 "built-in compressor is now disabled. If this is a typo, valid "
-                "names are: %s (or '*' for all).",
+                "names are: %s (or '*' for all). Third-party compressors are "
+                "selected as %s<entry-point-name>.",
                 ", ".join(unmatched),
                 ", ".join(sorted(BUILTIN_COMPRESSOR_FLAGS)),
+                EXTERNAL_COMPRESSOR_PREFIX,
             )
     for name, flag in BUILTIN_COMPRESSOR_FLAGS.items():
         setattr(router_config, flag, select_all or name in selected)
 
 
 def _external_compressor_selection(compressors: set[str] | None) -> list[str] | None:
-    """Return the selected EXTERNAL (non-built-in) compressor names, or ``None``.
+    """Return selected EXTERNAL compressor entry-point names, or ``None``.
 
-    The built-in selection (:func:`_apply_compressor_selection`) consumes only
-    the names in :data:`BUILTIN_COMPRESSOR_FLAGS`; every OTHER selected name is a
-    third-party ``headroom.compressor`` entry point. This threads those to the
-    router (via ``ContentRouterConfig.active_external_compressors``) so it can
-    route matching blocks through them.
+    Third-party ``headroom.compressor`` entry points are opted in explicitly as
+    ``entrypoint:<entry-point-name>``. Bare names that are not recognized
+    built-ins are legacy descriptor-name selections: they are rejected with a
+    migration warning listing the available entry points and never passed to
+    discovery, because a descriptor name is only known after loading and could
+    otherwise load an unrelated plugin whose entry-point name collides.
+    ``entrypoint:*`` is rejected too: the bare ``"*"`` token is the wildcard on
+    its own, while ``entrypoint:`` requires a concrete entry-point name. The
+    returned names are raw entry-point names for
+    ``ContentRouterConfig.active_external_compressors``.
 
     Returns ``None`` — the router's external-dispatch branch stays inert, so the
-    request path is byte-identical to today — when the selection is empty or
-    contains only recognized built-in names. ``"*"`` is preserved so the router
-    activates every discovered external compressor (mirroring the wildcard's
-    "select everything" meaning on the built-in side).
+    request path is byte-identical to today — when no external entry point is
+    selected. ``"*"`` is preserved so the router activates every discovered
+    external compressor (mirroring the wildcard's "select everything" meaning on
+    the built-in side).
     """
     if not compressors:
         return None
-    selected = {name.strip() for name in compressors if name.strip()}
+    selected = normalize_names(compressors)
     if not selected:
         return None
+    external: set[str] = set()
+    rejected: set[str] = set()
+    prefixed_wildcard = False
+    for token in selected:
+        if token == "*":
+            continue
+        if token.startswith(EXTERNAL_COMPRESSOR_PREFIX):
+            entry_name = token[len(EXTERNAL_COMPRESSOR_PREFIX) :].strip()
+            if entry_name == "*":
+                prefixed_wildcard = True
+            elif entry_name:
+                external.add(entry_name)
+            else:
+                rejected.add(token)
+        elif token not in BUILTIN_COMPRESSOR_FLAGS:
+            rejected.add(token)
+    if prefixed_wildcard:
+        logger.warning(
+            "compressor selection %s is ignored: '*' is the wildcard selector on "
+            "its own; %s<entry-point-name> requires a concrete entry-point name "
+            "(use '*' to enable every compressor, or %s<entry-point-name> for one "
+            "plugin).",
+            f"{EXTERNAL_COMPRESSOR_PREFIX}*",
+            EXTERNAL_COMPRESSOR_PREFIX,
+            EXTERNAL_COMPRESSOR_PREFIX,
+        )
+    if rejected:
+        from headroom.transforms.compressor_registry import CompressorRegistry
+
+        available = CompressorRegistry.available_names()
+        logger.warning(
+            "compressor selection %s is not a built-in compressor name and is "
+            "ignored (legacy bare descriptor names are not loaded); third-party "
+            "compressors must be selected as %s<entry-point-name> "
+            "(available entry points: %s).",
+            ", ".join(sorted(rejected)),
+            EXTERNAL_COMPRESSOR_PREFIX,
+            ", ".join(available) or "<none>",
+        )
     if "*" in selected:
         return ["*"]
-    external = sorted(selected - set(BUILTIN_COMPRESSOR_FLAGS))
-    return external or None
+    return sorted(external) or None
 
 
 class HeadroomProxy(
@@ -1560,10 +1688,12 @@ class HeadroomProxy(
         # budget for in a SQLite file instead of compressing them again
         # (headroom.cache.result_store; off in stateless mode).
         router_config.result_cache_disk = True
-        # External (non-built-in) `headroom.compressor` selections are ignored by
-        # `_apply_compressor_selection` (they have no enable_* flag). Thread them
-        # to the router here so it can route matching blocks through them; None
-        # (no external selected) keeps the external-dispatch branch inert.
+        # External (non-built-in) `headroom.compressor` entry points are opted
+        # into with `entrypoint:<entry-point-name>` and ignored by
+        # `_apply_compressor_selection` (they have no enable_* flag). Thread
+        # those entry-point names to the router here so it can route matching
+        # blocks through them; None (no external selected) keeps the
+        # external-dispatch branch inert.
         router_config.active_external_compressors = _external_compressor_selection(
             config.compressors
         )
@@ -1751,6 +1881,7 @@ class HeadroomProxy(
         # attached by headroom.proxy.gateway_extension.install, which
         # create_app runs by default (HEADROOM_GATEWAY_CONTRACT=0 leaves it out).
         self.gateway_turns = None
+        self._gateway_tasks: list[asyncio.Task[Any]] = []
 
         self.logger = (
             RequestLogger(
@@ -1773,6 +1904,10 @@ class HeadroomProxy(
         # Extensions append ``observer(url, headers, payload)`` to see each frame
         # sent upstream on a Responses WebSocket (see _notify_ws_upstream_observers).
         self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
+        # Extensions append httpx request hooks here at install time. They run on
+        # every HTTP request sent upstream, after its final URL is chosen, and
+        # clients the watchdog rebuilds keep them.
+        self.upstream_request_hooks: list[Callable[[httpx.Request], Awaitable[None]]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
         self._upstream_retirer = UpstreamClientRetirer()
@@ -1972,6 +2107,8 @@ class HeadroomProxy(
 
         # Memory Handler (persistent user memory)
         self.memory_handler: MemoryHandler | None = None
+        # Memory was requested but its store path is unusable, so it is off.
+        self.memory_store_refused = False
         if config.memory_enabled and config.stateless:
             # Persistent memory writes a SQLite DB + markdown files to disk,
             # which stateless mode forbids. Memory is cross-session learning and
@@ -2010,77 +2147,100 @@ class HeadroomProxy(
                     if _mem_storage_root and _routed
                     else Path.cwd() / ".headroom"
                 )
-                _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
+
+            # The local backend's SQLite store may sit in the project, so a
+            # symlinked or unusable one is refused with a warning (memory
+            # disabled for this launch, never opened unguarded) and the proxy
+            # still serves model traffic. Remote Qdrant
+            # stores are never gated on a local filesystem path.
+            if config.memory_backend == "local":
+                from headroom.memory.storage_paths import guard_memory_db_path
+
+                try:
+                    _mem_db_path = str(
+                        guard_memory_db_path(_mem_db_path, create_parent=True, cwd=Path.cwd())
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Memory: refusing local memory store %s (%s); continuing "
+                        "without memory for this launch",
+                        _mem_db_path,
+                        exc,
+                    )
+                    self.memory_store_refused = True
+            if not self.memory_store_refused:
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
 
-            # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
-            # into the typed ``MemoryMode`` enum. Unknown values raise
-            # loudly per the no-silent-fallback policy.
-            from headroom.proxy.memory_handler import MemoryMode
+                # PR-B6: translate the string-typed ``ProxyConfig.memory_mode``
+                # into the typed ``MemoryMode`` enum. Unknown values raise
+                # loudly per the no-silent-fallback policy.
+                from headroom.proxy.memory_handler import MemoryMode
 
-            try:
-                _memory_mode = MemoryMode(config.memory_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_mode={config.memory_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryMode]}"
-                ) from exc
+                try:
+                    _memory_mode = MemoryMode(config.memory_mode)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid memory_mode={config.memory_mode!r}; "
+                        f"expected one of {[m.value for m in MemoryMode]}"
+                    ) from exc
 
-            memory_config = MemoryConfig(
-                enabled=True,
-                backend=config.memory_backend,
-                db_path=_mem_db_path,
-                storage_root=memory_storage_root_from_config(config),
-                inject_tools=config.memory_inject_tools,
-                use_native_tool=config.memory_use_native_tool,
-                inject_context=config.memory_inject_context,
-                top_k=config.memory_top_k,
-                min_similarity=config.memory_min_similarity,
-                mode=_memory_mode,
-                storage_mode=_storage_mode,
-                project_root_override=config.memory_project_root_override,
-                project_key_strategy=ProjectKeyStrategy(mode=config.memory_project_key_strategy),
-                qdrant_url=config.memory_qdrant_url,
-                qdrant_host=config.memory_qdrant_host,
-                qdrant_port=config.memory_qdrant_port,
-                qdrant_api_key=config.memory_qdrant_api_key,
-                neo4j_uri=config.memory_neo4j_uri,
-                neo4j_user=config.memory_neo4j_user,
-                neo4j_password=config.memory_neo4j_password,
-                bridge_enabled=config.memory_bridge_enabled,
-                bridge_md_paths=config.memory_bridge_md_paths,
-                bridge_md_format=config.memory_bridge_md_format,
-                bridge_auto_import=config.memory_bridge_auto_import,
-                bridge_export_path=config.memory_bridge_export_path,
-            )
-            self.memory_handler = MemoryHandler(
-                memory_config,
-                agent_type=config.traffic_learning_agent_type,
-            )
-
-            # Migration UX (GH #462). When the user is on the new
-            # project-scoped default but a legacy single-file DB exists
-            # with prior memories, surface that clearly so it doesn't
-            # look like an upgrade ate their data.
-            if _storage_mode is MemoryStorageMode.PROJECT:
-                _legacy_path = Path(_mem_db_path)
-                if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
-                    logger.info(
-                        "event=memory_storage_legacy_detected path=%s mode=project "
-                        "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
-                        _legacy_path,
-                    )
-
-            # The Memory Bridge binds to the single legacy backend at
-            # init time; it doesn't (yet) follow per-project routing.
-            # Warn so users running bridge + project mode aren't
-            # surprised that only the legacy DB syncs with markdown.
-            if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
-                logger.warning(
-                    "event=memory_bridge_global_only mode=project "
-                    "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                memory_config = MemoryConfig(
+                    enabled=True,
+                    backend=config.memory_backend,
+                    db_path=_mem_db_path,
+                    storage_root=memory_storage_root_from_config(config),
+                    inject_tools=config.memory_inject_tools,
+                    use_native_tool=config.memory_use_native_tool,
+                    inject_context=config.memory_inject_context,
+                    top_k=config.memory_top_k,
+                    min_similarity=config.memory_min_similarity,
+                    mode=_memory_mode,
+                    storage_mode=_storage_mode,
+                    project_root_override=config.memory_project_root_override,
+                    project_key_strategy=ProjectKeyStrategy(
+                        mode=config.memory_project_key_strategy
+                    ),
+                    qdrant_url=config.memory_qdrant_url,
+                    qdrant_host=config.memory_qdrant_host,
+                    qdrant_port=config.memory_qdrant_port,
+                    qdrant_api_key=config.memory_qdrant_api_key,
+                    neo4j_uri=config.memory_neo4j_uri,
+                    neo4j_user=config.memory_neo4j_user,
+                    neo4j_password=config.memory_neo4j_password,
+                    bridge_enabled=config.memory_bridge_enabled,
+                    bridge_md_paths=config.memory_bridge_md_paths,
+                    bridge_md_format=config.memory_bridge_md_format,
+                    bridge_auto_import=config.memory_bridge_auto_import,
+                    bridge_export_path=config.memory_bridge_export_path,
                 )
+                self.memory_handler = MemoryHandler(
+                    memory_config,
+                    agent_type=config.traffic_learning_agent_type,
+                )
+
+                # Migration UX (GH #462). When the user is on the new
+                # project-scoped default but a legacy single-file DB exists
+                # with prior memories, surface that clearly so it doesn't
+                # look like an upgrade ate their data.
+                if _storage_mode is MemoryStorageMode.PROJECT:
+                    _legacy_path = Path(_mem_db_path)
+                    if _legacy_path.exists() and _legacy_path.stat().st_size > 0:
+                        logger.info(
+                            "event=memory_storage_legacy_detected path=%s mode=project "
+                            "hint=pass_--memory-storage=global_to_reach_pre-fix_memories",
+                            _legacy_path,
+                        )
+
+                # The Memory Bridge binds to the single legacy backend at
+                # init time; it doesn't (yet) follow per-project routing.
+                # Warn so users running bridge + project mode aren't
+                # surprised that only the legacy DB syncs with markdown.
+                if config.memory_bridge_enabled and _storage_mode is MemoryStorageMode.PROJECT:
+                    logger.warning(
+                        "event=memory_bridge_global_only mode=project "
+                        "hint=bridge_syncs_only_the_legacy_DB_today_per-project_bridge_follow-up_planned"
+                    )
 
         # Usage Reporter (licence validation + phone-home for managed deployments).
         # Explicit opt-in only: a licence being present must not start outbound
@@ -2709,6 +2869,15 @@ class HeadroomProxy(
             self._undo_exit_signal_save = _save_prefix_state_on_exit_signal(
                 self.session_tracker_store, self._prefix_state_file
             )
+        from headroom.proxy.gateway_turn import start_gateway_tasks
+
+        self._gateway_tasks = start_gateway_tasks(self)
+        from headroom.cache.prefix_replay import warn_prefix_unstable
+        from headroom.proxy.turn_hooks import registered_turn_hooks
+
+        warn_prefix_unstable(
+            [*registered_turn_hooks(), self.config.hooks], self.pipeline_extensions.extensions
+        )
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",
@@ -2724,6 +2893,7 @@ class HeadroomProxy(
         ensure_process_trust_if_owned()
         _verify = build_httpx_verify()
         _http2, _client_kwargs = _provider_httpx_client_options(self.config, _verify)
+        _client_kwargs["event_hooks"]["request"].extend(self.upstream_request_hooks)
         # `install_upstream_pinning` is what makes the SSRF guard's verdict
         # binding: a caller-supplied upstream that passed `is_safe_upstream_url`
         # is dialled at the address that was checked, instead of being resolved
@@ -2795,7 +2965,7 @@ class HeadroomProxy(
                 _eff.get("min_chars_for_block_compression", "default(500)"),
                 _eff.get("compress_user_messages", False),
                 _dedupe,
-                os.environ.get("HEADROOM_TOOL_SEARCH", "1") in ("1", "true", "yes", "on", "auto"),
+                tool_search_deferral_enabled(),
             )
         except Exception:  # never let a banner line block startup
             logger.debug("effective savings-profile banner skipped", exc_info=True)
@@ -3111,6 +3281,15 @@ class HeadroomProxy(
         if self._undo_exit_signal_save is not None:
             self._undo_exit_signal_save()
             self._undo_exit_signal_save = None
+        gateway_tasks = getattr(self, "_gateway_tasks", [])
+        for task in gateway_tasks:
+            task.cancel()
+        await asyncio.gather(*gateway_tasks, return_exceptions=True)
+        self._gateway_tasks = []
+
+        from headroom.proxy.gateway_turn import drain_bookings
+
+        await drain_bookings(SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
         await self._upstream_retirer.shutdown()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
             await close_upstream_client(self.http_client_h1, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
@@ -3596,7 +3775,6 @@ def _request_can_view_dashboard_metadata(
         return True
 
     from headroom.proxy.forwarded_headers import peer_is_trusted_gateway, resolve_client_ip
-    from headroom.proxy.loopback_guard import is_ip_literal_host_header
 
     try:
         host_header = request.headers.get("host")
@@ -3647,10 +3825,7 @@ def _request_can_view_stats_metadata(
 def _request_has_same_origin_or_no_provenance(request: Request, host_header: str) -> bool:
     """Accept no browser provenance, otherwise require same-origin headers."""
 
-    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
-
-    forwarded_proto = trusted_forwarded_headers(request)["proto"]
-    request_scheme = forwarded_proto or request.url.scheme
+    request_scheme = effective_request_scheme(request)
     expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
     if expected_origin is None:
         return False
@@ -3660,23 +3835,6 @@ def _request_has_same_origin_or_no_provenance(request: Request, host_header: str
         if header_value and _normalized_http_origin(header_value) != expected_origin:
             return False
     return True
-
-
-def _normalized_http_origin(value: str) -> tuple[str, str, int] | None:
-    """Return a normalized HTTP(S) origin tuple."""
-
-    try:
-        parsed = urlsplit(value.strip())
-        port = parsed.port
-    except ValueError:
-        return None
-
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-    if port is None:
-        port = 80 if scheme == "http" else 443
-    return scheme, parsed.hostname.lower(), port
 
 
 #: Feedback-pattern keys built verbatim from agent query text. They are useful
@@ -4825,7 +4983,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "disable_kompress_fallback": config.disable_kompress_fallback,
                 "disable_kompress_anthropic": config.disable_kompress_anthropic,
                 "disable_kompress_openai": config.disable_kompress_openai,
-                "memory": config.memory_enabled,
+                # False when the store was refused, so `wrap --memory` does not
+                # take this proxy for one with working memory.
+                "memory": config.memory_enabled and not proxy.memory_store_refused,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
                 "anthropic_api_url": config.anthropic_api_url,
@@ -4838,7 +4998,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 # Enabled extension names only (no plugin state): `headroom
                 # wrap` carries them over when it has to start a dedicated
                 # proxy beside this one, so an enterprise sink is not lost.
-                "proxy_extensions": sorted(config.proxy_extensions or []),
+                "proxy_extensions": sorted(normalize_names(config.proxy_extensions)),
                 "target_ratio": effective_target_ratio,
                 "target_savings_percent": (
                     round(max(0.0, min(1.0, 1.0 - float(effective_target_ratio))) * 100, 1)
@@ -4991,29 +5151,19 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _upstream_check_cache["error"] = None if reachable else "; ".join(failures)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
-    # CORS: scoped to localhost by default. The old wildcard origin combined
-    # with allow_credentials=True let any web page the user had open read the
-    # proxy's content endpoints (e.g. /v1/retrieve returns raw, uncompressed
-    # tool outputs) via a cross-origin fetch to 127.0.0.1 (CWE-346).
-    #
-    # The default matches any loopback origin on any port via a regex, so it
-    # works regardless of the --port the proxy was started on without the app
-    # needing to know its own bound port (the port lives in the CLI/uvicorn
-    # layer, not in ProxyConfig). Set HEADROOM_CORS_ORIGINS (comma-separated)
-    # to pin an explicit allowlist for Docker or remote-dashboard deployments;
-    # "*" restores the old wildcard behaviour if the operator accepts the risk.
-    _default_loopback_origin_regex = r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?"
+    # CORS: no cross-origin reads by default. A page on another loopback port
+    # is still a different origin (dev server, Jupyter, local app), and the
+    # same-origin dashboard does not need CORS. Set HEADROOM_CORS_ORIGINS
+    # (comma-separated) to permit explicit cross-origin pages for Docker or
+    # remote-dashboard deployments; "*" restores the old wildcard read policy
+    # if the operator accepts the risk.
     _cors_origins_env = os.environ.get("HEADROOM_CORS_ORIGINS", "").strip()
-    if _cors_origins_env:
-        _cors_allow_origins = [o.strip() for o in _cors_origins_env.split(",") if o.strip()]
-        _cors_allow_origin_regex: str | None = None
-    else:
-        _cors_allow_origins = []
-        _cors_allow_origin_regex = _default_loopback_origin_regex
+    _cors_allow_origins = (
+        [o.strip() for o in _cors_origins_env.split(",") if o.strip()] if _cors_origins_env else []
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_allow_origins,
-        allow_origin_regex=_cors_allow_origin_regex,
         allow_credentials=False,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "Authorization", "X-Headroom-Proxy-Token"],
@@ -5579,13 +5729,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     def _require_same_origin_or_trusted_dashboard_client(request: Request) -> None:
         """Same-origin CSRF guard for settings writes, trusted-dashboard aware.
 
-        ``require_same_origin`` only accepts an ``Origin`` that itself names a
-        loopback host, so a browser POST from a trusted-gateway dashboard
-        client was rejected even though the paired GET routes allow that same
-        caller (issue #2466). For non-loopback callers, accept an ``Origin``
-        that matches this request's own Host header, provided the caller is
-        already an IP-literal-Host, CIDR-trusted dashboard client. Loopback
-        callers keep the stricter loopback-only origin check unchanged.
+        ``require_same_origin`` compares ``Origin`` against the request's own
+        scheme and Host (loopback callers keep that exact-origin check). For
+        non-loopback callers, accept an ``Origin`` that matches this request's
+        own Host header, provided the caller is already an IP-literal-Host,
+        CIDR-trusted dashboard client (issue #2466).
         """
         if not _request_is_loopback(request, allow_gateway_peer=False):
             origin = request.headers.get("origin")
@@ -6314,12 +6462,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         # Model-routing section: populated only when an extension registered a
         # routing-stats provider (headroom.proxy.routing_stats); None otherwise.
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
         from headroom.proxy.routing_stats import get_routing_stats
 
         return {
             "summary": summary,
             "agent_usage": agent_usage,
             "routing": get_routing_stats(),
+            # Plugin condensing by outcome (condensed / as_written_pinned),
+            # per request and per conversation.
+            "condense_outcomes": get_condense_outcomes().snapshot(),
             "savings": {
                 "total_tokens": total_tokens_all_layers,
                 "per_project": persistent_savings.get("projects", {}),
@@ -6812,6 +6964,23 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 payload["persistence"] = {**persistence, "error": None}
         return payload
 
+    _savings_at_start = proxy.metrics.savings_tracker.lifetime_totals()
+
+    @app.get("/stats/savings")
+    async def stats_savings():
+        """Requests, input tokens before/after, tokens and estimated dollars
+        saved, since this process started and over the persisted lifetime."""
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+        from headroom.proxy.savings_summary import savings_summary
+
+        tracker = proxy.metrics.savings_tracker
+        return savings_summary(
+            tracker.lifetime_totals(),
+            _savings_at_start,
+            persisted=tracker.persisted,
+            condense=get_condense_outcomes().snapshot(),
+        )
+
     @app.post(
         "/stats/reset",
         dependencies=[Depends(_require_loopback), Depends(_require_same_origin)],
@@ -6819,6 +6988,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def stats_reset():
         """Reset in-memory proxy stats for local test/debug isolation."""
         await proxy.metrics.reset_runtime()
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+
+        get_condense_outcomes().reset()
         if proxy.cost_tracker:
             proxy.cost_tracker.reset_runtime()
         async with _stats_snapshot_lock:

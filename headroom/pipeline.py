@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, NoReturn, Protocol
 
+from headroom.name_selection import normalize_names
+
 log = logging.getLogger(__name__)
 
 
@@ -187,12 +189,9 @@ def _resolve_enabled(enabled: Iterable[str] | None) -> set[str]:
     else nothing. Mirrors :mod:`headroom.proxy.extensions` so operators learn
     one rule for both seams.
     """
-    raw: Iterable[str]
-    if enabled is not None:
-        raw = enabled
-    else:
-        raw = (os.environ.get(ENV_VAR) or "").split(",")
-    return {n.strip() for n in raw if n and n.strip()}
+    if enabled is None:
+        enabled = (os.environ.get(ENV_VAR) or "").split(",")
+    return normalize_names(enabled)
 
 
 def discover_pipeline_extensions(
@@ -292,6 +291,10 @@ class PipelineExtensionManager:
     def enabled(self) -> bool:
         return bool(self._extensions)
 
+    @property
+    def extensions(self) -> tuple[Any, ...]:
+        return tuple(self._extensions)
+
     def add(self, extension: Any) -> None:
         """Attach an extension after construction.
 
@@ -317,8 +320,13 @@ class PipelineExtensionManager:
         response: Any = None,
         outcome: OutcomeSnapshot | None = None,
         metadata: dict[str, Any] | None = None,
+        prefix_stable_only: bool = False,
     ) -> PipelineEvent:
-        """Emit a canonical lifecycle event and return the final event state."""
+        """Emit a canonical lifecycle event and return the final event state.
+
+        ``prefix_stable_only=True`` (send stages in replay mode) skips
+        extensions that set ``prefix_stable = False``: their message rewrites
+        cannot be reproduced by re-running them over the whole history."""
 
         event = PipelineEvent(
             stage=stage,
@@ -335,6 +343,8 @@ class PipelineExtensionManager:
         )
 
         for extension in self._extensions:
+            if prefix_stable_only and getattr(extension, "prefix_stable", True) is False:
+                continue
             handler = getattr(extension, "on_pipeline_event", None)
             if not callable(handler):
                 continue

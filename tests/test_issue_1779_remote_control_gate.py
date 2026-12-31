@@ -174,6 +174,39 @@ def test_detect_claude_code_version_missing_binary_is_none() -> None:
     assert detect_claude_code_version("definitely-not-a-real-binary-xyz") is None
 
 
+def test_detect_claude_code_version_default_lookup_skips_cwd(monkeypatch, tmp_path) -> None:
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    import headroom._subprocess as _sub
+
+    if sys.platform.startswith("win"):
+        pytest.skip("POSIX execute bit")
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = project / "claude"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "claude"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(bindir)]))
+    seen: list[list[str]] = []
+
+    def fake_run(argv, *a, **k):
+        seen.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="2.1.196 (Claude Code)\n", stderr="")
+
+    monkeypatch.setattr(_sub, "run", fake_run)
+
+    assert detect_claude_code_version() == (2, 1, 196)
+    assert seen == [[str(real), "--version"]]
+
+
 def test_detect_claude_code_version_tolerates_proc_without_stdout(monkeypatch) -> None:
     # Regression (CI test failure on PR #1779): a stubbed subprocess result — a
     # SimpleNamespace with only returncode, no stdout/stderr — must not raise
