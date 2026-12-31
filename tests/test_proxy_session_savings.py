@@ -3869,3 +3869,91 @@ def test_anthropic_tool_result_nested_media_falls_back_to_estimated_basis(tmp_pa
         assert text_row is not None
         assert text_row["savings_percent_basis"] == "local"
         assert text_row["savings_percent"] == pytest.approx(40.0)
+
+
+def test_extract_tags_reserves_internal_session_and_headroom_tags(tmp_path, monkeypatch):
+    import httpx
+
+    both = {
+        "x-claude-code-session-id": "native",
+        "x-headroom-_headroom_session_id": "other",
+        "x-headroom-project": "alpha",
+    }
+    assert classify_session(both) == "native"
+    extracted_both = extract_tags(both)
+    assert SESSION_TAG not in extracted_both
+    assert session_from_tags(extracted_both) is None
+    assert extracted_both == {"project": "alpha"}
+
+    spoof_only = {
+        "x-headroom-_headroom_session_id": "other",
+        "X-Headroom-_Headroom_Session_Id": "other-upper",
+        "x-headroom-_headroom_x-headroom-session_id": "smuggled",
+        "x-headroom-x-headroom-_headroom_session_id": "prefixed",
+        "x-headroom-_headroom_savings_attribution": "[]",
+        "x-headroom-_headroom_stage_timing": "{}",
+        "x-headroom-_headroom_turn": "fake",
+        "x-headroom-project": "alpha",
+    }
+    assert classify_session(spoof_only) is None
+    extracted_spoof = extract_tags(spoof_only)
+    assert SESSION_TAG not in extracted_spoof
+    assert session_from_tags(extracted_spoof) is None
+    assert "_headroom_savings_attribution" not in extracted_spoof
+    assert "_headroom_stage_timing" not in extracted_spoof
+    assert "_headroom_turn" not in extracted_spoof
+    assert extracted_spoof["project"] == "alpha"
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "reserved_tags.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+
+    def _upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-reserved",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105},
+            },
+        )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_upstream))
+
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer sk-test",
+                "x-claude-code-session-id": "native",
+                "x-headroom-_headroom_session_id": "other",
+            },
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200, resp.text
+        native_row = proxy.metrics.savings_tracker.session_response("native")
+        assert native_row is not None and native_row["requests"] == 1
+        assert proxy.metrics.savings_tracker.session_response("other") is None
+
+        for hdr_name, hdr_val in (
+            ("x-headroom-_headroom_session_id", "other-alone"),
+            ("X-Headroom-_Headroom_Session_Id", "other-alone-upper"),
+        ):
+            alone_resp = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer sk-test", hdr_name: hdr_val},
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert alone_resp.status_code == 200, alone_resp.text
+            assert proxy.metrics.savings_tracker.session_response(hdr_val) is None
+
+        assert set(proxy.metrics.savings_tracker._sessions_snapshot_locked().keys()) == {"native"}
