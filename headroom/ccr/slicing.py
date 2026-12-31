@@ -213,14 +213,16 @@ def slice_original(original: str, arguments: dict[str, Any]) -> tuple[str, dict[
     for i, offset, text in _pieces(lines, wanted, matched, pattern, width):
         if context_dropped and i not in matched:
             continue
+        context_dropped = False
         length = len(lines[i].rstrip("\r"))
         piece = _labelled(i, offset, text, length)
         if previous >= 0 and i > previous + 1:
             piece = "...\n" + piece
         if used + len(piece) > MAX_CHARS and matched and not shown & matched:
             # The first match matters more than the lines before it.
-            parts, used, shown, previous, context_dropped = [], 0, set(), -1, True
-            if i not in matched:
+            parts, used, shown, previous = [], 0, set(), -1
+            context_dropped = i not in matched
+            if context_dropped:
                 continue
             piece = _labelled(i, offset, text, length)
         if used + len(piece) > MAX_CHARS:

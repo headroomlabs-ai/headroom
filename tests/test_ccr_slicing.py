@@ -218,6 +218,7 @@ def test_long_context_gives_way_to_the_first_match() -> None:
         lines = ["c" * 6000] * before + ["d" * 6000 + " needle " + "e" * 6000, "last"]
         content, notes = slice_original("\n".join(lines), {"query": "needle", "context_lines": 50})
         assert " needle " in content and notes["matching_lines_shown"] == 1
+        assert content.endswith("last\n")
 
 
 def test_millions_of_matches_on_one_line_cost_no_memory_each() -> None:
