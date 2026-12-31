@@ -924,6 +924,7 @@ class StreamingMixin:
         stream_state: dict[str, Any],
         request_id: str,
         history: Any = None,
+        prefix_tracker: Any = None,
     ) -> AsyncIterator[bytes]:
         """Serve withheld ``headroom_retrieve`` calls and stream continuation rounds.
 
@@ -1029,6 +1030,7 @@ class StreamingMixin:
                     for frame in retrieval_filter.feed(chunk):
                         yield frame
                     self._absorb_round_chunk(round_state, chunk, provider)
+                    _note_cache_use(prefix_tracker, round_state["usage"])
             _add_round_usage(stream_state, round_state["usage"])
             if round_state.get("response_id"):
                 # The client's response.completed names this round's id.
@@ -2382,6 +2384,7 @@ class StreamingMixin:
                             if original_messages is not None
                             else original_body_bytes
                         ),
+                        prefix_tracker=prefix_tracker,
                     ):
                         guarded_frame = _client_frame(frame)
                         if guarded_frame:

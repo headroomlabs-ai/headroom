@@ -583,6 +583,35 @@ def test_a_broken_continuation_round_counts_from_its_own_read(
         assert h.statuses == [200, 502]
 
 
+def test_a_broken_chat_retrieval_round_counts_from_its_own_read(
+    monkeypatch: pytest.MonkeyPatch, retrieve_call: dict[str, Any]
+) -> None:
+    """Both rounds read the cache; the second then stalls and breaks."""
+    function = {"name": "headroom_retrieve", "arguments": json.dumps(retrieve_call["input"])}
+    call = {"index": 0, "id": "t1", "type": "function", "function": function}
+    text, stop = _chat(CHAT_USAGE)
+    asks = {**text, "choices": [{"index": 0, "delta": {"tool_calls": [call]}}]}
+    stop["choices"][0]["finish_reason"] = "tool_calls"
+    marker = f"compressed at <<ccr:{retrieve_call['input']['hash']}>>"
+    use = {"id": "b1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": None, "tool_calls": [use]},
+        {"role": "tool", "tool_call_id": "b1", "content": marker},
+    ]
+    bash = {"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}
+    with _Harness(monkeypatch, "chat", None) as h:
+
+        async def _round_two() -> None:
+            h.plan = (_chat(CHAT_USAGE)[:1], 900, True)
+
+        h.plan = ([asks, 100, stop, _round_two], 0, False)
+        assert h.post(stream=True, tools=[bash], messages=messages) == 200
+        h.clock.offset += 30
+        assert h.idle() == 930
+        assert h.statuses == [502]
+
+
 def _delta(**delta: Any) -> Any:
     fields = {"content": None, "tool_calls": None, "reasoning_content": None, **delta}
     choice = SimpleNamespace(delta=SimpleNamespace(**fields), finish_reason=None, index=0)
