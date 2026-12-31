@@ -336,5 +336,100 @@ class TestCodexShellCommandSupport:
         assert m.rereads_any == 1
 
 
+    def test_shell_startup_options_and_literal_argv_redirection(self, tmp_path):
+        from headroom.audit.codex import classify_codex_call
+        from headroom.audit.maturation import simulate_codex_maturation
+
+        # Bash startup flags before -c must still unwrap the script
+        cat, fpath, partial = classify_codex_call(
+            {
+                "name": "shell_command",
+                "arguments": json.dumps(
+                    {
+                        "command": ["bash", "--noprofile", "--norc", "-c", "cat src/foo.py"],
+                        "workdir": "/repo",
+                    }
+                ),
+            }
+        )
+        assert (cat, fpath, partial) == ("read", "/repo/src/foo.py", False)
+
+        # Direct argv sed filter containing " > " is a literal argument, NOT shell redirection
+        cat2, fpath2, partial2 = classify_codex_call(
+            {
+                "name": "shell_command",
+                "arguments": json.dumps(
+                    {
+                        "command": ["sed", "-n", "/a > b/p", "src/foo.py"],
+                        "workdir": "/repo",
+                    }
+                ),
+            }
+        )
+        assert (cat2, fpath2, partial2) == ("read", "/repo/src/foo.py", True)
+
+        # Shell-wrapped redirection is STILL classified as an edit
+        cat3, fpath3, _ = classify_codex_call(
+            {
+                "name": "shell_command",
+                "arguments": json.dumps(
+                    {
+                        "command": ["bash", "-l", "-c", "echo ok >> src/foo.py"],
+                        "workdir": "/repo",
+                    }
+                ),
+            }
+        )
+        assert (cat3, fpath3) == ("edit", "/repo/src/foo.py")
+
+        content = "line\n" * 600
+        lines = [
+            json.dumps(
+                {
+                    "payload": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "b1",
+                        "arguments": json.dumps(
+                            {
+                                "command": ["bash", "--noprofile", "-c", "cat src/foo.py"],
+                                "workdir": "/repo",
+                            }
+                        ),
+                    }
+                }
+            ),
+            _output("b1", content),
+            json.dumps(
+                {
+                    "payload": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "b2",
+                        "arguments": json.dumps(
+                            {
+                                "command": ["sed", "-n", "/a > b/p", "src/foo.py"],
+                                "workdir": "/repo",
+                            }
+                        ),
+                    }
+                }
+            ),
+            _output("b2", content[:200]),
+        ]
+        sessions = tmp_path / "sessions" / "2026" / "12"
+        sessions.mkdir(parents=True)
+        (sessions / "rollout-opts.jsonl").write_text("\n".join(lines))
+
+        r = audit_codex(tmp_path / "sessions")
+        assert r.read_calls == 2
+        assert r.reads_partial == 1
+        assert r.rereads_same_path == 1
+        assert r.calls_by_category.get("edit", 0) == 0
+
+        m = simulate_codex_maturation(tmp_path / "sessions")
+        assert m.read_calls == 2
+        assert m.rereads_any == 1
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

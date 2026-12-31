@@ -111,30 +111,72 @@ def _extract_edit_path(cmd: str, tokens: list[str], workdir: str = "") -> str | 
 
 
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"})
+_POSIX_VALUE_OPTS = frozenset({"-o", "+o", "--rcfile", "--init-file"})
 _POWERSHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
+
+
+def _unwrap_codex_command(cmd: object) -> tuple[str, list[str] | None]:
+    """Return ``(command_text, direct_argv)`` for a Codex command string or list.
+
+    When ``cmd`` is a shell-wrapper argv (e.g. ``["bash", "--noprofile", "-c", "..."]``),
+    returns ``(script_text, None)`` so shell redirection and pipelines are parsed.
+    When ``cmd`` is a direct argument vector (e.g. ``["sed", "-n", "/a > b/p", "f.py"]``),
+    returns ``(shlex.join(parts), parts)`` so literal arguments are not misread as
+    shell redirection or pipes.
+    """
+    if isinstance(cmd, str):
+        return cmd, None
+    if not isinstance(cmd, list) or not cmd:
+        return "", None
+    parts = [str(part) for part in cmd]
+    exe = os.path.basename(parts[0].replace("\\", "/")).lower()
+    if len(parts) >= 3:
+        if exe in _POSIX_SHELLS:
+            i = 1
+            while i < len(parts) - 1:
+                arg = parts[i]
+                if arg == "--":
+                    break
+                if arg in _POSIX_VALUE_OPTS:
+                    i += 2
+                    continue
+                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
+                    return parts[i + 1], None
+                if arg.startswith(("-", "+")):
+                    i += 1
+                    continue
+                break
+        elif exe in ("cmd", "cmd.exe"):
+            i = 1
+            while i < len(parts) - 1:
+                flag = parts[i].lower()
+                if flag in ("/c", "/k"):
+                    return parts[i + 1], None
+                if flag.startswith("/"):
+                    i += 1
+                    continue
+                break
+        elif exe in _POWERSHELLS:
+            i = 1
+            while i < len(parts) - 1:
+                flag = parts[i].lower()
+                if flag in ("-c", "-command"):
+                    return parts[i + 1], None
+                if flag.startswith("-"):
+                    i += 1
+                    continue
+                break
+    return shlex.join(parts), parts
 
 
 def extract_codex_command(cmd: object) -> str:
     """Normalize a Codex shell command string or argv list into a command string.
 
-    Unwraps recognized shell-wrapper invocations (e.g. ``["bash", "-lc", "..."]``)
-    while preserving direct argument vectors (e.g. ``["cat", "README.md"]``).
+    Unwraps recognized shell-wrapper invocations (including startup flags before
+    ``-c``/``/c``/``-Command``) while preserving direct argument vectors.
     """
-    if isinstance(cmd, str):
-        return cmd
-    if not isinstance(cmd, list) or not cmd:
-        return ""
-    parts = [str(part) for part in cmd]
-    exe = os.path.basename(parts[0].replace("\\", "/")).lower()
-    if len(parts) >= 3:
-        flag = parts[1].lower()
-        if exe in _POSIX_SHELLS and re.fullmatch(r"-[a-z]*c[a-z]*", flag):
-            return parts[-1]
-        if exe in ("cmd", "cmd.exe") and flag in ("/c", "/k"):
-            return parts[-1]
-        if exe in _POWERSHELLS and flag in ("-c", "-command"):
-            return parts[-1]
-    return shlex.join(parts)
+    text, _ = _unwrap_codex_command(cmd)
+    return text
 
 
 def classify_codex_call(payload: dict) -> tuple[str, str | None, bool]:
@@ -146,37 +188,60 @@ def classify_codex_call(payload: dict) -> tuple[str, str | None, bool]:
     if not isinstance(args, dict):
         args = {}
     raw_cmd = args.get("cmd" if payload["name"] == "exec_command" else "command")
-    cmd = extract_codex_command(raw_cmd)
-    return classify_command(cmd, args.get("workdir", ""))
+    cmd, direct_argv = _unwrap_codex_command(raw_cmd)
+    return classify_command(cmd, args.get("workdir", ""), direct_argv=direct_argv)
 
 
-def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool]:
+def classify_command(
+    cmd: str, workdir: str = "", *, direct_argv: list[str] | None = None
+) -> tuple[str, str | None, bool]:
     """Classify a shell command: (category, file_path|None, is_partial).
 
     Categories: read, search, git, edit, build/test, compound, other.
     For reads and edits, the path is resolved against ``workdir`` when relative.
+    When ``direct_argv`` is provided, arguments were passed directly without a
+    shell interpreter, so literal ``>``/``>>``/``|``/``&&`` tokens are not treated
+    as shell redirection or pipelines.
     """
     c = cmd.strip()
-    try:
-        toks = shlex.split(c)
-    except ValueError:
-        toks = c.split()
+    if direct_argv is not None:
+        toks = [t for t in direct_argv if t]
+    else:
+        try:
+            toks = shlex.split(c)
+        except ValueError:
+            toks = c.split()
     if not toks:
         return "other", None, False
 
-    edit_path = _extract_edit_path(c, toks, workdir)
-    if edit_path or "apply_patch" in c:
-        return "edit", edit_path, False
+    if direct_argv is None:
+        edit_path = _extract_edit_path(c, toks, workdir)
+        if edit_path or "apply_patch" in c:
+            return "edit", edit_path, False
+    else:
+        prog0 = toks[0].rsplit("/", 1)[-1]
+        if prog0 == "apply_patch":
+            return "edit", _extract_edit_path(c, toks, workdir), False
+        if prog0 == "tee":
+            paths = _path_candidates(toks[1:])
+            return "edit", _resolve_path(paths[0], workdir) if paths else None, False
+        if prog0 == "sed" and any(t == "-i" or t.startswith("-i") for t in toks[1:]):
+            paths = _path_candidates(toks[1:])
+            return "edit", _resolve_path(paths[-1], workdir) if paths else None, False
 
     prog = toks[0].rsplit("/", 1)[-1]
 
     if prog in _READ_PROGS:
         candidates = _path_candidates(toks[1:])
-        fpath = _resolve_path(candidates[0], workdir) if candidates else None
+        fpath = (
+            _resolve_path(candidates[-1 if prog == "sed" else 0], workdir)
+            if candidates
+            else None
+        )
         partial = (
             prog in ("sed", "head", "tail")
             or any(_RANGE_RE.match(t.strip("'\"")) for t in toks[1:])
-            or "--lines" in c
+            or "--lines" in toks[1:]
         )
         return "read", fpath, partial
     if prog in _SEARCH_PROGS:
@@ -185,7 +250,7 @@ def classify_command(cmd: str, workdir: str = "") -> tuple[str, str | None, bool
         return "git", None, False
     if prog in _BUILD_PROGS:
         return "build/test", None, False
-    if "&&" in cmd or "|" in cmd:
+    if direct_argv is None and ("&&" in cmd or "|" in cmd):
         for part in re.split(r"&&|\|", cmd):
             cat, fpath, partial = classify_command(part, workdir)
             if cat == "read":
