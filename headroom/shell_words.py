@@ -125,9 +125,10 @@ def get_content_paths(args: list[str]) -> list[str]:
     names ignore case and take a value as the next word or after a colon
     (``-TotalCount 50``, ``-Path:a.py``); only ``-Path``/``-LiteralPath`` values
     and bare words are files, and an array (``a.py,b.py``) is one per element.
+    An array may be spaced (``-Include *.py, *.txt``): its elements are one value.
     """
     paths: list[str] = []
-    words = iter(args)
+    words = iter(_join_arrays(args))
     for word in words:
         if word.startswith("-") and len(word) > 1:
             name, colon, value = word.partition(":")
@@ -205,3 +206,14 @@ def split_statements(text: str) -> list[str]:
         i += 1
     statements.append(text[start:])
     return [st.strip() for st in statements if st.strip()]
+
+
+def _join_arrays(words: list[str]) -> list[str]:
+    """``words`` with each spaced array (``a.py,`` ``b.py``) put back into one word."""
+    joined: list[str] = []
+    for word in words:
+        if joined and (joined[-1].endswith(ARRAY_SEP) or word.startswith(ARRAY_SEP)):
+            joined[-1] += word
+        else:
+            joined.append(word)
+    return joined

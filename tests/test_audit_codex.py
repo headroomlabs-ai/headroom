@@ -104,6 +104,10 @@ class TestWindowsPowerShell:
             ("Get-Content src\\app.py; gc src\\util.py", "C:\\repo\\src\\app.py"),
             ("Get-Content src/app.py; gc src/util.py", "C:\\repo\\src\\app.py"),
             ("Get-Content -ErrorAction Stop notes.txt", "C:\\repo\\notes.txt"),
+            # A spaced array belongs to its parameter as a whole.
+            ("gc -Include *.py, *.txt -Path .\\*", "C:\\repo\\*"),
+            ("gc -Include *.py , *.txt -Path .\\*", "C:\\repo\\*"),
+            ("gc -Exclude *.md, *.txt src\\app.py", "C:\\repo\\src\\app.py"),
             ("gc -ea:SilentlyContinue -OutVariable out notes.txt", "C:\\repo\\notes.txt"),
             ("Get-Content \\README.md", "C:\\README.md"),
         ],

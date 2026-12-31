@@ -518,3 +518,21 @@ def test_powershell_line_continuations(command):
 )
 def test_a_literal_comma_does_not_swallow_the_next_line(command, expected):
     assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Both globs belong to -Include: neither is a file key.
+        ("gc -Include *.py, *.txt -Path src\\*", [("read", "src/*")]),
+        ("gc -Exclude *.md, *.txt src\\app.py", [("read", "src/app.py")]),
+        # A spaced -Path array is two files.
+        (
+            "gc -Path src\\app.py, src\\util.py -Tail 5",
+            [("read", "src/app.py"), ("read", "src/util.py")],
+        ),
+    ],
+    ids=["include-array", "exclude-array", "path-array"],
+)
+def test_a_spaced_powershell_array_belongs_to_its_parameter(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
