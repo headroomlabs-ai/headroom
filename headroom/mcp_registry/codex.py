@@ -432,12 +432,8 @@ def _without_outside_options(spec: ServerSpec, content: str) -> ServerSpec:
         i, j = content.index(start), content.index(end) + len(end)
         # Bare assignments after the end marker belong to the table that closed
         # the block; keep a header there so they parse as part of it.
-        root = ["mcp_servers", spec.name]
-        header = (
-            f"[mcp_servers.{spec.name}]\n"
-            if _trailing_assignment_table(content, spec.name) == root
-            else ""
-        )
+        scope = _trailing_assignment_table(content, spec.name)
+        header = "[" + ".".join(_toml_key(k) for k in scope) + "]\n" if scope else ""
         content = content[:i] + header + content[j:]
     try:
         outside = loads_codex_config(content).get("mcp_servers", {}).get(spec.name, {})
@@ -556,11 +552,24 @@ def _trailing_assignment_table(content: str, server_name: str) -> list[str] | No
     if not after or after.startswith("["):
         return None
     last = ["mcp_servers", server_name]
-    for line in split_toml_lines(content[i:j]):
-        path = _table_path(line)
+    seen: list[str] = []
+    for line in split_toml_lines(content[i:j], keepends=True):
+        # A line that looks like a header inside a multi-line string is not
+        # one: the text before a real header always parses on its own, the
+        # text before a fake one ends inside an unterminated string.
+        path = _table_path(line) if _parses("".join(seen)) else None
         if path is not None:
             last = path
+        seen.append(line)
     return last
+
+
+def _parses(text: str) -> bool:
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
 
 
 # TOML basic strings forbid literal control characters other than tab, so a
