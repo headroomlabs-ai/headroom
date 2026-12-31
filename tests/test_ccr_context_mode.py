@@ -299,6 +299,11 @@ def test_a_caller_that_needs_a_copy_is_not_cut_when_it_does_not_fit(
     assert ("refused" not in seen) is cut
 
 
+def test_a_batch_is_not_cut_because_its_results_come_in_another_request() -> None:
+    batch = {"requests": [{"custom_id": "a", "params": _request()}]}
+    assert _run(batch) == {"refused": True}
+
+
 def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:
     monkeypatch.delenv("HEADROOM_CCR_RETRIEVAL", raising=False)
     monkeypatch.setattr(context_mode, "_in_proxy", False)
