@@ -206,6 +206,9 @@ _SHELL_WORD_RE = re.compile(
 _LINE_CONTINUATIONS = frozenset({"\\", "`"})
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
 _WINDOWS_DIR_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
+# A path from the root of the current drive (`/notes.txt`, `\notes.txt`): on
+# Windows it names a file only together with the drive the call ran on.
+_ROOT_RELATIVE_RE = re.compile(r"^[/\\](?![/\\])")
 
 # A loop's digest line shows its sample input cut to this many chars and its
 # first _DIGEST_MAX_INDICES message indices beside its full repeat count.
@@ -494,45 +497,67 @@ def _grouping_identity(tc: ToolCall, signature: str, session_cwd: str | None = "
     directories reads two files. A relative ``workdir`` is taken from the
     session's directory, and one that is the session's directory (or none)
     adds nothing, so every spelling of it groups together, as calls that
-    record no directory always have. A read of absolute paths ignores it. The
-    directory stays out of the stored signature, whose tokens
-    :func:`apply_loop_weighting` matches against recommendations.
+    record no directory always have. A read of absolute paths ignores it, but
+    a Windows read from the drive root (``Get-Content /notes.txt``) keeps the
+    drive it ran on. The directory stays out of the stored signature, whose
+    tokens :func:`apply_loop_weighting` matches against recommendations.
     """
     if tc.name.lower() not in ("bash", "shell") or not isinstance(tc.input_data, dict):
         return signature
     command = tc.input_data.get("command")
-    if isinstance(command, str) and _reads_only_absolute_paths(command):
-        return signature
-    where = _call_directory(tc.input_data.get("workdir"), session_cwd)
+    workdir = tc.input_data.get("workdir")
+    paths = _absolute_read_paths(command) if isinstance(command, str) else None
+    if paths is not None:
+        drive = _call_drive(workdir, session_cwd)
+        if drive is None or not any(_ROOT_RELATIVE_RE.match(path) for path in paths):
+            return signature
+        return f"{signature}\x00{drive}"
+    where = _call_directory(workdir, session_cwd)
     return signature if where is None else f"{signature}\x00{where}"
 
 
-def _reads_only_absolute_paths(command: str) -> bool:
-    """Whether ``command`` is one plain read (``cat``, ``Get-Content`` ...) of absolute paths."""
+def _absolute_read_paths(command: str) -> list[str] | None:
+    """The paths of ``command`` if it is one plain read (``cat``, ``Get-Content`` ...)
+    of absolute paths or paths from a drive root; None otherwise."""
     if _SHELL_SYNTAX_RE.search(command):
-        return False
+        return None
     words = _SHELL_WORD_RE.findall(command)
     program, operands = _command_operands(words, list(range(len(words))))
-    return (
-        program in _SIMPLE_READ_PROGRAMS
-        and bool(operands)
-        and all(_ABSOLUTE_RE.match(words[i].strip("'\"")) for i in operands)
-    )
+    paths = [words[i].strip("'\"") for i in operands]
+    if program not in _SIMPLE_READ_PROGRAMS or not paths:
+        return None
+    if all(_ABSOLUTE_RE.match(path) or _ROOT_RELATIVE_RE.match(path) for path in paths):
+        return paths
+    return None
+
+
+def _resolved_directory(workdir: object, session_cwd: str | None) -> str | None:
+    """Where a call ran, normalized: its ``workdir`` from the session's directory."""
+    base = session_cwd.strip() if isinstance(session_cwd, str) and session_cwd.strip() else None
+    if not isinstance(workdir, str) or not workdir.strip():
+        return None if base is None else _normalize_directory(base)
+    where = workdir.strip()
+    if base is not None and not _ABSOLUTE_RE.match(where):
+        joiner = ntpath.join if _WINDOWS_DIR_RE.match(base) else posixpath.join
+        where = joiner(base, where)
+    return _normalize_directory(where)
 
 
 def _call_directory(workdir: object, session_cwd: str | None) -> str | None:
     """Where a call ran, normalized; None when that is where its session started."""
     if not isinstance(workdir, str) or not workdir.strip():
         return None
-    base = session_cwd.strip() if isinstance(session_cwd, str) and session_cwd.strip() else None
-    where = workdir.strip()
-    if base is not None and not _ABSOLUTE_RE.match(where):
-        joiner = ntpath.join if _WINDOWS_DIR_RE.match(base) else posixpath.join
-        where = joiner(base, where)
-    where = _normalize_directory(where)
-    if base is not None and where == _normalize_directory(base):
+    where = _resolved_directory(workdir, session_cwd)
+    base = _resolved_directory(None, session_cwd)
+    return None if where == base else where
+
+
+def _call_drive(workdir: object, session_cwd: str | None) -> str | None:
+    """The Windows drive (or share) a call ran on; None off Windows or when unknown."""
+    where = _resolved_directory(workdir, session_cwd)
+    if where is None or not _WINDOWS_DIR_RE.match(where):
         return None
-    return where
+    return ntpath.splitdrive(where)[0]
 
 
 def _normalize_directory(path: str) -> str:

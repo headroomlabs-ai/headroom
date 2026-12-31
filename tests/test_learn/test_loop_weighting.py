@@ -1163,11 +1163,22 @@ class TestShellCallsNameTheirFiles:
             # `-s` consumes `--` as its separator, so `-ba` is still an option.
             ("nl -s -- -ba /etc/hosts", ("/repo", "/tmp", "/srv")),
             ("Get-Content C:\\repo\\notes.txt", ("C:\\repo", "C:\\repo\\src", "D:\\")),
+            # From the drive root, one drive is one file wherever on it the call ran.
+            ("Get-Content /notes.txt", ("C:\\repo", "C:\\repo\\src", "c:\\tmp")),
+            ("Get-Content \\notes.txt", ("C:\\repo", "C:\\repo\\src", "c:\\tmp")),
         ],
     )
     def test_a_read_of_absolute_paths_groups_across_directories(self, command, workdirs):
         [loop] = self._loops([(command, workdir) for workdir in workdirs])
         assert loop.count == 3
+
+    @pytest.mark.parametrize(
+        "command",
+        ["Get-Content /notes.txt", "Get-Content \\notes.txt", "cat /a.txt C:\\b.txt"],
+    )
+    def test_a_windows_read_from_the_drive_root_keeps_the_drive(self, command):
+        commands = [(command, w) for w in ("C:\\repo", "D:\\repo", "E:\\repo")]
+        assert self._loops(commands, cwd="C:\\repo") == []
 
     @pytest.mark.parametrize(
         "command",
