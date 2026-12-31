@@ -62,29 +62,35 @@ def resolve_markers_in_text(text: str, *, store: CompressionStore | None = None)
     return _MARKER_RE.sub(_replace, text)
 
 
+#: Lists whose thinking blocks the provider signed (Anthropic's ``content``,
+#: LiteLLM's ``thinking_blocks``). It rejects a request that edits one.
+_REASONING_LISTS = ("content", "thinking_blocks")
+
+
 def resolve_markers_in_response(response: Any, *, store: CompressionStore | None = None) -> Any:
     """Recursively resolve ``<<ccr:...>>`` markers in every string field of a payload.
 
     Walks the full response structure rather than picking out
     provider-specific fields (``content`` blocks, ``message.content``,
     Responses-API ``output`` items, ...) so it stays correct regardless of
-    where a marker ends up, and doesn't need per-provider maintenance. Signed
-    thinking blocks are left as they are: the provider rejects an edited one.
+    where a marker ends up, and doesn't need per-provider maintenance. Only
+    signed thinking blocks are left as they are; a tool's arguments are always
+    walked, whatever they look like.
     """
-    resolved_store = store or get_compression_store()
-    if isinstance(response, str):
-        return resolve_markers_in_text(response, store=resolved_store)
-    if isinstance(response, list):
-        return [resolve_markers_in_response(item, store=resolved_store) for item in response]
-    if isinstance(response, dict):
-        # By shape, not type alone: a tool's own arguments may use the same type.
-        kind = response.get("type")
-        if (kind == "thinking" and "signature" in response) or (
-            kind == "redacted_thinking" and "data" in response
-        ):
-            return response
+    return _resolve(response, store or get_compression_store(), "", False)
+
+
+def _resolve(node: Any, store: CompressionStore, key: str, in_arguments: bool) -> Any:
+    if isinstance(node, str):
+        return resolve_markers_in_text(node, store=store)
+    if isinstance(node, list):
+        return [_resolve(item, store, key, in_arguments) for item in node]
+    if isinstance(node, dict):
+        thinking = node.get("type") in ("thinking", "redacted_thinking")
+        if thinking and key in _REASONING_LISTS and not in_arguments:
+            return node
         return {
-            key: resolve_markers_in_response(value, store=resolved_store)
-            for key, value in response.items()
+            name: _resolve(value, store, name, in_arguments or name == "input")
+            for name, value in node.items()
         }
-    return response
+    return node

@@ -104,11 +104,12 @@ def test_signed_thinking_is_not_edited():
     hash_key = _store_entry("full tool output")
     marker = f"<<ccr:{hash_key},string,1KB>>"
     thinking = {"type": "thinking", "thinking": f"see {marker}", "signature": "sig"}
-    note = {"type": "tool_use", "id": "t", "name": "save", "input": {"type": "thinking"}}
-    note["input"]["body"] = marker
+    block = {"type": "redacted_thinking", "data": marker}
+    note = {"type": "tool_use", "id": "t", "name": "save", "input": {"content": [block], **block}}
     response = {"content": [dict(thinking), {"type": "text", "text": marker}, note]}
 
     resolved = resolve_markers_in_response(response)
 
     assert resolved["content"][:2] == [thinking, {"type": "text", "text": "full tool output"}]
-    assert resolved["content"][2]["input"]["body"] == "full tool output"
+    expanded = {"type": "redacted_thinking", "data": "full tool output"}
+    assert resolved["content"][2]["input"] == {"content": [expanded], **expanded}
