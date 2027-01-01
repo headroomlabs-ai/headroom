@@ -251,6 +251,7 @@ def cold_recompact_messages(
                 lossless=True,
                 enable_cross_turn_dedup=True,
                 enable_kompress=False,
+                enable_lite=False,  # never runs in lossless mode; skip its rule files
             )
         )
         res = router.apply(

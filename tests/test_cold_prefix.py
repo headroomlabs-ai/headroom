@@ -67,3 +67,17 @@ def test_cold_recompact_unrecoverable_path_keeps_verbatim_bytes():
     )
     assert not any("cross_turn_dedup" in t for t in transforms)
     assert len(out) == len(msgs)
+
+
+def test_a_bad_lite_rule_file_does_not_stop_cold_recompaction(monkeypatch):
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    monkeypatch.setenv("HEADROOM_LITE_RULES", "/missing.yaml")
+    log = "\n".join(f"worker {i} finished shard {i * 7} without problems" for i in range(80))
+    messages = [
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": t, "content": log}]}
+        for t in ("t1", "t2")
+    ]
+
+    recompacted, _ = cold_recompact_messages(messages, tokenizer=_mk_tok())
+
+    assert len(str(recompacted)) < len(str(messages))
