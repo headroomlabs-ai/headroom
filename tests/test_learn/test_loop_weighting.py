@@ -993,13 +993,94 @@ class TestEditsOfOneFile:
         assert self._credit(loops, "Read c.json once.", "L2") == (True, 3, 200)
         assert self._credit(loops, "Read c.json once.", "L1") == (False, 0, 0)
 
-    def test_a_path_inside_another_one_is_not_credited(self):
-        inner = "deep/" * 20 + "shipments.json"
-        outer = f"deep/{inner}"
-        loops = self._loops(self._repeat("Read", "file_path", inner, outer))
-        assert [(lp.ref, lp.target) for lp in loops] == [("L1", outer), ("L2", inner)]
-        assert self._credit(loops, f"Read {outer} once.", "L1") == (True, 3, 400)
-        assert self._credit(loops, f"Read {outer} once.", "L2") == (False, 0, 0)
+    @pytest.mark.parametrize("root", ["", "/repo/"])
+    @pytest.mark.parametrize("name", ["shipments.json", "old shipments.json"])
+    def test_whole_paths_are_told_apart_when_one_ends_another(self, root: str, name: str):
+        short, long = (f"{root}{'deep/' * count}{name}" for count in (20, 21))
+        loops = self._loops(self._repeat("Read", "file_path", short, long))
+        assert [(lp.ref, lp.target) for lp in loops] == [("L1", long), ("L2", short)]
+        for path, right, wrong, saved in ((short, "L2", "L1", 200), (long, "L1", "L2", 400)):
+            for rule in (f"Read {path} once.", f"Read `{path}` once."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+        assert self._credit(loops, f"Read {name} once.", "L1", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize("name", ["invoices.json", "old invoices.json"])
+    @pytest.mark.parametrize("folder", ["/elsewhere/", "elsewhere/", "../", "/repo/deep/other/"])
+    def test_the_same_file_name_on_another_path_is_not_credited(self, folder: str, name: str):
+        paths = [f"{self._LONG}{one}" for one in (name, "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        for rule in (f"Read {folder}{name} once.", f"Read `{folder}{name}` once."):
+            assert self._credit(loops, rule, "L1", "L2") == (False, 0, 0)
+        # Another mention in the same rule still counts.
+        rule = f"Read {name} once, not {folder}{name}."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+        assert self._credit(loops, f"Read deep/{name} or ./{name}.", "L2") == (True, 3, 200)
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "Read old invoices.json once.",
+            "Read `old invoices.json` once.",
+            f"Read {_LONG}old invoices.json once.",
+            f"Read `{_LONG}old invoices.json` once.",
+        ],
+    )
+    def test_a_file_name_inside_a_longer_one_is_not_credited(self, rule: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        assert self._credit(loops, rule, "L1") == (True, 3, 400)
+
+    @pytest.mark.parametrize("quote", ["", "`"])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/elsewhere/old invoices.json",
+            "/elsewhere/my old invoices.json",
+            "/some folder/old invoices.json",
+            "/repo/some folder/old invoices.json",
+            "C:/some folder/old invoices.json",
+            f"D:{_LONG}invoices.json",
+            "some folder/old invoices.json",
+            "src/my old invoices.json",
+            "src\\my old invoices.json",
+        ],
+    )
+    def test_another_absolute_or_spaced_path_is_not_credited(self, path: str, quote: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {quote}{path}{quote} once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize("quote", ["`", '"', "'"])
+    @pytest.mark.parametrize("name", ["receipts and ", "receipts & ", "receipts, ", "my old "])
+    def test_a_quoted_path_keeps_its_whole_name(self, quote: str, name: str):
+        paths = [f"{self._LONG}{one}" for one in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        rule = f"Don't read {quote}/elsewhere/{name}invoices.json{quote} again."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        rule = f"Use path={quote}/elsewhere/{name}invoices.json{quote} once."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        rule = f"Read {quote}/elsewhere/receipts{quote} and {quote}invoices.json{quote} once."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "In `/repo/deep/`, run `cat invoices.json` once.",
+            "In /repo/deep read invoices.json once.",
+            "In /tmp run cat invoices.json once.",
+            "Run `cd /repo/deep && cat invoices.json` once.",
+            "Run `python scripts/show.py invoices.json` once.",
+            "Skip /elsewhere/other.json and read invoices.json once.",
+            f"Read file://{_LONG}invoices.json once.",
+            f"Read {_LONG}invoices.json:42 once.",
+        ],
+    )
+    def test_a_file_name_after_another_path_is_credited(self, rule: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
 
     def test_a_shared_file_name_does_not_say_which_folder(self):
         folder = "/repo/" + "deep/" * 19

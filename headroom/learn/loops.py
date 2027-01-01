@@ -431,16 +431,66 @@ def _is_about_a_file(lp: LoopPattern) -> bool:
     return _IDENTITY_FIELDS.get(lp.tool.lower()) == ("file_path",)
 
 
-def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
-    """Whether *text* has the file of *lp*, with as many folders as set it apart."""
-    theirs = ["/" + other.target.replace("\\", "/") for other in others]
-    parts = lp.target.replace("\\", "/").split("/")
-    tails = ("/".join(parts[-count:]) for count in range(1, len(parts) + 1))
-    name = next((t for t in tails if not any(o.endswith("/" + t) for o in theirs)), "")
-    if not name:
+_OPEN_QUOTE = re.compile(r"(?:^|[\s(\[{=:,])(?:`[^`\n]*|\"[^\"\n]*|'[^'\n]*)$")
+# What ends a path. In quotes, punctuation and words like "and" can be part of it.
+_PATH_END_IN_QUOTES = re.compile(r"&&|[|;]|\.\w+\s")
+_PATH_END = re.compile(
+    r"[`\"\n,;()&|]|[.:!?]\s|\.\w+\s"
+    r"|\s(?:and|or|then|not|to|for|from|with|use|run|read|open|view|edit|check|cat|grep|head|tail|sed)\b"
+)
+
+
+def _in_another_path(before: str, path: str) -> bool:
+    """Whether the name after *before* ends a path with spaces that is not *path*.
+
+    In ``/other/my old app.py`` the name is not ``app.py``. In ``In /repo read
+    app.py`` it is, as ``/repo`` is a folder of *path*.
+    """
+    if not before.endswith(" "):
         return False
-    pattern = r"(?<![\w.-])" + re.escape(name) + r"(?![\w/-]|\.\w)"
-    return re.search(pattern, text.replace("\\", "/")) is not None
+    quote = _OPEN_QUOTE.search(before)
+    if quote:
+        before = quote[0].lstrip(" \t\n([{=:,")[1:]
+    ends = (_PATH_END_IN_QUOTES if quote else _PATH_END).finditer(before)
+    start = max((m.end() for m in ends), default=0)
+    folder = next((word.rstrip("/") + "/" for word in before[start:].split() if "/" in word), "")
+    if re.match(r"(?:[~.]*|[A-Za-z]:|file:/*)/", folder):
+        return not path.startswith(folder)
+    return f"/{folder}" not in f"/{path}"
+
+
+def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
+    """How much of *path* the mention ending at *end* gives, and if that is all.
+
+    A file name or a longer end of the path counts, but not as part of another
+    path: ``/other/app.py`` does not mention ``/repo/app.py``.
+    """
+    parts = path.split("/")
+    for first in range(len(parts)):
+        tail = "/".join(parts[first:])
+        before = text[: end - len(tail)]
+        if not text.endswith(tail, 0, end) or re.search(r"[\w.~-]$|\b[A-Za-z]:$", before):
+            continue
+        if first == 0 and re.search(r"\bfile://?/?$", before):
+            return len(tail), True
+        if before.endswith("/") and not re.search(r"(?:^|[\s`\"'(])(?:\.|\.\.\.|…)/$", before):
+            return 0, False
+        if first and _in_another_path(before, path):
+            return 0, False
+        return len(tail), first == 0
+    return 0, False
+
+
+def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
+    """Whether *text* mentions the file of *lp* and gives more of it than of any other."""
+    text = text.replace("\\", "/")
+    path, *theirs = (one.target.replace("\\", "/") for one in (lp, *others))
+    name = path.rsplit("/", 1)[-1]
+    return any(
+        _mention(text, found.end(), path)
+        > max((_mention(text, found.end(), other) for other in theirs), default=(0, False))
+        for found in re.finditer(re.escape(name) + r"(?![\w/-]|\.\w)", text)
+    )
 
 
 def _names_target(text: str, lp: LoopPattern, loops: list[LoopPattern]) -> bool:
