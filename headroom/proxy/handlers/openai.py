@@ -4660,7 +4660,12 @@ class OpenAIHandlerMixin:
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
-                can_open = file_tool_offered(offered, sent.get("tool_choice"), file_tools_used)
+                can_open = file_tool_offered(
+                    offered,
+                    sent.get("tool_choice"),
+                    # A list the client sends replaces the tools used before.
+                    () if offered or "tools" in sent else file_tools_used,
+                )
                 result = await asyncio.to_thread(
                     _responses_result_without_unredeemable_markers,
                     result,

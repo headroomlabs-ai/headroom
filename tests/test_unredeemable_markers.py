@@ -105,14 +105,23 @@ def test_responses_cut_is_restored_when_the_model_cannot_open_a_file(tmp_path, t
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_continuation_that_leaves_out_its_tools_still_names_a_file(tmp_path):
-    payload = {**_payload([]), "previous_response_id": "resp_1"}
+@pytest.mark.parametrize(
+    "tools, names_a_file",
+    [(None, True), ([{"type": "function", "name": "submit_report"}], False), ([], False)],
+    ids=["left out", "replaced", "emptied"],
+)
+def test_a_continuation_goes_by_the_tools_used_before_unless_it_sends_its_own(
+    tmp_path, tools, names_a_file
+):
+    payload = {**_payload(tools), "previous_response_id": "resp_1"}
+    if tools is None:
+        del payload["tools"]
 
     body, *_rest = _run_executor(
         payload, FileRetrieval(tmp_path, tmp_path), file_tools_used=["exec"]
     )
 
-    assert "Read full output: " in body["input"][2]["output"]
+    assert ("Read full output: " in body["input"][2]["output"]) is names_a_file
 
 
 def test_responses_cut_stays_when_the_client_offers_retrieval():
