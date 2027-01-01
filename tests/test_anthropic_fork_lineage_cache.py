@@ -322,6 +322,62 @@ def _send(store: SessionTrackerStore, messages: list[dict[str, Any]]) -> PrefixC
     return tracker
 
 
+def test_an_unanswered_turn_keeps_the_cache_key_it_resumed() -> None:
+    """Otherwise the retry's miss would be blamed on what the sibling changed."""
+    from headroom.cache.miss_forensics import RequestKeyFingerprint
+
+    def answered(messages, speed):  # noqa: ANN001, ANN202
+        body = {"model": MODEL, "messages": messages, "speed": speed}
+        key = RequestKeyFingerprint.from_request(body)
+        ctx = contextvars.Context()
+        tracker = ctx.run(store.resolve_tracker, "sid", "anthropic", messages=messages)
+        ctx.run(tracker.update_from_response, 3000, 0, messages, key_fingerprint=key)
+        return tracker, key
+
+    store = SessionTrackerStore()
+    base, fork, side = _strip(_main(3)), _strip(_main(4)), _strip(_side_query_fork(3))
+    tracker, key = answered(base, "standard")
+    tracker._turn_activity = dict.fromkeys(tracker._turn_activity, 1000.0)
+    contextvars.Context().run(store.resolve_tracker, "sid", "anthropic", messages=fork)
+    _, sibling_key = answered(side, "fast")
+    assert sibling_key != key
+
+    retry = contextvars.Context()
+    retry.run(store.resolve_tracker, "sid", "anthropic", messages=fork)
+    assert retry.run(tracker._request_key_fingerprint) == key
+    assert tracker._predecessor_state(max(tracker._turn_states))[2:] == (key, 1000.0)
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_an_unanswered_turn_keeps_the_state_it_resumed(tmp_path, restart) -> None:  # noqa: ANN001
+    """Two forks off one turn are in flight together and only one is answered.
+    Each retry of the other resumes the turn both left, and keeps no more states."""
+    store = SessionTrackerStore()
+    base, fork = _strip(_main(3)), _strip(_main(4))
+    contextvars.Context().run(_send, store, base)
+    side = base + [
+        {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+        {"role": "user", "content": [{"type": "text", "text": "Side query."}]},
+    ]
+    side_ctx = contextvars.Context()
+    tracker = side_ctx.run(store.resolve_tracker, "sid", "anthropic", messages=side)
+    contextvars.Context().run(store.resolve_tracker, "sid", "anthropic", messages=fork)
+    side_ctx.run(_record, tracker, side, cached=0)
+    if restart:
+        path = str(tmp_path / "prefix-state.json")
+        store.save_state(path)
+        store = SessionTrackerStore()
+        assert store.load_state(path) == 1
+
+    for _ in range(5):
+        resumed = contextvars.Context().run(
+            store.resolve_tracker, "sid", "anthropic", messages=fork
+        )
+        assert resumed.get_frozen_message_count() == len(base)
+        assert resumed.get_last_original_messages() == base
+        assert len(resumed._turn_states) <= 3
+
+
 @pytest.mark.parametrize("fork_responds_first", [True, False], ids=["fork-first", "main-first"])
 def test_cache_miss_is_classified_against_the_resumed_turn(fork_responds_first) -> None:  # noqa: ANN001
     """A sibling request answering while this one is in flight must not change

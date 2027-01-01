@@ -2153,3 +2153,190 @@ async def test_signed_thinking_wire_fallback_refreshes_tracker(
     snapshot = trackers[-1].get_last_forwarded_messages()
     assert snapshot[: len(body["messages"])] == body["messages"]
     assert len(snapshot) > len(body["messages"])
+
+
+class _Cut(dict[str, int]):
+    """Cache counters of a stream that breaks right after reporting them."""
+
+
+_PLAIN_REPLY = {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+
+
+async def _fork_requests(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    script: list[tuple[list[dict[str, Any]], Any]],
+) -> list[dict[str, Any]]:
+    """Send each scripted history through the proxy; what each request resumed and sent.
+
+    The upstream answers with the given cache counters, refuses with the given
+    status, raises, or breaks off after reporting a ``_Cut``'s counters.
+    """
+    from headroom.backends.base import BackendResponse, StreamEvent
+
+    answers = iter([answer for _, answer in script])
+    sent: list[Any] = []
+
+    def answer(body: Any) -> dict[str, int] | int:
+        sent.append(copy.deepcopy(body["messages"]))
+        reply = next(answers)
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, int):
+            return reply
+        return type(reply)({"input_tokens": 20, "output_tokens": 2, **reply})
+
+    def events(reply: dict[str, int]) -> list[dict[str, Any]]:
+        return _usage_events(dict(reply))[: 1 if isinstance(reply, _Cut) else None]
+
+    def payload(reply: dict[str, int] | int) -> dict[str, Any]:
+        if isinstance(reply, int):
+            return _error("invalid_request_error" if reply < 500 else "api_error")
+        return {**_anthropic_reply("ok").json(), "usage": reply}
+
+    class _Backend:
+        name = "bedrock"
+
+        def map_model_id(self, model: str) -> str:
+            return model
+
+        def supports_model(self, model: str) -> bool:
+            return True
+
+        async def send_message(self, body: Any, headers: Any) -> BackendResponse:
+            reply = answer(body)
+            if isinstance(reply, int):
+                return BackendResponse(body=payload(reply), status_code=reply, error="refused")
+            return BackendResponse(body=payload(reply))
+
+        async def stream_message(self, body: Any, headers: Any) -> Any:
+            reply = answer(body)
+            for event in [payload(reply)] if isinstance(reply, int) else events(reply):
+                yield StreamEvent(event_type=event["type"], data=event)
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        reply = answer(json.loads(await request.aread()))
+        if isinstance(reply, int):
+            return httpx.Response(reply, json=payload(reply))
+        return _sse_reply(*events(reply))
+
+    async def retry(method, url, headers, req_body, stream=False, **kwargs):  # noqa: ANN001
+        reply = answer(req_body)
+        return httpx.Response(reply if isinstance(reply, int) else 200, json=payload(reply))
+
+    config = _config(tmp_path, cache_enabled=False, optimize=True)
+    config.memory_inject_context = False
+    config.retry_enabled, config.retry_max_attempts = False, 1
+    if route.startswith("backend"):
+        monkeypatch.setattr("headroom.proxy.server.AnyLLMBackend", lambda *a, **k: _Backend())
+        config.backend, config.anyllm_provider = "anyllm", "anthropic"
+    app = create_app(config)
+    proxy = app.state.proxy
+    trackers = _spy_trackers(proxy)
+    proxy._retry_request = retry
+    proxy.http_client = proxy.http_client_h1 = httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream)
+    )
+    seen: list[dict[str, Any]] = []
+    real_apply = proxy.anthropic_pipeline.apply
+
+    def apply(*args: Any, **kwargs: Any) -> Any:
+        seen.append(
+            {
+                "cold": kwargs.get("cache_cold"),
+                "frozen": kwargs["frozen_message_count"],
+                "resumed": trackers[-1].get_last_forwarded_messages(),
+            }
+        )
+        return real_apply(*args, **kwargs)
+
+    proxy.anthropic_pipeline.apply = apply
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            for messages, _ in script:
+                await client.post(
+                    "/v1/messages",
+                    headers=_headers("/v1/messages", "alice", "project-a"),
+                    json={
+                        **ANTHROPIC_BODY,
+                        "messages": messages,
+                        "stream": route.endswith("stream"),
+                    },
+                )
+    finally:
+        await proxy.http_client.aclose()
+    assert len(seen) == len(sent) == len(script)
+    assert len({id(tracker) for tracker in trackers}) == 1
+    return [{**request, "sent": body} for request, body in zip(seen, sent, strict=True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["json", "stream", "backend-json", "backend-stream"])
+@pytest.mark.parametrize(
+    ("parent", "sibling", "failure"),
+    [
+        (_CACHE_WRITE, _CACHE_ZERO, 400),
+        (_CACHE_ZERO, _CACHE_WRITE, 400),
+        (_CACHE_WRITE, None, 400),
+        (_CACHE_ZERO, None, 400),
+        (_CACHE_WRITE, _CACHE_ZERO, 500),
+        (_CACHE_WRITE, _CACHE_ZERO, httpx.ConnectError("refused")),
+    ],
+    ids=[
+        "warm-parent-cold-sibling",
+        "cold-parent-warm-sibling",
+        "warm-parent-alone",
+        "cold-parent-alone",
+        "server-error",
+        "no-connection",
+    ],
+)
+async def test_a_retry_after_a_rejection_resumes_what_the_rejected_request_did(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    parent: dict[str, int],
+    sibling: dict[str, int] | None,
+    failure: int | Exception,
+) -> None:
+    """Two forks leave one parent. One is refused twice while the other advances:
+    each retry continues from the parent, not from the sibling's last response."""
+    base = [{"role": "user", "content": "hello " * 400}]
+    fork = [*base, _PLAIN_REPLY, {"role": "user", "content": "fork"}]
+    other = [*base, _PLAIN_REPLY, {"role": "user", "content": "other"}]
+    script: list[Any] = [(base, parent), (fork, failure)]
+    if sibling is not None:
+        script.append((other, sibling))
+    script.append((fork, failure))
+    if sibling is not None:
+        script.append(([*other, _PLAIN_REPLY, {"role": "user", "content": "more"}], sibling))
+    script.append((fork, _CACHE_WRITE))
+
+    seen = await _fork_requests(tmp_path, monkeypatch, route, script)
+
+    first, *retries = [
+        request for (messages, _), request in zip(script, seen, strict=True) if messages is fork
+    ]
+    assert first["cold"] is (parent is _CACHE_ZERO)
+    assert (first["frozen"] > 0) is (parent is _CACHE_WRITE)
+    assert first["resumed"] == [*base, _PLAIN_REPLY]
+    assert retries == [first, first]
+    if sibling is not None:
+        advanced = seen[4]
+        assert advanced["cold"] is (sibling is _CACHE_ZERO)
+        assert (advanced["frozen"] > 0) is (sibling is _CACHE_WRITE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["stream", "backend-stream"])
+async def test_a_stream_that_broke_after_using_the_cache_is_not_known_cold(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Turn 1 cached nothing; turn 2 writes the cache and breaks off. Its retry is not cold."""
+    base = [{"role": "user", "content": "hello " * 400}]
+    second = [*base, _PLAIN_REPLY, {"role": "user", "content": "more"}]
+    script = [(base, _CACHE_ZERO), (second, _Cut(_CACHE_WRITE)), (second, _CACHE_WRITE)]
+    seen = await _fork_requests(tmp_path, monkeypatch, route, script)
+    assert [request["cold"] for request in seen[1:]] == [True, False]

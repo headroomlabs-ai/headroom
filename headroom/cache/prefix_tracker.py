@@ -1541,11 +1541,13 @@ class PrefixCacheTracker:
         # cache_known_cold). Carried in each turn's state, so a sibling fork
         # that reuses the same turn number cannot overwrite it.
         self._cache_cold: bool = False
-        # Turn state after each recent request's response (None while it is in
-        # flight), keyed by the turn SessionTrackerStore issued it. A request
-        # resumes the state of the turn it extends, so a fork's response never
-        # becomes the main line's frozen prefix or replay source.
-        self._turn_states: dict[int, tuple[Any, ...] | None] = {}
+        # Turn state after each recent request's response, keyed by the turn
+        # SessionTrackerStore issued it. Until a response is recorded, or when
+        # none ever is (a rejected request), it is the state the request
+        # resumed. A request resumes the state of the turn it extends, so a
+        # fork's response never becomes the main line's frozen prefix or replay
+        # source.
+        self._turn_states: dict[int, tuple[Any, ...]] = {}
 
         # Session-scoped ReadMaturationManager (Mechanism B), created
         # lazily by the handler when read maturation is enabled. Rides
@@ -1630,6 +1632,13 @@ class PrefixCacheTracker:
             self._record_cache_ttl(cache_read_tokens, cache_write_tokens)
             if (requested := self._own_requested_ttl()) is not None:
                 requested.recorded_write = bool(requested.recorded_write) or cache_write_tokens > 0
+        # Nor is this turn known cold any more, should no response be recorded.
+        self._cache_cold = False
+        resolved = _resolved_turn.get()
+        if resolved is not None and resolved[0] is self:
+            state = self._turn_states.get(resolved[1])
+            if state is not None:
+                self._turn_states[resolved[1]] = (*state[:6], False)
 
     def _own_requested_ttl(self) -> _RequestedCacheTtl | None:
         """What the current request asked of this tracker, if it did."""
@@ -1849,8 +1858,9 @@ class PrefixCacheTracker:
     def _resume_turn(self, turn: int | None) -> None:
         """Continue from ``turn``'s response, not whichever response came last.
 
-        A turn still in flight (or one recorded before turn tracking) has no
-        state yet; the current state stands, as it did before.
+        A turn with no response recorded resumes the state it started from. One
+        with no state at all (restored from an older state file) leaves the
+        current state standing.
         """
         if turn is None:
             return
@@ -1887,8 +1897,8 @@ class PrefixCacheTracker:
     ) -> tuple[int, list[dict[str, Any]], RequestKeyFingerprint | None, float]:
         """(cached tokens, forwarded messages, fingerprint, last activity) of ``turn``.
 
-        The live state when ``turn`` has no recorded response (still in
-        flight, or recorded before turn tracking).
+        What ``turn`` resumed when it has no recorded response. The live state
+        when it has none at all (restored from an older state file).
         """
         state = self._turn_states.get(turn) if turn is not None else None
         if state is None:
@@ -1940,6 +1950,9 @@ class PrefixCacheTracker:
             if len(state) > 5:
                 state[5] = max(int(state[5]), floor)
                 _resolved_turn.set((self, resolved[1], tuple(state)))
+                # So a retry drops the same turns if this request is never answered.
+                if resolved[1] in self._turn_states:
+                    self._turn_states[resolved[1]] = tuple(state)
 
     def record_returned(
         self,
@@ -2414,7 +2427,7 @@ def _cold_keys(tracker: PrefixCacheTracker) -> list[int]:
     and each keeps its own mark. The keys are the turn ids the store issued,
     which a restart keeps.
     """
-    return [t for t, s in tracker._turn_states.items() if s is not None and len(s) > 6 and s[6]]
+    return [t for t, s in tracker._turn_states.items() if len(s) > 6 and s[6]]
 
 
 def _load_cold_marks(meta: dict[str, Any]) -> tuple[bool, set[int]]:
@@ -2582,7 +2595,6 @@ class SessionTrackerStore:
             lists = {
                 id(messages): messages
                 for state in (tracker._turn_state(), *tracker._turn_states.values())
-                if state is not None
                 for messages in (state[3], state[4])
             }
             for snapshot, _ in self._lineage_history.get(key, ()):
@@ -3012,7 +3024,9 @@ class SessionTrackerStore:
                 # Shared, not copied: the predecessor replaces its lists on
                 # update and never mutates them in place.
                 tracker._split_predecessor = split_from[0]._predecessor_state(split_from[1])
-            tracker._resume_turn(best_turn if best_turn is not None else latest_turn(best_key))
+            resumed = best_turn if best_turn is not None else latest_turn(best_key)
+            tracker._resume_turn(resumed)
+            resumed_at = tracker._turn_activity.get(resumed) if resumed is not None else None
             turn = next(self._turn_counter)
             history = self._lineage_history.setdefault(best_key, deque(maxlen=_LINEAGE_HISTORY))
             branch = next((entry for entry in history if entry[1] == best_turn), None)
@@ -3025,12 +3039,18 @@ class SessionTrackerStore:
             history.appendleft((snap, turn))
             live = {t for _, t in history}
             tracker._turn_states = {t: s for t, s in tracker._turn_states.items() if t in live}
-            tracker._turn_states[turn] = None
+            # Kept if no response is recorded, so a retry after a rejection
+            # continues from here and not from a sibling that answered since.
+            inherited = tracker._turn_state()
+            tracker._turn_states[turn] = inherited
             tracker._turn_fingerprints = {
                 t: f for t, f in tracker._turn_fingerprints.items() if t in live
             }
+            tracker._turn_fingerprints[turn] = tracker._last_key_fingerprint
             tracker._turn_activity = {t: a for t, a in tracker._turn_activity.items() if t in live}
-            _resolved_turn.set((tracker, turn, tracker._turn_state()))
+            if resumed_at is not None:
+                tracker._turn_activity[turn] = resumed_at
+            _resolved_turn.set((tracker, turn, inherited))
             _resolved_key_fingerprint.set((tracker, turn, tracker._last_key_fingerprint))
         return tracker
 
@@ -3222,7 +3242,7 @@ class SessionTrackerStore:
             "cache_ttl": tracker._cache_ttl_seconds,
             "last_turn_ttl": tracker._last_turn_cache_ttl_seconds,
             "state": state(tracker._turn_state()),
-            "turns": [[t, state(s)] for t, s in tracker._turn_states.items() if s is not None],
+            "turns": [[t, state(s)] for t, s in tracker._turn_states.items()],
             "history": [[ref(snap), t] for snap, t in self._lineage_history.get(key, ())],
             "maturation": None if maturation is None else maturation.export_state(),
             # Per-state cold marks; the six-field states stay as older
