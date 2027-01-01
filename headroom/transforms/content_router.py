@@ -413,6 +413,13 @@ _BUILTIN_COMPRESSOR_DESCRIPTORS: tuple[CompressorDescriptor, ...] = (
         cost_tier="ml",
         recoverable=False,
     ),
+    CompressorDescriptor(
+        name="lite",
+        content_types=["text/plain", "text/x-log"],
+        lossless=False,
+        cost_tier="fast",
+        recoverable=False,
+    ),
 )
 
 
@@ -515,6 +522,10 @@ def _invoke_html(router: ContentRouter, inp: CompressInput) -> str | None:
     return extracted
 
 
+def _invoke_lite(router: ContentRouter, inp: CompressInput) -> str | None:
+    return router._lite_rules.apply(inp.content) if router._lite_rules is not None else None
+
+
 def _invoke_kompress(router: ContentRouter, inp: CompressInput) -> str | None:
     # The router dispatches KOMPRESS through ``_try_ml_compressor`` (size gate,
     # tag protection, background load, marker policy), so the adapter delegates
@@ -558,6 +569,7 @@ _BUILTIN_COMPRESSOR_INVOKERS: dict[str, _BuiltinInvoke] = {
     "config": _invoke_config,
     "html": _invoke_html,
     "image": _invoke_image,
+    "lite": _invoke_lite,
 }
 
 
@@ -2565,7 +2577,7 @@ def _config_namespace(config: Any) -> str:
     h = hashlib.blake2b(digest_size=8)
     h.update(
         f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}"
-        f"|lite={lite.ruleset_version()}".encode()
+        f"|lite={lite.ruleset_version() if config.enable_lite else ''}".encode()
     )
     return h.hexdigest() + ":"
 
@@ -3319,6 +3331,8 @@ class ContentRouterConfig:
     # payloads). See ``dense_line_elider``.
     enable_dense_line_elision: bool = True
     enable_image_optimizer: bool = True  # Image token optimization
+    # Kompress-lite line rules; they run only with HEADROOM_LITE=1 as well.
+    enable_lite: bool = True
 
     # Routing preferences
     prefer_code_aware_for_code: bool = (
@@ -3925,7 +3939,9 @@ class ContentRouter(Transform):
         # raises ConfigurationError here, at startup, not mid-request.
         from .. import lite
 
-        self._lite_rules: lite.RuleSet | None = lite.default_ruleset() if lite.enabled() else None
+        self._lite_rules: lite.RuleSet | None = (
+            lite.default_ruleset() if self.config.enable_lite and lite.enabled() else None
+        )
 
         # TOIN integration for cross-strategy learning
         self._toin: Any = None

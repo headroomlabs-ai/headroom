@@ -1443,6 +1443,7 @@ BUILTIN_COMPRESSOR_FLAGS: dict[str, str] = {
     "config": "enable_config_compressor",
     "html": "enable_html_extractor",
     "image": "enable_image_optimizer",
+    "lite": "enable_lite",  # also needs HEADROOM_LITE=1
 }
 
 
