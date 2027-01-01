@@ -1542,6 +1542,17 @@ def test_legacy_leftover_stays_out_of_the_upstream_after_a_clean_exit(
         alive.discard(owner)
         assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] == stale
 
+    # The user then points the project at their gateway and runs unwrap: the
+    # record left for the ambiguous URL must not put that URL back over the edit.
+    edited = "https://user-gateway.example/anthropic"
+    settings.write_text(json.dumps({"env": {key: edited}}), encoding="utf-8")
+    pid[0] = 5555
+    wrap_mod._restore_claude_wrap_base_url(
+        stale, foundry_mode=True, settings_path=settings, force=True
+    )
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] == edited
+    assert key not in wrap_mod._read_wrap_owners(settings)
+
 
 def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

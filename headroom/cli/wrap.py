@@ -2702,6 +2702,14 @@ def _release_wrap_key(
     entry = owners.get(key)
     if not isinstance(entry, dict):
         return _KeyRelease(True, None, True, None, False)
+    if entry.get("legacy_leftover") and not entry.get("holders"):
+        # Left by a clean exit only to mark the URL in the file as ambiguous;
+        # no session holds the key, so it authorizes no restore. ``unwrap``
+        # drops it, and the usual ownership check decides what to put back.
+        if force:
+            owners.pop(key, None)
+            _write_wrap_owners(settings_path, owners)
+        return _KeyRelease(True, None, True, None, False)
     me = os.getpid()
     remaining = [h for h in _live_holders(entry, dead_ports=dead_ports) if h.get("pid") != me]
     original = entry.get("original")
