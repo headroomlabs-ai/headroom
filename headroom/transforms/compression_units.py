@@ -21,6 +21,7 @@ from .content_router import (
     ContentRouter,
     RouterCompressionResult,
 )
+from .exec_envelope import unwrap_exec_envelope
 
 
 class TokenCounterLike(Protocol):
@@ -292,6 +293,39 @@ def compress_unit_with_router(
 
     tokens_before = tokenizer.count_text(unit.text)
     text_bytes = len(unit.text.encode("utf-8", errors="replace"))
+    envelope = (
+        unwrap_exec_envelope(unit.text)
+        if unit.role == "tool" and check_unit_protection(unit) is None
+        else None
+    )
+    if envelope is not None:
+        fields, output = envelope
+        inner = compress_unit_with_router(
+            replace(unit, text=output),
+            router=router,
+            tokenizer=tokenizer,
+            target_ratio=target_ratio,
+            deadline_started_at=deadline_started_at,
+        )
+        text = fields + inner.compressed
+        tokens_after = tokenizer.count_text(text)
+        if tokens_after < tokens_before:
+            return replace(
+                inner,
+                original=unit.text,
+                compressed=text,
+                modified=True,
+                tokens_before=tokens_before,
+                tokens_after=tokens_after,
+                tokens_saved=tokens_before - tokens_after,
+                transforms_applied=[
+                    f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:exec_envelope",
+                    *inner.transforms_applied,
+                ],
+                reason=None,
+                reason_category="applied",
+                text_bytes=text_bytes,
+            )
     base = UnitCompressionResult(
         original=unit.text,
         compressed=unit.text,
