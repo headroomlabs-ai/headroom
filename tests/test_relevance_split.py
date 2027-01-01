@@ -292,6 +292,28 @@ def test_split_that_saves_next_to_nothing_leaves_the_log_to_its_compressor():
     assert len(out) < len(log) / 2
 
 
+def test_split_that_beats_the_input_but_not_the_fold_leaves_the_log_to_its_compressor():
+    # A weak fold re-enters the function for the compressor, with the input in
+    # place of the fold; the rejected split must not win there and block it.
+    log = "\n\n".join(
+        f"2026-12-31 10:00:{i % 60:02d} INFO worker {i}: finished job {i * 7} for the widget queue"
+        for i in range(300)
+    )
+    repeats = "2026-12-31 10:05:00 INFO waiting for the widget queue to drain completely\n" * 30
+    log += f"\n\n{repeats}\n2026-12-31 10:06:00 ERROR oauth token refresh failed\n"
+    r = _router(split_on=True, lossless=False)
+    r._try_ml_compressor = lambda text, *a, **k: (  # type: ignore[assignment]
+        text.replace("for the widget queue", "", 150),
+        1,
+    )
+    out, _tokens, chain, _reversible = r._apply_strategy_to_content(
+        log, CompressionStrategy.LOG, "oauth token"
+    )
+    assert "relevance_split" not in chain
+    assert "ERROR oauth token refresh failed" in out
+    assert len(out) < len(log) / 2
+
+
 def test_router_diff_stays_pure_lossless():
     r = _router(split_on=True)
     diff = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1 +1 @@\n-old widget\n+new oauth token\n"

@@ -5728,6 +5728,7 @@ class ContentRouter(Transform):
         # through Kompress, and such a block is admitted only for its fold.
         if (
             self.config.relevance_split
+            and _lossless_stage  # the re-entry below is for the compressor; the split was judged
             and strategy in (CompressionStrategy.LOG, CompressionStrategy.SEARCH)
             and not _BELOW_LOSSY_FLOOR.get()
         ):
