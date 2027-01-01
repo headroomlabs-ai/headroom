@@ -427,7 +427,7 @@ pub fn detect_content_type(content: &str) -> DetectionResult {
         }
     }
     if let Some(r) = try_detect_code(content) {
-        if r.confidence >= 0.5 {
+        if r.confidence >= CODE_MIN_CONFIDENCE {
             return r;
         }
     }
@@ -645,7 +645,17 @@ fn try_detect_log(content: &str) -> Option<DetectionResult> {
     ))
 }
 
-fn try_detect_code(content: &str) -> Option<DetectionResult> {
+/// Minimum [`try_detect_code`] confidence for a `SourceCode` verdict.
+pub(super) const CODE_MIN_CONFIDENCE: f64 = 0.5;
+
+/// Whether one line matches a source-code pattern (`def`, `import`, ...).
+pub(super) fn matches_code_pattern(line: &str) -> bool {
+    CODE_PATTERNS
+        .iter()
+        .any(|cp| cp.patterns.iter().any(|p| p.is_match(line)))
+}
+
+pub(super) fn try_detect_code(content: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = content.split('\n').take(100).collect();
     if lines.is_empty() {
         return None;
