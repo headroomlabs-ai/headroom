@@ -118,6 +118,27 @@ class TestHeadroomToolWrapper:
         assert wrapper.description == "Look up data"
         assert wrapper.wrapped_tool.name == "big_lookup"
 
+    @pytest.mark.parametrize("func", [small_lookup, async_lookup])
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_preserves_strict_schema(self, func, strict):
+        """Structured output needs strict tools, so wrapping must not drop the flag."""
+        from headroom.integrations.autogen.agents import HeadroomToolWrapper
+
+        tool = FunctionTool(func, description="Look up data", strict=strict)
+        wrapped = HeadroomToolWrapper(tool).as_function_tool()
+
+        assert wrapped.schema["strict"] is strict
+        assert wrapped.schema == tool.schema
+
+    def test_preserves_global_imports(self):
+        """The imports are serialized with the tool and needed to load it again."""
+        from headroom.integrations.autogen.agents import HeadroomToolWrapper
+
+        tool = FunctionTool(big_lookup, description="Look up data", global_imports=["json"])
+        wrapped = HeadroomToolWrapper(tool).as_function_tool()
+
+        assert wrapped.dump_component().config == tool.dump_component().config
+
     @patch("headroom.integrations.autogen.agents.compress_tool_result")
     def test_wraps_async_tool(self, mock_compress):
         from headroom.integrations.autogen.agents import HeadroomToolWrapper, ToolMetricsCollector
