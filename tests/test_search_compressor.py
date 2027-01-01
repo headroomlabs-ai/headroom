@@ -7,6 +7,8 @@ Tests cover:
 4. Edge cases
 """
 
+import pytest
+
 from headroom._core import parse_search_lines
 from headroom.transforms.search_compressor import (
     FileMatches,
@@ -436,6 +438,21 @@ another/file.py:1:some code here
         rows, _, omitted = result.compressed.partition("\n")
         assert rows == "important/file.py:1:ERROR critical failure"
         assert omitted == "[... and 2 more matches in 2 other files]"
+
+    @pytest.mark.parametrize(("emoji", "ccr"), [(12, False), (80, True)])
+    def test_line_of_omitted_files_never_costs_the_cut(self, emoji, ccr):
+        """A multi-byte row saves many bytes but few tokens, fewer than the line takes."""
+        kept = "important/file.py:1:ERROR critical failure"
+        content = f"{kept}\notherfile.py:1:{'😀' * emoji}\n"
+        compressor = SearchCompressor(
+            config=SearchCompressorConfig(max_files=1, enable_ccr=ccr, min_matches_for_ccr=2)
+        )
+        result = compressor.compress(content)
+
+        rows, _, marker = result.compressed.partition("\n")
+        assert rows == kept
+        assert marker.startswith("[2 matches compressed to 1. Retrieve more: hash=") == ccr
+        assert bool(marker) == ccr
 
     def test_output_preserves_input_order_within_file(self):
         """Kept rows retain their input order rather than sorting line numbers."""

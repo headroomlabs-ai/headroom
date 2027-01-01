@@ -42,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import cast
 
-from .base import rust_cut_retrievable
+from .base import rust_cut_retrievable, saves_tokens
 
 # ─── Public dataclasses (preserve existing import surface) ──────────────────
 
@@ -144,7 +144,9 @@ class SearchCompressor:
 
         # Every cut carries a retrieval marker (ratio gate 1.0): below the
         # old 0.8 gate the dropped matches went out with no way back.
-        def rust_compressor(group_by_file: bool) -> _RustSearchCompressor:
+        def rust_compressor(
+            group_by_file: bool, name_omitted_files: bool = True
+        ) -> _RustSearchCompressor:
             return _RustSearchCompressor(
                 _RustSearchCompressorConfig(
                     max_matches_per_file=cfg.max_matches_per_file,
@@ -158,11 +160,13 @@ class SearchCompressor:
                     min_matches_for_ccr=cfg.min_matches_for_ccr,
                     min_compression_ratio_for_ccr=1.0,
                     group_by_file=group_by_file,
+                    name_omitted_files=name_omitted_files,
                 )
             )
 
         grouped = getattr(cfg, "group_by_file", False)
         self._rust = rust_compressor(grouped)
+        self._rust_unnamed = rust_compressor(grouped, name_omitted_files=False)
         # Path grouping rewrites every line without dropping one. To tell
         # that lossless reformat from a cut, the same input runs through the
         # ungrouped compressor: if it comes back unchanged, nothing was cut.
@@ -177,6 +181,10 @@ class SearchCompressor:
         bias: float = 1.0,
     ) -> SearchCompressionResult:
         rust_result = self._rust.compress(content, context, bias)
+        # Rust sizes the line of omitted files in bytes, so for multi-byte text
+        # it can cost more tokens than the cut saves. The cut matters more.
+        if rust_result.compressed != content and not saves_tokens(content, rust_result.compressed):
+            rust_result = self._rust_unnamed.compress(content, context, bias)
         cache_key: str | None = rust_result.cache_key
         # Mirror the original Python: persist to the production CCR
         # store. The Rust crate already wrote to its in-memory test

@@ -214,6 +214,9 @@ pub struct SearchCompressorConfig {
     /// Default `false` (classic `file:line:content`) for parity; the
     /// proxy enables it in token mode.
     pub group_by_file: bool,
+    /// Name the files no row of which was kept in one line after the rows.
+    /// A caller whose token count rejects the output can retry without it.
+    pub name_omitted_files: bool,
 }
 
 impl Default for SearchCompressorConfig {
@@ -230,6 +233,7 @@ impl Default for SearchCompressorConfig {
             min_matches_for_ccr: 10,
             min_compression_ratio_for_ccr: 0.8,
             group_by_file: false,
+            name_omitted_files: true,
         }
     }
 }
@@ -418,7 +422,11 @@ impl SearchCompressor {
             .saturating_sub(compressed.len() + marker.len());
         // A quarter of the saving stays a saving: callers return the whole
         // input when the result is not smaller.
-        let budget = (saved / 4 * 3).min(OMITTED_FILES_LINE_MAX_BYTES);
+        let budget = if self.config.name_omitted_files {
+            (saved / 4 * 3).min(OMITTED_FILES_LINE_MAX_BYTES)
+        } else {
+            0
+        };
         if let Some(line) = omitted_files_line(&selected, &scored, &stats.oversized_by_file, budget)
         {
             if !compressed.is_empty() {
@@ -1991,6 +1999,13 @@ logs/2026-05-04/app.log:7:ERROR bang";
                 "group_by_file={group_by_file}"
             );
         }
+
+        let cfg = SearchCompressorConfig {
+            name_omitted_files: false,
+            ..SearchCompressorConfig::default()
+        };
+        let (r, _) = SearchCompressor::new(cfg).compress(&content, "", 1.0);
+        assert!(!r.compressed.contains("other files"), "{}", r.compressed);
     }
 
     #[test]
