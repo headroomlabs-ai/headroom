@@ -815,6 +815,10 @@ class LocalBackend:
             limit=limit,
         )
 
+    async def list_memories(self, *, user_id: str, limit: int = 10) -> list[Memory]:
+        """Browse recent memories for the proxy without embedding an empty query."""
+        return await self.get_user_memories(user_id=user_id, limit=limit)
+
     async def get_session_memories(
         self,
         user_id: str,
