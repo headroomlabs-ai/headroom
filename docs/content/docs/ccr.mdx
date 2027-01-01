@@ -142,7 +142,8 @@ The default endpoint mode stays marker-free.
 Set `HEADROOM_CCR_RETRIEVAL=auto` to use files only where they are needed: a
 Responses request that offers the model no retrieval tool. Codex is one, because it
 runs MCP tools inside its own `exec` tool. Every other request keeps the
-`headroom_retrieve` tool. Without `auto`, Headroom sends such a request unshortened.
+`headroom_retrieve` tool. A request whose tools cannot
+open a local file gets the full output. Without `auto`, every such request does.
 
 ### Docker and gateways
 

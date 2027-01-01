@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from headroom.ccr.tool_calls import client_retrieval_tool_name, extract_tool_name
@@ -44,9 +44,29 @@ def retrieval_tool_offered(tools: Any, tool_choice: Any = None) -> bool:
     return client_retrieval_tool_name([{"name": name} for name in names]) is not None
 
 
-def any_tool_allowed(tool_choice: Any) -> bool:
-    """Whether ``tool_choice`` leaves every declared tool callable, a file reader among them."""
-    return _allowed_tool_names(tool_choice) is None
+# Tools that can open a file on the user's machine: shells and file readers.
+_FILE_TOOLS = frozenset(
+    {
+        *("bash", "shell", "local_shell", "run_shell_command", "execute_command", "exec"),
+        *("exec_command", "shell_command", "terminal", "run_command", "run_terminal_command"),
+        *("read", "read_file", "view"),
+    }
+)
+
+
+def file_tool_offered(tools: list[Any], tool_choice: Any = None, used: Iterable[str] = ()) -> bool:
+    """Whether the model may call a tool that opens a local file.
+
+    ``used`` names tools called earlier on the same connection: a continuation leaves
+    out the tools it declared before.
+    """
+    allowed = _allowed_tool_names(tool_choice)
+    # OpenAI's hosted shell is named by its type alone, and runs on another machine.
+    local = [t for t in tools if not (isinstance(t, dict) and t.get("type") == "shell")]
+    return any(
+        name.lower() in _FILE_TOOLS and (allowed is None or name in allowed)
+        for name in (*_tool_names(local), *used)
+    )
 
 
 def _allowed_tool_names(tool_choice: Any) -> set[str] | None:

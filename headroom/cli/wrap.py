@@ -10906,7 +10906,8 @@ def opencode(
 
         # OPENCODE_CONFIG_CONTENT already points this launch at the temporary
         # port. Leave the persistent provider pointing at the shared proxy.
-        if actual_port == port or not file_retrieval_requested():
+        session_proxy = file_retrieval_requested() or file_fallback_requested()
+        if actual_port == port or not session_proxy:
             inject_opencode_provider_config(
                 actual_port, extra_models, keep_user_entries=bool(openai_api_url)
             )

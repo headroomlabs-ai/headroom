@@ -29,7 +29,7 @@ def _payload(tools: list[dict]) -> dict:
     }
 
 
-def _run_executor(payload: dict, files: FileRetrieval | None = None) -> tuple:
+def _run_executor(payload: dict, files: FileRetrieval | None = None, **kwargs) -> tuple:
     """Run the Responses compression entry point with a compressor that cuts the log."""
     handler = object.__new__(OpenAIHandlerMixin)
     handler.file_fallback = files
@@ -49,7 +49,7 @@ def _run_executor(payload: dict, files: FileRetrieval | None = None) -> tuple:
     handler._compress_openai_responses_payload = fake_compress
     return asyncio.run(
         handler._compress_openai_responses_payload_in_executor(
-            payload, model="gpt-test", request_id="req-1"
+            payload, model="gpt-test", request_id="req-1", **kwargs
         )
     )
 
@@ -89,8 +89,11 @@ def test_responses_cut_names_a_file_when_no_retrieval_tool_is_offered(tmp_path):
         {"tool_choice": "none"},
         {"tool_choice": {"type": "function", "name": "submit_report"}},
         {"tools": []},
+        {"tools": [{"type": "function", "name": "submit_report"}], "tool_choice": "auto"},
+        {"tools": [{"type": "shell", "environment": {"type": "container_auto"}}]},
+        {"tools": [], "previous_response_id": "resp_1"},
     ],
-    ids=["no tools allowed", "another tool forced", "no tools"],
+    ids=["none allowed", "another forced", "none", "no reader", "hosted shell", "unknown"],
 )
 def test_responses_cut_is_restored_when_the_model_cannot_open_a_file(tmp_path, turn):
     payload = {**_payload([{"type": "custom", "name": "exec"}]), **turn}
@@ -105,7 +108,9 @@ def test_responses_cut_is_restored_when_the_model_cannot_open_a_file(tmp_path, t
 def test_a_continuation_that_leaves_out_its_tools_still_names_a_file(tmp_path):
     payload = {**_payload([]), "previous_response_id": "resp_1"}
 
-    body, *_rest = _run_executor(payload, FileRetrieval(tmp_path, tmp_path))
+    body, *_rest = _run_executor(
+        payload, FileRetrieval(tmp_path, tmp_path), tool_names_by_call_id={"c1": "exec"}
+    )
 
     assert "Read full output: " in body["input"][2]["output"]
 
