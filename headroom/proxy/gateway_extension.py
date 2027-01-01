@@ -231,6 +231,9 @@ class GatewayTurn:
             ccr_hashes=ccr_hashes,
             responses_shape=self.responses_shape,
         )
+        from headroom.ccr.context_mode import note_markers
+
+        note_markers(ccr_hashes)
         transforms = list(transforms_applied or ()) + list(result.transforms)
         # Gateway fields are built BEFORE the outcome: output shaping runs on
         # the provider body and its (arm, stratum) label must be on the

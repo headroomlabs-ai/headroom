@@ -209,6 +209,31 @@ test with the built image. It uses a private bind mount with networking disabled
 HEADROOM_TEST_CCR_IMAGE=headroom-ccr-test uv run pytest -q tests/test_ccr_files.py -k proxy_process
 ```
 
+## Context mode (opt-in): keep nothing for retrieval
+
+Clients resend the whole conversation on every turn, so the original behind a
+marker is usually already in the request. With
+`HEADROOM_CCR_RETRIEVAL=context` the proxy answers `headroom_retrieve` from
+that request and writes no retrieval entry to memory, disk or Redis.
+
+```bash
+HEADROOM_CCR_RETRIEVAL=context headroom proxy
+```
+
+- An output is shortened only when the request itself can give the original back, byte for byte.
+- A Headroom marker whose original is no longer in the request (the client compacted or cleared it) is replaced by `[full output no longer available; rerun the tool if needed]`. A bare hex ID is left alone.
+- Requests that rely on server-side history (`previous_response_id`) are not shortened.
+- `HEADROOM_CCR_COPY=late` also keeps a copy in memory of an original that is about to be lost: the model wrote its ID, or the client will not resend it. Capped by `HEADROOM_CCR_COPY_MAX_BYTES` (256 MB) and `HEADROOM_CCR_COPY_TTL_SECONDS` (1800). Never written to disk, and off under `HEADROOM_STATE=none`.
+- Only proxied HTTP requests are shortened this way. WebSocket traffic, and the SDK or MCP server used without the proxy, forward originals.
+- `/v1/compress` calls are not shortened this way, except a gateway turn in `ccr` mode, which holds the request until the response is reported (or the pending turn expires).
+- `HEADROOM_CCR_BACKEND` and `HEADROOM_COMPRESS_SESSION_STORE` win: with either set, context mode stays off.
+
+Limits:
+
+- Once a client compacts, an output that cannot be reproduced by running the tool again is gone, as it is without Headroom. A compaction summary is written from the shortened text unless the model retrieved first.
+- Do not also register the Headroom MCP server (`headroom wrap --no-mcp`): its `headroom_retrieve` reads the store, which context mode leaves empty.
+- The compression result cache still holds compressed output on disk; set `HEADROOM_COMPRESSION_CACHE_DISK=0` to keep it in memory.
+
 ## Get back only the matching lines (opt-in)
 
 With `HEADROOM_CCR_SLICE=1`, `headroom_retrieve` takes optional arguments. A
