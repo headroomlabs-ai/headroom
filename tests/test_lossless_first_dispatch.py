@@ -13,6 +13,7 @@ from headroom.transforms.content_router import (
     CompressionStrategy,
     ContentRouter,
     ContentRouterConfig,
+    _estimate_tokens,
 )
 from headroom.transforms.lossless_compaction import search_unheading
 from headroom.transforms.lossless_provider import (
@@ -23,19 +24,15 @@ from headroom.transforms.lossless_provider import (
 
 
 def _grep_block() -> str:
-    # Long, repeated path prefixes → search_heading collapses to --heading form.
+    # Long, repeated path prefixes on short rows → search_heading collapses to
+    # --heading form at well under half the size (a fold that ships on its own).
     # Word count stays flat/rises while bytes drop a lot (heading adds path words).
     paths = [
         "src/services/wallet/overdraft/automated_overdraft_initiation.py",
         "src/services/wallet/overdraft/capacity_limits.py",
     ]
     return (
-        "\n".join(
-            f"{p}:{ln}:    result = compute_overdraft_capacity(business_id, amount)"
-            for p in paths
-            for ln in range(1, 40)
-        )
-        + "\n"
+        "\n".join(f"{p}:{ln}:    result = compute(x)" for p in paths for ln in range(1, 40)) + "\n"
     )
 
 
@@ -101,6 +98,26 @@ def test_flag_off_still_keeps_lossless_floor_for_foldable():
     assert was is True
     assert tr == ["router:tool_result:lossless_search"]
     assert search_unheading(out) == block
+
+
+def test_flag_off_weak_fold_competes_with_the_lossy_compressor():
+    # Long rows under long paths: the heading fold saves under half, so it
+    # competes with the lossy compressor (run on the unfolded text) and the
+    # smaller result wins, as in the Rust live zone. Here SearchCompressor's
+    # sample, CCR-backed, beats the fold.
+    paths = [
+        "src/services/wallet/overdraft/automated_overdraft_initiation.py",
+        "src/services/wallet/overdraft/capacity_limits.py",
+    ]
+    row = "    result = compute_overdraft_capacity(business_id, amount)"
+    block = "\n".join(f"{p}:{ln}:{row}" for p in paths for ln in range(1, 40)) + "\n"
+    router = ContentRouter(ContentRouterConfig(lossless=False))
+    fold, label = router._lossless_first(block, CompressionStrategy.SEARCH)
+    assert label is not None and len(fold) > 0.5 * len(block)
+    out, was, tr = _compress(block, lossless=False)
+    assert was is True
+    assert tr == ["router:tool_result:search"]
+    assert _estimate_tokens(out) < _estimate_tokens(fold)
 
 
 def test_has_lossless_fold_admits_small_block_below_size_floor():
@@ -399,3 +416,22 @@ def test_provider_is_called_once_per_block_not_twice():
         assert len(calls) == 1
     finally:
         set_lossless_provider(None)
+
+
+def test_flag_off_weak_fold_of_rows_with_clocks_ships_the_fold():
+    # The same rows with a clock in each: a lossy compressor would drop
+    # records, so the search fold ships however weak it is (#5041). The test
+    # above is the same block without clocks, where the lossy result wins.
+    paths = [
+        "src/services/wallet/overdraft/automated_overdraft_initiation.py",
+        "src/services/wallet/overdraft/capacity_limits.py",
+    ]
+    row = "    at 14:10:10 result = compute_overdraft_capacity(business_id, amount)"
+    block = "\n".join(f"{p}:{ln}:{row}" for p in paths for ln in range(1, 40)) + "\n"
+    router = ContentRouter(ContentRouterConfig(lossless=False))
+    fold, label = router._lossless_first(block, CompressionStrategy.SEARCH)
+    assert label == "lossless_search" and len(fold) > 0.5 * len(block)
+    out, was, tr = _compress(block, lossless=False)
+    assert was is True
+    assert tr == ["router:tool_result:lossless_search"]
+    assert search_unheading(out, clocks=True) == block

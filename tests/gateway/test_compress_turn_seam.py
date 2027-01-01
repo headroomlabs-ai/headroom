@@ -51,6 +51,7 @@ class EchoTurn:
         self.model_name = model_name
         tags["echo_prepared"] = True
 
+    # The original contract, no ``sent``: third-party turns written to it keep working.
     def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         self.transform_calls += 1
         return messages  # pure

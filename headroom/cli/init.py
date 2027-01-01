@@ -8,10 +8,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
@@ -20,6 +22,7 @@ from urllib.parse import urlsplit
 
 from headroom import fsutil
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 
 try:
     import tomllib
@@ -78,12 +81,15 @@ from headroom.providers.claude.runtime import (
 )
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
+    remove_marked_block,
     root_assignment_lines,
     split_toml_lines,
+    top_level_lines,
 )
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
     build_codex_auth_config,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom
@@ -228,10 +234,139 @@ def _json_file(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+_UNSET = object()
+_SCOPE_PROJECT_ROOT: ContextVar[Any] = ContextVar("init_scope_project_root", default=_UNSET)
+
+
+@contextmanager
+def _project_scope(root: Path | None) -> Iterator[None]:
+    """Bind the explicit project root (or None for user scope) for init writes."""
+    token = _SCOPE_PROJECT_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _SCOPE_PROJECT_ROOT.reset(token)
+
+
+def _is_known_global_config(path: Path) -> bool:
+    target = Path(os.path.abspath(path))
+    candidates = (
+        claude_settings_path(),
+        codex_config_path(),
+        codex_hooks_path(),
+        _copilot_config_path(),
+    )
+    return any(target == Path(os.path.abspath(candidate)) for candidate in candidates)
+
+
+def _check_project_write(path: Path, *, project_root: Any = _UNSET) -> Path | None:
+    """Refuse a symlinked project-scope target before reading or writing it.
+
+    Callers that know the scope pass ``project_root=Path.cwd()`` for local
+    scope or ``project_root=None`` for user scope (so global config dirs under
+    ``CLAUDE_CONFIG_DIR``/``CODEX_HOME`` keep dotfile symlinks). Direct helper
+    calls without an explicit scope fall back to cwd containment, then to the
+    nearest existing ancestor unless the path is a known user-global config.
+    """
+    if project_root is _UNSET:
+        project_root = _SCOPE_PROJECT_ROOT.get()
+    if project_root is _UNSET:
+        root = fsutil.project_root_for(path)
+        if (
+            root is None
+            and not fsutil.is_home_path(Path.cwd())
+            and not _is_known_global_config(path)
+        ):
+            candidate = fsutil.nearest_existing_dir(path.parent)
+            root = None if fsutil.is_home_path(candidate) else candidate
+    else:
+        root = project_root  # type: ignore[assignment]
+        if root is not None and fsutil.is_home_path(root):
+            root = None
+    if root is not None:
+        fsutil.check_write_path(path, root=root)
+    return root
+
+
+def _write_text(path: Path, content: str, *, project_root: Any = _UNSET) -> None:
+    """Write *path*, refusing symlinks and confining project-scope targets."""
+    root = _check_project_write(path, project_root=project_root)
+    if root is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fsutil.write_text(path, content)
+    else:
+        fsutil.makedirs_confined(path.parent, root=root)
+        fsutil.write_text(path, content, follow_symlinks=False, root=root)
+
+
+def _write_json(path: Path, payload: dict[str, Any], *, project_root: Any = _UNSET) -> None:
     logger.debug("write json: %s (keys=%s)", path, sorted(payload.keys()))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
+    _write_text(path, json.dumps(payload, indent=2) + "\n", project_root=project_root)
+
+
+_CLAUDE_INIT_STATE_FILENAME = ".headroom_init_state.json"
+
+
+def _claude_init_state_path(settings_path: Path) -> Path:
+    return settings_path.parent / _CLAUDE_INIT_STATE_FILENAME
+
+
+def _claude_init_symlinked_path(settings_path: Path) -> Path | None:
+    """The first of the paths init writes for *settings_path* that is a symlink, if any."""
+    for candidate in (settings_path.parent, settings_path, _claude_init_state_path(settings_path)):
+        try:
+            if stat.S_ISLNK(os.lstat(candidate).st_mode):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _claude_init_state_is_safe(settings_path: Path) -> bool:
+    return _claude_init_symlinked_path(settings_path) is None
+
+
+def _read_claude_init_owned_env(settings_path: Path) -> dict[str, str]:
+    """Env keys local init inserted into *settings_path*, with the values it wrote."""
+    if not _claude_init_state_is_safe(settings_path):
+        return {}
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not stat.S_ISREG(os.lstat(state_path).st_mode):
+            return {}
+        payload = json.loads(fsutil.read_text(state_path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    owned = payload.get("owned_env")
+    if not isinstance(owned, dict):
+        return {}
+    return {
+        key: value
+        for key, value in owned.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _write_claude_init_owned_env(
+    settings_path: Path, owned: dict[str, str], *, project_root: Any = _UNSET
+) -> None:
+    if not _claude_init_state_is_safe(settings_path):
+        return
+    state_path = _claude_init_state_path(settings_path)
+    try:
+        if not owned:
+            state_path.unlink(missing_ok=True)
+            return
+        _write_text(
+            state_path,
+            json.dumps({"version": 1, "owned_env": owned}, indent=2) + "\n",
+            project_root=project_root,
+        )
+    except OSError:
+        # Best effort: without the record, unwrap preserves an existing pref.
+        logger.debug("could not record Claude init env ownership at %s", state_path)
 
 
 def _claude_proxy_url(port: int) -> str:
@@ -386,6 +521,7 @@ def _ensure_claude_hooks(
     *,
     routing: bool = True,
     owned_base_url: str | None = None,
+    project_root: Any = _UNSET,
 ) -> str | None:
     """Write Headroom's Claude Code hooks, and its provider routing unless ``routing`` is off.
 
@@ -398,8 +534,10 @@ def _ensure_claude_hooks(
     logger.debug(
         "ensure claude hooks: %s (profile=%s, port=%s, routing=%s)", path, profile, port, routing
     )
+    _check_project_write(path, project_root=project_root)
     payload = _json_file(path)
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
+    owned_env = _read_claude_init_owned_env(path)
     if routing:
         env_map["ANTHROPIC_BASE_URL"] = _claude_proxy_url(port)
         # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
@@ -412,9 +550,14 @@ def _ensure_claude_hooks(
             if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
             else TOOL_SEARCH_DEFAULT
         )
-        env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
+        if TOOL_SEARCH_ENV not in env_map:
+            env_map[TOOL_SEARCH_ENV] = tool_search_default
+            owned_env[TOOL_SEARCH_ENV] = tool_search_default
     elif owned_base_url and env_map.get("ANTHROPIC_BASE_URL") == owned_base_url:
         del env_map["ANTHROPIC_BASE_URL"]
+    if env_map.get(TOOL_SEARCH_ENV) != owned_env.get(TOOL_SEARCH_ENV):
+        # The user replaced or removed the value init inserted: theirs now.
+        owned_env.pop(TOOL_SEARCH_ENV, None)
     if env_map or "env" in payload:
         payload["env"] = env_map
     retained_base_url = None if routing else env_map.get("ANTHROPIC_BASE_URL")
@@ -457,11 +600,12 @@ def _ensure_claude_hooks(
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
+    _write_claude_init_owned_env(path, owned_env, project_root=project_root)
     return retained_base_url
 
 
-def _ensure_copilot_hooks(path: Path, profile: str) -> None:
+def _ensure_copilot_hooks(path: Path, profile: str, *, project_root: Any = _UNSET) -> None:
     logger.debug("ensure copilot hooks: %s (profile=%s)", path, profile)
     payload = _json_file(path)
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
@@ -485,7 +629,7 @@ def _ensure_copilot_hooks(path: Path, profile: str) -> None:
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
 
 
 def _replace_marker_block(
@@ -498,7 +642,7 @@ def _replace_marker_block(
         # header; appended after a table (e.g. [features]) TOML scopes those keys
         # into that table and Codex rejects the config (#260).
         lines = split_toml_lines(content)
-        for index, line in enumerate(lines):
+        for index, line in top_level_lines(content):
             if _TOML_TABLE_HEADER_RE.search(line):
                 head = "\n".join(lines[:index]).rstrip()
                 tail = "\n".join(lines[index:]).lstrip("\n")
@@ -515,6 +659,12 @@ def _remove_marker_block(content: str, marker_start: str, marker_end: str) -> st
     return content[:start].rstrip() + "\n\n" + content[end:].lstrip()
 
 
+_CODEX_ROOT_ROUTING_ORPHAN_RE = re.compile(
+    r'[ \t]*(?:model_provider[ \t]*=[ \t]*"headroom"'
+    r'|openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1")[ \t]*\r?\n?$'
+)
+
+
 def _strip_codex_root_routing_orphans(content: str) -> str:
     """Drop Headroom loopback routing keys left at the document root.
 
@@ -522,18 +672,12 @@ def _strip_codex_root_routing_orphans(content: str) -> str:
     clean: the same keys inside ``[profiles.*]`` tables are user-owned
     per-profile overrides, even when they point at Headroom.
     """
-    import re
-
-    first_table = re.search(r"(?m)^[ \t]*\[", content)
-    split = first_table.start() if first_table else len(content)
-    root, rest = content[:split], content[split:]
-    root = re.sub(r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"[ \t]*\r?\n', "", root)
-    root = re.sub(
-        r'(?m)^[ \t]*openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[ \t]*\r?\n',
-        "",
-        root,
+    roots = root_assignment_lines(content)
+    return "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in roots or not _CODEX_ROOT_ROUTING_ORPHAN_RE.match(line)
     )
-    return root + rest
 
 
 _CODEX_PROVIDER_SNAPSHOT_PREFIX = "# Headroom init previous provider: "
@@ -550,46 +694,136 @@ def _codex_init_provider_snapshot(content: str) -> str | None:
     return snapshot
 
 
-def _strip_codex_init_block(content: str, *, restore_provider: bool = True) -> str:
-    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string."""
-    import re
+def _drop_empty_codex_features_table(content: str) -> str:
+    """Drop a ``[features]`` header with nothing under it.
 
+    init adds a bare header when the user had none, so it must go once init's
+    block was its only content. A header followed by comments is kept, and so is
+    the same text inside a multi-line string.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = [(index, line) for index, line in top_level_lines(content) if line.strip()]
+    # Only blank lines can sit between a header and the next top-level line.
+    following = [*top_level[1:], (len(lines), "[")]
+    for (start, line), (end, next_line) in reversed(list(zip(top_level, following))):
+        if line.rstrip() == "[features]" and next_line.startswith("["):
+            del lines[start:end]
+    return "".join(lines)
+
+
+_CODEX_INIT_FEATURE_FLAG_RE = re.compile(
+    r"^[ \t]*(?:features\.)?(?:codex_)?hooks[ \t]*=[ \t]*true[ \t]*(?:#.*)?$"
+)
+
+
+def _strip_codex_init_feature_block(content: str) -> str:
+    """Remove init's ``[features].hooks`` block, and the header if it was all init added.
+
+    Touches nothing else, so a config that only carries this block keeps the
+    user's own routing keys. Codex's TOML writer keeps a trailing comment at the
+    end of the file, so settings it adds later can sit between the markers: only
+    the marker lines and init's own flag are removed.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = dict(top_level_lines(content))
+    start = next(
+        (i for i, line in top_level.items() if line.strip() == _CODEX_FEATURE_MARKER_START), None
+    )
+    if start is None:
+        return content
+    end = next(
+        (
+            i
+            for i, line in top_level.items()
+            if i > start and line.strip() == _CODEX_FEATURE_MARKER_END
+        ),
+        None,
+    )
+    if end is None:
+        # Removing the table after the block takes the end marker, its leading
+        # comment, along. Only the flag right after our marker is init's then.
+        end = start
+        if start + 1 < len(lines) and _CODEX_INIT_FEATURE_FLAG_RE.match(lines[start + 1].rstrip()):
+            end = start + 1
+    kept: list[str] = []
+    in_later_table = False
+    for index in range(start + 1, end):
+        line = lines[index]
+        if index in top_level and not in_later_table:
+            in_later_table = line.lstrip(" \t").startswith("[")
+            if _CODEX_INIT_FEATURE_FLAG_RE.match(line.rstrip()):
+                continue
+        kept.append(line)
+    parts = (
+        "".join(lines[:start]).rstrip(),
+        "".join(kept).strip(),
+        "".join(lines[end + 1 :]).strip(),
+    )
+    return _drop_empty_codex_features_table("\n\n".join(part for part in parts if part) + "\n")
+
+
+_CODEX_ORPHAN_PROVIDER_TABLE_RE = re.compile(
+    r"\[model_providers\.headroom\][^\[]*?"
+    r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*'
+)
+
+
+def _strip_codex_init_block(
+    content: str, *, restore_provider: bool = True, keep_feature_flag: bool = False
+) -> str:
+    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string.
+
+    ``keep_feature_flag`` leaves init's ``[features].hooks`` block in place, for
+    when hooks other than Headroom's still rely on it.
+    """
     provider_snapshot = _codex_init_provider_snapshot(content)
 
-    # Remove any provider marker → end marker span, possibly repeated.
-    while _CODEX_PROVIDER_MARKER_START in content and _CODEX_PROVIDER_MARKER_END in content:
-        start = content.index(_CODEX_PROVIDER_MARKER_START)
-        end_idx = content.index(_CODEX_PROVIDER_MARKER_END, start)
-        if end_idx < start:
-            break
-        end = end_idx + len(_CODEX_PROVIDER_MARKER_END)
-        content = content[:start].rstrip("\n") + "\n" + content[end:].lstrip("\n")
+    if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
+        content = _strip_codex_init_feature_block(content)
 
-    # Remove stale unpaired markers.
-    content = content.replace(_CODEX_PROVIDER_MARKER_START + "\n", "")
-    content = content.replace(_CODEX_PROVIDER_MARKER_END + "\n", "")
+    # init's note about the previous provider goes even when a table Codex added
+    # in front of it stays, or a later unwrap would restore an outdated provider.
+    notes = {
+        index
+        for index, line in top_level_lines(content)
+        if line.startswith(_CODEX_PROVIDER_SNAPSHOT_PREFIX)
+    }
+    content = "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in notes
+    )
+    # Settings Codex added inside the block after init are the user's and stay.
+    content = remove_marked_block(
+        content,
+        _CODEX_PROVIDER_MARKER_START,
+        _CODEX_PROVIDER_MARKER_END,
+        table=("model_providers", "headroom"),
+        root_keys=("model_provider", "openai_base_url"),
+    )
 
     # Strip any orphan top-level keys that a crashed or partial write may have
     # left outside the marker block.
     content = _strip_codex_root_routing_orphans(content)
 
     # Strip any orphaned [model_providers.headroom] table that is recognisably ours.
-    orphan_headroom_table = re.compile(
-        r"(?ms)^\[model_providers\.headroom\][^\[]*?"
-        r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*?'
-        r"(?=^\[|\Z)"
-    )
-    content = orphan_headroom_table.sub("", content)
+    lines = split_toml_lines(content, keepends=True)
+    headers = [index for index, line in top_level_lines(content) if line.startswith("[")]
+    for start, end in reversed(list(zip(headers, [*headers[1:], len(lines)]))):
+        if _CODEX_ORPHAN_PROVIDER_TABLE_RE.fullmatch("".join(lines[start:end])):
+            del lines[start:end]
+    content = "".join(lines)
     if restore_provider and provider_snapshot is not None:
         content = content.rstrip() + "\n\n" + provider_snapshot
 
     return content.lstrip("\n").rstrip() + "\n" if content.strip() else ""
 
 
-def _ensure_codex_provider(path: Path, port: int) -> None:
+def _ensure_codex_provider(path: Path, port: int, *, project_root: Any = _UNSET) -> None:
     import re
 
     logger.debug("ensure codex provider block: %s (port=%s)", path, port)
+    _check_project_write(path, project_root=project_root)
     warn_codex_provider_port_change(path, port)
     auth_path = codex_home_dir() / "auth.json"
     # Emit requires_openai_auth only for ChatGPT-OAuth users (restores the
@@ -612,7 +846,7 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
         # use the built-in OpenAI name so the capability is preserved.
         'name = "OpenAI"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        "supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         f"{_CODEX_PROVIDER_MARKER_END}"
@@ -682,9 +916,8 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
     content = _replace_marker_block(
         content, _CODEX_PROVIDER_MARKER_START, _CODEX_PROVIDER_MARKER_END, block, at_root=True
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
     loads_codex_config(content)
-    fsutil.write_text(path, content)
+    _write_text(path, content, project_root=project_root)
     # Codex filters its history menu by the active model_provider, so existing
     # native threads vanish once we switch to "headroom". Retag them to match the
     # active provider so the history stays whole (#961), mirroring the install
@@ -703,7 +936,11 @@ def _codex_dotted_feature_block() -> str:
 
 def _codex_features_table_index(lines: list[str]) -> int | None:
     return next(
-        (index for index, line in enumerate(lines) if _CODEX_FEATURES_TABLE_RE.search(line)),
+        (
+            index
+            for index, line in top_level_lines("\n".join(lines))
+            if _CODEX_FEATURES_TABLE_RE.search(line)
+        ),
         None,
     )
 
@@ -759,7 +996,7 @@ def _strip_codex_legacy_feature_flag(content: str) -> str:
     return "".join(retained)
 
 
-def _ensure_codex_feature_flag(path: Path) -> None:
+def _ensure_codex_feature_flag(path: Path, *, project_root: Any = _UNSET) -> None:
     """Ensure Codex's ``[features].hooks`` flag is enabled in config.toml.
 
     ``hooks`` is the canonical key. ``codex_hooks`` was the original key name and
@@ -770,6 +1007,7 @@ def _ensure_codex_feature_flag(path: Path) -> None:
     collides with a duplicate ``hooks`` key. A user-managed ``hooks`` value
     outside our marker block is left untouched.
     """
+    _check_project_write(path, project_root=project_root)
     content = path.read_text(encoding="utf-8") if path.exists() else ""
     # Drop the deprecated alias key from [features]. Mirrors the top-level key
     # cleanup in _ensure_codex_provider (#260) so re-running init migrates a
@@ -813,12 +1051,12 @@ def _ensure_codex_feature_flag(path: Path) -> None:
             content = (
                 content.rstrip() + "\n\n[features]\n\n" + _codex_feature_block() + "\n"
             ).lstrip()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fsutil.write_text(path, content)
+    _write_text(path, content, project_root=project_root)
 
 
-def _ensure_codex_hooks(path: Path, profile: str) -> None:
+def _ensure_codex_hooks(path: Path, profile: str, *, project_root: Any = _UNSET) -> None:
     logger.debug("ensure codex hooks: %s (profile=%s)", path, profile)
+    _check_project_write(path, project_root=project_root)
     command = f"{_hook_command('--profile', profile)} --marker {_CODEX_HOOK_MARKER}"
     # Read-merge-write rather than overwrite: the previous version wrote a fresh
     # payload wholesale, destroying any user-managed hooks (and other top-level
@@ -862,7 +1100,7 @@ def _ensure_codex_hooks(path: Path, profile: str) -> None:
         )
         hooks[event] = retained
     payload["hooks"] = hooks
-    _write_json(path, payload)
+    _write_json(path, payload, project_root=project_root)
 
 
 def _manifest_changed(
@@ -1018,9 +1256,10 @@ def _run_checked(command: list[str], *, action: str) -> None:
 
 
 def _install_claude_marketplace(scope: str) -> None:
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
+    found = which_outside_cwd("claude")
+    if not found:
         raise click.ClickException("'claude' not found in PATH. Install Claude Code first.")
+    claude_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [claude_bin, "plugin", "marketplace", "add", source], action="claude marketplace add"
@@ -1032,9 +1271,10 @@ def _install_claude_marketplace(scope: str) -> None:
 
 
 def _install_copilot_marketplace() -> None:
-    copilot_bin = shutil.which("copilot")
-    if not copilot_bin:
+    found = which_outside_cwd("copilot")
+    if not found:
         raise click.ClickException("'copilot' not found in PATH. Install GitHub Copilot CLI first.")
+    copilot_bin = str(found)
     source = _marketplace_source()
     _run_checked(
         [copilot_bin, "plugin", "marketplace", "add", source],
@@ -1226,9 +1466,10 @@ def _init_claude(
     """Configure Claude Code; ``ownership`` is resolved before the manifest changes."""
     settings_path = _claude_scope_path(global_scope)
     scope = "user" if global_scope else "local"
+    project_root = None if global_scope else Path.cwd()
     if routing:
         base_url = _claude_proxy_url(port)
-        _ensure_claude_hooks(settings_path, profile, port)
+        _ensure_claude_hooks(settings_path, profile, port, project_root=project_root)
         _record_claude_routing(profile, settings_path, base_url)
     else:
         retained = _ensure_claude_hooks(
@@ -1237,6 +1478,7 @@ def _init_claude(
             port,
             routing=False,
             owned_base_url=(ownership or _ClaudeRoutingOwnership()).base_url,
+            project_root=project_root,
         )
         pending_url = ownership.pending_url if ownership else None
         _record_claude_routing(
@@ -1304,7 +1546,8 @@ def _init_copilot(*, global_scope: bool, profile: str, port: int, backend: str) 
         raise click.ClickException(
             "Copilot durable init currently requires -g (current-user scope)."
         )
-    _ensure_copilot_hooks(_copilot_config_path(), profile)
+    with _project_scope(None):
+        _ensure_copilot_hooks(_copilot_config_path(), profile)
     _apply_user_env(_resolve_copilot_env(port, backend))
     _install_copilot_marketplace()
     click.echo("Configured GitHub Copilot CLI (user scope).")
@@ -1313,9 +1556,15 @@ def _init_copilot(*, global_scope: bool, profile: str, port: int, backend: str) 
 
 def _init_codex(*, global_scope: bool, profile: str, port: int) -> None:
     config_path = _codex_scope_path(global_scope)
-    _ensure_codex_provider(config_path, port)
-    _ensure_codex_feature_flag(config_path)
-    _ensure_codex_hooks(_codex_hooks_path(global_scope), profile)
+    hooks_path = _codex_hooks_path(global_scope)
+    with _project_scope(None if global_scope else Path.cwd()):
+        # Preflight both local Codex paths before rewriting provider config so a
+        # refused hooks file cannot leave the provider rerouted without hooks.
+        _check_project_write(config_path)
+        _check_project_write(hooks_path)
+        _ensure_codex_provider(config_path, port)
+        _ensure_codex_feature_flag(config_path)
+        _ensure_codex_hooks(hooks_path, profile)
     click.echo(f"Configured Codex ({'user' if global_scope else 'local'} scope).")
     if os.name == "nt":
         click.echo(
@@ -1341,6 +1590,31 @@ def _init_openclaw(*, global_scope: bool, port: int) -> None:
         raise SystemExit(result.returncode)
 
 
+def _refuse_symlinked_claude_project_state(settings_path: Path) -> None:
+    """Stop before writing through a symlink that a checkout can point anywhere."""
+    unsafe = _claude_init_symlinked_path(settings_path)
+    if unsafe is not None:
+        raise click.ClickException(
+            f"{unsafe} is a symlink; refusing to write project Claude settings through it. "
+            "Replace it with a regular file or directory, or run `headroom init -g claude` "
+            "to configure your user settings instead."
+        )
+
+
+def _preflight_project_configs(targets: list[str]) -> None:
+    """Stop with a clear error when a local config path is a symlink or is blocked by a file."""
+    paths = {
+        "claude": [_claude_scope_path(False)],
+        "codex": [_codex_scope_path(False), _codex_hooks_path(False)],
+    }
+    for target in targets:
+        for path in paths.get(target, []):
+            try:
+                _check_project_write(path, project_root=Path.cwd())
+            except OSError as exc:
+                raise click.ClickException(f"cannot write {path}: {exc}") from exc
+
+
 def _run_init_targets(
     *,
     targets: list[str],
@@ -1360,6 +1634,11 @@ def _run_init_targets(
         backend,
         memory,
     )
+    if "claude" in targets and not global_scope:
+        # Before the manifest changes, so a refusal leaves nothing half set up.
+        _refuse_symlinked_claude_project_state(_claude_scope_path(global_scope))
+    if not global_scope:
+        _preflight_project_configs(targets)
     runtime_targets = [target for target in targets if target != "openclaw"]
     previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
     # Resolve what hook-only Claude init may remove before anything changes:

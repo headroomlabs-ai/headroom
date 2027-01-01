@@ -896,6 +896,31 @@ def test_response_runner_drives_ccr_then_hooks_through_one_suspension() -> None:
     asyncio.run(scenario())
 
 
+def test_response_runner_drops_thinking_from_a_round_the_client_never_saw() -> None:
+    """Its signature covers the hidden fetch, so the next request would be a 400."""
+
+    class _Proxy:
+        ccr_response_handler = _FakeCCRHandler()
+
+    def thinking(signature: str) -> dict[str, Any]:
+        return {"type": "thinking", "thinking": "", "signature": signature}
+
+    async def scenario() -> None:
+        turn = _turn("t", 0.0, 10)
+        turn.ctx = _ctx()
+        turn.ccr_armed = True
+        runner = SuspendedHookRunner(turn.ctx, run=gt.make_response_runner(_Proxy(), turn))
+        assert (
+            await runner.start({"id": "r0", "ccr": True, "content": [thinking("sig-1")]})
+        ).is_redrive
+        answer = {"type": "text", "text": "done"}
+        step = await runner.resume({"id": "r1", "content": [thinking("sig-2"), answer]})
+        assert step.kind == "done"
+        assert step.response == {"id": "r1", "content": [thinking("sig-1"), answer]}
+
+    asyncio.run(scenario())
+
+
 def test_response_runner_without_ccr_calls_is_hooks_only() -> None:
     class _Proxy:
         ccr_response_handler = _FakeCCRHandler()

@@ -154,6 +154,8 @@ class RedriveHook:
     name: str = "test_redrive"
     savings_source: str = "test_redrive"
     stream_safe: bool = False
+    # True: arm the gateway re-drive only on turns this hook shrank.
+    declares_redrive: bool = False
     defer_prefix: str = "deferred_"
     max_rounds: int = 4
     # Observability for tests.
@@ -173,6 +175,7 @@ class RedriveHook:
         if not deferred:
             return
         self.shrink_calls += 1
+        ctx.request_redrive(self.name)
         for t in deferred:
             self.catalog[_name(t)] = t
         kept = [t for t in tools if not _name(t).startswith(self.defer_prefix)]

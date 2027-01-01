@@ -76,6 +76,7 @@ from .tool_injection import (
     CCRToolInjector,
     create_ccr_tool_definition,
     create_system_instructions,
+    parse_tool_arguments,
     parse_tool_call,
 )
 
@@ -95,6 +96,7 @@ __all__ = [
     "CCRToolInjector",
     "create_ccr_tool_definition",
     "create_system_instructions",
+    "parse_tool_arguments",
     "parse_tool_call",
     # Response handling
     "CCRResponseHandler",

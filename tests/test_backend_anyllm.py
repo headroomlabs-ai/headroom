@@ -447,6 +447,7 @@ async def test_stream_message_yields_events_and_error(monkeypatch: pytest.Monkey
 
     assert [event.event_type for event in events] == [
         "message_start",
+        "upstream_answered",
         "content_block_start",
         "content_block_delta",
         "content_block_delta",
@@ -455,7 +456,7 @@ async def test_stream_message_yields_events_and_error(monkeypatch: pytest.Monkey
         "message_stop",
     ]
     assert events[0].data["message"]["model"] == "claude"
-    assert events[5].data["usage"] == {"output_tokens": 2}
+    assert events[6].data["usage"] == {"output_tokens": 2}
     assert instance.calls[0]["stream"] is True
     assert instance.calls[0]["messages"][0] == {"role": "system", "content": "sys"}
 
@@ -505,6 +506,7 @@ async def test_stream_message_emits_tool_use_blocks(monkeypatch: pytest.MonkeyPa
     # single input_json_delta with the reassembled arguments, then stop.
     assert types == [
         "message_start",
+        "upstream_answered",
         "content_block_start",
         "content_block_delta",
         "content_block_stop",

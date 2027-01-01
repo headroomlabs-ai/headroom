@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+from headroom import fsutil
 from headroom.learn.loops import detect_loops
 from headroom.learn.models import ProjectInfo, Recommendation, RecommendationTarget
 from headroom.learn.scanner import GeminiScanner
@@ -748,20 +749,20 @@ class TestGeminiWriter:
                 content="- Run with rtk",
             ),
         ]
-        # Spy on the newline kwarg: on POSIX no artifact can reveal an unpinned
-        # write, since only Windows translates "\n" (see TestNewlineContract).
-        newlines: list[str | None] = []
-        original = Path.write_text
+        # Spy on the route: on POSIX no artifact can reveal an unpinned write,
+        # since only Windows translates "\n" (see TestNewlineContract).
+        calls: list[Path] = []
+        original = fsutil.write_text
 
-        def spy(self, data, encoding=None, errors=None, newline=None):
-            newlines.append(newline)
-            return original(self, data, encoding=encoding, errors=errors, newline=newline)
+        def spy(path, data, **kwargs):
+            calls.append(Path(path))
+            return original(path, data, **kwargs)
 
-        monkeypatch.setattr(Path, "write_text", spy)
+        monkeypatch.setattr(fsutil, "write_text", spy)
         writer = GeminiWriter(context_target="AGENTS.md")
         result = writer.write(recs, proj, dry_run=False)
 
-        assert newlines == ["\n"]
+        assert [path.name for path in calls] == ["AGENTS.md"]
         assert len(result.files_written) == 1
         assert result.files_written[0].name == "AGENTS.md"
         assert (tmp_path / "AGENTS.md").exists()
