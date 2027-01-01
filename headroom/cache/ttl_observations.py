@@ -61,9 +61,11 @@ def record_cache_observation(*, provider: str, model: str, attribution: Any) -> 
     """
     if not observations_enabled():
         return
-    # Respect the global no-filesystem-writes switch (safe to default learning on
-    # without forcing writes in stateless/CI deployments).
-    if os.environ.get("HEADROOM_STATELESS", "").strip().lower() in _TRUTHY:
+    # Respect the shared persistence gate (honors HEADROOM_STATE precedence over
+    # deprecated HEADROOM_STATELESS, plus --stateless / process stateless mode).
+    from headroom.paths import persistence_allowed
+
+    if not persistence_allowed("cache_ttl_observations"):
         return
     try:
         path = _obs_path()
