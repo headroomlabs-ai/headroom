@@ -473,6 +473,14 @@ def _open_nofollow(path: Path) -> int:
     return file_fd
 
 
+class _ErrorContent(list[Any]):
+    """Content of a failed call; ``_on_call_tool`` marks its result ``is_error``."""
+
+
+def _error(message: str) -> _ErrorContent:
+    return _ErrorContent([TextContent(type="text", text=json.dumps({"error": message}))])
+
+
 class HeadroomMCPServer:
     """MCP Server exposing Headroom's context engineering toolkit.
 
@@ -900,12 +908,7 @@ class HeadroomMCPServer:
             elif name == READ_TOOL_NAME and _READ_ENABLED:
                 result = await self._handle_read(arguments)
             else:
-                result = [
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"error": f"Unknown tool: {name}"}),
-                    )
-                ]
+                result = _error(f"Unknown tool: {name}")
             logger.info(
                 "event=mcp_tool_call_completed tool=%s duration_ms=%.2f output=%s",
                 name,
@@ -916,20 +919,10 @@ class HeadroomMCPServer:
                     default=str,
                 ),
             )
-            # ponytail: is_error left unset, matching 1.x behaviour where the SDK
-            # wrapped a returned list as a success. Flagging error payloads as
-            # is_error=True is a behaviour change — separate PR, not this port.
-            return CallToolResult(content=list(result))
+            return CallToolResult(content=list(result), is_error=isinstance(result, _ErrorContent))
         except Exception as e:
             logger.error(f"Tool {name} failed: {e}", exc_info=True)
-            return CallToolResult(
-                content=[
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"error": str(e)}),
-                    )
-                ]
-            )
+            return CallToolResult(content=_error(str(e)), is_error=True)
         finally:
             _request_ctx.reset(token)
 
@@ -937,12 +930,7 @@ class HeadroomMCPServer:
         """Handle headroom_compress tool call."""
         content = arguments.get("content")
         if not content:
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps({"error": "content parameter is required"}),
-                )
-            ]
+            return _error("content parameter is required")
 
         # Run compression in thread pool (it's CPU-bound)
         loop = asyncio.get_running_loop()
@@ -1019,12 +1007,7 @@ class HeadroomMCPServer:
         """Handle headroom_retrieve tool call."""
         hash_key = arguments.get("hash")
         if not hash_key:
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps({"error": "hash parameter is required"}),
-                )
-            ]
+            return _error("hash parameter is required")
 
         logger.info("event=mcp_retrieve_started hash=%s", hash_key)
         result = await self._retrieve_content(hash_key)
@@ -1037,7 +1020,8 @@ class HeadroomMCPServer:
             json.dumps(result, ensure_ascii=False, default=str),
         )
 
-        return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+        blocks = [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+        return _ErrorContent(blocks) if "error" in result else blocks
 
     async def _handle_stats(self) -> list[TextContent]:
         """Handle headroom_stats tool call."""
@@ -1150,31 +1134,17 @@ class HeadroomMCPServer:
         fresh = arguments.get("fresh", False)
 
         if not file_path:
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps({"error": "file_path parameter is required"}),
-                )
-            ]
+            return _error("file_path parameter is required")
 
         # Check the resolved path, so `..` and symlinks cannot leave the roots,
         # and check it before exists() so the tool is not an existence oracle.
         # A path that cannot be resolved (symlink loop, NUL byte) gets the same
         # answer, so its error text cannot reveal anything outside either.
         def outside() -> list[TextContent]:
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {
-                            "error": (
-                                f"File is outside the workspace: {file_path}. "
-                                "Ask the user to add its directory to HEADROOM_MCP_READ_ROOTS."
-                            )
-                        }
-                    ),
-                )
-            ]
+            return _error(
+                f"File is outside the workspace: {file_path}. "
+                "Ask the user to add its directory to HEADROOM_MCP_READ_ROOTS."
+            )
 
         try:
             path: Path | None = Path(file_path).expanduser().resolve()
@@ -1196,32 +1166,17 @@ class HeadroomMCPServer:
         try:
             fd = _open_nofollow(path)
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return [
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"error": f"Not a file: {file_path}"}),
-                    )
-                ]
+                return _error(f"Not a file: {file_path}")
             handle = os.fdopen(fd, "rb")
             fd = -1
             with handle:
                 raw = handle.read()
         except (FileNotFoundError, NotADirectoryError):
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps({"error": f"File not found: {file_path}"}),
-                )
-            ]
+            return _error(f"File not found: {file_path}")
         except OSError as e:
             if e.errno == errno.ELOOP:
                 return outside()
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps({"error": f"Cannot read file: {e}"}),
-                )
-            ]
+            return _error(f"Cannot read file: {e}")
         finally:
             if fd != -1:
                 os.close(fd)
