@@ -459,6 +459,23 @@ def test_parse_csv_keeps_quoted_empty_record() -> None:
     assert rows[0] == ["", ""]
 
 
+@pytest.mark.parametrize("last_cell", ['"partial', '"closed"suffix'])
+def test_compress_passes_through_csv_with_broken_quoting(last_cell: str) -> None:
+    # An incomplete last field can still give the row the expected column count.
+    rows = [f"headroom/transforms,file_{i}.py" for i in range(20)]
+    content = "\n".join(["directory,file", *rows, f"headroom/transforms,{last_cell}"])
+    assert detect_content_type(content).content_type is ContentType.TABULAR
+    result = TabularCompressor().compress(content)
+    assert not result.was_modified
+    assert result.compressed == content
+
+
+def test_parse_csv_keeps_valid_multiline_field_at_eof() -> None:
+    headers, rows = parse_csv('id,note\n1,"first line\nsecond ""quoted"" line"')
+    assert headers == ["id", "note"]
+    assert rows == [["1", 'first line\nsecond "quoted" line']]
+
+
 def test_parse_markdown_table_keeps_separator_like_body_row() -> None:
     headers, rows = parse_markdown_table("| a | b |\n|---|---|\n| 1 | 2 |\n| --- | --- |")
     assert headers == ["a", "b"]
