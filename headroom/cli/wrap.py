@@ -238,6 +238,7 @@ from headroom.providers.opencode.config import (
     clear_managed_state,
     extra_models_from_env,
     inject_opencode_provider_config,
+    load_user_opencode_config,
     migrate_legacy_opencode_jsonc_backup,
     opencode_config_is_empty,
     opencode_config_paths,
@@ -11168,7 +11169,13 @@ def _restore_opencode_backup(config_file: Path, backup_file: Path) -> None:
     from headroom.mcp_registry.ledger import headroom_installed_matching
     from headroom.mcp_registry.opencode import _MalformedConfigError, _read_json_for_write
 
-    current = _parse_json_loose(_read_text(config_file)) if config_file.exists() else {}
+    # Fail before touching either file: a truncated config must not be replaced
+    # by the backup, and the backup must survive for the user to recover from.
+    current = (
+        load_user_opencode_config(_read_text(config_file), config_file)
+        if config_file.exists()
+        else {}
+    )
     servers = current.get("mcp")
     entry = servers.get("enola") if isinstance(servers, dict) else None
     observed = OpencodeRegistrar(config_path=config_file).get_server("enola")

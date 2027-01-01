@@ -901,6 +901,32 @@ def test_unwrap_opencode_restores_from_backup(
     assert config_file.read_text(encoding="utf-8") == original
 
 
+def test_unwrap_opencode_keeps_both_files_when_config_is_truncated(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A truncated config with a backup is reported, not overwritten or unlinked."""
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+
+    config_file = tmp_path / ".config" / "opencode" / "opencode.json"
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    truncated = '{"model": "openai/gpt-4o", "mcp": {"enola": {"type": "loc'
+    backup = '{"model": "openai/gpt-4o"}'
+    config_file.write_text(truncated, encoding="utf-8")
+    backup_file.write_text(backup, encoding="utf-8")
+
+    with patch.object(wrap_mod, "_stop_local_proxy_for_unwrap", return_value="stopped"):
+        result = runner.invoke(main, ["unwrap", "opencode"])
+
+    assert result.exit_code != 0
+    assert "could not parse OpenCode config" in result.output
+    assert config_file.read_text(encoding="utf-8") == truncated
+    assert backup_file.read_text(encoding="utf-8") == backup
+
+
 @pytest.mark.parametrize(
     "backup_name", ["opencode.jsonc.headroom-backup", "opencode.json.headroom-backup"]
 )
