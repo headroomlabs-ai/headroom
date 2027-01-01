@@ -97,6 +97,16 @@ def _complete_gemini_local_input_tokens(tokenizer: Any, body: Mapping[str, Any])
     """
     if body.get("cachedContent") or body.get("cached_content"):
         return None
+    # A response schema is billed as input but is not counted here.
+    config = body.get("generationConfig") or body.get("generation_config") or {}
+    schema_keys = (
+        "responseSchema",
+        "responseJsonSchema",
+        "response_schema",
+        "response_json_schema",
+    )
+    if any(config.get(key) for key in schema_keys):
+        return None
     text_messages: list[dict[str, str]] = []
     extra_tokens = 0
 

@@ -1789,6 +1789,15 @@ def _openai_chat_has_non_text_media(messages: object) -> bool:
     return False
 
 
+# Request fields besides ``messages`` whose JSON the provider bills as input.
+_OPENAI_CHAT_SCHEMA_FIELDS = ("tools", "functions", "response_format")
+
+
+def _chat_has_countable_schemas(body: Mapping[str, Any]) -> bool:
+    """Return True when a chat body carries billed input outside ``messages``."""
+    return any(body.get(key) for key in _OPENAI_CHAT_SCHEMA_FIELDS)
+
+
 def _complete_openai_chat_local_input_tokens(
     tokenizer: Any,
     msg_tokens_after: int,
@@ -1801,9 +1810,12 @@ def _complete_openai_chat_local_input_tokens(
     if _openai_chat_has_non_text_media(messages):
         return None
     msg_tokens = int(tokenizer.count_messages(messages)) if recount_messages else msg_tokens_after
-    tools = body.get("tools")
-    tool_tokens = int(tokenizer.count_text(json.dumps(tools, default=str))) if tools else 0
-    return msg_tokens + tool_tokens
+    schema_tokens = sum(
+        int(tokenizer.count_text(json.dumps(body[key], default=str)))
+        for key in _OPENAI_CHAT_SCHEMA_FIELDS
+        if body.get(key)
+    )
+    return msg_tokens + schema_tokens
 
 
 def _responses_has_non_text_media(body: Mapping[str, Any]) -> bool:
@@ -1841,6 +1853,13 @@ def _responses_has_encrypted_reasoning(body: Mapping[str, Any]) -> bool:
     return False
 
 
+def _responses_has_uncounted_prompt_input(body: Mapping[str, Any]) -> bool:
+    """Return True for a stored prompt template or an output schema, neither counted locally."""
+    text = body.get("text")
+    schema = isinstance(text, Mapping) and (text.get("format") or {}).get("type") == "json_schema"
+    return bool(body.get("prompt")) or schema
+
+
 def _complete_openai_responses_local_input_tokens(
     tokenizer: Any,
     body: Mapping[str, Any],
@@ -1850,7 +1869,11 @@ def _complete_openai_responses_local_input_tokens(
     include_tools: bool,
 ) -> int | None:
     """Compute complete local forwarded input tokens for a Responses API request."""
-    if _responses_has_non_text_media(body) or _responses_has_encrypted_reasoning(body):
+    if (
+        _responses_has_non_text_media(body)
+        or _responses_has_encrypted_reasoning(body)
+        or _responses_has_uncounted_prompt_input(body)
+    ):
         return None
     msg_tokens = (
         int(
@@ -6448,7 +6471,7 @@ class OpenAIHandlerMixin:
         if session_from_tags(tags) or get_current_session():
             if _openai_chat_has_non_text_media(body.get("messages")):
                 _openai_session_local_input = None
-            elif not body.get("tools") and not _chat_shaper_changed:
+            elif not _chat_has_countable_schemas(body) and not _chat_shaper_changed:
                 _openai_session_local_input = _chat_msg_tokens_after
             else:
                 try:
@@ -8704,6 +8727,7 @@ class OpenAIHandlerMixin:
             and not (body.get("previous_response_id") or body.get("conversation"))
             and not _responses_has_non_text_media(body)
             and not _responses_has_encrypted_reasoning(body)
+            and not _responses_has_uncounted_prompt_input(body)
         ):
             if isinstance(body.get("input"), list):
                 _responses_session_local_input = (

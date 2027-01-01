@@ -4138,3 +4138,59 @@ def test_unreadable_sibling_snapshot_defers_save_until_recovery(
 
     sessions = json.loads(path.read_text())["sessions"]
     assert {key: row["tokens_saved"] for key, row in sessions.items()} == {"a": 400, "b": 100}
+
+
+class _SchemaTokenizer:
+    def count_messages(self, _messages):
+        return 100
+
+    def count_text(self, _text: str) -> int:
+        return 40
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"functions": [{"name": "lookup", "parameters": {"type": "object"}}]},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "r"}}},
+    ],
+)
+def test_openai_chat_local_input_counts_forwarded_schemas(extra):
+    from headroom.proxy.handlers.openai import (
+        _chat_has_countable_schemas,
+        _complete_openai_chat_local_input_tokens,
+    )
+
+    body = {"messages": [{"role": "user", "content": "hi"}], **extra}
+    assert _chat_has_countable_schemas(body) is True
+    assert _complete_openai_chat_local_input_tokens(_SchemaTokenizer(), 600, body) == 640
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"prompt": {"id": "pmpt_1"}}, {"text": {"format": {"type": "json_schema"}}}],
+)
+def test_responses_uncounted_prompt_inputs_use_estimated_basis(extra):
+    from headroom.proxy.handlers.openai import _complete_openai_responses_local_input_tokens
+
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None,
+            {"input": "hi", **extra},
+            base_tokens=600,
+            recount_messages=False,
+            include_tools=False,
+        )
+        is None
+    )
+
+
+def test_anthropic_and_gemini_output_schemas_use_estimated_basis():
+    from headroom.proxy.handlers.anthropic import _complete_anthropic_local_input_tokens
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    anthropic = {"messages": [], "output_config": {"format": {"type": "json_schema"}}}
+    assert _complete_anthropic_local_input_tokens(_SchemaTokenizer(), 600, anthropic) is None
+    for key in ("responseSchema", "responseJsonSchema", "response_schema"):
+        gemini = {"contents": [], "generationConfig": {key: {"type": "object"}}}
+        assert _complete_gemini_local_input_tokens(_SchemaTokenizer(), gemini) is None
