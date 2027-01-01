@@ -1854,7 +1854,21 @@ def _responses_has_encrypted_reasoning(body: Mapping[str, Any]) -> bool:
 
 
 def _responses_has_uncounted_prompt_input(body: Mapping[str, Any]) -> bool:
-    """Return True for a stored prompt template or an output schema, neither counted locally."""
+    """Return True for input the local count cannot see.
+
+    That is a stored prompt template, an output schema, or a reference to a
+    stored item (``type`` is optional on an item reference).
+    """
+    items = body.get("input")
+    if isinstance(items, list) and any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    ):
+        return True
     text = body.get("text")
     schema = isinstance(text, Mapping) and (text.get("format") or {}).get("type") == "json_schema"
     return bool(body.get("prompt")) or schema

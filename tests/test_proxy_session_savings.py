@@ -1768,6 +1768,75 @@ def test_openai_responses_encrypted_reasoning_uses_estimated_basis(tmp_path, mon
         assert row["savings_percent_basis"] == "estimated"
 
 
+@pytest.mark.parametrize(
+    "reference", [{"type": "item_reference", "id": "msg_123"}, {"id": "msg_123"}]
+)
+def test_openai_responses_item_reference_uses_estimated_basis(tmp_path, monkeypatch, reference):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    body = {"model": "gpt-4o", "input": [reference], "stream": False}
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "resp-ref.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_ref","output":[],"usage":{"input_tokens":1800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_ref",
+            "output": [],
+            "usage": {"input_tokens": 1800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    b,
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json=body,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-ref-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-ref-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "estimated"
+
+
 def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lifetime(tmp_path):
     import json
 
