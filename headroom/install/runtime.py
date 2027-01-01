@@ -1093,10 +1093,14 @@ def runtime_alive(manifest: DeploymentManifest) -> bool:
         return False
     if runtime_ownership(manifest) != "docker-supervisor":
         return True
+    try:
+        docker_bin = _docker_command()
+    except FileNotFoundError:
+        return False
     # `docker ps` also lists a container that is waiting to be restarted after
     # a crash, so runtime_status() reports a crash loop as "running".
     result = run(
-        ["docker", "ps", "--filter", "status=restarting", "--format", "{{.Names}}"],
+        [docker_bin, "ps", "--filter", "status=restarting", "--format", "{{.Names}}"],
         capture_output=True,
         text=True,
     )
