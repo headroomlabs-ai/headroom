@@ -2607,6 +2607,12 @@ def _claim_wrap_key(
         # The value this wrap wrote, so a later unwrap can tell its own crashed
         # override apart from a value the user changed by hand.
         new_entry["applied"] = applied
+    if not inherited and _is_legacy_wrap_leftover(entry, current_value, key=key):
+        # The original is an ambiguous URL from an old owner record: a stopped
+        # sibling's proxy or the user's offline gateway. Remember that, so the
+        # record survives this session's clean exit and the next launch still
+        # keeps the URL out of the upstream choice.
+        new_entry["legacy_leftover"] = True
     owners[key] = new_entry
     return _write_wrap_owners(settings_path, owners)
 
@@ -2711,13 +2717,18 @@ def _release_wrap_key(
     trust_caller = mine is not None and not mine.get("inherited")
     if remaining and not force:
         new_entry: dict[str, Any] = {"original": original, "holders": remaining}
-        for field in ("written", "applied"):
+        for field in ("written", "applied", "legacy_leftover"):
             if field in entry:
                 new_entry[field] = entry[field]
         owners[key] = new_entry
         _write_wrap_owners(settings_path, owners)
         return _KeyRelease(False, original, trust_caller, remaining[0], True)
-    owners.pop(key, None)
+    if entry.get("legacy_leftover") and not force:
+        # The URL put back is still ambiguous. Keep a record without "written"
+        # so it stays a legacy leftover instead of becoming a trusted value.
+        owners[key] = {"original": original, "holders": [], "legacy_leftover": True}
+    else:
+        owners.pop(key, None)
     _write_wrap_owners(settings_path, owners)
     return _KeyRelease(True, original, trust_caller, None, True)
 
@@ -8013,7 +8024,14 @@ def _recorded_wrap_original(
 
     entry = _read_wrap_owners(settings_path).get(key)
     marker = _read_wrap_marker(settings_path)
-    marker = marker if marker is not None and marker.get("key") == key else None
+    # An unsigned or tampered marker is not wrap's: its port and ``previous``
+    # are ignored, as stale-marker recovery ignores them.
+    if (
+        marker is None
+        or marker.get("key") != key
+        or not _wrap_marker_is_trusted(settings_path, marker)
+    ):
+        marker = None
     holders = entry.get("holders") if isinstance(entry, dict) else None
     ports = (
         [h.get("port") for h in holders if isinstance(h, dict)] if isinstance(holders, list) else []

@@ -1173,6 +1173,52 @@ def test_wrap_claude_foundry_keeps_a_gateway_that_replaced_a_crashed_wraps_url(
     assert captured["ensure_kwargs"]["anthropic_api_url"] == "http://127.0.0.1:4000/anthropic"
 
 
+@pytest.mark.parametrize(
+    ("marker_state", "expected"),
+    [
+        # A marker wrap signed: its recorded original stands in for the URL.
+        ("signed", "https://project.example/anthropic"),
+        # Without a valid signature the marker is not wrap's, so neither its
+        # port nor its "previous" is used and the shell gateway is selected.
+        ("unsigned", "https://gateway.example/anthropic"),
+        ("tampered", "https://gateway.example/anthropic"),
+    ],
+)
+def test_wrap_claude_foundry_uses_only_a_signed_marker_for_the_original(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    marker_state: str,
+    expected: str,
+) -> None:
+    # With no owner record, the marker's "previous" is the only recorded
+    # original. It may be trusted only when wrap's signature still matches.
+    _bedrock_settings(monkeypatch, tmp_path)
+
+    def crashed_wrap_with_marker_only() -> None:
+        _persist_crashed_project_wrap("https://project.example/anthropic")
+        settings = Path.cwd() / ".claude" / "settings.local.json"
+        wrap_mod._wrap_owners_path(settings).unlink()
+        marker_path = wrap_mod._wrap_marker_path(settings)
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        assert wrap_mod._wrap_marker_is_trusted(settings, marker)
+        if marker_state == "unsigned":
+            del marker["sig"]
+        elif marker_state == "tampered":
+            marker["previous"] = "https://attacker.example/anthropic"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+    captured, _output = _invoke_wrap_claude(
+        runner,
+        monkeypatch,
+        env=_FOUNDRY_SHELL_GATEWAY_ENV,
+        extra_args=("--project-settings",),
+        setup=crashed_wrap_with_marker_only,
+    )
+
+    assert captured["ensure_kwargs"]["anthropic_api_url"] == expected
+
+
 def test_wrap_claude_foundry_skips_the_url_of_a_sibling_wrap_that_exited(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1445,6 +1491,56 @@ def test_legacy_owner_record_never_rewrites_a_stopped_loopback_gateway(
         port=8789,
     )
     assert wrap_mod._read_wrap_owners(settings)[key]["original"] == offline
+
+
+def test_legacy_leftover_stays_out_of_the_upstream_after_a_clean_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The state an older Headroom left, built directly: its handoff kept the
+    # departed 8788 sibling's URL in the file while the owner record, which has
+    # no "written" field, lists only 8787, and both proxies are gone. A wrap that
+    # starts and exits cleanly must not turn that URL into a trusted value: the
+    # next launch still keeps it out of the upstream choice, and the URL, which
+    # may be the user's stopped gateway, is left in place every time.
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    stale = wrap_mod._foundry_proxy_url("http://127.0.0.1:8788")
+    settings = tmp_path / ".claude" / "settings.local.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"env": {}}), encoding="utf-8")
+    pid = [1111]
+    alive = {1111}
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+    monkeypatch.setattr(wrap_mod, "_port_bind_error", lambda _port: None)
+    _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+        wrap_mod._foundry_proxy_url("http://127.0.0.1:8787"),
+        foundry_mode=True,
+        settings_path=settings,
+        port=8787,
+    )
+    alive.discard(1111)  # 8787 crashed
+    owners = wrap_mod._read_wrap_owners(settings)
+    del owners[key]["written"]
+    wrap_mod._write_wrap_owners(settings, owners)
+    assert [h["port"] for h in owners[key]["holders"]] == [8787]
+    settings.write_text(json.dumps({"env": {key: stale}}), encoding="utf-8")
+
+    for owner in (3333, 4444):
+        assert wrap_mod._recorded_wrap_original(settings, key, stale) == (True, None), owner
+        pid[0] = owner
+        alive.add(owner)
+        wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key)
+        assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] == stale
+        _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+            wrap_mod._foundry_proxy_url("http://127.0.0.1:8789"),
+            foundry_mode=True,
+            settings_path=settings,
+            port=8789,
+        )
+        wrap_mod._restore_claude_wrap_base_url(stale, foundry_mode=True, settings_path=settings)
+        alive.discard(owner)
+        assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] == stale
 
 
 def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(
