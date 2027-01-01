@@ -54,11 +54,12 @@ def _listening_port() -> Iterator[int]:
 
 def test_dead_port_restores_previous_value(tmp_path: Path) -> None:
     path = _settings(tmp_path)
+    dead = _closed_port()
     # Live PID (this process) but a dead port — the reboot/SIGKILL case where
     # PID liveness lies and only the port tells the truth.
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
     wrap_cli._write_wrap_marker(
-        path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
+        path, port=dead, key="ANTHROPIC_BASE_URL", previous="http://old.proxy:9000"
     )
 
     restored = wrap_cli._check_and_clear_dead_wrap_marker(path, key="ANTHROPIC_BASE_URL")
@@ -70,8 +71,9 @@ def test_dead_port_restores_previous_value(tmp_path: Path) -> None:
 
 def test_dead_port_removes_key_when_no_previous(tmp_path: Path) -> None:
     path = _settings(tmp_path)
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
-    wrap_cli._write_wrap_marker(path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous=None)
+    dead = _closed_port()
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
+    wrap_cli._write_wrap_marker(path, port=dead, key="ANTHROPIC_BASE_URL", previous=None)
 
     restored = wrap_cli._check_and_clear_dead_wrap_marker(path, key="ANTHROPIC_BASE_URL")
     assert restored is None
@@ -277,6 +279,41 @@ def test_unwrap_removal_keeps_unrelated_hooks(tmp_path: Path) -> None:
     assert commands == ["mine"]
 
 
+def test_unwrap_removal_holds_the_settings_lock_from_read_to_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The filtering is shared with Codex cleanup; the lock must still cover all of it."""
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"env": {"KEEP": "1"}}), encoding="utf-8")
+    wrap_cli._ensure_claude_wrap_selfheal_hook(path)
+    events: list[str] = []
+    real_read, real_write = wrap_cli._read_text, wrap_cli._write_wrap_state
+
+    @contextmanager
+    def lock(settings_path: Path) -> Iterator[None]:
+        assert settings_path == path
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    def read(target: Path) -> str:
+        events.append("read")
+        return real_read(target)
+
+    def write(target: Path, content: str) -> None:
+        events.append("write")
+        real_write(target, content)
+
+    monkeypatch.setattr(wrap_cli, "_wrap_settings_lock", lock)
+    monkeypatch.setattr(wrap_cli, "_read_text", read)
+    monkeypatch.setattr(wrap_cli, "_write_wrap_state", write)
+
+    assert wrap_cli._remove_claude_wrap_selfheal_hook(path) is True
+    assert events == ["lock", "read", "write", "unlock"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"env": {"KEEP": "1"}}
+
+
 def test_unwrap_removal_noop_without_hook(tmp_path: Path) -> None:
     path = _settings(tmp_path)
     assert wrap_cli._remove_claude_wrap_selfheal_hook(path) is False
@@ -288,8 +325,9 @@ def test_unwrap_removal_noop_without_hook(tmp_path: Path) -> None:
 def test_selfheal_command_clears_dead_marker(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     path = _settings(tmp_path)
-    wrap_cli._write_claude_wrap_base_url("http://127.0.0.1:8787", settings_path=path)
-    wrap_cli._write_wrap_marker(path, port=_closed_port(), key="ANTHROPIC_BASE_URL", previous=None)
+    dead = _closed_port()
+    wrap_cli._write_claude_wrap_base_url(f"http://127.0.0.1:{dead}", settings_path=path)
+    wrap_cli._write_wrap_marker(path, port=dead, key="ANTHROPIC_BASE_URL", previous=None)
 
     result = CliRunner().invoke(wrap_cli.wrap, ["selfheal", "--marker", "headroom-wrap-selfheal"])
     assert result.exit_code == 0

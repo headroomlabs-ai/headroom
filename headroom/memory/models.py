@@ -120,6 +120,18 @@ class Memory:
         """Check if this memory is current (not superseded)."""
         return self.valid_until is None
 
+    def has_searchable_embedding(self, dimension: int) -> bool:
+        """Check if a vector index of this dimension can hold and compare the embedding.
+
+        Cosine distance is undefined for zero, infinite and NaN vectors. Once
+        sqlite-vec holds one, every search that reaches it fails.
+        """
+        return (
+            self.embedding is not None
+            and np.shape(self.embedding) == (dimension,)
+            and bool(0 < np.linalg.norm(self.embedding) < np.inf)
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {

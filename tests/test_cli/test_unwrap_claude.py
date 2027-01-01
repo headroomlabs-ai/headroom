@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,8 +9,17 @@ import pytest
 from click.testing import CliRunner
 
 from headroom import paths
+from headroom.cli import init as init_cli
 from headroom.cli import wrap as wrap_cli
 from headroom.cli.main import main
+from headroom.providers.claude.vscode import configure_vscode_claude_settings
+
+
+@pytest.fixture(autouse=True)
+def _installed_uvx(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd", lambda name: Path("/usr/bin/uvx")
+    )
 
 
 @pytest.fixture
@@ -536,3 +546,91 @@ def test_remove_claude_managed_hooks_strips_enable_tool_search(tmp_path: Path) -
 
     payload = json.loads(settings.read_text(encoding="utf-8"))
     assert payload["env"] == {"KEEP": "1"}
+
+
+@pytest.mark.parametrize("user_url", ["https://gateway.example/v1?key=hidden", None])
+def test_unwrap_claude_removes_only_headrooms_user_level_route(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    user_url: str | None,
+) -> None:
+    settings = tmp_path / "home" / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+    if user_url is not None:
+        payload = json.loads(settings.read_text(encoding="utf-8"))
+        payload["env"] = {"ANTHROPIC_BASE_URL": user_url, "ENABLE_TOOL_SEARCH": "false"}
+        settings.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    remaining = json.loads(settings.read_text(encoding="utf-8"))
+    if user_url is None:
+        assert remaining == {}
+        assert "Kept ANTHROPIC_BASE_URL" not in result.output
+    else:
+        assert remaining == {"env": {"ANTHROPIC_BASE_URL": user_url, "ENABLE_TOOL_SEARCH": "false"}}
+        assert "Kept ANTHROPIC_BASE_URL=https://gateway.example in" in result.output
+        assert "hidden" not in result.output
+
+
+def test_unwrap_claude_then_vscode_then_claude_leaves_no_headroom_route(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The order the "Kept" message gives must not leave init's route behind."""
+    settings = tmp_path / "home" / ".claude" / "settings.json"
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+    configure_vscode_claude_settings(settings, "http://127.0.0.1:8787/p/repo")
+    unwrap_claude = ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"]
+
+    first = runner.invoke(main, unwrap_claude)
+    assert first.exit_code == 0, first.output
+    assert "headroom unwrap vscode-claude`, then `headroom unwrap claude` again" in first.output
+    for command in (["unwrap", "vscode-claude"], unwrap_claude):
+        result = runner.invoke(main, command)
+        assert result.exit_code == 0, result.output
+
+    assert "env" not in json.loads(settings.read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_unwrap_claude_recognises_init_route_recorded_through_config_dir_alias(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / ".claude").symlink_to(dotfiles, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(dotfiles))
+    monkeypatch.setattr(init_cli, "_install_claude_marketplace", lambda _scope: None)
+    monkeypatch.setattr(init_cli, "_claude_remote_control_warning", lambda *_a: None)
+    init_cli._init_claude(global_scope=True, profile=init_cli._GLOBAL_PROFILE, port=8787)
+
+    result = runner.invoke(main, ["unwrap", "claude", "--keep-mcp", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    env = json.loads((dotfiles / "settings.json").read_text(encoding="utf-8")).get("env", {})
+    assert "ANTHROPIC_BASE_URL" not in env
+    records = init_cli._claude_routing_records(init_cli._GLOBAL_PROFILE)
+    assert records == {str(dotfiles / "settings.json"): None}

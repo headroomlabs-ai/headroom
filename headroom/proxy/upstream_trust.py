@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterable
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -110,22 +111,34 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 Origin = tuple[str, str, int]
 
+# Set by an extension that replaced the request's ``Authorization`` with a
+# bearer minted for the operator's own upstream. Code that reuses the inbound
+# credential for any other service must skip a credential equal to this one.
+operator_upstream_bearer: ContextVar[str | None] = ContextVar(
+    "headroom_operator_upstream_bearer", default=None
+)
 
-def _origin(value: str | None) -> Origin | None:
+
+def parse_origin(value: str | None, *, require_scheme: bool = False) -> Origin | None:
     """Return ``(scheme, host, port)`` for ``value``, or ``None`` without a usable host.
 
     No scheme means https and no port means the scheme's default, so a bare
     ``llm.corp`` designates ``https://llm.corp:443`` and ``llm.corp:8443``
-    designates ``https://llm.corp:8443``.
+    designates ``https://llm.corp:8443``. ``require_scheme`` refuses a bare
+    value for callers (like a forwarded request header) that must name a URL.
+    Userinfo, backslashes and control characters are refused rather than
+    normalized differently from the router.
     """
 
     candidate = (value or "").strip()
-    if not candidate:
+    if not candidate or any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in candidate):
         return None
     try:
         parsed = urlparse(candidate)
         if not parsed.hostname and "//" not in candidate:
             parsed = urlparse(f"//{candidate}")
+        if parsed.username is not None or parsed.password is not None:
+            return None
         host = parsed.hostname
         port = parsed.port
     except ValueError:
@@ -133,8 +146,18 @@ def _origin(value: str | None) -> Origin | None:
         return None
     if not host:
         return None
-    scheme = (parsed.scheme or "https").lower()
-    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS.get(scheme, 0)
+    scheme = (parsed.scheme or "").lower()
+    if not scheme:
+        if require_scheme:
+            return None
+        scheme = "https"
+    if scheme not in _DEFAULT_PORTS:
+        return None
+    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
+
+
+# Kept for internal callers; the shared public name is parse_origin.
+_origin = parse_origin
 
 
 def trusted_upstream_origins(config: Any = None, provider: str | None = None) -> frozenset[Origin]:
@@ -178,6 +201,25 @@ def is_trusted_upstream(url: str | None, config: Any = None, provider: str | Non
         # Unparseable destination: refuse rather than guess.
         return False
     return origin in trusted_upstream_origins(config, provider)
+
+
+def is_trusted_openai_upstream(url: str | None, config: Any = None) -> bool:
+    """Whether the process OpenAI key may be sent to this destination.
+
+    Only the canonical OpenAI origin or the configured ``openai_api_url`` origin
+    qualify, compared as (scheme, host, effective port) and only over https:
+    ``https://gateway.example:8443`` is not ``https://gateway.example``.
+    ``HEADROOM_UPSTREAM_ALLOWED_HOSTS`` does not widen this; it designates hosts
+    for extra headers, not for the OpenAI key.
+    """
+
+    configured_url = getattr(config, "openai_api_url", None)
+    configured = configured_url if isinstance(configured_url, str) else None
+    destination = _origin(url or configured or f"https://{_PROVIDER_DEFAULT_HOSTS['openai']}")
+    if destination is None or destination[0] != "https":
+        return False
+    allowed = {("https", _PROVIDER_DEFAULT_HOSTS["openai"], 443), _origin(configured)}
+    return destination in allowed
 
 
 def warn_untrusted_once(url: str | None, *, request_id: str | None = None) -> None:

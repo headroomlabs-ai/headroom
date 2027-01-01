@@ -20,8 +20,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
+from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, steering_text
 from tests.gateway import redrive_hook_ext
 from tests.gateway.conftest import count_loop_tasks, registry_of
+from tests.gateway.fake_gateway import FakeGateway
 from tests.gateway.fake_provider import (
     anthropic_text_response,
     anthropic_tool_use_response,
@@ -145,6 +149,106 @@ def test_one_redrive_round_end_to_end(headroom_client, fake_provider, make_gatew
     # L-CLEAN
     assert registry_of(headroom_client).get(result.turn_id) is None
     assert count_loop_tasks(headroom_client) <= baseline
+
+
+@pytest.mark.parametrize("with_system", [True, False])
+def test_redrive_keeps_the_steering_block_the_first_round_sent(
+    monkeypatch, make_headroom_client, provider_client, fake_provider, with_system: bool
+) -> None:
+    """L-PROVIDER with output shaping on: round 1 extends round 0 byte for byte.
+
+    The hook's view of the transcript predates the steering block, so a
+    re-drive built from it alone dropped the block from the system message the
+    provider had just cached: a full-price re-read of the whole conversation.
+    """
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.delenv("HEADROOM_OUTPUT_HOLDOUT", raising=False)
+    client = make_headroom_client()
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    messages = big_tool_history()
+    if with_system:
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+    body = _chat_body(messages=messages)
+
+    gateway = FakeGateway(client, provider_client, can_redrive=True, can_relay_response=True)
+    result = gateway.turn(body, "loop-steer")
+
+    assert result.path == "loop", result.fail_open_reason
+    assert len(fake_provider.calls) == 2
+    first, second = fake_provider.calls
+    assert STEERING_SENTINEL in str(first.messages[0]["content"])
+    assert second.messages[: len(first.messages)] == first.messages
+
+
+def test_redrive_leaves_client_text_in_steering_tags_alone(
+    headroom_client, fake_provider, make_gateway
+) -> None:
+    """L-PROVIDER with output shaping off: a client system prompt that uses the
+    steering tags for its own text reaches round 1 exactly as round 0 sent it."""
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    system = f"{STEERING_SENTINEL}\nClient rules.\n</headroom_output_shaping>\nMore rules."
+    body = _chat_body(messages=[{"role": "system", "content": system}, *big_tool_history()])
+
+    result = make_gateway().turn(body, "loop-client-tags")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert first.messages[0]["content"] == system
+    assert second.messages[: len(first.messages)] == first.messages
+
+
+_CITE = "\nAlways include citations."
+
+
+@pytest.mark.parametrize(
+    ("shaper_level", "client_text"),
+    [
+        # Shaping off: the client's own copy of a steering text is client text.
+        (None, steering_text(1) + _CITE),
+        # Shaping at L3 next to a client part quoting the L1 text.
+        ("3", "For example: " + steering_text(1)),
+        # A steering text in the middle of a client part, shaping at L3.
+        ("3", "Rules.\n" + steering_text(1) + _CITE),
+    ],
+    ids=["shaping-off-leading-block", "l3-quoted-block", "l3-mid-part-block"],
+)
+def test_redrive_replays_only_the_block_shaping_applied_to_a_content_list(
+    monkeypatch,
+    make_headroom_client,
+    provider_client,
+    fake_provider,
+    shaper_level: str | None,
+    client_text: str,
+) -> None:
+    """L-PROVIDER, system content list: round 1 extends round 0 byte for byte.
+
+    The re-drive replays the exact block request shaping placed (none when
+    shaping placed none), so client text that contains a steering text is
+    never rewritten or dropped.
+    """
+    if shaper_level is None:
+        monkeypatch.delenv("HEADROOM_OUTPUT_SHAPER", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+        monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", shaper_level)
+    monkeypatch.delenv("HEADROOM_OUTPUT_HOLDOUT", raising=False)
+    client = make_headroom_client()
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    system = {"role": "system", "content": [{"type": "text", "text": client_text}]}
+    body = _chat_body(messages=[system, *big_tool_history()])
+
+    gateway = FakeGateway(client, provider_client, can_redrive=True, can_relay_response=True)
+    result = gateway.turn(body, "loop-steer-list")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert first.messages[0]["content"][0]["text"] == client_text
+    if shaper_level is not None:
+        assert first.messages[0]["content"][-1]["text"] == steering_text(int(shaper_level))
+    assert second.messages[: len(first.messages)] == first.messages
 
 
 def test_no_search_call_means_done_with_null_response(
@@ -408,6 +512,36 @@ def test_anthropic_shape_redrive(headroom_client, fake_provider, make_gateway) -
     assert registry_of(headroom_client).get(result.turn_id) is None
 
 
+def test_an_opted_in_anthropic_redrive_keeps_the_placed_breakpoint(
+    fake_provider, make_gateway
+) -> None:
+    """``place_breakpoint`` marked round 0's transcript, and the provider wrote
+    that prefix to its cache. The re-drive continues from the hook's unmarked
+    messages: it must carry a breakpoint too, or round 1 pays the prefix again."""
+    from tests.gateway.fake_provider import has_cache_control
+
+    redrive_hook_ext.register()
+    fake_provider.script(
+        [
+            anthropic_tool_use_response(
+                SEARCH, {"query": "query db"}, anthropic_usage(200, 9, 0, 150), tool_use_id="t1"
+            ),
+            anthropic_text_response("Rows fetched.", anthropic_usage(260, 7, 150, 0)),
+        ]
+    )
+    gw = make_gateway(can_redrive=True, can_relay_response=True)
+    block = gw.gateway_block
+    gw.gateway_block = lambda body, headers=None: {**block(body, headers), "place_breakpoint": True}
+
+    result = gw.turn(_anthropic_body(), "anthropic-breakpoint")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert has_cache_control(first.messages)
+    assert has_cache_control(second.messages)
+    assert not has_cache_control(_anthropic_body()["messages"])
+
+
 def test_stale_retry_replays_last_redrive_without_double_billing(
     headroom_client, fake_provider, make_gateway
 ) -> None:
@@ -509,3 +643,93 @@ def test_billed_usage_is_written_in_the_responses_own_shape() -> None:
         "total_tokens": 734,
         "prompt_tokens_details": {"cached_tokens": 300},
     }
+
+
+def test_a_late_round_adds_to_the_usage_relayed_before_expiry(headroom_client, outcome_spy) -> None:
+    """Round 0 relays 100/5 and re-drives; the turn expires before round 1's
+    120/7 arrives. The two bookings must total 220/12, and a relay naming the
+    wrong round is refused without consuming the late correction."""
+    from tests.gateway import redrive_hook_ext
+    from tests.gateway.fake_provider import openai_text_response, openai_tool_call_response
+    from tests.gateway.samples import big_tool_history, openai_tools
+
+    redrive_hook_ext.register()
+    outcomes = outcome_spy(headroom_client)
+    search_call = openai_tool_call_response(
+        "search_tools", {"query": "deferred"}, usage={"prompt_tokens": 100, "completion_tokens": 5}
+    )
+    body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
+    compress = headroom_client.post(
+        "/v1/compress",
+        json={**body, "gateway": {"can_redrive": True, "can_relay_response": True}},
+    ).json()
+    turn_id = compress["turn_id"]
+    first = headroom_client.post(
+        "/v1/compress/response",
+        json={
+            "turn_id": turn_id,
+            "round": 0,
+            "usage": search_call["usage"],
+            "response": search_call,
+        },
+    ).json()
+    assert first["action"] == "redrive"
+
+    registry = registry_of(headroom_client)
+    headroom_client.portal.call(lambda: registry.sweep(registry._clock() + 10_000))
+
+    final = openai_text_response("done", usage={"prompt_tokens": 120, "completion_tokens": 7})
+    wrong = headroom_client.post(
+        "/v1/compress/response",
+        json={"turn_id": turn_id, "round": 0, "usage": final["usage"], "response": final},
+    )
+    assert wrong.status_code == 400, wrong.text
+    late = headroom_client.post(
+        "/v1/compress/response",
+        json={"turn_id": turn_id, "round": 1, "usage": final["usage"], "response": final},
+    )
+    assert late.json()["status"] == "late", late.text
+    assert sum(o.provider_input_tokens for o in outcomes) == 220
+    assert sum(o.output_tokens for o in outcomes) == 12
+
+
+class _UnstableResponder:
+    """A hook replay mode must skip whole: not prefix-stable, with an
+    ``on_response`` that would replace the provider's answer."""
+
+    name = "unstable_responder"
+    prefix_stable = False
+
+    def __init__(self) -> None:
+        self.responses = 0
+
+    def on_request(self, ctx: Any) -> None:
+        return None
+
+    async def on_response(self, ctx: Any, response: dict[str, Any], call_model: Any) -> Any:
+        self.responses += 1
+        return {**response, "id": "replaced"}
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_replay_mode_skips_an_unstable_hooks_response_half(
+    headroom_client, fake_provider, make_gateway, monkeypatch, prefix_mode
+) -> None:
+    """Another hook arms the re-drive loop; a hook replay mode skipped on the
+    request must not answer the response either."""
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    redrive_hook_ext.register()
+    unstable = _UnstableResponder()
+    register_turn_hook(unstable)
+    _search_then_answer(fake_provider)
+    gateway = make_gateway(can_redrive=True, can_relay_response=True)
+
+    result = gateway.turn(_chat_body(), "loop-unstable")
+
+    assert result.path == "loop", result.fail_open_reason
+    assert result.done is not None
+    replay = prefix_mode == "replay"
+    assert unstable.responses == (0 if replay else 1)
+    assert (result.done["response"]["id"] == "replaced") is not replay

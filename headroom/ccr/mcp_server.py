@@ -39,6 +39,12 @@ from typing import TYPE_CHECKING, Any
 from headroom import paths as _paths
 from headroom import savings_ledger
 from headroom.cache.compression_store import format_retrieval_miss_detail
+from headroom.ccr.slicing import (
+    SLICE_DESCRIPTION,
+    SLICE_PROPERTIES,
+    slice_original,
+    slicing_enabled,
+)
 from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, redact_url, safe_id
 from headroom.telemetry import session as telemetry_session
@@ -800,6 +806,7 @@ class HeadroomMCPServer:
                     "Use this when you need full details from previously compressed content. "
                     "The hash comes from headroom_compress results or from compression "
                     "markers like [N items compressed... hash=abc123]."
+                    + (SLICE_DESCRIPTION if slicing_enabled() else "")
                 ),
                 input_schema={
                     "type": "object",
@@ -808,6 +815,7 @@ class HeadroomMCPServer:
                             "type": "string",
                             "description": "Hash key from compression (e.g., 'abc123' from hash=abc123)",
                         },
+                        **(SLICE_PROPERTIES if slicing_enabled() else {}),
                     },
                     "required": ["hash"],
                 },
@@ -1020,6 +1028,9 @@ class HeadroomMCPServer:
 
         logger.info("event=mcp_retrieve_started hash=%s", hash_key)
         result = await self._retrieve_content(hash_key)
+        if slicing_enabled() and "original_content" in result:
+            content, notes = slice_original(result["original_content"], arguments)
+            result = {**result, "original_content": content, **notes}
         logger.info(
             "event=mcp_retrieve_completed hash=%s result=%s",
             hash_key,
@@ -1364,6 +1375,7 @@ class HeadroomMCPServer:
         port: int,
         path: str,
         debug: bool = False,
+        token: str | None = None,
     ) -> None:
         """Run the server with Streamable HTTP transport."""
         from .mcp_http import serve_streamable_http
@@ -1374,6 +1386,7 @@ class HeadroomMCPServer:
             port=port,
             path=path,
             debug=debug,
+            token=token,
         )
 
     async def cleanup(self) -> None:

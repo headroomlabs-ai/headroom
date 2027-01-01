@@ -56,6 +56,9 @@ def _sse(blocks: list[dict[str, Any]], stop_reason: str) -> bytes:
         if block["type"] == "text":
             start = {"type": "text", "text": ""}
             delta = {"type": "text_delta", "text": block["text"]}
+        elif block["type"] == "thinking":
+            start = {"type": "thinking", "thinking": "", "signature": ""}
+            delta = {"type": "signature_delta", "signature": block["signature"]}
         else:
             start = {**block, "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
@@ -170,13 +173,18 @@ def owned_marker():
 
 
 def _two_turn_session(
-    marker: str, second_turn_rounds: list[bytes]
+    marker: str,
+    second_turn_rounds: list[bytes],
+    *,
+    compacted: bool = False,
+    client_declares_tool: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """Turn 1 introduces ``marker``; turn 2 only carries it in history.
 
     Returns the client's SSE events for turn 2, the bodies the proxy sent
     upstream on turn 2's stream (first round, then continuations), and how
-    many buffered upstream requests turn 2 made.
+    many buffered upstream requests turn 2 made. ``compacted`` replaces the
+    history before turn 2 with a summary that only names the hash.
     """
     first_turn = [
         {"role": "user", "content": "build it"},
@@ -200,6 +208,10 @@ def _two_turn_session(
         {"role": "assistant", "content": [{"type": "text", "text": "The build failed."}]},
         {"role": "user", "content": "what was the exact error?"},
     ]
+    if compacted:
+        second_turn = [
+            {"role": "user", "content": f"Summary: the build log is under hash {marker}. Go on."}
+        ]
     buffered_calls: list[int] = []
 
     async def fake_retry(method, url, headers, req_body, *args, **kwargs):  # noqa: ANN001
@@ -225,10 +237,9 @@ def _two_turn_session(
         memory_enabled=False,
     )
     headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
-    tools = [
-        create_ccr_tool_definition("anthropic"),
-        {"name": "Bash", "description": "run", "input_schema": {"type": "object"}},
-    ]
+    tools = [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]
+    if client_declares_tool:
+        tools.insert(0, create_ccr_tool_definition("anthropic"))
 
     def body(messages: list[dict[str, Any]]) -> dict[str, Any]:
         return {
@@ -318,3 +329,87 @@ def test_old_marker_turn_without_retrieval_streams_unchanged(owned_marker: str) 
     assert buffered == 0
     assert len(sent) == 1, "no continuation round without a retrieval"
     assert events == _events(raw)
+
+
+FIRST_THINKING = {"type": "thinking", "thinking": "", "signature": "sig-round-1"}
+LATER_THINKING = {"type": "thinking", "thinking": "", "signature": "sig-round-2"}
+
+
+def test_thinking_after_a_hidden_retrieval_is_not_sent_to_the_client(owned_marker: str) -> None:
+    """Its signature covers the hidden call, so the client could not send it back."""
+    events, sent, _ = _two_turn_session(
+        owned_marker,
+        [
+            _sse([FIRST_THINKING, _retrieve(owned_marker)], "tool_use"),
+            _sse([LATER_THINKING, _retrieve(owned_marker)], "tool_use"),
+            _sse([LATER_THINKING, TEXT, BASH], "tool_use"),
+        ],
+    )
+
+    started = [
+        (e["index"], e["content_block"]["type"])
+        for e in events
+        if e["type"] == "content_block_start"
+    ]
+    assert started == [(0, "thinking"), (1, "text"), (2, "tool_use")]
+    signatures = [
+        e["delta"]["signature"]
+        for e in events
+        if e["type"] == "content_block_delta" and e["delta"]["type"] == "signature_delta"
+    ]
+    assert signatures == ["sig-round-1"]
+    # The model still gets each round's own thinking back within the turn.
+    assert sent[2]["messages"][-2]["content"][0]["signature"] == "sig-round-2"
+
+
+def test_a_hash_named_only_in_a_summary_is_answered_by_the_proxy(owned_marker: str) -> None:
+    """After compaction no marker is left, but the model may still use the tool."""
+    from headroom.cache.compression_store import get_compression_store
+
+    unknown = "f" * len(owned_marker)
+    assert get_compression_store().retrieve(unknown) is None
+    events, sent, buffered = _two_turn_session(
+        owned_marker,
+        [
+            _sse([_retrieve(unknown)], "tool_use"),
+            _sse([{"type": "text", "text": "Running it again."}, BASH], "tool_use"),
+        ],
+        compacted=True,
+        client_declares_tool=False,
+    )
+
+    assert buffered == 0
+    assert "headroom_retrieve" in [t["name"] for t in sent[0]["tools"]]
+    assert _tool_names(events) == ["Bash"]
+    answer = json.loads(sent[1]["messages"][-1]["content"][0]["content"])
+    assert "original_content" not in answer
+    assert "run the original tool again" in answer["history"]
+
+
+def test_without_a_marker_a_client_that_declares_the_tool_answers_it(owned_marker: str) -> None:
+    raw = _sse([_retrieve("f" * 24)], "tool_use")
+    events, sent, _ = _two_turn_session(owned_marker, [raw], compacted=True)
+
+    assert len(sent) == 1
+    assert events == _events(raw)
+
+
+def test_without_a_marker_client_calls_still_stream_live() -> None:
+    flt = MemoryToolStreamFilter(RETRIEVE_ONLY, hold_tool_use=False)
+    raw = _sse([TEXT, BASH], "tool_use")
+    live = b"".join(flt.feed(raw))
+    assert _tool_names(_events(live)) == ["Bash"]
+    assert live + b"".join(flt.closing_frames()) == raw
+
+
+def test_without_a_marker_a_client_call_is_not_held_for_a_retrieval_beside_it(
+    owned_marker: str,
+) -> None:
+    raw = _sse([BASH, _retrieve("f" * 24)], "tool_use")
+    events, sent, _ = _two_turn_session(
+        owned_marker, [raw], compacted=True, client_declares_tool=False
+    )
+
+    assert len(sent) == 1, "the client's call already reached it, so the turn is its to continue"
+    started = [e["content_block"]["id"] for e in events if e["type"] == "content_block_start"]
+    assert started == ["toolu_bash"]

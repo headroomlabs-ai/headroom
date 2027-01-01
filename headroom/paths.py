@@ -33,6 +33,7 @@ Implementation notes:
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -113,16 +114,168 @@ def set_process_stateless(value: bool) -> None:
     _PROCESS_STATELESS = bool(value)
 
 
+# Ordered from most to least retained; the strictest level is last.
+STATE_LEVELS = ("full", "no_content", "none")
+
+# One-time deprecation/conflict notices for deprecated env var aliases, so
+# repeated hot-path checks do not spam logs.
+_DEPRECATION_NOTICED: set[str] = set()
+
+
+def _reset_deprecation_notices() -> None:
+    """Forget which env-var deprecation notices were logged. For tests."""
+
+    _DEPRECATION_NOTICED.clear()
+
+
+def _preset_set_vars(environ: Mapping[str, str]) -> set[str]:
+    return {v for v in (environ.get("_HEADROOM_PRESET_SET") or "").split(",") if v}
+
+
+def _warn_once(key: str, message: str, *args: object) -> None:
+    if key in _DEPRECATION_NOTICED:
+        return
+    _DEPRECATION_NOTICED.add(key)
+    import logging
+
+    logging.getLogger(__name__).warning(message, *args)
+
+
+def state_level(environ: Mapping[str, str] | None = None) -> str:
+    """How much customer content the process may keep: ``HEADROOM_STATE``.
+
+    ``full`` (default) keeps session and cache memory between requests.
+    ``no_content`` keeps content only in short-lived process memory (session
+    trackers, compression caches, CCR): never on disk, in shared stores or in
+    logs, and implies stateless.
+    ``none`` keeps no prompt, compressed text or response beyond the request
+    that carried it, and implies stateless (no workspace writes).
+
+    ``HEADROOM_STATELESS`` is a deprecated alias: ``HEADROOM_STATELESS=1`` (or
+    ``true``/``yes``/``on``) is read as ``HEADROOM_STATE=no_content`` when
+    ``HEADROOM_STATE`` is unset.
+    """
+
+    from headroom.exceptions import ConfigurationError
+
+    env = os.environ if environ is None else environ
+    raw_state = (env.get("HEADROOM_STATE") or "").strip().lower()
+    raw_stateless = (env.get("HEADROOM_STATELESS") or "").strip()
+    preset_set = _preset_set_vars(env)
+
+    if raw_state:
+        if raw_state not in STATE_LEVELS:
+            raise ConfigurationError(
+                f"HEADROOM_STATE={raw_state!r} is not a state level; "
+                f"use one of {', '.join(STATE_LEVELS)}."
+            )
+        if (
+            raw_stateless
+            and "HEADROOM_STATELESS" not in preset_set
+            and (env.get("_HEADROOM_CLI_STATELESS") or "").strip() != "1"
+        ):
+            legacy_stateless = stateless_env_enabled(raw_stateless)
+            canonical_stateless = raw_state != "full"
+            if legacy_stateless != canonical_stateless:
+                _warn_once(
+                    f"state_conflict:{raw_state}:{raw_stateless.lower()}",
+                    "event=state_env_conflict using=HEADROOM_STATE=%s "
+                    "ignored=HEADROOM_STATELESS=%s "
+                    "hint=unset_HEADROOM_STATELESS_it_is_deprecated",
+                    raw_state,
+                    raw_stateless,
+                )
+        return raw_state
+
+    if raw_stateless:
+        # Flag-only ``headroom proxy --stateless`` exports HEADROOM_STATELESS=1
+        # so child processes skip workspace writes, without opting into the
+        # stricter HEADROOM_STATE=no_content retention guards.
+        if env.get("_HEADROOM_CLI_STATELESS") == "1" and stateless_env_enabled(raw_stateless):
+            return "full"
+        if stateless_env_enabled(raw_stateless):
+            if "HEADROOM_STATELESS" not in preset_set:
+                _warn_once(
+                    "HEADROOM_STATELESS:on",
+                    "event=state_env_deprecated variable=HEADROOM_STATELESS "
+                    "replacement=HEADROOM_STATE=no_content "
+                    "hint=use_HEADROOM_STATE_no_content_instead",
+                )
+            return "no_content"
+        if "HEADROOM_STATELESS" not in preset_set:
+            _warn_once(
+                "HEADROOM_STATELESS:off",
+                "event=state_env_deprecated variable=HEADROOM_STATELESS "
+                "replacement=HEADROOM_STATE=full "
+                "hint=use_HEADROOM_STATE_full_instead",
+            )
+        return "full"
+
+    return "full"
+
+
+def retains_content() -> bool:
+    """Whether customer content may outlive the request that carried it.
+
+    Every in-memory or shared store that keeps prompt text, compressed text or
+    responses across requests in process memory consults this; ``False`` only in
+    ``HEADROOM_STATE=none``. Disk is governed by :func:`process_is_stateless`.
+    """
+
+    # Never raises on the hot path: an unknown value keeps nothing, so a typo
+    # fails closed. ``state_level()`` reports bad values at startup.
+    return _env("HEADROOM_STATE").lower() in ("", "full", "no_content")
+
+
+def logs_content() -> bool:
+    """Whether upstream text (error bodies) may appear in logs.
+
+    Only at ``HEADROOM_STATE=full``; an unknown value fails closed.
+    ``HEADROOM_STATELESS=1`` (deprecated alias for ``HEADROOM_STATE=no_content``)
+    also withholds content from logs when ``HEADROOM_STATE`` is unset.
+    """
+
+    raw_state = _env("HEADROOM_STATE").lower()
+    if raw_state:
+        return raw_state == "full"
+    if _env("_HEADROOM_CLI_STATELESS") == "1":
+        return True
+    return not stateless_env_enabled(os.environ.get("HEADROOM_STATELESS"))
+
+
 def process_is_stateless() -> bool:
     """True when the process must not write to the workspace.
 
-    True if ``set_process_stateless(True)`` was called OR the ``HEADROOM_STATELESS``
-    environment variable is set, so non-proxy entrypoints honor it too.
+    True if ``set_process_stateless(True)`` was called, the ``HEADROOM_STATELESS``
+    environment variable is set, or ``HEADROOM_STATE`` is anything but ``full``,
+    so non-proxy entrypoints honor it too.
     """
 
-    if _PROCESS_STATELESS:
+    return _PROCESS_STATELESS or environ_is_stateless(os.environ)
+
+
+def environ_is_stateless(environ: Mapping[str, str]) -> bool:
+    """Whether *environ* turns stateless mode on: the explicit ``--stateless``
+    CLI flag (``_HEADROOM_CLI_STATELESS=1`` with ``HEADROOM_STATELESS=1``),
+    any ``HEADROOM_STATE`` other than ``full``, or the deprecated
+    ``HEADROOM_STATELESS`` alias when ``HEADROOM_STATE`` is unset. Lets a
+    preset check judge settings before they are exported, as startup will."""
+    if (environ.get("_HEADROOM_CLI_STATELESS") or "").strip() == "1" and stateless_env_enabled(
+        environ.get("HEADROOM_STATELESS")
+    ):
         return True
-    return _env("HEADROOM_STATELESS").lower() in ("1", "true", "yes", "on")
+    raw_state = environ.get("HEADROOM_STATE", "").strip().lower()
+    if raw_state:
+        return raw_state != "full"
+    return stateless_env_enabled(environ.get("HEADROOM_STATELESS"))
+
+
+def stateless_env_enabled(value: str | None) -> bool:
+    """Whether a ``HEADROOM_STATELESS`` value turns stateless mode on.
+
+    The one parser for that variable, so the CLI, presets and persisters agree.
+    """
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 # Purposes for which a "skipped because stateless" notice has already been

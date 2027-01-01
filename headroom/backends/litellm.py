@@ -31,6 +31,8 @@ from headroom.offline import (
 )
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
+from headroom.proxy.upstream_trust import operator_upstream_bearer
+from headroom.stream_events import UPSTREAM_ANSWERED
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
@@ -699,6 +701,42 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     return usage
 
 
+class _CacheUseRelay:
+    """Finds the cache use a LiteLLM stream has received, whether or not it says so.
+
+    LiteLLM takes ``usage`` off the chunks it returns and sends one total after a
+    clean end, so a stream that breaks never shows it. It keeps what it received
+    in the stream's ``chunks``; each is looked at once.
+    """
+
+    def __init__(self) -> None:
+        self.stream: Any = None
+        self._seen = 0
+
+    def usage(self, *returned: Any) -> dict[str, Any] | None:
+        """Newest cache use since the last call. Never raises: callers may be
+        handling the stream's own exception."""
+        try:
+            kept = getattr(self.stream, "chunks", None)
+            new = kept[self._seen :] if isinstance(kept, list) else []
+            self._seen += len(new)
+            for chunk in (*returned, *reversed(new)):
+                mapped = _anthropic_usage_from_litellm(getattr(chunk, "usage", None))
+                if mapped.get("cache_read_input_tokens") or mapped.get(
+                    "cache_creation_input_tokens"
+                ):
+                    return mapped
+        except Exception as e:
+            logger.debug("Could not read cache use from a LiteLLM stream: %s", e)
+        return None
+
+
+def _cache_use_event(usage: dict[str, Any]) -> StreamEvent:
+    return StreamEvent(
+        event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED, "usage": usage}
+    )
+
+
 def _convert_anthropic_tool(tool: dict[str, Any]) -> dict[str, Any]:
     """Convert Anthropic tool format to OpenAI function format.
 
@@ -1163,6 +1201,8 @@ class LiteLLMBackend(Backend):
         self.profile_name = profile_name
         self.kwargs = kwargs
         self._bedrock_runtime: Any = None  # boto3 client, built on first count_tokens
+        # True when route advice, not the operator's --backend, chose the provider.
+        self.from_route_advice = False
 
         # Get provider config from registry
         self._config = get_provider_config(provider)
@@ -1215,6 +1255,13 @@ class LiteLLMBackend(Backend):
     @property
     def name(self) -> str:
         return f"litellm-{self.provider}"
+
+    def _is_bearer_for_another_upstream(self, key: str) -> bool:
+        """True for a bearer minted for the operator's upstream, on an advised provider.
+
+        LiteLLM then uses that provider's own configured key.
+        """
+        return self.from_route_advice and key == operator_upstream_bearer.get()
 
     def map_model_id(self, anthropic_model: str) -> str:
         """Map Anthropic model ID to LiteLLM model string.
@@ -1301,8 +1348,10 @@ class LiteLLMBackend(Backend):
             # Otherwise prepend provider/
             return f"{self.provider}/{anthropic_model}"
 
-        # If already has provider prefix, use as-is
-        if "/" in anthropic_model:
+        # Only the configured provider's own prefix may pass through untouched.
+        # Any other slash-qualified string would let a client-supplied model
+        # select a different LiteLLM provider (and egress host).
+        if anthropic_model.startswith(f"{self.provider}/"):
             return anthropic_model
 
         # Fallback: construct provider/model format
@@ -1850,7 +1899,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             logger.debug(f"LiteLLM request: model={litellm_model}")
@@ -1918,6 +1971,7 @@ class LiteLLMBackend(Backend):
         original_model = body.get("model", "claude-3-5-sonnet-20241022")
         litellm_model = self.map_model_id(original_model)
         preserve_thinking = _is_anthropic_family_model(litellm_model)
+        cache_use = _CacheUseRelay()
 
         try:
             messages = self._convert_messages_for_litellm(
@@ -1978,7 +2032,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -2013,6 +2071,7 @@ class LiteLLMBackend(Backend):
             # block the caller forever. setdefault so an explicit value wins.
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
+            cache_use.stream = response
             output_tokens = 0
             current_block_index = -1
             active_block_type: str | None = None  # only "text"; see _send_tools
@@ -2213,7 +2272,15 @@ class LiteLLMBackend(Backend):
                 active_block_type = None
                 return events
 
+            answered = False
             async for chunk in response:
+                if not answered:
+                    answered = True
+                    yield StreamEvent(
+                        event_type=UPSTREAM_ANSWERED, data={"type": UPSTREAM_ANSWERED}
+                    )
+                if (relayed := cache_use.usage(chunk)) is not None:
+                    yield _cache_use_event(relayed)
                 if hasattr(chunk, "usage") and chunk.usage:
                     cu = chunk.usage
                     final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
@@ -2368,7 +2435,13 @@ class LiteLLMBackend(Backend):
                 data={"type": "message_stop"},
             )
 
+        except asyncio.CancelledError as e:
+            # Nothing can be yielded now, so the exception carries it.
+            e.cache_usage = cache_use.usage()  # type: ignore[attr-defined]
+            raise
         except Exception as e:
+            if (relayed := cache_use.usage()) is not None:
+                yield _cache_use_event(relayed)
             error_message = format_exception_message(e)
             logger.error(f"LiteLLM streaming error: {error_message}")
             yield StreamEvent(
@@ -2447,7 +2520,11 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             logger.debug(f"LiteLLM OpenAI request: model={litellm_model}")
@@ -2611,13 +2688,15 @@ class LiteLLMBackend(Backend):
         self,
         body: dict[str, Any],
         headers: dict[str, str],
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamEvent]:
         """Stream OpenAI-format chat completion via LiteLLM.
 
-        Yields SSE-formatted strings ready to send to the client.
+        Yields SSE-formatted strings ready to send to the client, and internal
+        ``UPSTREAM_ANSWERED`` events for the proxy.
         """
         original_model = body.get("model", "gpt-4")
         litellm_model = self.map_model_id(original_model)
+        cache_use = _CacheUseRelay()
 
         try:
             kwargs: dict[str, Any] = {
@@ -2662,15 +2741,22 @@ class LiteLLMBackend(Backend):
             if self.provider not in _env_auth_providers:
                 _caller_key = _caller_key_from_headers(headers)
                 # Only forward it if it can actually authenticate the TARGET.
-                if _caller_key and _caller_key_travels_to(litellm_model, _caller_key):
+                if (
+                    _caller_key
+                    and not self._is_bearer_for_another_upstream(_caller_key)
+                    and _caller_key_travels_to(litellm_model, _caller_key)
+                ):
                     kwargs["api_key"] = _caller_key
 
             # Bounded, always: an upstream that never answers must not
             # block the caller forever. setdefault so an explicit value wins.
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
+            cache_use.stream = response
 
             async for chunk in response:
+                if (relayed := cache_use.usage()) is not None:
+                    yield _cache_use_event(relayed)
                 chunk_dict = chunk.model_dump(exclude_none=True, exclude_unset=True)
                 # Report the model the client requested, not the LiteLLM-mapped
                 # provider slug (e.g. "openrouter/qwen3",
@@ -2685,7 +2771,12 @@ class LiteLLMBackend(Backend):
 
             yield "data: [DONE]\n\n"
 
+        except asyncio.CancelledError as e:
+            e.cache_usage = cache_use.usage()  # type: ignore[attr-defined]
+            raise
         except Exception as e:
+            if (relayed := cache_use.usage()) is not None:
+                yield _cache_use_event(relayed)
             error_message = format_exception_message(e)
             logger.error(f"LiteLLM OpenAI streaming error: {error_message}")
             error_data = {
