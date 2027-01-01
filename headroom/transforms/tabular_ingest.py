@@ -71,15 +71,16 @@ class TabularCompressionResult:
 def parse_csv(content: str, delimiter: str = ",") -> tuple[list[str], list[list[str]]]:
     """Parse delimited text via the stdlib csv reader.
 
-    Returns no rows when the reader refuses the text. The one that reaches real
-    content is ``csv.field_size_limit``, 128 KB per cell by default: a single
+    Returns no rows when the reader refuses the text. Strict mode catches a
+    preview cut off inside a quoted field even if the row still has the expected
+    width. Another limit is ``csv.field_size_limit``, 128 KB per cell by default: a single
     pasted document or base64 blob in one column raises
     ``Error: field larger than field limit (131072)`` for the whole file.
     Raising that limit is process-global state a library should not be setting
     on its host, so the table is treated as non-tabular instead and the caller
     passes the text through verbatim, as it already does for a ragged table.
     """
-    reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+    reader = csv.reader(io.StringIO(content), delimiter=delimiter, strict=True)
     try:
         parsed = [row for row in reader if row and not (len(row) == 1 and not row[0].strip())]
     except csv.Error:
