@@ -195,21 +195,13 @@ class HeadroomDocumentCompressor(BaseDocumentCompressor):
             )
             return []
 
-        if len(documents) <= self.max_documents:
-            # No compression needed
-            scores = [self._score_document(doc, query) for doc in documents]
-            self._last_metrics = CompressionMetrics(
-                documents_before=len(documents),
-                documents_after=len(documents),
-                documents_removed=0,
-                relevance_scores=scores,
-            )
-            return list(documents)
-
         # Score all documents
         scored = [(doc, self._score_document(doc, query)) for doc in documents]
 
-        if self.prefer_diverse:
+        if len(documents) <= self.max_documents:
+            # Already within the limit: keep the retriever's order
+            selected = scored
+        elif self.prefer_diverse:
             # Use MMR-style selection for diversity
             selected = self._select_diverse(scored, query)
         else:
