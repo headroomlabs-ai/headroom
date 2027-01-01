@@ -385,19 +385,40 @@ impl SearchCompressor {
 
         let (compressed_body, summaries) = self.format_output(&selected, &scored);
         let compressed_count: usize = selected.values().map(|fm| fm.matches.len()).sum();
-        // The marker decision looks at the rows alone: the line added below
-        // must not cost a cut its marker.
+        // The marker is settled on the rows alone, before the line of omitted
+        // files: that line must not cost a cut its marker, and only a marker
+        // that is really written takes room from the line.
         let rows_ratio = compressed_body.len() as f64 / content.len().max(1) as f64;
+        let mut cache_key = None;
+        let mut marker = String::new();
+        if self.config.enable_ccr {
+            if original_count < self.config.min_matches_for_ccr {
+                stats.ccr_skip_reason = Some("below min_matches_for_ccr");
+            } else if rows_ratio >= self.config.min_compression_ratio_for_ccr {
+                stats.ccr_skip_reason = Some("compression ratio too high");
+            } else if let Some(store) = store {
+                let key = md5_hex_24(ccr_source);
+                store.put(&key, ccr_source);
+                marker = format!(
+                    "\n[{} matches compressed to {}. Retrieve more: hash={}]",
+                    original_count, compressed_count, key
+                );
+                cache_key = Some(key);
+                stats.ccr_emitted = true;
+            } else {
+                stats.ccr_skip_reason = Some("no store provided");
+            }
+        } else {
+            stats.ccr_skip_reason = Some("ccr disabled in config");
+        }
 
         let mut compressed = compressed_body;
-        let mut reserved = compressed.len();
-        if self.config.enable_ccr {
-            reserved += CCR_MARKER_MAX_BYTES;
-        }
+        let saved = content
+            .len()
+            .saturating_sub(compressed.len() + marker.len());
         // A quarter of the saving stays a saving: callers return the whole
         // input when the result is not smaller.
-        let budget =
-            (content.len().saturating_sub(reserved) / 4 * 3).min(OMITTED_FILES_LINE_MAX_BYTES);
+        let budget = (saved / 4 * 3).min(OMITTED_FILES_LINE_MAX_BYTES);
         if let Some(line) = omitted_files_line(&selected, &scored, &stats.oversized_by_file, budget)
         {
             if !compressed.is_empty() {
@@ -410,28 +431,7 @@ impl SearchCompressor {
             compressed.push_str(&line);
         }
         let ratio = compressed.len() as f64 / content.len().max(1) as f64;
-        let mut cache_key = None;
-        if self.config.enable_ccr {
-            if original_count < self.config.min_matches_for_ccr {
-                stats.ccr_skip_reason = Some("below min_matches_for_ccr");
-            } else if rows_ratio >= self.config.min_compression_ratio_for_ccr {
-                stats.ccr_skip_reason = Some("compression ratio too high");
-            } else if let Some(store) = store {
-                let key = md5_hex_24(ccr_source);
-                store.put(&key, ccr_source);
-                let marker = format!(
-                    "\n[{} matches compressed to {}. Retrieve more: hash={}]",
-                    original_count, compressed_count, key
-                );
-                compressed.push_str(&marker);
-                cache_key = Some(key);
-                stats.ccr_emitted = true;
-            } else {
-                stats.ccr_skip_reason = Some("no store provided");
-            }
-        } else {
-            stats.ccr_skip_reason = Some("ccr disabled in config");
-        }
+        compressed.push_str(&marker);
 
         if parsed_empty && cache_key.is_none() {
             // All matches were oversized and no retrieval marker could be
@@ -730,9 +730,6 @@ impl SearchCompressor {
         (lines.join("\n"), summaries)
     }
 }
-
-/// Upper bound for the retrieval marker, with room for two long counts.
-const CCR_MARKER_MAX_BYTES: usize = 112;
 
 /// Enough for eight long paths; a misread row of a minified file can yield a
 /// "path" of many kilobytes.
@@ -2052,6 +2049,67 @@ logs/2026-05-04/app.log:7:ERROR bang";
                 );
                 assert_eq!(stats.ccr_emitted, enable_ccr && files >= 10);
             }
+        }
+    }
+
+    #[test]
+    fn only_a_written_marker_takes_room_from_the_omitted_files_line() {
+        // Five long error rows of one file are kept, four rows of 34 bytes are
+        // cut: the cut saves 141 bytes with the newlines.
+        let kept: String = (1..=5)
+            .map(|i| format!("src/app.py:{i}:ERROR {}\n", "x".repeat(100)))
+            .collect();
+        let cut: String = (1..=4)
+            .map(|f| format!("src/f{f}.py:1:{}\n", "y".repeat(22)))
+            .collect();
+        assert!(cut.lines().all(|row| row.len() == 34));
+        let content = kept + &cut;
+        let count = "[... and 4 more matches in 4 other files";
+        let all = format!("{count}: src/f1.py, src/f2.py, src/f3.py, src/f4.py]");
+        let bare = format!("{count}]");
+        let store = InMemoryCcrStore::new();
+        // (rows a marker needs, highest ratio for a marker, store, reason for
+        // no marker, line)
+        for (min_matches, max_ratio, store, reason, line) in [
+            (5, 1.0, None, Some("no store provided"), &all),
+            (10, 1.0, None, Some("below min_matches_for_ccr"), &all),
+            (
+                10,
+                1.0,
+                Some(&store),
+                Some("below min_matches_for_ccr"),
+                &all,
+            ),
+            (
+                5,
+                0.1,
+                Some(&store),
+                Some("compression ratio too high"),
+                &all,
+            ),
+            (5, 1.0, Some(&store), None, &bare),
+        ] {
+            let cfg = SearchCompressorConfig {
+                max_files: 1,
+                min_matches_for_ccr: min_matches,
+                min_compression_ratio_for_ccr: max_ratio,
+                ..SearchCompressorConfig::default()
+            };
+            let (r, stats) = SearchCompressor::new(cfg).compress_with_store(
+                &content,
+                "",
+                1.0,
+                store.map(|s| s as &dyn CcrStore),
+            );
+            assert_eq!(r.compressed_match_count, 5);
+            assert_eq!(stats.ccr_skip_reason, reason);
+            assert_eq!(stats.ccr_emitted, reason.is_none());
+            assert!(
+                r.compressed.lines().any(|l| l == line),
+                "{reason:?}:\n{}",
+                r.compressed
+            );
+            assert!(r.compressed.len() < content.len(), "{reason:?}");
         }
     }
 
