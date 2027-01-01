@@ -338,6 +338,23 @@ def detect_loops(
     return loops
 
 
+def _digest_entry(lp: LoopPattern) -> str:
+    ref = f"loop_ref {lp.ref}, " if lp.ref else ""
+    return (
+        f'- [{ref}{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
+        f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
+        f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
+    )
+
+
+def creditable_loops(loops: list[LoopPattern], digest: str) -> list[LoopPattern]:
+    """Leave out loops whose reference the digest had no room to show.
+
+    The model cannot have meant one of those, so their reference is not valid.
+    """
+    return [lp for lp in loops if not lp.ref or _digest_entry(lp) in digest]
+
+
 def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = None) -> str:
     """Render detected loops as a high-priority digest section for the LLM.
 
@@ -364,12 +381,7 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
     used = sum(len(ln) + 1 for ln in header)  # each line plus its newline
     entries: list[str] = []
     for lp in loops:
-        ref = f"loop_ref {lp.ref}, " if lp.ref else ""
-        entry = (
-            f'- [{ref}{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
-            f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
-            f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
-        )
+        entry = _digest_entry(lp)
         used += len(entry) + 1
         if max_chars is not None and used > max_chars:
             break

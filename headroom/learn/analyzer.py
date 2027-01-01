@@ -37,7 +37,13 @@ from .lookups import (
     format_lookups_for_digest,
     measure_orientation,
 )
-from .loops import LoopPattern, apply_loop_weighting, detect_loops, format_loops_for_digest
+from .loops import (
+    LoopPattern,
+    apply_loop_weighting,
+    creditable_loops,
+    detect_loops,
+    format_loops_for_digest,
+)
 from .models import (
     AnalysisResult,
     ProjectInfo,
@@ -353,7 +359,7 @@ class SessionAnalyzer:
                 raw = _call_llm(digest, model, on_progress=on_progress)
                 result.recommendations = _parse_llm_response(raw)
                 # Weight loop guardrails above one-off rules using MEASURED waste.
-                apply_loop_weighting(result.recommendations, loops)
+                apply_loop_weighting(result.recommendations, creditable_loops(loops, digest))
                 result.recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
             except Exception as e:
                 if _is_prompt_too_long(e) and budget > _MIN_DIGEST_TOKENS:

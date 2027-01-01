@@ -31,6 +31,7 @@ from headroom.learn.loops import (
     _identity_input,
     _signature_tokens,
     apply_loop_weighting,
+    creditable_loops,
     detect_loops,
     format_loops_for_digest,
 )
@@ -844,6 +845,18 @@ class TestEditsOfOneFile:
     def test_unknown_reference_is_not_credited(self, ref: str):
         loops = self._loops(self._two_payloads())
         assert self._credit(loops, "Write settings.json once.", ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("name", ["settings.json", "line\nbreak.json"])
+    def test_reference_the_digest_left_out_is_not_credited(self, name: str):
+        calls = self._two_payloads()
+        for call in calls:
+            call.input_data["file_path"] = name
+        loops = self._loops(calls)
+        full = format_loops_for_digest(loops)
+        cut = format_loops_for_digest(loops, max_chars=len(full) - 10)
+        assert "loop_ref L1" in cut and "loop_ref L2" not in cut
+        assert creditable_loops(loops, full) == loops
+        assert creditable_loops(loops, cut) == loops[:1]
 
     def test_reference_on_a_rule_about_something_else_is_not_credited(self):
         loops = self._loops(self._two_payloads())
