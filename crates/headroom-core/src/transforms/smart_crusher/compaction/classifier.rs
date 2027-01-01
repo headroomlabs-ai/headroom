@@ -68,6 +68,11 @@ pub struct ClassifyConfig {
     /// guaranteed-lossless. Mirrors the row-drop path's `enable_ccr_marker`
     /// gate (see `crusher.rs`). Default: true.
     pub emit_opaque_markers: bool,
+    /// Readable text (anything but base64) longer than this stays in place.
+    /// `SmartCrusher` sets it to half the document: a string that *is* the
+    /// answer must not be hidden, or the model has to fetch it straight
+    /// back. Default: no limit.
+    pub text_max_bytes: usize,
 }
 
 impl Default for ClassifyConfig {
@@ -77,6 +82,7 @@ impl Default for ClassifyConfig {
             base64_alphabet_ratio: 0.95,
             html_min_open_brackets: 3,
             emit_opaque_markers: true,
+            text_max_bytes: usize::MAX,
         }
     }
 }
@@ -136,6 +142,10 @@ fn classify_string(s: &str, cfg: &ClassifyConfig) -> CellClass {
 
     if looks_like_base64(s, cfg.base64_alphabet_ratio) {
         return CellClass::Opaque(OpaqueKind::Base64Blob);
+    }
+
+    if s.len() > cfg.text_max_bytes {
+        return CellClass::Scalar;
     }
 
     if looks_like_html(s, cfg.html_min_open_brackets) {
