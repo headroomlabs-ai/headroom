@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
@@ -198,3 +200,90 @@ def test_search_output_keeps_line_structure():
     lines = out.split("\n")
     assert n == 1 and lines[0] == "src/bundle.js" and lines[1].startswith("1:!function")
     assert lines[2:] == ["2:export default x", "src/app.py", "10:def main():", ""]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "integration-test-results-linux-{}.log",
+        "/workspace/packages/module-{}/reports/coverage.json",
+        "/workspace/packages/module{}/Dockerfile",
+        "`main:src/components/table-{}/index.ts:30-42`,",
+    ],
+)
+def test_preserve_filename_lists_among_dense_lines(entry):
+    listing = " ".join(entry.format(i) for i in range(100))
+    assert elide_dense_lines(listing) == (listing, 0)
+    out, count = elide_dense_lines(f"{listing}\n{MINIFIED_JS}")
+    assert count == 1
+    assert out.splitlines()[0] == listing
+
+
+@pytest.mark.parametrize("pixel", [b"\xfc", b"\xfd", b"\xfe", b"\xff", b"\xff\x00\x00"])
+def test_unpadded_base64_buffer_still_elided(pixel):
+    raw = pixel * (120 * 120)
+    line = " ".join(base64.encodebytes(raw).decode().splitlines())
+    out, count = elide_dense_lines(line)
+    assert count == 1
+    assert len(out) < len(line)
+
+
+@pytest.mark.parametrize("pixel", [255, 254, 253, 252])
+@pytest.mark.parametrize("size", [48, 120])
+def test_flattened_base64_image_still_elided(pixel, size):
+    image = f"P5\n{size} {size}\n255\n".encode() + bytes([pixel]) * (size * size)
+    line = " ".join(base64.encodebytes(image).decode().splitlines())
+    out, count = elide_dense_lines(line)
+    assert count == 1
+    assert len(out) < len(line)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["/workspace/packages/component{}/Dockerfile", "/workspace{}/packages/build/Dockerfile"],
+)
+def test_repeated_absolute_paths_survive(entry):
+    paths = [entry.format(i) for i in range(40)]
+    line = " ".join(paths * 2)
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_fixed_width_log_names_survive_base64_width_check():
+    names = [f"{i:060d}.log" for i in range(40)]
+    line = " ".join(names)
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_fixed_width_absolute_paths_survive():
+    paths = [f"/workspace/{i:054d}/Dockerfile" for i in range(40)]
+    assert len(paths[0]) == 76
+    line = " ".join(paths)
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_repeated_directory_followed_by_parent_survives():
+    parent = "/workspace/packages/core"
+    child = f"{parent}/IntegrationTestResultsForLinuxArm64CI01"
+    line = " ".join([child] * 40 + [parent])
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_absolute_paths_with_short_final_entry_survive():
+    paths = [f"/cache/{i:064x}/meta" for i in range(40)]
+    line = " ".join([*paths, "/cache/fallback/meta"])
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_relative_paths_without_extensions_survive():
+    line = " ".join(f"packages/integration-test-module-{i:04}/Dockerfile" for i in range(80))
+    assert elide_dense_lines(line) == (line, 0)
+
+
+def test_slash_only_chunks_at_nonstandard_width_still_elided():
+    line = " ".join(["/" * 80] * 40)
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_long_encoded_chunks_still_elided():
+    line = " ".join(["ABc/DEF2" * 64] * 6)
+    assert elide_dense_lines(line)[1] == 1

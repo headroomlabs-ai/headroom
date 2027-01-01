@@ -208,21 +208,22 @@ async def test_streamed_tool_call_arrives_as_anthropic_events() -> None:
     assert [t["function"]["name"] for t in upstream.call_args.kwargs["tools"]] == ["get_weather"]
     assert [event["type"] for event in events] == [
         "message_start",
+        "upstream_answered",
         "content_block_start",
         "content_block_delta",
         "content_block_stop",
         "message_delta",
         "message_stop",
     ]
-    assert events[1]["content_block"] == {
+    assert events[2]["content_block"] == {
         "type": "tool_use",
         "id": "call_1",
         "name": "get_weather",
         "input": {},
     }
-    assert events[2]["delta"]["partial_json"] == '{"city": "Paris"}'
-    assert events[4]["delta"]["stop_reason"] == "tool_use"
-    assert events[4]["usage"] == {"output_tokens": 7, "input_tokens": 20}
+    assert events[3]["delta"]["partial_json"] == '{"city": "Paris"}'
+    assert events[5]["delta"]["stop_reason"] == "tool_use"
+    assert events[5]["usage"] == {"output_tokens": 7, "input_tokens": 20}
 
 
 def _tool_chunk(*, tool_call: Any = None, finish: str | None = None, usage: Any = None):

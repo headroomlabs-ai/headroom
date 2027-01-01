@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import click
 
+from headroom.binaries import which_outside_cwd
 from headroom.install.models import DeploymentManifest, ManagedMutation, ToolTarget
 from headroom.install.paths import openclaw_config_path
 from headroom.install.runtime import resolve_headroom_command
 
 
 def shutil_which(name: str) -> str | None:
-    from shutil import which
-
-    return which(name)
+    found = which_outside_cwd(name)
+    return str(found) if found else None
 
 
 def _invoke_openclaw(command: list[str]) -> None:

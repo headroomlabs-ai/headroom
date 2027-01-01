@@ -33,6 +33,7 @@ from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
 from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
+from headroom.memory.storage_router import ProjectKeyStrategy
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -288,6 +289,43 @@ def get_memory_injection_mode() -> MemoryInjectionMode:
     return memory_injection_mode_policy.resolve_memory_injection_mode(
         os.environ.get(_MEMORY_INJECTION_MODE_ENV)
     )
+
+
+def project_key_strategy_from_config(config: Any) -> ProjectKeyStrategy | None:
+    """Read the memory project-key strategy off a ``ProxyConfig``-like.
+
+    GH #4712: ``--memory-project-key=git`` keys a project on its git
+    repository instead of its directory. Returns ``None`` (meaning the
+    resolver default, ``cwd``) when unset or the config object predates
+    the field — handlers pass this to ``RequestContext`` so CCR scoping,
+    Codex resolution, and the memory router agree on one key.
+    """
+    raw = getattr(config, "memory_project_key_strategy", "") or ""
+    raw = str(raw).strip().lower()
+    if not raw or raw == "cwd":
+        return None
+    return ProjectKeyStrategy(mode=raw)
+
+
+def memory_storage_root_from_config(config: Any) -> str:
+    """Directory that holds the per-project memory stores, or "" for the default.
+
+    ``--memory-storage-root`` wins outright. An explicit ``--memory-db-path`` is
+    also the operator's choice of seed, so derive ``<db_dir>/memories`` from it:
+    git keying used to drop the flag and strand memories in
+    ``~/.headroom/memory`` (GH #4712 review). "" leaves the strategy default,
+    which git mode makes host-wide.
+
+    Paths are taken literally: a configured root or DB path with leading or
+    trailing spaces names that directory, so stripping is never applied here.
+    """
+    explicit = str(getattr(config, "memory_storage_root", "") or "")
+    if explicit:
+        return explicit
+    db_path = str(getattr(config, "memory_db_path", "") or "")
+    if db_path:
+        return str(Path(db_path).resolve().parent / "memories")
+    return ""
 
 
 def hash_query_for_log(query: str) -> str:
@@ -1540,6 +1578,9 @@ def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
 
 def parse_sse_events_from_byte_buffer(
     buf: bytearray,
+    scan_state: dict[str, Any] | None = None,
+    *,
+    max_event_size: int | None = None,
 ) -> list[tuple[str | None, str]]:
     """Drain complete ``event:`` + ``data:`` events from a bytes buffer.
 
@@ -1554,7 +1595,9 @@ def parse_sse_events_from_byte_buffer(
     ``decode("utf-8", errors="ignore")`` on a partial buffer; UTF-8
     multi-byte characters split across TCP reads will corrupt content.
     """
-    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(buf)
+    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(
+        buf, scan_state, max_event_size=max_event_size
+    )
 
 
 # Maximum message array length (prevents DoS from deeply nested payloads)
@@ -3068,7 +3111,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     """True when the request history already contains a ``headroom_retrieve`` call.
 
     Anthropic emits it as an assistant ``tool_use`` content block; OpenAI as an
-    assistant ``tool_calls[].function.name``. When such a reference is present in
+    assistant ``tool_calls[].function.name``; Responses as a ``function_call``
+    input item. When such a reference is present in
     history but the tool is not re-declared in ``tools``, the provider rejects
     the whole request (``400 Tool reference 'headroom_retrieve' not found``,
     #2440). Used to force sticky re-injection on the sessionless path.
@@ -3080,6 +3124,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        if msg.get("type") == "function_call" and msg.get("name") == CCR_TOOL_NAME:
+            return True
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
@@ -3103,7 +3149,7 @@ def history_references_ccr_tool(messages: Any) -> bool:
 
 def apply_session_sticky_ccr_tool(
     *,
-    provider: Literal["anthropic", "openai", "google"],
+    provider: Literal["anthropic", "openai", "openai_responses", "google"],
     session_id: str | None,
     request_id: str | None,
     existing_tools: list[dict[str, Any]] | None,
@@ -3136,8 +3182,11 @@ def apply_session_sticky_ccr_tool(
     """
     from headroom.ccr.tool_calls import client_retrieval_tool_name
 
-    if provider not in ("anthropic", "openai", "google"):
+    if provider not in ("anthropic", "openai", "openai_responses", "google"):
         raise ValueError(f"unsupported provider: {provider!r}")
+
+    if existing_tools and not isinstance(existing_tools, list):
+        return existing_tools, False  # malformed: the provider's to reject
 
     tools_out: list[dict[str, Any]] = list(existing_tools) if existing_tools else []
     # Only default Headroom aliases claim ownership, not arbitrary MCP servers.
@@ -3655,7 +3704,13 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     decompression or parse failure so callers can return a clean 400.
     """
     raw = await _read_request_body_bytes(request)
+    body = _parse_request_json(raw)
+    await apply_context_mode(raw, body)
+    return body
 
+
+def _parse_request_json(raw: bytes) -> dict[str, Any]:
+    """Parse and clean a decoded request body; see :func:`_read_request_json`."""
     # Decode and parse JSON
     try:
         text = raw.decode("utf-8")
@@ -3687,6 +3742,28 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
     return result
+
+
+async def apply_context_mode(raw: bytes, body: dict[str, Any]) -> bool:
+    """In CCR context mode, note the request and replace dead references.
+
+    True when ``body`` was changed.
+    """
+    from headroom.ccr import context_mode
+
+    if context_mode.current() is None:
+        return False
+    context_mode.note_request(raw, body)
+    if b"ccr:" not in raw and b"hash=" not in raw:
+        return False
+    from headroom.ccr.dead_ids import drop_dead_references
+
+    changed = await asyncio.to_thread(
+        drop_dead_references, body, lambda key: context_mode.SAVED.get(key) is not None
+    )
+    if changed:
+        logger.info("CCR: replaced unanswerable references in %d message(s)", changed)
+    return bool(changed)
 
 
 async def read_request_json_with_bytes(request: Request) -> tuple[dict[str, Any], bytes]:
@@ -3741,6 +3818,8 @@ async def read_request_json_with_bytes(request: Request) -> tuple[dict[str, Any]
 
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
+    if await apply_context_mode(raw, result):
+        raw = json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass")
     return result, raw
 
 
@@ -4479,7 +4558,9 @@ def inject_tool_search_deferral(
     deferred = 0
     dropped_cache_control = False
     dropped_marker: dict[str, Any] | None = None
-    last_resident_real: dict[str, Any] | None = None
+    # Index into ``out``, not the tool itself: relocating the breakpoint replaces
+    # that slot with a copy and never writes onto the caller's dict (#4172).
+    last_resident_real_idx: int | None = None
     resident_has_cache_control = False
 
     # Clients disagree on casing and leading namespace markers for the same tool:
@@ -4498,7 +4579,7 @@ def inject_tool_search_deferral(
             # tools stay resident and unchanged.
             out.append(tool)
             if isinstance(tool, dict) and not tool.get("type"):
-                last_resident_real = tool
+                last_resident_real_idx = len(out) - 1
                 resident_has_cache_control = resident_has_cache_control or bool(
                     tool.get("cache_control")
                 )
@@ -4520,11 +4601,69 @@ def inject_tool_search_deferral(
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
-    if dropped_cache_control and not resident_has_cache_control and last_resident_real is not None:
-        last_resident_real["cache_control"] = (
+    # The marker goes on a shallow copy so the caller's ``tools`` stay unchanged.
+    if (
+        dropped_cache_control
+        and not resident_has_cache_control
+        and last_resident_real_idx is not None
+    ):
+        anchored = dict(out[last_resident_real_idx])
+        anchored["cache_control"] = (
             dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
         )
+        out[last_resident_real_idx] = anchored
     return out
+
+
+def tool_search_deferral_enabled() -> bool:
+    """``HEADROOM_TOOL_SEARCH`` (default on); ``0`` opts out of core deferral."""
+    return os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "auto",
+    )
+
+
+def apply_tool_search_deferral(
+    tools: Any, tags: dict[str, Any], count_text: Callable[[str], int]
+) -> tuple[Any, int, int]:
+    """Core's Anthropic deferral plus its booking, shared by ``/v1/messages``
+    and the gateway contract. The caller has already decided the upstream
+    accepts the first-party shape.
+
+    Returns ``(tools, deferred_tools, deferred_tokens)``; ``tools`` comes back
+    by identity when nothing was deferred. ``tool_search_mode`` names WHO
+    deferred ("client" when the client already sends the search shape,
+    "headroom" when this did, "none" otherwise), so a stand-down is not
+    mistaken for the feature being off.
+
+    The saving is booked estimated, NOT realized: it is our own serialization
+    of what we asked the provider to defer, not a measurement of what it
+    excluded. ``usage`` carries no deferral field and ``count_tokens`` rejects
+    any request containing a tool-search tool, and an intermediary that
+    rebuilds the tools array (Bedrock Converse converters, gateway transforms)
+    drops ``defer_loading`` silently and still returns 200.
+    """
+    client_defers = request_already_defers_tools(tools)
+    deferred_tools = inject_tool_search_deferral(tools)
+    if deferred_tools is tools:
+        tags["tool_search_mode"] = "client" if client_defers else "none"
+        return tools, 0, 0
+    tags["tool_search_mode"] = "headroom"
+    deferred = [t for t in deferred_tools if isinstance(t, dict) and t.get("defer_loading")]
+    try:
+        saved_tokens = int(count_text(json.dumps(deferred, default=str)))
+    except Exception:  # a counter failure must not undo the deferral
+        logger.debug("tool search: deferred-token count failed; booking 0", exc_info=True)
+        saved_tokens = 0
+    tags["tool_search_deferred_tools"] = len(deferred)
+    tags["tool_search_deferred_tokens"] = saved_tokens
+    from headroom.proxy.savings_attribution import record_savings
+
+    record_savings(tags, "tool_search", tokens=saved_tokens, realized=False, estimated=True)
+    return deferred_tools, len(deferred), saved_tokens
 
 
 # ---------------------------------------------------------------------------
