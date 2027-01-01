@@ -1570,6 +1570,7 @@ class SavingsTracker:
             self._record_dimensions_locked(
                 attribution,
                 timestamp_dt=timestamp_dt,
+                requests_delta=n,
                 tokens_saved_delta=delta_tokens_saved,
                 tool_tokens_saved_delta=delta_tool_tokens_saved,
                 savings_usd_delta=delta_savings_usd,
@@ -1771,6 +1772,7 @@ class SavingsTracker:
         attribution: Mapping[str, str] | None,
         *,
         timestamp_dt: datetime,
+        requests_delta: int = 0,
         tokens_saved_delta: int = 0,
         tool_tokens_saved_delta: int = 0,
         savings_usd_delta: float = 0.0,
@@ -1801,7 +1803,7 @@ class SavingsTracker:
                 del dimensions[min(idle, key=lambda name: _dimension_rank(dimensions[name]))]
             labels = dimensions.setdefault(dim, {})
             entry = labels.setdefault(label, _empty_dimension_entry())
-            entry["requests"] += 1
+            entry["requests"] += max(requests_delta, 0)
             entry["tokens_saved"] += max(tokens_saved_delta, 0)
             entry["tool_tokens_saved"] += max(tool_tokens_saved_delta, 0)
             entry["compression_savings_usd"] = round(

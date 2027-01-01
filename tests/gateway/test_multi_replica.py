@@ -2736,3 +2736,87 @@ def test_left_rows_whose_claim_reply_was_lost_stay_findable(three_ledgers, monke
     for replica in (c, b, c, b):
         replica.portal.call(gateway_turn.book_left_over, replica.app.state.proxy)
     assert [ledger.output for ledger in ledgers] == [5, 7, 0]
+
+
+# --------------------------------------------------------------------------- #
+# Attribution labels are those of the request that opened the turn, never of   #
+# the request or sweep that books it                                           #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def labelled_ledgers(three_ledgers, monkeypatch):
+    """``three_ledgers``' clients: the first opens turns as team alpha, the
+    others relay as team bravo."""
+    monkeypatch.setenv("HEADROOM_ATTRIBUTION_DIMENSIONS", "team,project")
+    clients, _ = three_ledgers
+    clients[0].headers.update({"X-Headroom-Team": "alpha", "X-Headroom-Project": "web"})
+    for client in clients[1:]:
+        client.headers.update({"X-Headroom-Team": "bravo", "X-Headroom-Project": "other"})
+    return clients
+
+
+def _booked_labels(client: Any) -> dict[str, dict[str, tuple[int, int]]]:
+    """``{dimension: {label: (requests, input tokens)}}``, with the older
+    per-project totals beside the dimensions."""
+    snapshot = client.app.state.proxy.metrics.savings_tracker.snapshot()
+    return {
+        name: {label: (e["requests"], e["total_input_tokens"]) for label, e in entries.items()}
+        for name, entries in {**snapshot["by_dimension"], "projects": snapshot["projects"]}.items()
+    }
+
+
+def _all_as_alpha(requests: int, tokens: int) -> dict[str, dict[str, tuple[int, int]]]:
+    row = (requests, tokens)
+    return {"team": {"alpha": row}, "project": {"web": row}, "projects": {"web": row}}
+
+
+def test_a_relay_on_another_replica_books_the_turns_own_labels(labelled_ledgers):
+    a, b, _ = labelled_ledgers
+    turn_id = compress(a, _chat(big_tool_history(), "conv-labels")).json()["turn_id"]
+    assert _relay(b, turn_id).status_code == 200
+    assert _booked_labels(b) == _all_as_alpha(1, 900)
+
+
+@pytest.mark.parametrize("relayed_to", [0, 1])
+def test_a_late_relay_books_the_expired_turns_labels(labelled_ledgers, monkeypatch, relayed_to):
+    a = labelled_ledgers[0]
+    client = labelled_ledgers[relayed_to]
+    clock = FakeClock(monkeypatch, labelled_ledgers)
+    registry = a.app.state.proxy.gateway_turns
+    turn_id = compress(a, _chat(big_tool_history(), "conv-labels-late")).json()["turn_id"]
+    clock.advance(registry.ttl_seconds + 1)
+    a.portal.call(registry.sweep)
+    a.portal.call(_yield_loop)
+    estimate = _booked_labels(a)["team"]["alpha"][1]
+    client.headers.update({"X-Headroom-Team": "bravo", "X-Headroom-Project": "other"})
+    usage = {"prompt_tokens": estimate + 50, "completion_tokens": 7}
+    late = client.post("/v1/compress/response", json={"turn_id": turn_id, "usage": usage})
+    assert late.json()["status"] == "late"
+    # Only the prompt beyond the estimate, and never a second request.
+    assert _booked_labels(client) == (
+        _all_as_alpha(0, 50) if relayed_to else _all_as_alpha(1, estimate + 50)
+    )
+
+
+@pytest.mark.parametrize("recovered_by", ["retry", "sweep"])
+def test_rows_left_by_a_shutdown_keep_their_labels(labelled_ledgers, monkeypatch, recovered_by):
+    from headroom.proxy import gateway_turn
+
+    a, b, _ = labelled_ledgers
+    turn_id, final, _ = _shut_down_mid_batch(a, monkeypatch, row=2)
+    if recovered_by == "sweep":
+        b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+    else:
+        assert _relay_round(b, turn_id, 1, final).json()["status"] == "late"
+    assert _booked_labels(b) == _all_as_alpha(0, 1200)
+
+
+def test_every_call_of_a_re_driven_turn_counts_under_its_labels(labelled_ledgers):
+    a = labelled_ledgers[0]
+    turn_id = _open_redrive_turn(a)
+    first = _search_call({"prompt_tokens": 900, "completion_tokens": 5})
+    assert _relay_round(a, turn_id, 0, first).json()["action"] == "redrive"
+    final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
+    assert _relay_round(a, turn_id, 1, final).json()["action"] == "done"
+    assert _booked_labels(a) == _all_as_alpha(1, 2100)

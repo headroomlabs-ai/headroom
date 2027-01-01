@@ -375,10 +375,13 @@ class SharedTurns:
         if f"done:{turn_id}" in self._in_flight:
             self._unclaim(f"done:{turn_id}", int(CLAIM_LEASE_SECONDS * 1000))
 
-    def leave(self, turn_id: str, rows: list[dict[str, Any]]) -> bool:
-        """Keep ``rows`` this replica did not write for another to book."""
+    def leave(
+        self, turn_id: str, rows: list[dict[str, Any]], labels: dict[str, Any] | None = None
+    ) -> bool:
+        """Keep ``rows`` this replica did not write for another to book, with
+        the ``labels`` of the request they belong to."""
         name = f"left:{turn_id}:{uuid.uuid4().hex}"
-        record = {"turn_id": turn_id, "rows": rows}
+        record = {**(labels or {}), "turn_id": turn_id, "rows": rows}
         if self._put(self._prefix + name, record, LEFT_SECONDS) is not True:
             return False
         return (

@@ -891,6 +891,7 @@ class PrometheusMetrics:
         input_provider_reported: bool = False,
         project: str | None = None,
         client: str | None = None,
+        attribution: Mapping[str, str] | None = None,
     ) -> None:
         """Usage that arrived after its request was booked (a late gateway
         relay): token totals and the persisted savings ledgers, with nothing
@@ -936,6 +937,7 @@ class PrometheusMetrics:
                 provider=provider,
                 agent=client,
                 project=project,
+                attribution=attribution,
                 total_input_tokens=total_input_tokens,
                 total_input_cost_usd=total_input_cost_usd,
                 output_tokens=output_tokens,

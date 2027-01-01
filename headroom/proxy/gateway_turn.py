@@ -1151,6 +1151,37 @@ def _held_bytes(turn: PendingTurn) -> int:
     return held
 
 
+def _request_labels(turn: PendingTurn | None = None) -> dict[str, Any]:
+    """The attribution of ``turn``'s request half (default: the current request),
+    for a record booked where that request's context is gone: another replica,
+    or a relay that arrives after the turn expired."""
+    from headroom.proxy.attribution import get_current_attribution
+    from headroom.proxy.project_context import get_current_project
+
+    def read() -> dict[str, Any]:
+        return {"labels": dict(get_current_attribution()), "project": get_current_project()}
+
+    if turn is None:
+        return read()
+    return turn.context.copy().run(read) if turn.context is not None else {}
+
+
+def _bind_labels(record: dict[str, Any]) -> None:
+    """Replace the context's attribution with what :func:`_request_labels` kept
+    in ``record``; none for a record without any. Call it in a task or context
+    of the booking's own."""
+    from headroom.proxy.attribution import (
+        normalize_attribution,
+        set_current_attribution,
+        set_current_conversation,
+    )
+    from headroom.proxy.project_context import set_current_project
+
+    set_current_attribution(normalize_attribution(record.get("labels")))
+    set_current_project(record.get("project"))
+    set_current_conversation(None)
+
+
 def _forget_booking(bookings: dict[str, Any], turn_id: str, _task: Any) -> None:
     bookings.pop(turn_id, None)
 
@@ -1249,12 +1280,14 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
     """Leave a tombstone for a turn booked without usage, so its late relay
     can still book the usage (see :func:`book_late_relay`)."""
     relayed = bool(turn.call_usages)
+    bound = _request_labels(turn)
     tombstone = {
         "request_id": draft.request_id,
         "provider": draft.provider,
         "model": draft.model,
         "client": draft.client,
-        "project": draft.project,
+        "project": draft.project or bound.get("project"),
+        "labels": bound.get("labels"),
         # What the expiry booked as an estimated prompt (none once rounds
         # had relayed their billed usage); a late relay books only the
         # provider's input beyond it.
@@ -1392,7 +1425,7 @@ def leave_rows(proxy: Any, turn_id: str, rows: list[RequestOutcome]) -> None:
     # The budget holding an expiry's estimate ends with this process: the next
     # one books what the bill adds to that estimate, as any other replica does.
     records = [encode_outcome(dataclasses.replace(r, expiry_estimate_ref=None)) for r in rows]
-    if shared is None or not shared.leave(turn_id, records):
+    if shared is None or not shared.leave(turn_id, records, _request_labels()):
         logger.error(
             "gateway turn %s: %d usage row(s) not booked before shutdown are lost: %s",
             turn_id,
@@ -1420,6 +1453,7 @@ async def book_left_over(proxy: Any, turn_id: str | None = None) -> tuple[bool, 
             logger.warning("gateway turns: left rows %s unusable here (%s)", name, exc)
             shared.release_left(name)  # a replica of the version that wrote them can
             continue
+        _bind_labels(record)  # not those of the relay or sweep that found them
         try:
             await book_rows(proxy, str(record["turn_id"]), rows)
         except Exception:  # logged by book_rows; what failed may have run in part
@@ -1506,6 +1540,7 @@ async def book_late_relay(
             expiry_booked_input_tokens=booked,
             expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
         )
+        _bind_labels(tombstone)  # the turn's, not this relay's
         await book_rows(proxy, turn_id, [correction])
     logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
     return _late_answer(turn_id, usage)
@@ -2579,6 +2614,7 @@ def register_pending_turn(
             "model": model,
             "client": client,
             "wire_shape": wire_shape,
+            **_request_labels(),
         }
         stored = shared.put(turn_id, record, ttl)
         turn.shared = stored is True
@@ -2691,6 +2727,8 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None
         shared.unclaim(turn_id)  # its owner can still book its own copy
         return None, False
     now = time.time()
+    context = contextvars.Context()
+    context.run(_bind_labels, record)
     return PendingTurn(
         turn_id=turn_id,
         session_key=record.get("session_key"),
@@ -2706,6 +2744,7 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None
         client=record.get("client"),
         wire_shape=record.get("wire_shape"),
         claimed=True,
+        context=context,
     ), False
 
 

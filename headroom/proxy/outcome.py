@@ -574,13 +574,15 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
         return
     outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)
     billed = outcome.provider_input_tokens
+    project = outcome.project or get_current_project()
     record = getattr(handler.metrics, "record_usage_correction", None)
     if record is not None:
         await record(
             outcome.provider,
             model=outcome.model,
-            project=outcome.project or get_current_project(),
+            project=project,
             client=outcome.client,
+            attribution=_outcome_attribution(outcome, project),
             input_tokens=billed,
             output_tokens=outcome.output_tokens,
             cache_read_tokens=outcome.cache_read_tokens,
@@ -659,6 +661,45 @@ def _discovered_project(project: str, resolved: str | None) -> bool:
     return resolved is None or project != resolved
 
 
+def _outcome_attribution(outcome: RequestOutcome, project: str | None) -> dict[str, str]:
+    """The labels ``outcome`` books; ``project`` is its legacy project."""
+    from headroom.proxy.attribution import (
+        _builtin_label_applies,
+        dimension_enabled,
+        get_current_attribution,
+        merge_attribution,
+        normalize_attribution,
+    )
+
+    # Every attribution label for this request: what the middleware resolved,
+    # then what the handler knew, then the two legacy fields, so a project the
+    # handler identified late (Codex project context) wins over the header.
+    # The legacy fields win because ``projects`` and the ledger's ``client``
+    # key book them too, and the two spellings must not disagree. A dimension
+    # the operator turned off (``-client``) is still left out, and one whose
+    # resolver an extension replaced keeps the label that resolver gave. The
+    # legacy ``projects`` map and ledger ``client`` key still book what the
+    # proxy detected.
+    # What a handler supplies obeys the same switches as what it binds: a
+    # dimension that is off, or removed with ``-name``, is not booked from it.
+    handler_labels = {
+        name: label
+        for name, label in normalize_attribution(outcome.attribution).items()
+        if dimension_enabled(name)
+    }
+    bound_labels = get_current_attribution()
+    return merge_attribution(
+        bound_labels,
+        handler_labels,
+        {"project": project}
+        if project
+        and _discovered_project(project, bound_labels.get("project"))
+        and _builtin_label_applies("project")
+        else None,
+        {"client": outcome.client} if outcome.client and _builtin_label_applies("client") else None,
+    )
+
+
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     """Single funnel for per-request bookkeeping. The contract.
 
@@ -695,12 +736,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     from headroom.proxy.attribution import (
         _builtin_label_applies,
         booking_attribution,
-        dimension_enabled,
         enabled_dimensions,
-        get_current_attribution,
         get_current_conversation,
-        merge_attribution,
-        normalize_attribution,
     )
     from headroom.proxy.cost import _summarize_transforms
     from headroom.proxy.models import RequestLog
@@ -830,33 +867,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
 
-    # Every attribution label for this request: what the middleware resolved,
-    # then what the handler knew, then the two legacy fields, so a project the
-    # handler identified late (Codex project context) wins over the header.
-    # The legacy fields win because ``projects`` and the ledger's ``client``
-    # key book them too, and the two spellings must not disagree. A dimension
-    # the operator turned off (``-client``) is still left out, and one whose
-    # resolver an extension replaced keeps the label that resolver gave. The
-    # legacy ``projects`` map and ledger ``client`` key still book what the
-    # proxy detected.
-    # What a handler supplies obeys the same switches as what it binds: a
-    # dimension that is off, or removed with ``-name``, is not booked from it.
-    handler_labels = {
-        name: label
-        for name, label in normalize_attribution(outcome.attribution).items()
-        if dimension_enabled(name)
-    }
-    bound_labels = get_current_attribution()
-    attribution = merge_attribution(
-        bound_labels,
-        handler_labels,
-        {"project": project}
-        if project
-        and _discovered_project(project, bound_labels.get("project"))
-        and _builtin_label_applies("project")
-        else None,
-        {"client": outcome.client} if outcome.client and _builtin_label_applies("client") else None,
-    )
+    attribution = _outcome_attribution(outcome, project)
 
     # Savings that are new to this conversation: the part of this request's
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
