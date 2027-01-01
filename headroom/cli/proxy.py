@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 import click
 
 from headroom import paths as _paths
+from headroom._subprocess import python_child_env
 from headroom.providers.registry import (
     BackendUnavailableError,
     preflight_backend,
@@ -173,8 +174,13 @@ def _reexec_with_malloc_tuning() -> None:
     if not missing:
         return
     os.environ.update(missing)
-    # -P keeps the working directory off sys.path in the replacement process.
-    os.execv(sys.executable, [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]])
+    # -P keeps the working directory off sys.path and the env filter drops
+    # relative PYTHONPATH entries; both could otherwise shadow the package.
+    os.execve(
+        sys.executable,
+        [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]],
+        python_child_env(),
+    )
 
 
 def _get_env_int_optional(name: str) -> int | None:
@@ -1322,7 +1328,7 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
     is_flag=True,
     help="Disable all filesystem writes — run purely in-memory. "
     "For containerized / read-only / load-balanced deployments. "
-    "(env: HEADROOM_STATELESS=true)",
+    "(env: HEADROOM_STATE=no_content; deprecated alias: HEADROOM_STATELESS=1)",
 )
 @click.option(
     "--embedding-server/--no-embedding-server",
@@ -1666,9 +1672,33 @@ def proxy(
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and
     # child processes see the same answer as paths.process_is_stateless().
+    # Propagate the explicit --stateless CLI flag via _HEADROOM_CLI_STATELESS=1
+    # independently of HEADROOM_STATE / HEADROOM_STATELESS alias precedence so
+    # child processes stay stateless even when HEADROOM_STATE=full is set,
+    # without promoting flag-only --stateless into HEADROOM_STATE=no_content
+    # retention guards (unless the operator explicitly set HEADROOM_STATELESS
+    # without HEADROOM_STATE).
     if is_stateless:
         os.environ["HEADROOM_TOIN_BACKEND"] = "none"
+        operator_legacy_stateless = _paths.stateless_env_enabled(
+            os.environ.get("HEADROOM_STATELESS")
+        )
+        inherited_cli_stateless = (
+            os.environ.get("_HEADROOM_CLI_STATELESS") or ""
+        ).strip() == "1" and operator_legacy_stateless
+        if inherited_cli_stateless or (
+            stateless
+            and (
+                bool((os.environ.get("HEADROOM_STATE") or "").strip())
+                or not operator_legacy_stateless
+            )
+        ):
+            os.environ["_HEADROOM_CLI_STATELESS"] = "1"
+        else:
+            os.environ.pop("_HEADROOM_CLI_STATELESS", None)
         os.environ["HEADROOM_STATELESS"] = "1"
+    else:
+        os.environ.pop("_HEADROOM_CLI_STATELESS", None)
 
     # Licence token (HEADROOM_LICENSE; HEADROOM_LICENSE_KEY is a deprecated
     # alias). Having one set never enables outbound usage reporting: that

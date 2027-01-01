@@ -683,8 +683,9 @@ class ContextTracker:
         for rec in recommendations:
             try:
                 # Retrieval is by hash: proactive expansion always restores the
-                # full original content (no partial/search expansion).
-                entry = store.retrieve(rec.hash_key)
+                # full original content (no partial/search expansion). The
+                # model did not ask, so it is not a retrieval to learn from.
+                entry = store.retrieve(rec.hash_key, record=False)
                 if entry:
                     results.append(
                         {

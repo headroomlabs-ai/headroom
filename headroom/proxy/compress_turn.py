@@ -35,6 +35,7 @@ core does not.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -70,6 +71,8 @@ class FinishedTurn:
     #: ``tokens_saved`` (a gateway's output steering). The handler nets them
     #: from the saving, as it does a retrieve tool the proxy declared.
     proxy_cost_tokens: int = 0
+    #: HTTP headers for the answer (``x-headroom-replica`` …).
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -82,8 +85,15 @@ class CompressTurn(Protocol):
     def prepare(self, *, model_name: str, tags: dict[str, Any], config: Any) -> None:
         """Called once before the executor with the resolved model and tags."""
 
-    def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Executor side; see the module docstring for the exact moment."""
+    def transform(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Executor side; see the module docstring for the exact moment.
+
+        ``sent``: on a session turn, the messages last turn returned. A message
+        the turn's hooks changed inside that already-sent prefix is put back
+        (:func:`headroom.proxy.session_engine.restore_hook_prefix`) before any
+        history repair, so a repair is never undone."""
 
     @property
     def folded_messages(self) -> bool:
@@ -131,6 +141,25 @@ class CompressTurn(Protocol):
     ) -> bool:
         """The outcome is built. Return ``True`` to take ownership of recording
         it later; ``False`` and the handler records it now."""
+
+
+def run_turn_transform(
+    turn: CompressTurn,
+    messages: list[dict[str, Any]],
+    *,
+    sent: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Call ``turn.transform``, passing ``sent`` only to a turn that takes it.
+
+    ``sent`` came after the seam shipped; a third-party turn written to the
+    original ``transform(messages)`` contract keeps working without it."""
+    try:
+        params = inspect.signature(turn.transform).parameters.values()
+    except (TypeError, ValueError):
+        return turn.transform(messages)
+    if any(p.name == "sent" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return turn.transform(messages, sent=sent)
+    return turn.transform(messages)
 
 
 @runtime_checkable

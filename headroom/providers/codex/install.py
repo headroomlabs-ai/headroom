@@ -19,6 +19,7 @@ except ModuleNotFoundError:  # Python < 3.11
     import tomli as tomllib  # type: ignore[no-redef]
 
 from headroom._subprocess import run
+from headroom.binaries import which_outside_cwd
 from headroom.install.models import ConfigScope, DeploymentManifest, ManagedMutation, ToolTarget
 from headroom.install.paths import codex_config_path
 
@@ -75,10 +76,13 @@ def _codex_credential_store(config_dir: Path) -> str | None:
 
 
 def _codex_login_status(config_dir: Path) -> bool:
+    codex_bin = which_outside_cwd("codex")
+    if codex_bin is None:
+        return False
     env = {**os.environ, "CODEX_HOME": str(config_dir)}
     try:
         result = run(
-            ["codex", "login", "status"],
+            [str(codex_bin), "login", "status"],
             capture_output=True,
             check=False,
             text=True,

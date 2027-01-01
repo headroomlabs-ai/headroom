@@ -31,6 +31,7 @@ pytest.importorskip("fastapi")
 import httpx
 from fastapi.testclient import TestClient
 
+from headroom import paths
 from headroom.cache import prefix_tracker
 from headroom.cache.compression_store import get_compression_store, reset_compression_store
 from headroom.cache.prefix_tracker import PREFIX_STATE_FILE_ENV, SessionTrackerStore
@@ -365,12 +366,12 @@ def test_a_stateless_proxy_leaves_a_saved_snapshot_alone(
     assert _two_conversations().save_state(str(path)) == 2
     saved = path.read_text()
     monkeypatch.setenv(PREFIX_STATE_FILE_ENV, str(path))
-    monkeypatch.setenv("HEADROOM_STATELESS", "1")
-
-    _drive([])  # one stateless proxy start and graceful shutdown
+    with monkeypatch.context() as stateless_mp:
+        stateless_mp.setattr(paths, "_PROCESS_STATELESS", paths._PROCESS_STATELESS)
+        stateless_mp.setenv("HEADROOM_STATELESS", "1")
+        _drive([])  # one stateless proxy start and graceful shutdown
 
     assert path.read_text() == saved
-    monkeypatch.delenv("HEADROOM_STATELESS")
     assert SessionTrackerStore().load_state(str(path)) == 2
 
 

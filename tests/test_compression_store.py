@@ -159,6 +159,49 @@ def test_entry_status_reports_expiration_metadata():
     assert store.exists(hash_key) is False
 
 
+def test_strategy_of_reads_an_expired_entry_without_deleting_it():
+    """Telemetry asks which strategy wrote an entry. Asking must not change
+    what a later retrieval of the same hash is told."""
+    store = CompressionStore(default_ttl=1)
+
+    with patch("headroom.cache.compression_store.time.time", return_value=1000.0):
+        hash_key = store.store(original="payload", compressed="p", compression_strategy="log")
+
+    with patch("headroom.cache.compression_store.time.time", return_value=1002.0):
+        assert store.strategy_of(hash_key) == "log"
+        assert store.get_entry_status(hash_key)["status"] == "expired"
+    assert store.strategy_of("0" * 24) is None
+
+
+def test_strategy_of_does_not_hold_up_a_request_storing_an_entry():
+    """Telemetry reads strategies from its own thread. A slow backend read
+    there (a network round trip, on Redis) must not stall the request path."""
+    reading, release = threading.Event(), threading.Event()
+
+    class SlowRead(InMemoryBackend):
+        def get(self, hash_key: str) -> Any:
+            if hash_key == asked:
+                reading.set()
+                release.wait(5)
+            return super().get(hash_key)
+
+    asked = "0" * 24
+    store = CompressionStore(backend=SlowRead())
+    reader = threading.Thread(target=store.strategy_of, args=(asked,))
+    reader.start()
+    try:
+        assert reading.wait(5)
+        stored = threading.Thread(
+            target=store.store, kwargs={"original": "payload", "compressed": "p"}
+        )
+        stored.start()
+        stored.join(2)
+        assert not stored.is_alive(), "store() waited for a telemetry read"
+    finally:
+        release.set()
+        reader.join(5)
+
+
 # =============================================================================
 # Fixtures
 # =============================================================================

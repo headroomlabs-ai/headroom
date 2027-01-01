@@ -1483,3 +1483,26 @@ class TestProviderSpecificFormats:
         processed = await processor.process_results("batch_1", results, "google")
 
         assert processed[0].custom_id == "request-abc"
+
+
+@pytest.mark.asyncio
+async def test_thinking_after_a_hidden_retrieval_is_left_out_of_the_batch_result() -> None:
+    """It is signed over the retrieval, which the caller's history will not have."""
+    call = {"type": "tool_use", "id": "t1", "name": CCR_TOOL_NAME, "input": {"hash": "a" * 24}}
+    answer = {"type": "text", "text": "done"}
+    processor = BatchResultProcessor(MagicMock(spec=httpx.AsyncClient))
+    processor.ccr_handler.handle_response = AsyncMock(
+        return_value={
+            "content": [{"type": "thinking", "thinking": "", "signature": "sig-2"}, answer]
+        }
+    )
+    first = {"content": [{"type": "thinking", "thinking": "", "signature": "sig-1"}, call]}
+    request = MagicMock(custom_id="r1", messages=[], tools=[])
+    processed = await processor._process_single_result(
+        {"custom_id": "r1", "result": {"type": "succeeded", "message": first}},
+        first,
+        request,
+        MagicMock(),
+        "anthropic",
+    )
+    assert processed.result["result"]["message"]["content"] == [first["content"][0], answer]

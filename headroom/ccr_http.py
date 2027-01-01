@@ -110,6 +110,9 @@ class GatewayRetrieval(FileRetrieval):
         # Re-derive the storage key on every GET, even for a known valid URL.
         return hashlib.sha256((owner + handle).encode()).hexdigest() + Path(handle).suffix
 
+    def _link_root(self) -> str:
+        return f"{self.base_url}/v1/ccr/"
+
     # Preview, publication and the session manifest use the owner-scoped
     # storage key; the hint carries the handle a GET re-derives it from.
     def _reference(self, text: str) -> tuple[str, str]:
@@ -128,9 +131,7 @@ class GatewayRetrieval(FileRetrieval):
 
     def _hint(self, path: Path) -> str:
         # FILE_HINT_PREFIX also keeps the replay memo from caching a user's link.
-        return (
-            f"{FILE_HINT_PREFIX}GET {self.base_url}/v1/ccr/{path.name} with gateway authentication"
-        )
+        return f"{FILE_HINT_PREFIX}GET {self._link_root()}{path.name} with gateway authentication"
 
     def read(self, owner: str, handle: str, offset: int, limit: int | None) -> bytes | None:
         if not _HANDLE.fullmatch(handle):

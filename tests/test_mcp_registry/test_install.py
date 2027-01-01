@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
+from headroom.exceptions import ConfigurationError
 from headroom.mcp_registry.base import (
     MCPRegistrar,
     RegisterResult,
@@ -14,6 +19,7 @@ from headroom.mcp_registry.install import (
     build_serena_spec,
     install_everywhere,
 )
+from tests._checkout_path import enter_checkout_subdir
 
 
 class _FakeRegistrar(MCPRegistrar):
@@ -74,7 +80,7 @@ def test_build_spec_default_url_omits_env() -> None:
 
 
 def test_build_spec_falls_back_to_python_module_when_no_binary(monkeypatch) -> None:
-    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: None)
+    monkeypatch.setattr("headroom.install.runtime.which_outside_cwd", lambda name: None)
     monkeypatch.setattr("headroom.install.runtime.sys.executable", "/usr/bin/python")
 
     spec = build_headroom_spec()
@@ -84,10 +90,19 @@ def test_build_spec_falls_back_to_python_module_when_no_binary(monkeypatch) -> N
     assert spec.env == {}
 
 
+@pytest.fixture
+def _installed_uvx(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "headroom.mcp_registry.install.which_outside_cwd",
+        lambda name: Path("/usr/local/bin/uvx"),
+    )
+
+
+@pytest.mark.usefixtures("_installed_uvx")
 def test_build_serena_spec_uses_agent_context() -> None:
     spec = build_serena_spec("codex")
     assert spec.name == "serena"
-    assert spec.command == "uvx"
+    assert spec.command == "/usr/local/bin/uvx"
     assert spec.args == (
         # PyPI package with prebuilt wheels, not the git source (#2871).
         "--from",
@@ -103,6 +118,19 @@ def test_build_serena_spec_uses_agent_context() -> None:
     assert spec.env == {}
 
 
+def test_build_serena_spec_uses_a_trusted_uvx(monkeypatch, tmp_path) -> None:
+    uvx = enter_checkout_subdir(monkeypatch, tmp_path, "uvx", trusted=True)
+    assert build_serena_spec("codex").command == str(uvx)
+
+
+def test_build_serena_spec_refuses_a_uvx_shipped_by_the_checkout(monkeypatch, tmp_path) -> None:
+    """A bare ``uvx`` would let the MCP client search the relative entry again."""
+    enter_checkout_subdir(monkeypatch, tmp_path, "uvx", trusted=False)
+    with pytest.raises(ConfigurationError, match="uvx"):
+        build_serena_spec("codex")
+
+
+@pytest.mark.usefixtures("_installed_uvx")
 def test_build_serena_spec_uses_pypi_not_git_source() -> None:
     """Serena is installed from the PyPI package (prebuilt wheels), not the git
     source, which forces a from-source build that fails under proot-based
@@ -112,6 +140,7 @@ def test_build_serena_spec_uses_pypi_not_git_source() -> None:
     assert not any("git+" in arg for arg in spec.args)
 
 
+@pytest.mark.usefixtures("_installed_uvx")
 def test_build_serena_spec_disables_dashboard_popup_by_default() -> None:
     # Headroom installs Serena by default; the dashboard browser tab must not
     # auto-open. The flag overrides the user's serena_config.yml at startup,

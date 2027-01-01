@@ -10,6 +10,8 @@ arbitrary network client — they are gated to the loopback interface via
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -241,6 +243,59 @@ def test_cross_origin_post_rejected(path: str) -> None:
         content="{}",
     )
     assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("path", CSRF_GUARDED)
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:3000"])
+def test_cross_port_loopback_origin_post_rejected(path: str, origin: str) -> None:
+    resp = _loopback_client().post(
+        path,
+        headers={"Origin": origin, "Content-Type": "text/plain"},
+        content="{}",
+    )
+    assert resp.status_code == 403, resp.text
+
+
+def test_settings_post_from_another_loopback_port_rejected() -> None:
+    resp = _loopback_client().post(
+        "/settings",
+        json={"values": {}},
+        headers={"origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("path", ["/cache/clear", "/settings"])
+@pytest.mark.parametrize("env_name", ["HEADROOM_CORS_ORIGINS", "HEADROOM_WS_ORIGINS"])
+def test_origin_allowlists_do_not_authorize_mutating_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, env_name: str
+) -> None:
+    monkeypatch.setenv(env_name, "http://localhost:3000")
+    resp = _loopback_client().post(
+        path,
+        json={},
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost", "http://localhost:443"])
+def test_same_host_tls_reverse_proxy_with_loopback_host_allowed(base_url: str) -> None:
+    client = TestClient(_make_app(), base_url=base_url, client=("127.0.0.1", 12345))
+
+    allowed = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://localhost", "X-Forwarded-Proto": "https"},
+    )
+    refused = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://evil.example", "X-Forwarded-Proto": "https"},
+    )
+
+    assert allowed.status_code == 200, allowed.text
+    assert refused.status_code == 403, refused.text
 
 
 @pytest.mark.parametrize("path", CSRF_GUARDED)
@@ -631,6 +686,45 @@ def test_stats_per_request_metadata_is_loopback_only() -> None:
     local = _client(loopback=True).get("/stats").json()
     assert "recent_requests" in local
     assert "config" in local
+
+
+@pytest.mark.parametrize("path", ["/stats", "/stats?cached=1"])
+def test_stats_recent_cache_misses_are_loopback_only(path: str) -> None:
+    """The per-miss rows under prefix_cache.miss_attribution.recent name the
+    model and the changed tool, so they follow the recent_requests gate while
+    the cause counters stay public. With ``?cached=1`` the network call primes
+    the shared snapshot first: stripping must copy it, not mutate it, or the
+    loopback call after it would lose the rows."""
+    from types import SimpleNamespace
+
+    app = _make_app()
+    metrics = app.state.proxy.metrics
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic",
+            "prefix_change",
+            SimpleNamespace(
+                cause="tools_added",
+                cause_detail="tool:WebSearch",
+                idle_seconds=4.2,
+                rewrite_tokens=1200,
+                rewrite_usd=0.0045,
+            ),
+            model="claude-sonnet-4-5",
+        )
+    )
+
+    network = TestClient(app).get(path).json()
+    network_block = network["prefix_cache"]["miss_attribution"]
+    assert network_block["causes"] == {"tools_added": 1}
+    assert "recent" not in network_block
+
+    local = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+    local_block = local.get(path).json()["prefix_cache"]["miss_attribution"]
+    assert local_block["causes"] == {"tools_added": 1}
+    assert len(local_block["recent"]) == 1
+    assert local_block["recent"][0]["detail"] == "tool:WebSearch"
+    assert local_block["recent"][0]["model"] == "claude-sonnet-4-5"
 
 
 def test_stats_metadata_served_to_trusted_gateway_peer(

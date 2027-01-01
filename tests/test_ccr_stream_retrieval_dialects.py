@@ -29,7 +29,7 @@ from headroom.proxy.retrieval_stream import (  # noqa: E402
     NOT_RUN_OUTPUT,
     body_carries_ccr_marker,
 )
-from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app  # noqa: E402
 
 # A tool output the proxy compressed on an earlier turn: the bytes the client
 # sent then, which a retrieval must hand back exactly.
@@ -60,7 +60,8 @@ def _sse_response(raw: bytes) -> MagicMock:
     async def aiter_bytes(raw: bytes = raw):
         # Split mid-frame so the filter has to reassemble events.
         yield raw[:37]
-        yield raw[37:]
+        for start in range(37, len(raw), 8192):
+            yield raw[start : start + 8192]
 
     response.aiter_bytes = aiter_bytes
     response.aread = AsyncMock(return_value=b"")
@@ -428,6 +429,33 @@ def test_retrieval_is_served_in_stream_and_never_reaches_the_client(
         )
 
 
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_continuation_round_over_the_buffer_cap_still_bills_its_usage(
+    marker: str, dialect: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import headroom.proxy.helpers as helpers
+
+    outcomes: list[Any] = []
+    monkeypatch.setattr(
+        HeadroomProxy, "_record_request_outcome", AsyncMock(side_effect=outcomes.append)
+    )
+    monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", 20_000)
+    _, _, _, make_round, usage = DIALECTS[dialect]
+    padding = b": keep-alive\n\n" * 5_000
+    _turns(
+        dialect,
+        marker,
+        [
+            [
+                make_round("", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage),
+                padding + make_round("Line 2: E0425.", [], usage),
+            ]
+        ],
+    )
+
+    assert [outcome.output_tokens for outcome in outcomes] == [14]
+
+
 @pytest.mark.parametrize("dialect", sorted(DIALECTS))
 def test_tools_are_byte_identical_across_turns(marker: str, dialect: str) -> None:
     _, _, _, make_round, usage = DIALECTS[dialect]
@@ -438,7 +466,14 @@ def test_tools_are_byte_identical_across_turns(marker: str, dialect: str) -> Non
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses", "gemini"])
-def test_a_client_call_next_to_a_retrieval_is_answered_not_run(marker: str, dialect: str) -> None:
+def test_a_client_call_next_to_a_retrieval_is_answered_not_run(
+    marker: str, dialect: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "headroom.ccr.response_handler.note_server_retrieval",
+        lambda found, client_calls: served.append((found, client_calls)),
+    )
     _, _, _, make_round, usage = DIALECTS[dialect]
     calls = [
         ("call_bash", "Bash", {"command": "ls"}),
@@ -460,6 +495,7 @@ def test_a_client_call_next_to_a_retrieval_is_answered_not_run(marker: str, dial
     assert '"ls"' not in stream and "ls\\" not in stream, "the unrun client call stays hidden"
     assert "make" in stream, "the model's later call reaches the client"
     assert NOT_RUN_OUTPUT in json.dumps(continuation)
+    assert served == [(marker, 1)], "telemetry counts the retrieval and the call beside it"
     if dialect == "chat":
         call_frames = [
             json.loads(line[6:]) for line in stream.splitlines() if '"tool_calls": [{' in line
