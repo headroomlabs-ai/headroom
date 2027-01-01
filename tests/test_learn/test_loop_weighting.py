@@ -1072,6 +1072,11 @@ class TestEditsOfOneFile:
             '[file](./shipments.json "invoices.json")',
             "[file](./shipments.json 'see invoices.json')",
             "[file](./shipments.json (see invoices.json))",
+            "[file](./old%20invoices.json)",
+            "[file](/elsewhere/receipts%20and%20invoices.json)",
+            "[file](<./old invoices.json>)",
+            "D:./invoices.json",
+            "`D:./invoices.json`",
             "**`/elsewhere/receipts and invoices.json`**",
             "__`/elsewhere/receipts and invoices.json`__",
             "|`/elsewhere/receipts and invoices.json`|",
@@ -1082,6 +1087,25 @@ class TestEditsOfOneFile:
         paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
         loops = self._loops(self._repeat("Read", "file_path", *paths))
         assert self._credit(loops, f"Read {mention} once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "[the list](./old%20invoices.json)",
+            "[the list](<./old invoices.json>)",
+            '[the list](old%20invoices.json "the list")',
+        ],
+    )
+    def test_a_link_to_a_file_name_with_a_space_is_credited(self, link: str):
+        paths = [f"{self._LONG}{name}" for name in ("old invoices.json", "invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {link} once.", "L2") == (True, 3, 200)
+
+    def test_a_link_to_a_folder_with_brackets_is_credited(self):
+        names = ("archive(v2)/invoices.json", "archive(v2)/old invoices.json")
+        loops = self._loops(self._repeat("Read", "file_path", *(self._LONG + n for n in names)))
+        rule = "Read [the list](./archive(v2)/invoices.json) once."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
 
     def test_a_heading_with_a_slash_is_not_part_of_the_path(self):
         paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]

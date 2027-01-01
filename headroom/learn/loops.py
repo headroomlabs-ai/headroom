@@ -29,6 +29,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 from .models import Recommendation, SessionData, ToolCall
 
@@ -431,6 +432,10 @@ def _is_about_a_file(lp: LoopPattern) -> bool:
     return _IDENTITY_FIELDS.get(lp.tool.lower()) == ("file_path",)
 
 
+_LINK = re.compile(
+    r"\[[^\[\]\n]*\]\(\s*(<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))*)"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\)))?"
+)
 _OPEN_QUOTE = re.compile(r"(?:^|[\s(\[{=:,*_|>~])(?:`([^`\n]*)|\"([^\"\n]*)|'([^'\n]*))\Z")
 # What ends a path. In quotes, punctuation and words like "and" can be part of it.
 _PATH_END_IN_QUOTES = re.compile(r"&&|[|;]|\.\w+\s")
@@ -473,7 +478,8 @@ def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
             continue
         if first == 0 and re.search(r"\bfile://?/?\Z", before):
             return len(tail), True
-        if before.endswith("/") and not re.search(r"(?:^|[^\w./~-])(?:\.|\.\.\.|…)/\Z", before):
+        here = re.search(r"(?<!\b[A-Za-z]:)(?:^|(?<=[^\w./~-]))(?:\.|\.\.\.|…)/\Z", before)
+        if before.endswith("/") and not here:
             return 0, False
         if first and _in_another_path(before, path):
             return 0, False
@@ -484,9 +490,7 @@ def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
 def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
     """Whether *text* mentions the file of *lp* and gives more of it than of any other."""
     # A Markdown link names its destination, not what its label or title says.
-    title = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))"
-    text = re.sub(rf"(\]\([^()\s]+)\s+{title}\s*\)", r"\1)", text.replace("\\", "/"))
-    text = re.sub(r"\[[^\]\n]*\]\(", "(", text)
+    text = _LINK.sub(lambda link: f"(`{unquote(link[1].strip('<>'))}`", text.replace("\\", "/"))
     path, *theirs = (one.target.replace("\\", "/") for one in (lp, *others))
     name = path.rsplit("/", 1)[-1]
     return any(
