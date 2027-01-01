@@ -44,6 +44,17 @@ def test_compress_scores_caps_and_summarizes_search_results() -> None:
     assert "[... and 1 more matches in src/auth.py]" in result.compressed
 
 
+def test_files_without_a_kept_row_are_named() -> None:
+    """The model must see that the files it is shown are not all the files that matched."""
+    content = "\n".join(
+        f"src/f{f}.py:{i}:value = {f * i}" for f in range(1, 9) for i in range(1, 11)
+    )
+    result = SearchCompressor().compress(content)
+
+    assert "src/f6.py:1:" in result.compressed
+    assert "[... and 20 more matches in 2 other files: src/f7.py, src/f8.py]" in result.compressed
+
+
 def test_search_compressor_compress_paths_and_ccr() -> None:
     """Phase 3e.2: `compress()` is now a single Rust call, so this test
     exercises end-to-end behavior instead of monkeypatching internal

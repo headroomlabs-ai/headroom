@@ -32,7 +32,8 @@
 //! 5. Per-file selection: always-keep first/last (configurable), fill
 //!    remaining slots by score, sort survivors back to line order.
 //! 6. Format `file:line:content` lines + `[... and N more matches in
-//!    file]` summaries.
+//!    file]` summaries, then one line that names the files no row of
+//!    which was kept.
 //! 7. Optional CCR storage when `min_matches_for_ccr` cleared and
 //!    compression ratio < 0.8 — appends standard CCR marker.
 //!
@@ -686,6 +687,39 @@ impl SearchCompressor {
                     summaries.insert(file.clone(), summary);
                 }
             }
+        }
+
+        // A file with no kept row has no section to carry a summary. Name it
+        // here, or the output reads as if only the files above had matches.
+        let mut absent: Vec<&FileMatches> = original
+            .iter()
+            .filter(|(file, _)| !selected.contains_key(*file))
+            .map(|(_, fm)| fm)
+            .collect();
+        if !absent.is_empty() {
+            const MAX_SHOWN: usize = 8;
+            absent.sort_by_key(|fm| fm.order);
+            let omitted: usize = absent.iter().map(|fm| fm.matches.len()).sum();
+            let shown: Vec<&str> = absent
+                .iter()
+                .take(MAX_SHOWN)
+                .map(|fm| fm.file.as_str())
+                .collect();
+            let more = if absent.len() > MAX_SHOWN {
+                format!(", +{} more", absent.len() - MAX_SHOWN)
+            } else {
+                String::new()
+            };
+            if grouped && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!(
+                "[... and {} more matches in {} other files: {}{}]",
+                omitted,
+                absent.len(),
+                shown.join(", "),
+                more
+            ));
         }
 
         (lines.join("\n"), summaries)
@@ -1877,6 +1911,40 @@ logs/2026-05-04/app.log:7:ERROR bang";
                 "pkg4/mod.py"
             ]
         );
+    }
+
+    #[test]
+    fn files_without_a_kept_row_are_named() {
+        // 20 files, 20 matches each: the total cap is spent on the first six,
+        // and the other 14 used to vanish from the output without a word.
+        let content: String = (1..=20)
+            .flat_map(|f| (1..=20).map(move |i| format!("src/f{f}.py:{i}:value_{f}_{i} = {i}\n")))
+            .collect();
+        for group_by_file in [false, true] {
+            let cfg = SearchCompressorConfig {
+                group_by_file,
+                ..SearchCompressorConfig::default()
+            };
+            let (r, _) = SearchCompressor::new(cfg).compress(&content, "", 1.0);
+            let last = r.compressed.lines().last().unwrap();
+            assert_eq!(
+                last,
+                "[... and 280 more matches in 14 other files: src/f7.py, src/f8.py, src/f9.py, \
+                 src/f10.py, src/f11.py, src/f12.py, src/f13.py, src/f14.py, +6 more]",
+                "group_by_file={group_by_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_other_files_line_when_every_file_has_a_row() {
+        let content: String = (1..=3)
+            .flat_map(|f| (1..=9).map(move |i| format!("src/f{f}.py:{i}:value_{f}_{i} = {i}\n")))
+            .collect();
+        let (r, _) =
+            SearchCompressor::new(SearchCompressorConfig::default()).compress(&content, "", 1.0);
+        assert!(r.compressed.contains("more matches in src/f1.py"));
+        assert!(!r.compressed.contains("other files"), "{}", r.compressed);
     }
 
     #[test]
