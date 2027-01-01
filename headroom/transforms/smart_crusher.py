@@ -517,7 +517,7 @@ class SmartCrusher(Transform):
         # die with the request.
         state = context_mode.current()
         if state:
-            cache = state.crushers
+            cache = state.crushers.setdefault(self, {})
         else:
             cache = {} if context_mode.context_mode() else self._rust_by_lossless_only
         cached = cache.get(lossless_only)

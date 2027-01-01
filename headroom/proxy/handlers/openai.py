@@ -71,6 +71,7 @@ from headroom.proxy.memory_scope import (
     strip_injected_memory_for_snapshot,
 )
 from headroom.proxy.modes import is_cache_mode
+from headroom.proxy.output_savings_policy import _unwrap_response_create_body
 from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, STEERING_SUFFIX
 from headroom.proxy.provider_usage import (
     anthropic_cache_ttl_buckets,
@@ -101,7 +102,9 @@ from headroom.proxy.turn_hooks import (
     run_responses_create_hooks,
 )
 from headroom.proxy.turn_telemetry import (
+    TurnCapture,
     begin_turn,
+    capture_ws_frame,
     capturing_turn,
     note_cache_attribution,
     responses_conversation,
@@ -117,6 +120,7 @@ from headroom.proxy.ws_session_registry import (
     WebSocketSessionRegistry,
     WSSessionHandle,
 )
+from headroom.telemetry.turns import TURN_TAG
 
 if TYPE_CHECKING:
     from fastapi import Request, WebSocket
@@ -2506,6 +2510,24 @@ def _openai_responses_cache_split(
     )
 
 
+def _compress_capture_dialect(body: dict[str, Any]) -> str | None:
+    """The wire format the beacon reads a ``/v1/compress`` body in; None for
+    one its reader does not know (Gemini, Converse)."""
+    from headroom.proxy.gateway_native import view_shape
+    from headroom.proxy.gateway_responses import carries_view
+    from headroom.proxy.gateway_turn import provider_for_body
+
+    if view_shape(body):
+        return None
+    if carries_view(body):
+        return "openai_responses"
+    try:
+        provider = provider_for_body(body, str(body.get("model") or ""))
+    except TypeError:  # a malformed message, which compression answers for
+        return None
+    return "anthropic" if provider == "anthropic" else "openai_chat"
+
+
 _REWRITTEN_UNKEYED = "\0unkeyed"  # deferred bucket of rewritten frames naming no conversation
 
 
@@ -2534,6 +2556,8 @@ class _WsFrame:
     failed: bool = False
     # The stream_id lane it was sent on (None: the default lane).
     lane: str | None = None
+    # What the beacon reports of its request; its own, never absorbed.
+    capture: TurnCapture | None = None
 
     def absorb(self, other: _WsFrame) -> None:
         """Take ``other``'s savings (never its running total)."""
@@ -3409,9 +3433,14 @@ class OpenAIHandlerMixin:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") not in ("function_call", "custom_tool_call"):
+            # A native call has no name field: its type is its name.
+            native_name = {
+                "apply_patch_call": "apply_patch",
+                "local_shell_call": "local_shell",
+            }.get(str(item.get("type")))
+            if not native_name and item.get("type") not in ("function_call", "custom_tool_call"):
                 continue
-            name = item.get("name")
+            name = native_name or item.get("name")
             call_id = item.get("call_id")
             if name:
                 # Hermes deferred tools arrive wrapped as `tool_call` with
@@ -3488,34 +3517,34 @@ class OpenAIHandlerMixin:
         )
 
         read_command_by_call_id: dict[str, str] = {}
-        if read_protection_enabled():
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                item_type = item.get("type")
-                if item_type == "function_call":
-                    command = _tool_call_command_text(item.get("arguments"))
-                elif item_type == "local_shell_call":
-                    command = _tool_call_command_text(item.get("action"))
-                elif item_type == "custom_tool_call":
-                    # One script can run several commands; its single output is a
-                    # read when any of them is, or when one's cmd is not a string
-                    # literal and so might be (over-protecting only costs savings).
-                    commands = _custom_tool_call_commands(item.get("input"))
-                    command = next(
-                        (c for c in commands if c is not None and _is_read_command(c)),
-                        "exec_command(<cmd not a string literal>)" if None in commands else "",
-                    )
-                else:
-                    continue
-                call_id = item.get("call_id")
-                if (
-                    command
-                    and isinstance(call_id, str)
-                    and call_id
-                    and (item_type == "custom_tool_call" or _is_read_command(command))
-                ):
-                    read_command_by_call_id[call_id] = command
+        protect_reads = read_protection_enabled()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "function_call":
+                command = _tool_call_command_text(item.get("arguments"))
+            elif item_type == "local_shell_call":
+                command = _tool_call_command_text(item.get("action"))
+            elif item_type == "custom_tool_call":
+                # One script can run several commands; its single output is a
+                # read when any of them is, or when one's cmd is not a string
+                # literal and so might be (over-protecting only costs savings).
+                commands = _custom_tool_call_commands(item.get("input"))
+                command = next(
+                    (c for c in commands if c is not None and _is_read_command(c)),
+                    "exec_command(<cmd not a string literal>)" if None in commands else "",
+                )
+            else:
+                continue
+            call_id = item.get("call_id")
+            if (
+                command
+                and isinstance(call_id, str)
+                and call_id
+                and (item_type == "custom_tool_call" or _is_read_command(command))
+            ):
+                read_command_by_call_id[call_id] = command
         # Outputs protected by read-command detection. Also unioned into the
         # cross-turn dedup protection set below: a [↑…] fold of a read would
         # break the exact-bytes contract just like lossy compression would.
@@ -3545,7 +3574,11 @@ class OpenAIHandlerMixin:
                 call_id = item.get("call_id")
                 if isinstance(call_id, str) and call_id in headroom_retrieve_call_ids:
                     continue
-                if isinstance(call_id, str) and call_id in read_command_by_call_id:
+                if (
+                    protect_reads
+                    and isinstance(call_id, str)
+                    and call_id in read_command_by_call_id
+                ):
                     # Finalize by CONTENT (same gate as ContentRouter.apply):
                     # protect unless the output is confidently non-code DATA.
                     if _read_output_should_be_protected(
@@ -3941,6 +3974,34 @@ class OpenAIHandlerMixin:
                 tokens_saved_total += dd_saved
                 if "router:responses_cross_turn_dedup" not in transforms:
                     transforms.append("router:responses_cross_turn_dedup")
+
+        # After dedup: a short name means something else in each output. An output
+        # sent without its call (previous_response_id) may be a file read, so it stays.
+        nameable_call_ids = {
+            item["call_id"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type")
+            in ("function_call", "local_shell_call", "custom_tool_call", "apply_patch_call")
+            and isinstance(item.get("call_id"), str)
+            and item["call_id"]
+        } - (read_command_by_call_id.keys() | byte_exact_call_ids | excluded_call_ids)
+        for item_idx, slot_ref, _original in candidates:
+            named_item = updated_items[item_idx]
+            if (
+                named_item.get("type") not in self.OPENAI_RESPONSES_OUTPUT_TYPES
+                or not isinstance(named_item.get("call_id"), str)
+                or named_item["call_id"] not in nameable_call_ids
+            ):
+                continue
+            named = router.named_repeats(
+                {slot: text for text, slot in _slot_texts(named_item)}.get(slot_ref), tokenizer
+            )
+            if named is not None and _set_slot_text(named_item, slot_ref, named[0]):
+                modified = True
+                tokens_saved_total += named[1]
+                if "router:name_repeats" not in transforms:
+                    transforms.append("router:name_repeats")
 
         return (
             updated,
@@ -7203,6 +7264,7 @@ class OpenAIHandlerMixin:
                         max_frozen_messages=max_frozen_messages_for_injected_memory(
                             memory_injected_text
                         ),
+                        rejected=not 200 <= response.status_code < 300,
                     )
 
                 # OpenAI has no write penalty — uncached = total - cached
@@ -9748,6 +9810,8 @@ class OpenAIHandlerMixin:
                 # deregister / metrics / stage-timings emission as usual.
                 return
 
+            first_msg_received = first_msg_raw
+
             # The standalone Rust proxy has a native Responses path, but the
             # CLI runtime runs this Python proxy. Compress eligible
             # `response.create` frames through the shared Python
@@ -9902,6 +9966,7 @@ class OpenAIHandlerMixin:
             # Each response.create sent upstream with its savings, paired with
             # its own response: a turn's record books the frame that completed.
             ws_measures = _WsTurnMeasures()
+            ws_fallback_capture: TurnCapture | None = None
 
             def _ws_frame() -> _WsFrame:
                 """The client frame about to go upstream: what compression found
@@ -9921,6 +9986,20 @@ class OpenAIHandlerMixin:
                 ws_turn_savings.clear()
                 ws_turn_tool_tags.clear()
                 return frame
+
+            def _capture_ws_turn(
+                create: dict[str, Any], received: str, sent: str
+            ) -> TurnCapture | None:
+                """Describe the client's ``create`` frame for the beacon."""
+                request_body = _unwrap_response_create_body(create)
+                return capture_ws_frame(
+                    received,
+                    sent,
+                    model=request_body.get("model"),
+                    url=upstream_url,
+                    wrapped=request_body is not create,
+                    session_id=ws_savings_identity,
+                )
 
             try:
                 body = json.loads(first_msg_raw)
@@ -10908,9 +10987,14 @@ class OpenAIHandlerMixin:
                             raise
                         self._notify_ws_upstream_observers(upstream_url, upstream_headers, payload)
 
+                    first_msg_raw = _strip_codex_lite_metadata(first_msg_raw)
                     if first_frame_is_create:
-                        ws_measures.sent(_ws_frame(), _ws_create_lane(body))
-                    await _send_upstream(_strip_codex_lite_metadata(first_msg_raw))
+                        first_frame = _ws_frame()
+                        first_frame.capture = _capture_ws_turn(
+                            body, first_msg_received, first_msg_raw
+                        )
+                        ws_measures.sent(first_frame, _ws_create_lane(body))
+                    await _send_upstream(first_msg_raw)
 
                     # Unit 3: flag the upstream side flips on seeing
                     # ``response.completed`` so the outer cause
@@ -11258,7 +11342,7 @@ class OpenAIHandlerMixin:
                         client_frame_index = 1
                         try:
                             while True:
-                                msg = await websocket.receive_text()
+                                msg = received_msg = await websocket.receive_text()
                                 client_frame_index += 1
                                 ws_client_frames_total += 1
                                 if session_handle is not None:
@@ -11422,11 +11506,16 @@ class OpenAIHandlerMixin:
                                         "transforms_applied": transforms_applied,
                                     },
                                 )
+                                msg = _strip_codex_lite_metadata(msg)
                                 if ws_last_client_frame_type == "response.create":
-                                    ws_measures.sent(
-                                        _ws_frame(), _ws_create_lane(_inbound_frame_body)
+                                    client_frame = _ws_frame()
+                                    client_frame.capture = _capture_ws_turn(
+                                        _inbound_frame_body, received_msg, msg
                                     )
-                                await _send_upstream(_strip_codex_lite_metadata(msg))
+                                    ws_measures.sent(
+                                        client_frame, _ws_create_lane(_inbound_frame_body)
+                                    )
+                                await _send_upstream(msg)
                         except asyncio.CancelledError:
                             # Explicit cancel from the outer
                             # orchestrator — re-raise so
@@ -11634,6 +11723,8 @@ class OpenAIHandlerMixin:
                                 turn_tags = {**ws_tags, **booking.tool_tags}
                                 if booking.rows:
                                     turn_tags[SAVINGS_ATTRIBUTION_TAG] = booking.rows
+                                if booking.capture is not None:
+                                    turn_tags[TURN_TAG] = booking.capture
                             if input_delta > 0:
                                 turn_transforms = tuple(
                                     label
@@ -12264,6 +12355,8 @@ class OpenAIHandlerMixin:
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
                 await describe_upstream_failure_async(ws_err, upstream_url)
+                if first_frame_is_create:
+                    ws_fallback_capture = _capture_ws_turn(body, first_msg_received, first_msg_raw)
                 (
                     fb_input_tokens,
                     fb_output_tokens,
@@ -12364,6 +12457,10 @@ class OpenAIHandlerMixin:
                 ws_session_tags.update(unbooked.tool_tags)
                 if unbooked.rows:
                     ws_session_tags[SAVINGS_ATTRIBUTION_TAG] = unbooked.rows
+            if ws_fallback_capture is not None:
+                # Over HTTP the session is one turn, and this is its record,
+                # with usage or, when the provider refused it, without.
+                ws_session_tags[TURN_TAG] = ws_fallback_capture
             if (
                 residual_input_tokens > 0
                 or residual_output_tokens > 0
@@ -12994,7 +13091,13 @@ class OpenAIHandlerMixin:
         from headroom.proxy.gateway_responses import lift_additional_tools as lift_responses_tools
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
         from headroom.proxy.gateway_turn import provider_for_body
-        from headroom.proxy.helpers import RequestBodyTooLarge, _read_request_json
+        from headroom.proxy.helpers import (
+            RequestBodyTooLarge,
+            _parse_request_json,
+            _read_request_body_bytes,
+            _read_request_json,
+            apply_context_mode,
+        )
         from headroom.tokenizers.base import hook_token_counts
 
         def _compress_response(
@@ -13058,7 +13161,12 @@ class OpenAIHandlerMixin:
             return _compress_response(_bypass_payload)
 
         try:
-            body = await _read_request_json(request)
+            original_body_bytes = await _read_request_body_bytes(request)
+            body = _parse_request_json(original_body_bytes)
+            options = body.get("config")
+            # ``config.optimize: false`` gets its turn back as sent.
+            if not (isinstance(options, dict) and options.get("optimize") is False):
+                await apply_context_mode(original_body_bytes, body)
         except RequestBodyTooLarge:
             raise
         except Exception:
@@ -13164,6 +13272,14 @@ class OpenAIHandlerMixin:
         if _warming:
             tags[READINESS_WARMING_LABEL] = "1"
         client = classify_client(headers)
+        _capture_dialect = _compress_capture_dialect(body)
+        if _capture_dialect is not None:
+            begin_turn(
+                tags,
+                dialect=_capture_dialect,
+                inbound=original_body_bytes,
+                model=model,
+            )
         # Initialized before the try so the TimeoutError handler can branch on
         # it even if the failure happened before session parsing.
         session_id = None
@@ -13471,15 +13587,17 @@ class OpenAIHandlerMixin:
                     _session_cache_ttl = anthropic_cache_ttl_seconds(
                         model_name, messages, body.get("system")
                     )
+                # Idle since the last turn, not the last confirmed cache use: a
+                # gateway need not relay usage, and then nothing confirms any.
+                _last_turn = self.session_tracker_store.peek(_session_key)
+                _idle_seconds = _last_turn.seconds_since_activity() if _last_turn else 0.0
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider, _session_cache_ttl
                 )
                 # With the idle gap since the last turn, the cache TTL lets the
                 # net-cost gate (off unless HEADROOM_NET_COST_POLICY) see a
                 # provider cache that has lapsed, as on the proxy door.
-                pipeline_kwargs["idle_seconds"] = getattr(
-                    session_tracker, "_idle_seconds_at_fetch", 0.0
-                )
+                pipeline_kwargs["idle_seconds"] = _idle_seconds
                 pipeline_kwargs["cache_ttl_seconds"] = _session_cache_ttl
                 # The user's question lets transforms keep the tool-output
                 # rows relevant to it, as on the proxy door. It changes every
@@ -14003,6 +14121,15 @@ class OpenAIHandlerMixin:
                 tags=tags,
                 client=client,
             )
+            _capture = tags.get(TURN_TAG)
+            if _capture is not None:
+                _answered = _finished.fields.get("body") if _finished is not None else None
+                if isinstance(_answered, dict):
+                    _capture.note_answered_body(_answered)
+                elif _capture_dialect != "openai_responses":
+                    _capture.note_answered_body({**body, "messages": final_messages})
+                # Else only a chat view of a Responses body goes back: there
+                # is no request to describe, and the turn counts as skipped.
             # A claimed turn may take ownership of the outcome (a gateway waits
             # for the relayed usage); otherwise it is recorded now.
             _deferred = False
@@ -14352,6 +14479,7 @@ class OpenAIHandlerMixin:
                     cache_write_tokens=cache_write,
                     messages=last_returned,
                     original_messages=tracker.get_last_original_messages(),
+                    cache_usage_reported=_both_present,
                 )
                 if shared is not None:
                     shared.publish(self.session_tracker_store, _session_key, tracker)

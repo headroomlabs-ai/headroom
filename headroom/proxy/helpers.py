@@ -3704,7 +3704,13 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     decompression or parse failure so callers can return a clean 400.
     """
     raw = await _read_request_body_bytes(request)
+    body = _parse_request_json(raw)
+    await apply_context_mode(raw, body)
+    return body
 
+
+def _parse_request_json(raw: bytes) -> dict[str, Any]:
+    """Parse and clean a decoded request body; see :func:`_read_request_json`."""
     # Decode and parse JSON
     try:
         text = raw.decode("utf-8")
@@ -3735,11 +3741,10 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
 
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
-    await _apply_context_mode(raw, result)
     return result
 
 
-async def _apply_context_mode(raw: bytes, body: dict[str, Any]) -> bool:
+async def apply_context_mode(raw: bytes, body: dict[str, Any]) -> bool:
     """In CCR context mode, note the request and replace dead references.
 
     True when ``body`` was changed.
@@ -3813,7 +3818,7 @@ async def read_request_json_with_bytes(request: Request) -> tuple[dict[str, Any]
 
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
-    if await _apply_context_mode(raw, result):
+    if await apply_context_mode(raw, result):
         raw = json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass")
     return result, raw
 

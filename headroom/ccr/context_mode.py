@@ -30,7 +30,6 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -59,13 +58,13 @@ def use_proxy_default() -> None:
     _in_proxy = True
 
 
-def _setting() -> str:
+def _mode() -> str:
     return os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower()
 
 
 def selected() -> bool:
     """True when this configuration puts a proxy in context mode."""
-    if _setting() not in ("", "context"):
+    if _mode() not in ("", "context"):
         return False
     return not (
         os.getenv("HEADROOM_CCR_BACKEND", "").strip()
@@ -74,7 +73,7 @@ def selected() -> bool:
 
 
 def context_mode() -> bool:
-    return selected() and (_in_proxy or _setting() == "context")
+    return selected() and (_in_proxy or _mode() == "context")
 
 
 def late_copy() -> bool:
@@ -87,77 +86,174 @@ def _size(entry: CompressionEntry) -> int:
     return len(entry.original_content.encode("utf-8", "surrogatepass"))
 
 
+def _setting(name: str, default: int, least: int) -> int:
+    """An integer setting; a bad value must not cost a request its originals."""
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw or default)
+    except ValueError:
+        value = least - 1
+    if value < least:
+        logger.warning(
+            "%s=%r is not an integer of at least %d; using %d", name, raw, least, default
+        )
+        return default
+    return value
+
+
+def _limit(key: str, entry: CompressionEntry) -> int:
+    limit = _setting("HEADROOM_CCR_COPY_MAX_BYTES", DEFAULT_COPY_MAX_BYTES, least=0)
+    if _size(entry) > limit:
+        logger.warning("CCR copy of %s exceeds %d bytes; not saved", safe_id(key), limit)
+    return limit
+
+
+def _original_only(entry: CompressionEntry) -> CompressionEntry:
+    """What retrieval needs; the text left out would not count toward the cap."""
+    return replace(entry, compressed_content="", query_context=None, search_queries=[])
+
+
+def _restarted(entry: CompressionEntry) -> CompressionEntry:
+    ttl = _setting("HEADROOM_CCR_COPY_TTL_SECONDS", DEFAULT_COPY_TTL_SECONDS, least=1)
+    return replace(entry, created_at=time.time(), ttl=ttl)
+
+
 class SavedCopy:
-    """Originals that outlive their request: byte capped, expiring, memory only."""
+    """Originals that outlive their request: byte capped, expiring, memory only.
+
+    A copy that a cut depends on is *held* by its request: its bytes stay
+    reserved and it neither expires nor makes room until :meth:`release`. After
+    that, with the late copy, it is *required*: it expires, but still never
+    makes room. Any other copy is optional and may make room for a newer one.
+    """
 
     def __init__(self) -> None:
+        #: Released and optional copies, oldest first.
         self._entries: OrderedDict[str, CompressionEntry] = OrderedDict()
+        self._required: set[str] = set()
+        self._held: dict[str, tuple[CompressionEntry, set[RequestState]]] = {}
         self._bytes = 0
         self._lock = threading.Lock()
 
     def purge(self) -> None:
         """Free expired copies. One TTL for all, so the oldest expire first."""
         with self._lock:
-            while self._entries and next(iter(self._entries.values())).is_expired():
-                self._drop(next(iter(self._entries)))
+            self._purge()
 
-    def put(self, key: str, entry: CompressionEntry, protect: Collection[str] = ()) -> bool:
-        """Save a copy; False when it does not fit.
+    def _purge(self) -> None:
+        while self._entries and next(iter(self._entries.values())).is_expired():
+            self._drop(next(iter(self._entries)))
 
-        Older copies make room, except those in ``protect``.
+    def hold(self, key: str, entry: CompressionEntry, owner: RequestState) -> bool:
+        """Reserve a copy until ``owner`` ends; False when it does not fit.
+
+        Also False once ``owner`` ended: a timed-out compression keeps running
+        in its worker thread, and nothing would release what it holds.
         """
-        limit = int(os.getenv("HEADROOM_CCR_COPY_MAX_BYTES") or DEFAULT_COPY_MAX_BYTES)
-        ttl = int(os.getenv("HEADROOM_CCR_COPY_TTL_SECONDS") or DEFAULT_COPY_TTL_SECONDS)
-        if _size(entry) > limit:
-            logger.warning("CCR copy of %s exceeds %d bytes; not saved", safe_id(key), limit)
-            return False
-        self.purge()
         with self._lock:
-            self._drop(key)
-            room, evicted = limit - self._bytes - _size(entry), []
-            for old, saved in self._entries.items():
-                if room >= 0:
-                    break
-                if old not in protect:
-                    evicted.append(old)
-                    room += _size(saved)
-            if room < 0:
+            if owner.ended:
                 return False
-            for old in evicted:
+            self._purge()
+            if key in self._held:
+                self._held[key][1].add(owner)
+                return True
+            evicted = self._make_room(key, entry)
+            if evicted is None:
+                return False
+            for old in [*evicted, key]:
                 self._drop(old)
-            self._entries[key] = replace(entry, created_at=time.time(), ttl=ttl)
+            self._held[key] = (_original_only(entry), {owner})
             self._bytes += _size(entry)
+            return True
+
+    def release(self, owner: RequestState) -> None:
+        """End ``owner``'s holds. A copy's time starts when its last hold ends."""
+        with self._lock:
+            owner.ended = True
+            for key in [k for k, (_, owners) in self._held.items() if owner in owners]:
+                entry, owners = self._held[key]
+                owners.discard(owner)
+                if not owners:
+                    del self._held[key]
+                    self._entries[key] = _restarted(entry)
+                    if late_copy():
+                        self._required.add(key)
+
+    def _make_room(
+        self, key: str, entry: CompressionEntry, optional: bool = False
+    ) -> list[str] | None:
+        """Copies to drop, oldest first, so ``entry`` fits; None when it cannot.
+
+        The late copy only drops optional copies, and only for another one. The
+        default copy drops its oldest when full, as the saved store does.
+        """
+        room = _limit(key, entry) - self._bytes + self._saved_size(key) - _size(entry)
+        evicted: list[str] = []
+        for old, saved in self._entries.items():
+            if room >= 0 or (late_copy() and not optional):
+                break
+            if old != key and old not in self._required:
+                evicted.append(old)
+                room += _size(saved)
+        return evicted if room >= 0 else None
+
+    def put(self, key: str, entry: CompressionEntry, required: bool = False) -> bool:
+        """Save a copy no cut depends on; False when it does not fit."""
+        with self._lock:
+            self._purge()
+            if key in self._held:
+                return True
+            evicted = self._make_room(key, entry, optional=True)
+            if evicted is None:
+                return False
+            required = required or key in self._required
+            for old in [*evicted, key]:
+                self._drop(old)
+            self._entries[key] = _restarted(_original_only(entry))
+            self._bytes += _size(entry)
+            if required:
+                self._required.add(key)
             return True
 
     def get(self, key: str) -> CompressionEntry | None:
         with self._lock:
+            if key in self._held:
+                return _restarted(self._held[key][0])  # the store checks its age
             entry = self._entries.get(key)
             if entry is not None and entry.is_expired():
                 self._drop(key)
                 return None
             return entry
 
+    def _saved_size(self, key: str) -> int:
+        return _size(self._entries[key]) if key in self._entries else 0
+
     def _drop(self, key: str) -> None:
         entry = self._entries.pop(key, None)
+        self._required.discard(key)
         if entry is not None:
             self._bytes -= _size(entry)
 
     def delete(self, key: str) -> None:
+        """Forget a copy, unless a request in progress still holds it."""
         with self._lock:
             self._drop(key)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._required.clear()
+            self._held.clear()
             self._bytes = 0
 
     def keys(self) -> list[str]:
         with self._lock:
-            return list(self._entries)
+            return [*self._entries, *self._held]
 
     def stats(self) -> dict[str, int]:
         with self._lock:
-            return {"copy_entries": len(self._entries), "copy_bytes": self._bytes}
+            count = len(self._entries) + len(self._held)
+            return {"copy_entries": count, "copy_bytes": self._bytes}
 
 
 SAVED = SavedCopy()
@@ -170,12 +266,13 @@ def has_own_retrieval_tool(body: dict[str, Any]) -> bool:
     return client_retrieval_tool_name(body.get("tools")) not in (None, CCR_TOOL_NAME)
 
 
-@dataclass
+@dataclass(eq=False)  # it owns its holds, so it is compared by identity
 class RequestState:
     path: str = ""
     raw: bytes = b""
     entries: dict[str, CompressionEntry] = field(default_factory=dict)
-    crushers: dict[bool, Any] = field(default_factory=dict)
+    #: Rust crushers per SmartCrusher, as each has its own settings.
+    crushers: dict[Any, dict[bool, Any]] = field(default_factory=dict)
     live: set[str] = field(default_factory=set)
     #: The client relies on history the provider holds and will not resend it.
     no_resend: bool = False
@@ -186,6 +283,8 @@ class RequestState:
     same_named_tool: bool = False
     #: A ``/v1/compress`` call: a later retrieval will not see its messages.
     compression_only: bool = False
+    #: Set when the request released its copies; it can hold no more.
+    ended: bool = False
     _history: HistoryIndex | None = None
 
     @property
@@ -197,16 +296,7 @@ class RequestState:
     def copy_for_them(self) -> bool:
         """By default, those who cannot read the request keep today's copy."""
         wanted = self.own_tool or self.compression_only or self.same_named_tool
-        return wanted and _setting() == "" and state_level() != "none"
-
-    @property
-    def protected(self) -> Collection[str]:
-        """Copies that must not make room for a cut of this request.
-
-        With the late copy, all of them: any may be the only original behind a
-        marker in use. The default copy drops its oldest when full, as the store does.
-        """
-        return set(SAVED.keys()) if late_copy() else self.entries
+        return wanted and _mode() == "" and state_level() != "none"
 
     @property
     def keep_originals(self) -> bool:
@@ -248,13 +338,21 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
 def _compression_only(path: str, body: dict[str, Any]) -> bool:
     """True for a ``/v1/compress`` call whose retrievals cannot see its messages.
 
-    A gateway turn in ``ccr`` mode can: it holds the request until the response
-    is reported.
+    A gateway turn in ``ccr`` mode can if the gateway re-drives: Headroom then
+    holds the request until the response is reported.
     """
     if not path.startswith("/v1/compress"):
         return False
     config = body.get("config")
-    return not (body.get("gateway") and isinstance(config, dict) and config.get("mode") == "ccr")
+    if not (isinstance(config, dict) and config.get("mode") == "ccr"):
+        return True
+    from headroom.proxy.gateway_turn import GatewayRequestError, parse_gateway_block
+
+    try:
+        caps = parse_gateway_block(body)
+    except GatewayRequestError:  # the handler answers it with a 400
+        return True
+    return caps is None or not caps.redrive_allowed
 
 
 def note_markers(hashes: list[str]) -> None:
@@ -262,6 +360,27 @@ def note_markers(hashes: list[str]) -> None:
     state = current()
     if state is not None:
         state.live.update(hashes)
+
+
+def _from_history(history: HistoryIndex, hash_key: str) -> CompressionEntry | None:
+    original = history.get(hash_key)
+    if original is None:
+        return None
+    from headroom.cache.compression_store import CompressionEntry
+
+    return CompressionEntry(
+        hash=hash_key,
+        original_content=original,
+        compressed_content="",
+        original_tokens=0,
+        compressed_tokens=0,
+        original_item_count=0,
+        compressed_item_count=0,
+        tool_name=None,
+        tool_call_id=None,
+        query_context=None,
+        created_at=time.time(),
+    )
 
 
 class ContextBackend:
@@ -277,30 +396,13 @@ class ContextBackend:
         entry = state.entries.get(hash_key)
         if entry is not None:
             return entry
-        original = state.history.get(hash_key)
-        if original is None:
-            return SAVED.get(hash_key)
-        from headroom.cache.compression_store import CompressionEntry
-
-        return CompressionEntry(
-            hash=hash_key,
-            original_content=original,
-            compressed_content="",
-            original_tokens=0,
-            compressed_tokens=0,
-            original_item_count=0,
-            compressed_item_count=0,
-            tool_name=None,
-            tool_call_id=None,
-            query_context=None,
-            created_at=time.time(),
-        )
+        return _from_history(state.history, hash_key) or SAVED.get(hash_key)
 
     def set(self, hash_key: str, entry: CompressionEntry) -> bool:
         """False makes the caller keep the original instead of cutting it."""
         state = current()
         if state is None:  # no request to read it back from
-            if _setting() or state_level() == "none":
+            if _mode() or state_level() == "none":
                 return False
             return SAVED.put(hash_key, entry)
         if state.history.get(hash_key) != entry.original_content:
@@ -315,7 +417,7 @@ class ContextBackend:
         """False when a cut that needs a copy cannot have one: it did not fit."""
         if not (state.copy_for_them or (late_copy() and state.must_copy)):
             return True
-        return SAVED.put(hash_key, entry, protect=state.protected) or not state.must_copy
+        return SAVED.hold(hash_key, entry, state) or not state.must_copy
 
     def live(self, hash_key: str) -> bool:
         """Whether an already-compressed text carrying this ID may be reused.
@@ -363,7 +465,28 @@ class ContextBackend:
 def _save(state: RequestState, hash_key: str) -> None:
     entry = ContextBackend().get(hash_key) if current() is state else None
     if entry is not None:
-        SAVED.put(hash_key, entry)
+        SAVED.put(hash_key, entry, required=state.must_copy)
+
+
+def written_ids(response: Any) -> set[str]:
+    """IDs the model wrote in a provider response a gateway reported."""
+    if not (context_mode() and late_copy()):
+        return set()
+    return set(_ID.findall(" ".join(_model_text(response))))
+
+
+def save_from_history(history: Any, hashes: set[str]) -> None:
+    """Keep late copies of ``hashes`` a gateway turn's model wrote."""
+    index = HistoryIndex(history)
+    for hash_key in hashes:
+        try:
+            # Saved on an earlier turn: citing it again restarts its time.
+            entry = _from_history(index, hash_key) or SAVED.get(hash_key)
+        except ValueError as exc:  # the same miss a retrieval from this history gets
+            logger.warning("CCR: no late copy of %s: %s", safe_id(hash_key), exc)
+            continue
+        if entry is not None:
+            SAVED.put(hash_key, entry)
 
 
 class _OutputWatch:
@@ -454,10 +577,11 @@ class ContextMiddleware:
                 for hash_key in set(watch.feed(message.get("body") or b"", last)) & ids:
                     _save(state, hash_key)
 
+        # A compression call returns the request for the model, not its answer;
+        # the gateway reports that to the response half, which looks there.
+        watching = late_copy() and not state.path.startswith("/v1/compress")
         try:
-            await self.app(scope, receive, watched_send if late_copy() else send)
+            await self.app(scope, receive, watched_send if watching else send)
         finally:
-            if state.must_copy and late_copy():  # their time starts when the turn ends
-                for hash_key in list(state.entries):
-                    _save(state, hash_key)
+            SAVED.release(state)
             _state.reset(token)

@@ -63,6 +63,7 @@ from typing import Any
 from headroom.cache.redis_client import Guard, key_prefix
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.savings import ItemMeasure
+from headroom.telemetry.turns import TURN_TAG
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,9 @@ def encode_outcome(outcome: RequestOutcome) -> dict[str, Any]:
         for f in dataclasses.fields(outcome)
         if f.name not in _DROPPED_FIELDS
     }
+    # A turn's beacon capture is a live object of this process: with it the
+    # record would not be JSON, and the turn would not be shared at all.
+    fields["tags"] = {k: v for k, v in (outcome.tags or {}).items() if k != TURN_TAG}
     if fields["savings_measure"] is not None:
         fields["savings_measure"] = dataclasses.asdict(fields["savings_measure"])
     return fields

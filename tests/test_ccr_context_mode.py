@@ -6,6 +6,8 @@ import gc
 import hashlib
 import json
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -137,15 +139,101 @@ def test_a_cut_does_not_evict_a_copy_an_earlier_request_needs(monkeypatch, extra
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock the test moves: ``clock.now += seconds``."""
+    fake = SimpleNamespace(now=time.time())
+    monkeypatch.setattr(time, "time", lambda: fake.now)
+    return fake
+
+
+@contextmanager
+def _open_request(text: str, **extra):
+    """A request in progress whose history holds ``text``; released at the end."""
+    body = {"messages": [{"role": "user", "content": text}], **extra}
+    state = context_mode.RequestState(path="/v1/responses")
+
+    def run(action):
+        token = context_mode._state.set(state)
+        try:
+            return action()
+        finally:
+            context_mode._state.reset(token)
+
+    run(lambda: context_mode.note_request(json.dumps(body).encode(), body))
+    try:
+        yield run
+    finally:
+        context_mode.SAVED.release(state)
+
+
 @pytest.mark.parametrize("extra", NEEDS_COPY)
-def test_a_copys_time_starts_when_the_turn_ends(monkeypatch, extra: dict) -> None:
+def test_a_held_copy_outlasts_its_ttl_and_other_requests(monkeypatch, clock, extra: dict) -> None:
+    """A is cut, its reply outlasts the TTL, and B wants the same bytes meanwhile."""
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
-    put, saves = context_mode.SAVED.put, []
-    monkeypatch.setattr(
-        context_mode.SAVED, "put", lambda key, *a, **kw: (saves.append(key), put(key, *a, **kw))[1]
-    )
-    _run(_request(**extra))
-    assert saves == [KEY, KEY]  # before the cut, and after the reply
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    monkeypatch.setenv("HEADROOM_CCR_COPY_TTL_SECONDS", "1")
+    second = "another output\n" * 300
+    client_tool = {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}
+
+    with _open_request(ORIGINAL, **extra) as in_a:
+        in_a(lambda: get_compression_store().store(ORIGINAL, "short"))
+        clock.now += 5
+        later = {"messages": [{"role": "user", "content": second}], **client_tool}
+        assert _run(later, store_text=second) == {"refused": True}
+        assert context_mode.SAVED.keys() == [KEY]
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS  # past the entry's own TTL too
+        assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+    clock.now += 0.5  # the time starts at release
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+    clock.now += 1
+    context_mode.SAVED.purge()
+    assert context_mode.SAVED.stats() == {"copy_entries": 0, "copy_bytes": 0}
+
+
+def test_an_id_the_model_wrote_does_not_evict_a_required_copy(monkeypatch) -> None:
+    """B comes only from history and is quoted in the reply; A must survive that."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    second = "another output\n" * 300
+    second_key = hashlib.sha256(second.encode()).hexdigest()[:24]
+    note = context_mode.note_markers
+    monkeypatch.setattr(context_mode, "note_markers", lambda keys: note([*keys, second_key]))
+    body = {"messages": [{"role": "user", "content": t} for t in (ORIGINAL, second)]}
+
+    _run({**body, "previous_response_id": "r"}, reply=[f"see {second_key}"])
+    assert context_mode.SAVED.keys() == [KEY]
+    _run(body, reply=[f"see {second_key}"])  # and after A's request ended
+    assert context_mode.SAVED.keys() == [KEY]
+
+
+def test_a_worker_that_outlives_its_request_reserves_nothing(monkeypatch) -> None:
+    """A timed-out compression goes on in its thread after the request ended."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    with _open_request(ORIGINAL, previous_response_id="r") as in_request:
+        pass
+    with pytest.raises(StorageError):
+        in_request(lambda: get_compression_store().store(ORIGINAL, "short"))
+    assert context_mode.SAVED.stats() == {"copy_entries": 0, "copy_bytes": 0}
+
+
+@pytest.mark.parametrize("bad", ["30m", "-5"])
+def test_a_bad_copy_setting_falls_back_to_the_default(monkeypatch, bad: str) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_TTL_SECONDS", bad)
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", bad)
+    _run(_request(previous_response_id="r"))
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+
+
+def test_two_requests_can_hold_one_copy(monkeypatch, clock) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    with _open_request(ORIGINAL, previous_response_id="r1") as first:
+        first(lambda: get_compression_store().store(ORIGINAL, "short"))
+        _run(_request(previous_response_id="r2"))
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS + 1
+        context_mode.SAVED.purge()
+        assert context_mode.SAVED.stats() == {"copy_entries": 1, "copy_bytes": len(ORIGINAL)}
 
 
 def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:
@@ -170,12 +258,12 @@ def test_late_copy_saves_a_cut_no_marker_scan_reported(monkeypatch) -> None:
     assert context_mode.SAVED.keys() == [KEY]
 
 
-def test_a_copy_that_does_not_fit_is_refused_and_protected_ones_stay(monkeypatch) -> None:
+def test_a_copy_that_does_not_fit_is_refused_and_required_ones_stay(monkeypatch) -> None:
     def entry(text: str) -> CompressionEntry:
         return CompressionEntry(
             hash=text[:12],
             original_content=text,
-            compressed_content="short",
+            compressed_content="short" * 1000,  # not kept, so not counted
             original_tokens=0,
             compressed_tokens=0,
             original_item_count=0,
@@ -186,13 +274,17 @@ def test_a_copy_that_does_not_fit_is_refused_and_protected_ones_stay(monkeypatch
             created_at=time.time(),
         )
 
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "250")
     saved = context_mode.SavedCopy()
     assert not saved.put("big", entry("b" * 300))
-    assert saved.put("one", entry("1" * 100)) and saved.put("two", entry("2" * 100))
-    assert not saved.put("three", entry("3" * 100), protect={"one", "two"})
+    assert saved.put("one", entry("1" * 100), required=True)
+    assert saved.get("one").compressed_content == "" and saved.get("one").query_context is None
+    assert saved.put("two", entry("2" * 100))
+    owner = context_mode.RequestState()
+    assert not saved.hold("three", entry("3" * 100), owner)
     assert saved.keys() == ["one", "two"]
-    assert saved.put("three", entry("3" * 100), protect={"one"})
+    assert saved.put("three", entry("3" * 100))
     assert saved.keys() == ["one", "three"]
 
 
@@ -279,6 +371,7 @@ def test_signed_blocks_are_never_rewritten() -> None:
     blocks = [
         {"type": "thinking", "thinking": _marker(DEAD), "signature": "sig"},
         {"text": _marker(DEAD), "thoughtSignature": "sig"},
+        {"reasoningContent": {"reasoningText": {"text": _marker(DEAD), "signature": "sig"}}},
     ]
     body = {"messages": [{"role": "assistant", "content": json.loads(json.dumps(blocks))}]}
 
@@ -291,7 +384,17 @@ def test_signed_blocks_are_never_rewritten() -> None:
     [
         ("/v1/messages", {}, True),
         ("/v1/compress", {}, False),
-        ("/v1/compress", {"gateway": {"turn_id": "t1"}, "config": {"mode": "ccr"}}, True),
+        ("/v1/compress", {"gateway": {"can_redrive": True}, "config": {"mode": "ccr"}}, True),
+        ("/v1/compress", {"gateway": {"can_redrive": True}}, False),
+        ("/v1/compress", {"gateway": {}, "config": {"mode": "ccr"}}, False),
+        (
+            "/v1/compress",
+            {
+                "gateway": {"can_redrive": True, "session_affinity": False},
+                "config": {"mode": "ccr"},
+            },
+            False,
+        ),
     ],
 )
 def test_compression_only_calls_are_not_cut(path: str, extra: dict, cut: bool) -> None:
@@ -391,3 +494,58 @@ def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:
     monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "store")
     monkeypatch.setattr(context_mode, "_in_proxy", True)
     assert not context_mode.context_mode() and mcp_retrieval_wanted()
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+def test_v1_compress_replaces_dead_references_unless_told_not_to(optimize: bool) -> None:
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    config = ProxyConfig(optimize=False, cache_enabled=False, rate_limit_enabled=False)
+    messages = [{"role": "user", "content": _marker(DEAD)}]
+    body = {"model": "gpt-4o", "messages": messages, "config": {"optimize": optimize}}
+    with TestClient(
+        create_app(config), client=("127.0.0.1", 1), base_url="http://127.0.0.1"
+    ) as client:
+        response = client.post("/v1/compress", json=body)
+    assert response.status_code == 200
+    assert (response.json()["messages"] == messages) is not optimize
+    assert (DEAD in response.text) is not optimize
+
+
+def test_each_compressor_keeps_its_own_settings_within_a_request() -> None:
+    from headroom.transforms.smart_crusher import SmartCrusher
+
+    with _open_request(ORIGINAL) as in_request:
+        first, second = SmartCrusher(), SmartCrusher()
+        in_request(lambda: None)
+        assert in_request(lambda: first._rust) is in_request(lambda: first._rust)
+        assert in_request(lambda: first._rust) is not in_request(lambda: second._rust)
+
+
+def test_citing_a_saved_copy_again_restarts_its_time(monkeypatch, clock) -> None:
+    """The client compacted the original away, so only the copy is left."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    context_mode.save_from_history(_request(), {KEY})
+    clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS - 1
+    context_mode.save_from_history({"messages": [{"role": "user", "content": "compacted"}]}, {KEY})
+    clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS - 1
+    assert context_mode.SAVED.get(KEY).original_content == ORIGINAL
+
+
+def test_the_default_copy_drops_finished_turns_but_never_a_running_one(monkeypatch, clock) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    own_tool = {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}
+    second = "another output\n" * 300
+    later = {"messages": [{"role": "user", "content": second}], **own_tool}
+
+    with _open_request(ORIGINAL, **own_tool) as in_a:
+        in_a(lambda: get_compression_store().store(ORIGINAL, "short"))
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS + 1  # a long reply
+        assert _run(later, store_text=second) == {"refused": True}
+        assert context_mode.SAVED.keys() == [KEY]
+    assert context_mode.SAVED.keys() == [KEY]  # the end of A's turn drops nothing
+
+    assert "refused" not in _run(later, store_text=second)
+    assert context_mode.SAVED.keys() == [hashlib.sha256(second.encode()).hexdigest()[:24]]
