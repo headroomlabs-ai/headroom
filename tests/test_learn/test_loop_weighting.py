@@ -799,10 +799,12 @@ class TestEditsOfOneFile:
         calls.append(self._edit(3, "found it"))
         assert [(lp.count, lp.is_error_loop) for lp in self._loops(calls)] == [(3, True)]
 
-    def _credit(self, loops: list[LoopPattern], content: str, *refs: str) -> tuple[bool, int, int]:
+    def _credit(
+        self, loops: list[LoopPattern], content: str, *refs: str, section: str = "Repeated writes"
+    ) -> tuple[bool, int, int]:
         rec = Recommendation(
             target=RecommendationTarget.CONTEXT_FILE,
-            section="Repeated writes",
+            section=section,
             content=content,
             estimated_tokens_saved=0,
             loop_refs=refs,
@@ -1051,6 +1053,42 @@ class TestEditsOfOneFile:
         paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
         loops = self._loops(self._repeat("Read", "file_path", *paths))
         assert self._credit(loops, f"Read {quote}{path}{quote} once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "start", ["--input ", "--input=", "path:", "(", "[", "**", "| ", "|", "[invoices.json]("]
+    )
+    def test_a_relative_file_name_is_credited_after(self, start: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Pass {start}./invoices.json once.", "L2") == (True, 3, 200)
+        rule = f"Pass {start}../other/invoices.json once."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "mention",
+        [
+            "[invoices.json](/elsewhere/invoices.json)",
+            "[invoices.json](/elsewhere/shipments.json)",
+            '[file](./shipments.json "invoices.json")',
+            "[file](./shipments.json 'see invoices.json')",
+            "[file](./shipments.json (see invoices.json))",
+            "**`/elsewhere/receipts and invoices.json`**",
+            "__`/elsewhere/receipts and invoices.json`__",
+            "|`/elsewhere/receipts and invoices.json`|",
+            '**"/elsewhere/receipts and invoices.json"**',
+        ],
+    )
+    def test_markdown_around_another_path_is_not_credited(self, mention: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {mention} once.", "L2") == (False, 0, 0)
+
+    def test_a_heading_with_a_slash_is_not_part_of_the_path(self):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        for rule in ("Read invoices.json once.", "invoices.json needs one read."):
+            credit = self._credit(loops, rule, "L2", section="Read/Write Rules")
+            assert credit == (True, 3, 200)
 
     @pytest.mark.parametrize("quote", ["`", '"', "'"])
     @pytest.mark.parametrize("name", ["receipts and ", "receipts & ", "receipts, ", "my old "])

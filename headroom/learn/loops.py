@@ -431,7 +431,7 @@ def _is_about_a_file(lp: LoopPattern) -> bool:
     return _IDENTITY_FIELDS.get(lp.tool.lower()) == ("file_path",)
 
 
-_OPEN_QUOTE = re.compile(r"(?:^|[\s(\[{=:,])(?:`[^`\n]*|\"[^\"\n]*|'[^'\n]*)$")
+_OPEN_QUOTE = re.compile(r"(?:^|[\s(\[{=:,*_|>~])(?:`([^`\n]*)|\"([^\"\n]*)|'([^'\n]*))\Z")
 # What ends a path. In quotes, punctuation and words like "and" can be part of it.
 _PATH_END_IN_QUOTES = re.compile(r"&&|[|;]|\.\w+\s")
 _PATH_END = re.compile(
@@ -450,7 +450,7 @@ def _in_another_path(before: str, path: str) -> bool:
         return False
     quote = _OPEN_QUOTE.search(before)
     if quote:
-        before = quote[0].lstrip(" \t\n([{=:,")[1:]
+        before = quote[quote.lastindex or 0]
     ends = (_PATH_END_IN_QUOTES if quote else _PATH_END).finditer(before)
     start = max((m.end() for m in ends), default=0)
     folder = next((word.rstrip("/") + "/" for word in before[start:].split() if "/" in word), "")
@@ -469,11 +469,11 @@ def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
     for first in range(len(parts)):
         tail = "/".join(parts[first:])
         before = text[: end - len(tail)]
-        if not text.endswith(tail, 0, end) or re.search(r"[\w.~-]$|\b[A-Za-z]:$", before):
+        if not text.endswith(tail, 0, end) or re.search(r"(?:[\w.~-]|\b[A-Za-z]:)\Z", before):
             continue
-        if first == 0 and re.search(r"\bfile://?/?$", before):
+        if first == 0 and re.search(r"\bfile://?/?\Z", before):
             return len(tail), True
-        if before.endswith("/") and not re.search(r"(?:^|[\s`\"'(])(?:\.|\.\.\.|…)/$", before):
+        if before.endswith("/") and not re.search(r"(?:^|[^\w./~-])(?:\.|\.\.\.|…)/\Z", before):
             return 0, False
         if first and _in_another_path(before, path):
             return 0, False
@@ -483,7 +483,10 @@ def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
 
 def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
     """Whether *text* mentions the file of *lp* and gives more of it than of any other."""
-    text = text.replace("\\", "/")
+    # A Markdown link names its destination, not what its label or title says.
+    title = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))"
+    text = re.sub(rf"(\]\([^()\s]+)\s+{title}\s*\)", r"\1)", text.replace("\\", "/"))
+    text = re.sub(r"\[[^\]\n]*\]\(", "(", text)
     path, *theirs = (one.target.replace("\\", "/") for one in (lp, *others))
     name = path.rsplit("/", 1)[-1]
     return any(
@@ -534,7 +537,8 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     if not loops:
         return
     for rec in recommendations:
-        text = f"{rec.section} {rec.content}"
+        # On its own line, so a heading like "Read/Write Rules" is not read as a path.
+        text = f"{rec.section}\n{rec.content}"
         haystack = text.lower()
         best: LoopPattern | None = None
         for lp in loops:
