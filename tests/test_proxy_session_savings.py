@@ -4189,8 +4189,12 @@ def test_anthropic_and_gemini_output_schemas_use_estimated_basis():
     from headroom.proxy.handlers.anthropic import _complete_anthropic_local_input_tokens
     from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
 
-    anthropic = {"messages": [], "output_config": {"format": {"type": "json_schema"}}}
-    assert _complete_anthropic_local_input_tokens(_SchemaTokenizer(), 600, anthropic) is None
+    for extra in (
+        {"output_config": {"format": {"type": "json_schema"}}},
+        {"output_format": {"type": "json_schema"}},
+    ):
+        anthropic = {"messages": [], **extra}
+        assert _complete_anthropic_local_input_tokens(_SchemaTokenizer(), 600, anthropic) is None
     for key in ("responseSchema", "responseJsonSchema", "response_schema"):
         gemini = {"contents": [], "generationConfig": {key: {"type": "object"}}}
         assert _complete_gemini_local_input_tokens(_SchemaTokenizer(), gemini) is None

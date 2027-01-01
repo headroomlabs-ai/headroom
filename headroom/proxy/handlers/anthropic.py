@@ -635,7 +635,9 @@ def _complete_anthropic_local_input_tokens(
 ) -> int | None:
     """Sum forwarded messages, system prompt, and non-deferred tool schemas locally."""
     # An output schema is billed as input but is not counted here.
-    if _anthropic_has_non_text_media(body) or (body.get("output_config") or {}).get("format"):
+    # ``output_format`` is the older top-level spelling of ``output_config.format``.
+    output_schema = body.get("output_format") or (body.get("output_config") or {}).get("format")
+    if _anthropic_has_non_text_media(body) or output_schema:
         return None
     system_tokens = _count_system_tokens(tokenizer, body.get("system"))
     raw_tools = body.get("tools")
