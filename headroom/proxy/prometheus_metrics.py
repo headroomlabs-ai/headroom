@@ -979,7 +979,6 @@ class PrometheusMetrics:
         # cached prefix, and kept out of the new-input rate.
         replayed_tokens_saved: int = 0,
         local_input_tokens: int | None = None,
-        session_local_input_tokens: int | None = None,
         savings_attribution: list[dict[str, Any]] | None = None,
         # True when ``cache_write_tokens`` was DERIVED by a handler rather than
         # billed by the provider (OpenAI exposes no write counter). Such a
@@ -1251,7 +1250,6 @@ class PrometheusMetrics:
             self.savings_tracker.record_request(
                 model=model,
                 input_tokens=input_tokens,
-                local_input_tokens=session_local_input_tokens,
                 tokens_saved=tokens_saved,
                 # ``tokens_saved`` is message-only; deferral rides separately and
                 # the two are disjoint. This argument was the missing link: the

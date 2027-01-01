@@ -9,7 +9,6 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus
 
@@ -55,7 +54,6 @@ from headroom.proxy.memory_scope import (
 from headroom.proxy.modes import is_cache_mode
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
-from headroom.proxy.session_policy import get_current_session, session_from_tags
 from headroom.proxy.tenant_key import resolve_tenant_key
 from headroom.proxy.token_counting import gemini_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
@@ -70,104 +68,6 @@ def _usage_int(value: Any, default: int = 0) -> int:
     if value is None:
         return default
     return int(value)
-
-
-_GEMINI_BINARY_PART_KEYS = ("inlineData", "inline_data", "fileData", "file_data")
-
-
-def _gemini_part_has_media(part: Mapping[str, Any]) -> bool:
-    """Whether a part carries binary/file media, directly or in ``functionResponse.parts``."""
-    if any(part.get(k) is not None for k in _GEMINI_BINARY_PART_KEYS):
-        return True
-    function_response = part.get("functionResponse", part.get("function_response"))
-    if not isinstance(function_response, dict):
-        return False
-    nested = function_response.get("parts")
-    return isinstance(nested, list) and any(
-        isinstance(item, dict) and _gemini_part_has_media(item) for item in nested
-    )
-
-
-def _complete_gemini_local_input_tokens(tokenizer: Any, body: Mapping[str, Any]) -> int | None:
-    """Count final forwarded Gemini text, structured parts and tool declarations locally.
-
-    Returns ``None`` when the request references server-side cached content or
-    contains binary/file parts (including those nested in a function response's
-    ``parts``) whose provider token cost cannot be computed locally.
-    """
-    if body.get("cachedContent") or body.get("cached_content"):
-        return None
-    # A response schema is billed as input but is not counted here.
-    config = body.get("generationConfig") or body.get("generation_config") or {}
-    schema_keys = (
-        "responseSchema",
-        "responseJsonSchema",
-        "response_schema",
-        "response_json_schema",
-    )
-    if any(config.get(key) for key in schema_keys):
-        return None
-    text_messages: list[dict[str, str]] = []
-    extra_tokens = 0
-
-    def _consume_parts(parts: Any) -> str | None:
-        nonlocal extra_tokens
-        if not isinstance(parts, list):
-            return ""
-        text_chunks: list[str] = []
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            if _gemini_part_has_media(part):
-                return None
-            text = part.get("text")
-            if isinstance(text, str):
-                text_chunks.append(text)
-                remainder = {k: v for k, v in part.items() if k != "text"}
-                if remainder:
-                    extra_tokens += int(
-                        tokenizer.count_text(json.dumps(remainder, ensure_ascii=False, default=str))
-                    )
-            else:
-                extra_tokens += int(
-                    tokenizer.count_text(json.dumps(part, ensure_ascii=False, default=str))
-                )
-        return "\n".join(text_chunks)
-
-    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
-    if isinstance(sys_inst, dict):
-        sys_text = _consume_parts(sys_inst.get("parts"))
-        if sys_text is None:
-            return None
-        if sys_text:
-            text_messages.append({"role": "system", "content": sys_text})
-    elif isinstance(sys_inst, str) and sys_inst:
-        text_messages.append({"role": "system", "content": sys_inst})
-
-    contents = body.get("contents")
-    if isinstance(contents, list):
-        for entry in contents:
-            if not isinstance(entry, dict):
-                continue
-            entry_text = _consume_parts(entry.get("parts"))
-            if entry_text is None:
-                return None
-            if entry_text:
-                role = entry.get("role", "user")
-                if role == "model":
-                    role = "assistant"
-                text_messages.append({"role": str(role), "content": entry_text})
-
-    total = int(tokenizer.count_messages(text_messages)) if text_messages else 0
-    total += extra_tokens
-    if body.get("tools"):
-        total += int(
-            tokenizer.count_text(json.dumps(body["tools"], ensure_ascii=False, default=str))
-        )
-    tool_cfg = body.get("toolConfig") or body.get("tool_config")
-    if tool_cfg:
-        total += int(tokenizer.count_text(json.dumps(tool_cfg, ensure_ascii=False, default=str)))
-    return total
 
 
 def _gemini_allowed_function_names(request_body: dict[str, Any]) -> set[str] | None:
@@ -1357,15 +1257,6 @@ class GeminiHandlerMixin:
         if "key" in query_params and not upstream_base_url:
             url += f"?key={query_params['key']}"
 
-        _gemini_session_local_input: int | None = None
-        if session_from_tags(tags) or get_current_session():
-            try:
-                _gemini_session_local_input = await asyncio.to_thread(
-                    _complete_gemini_local_input_tokens, tokenizer, body
-                )
-            except Exception:
-                _gemini_session_local_input = None
-
         try:
             if is_streaming:
                 # For streaming, use streamGenerateContent endpoint
@@ -1395,7 +1286,6 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
-                    session_local_input_tokens=_gemini_session_local_input,
                     serve_ccr_retrieval=retrieval_tool_injected,
                 )
             else:
@@ -1445,7 +1335,6 @@ class GeminiHandlerMixin:
                         f"[{request_id}] Failed to extract cached tokens from Gemini response: {e}"
                     )
 
-                _gemini_ccr_continued = False
                 if (
                     response.status_code == 200
                     and isinstance(resp_json, dict)
@@ -1453,7 +1342,6 @@ class GeminiHandlerMixin:
                     and getattr(getattr(self.ccr_response_handler, "config", None), "enabled", True)
                     and self.ccr_response_handler.has_ccr_tool_calls(resp_json, "google")
                 ):
-                    _gemini_ccr_continued = True
 
                     async def api_call_fn(
                         native_contents: list[dict],
@@ -1608,9 +1496,6 @@ class GeminiHandlerMixin:
                     status_code=response.status_code,
                     original_tokens=effective_original_tokens,
                     optimized_tokens=total_input_tokens,
-                    session_local_input_tokens=(
-                        None if _gemini_ccr_continued else _gemini_session_local_input
-                    ),
                     # Gemini's own promptTokenCount (inclusive of cached content).
                     provider_input_tokens=provider_prompt_tokens,
                     output_tokens=output_tokens,
