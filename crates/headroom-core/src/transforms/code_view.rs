@@ -31,7 +31,7 @@ use super::content_detector::{
 /// `12-` context lines), optionally behind the `path:` / `path-` that
 /// multi-file grep prints.
 static VIEW_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:[^\s:]+[:-])?\s*(\d+)(→|\t|:|-)").unwrap());
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 /// CommonMark fence: a run of 3+ backticks or tildes, then an optional info
 /// string.
@@ -151,12 +151,17 @@ impl<'a> NumberedView<'a> {
         if lines.last().is_some_and(|last| last.is_empty()) {
             lines.pop();
         }
-        for line in lines {
+        for (i, line) in lines.iter().copied().enumerate() {
             if line.trim().is_empty() {
                 // Plain `nl` leaves blank lines unnumbered; keep them
                 // (uncounted) so Markdown structure such as "heading, blank
                 // line" survives.
                 body.push("");
+                continue;
+            }
+            // Grep's `--` between `-C` groups is not output from the source;
+            // count it only when it does not sit between numbered grep rows.
+            if is_grep_group_separator(&lines, i) {
                 continue;
             }
             rows += 1;
@@ -175,6 +180,31 @@ impl<'a> NumberedView<'a> {
             starts_at_line_one,
         })
     }
+}
+
+/// Whether `line` is a numbered row in grep's `-n` format (`12:match`,
+/// `12-context`, optionally with a file path) rather than Read's arrow or
+/// `cat -n`/`nl`'s tab.
+fn is_numbered_grep_row(line: &str) -> bool {
+    VIEW_PREFIX
+        .captures(line)
+        .is_some_and(|caps| matches!(&caps[2], ":" | "-"))
+}
+
+/// A standalone `--` only counts as a grep group separator when numbered
+/// grep rows sit directly on both sides. A `--` at a boundary or between prose
+/// or other numbered views is ordinary output and still counts as a row.
+fn is_grep_group_separator(lines: &[&str], index: usize) -> bool {
+    if lines[index].trim() != "--" {
+        return false;
+    }
+    let Some(before) = index.checked_sub(1).and_then(|i| lines.get(i)) else {
+        return false;
+    };
+    let Some(after) = lines.get(index + 1) else {
+        return false;
+    };
+    is_numbered_grep_row(before) && is_numbered_grep_row(after)
 }
 
 /// Whether a run of decimal digits, in any script, is the number 1. Compared
@@ -328,5 +358,29 @@ mod tests {
         assert!(NumberedView::parse("1\timport os\n2\timport sys\n").is_none());
         assert!(NumberedView::parse("1\ta\n2\tb\n3\tc\nplain\nplain\n").is_none());
         assert!(NumberedView::parse("1\ta\n2\tb\n3\tc\n4\td\nplain\n").is_some());
+    }
+
+    #[test]
+    fn grep_group_separators_do_not_count_as_rows() {
+        let view = NumberedView::parse("1:import os\n--\n2:import sys\n3:return 0\n")
+            .expect("separators are excluded from the row count");
+        assert_eq!(view.body, vec!["import os", "import sys", "return 0"]);
+        assert!(view.starts_at_line_one);
+    }
+
+    #[test]
+    fn separators_outside_numbered_grep_rows_still_count() {
+        // Boundary separators, unrelated text, and non-grep numbered rows are
+        // ordinary rows, so these 3 numbered rows out of 4 stay below 80%.
+        for text in [
+            "--\n1:import os\n2:import sys\n3:return 0\n",
+            "1:import os\n2:import sys\n3:return 0\n--\n",
+            "1:import os\n2:import sys\n-- comment\n3:return 0\n",
+            "1→import os\n2→import sys\n--\n3→return 0\n",
+            "1\timport os\n2\timport sys\n--\n3\treturn 0\n",
+            "plain\n--\n1:import os\n2:import sys\n3:return 0\n",
+        ] {
+            assert!(NumberedView::parse(text).is_none(), "{text:?}");
+        }
     }
 }

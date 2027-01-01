@@ -71,6 +71,29 @@ fn rust_source() -> String {
     format!("use std::collections::HashMap;\n\n{functions}")
 }
 
+/// Single-file `grep -n -C1` output: every group is an isolated match with
+/// one numbered context row on each side, separated from the next group by a
+/// standalone `--`.
+fn grep_context_view() -> String {
+    use std::fmt::Write as _;
+
+    let mut view = String::new();
+    for i in 0..60 {
+        if i > 0 {
+            view.push_str("--\n");
+        }
+        let match_line = 10 + i * 20;
+        let _ = writeln!(view, "{}-def handle_{i}(request):", match_line - 1);
+        let _ = writeln!(
+            view,
+            "{}:    if request.args.get(\"id\") is None:",
+            match_line
+        );
+        let _ = writeln!(view, "{}-        return None", match_line + 1);
+    }
+    view
+}
+
 /// The one compressible block must be routed as code and left alone.
 fn assert_forwarded_as_code(outcome: LiveZoneOutcome, label: &str) {
     let LiveZoneOutcome::NoChange { manifest } = outcome else {
@@ -144,6 +167,58 @@ fn numbered_code_is_forwarded_unchanged_and_never_starts_kompress() {
         live_zone::kompress_init_runs(),
         0,
         "Kompress must not be consulted for a numbered view of code"
+    );
+}
+
+/// A single-file `grep -n -C1` view has a standalone `--` between every
+/// disjoint group. Counting those separators puts only 180 of 239 rows below
+/// the 80% cutoff, so the view would fall through to plain text even though
+/// every source row carries a number.
+#[test]
+fn grep_context_separator_view_above_threshold_is_forwarded_as_code() {
+    let view = grep_context_view();
+    assert!(view.len() > PLAIN_TEXT_THRESHOLD, "{}", view.len());
+
+    let rows = view.lines().count();
+    let separators = view.lines().filter(|line| line.trim() == "--").count();
+    let numbered = rows - separators;
+    assert!(
+        numbered * 5 < rows * 4,
+        "counting separators must pull the view below the 80% cutoff: {numbered}/{rows}"
+    );
+    assert_eq!(
+        detect_content_type(&view).content_type,
+        ContentType::PlainText,
+        "the numbered view still looks like plain text to the raw detector"
+    );
+
+    assert_forwarded_as_code(
+        dispatch(&body_with_tool_result(&view).0),
+        "grep -n -C1 tool_result",
+    );
+
+    let string_content = body_of(&json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": view}],
+    }));
+    assert_forwarded_as_code(dispatch(&string_content), "grep -n -C1 string");
+
+    let chat = body_of(&json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "tool", "tool_call_id": "c1", "content": view}],
+    }));
+    assert_forwarded_as_code(
+        compress_openai_chat_live_zone(&chat, AuthMode::Payg, DEFAULT_MODEL).unwrap(),
+        "grep -n -C1 chat",
+    );
+
+    let responses = body_of(&json!({
+        "model": "gpt-4o",
+        "input": [{"type": "function_call_output", "call_id": "c1", "output": view}],
+    }));
+    assert_forwarded_as_code(
+        compress_openai_responses_live_zone(&responses, AuthMode::Payg, DEFAULT_MODEL).unwrap(),
+        "grep -n -C1 responses",
     );
 }
 
