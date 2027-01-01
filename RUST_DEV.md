@@ -102,6 +102,8 @@ curl -si -H "X-Headroom-Proxy-Token: $HEADROOM_PROXY_TOKEN" \
 | --- | --- | --- | --- |
 | `--listen` | `HEADROOM_PROXY_LISTEN` | `127.0.0.1:8787` | bind address; a non-loopback address refuses to start without `HEADROOM_PROXY_TOKEN` unless `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` |
 | `--proxy-token` | `HEADROOM_PROXY_TOKEN` | (unset) | inbound token required from non-loopback peers (below); prefer the env var |
+| `--trusted-gateway-cidrs` | `HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS` | (empty) | comma-separated IPv4/IPv6 peer CIDRs whose `X-Forwarded-Proto` sets the browser-facing scheme on HTTP and WebSocket; loopback peers are always trusted |
+| `--ws-origins`, `--cors-origins` | `HEADROOM_WS_ORIGINS`, `HEADROOM_CORS_ORIGINS` | (empty) | comma-separated origins by which browsers reach this proxy under a hostname; an IP address needs no entry, and `*` lists nothing (see the remote dashboard rule below) |
 | `--metrics-require-loopback` | `HEADROOM_PROXY_METRICS_REQUIRE_LOOPBACK` | `false` | when set, `/metrics` is served only to loopback peers (403 otherwise); recommended on non-loopback binds |
 | `--upstream` | `HEADROOM_PROXY_UPSTREAM` | (required) | base URL the proxy forwards to |
 | `--upstream-timeout` |  | `600s` | end-to-end request timeout (long for streams) |
@@ -137,15 +139,14 @@ Python proxy trusts loopback callers (no token needed, and access to
   reverse proxy that keeps the public `Host`, or a browser page whose
   hostname was pointed at 127.0.0.1) needs the token too; with no token
   configured it gets `403`.
-- With `--python-upstream`, a caller that presented the token is
-  forwarded with `X-Headroom-Front-Proof`, a value derived from the token
+- With `--python-upstream`, a caller that presented the token (a local one
+  too: a client inside a front's container reaches the Python proxy on the
+  host from the bridge gateway) is forwarded with `X-Headroom-Front-Proof`, a value derived from the token
   (never the token itself), and only when `--upstream` is a loopback
   address, `localhost`, or a container host alias (`host.docker.internal`,
   `host.containers.internal`, for a front in a container). Python proxies that verify the proof accept it
-  in place of the token the front strips; that verification ships in the
-  Python security-gate change that follows this one. Until then the
-  Python proxy ignores the header and never forwards it upstream, in any
-  `HEADROOM_STRIP_INTERNAL_HEADERS` mode. **Set the same
+  in place of the token the front strips, and never forward it upstream, in
+  any `HEADROOM_STRIP_INTERNAL_HEADERS` mode. **Set the same
   `HEADROOM_PROXY_TOKEN` for both processes** when the front serves
   non-local callers: a verifying Python proxy refuses what the front
   relays for them otherwise (`403`). The front drops any
@@ -171,6 +172,16 @@ Python proxy trusts loopback callers (no token needed, and access to
   as local. With `--python-upstream` the relay proof is also sent, but it
   stands in for the proxy token on Python's authentication, not for this
   local-trust check.
+- With `--python-upstream`, a remote browser loading the dashboard through the
+  front is checked here, because replacing `Host` leaves the Python proxy nothing to
+  compare the page's origin with. When every `Sec-Fetch-Site`, `Origin` and
+  `Referer` sent says the request comes from the address it was sent to, and
+  that address is an IP literal or an origin listed in `HEADROOM_WS_ORIGINS` /
+  `HEADROOM_CORS_ORIGINS` (scheme included), the front drops those headers
+  before forwarding. Otherwise it leaves them and the Python proxy refuses
+  the request, which covers a hostname pointed at this proxy by DNS
+  rebinding. No header says "verified", so there is none to forge, and the
+  caller stays remote either way.
 - `GET /healthz`, `/healthz/upstream`, `/health`, `/livez` and `/readyz`
   stay reachable without the token, and also from a loopback peer under
   a public `Host` when no token is configured (a monitor behind a
@@ -265,7 +276,11 @@ Python proxy trusts loopback callers (no token needed, and access to
   handshake (loopback peer, loopback upstream `Host`) as local. The front
   has already required the token from that caller, but the Python side
   grants it local treatment, so upgrade the Python proxy first when
-  WebSocket clients reach the front remotely.
+  WebSocket clients reach the front remotely. Upgrade Python first only
+  together with the front: a front without relay-proof support sends the
+  reserved `Host` but no proof, so an upgraded Python proxy that has a
+  token configured answers its remote HTTP callers 403 until the front is
+  upgraded too. Do both in one maintenance window.
 - A non-loopback `--listen` with no token refuses to start. Set
   `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` only when something else
   already restricts who can reach the port.

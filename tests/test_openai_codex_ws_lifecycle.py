@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 
 import headroom.proxy.handlers.openai as openai_module
+from headroom.ccr_files import FileRetrieval
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 from headroom.proxy.ws_session_registry import WebSocketSessionRegistry
 
@@ -439,6 +440,21 @@ async def test_ws_delta_retrieval_outputs_and_retries_stay_verbatim():
     assert len(forwarded) == 2
     assert forwarded == [frame["response"] for frame in deltas]
     assert all(frame["input"][0]["output"] == original for frame in forwarded)
+
+
+@pytest.mark.asyncio
+async def test_ws_delta_fetched_original_stays_verbatim(tmp_path):
+    handler = _delta_compression_handler()
+    handler.file_retrieval = FileRetrieval(tmp_path, tmp_path)
+    call = {
+        "type": "local_shell_call",
+        "call_id": "call_cat",
+        "action": {"command": ["cat", str(tmp_path / f"{'a' * 64}.txt")]},
+    }
+
+    original, _deltas, forwarded = await _relay_delta_outputs(handler, [call], ["call_cat"])
+
+    assert forwarded[0]["input"][0]["output"] == original
 
 
 @pytest.mark.asyncio
@@ -3028,7 +3044,8 @@ class _UpstreamAfterSends(_FakeUpstream):
 async def test_ws_pending_savings_beyond_32_rows_are_all_booked(
     sources_per_frame, frames_n, expected_rows, overflowed
 ):
-    """Pending frames hand every token and every event to the billed turn.
+    """Frames whose responses fail hand every token and every event to the
+    next completion with usage, the billed turn.
 
     Rows coalesce to one per (source, realized, estimated) key; distinct
     sources past ``MAX_NAMED_ROWS`` fold into ``other`` rather than growing
@@ -3064,14 +3081,20 @@ async def test_ws_pending_savings_beyond_32_rows_are_all_booked(
             }
         )
 
+    failed = [
+        json.dumps({"type": kind, "response": {"id": f"r_{i}"}})
+        for i in range(frames_n - 1)
+        for kind in ("response.created", "response.failed")
+    ]
     upstream = _UpstreamAfterSends(
         [
-            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            *failed,
+            json.dumps({"type": "response.created", "response": {"id": "r_last"}}),
             json.dumps(
                 {
                     "type": "response.completed",
                     "response": {
-                        "id": "r_1",
+                        "id": "r_last",
                         "usage": {"input_tokens": 10, "output_tokens": 1},
                     },
                 }

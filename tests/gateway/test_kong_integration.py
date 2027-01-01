@@ -31,12 +31,14 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from headroom.proxy.models import ProxyConfig
 from headroom.proxy.turn_hooks import clear_turn_hooks
@@ -544,3 +546,68 @@ def test_anthropic_native_deferral_sets_merged_beta_header(stack: Stack) -> None
         f"{kong_logs()}"
     )
     assert _poll(lambda: stack.headroom.pending_turns() in (0, None)), "turn not drained"
+
+
+# --------------------------------------------------------------------------- #
+# (e) gateway.upstream and session-busy 503 retry                              #
+# --------------------------------------------------------------------------- #
+
+
+@contextmanager
+def _compress_tap(app: Any, busy_first: int = 0) -> Iterator[list[dict[str, Any]]]:
+    """Record every /v1/compress body Kong sends; answer the first ``busy_first``
+    of them 503 + ``Retry-After: 0`` (Headroom's "session turn lock held")."""
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    seen: list[dict[str, Any]] = []
+
+    async def tap(request: Request, call_next: Any) -> Any:
+        if request.url.path == "/v1/compress" and request.method == "POST":
+            seen.append(json.loads(await request.body()))
+            if len(seen) <= busy_first:
+                return Response("busy", status_code=503, headers={"retry-after": "0"})
+        return await call_next(request)
+
+    app.middleware_stack = None  # Starlette rebuilds it; add_middleware needs it unset
+    app.add_middleware(BaseHTTPMiddleware, dispatch=tap)
+    try:
+        yield seen
+    finally:
+        app.user_middleware.pop(0)
+        app.middleware_stack = None
+
+
+def test_gateway_upstream_derived_from_service_host_reaches_headroom(stack: Stack) -> None:
+    """The plugin derives ``gateway.upstream`` from the Kong service (scheme+host+port, no
+    path or credentials). The fake provider is not an Anthropic host, so there is no
+    ``provider``; Headroom must still accept the turn and the request must reach the provider."""
+    stack.provider.reset()
+    stack.provider.script([openai_text_response("ok")])
+    body = {"model": "gpt-4o", "messages": big_tool_history(n_items=20)}
+    with _compress_tap(stack.headroom.app) as seen:
+        resp = stack.chat(body, session="kong-e2e-upstream")
+    assert resp.status_code == 200, f"{resp.text}\n{kong_logs()}"
+    assert len(seen) == 1, seen
+    gateway = seen[0]["gateway"]
+    assert gateway["upstream"]["base_url"] == f"http://host.docker.internal:{PROVIDER_PORT}", (
+        gateway
+    )
+    assert gateway["upstream"].get("provider") is None
+    assert "/v1" not in json.dumps(gateway["upstream"])
+
+
+def test_session_busy_503_is_retried_by_kong(stack: Stack) -> None:
+    """Headroom answers 503 while the session's previous turn is open; Kong must retry
+    /v1/compress (not forward the raw body) and the compressed turn then succeeds."""
+    stack.provider.reset()
+    stack.provider.script([openai_text_response("after retry")])
+    body = {"model": "gpt-4o", "messages": big_tool_history()}
+    sent_bytes = len(json.dumps(body["messages"]))
+    with _compress_tap(stack.headroom.app, busy_first=1) as seen:
+        resp = stack.chat(body, session="kong-e2e-busy")
+    assert resp.status_code == 200, f"{resp.text}\n{kong_logs()}"
+    assert len(seen) == 2, f"expected one 503 then one retry, saw {len(seen)}\n{kong_logs()}"
+    assert len(stack.provider.calls) == 1
+    # Compressed, i.e. the retry reached Headroom rather than falling open.
+    assert len(json.dumps(stack.provider.calls[0].messages)) < sent_bytes, kong_logs()

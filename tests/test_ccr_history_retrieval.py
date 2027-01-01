@@ -8,9 +8,12 @@ empties the store between compression and retrieval.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import re
+import weakref
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -25,6 +28,7 @@ from headroom.cache.compression_store import (  # noqa: E402
     get_compression_store,
     reset_compression_store,
 )
+from headroom.ccr.history_index import HistoryIndex  # noqa: E402
 from headroom.ccr.response_handler import CCRResponseHandler  # noqa: E402
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
 
@@ -596,3 +600,177 @@ def test_pre_forward_ownership_check_runs_off_the_event_loop(
 
     assert turn2.status_code == 200, turn2.text
     assert on_loop and not any(on_loop), on_loop
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda blob: {"page": {"data": blob}},
+        lambda blob: {"stdout": json.dumps([{"data": blob}])},
+    ],
+    ids=["in-object", "in-nested-json-string"],
+)
+def test_history_finds_an_offloaded_string(wrap: Any) -> None:
+    blob = "A1b2" * 200
+    history = [{"role": "user", "content": [{"type": "text", "text": json.dumps(wrap(blob))}]}]
+    key = hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+    assert HistoryIndex(history).contains(key)
+    assert HistoryIndex(history).get(key) == blob
+
+
+def test_a_short_key_two_originals_share_answers_neither(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    first, second = "a" * 300, "b" * 300
+    texts = [json.dumps({"v": first}), json.dumps({"v": second})]
+    monkeypatch.setattr(
+        history_index,
+        "_text_entries",
+        lambda text: {"0" * 12: first if first in text else second},
+    )
+    monkeypatch.setattr(
+        history_index, "_ids_of", lambda text: frozenset({history_index._keyed(b"0" * 12)})
+    )
+
+    assert history_index.HistoryIndex(texts).get("0" * 12) is None
+    assert history_index.HistoryIndex(texts[:1]).get("0" * 12) == first
+
+
+def test_a_later_request_hashes_only_new_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    old = "an earlier tool result\n" * 50
+    HistoryIndex([old]).contains("0" * 24)
+    hashed: list[str] = []
+    real = history_index._text_entries
+    monkeypatch.setattr(
+        history_index, "_text_entries", lambda text: hashed.append(text) or real(text)
+    )
+
+    index = HistoryIndex([old, "a new turn"])
+    assert index.contains(hashlib.sha256(old.encode()).hexdigest()[:24])
+    assert hashed == ["a new turn"]
+
+
+class _Tracked(str):
+    """A str that can be weak-referenced."""
+
+
+def _held_strings(root: Any) -> Iterator[str]:
+    """Every str reachable from ``root`` through containers."""
+    stack, seen = [root], set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif id(item) not in seen:
+            seen.add(id(item))
+            stack.extend(gc.get_referents(item))
+
+
+@pytest.mark.parametrize("level", ["full", "no_content", "none"])
+def test_nothing_of_the_request_outlives_it(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, level: str
+) -> None:
+    from headroom.ccr import history_index
+    from headroom.transforms import mixed_content, tag_protector
+
+    monkeypatch.setenv("HEADROOM_STATE", level)
+    history_index._hash_cache.clear()
+    canary = f"zq-canary-{level}"
+    blob = canary * 40
+    text = _Tracked(json.dumps({"rows": [blob, blob], "note": f"<x>{canary}</x>\n" * 5}))
+    alive = weakref.ref(text)
+    gc.disable()  # freed by reference counting alone, not by a later collection
+    request.addfinalizer(gc.enable)
+    index = HistoryIndex([text])
+    key = hashlib.sha256(blob.encode()).hexdigest()[:12]
+    assert index.get(key) == blob
+
+    del index, text
+
+    assert alive() is None
+    for module in (history_index, mixed_content, tag_protector):
+        state = [v for k, v in vars(module).items() if not k.startswith("__")]
+        state = [v for v in state if isinstance(v, (str, dict, list, set, tuple))]
+        assert not [s for s in _held_strings(state) if canary in s], module.__name__
+    assert key.encode() not in {k for ids in history_index._hash_cache.values() for k in ids}
+    assert bool(history_index._hash_cache) == (level != "none")
+
+
+def test_row_arrays_do_not_keep_nested_json_strings_alive() -> None:
+    from headroom.ccr import history_index
+
+    inner = json.dumps(["S" * 600])
+    list(history_index._json_arrays(json.dumps({"a": [inner]})))
+
+    assert not [
+        o
+        for o in gc.get_objects()
+        if type(o) is list and any("S" * 600 in x for x in o if type(x) is str)
+    ]
+
+
+def test_one_request_builds_each_texts_entries_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    blobs = ["p" * 300, "q" * 300]
+    text = json.dumps(blobs)
+    index = HistoryIndex([text])
+    assert index.contains(hashlib.sha256(blobs[0].encode()).hexdigest()[:12])
+    built: list[str] = []
+    real = history_index._text_entries
+    monkeypatch.setattr(history_index, "_text_entries", lambda t: built.append(t) or real(t))
+
+    for blob in blobs:
+        assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+
+    assert built == [text]
+
+
+def test_history_finds_a_blob_in_space_separated_json_objects() -> None:
+    blob = "s" * 300
+    text = f"{json.dumps({'snippet': blob})} {json.dumps({'snippet': 't' * 300})}"
+
+    index = HistoryIndex([{"role": "user", "content": text}])
+
+    assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+
+
+def test_json_nested_past_the_recursion_limit_reads_as_no_strings() -> None:
+    deep = '{"a":' * 100_000 + "1" + "}" * 100_000
+
+    assert HistoryIndex([deep, deep + " " + deep]).get("0" * 12) is None
+
+
+def test_a_very_long_integer_does_not_hide_the_strings_beside_it() -> None:
+    blob = "u" * 300
+    digits = "9" * 5000
+    index = HistoryIndex(['{"n": ' + digits + ', "data": "' + blob + '"}'])
+
+    assert index.get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob
+    assert index.get(hashlib.sha256(digits.encode()).hexdigest()[:12]) is None
+
+
+def test_an_entry_larger_than_the_cache_evicts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr import history_index
+
+    history_index._hash_cache.clear()
+    monkeypatch.setattr(history_index, "_hash_cache_size", 0)
+    history_index._ids_of("small text")
+    kept = list(history_index._hash_cache)
+    monkeypatch.setattr(history_index, "_MAX_CACHED_HASHES", 4)
+
+    history_index._ids_of(json.dumps([chr(97 + i) * 300 for i in range(10)]))
+
+    assert list(history_index._hash_cache) == kept
+
+
+def test_wide_text_beside_a_blob_does_not_count_as_escaped_json() -> None:
+    """Escaped to ASCII, the second object alone would pass MAX_JSON_CHARS."""
+    blob = "v" * 300
+    wide = json.dumps({"page": "\u6f22" * 1_400_000}, ensure_ascii=False)
+    text = json.dumps({"snippet": blob}) + " " + wide
+
+    assert HistoryIndex([text]).get(hashlib.sha256(blob.encode()).hexdigest()[:12]) == blob

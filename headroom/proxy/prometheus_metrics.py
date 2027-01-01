@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from collections.abc import Hashable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 from headroom import savings_ledger
 from headroom.observability import get_otel_metrics
+from headroom.proxy.row_write import commit_row
 from headroom.proxy.savings_attribution import UNFOLDED_SOURCES, event_count
 from headroom.proxy.savings_tracker import SavingsTracker, estimate_request_savings_usd
 
@@ -50,6 +52,10 @@ _OTHER_PATH = "other"
 # never fold: the documented headline query selects ``source="tool_search"``.
 MAX_DISTINCT_SAVINGS_ROWS = 256
 _OTHER_SOURCE = "other"
+
+# Recent prompt-cache misses kept for /stats (one row per attributed miss, no
+# content). Enough to read a session's last few misses, small enough to embed.
+CACHE_MISS_RECENT_LIMIT = 50
 
 # Closed label set for headroom_requests_rate_limited_total{source}. Two 429s
 # mean opposite things to an operator: "headroom" is OUR limiter refusing the
@@ -405,6 +411,14 @@ class PrometheusMetrics:
         self.cache_miss_attribution_by_provider: dict[str, dict[str, int]] = defaultdict(
             lambda: defaultdict(int)
         )
+        # Whole-cache-key cause of each miss (headroom.cache.miss_forensics:
+        # model_changed, system_changed, tools_added, ...), per provider, and
+        # the last few misses with their diagnosis for /stats. Hashes and
+        # names only, never content.
+        self.cache_miss_cause_by_provider: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+        self.cache_miss_recent: deque[dict[str, Any]] = deque(maxlen=CACHE_MISS_RECENT_LIMIT)
 
         # Cumulative savings history (timestamp → cumulative tokens saved)
         self.savings_history: list[tuple[str, int]] = []
@@ -533,6 +547,8 @@ class PrometheusMetrics:
             self.cache_bust_count = 0
             self._net_tokens_negative = False
             self.cache_miss_attribution_by_provider.clear()
+            self.cache_miss_cause_by_provider.clear()
+            self.cache_miss_recent.clear()
             self.savings_history = []
 
         with self._stage_timing_lock:
@@ -874,6 +890,77 @@ class PrometheusMetrics:
             "by_status": dict(self.inbound_responses_by_status),
         }
 
+    async def record_usage_correction(
+        self,
+        provider: str,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        cache_inferred: bool = False,
+        input_provider_reported: bool = False,
+        project: str | None = None,
+        client: str | None = None,
+    ) -> None:
+        """Usage that arrived after its request was booked (a late gateway
+        relay): token totals and the persisted savings ledgers, with nothing
+        saved and no request, latency or failure counters. The durable
+        ``headroom savings`` event log is not written: it records savings
+        events, and a correction saves nothing."""
+        billed_write_tokens = 0 if cache_inferred else cache_write_tokens
+        async with self._lock:
+            commit_row()
+            self.tokens_input_total += input_tokens
+            if input_provider_reported:
+                self.tokens_input_provider_reported_total += input_tokens
+            self.tokens_output_total += output_tokens
+            if cache_read_tokens > 0 or cache_write_tokens > 0:
+                pc = self.cache_by_provider[provider]
+                pc["cache_read_tokens"] += cache_read_tokens
+                pc["cache_write_tokens"] += billed_write_tokens
+                pc["cache_write_5m_tokens"] += cache_write_5m_tokens
+                pc["cache_write_1h_tokens"] += cache_write_1h_tokens
+                pc["uncached_input_tokens"] += uncached_input_tokens
+            self.savings_tracker.record_lifetime_request(
+                persist=False,
+                provider=provider,
+                stack=None,
+                record_stack=False,
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                tokens_saved=0,
+                cache_write_5m_tokens=cache_write_5m_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+            total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
+            self.savings_tracker.record_request(
+                model=model,
+                input_tokens=input_tokens,
+                tokens_saved=0,
+                provider=provider,
+                agent=client,
+                project=project,
+                total_input_tokens=total_input_tokens,
+                total_input_cost_usd=total_input_cost_usd,
+                output_tokens=output_tokens,
+                count_request=False,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
+
     async def record_request(
         self,
         provider: str,
@@ -973,6 +1060,7 @@ class PrometheusMetrics:
             provider=provider,
         )
         async with self._lock:
+            commit_row()
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -1387,7 +1475,14 @@ class PrometheusMetrics:
             self._net_tokens_negative = False
         return None
 
-    async def record_cache_miss_attribution(self, provider: str, reason: str) -> None:
+    async def record_cache_miss_attribution(
+        self,
+        provider: str,
+        reason: str,
+        attribution: Any | None = None,
+        *,
+        model: str | None = None,
+    ) -> None:
         """Record why a turn that expected a prompt-cache hit missed instead.
 
         ``reason`` is one of the MISS_* literals produced by
@@ -1395,9 +1490,39 @@ class PrometheusMetrics:
         ``prefix_change``, ``unknown``). Cold starts and hits are not recorded
         — only actual misses against a previously-cached prefix reach here.
         Bucketed per provider so the dashboard can scope or aggregate.
+
+        ``attribution`` is the ``CacheMissAttribution`` itself (duck-typed).
+        When it carries a whole-cache-key ``cause``, that is counted under
+        ``headroom_cache_miss_cause_total`` and the miss is appended to the
+        bounded ``cache_miss_recent`` list with its cause, detail, idle gap and
+        rewrite cost; no request content is kept. A cause outside
+        ``MISS_CAUSES`` is counted as ``unknown``, and the client-supplied
+        model id and detail are length-capped with control characters replaced.
         """
+        cause = getattr(attribution, "cause", None)
+        recent: dict[str, Any] | None = None
+        if cause is not None:
+            from headroom.cache.miss_forensics import metric_cause, safe_label
+
+            # A closed label set: anything else is counted as ``unknown``.
+            cause = metric_cause(cause)
+            detail = getattr(attribution, "cause_detail", None)
+            recent = {
+                "ts": round(time.time(), 3),
+                "provider": provider,
+                "model": safe_label(model) if model is not None else None,
+                "reason": reason,
+                "cause": cause,
+                "detail": safe_label(detail) if detail else None,
+                "idle_s": round(float(getattr(attribution, "idle_seconds", 0.0) or 0.0), 1),
+                "rewrite_tokens": int(getattr(attribution, "rewrite_tokens", 0) or 0),
+                "rewrite_usd": round(float(getattr(attribution, "rewrite_usd", 0.0) or 0.0), 6),
+            }
         async with self._lock:
             self.cache_miss_attribution_by_provider[provider][reason] += 1
+            if cause is not None and recent is not None:
+                self.cache_miss_cause_by_provider[provider][cause] += 1
+                self.cache_miss_recent.append(recent)
         self.savings_tracker.record_lifetime_cache_miss(provider=provider, reason=reason)
 
     # ------------------------------------------------------------------
@@ -1458,6 +1583,7 @@ class PrometheusMetrics:
         """
         source = _rate_limit_source(source)
         async with self._lock:
+            commit_row()
             self.requests_rate_limited += 1
             self.requests_rate_limited_by_source[source] = (
                 self.requests_rate_limited_by_source.get(source, 0) + 1
@@ -1471,6 +1597,7 @@ class PrometheusMetrics:
 
     async def record_failed(self, *, provider: str | None = None, model: str | None = None):
         async with self._lock:
+            commit_row()
             self.requests_failed += 1
             self.requests_failed_by_provider[provider or _PROVIDER_UNKNOWN] += 1
         self.savings_tracker.record_lifetime_failed(provider=provider, model=model)
@@ -1778,6 +1905,24 @@ class PrometheusMetrics:
                         lines.append(
                             f'headroom_cache_miss_attribution_total{{provider="{_safe_provider}",'
                             f'reason="{_escape_label_value(str(_reason))}"}} {_count}'
+                        )
+                lines.append("")
+
+            if self.cache_miss_cause_by_provider:
+                lines.extend(
+                    [
+                        "# HELP headroom_cache_miss_cause_total Cache misses on an expected-cached "
+                        "prefix, bucketed by the first changed cache-key segment "
+                        "(model_changed|tools_added|system_changed|...|unknown)",
+                        "# TYPE headroom_cache_miss_cause_total counter",
+                    ]
+                )
+                for _provider, _causes in self.cache_miss_cause_by_provider.items():
+                    _safe_provider = _escape_label_value(str(_provider))
+                    for _cause, _count in _causes.items():
+                        lines.append(
+                            f'headroom_cache_miss_cause_total{{provider="{_safe_provider}",'
+                            f'cause="{_escape_label_value(str(_cause))}"}} {_count}'
                         )
                 lines.append("")
 

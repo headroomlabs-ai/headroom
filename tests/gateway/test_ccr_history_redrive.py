@@ -92,3 +92,38 @@ def test_gateway_redrive_answers_a_miss_when_history_indexing_fails(
     redriven = fake_provider.calls[1].messages[-1]
     assert redriven["tool_call_id"] == "call_r"
     assert "error" in json.loads(redriven["content"])
+
+
+def test_late_copy_keeps_what_the_model_cites_not_what_was_sent_to_it(
+    make_gateway, fake_provider, monkeypatch
+) -> None:
+    from headroom.ccr import context_mode
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "context")
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    context_mode.SAVED.clear()
+    call = {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+    body = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "why did job 9999 fail?"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": LOGS},
+            {"role": "user", "content": "show me the full log line for job 9999"},
+        ],
+    }
+    cited: list[str] = []
+
+    def cite(call: Any) -> dict[str, Any]:
+        assert context_mode.SAVED.keys() == []  # sent to the model, not yet written by it
+        cited.append(MARKER.search(json.dumps(call.messages)).group(1))
+        return openai_text_response(f"the full log is {cited[0]}")
+
+    try:
+        fake_provider.script([cite])
+        result = make_gateway(compress_mode="ccr").turn(body, "history-ccr-cited")
+        assert result.final_status == 200, result.fail_open_reason
+        assert context_mode.SAVED.keys() == cited
+        assert context_mode.SAVED.get(cited[0]).original_content == LOGS
+    finally:
+        context_mode.SAVED.clear()

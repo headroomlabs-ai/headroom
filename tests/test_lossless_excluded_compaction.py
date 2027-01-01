@@ -5,7 +5,7 @@ accuracy. This feature still compacts them by detected shape, using only
 reversible / data-preserving transforms:
 
 * SEARCH (grep)  -> ripgrep --heading fold   [byte-lossless]
-* LOG            -> ANSI strip + run-collapse [byte-lossless modulo ANSI color]
+* LOG            -> run-collapse [byte-lossless, colour codes kept]
 * JSON           -> whitespace-minify         [data-lossless; same object, NOT byte-exact]
 
 Source code and glob path-lists match nothing -> untouched. Always on
@@ -26,7 +26,7 @@ import pytest
 from headroom.providers import OpenAIProvider
 from headroom.tokenizer import Tokenizer
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
-from headroom.transforms.lossless_compaction import expand_runs, search_unheading, strip_ansi
+from headroom.transforms.lossless_compaction import expand_runs, search_unheading
 from headroom.transforms.lossless_provider import (
     get_lossless_provider,
     set_lossless_provider,
@@ -70,11 +70,11 @@ def test_grep_search_fold_is_byte_lossless():
     assert search_unheading(out) == GREP  # byte-exact
 
 
-def test_log_compaction_recovers_modulo_ansi():
+def test_log_compaction_is_byte_exact():
     out, kind = _compact(LOG)
     assert kind == "log"
     assert len(out) < len(LOG)
-    assert expand_runs(out) == strip_ansi(LOG)  # recover the lines (ANSI dropped)
+    assert expand_runs(out) == LOG  # colour codes included
 
 
 def test_json_minify_is_data_lossless():
@@ -121,7 +121,7 @@ def test_pipeline_folds_grep_and_recovers(tokenizer):
 def test_pipeline_compacts_log_from_excluded_tool(tokenizer):
     out, transforms = _run(LOG, "grep", tokenizer)
     assert "router:excluded:lossless_log" in transforms
-    assert expand_runs(out) == strip_ansi(LOG)
+    assert expand_runs(out) == LOG
 
 
 def test_pipeline_minifies_json_from_excluded_tool(tokenizer):
@@ -326,3 +326,120 @@ def test_excluded_hostile_kind_is_replaced(tokenizer):
     assert out == "compact"
     labels = [t for t in applied if t.startswith("router:excluded:lossless_")]
     assert labels == ["router:excluded:lossless_provider"]
+
+
+def test_lossless_mode_verifier_gates_the_provider_fold():
+    router = ContentRouter(ContentRouterConfig(lossless=True))
+
+    def raising(original, candidate):
+        raise RuntimeError("verifier exploded")
+
+    set_lossless_provider(lambda content: ("folded", "custom"), verifier=lambda o, c: True)
+    assert router._lossless_compact_excluded(GREP) == ("folded", "custom")
+    for rejecting in (lambda o, c: False, raising):
+        set_lossless_provider(lambda content: ("folded", "custom"), verifier=rejecting)
+        assert router._lossless_compact_excluded(GREP) is None
+
+
+def test_review_request_protects_the_code_it_was_sent_with(tokenizer):
+    """The model's reply is first sent with the next request, so that request's intent applies."""
+    code = "".join(
+        f"def step_{i}(values):\n    total = sum(values)\n    return total * {i}\n\n"
+        for i in range(60)
+    )
+    asked = [
+        {"role": "user", "content": "Write a Python module."},
+        {"role": "assistant", "content": code},
+        {"role": "user", "content": "Review that module for edge cases."},
+    ]
+    later = [*asked, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Thanks!"}]
+    note = {"role": "user", "content": "It targets Python 3.11."}
+    note_first = [*asked[:2], note, asked[2]]
+    note_last = [*asked, note]
+    for messages in (asked, later, note_first, note_last):
+        result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
+            messages, tokenizer
+        )
+        assert result.messages[1]["content"] == code
+        assert "router:protected:analysis_context" in result.transforms_applied
+
+
+def test_analysis_verdict_survives_an_omitted_image_only_turn(tokenizer):
+    """Gemini's text view drops image-only turns, which leaves two replies adjacent."""
+    code = "".join(
+        f"def step_{i}(values):\n    total = sum(values)\n    return total * {i}\n\n"
+        for i in range(60)
+    )
+    image_turn = [
+        {"role": "user", "content": "Explain with a Python example."},
+        {"role": "assistant", "content": code},
+    ]
+    later = [
+        *image_turn,
+        {"role": "assistant", "content": "That is a chart."},
+        {"role": "user", "content": "Thanks!"},
+    ]
+    for messages in (image_turn, later):
+        result = ContentRouter(ContentRouterConfig(protect_recent_code=0)).apply(
+            messages, tokenizer
+        )
+        assert "router:protected:analysis_context" in result.transforms_applied
+
+
+PASTE = "def step(x):\n    return x * 2\n" * 100
+REVIEW = {"role": "user", "content": "Review this code"}
+NOTE = {"role": "user", "content": "It targets Python 3.11."}
+
+
+@pytest.mark.parametrize(
+    "request_turn",
+    [
+        [{"role": "user", "content": PASTE}, REVIEW],
+        [REVIEW, {"role": "user", "content": PASTE}],
+        [{"role": "user", "content": PASTE}, REVIEW, NOTE],
+        [{"role": "user", "content": PASTE}, {"role": "system", "content": "Be brief."}, REVIEW],
+        [
+            {"role": "user", "content": "Load the module."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "fetch", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": PASTE},
+            REVIEW,
+        ],
+    ],
+    ids=["review_last", "review_first", "note_last", "system_between", "tool_result"],
+)
+def test_review_request_protects_code_sent_in_the_same_turn(tokenizer, request_turn):
+    """Any user message of the turn can ask, and a neutral later turn changes nothing."""
+    later = [
+        *request_turn,
+        {"role": "assistant", "content": "Looks fine."},
+        {"role": "user", "content": "Thanks!"},
+    ]
+    code_at = next(i for i, m in enumerate(request_turn) if m["content"] == PASTE)
+    for messages in (request_turn, later):
+        result = ContentRouter(
+            ContentRouterConfig(protect_recent_code=0, skip_user_messages=False)
+        ).apply(messages, tokenizer)
+        assert result.messages[code_at]["content"] == PASTE
+        assert "router:protected:analysis_context" in result.transforms_applied
+
+
+def test_later_review_request_does_not_reach_back_into_an_earlier_turn():
+    """The verdict on a paste is final once sent, whatever ends its turn."""
+    router = ContentRouter(ContentRouterConfig())
+    paste = {"role": "user", "content": PASTE}
+    reply = {"role": "assistant", "content": "Saved."}
+    assert not router._analysis_intent_when_first_sent([paste], 0)
+    assert not router._analysis_intent_when_first_sent([paste, reply, REVIEW], 0)
+    # The view left the model turn out, so only the break separates the two.
+    assert not router._analysis_intent_when_first_sent([paste, REVIEW], 0, frozenset({1}))
+    assert not router._analysis_intent_when_first_sent([REVIEW, paste], 1, frozenset({1}))
