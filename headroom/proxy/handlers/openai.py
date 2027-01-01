@@ -7242,6 +7242,7 @@ class OpenAIHandlerMixin:
                         max_frozen_messages=max_frozen_messages_for_injected_memory(
                             memory_injected_text
                         ),
+                        rejected=not 200 <= response.status_code < 300,
                     )
 
                 # OpenAI has no write penalty — uncached = total - cached
@@ -13561,15 +13562,17 @@ class OpenAIHandlerMixin:
                     _session_cache_ttl = anthropic_cache_ttl_seconds(
                         model_name, messages, body.get("system")
                     )
+                # Idle since the last turn, not the last confirmed cache use: a
+                # gateway need not relay usage, and then nothing confirms any.
+                _last_turn = self.session_tracker_store.peek(_session_key)
+                _idle_seconds = _last_turn.seconds_since_activity() if _last_turn else 0.0
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider, _session_cache_ttl
                 )
                 # With the idle gap since the last turn, the cache TTL lets the
                 # net-cost gate (off unless HEADROOM_NET_COST_POLICY) see a
                 # provider cache that has lapsed, as on the proxy door.
-                pipeline_kwargs["idle_seconds"] = getattr(
-                    session_tracker, "_idle_seconds_at_fetch", 0.0
-                )
+                pipeline_kwargs["idle_seconds"] = _idle_seconds
                 pipeline_kwargs["cache_ttl_seconds"] = _session_cache_ttl
                 # The user's question lets transforms keep the tool-output
                 # rows relevant to it, as on the proxy door. It changes every
@@ -14451,6 +14454,7 @@ class OpenAIHandlerMixin:
                     cache_write_tokens=cache_write,
                     messages=last_returned,
                     original_messages=tracker.get_last_original_messages(),
+                    cache_usage_reported=_both_present,
                 )
                 if shared is not None:
                     shared.publish(self.session_tracker_store, _session_key, tracker)
