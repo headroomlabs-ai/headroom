@@ -87,6 +87,7 @@ from ..tokenizers.estimator import EstimatingTokenCounter
 from ..utils import extract_user_query, typed_text_parts
 from . import mixed_content as _mixed_content
 from .base import Transform
+from .command_layout import close_up_layout
 from .compression_policy import cache_write_multiplier_for_ttl
 from .compressor_registry import (
     CompressInput,
@@ -5064,6 +5065,19 @@ class ContentRouter(Transform):
             for cut_json in (minify_cut_json(content), table_cut_json(content)):
                 if cut_json is not None and len(cut_json) < len(best):
                     best, best_label = cut_json, "lossless_cut_json"
+
+        # Every value stays but not every byte, so never in lossless mode. Tried whatever
+        # the detected type: a file listing can be taken for source code.
+        keep = (CompressionStrategy.DIFF, CompressionStrategy.PASSTHROUGH)
+        if (
+            strategy not in keep
+            and not self.config.lossless
+            and _lossless_compaction_enabled()
+            and not self._looks_like_diff(content)
+        ):
+            closed = close_up_layout(content)
+            if closed is not None and len(closed) < len(best):
+                best, best_label = closed, "lossless_layout"
 
         # A registered lossless provider (headroom.transforms.lossless_provider)
         # competes on the GENERAL path too, not only on excluded-tool output via
