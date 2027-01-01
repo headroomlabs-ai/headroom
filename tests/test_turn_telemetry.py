@@ -1297,3 +1297,268 @@ def test_the_workers_sample_event_has_the_turns_section_the_client_sends():
         "deploy/beacon/sample-event.json is out of date: replace its `turns` entry with the "
         "one from `headroom telemetry --json` and teach deploy/beacon/worker.js the new field"
     )
+
+
+# ---------------------------------------------------------------------------
+# the doors that hold their capture themselves
+# ---------------------------------------------------------------------------
+
+
+def _codex_session(frames: list[dict[str, Any]], events: list[dict[str, Any]]) -> None:
+    """Run the real WebSocket handler between a scripted client and provider."""
+    import asyncio
+    import sys
+    from unittest.mock import patch
+
+    from tests.test_openai_codex_ws_lifecycle import (
+        _DummyOpenAIHandler,
+        _FakeUpstream,
+        _FakeWebSocket,
+        _make_fake_websockets_module,
+    )
+
+    class _Upstream(_FakeUpstream):
+        """Answers once every frame is in and read, as a slow provider would."""
+
+        async def _iter(self):
+            while len(self.sent) < len(frames):
+                await asyncio.sleep(0.001)
+            turn_telemetry.drain()
+            async for event in super()._iter():
+                yield event
+
+    upstream = _Upstream([json.dumps(event) for event in events])
+    client = _FakeWebSocket(frames=[json.dumps(f) for f in frames], hold_after_initial=True)
+    client.headers["session_id"] = "thread-1"
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
+        asyncio.run(
+            asyncio.wait_for(_DummyOpenAIHandler().handle_openai_responses_ws(client), timeout=10)
+        )
+
+
+def _created(response_id: str, **lane: str) -> dict[str, Any]:
+    return {"type": "response.created", "response": {"id": response_id}, **lane}
+
+
+def _completed(response_id: str, cached: int, **lane: str) -> dict[str, Any]:
+    usage = {
+        "input_tokens": 1_000,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": 10,
+    }
+    return {
+        "type": "response.completed",
+        "response": {"id": response_id, "usage": usage},
+        **lane,
+    }
+
+
+def _function_call(call_id: str, name: str) -> dict[str, Any]:
+    return {"type": "function_call", "call_id": call_id, "name": name, "arguments": "{}"}
+
+
+def _function_output(call_id: str) -> dict[str, Any]:
+    return {"type": "function_call_output", "call_id": call_id, "output": "done"}
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_every_turn_of_a_codex_websocket_session_is_described(beacon, wrapped):
+    """Codex talks over one WebSocket: each frame it sends is a turn, whether
+    it wraps the request under `response` or sends it flat."""
+    first = {
+        "model": "gpt-5.4",
+        "instructions": "be brief",
+        "input": [{"role": "user", "content": f"{CANARY} hi"}],
+    }
+    second = {
+        **first,
+        "input": [
+            *first["input"],
+            _function_call("c1", "Read"),
+            _function_call("c2", "Read"),
+            _function_output("c1"),
+            _function_output("c2"),
+        ],
+    }
+    frames = [
+        {"type": "response.create", **({"response": body} if wrapped else body)}
+        for body in (first, second)
+    ]
+
+    _codex_session(
+        frames, [_created("r1"), _completed("r1", 0), _created("r2"), _completed("r2", 900)]
+    )
+
+    event = session_event()
+    turns = event["turns"]
+    assert (event["session"]["turns"], turns["n"], turns["dropped"], turns["skipped"]) == (
+        2,
+        2,
+        0,
+        0,
+    )
+    assert turns["tools"] == [{"tool": "read", "n": 2}]
+    assert turns["compared"] == 2 and turns["context"]["system"] > 0
+    assert turns["endpoint"] == [{"endpoint": "openai", "n": 2}]
+    assert CANARY not in json.dumps(event).lower()
+
+
+def test_a_websocket_response_is_described_by_the_frame_it_answers(beacon):
+    """Lanes of one socket are answered out of order. The turn that read the
+    cache is the one with the tool calls, though its frame went out second."""
+    plain = {"model": "gpt-5.4", "input": [{"role": "user", "content": "hi"}]}
+    with_tool = {
+        **plain,
+        "input": [*plain["input"], _function_call("c1", "Bash"), _function_output("c1")],
+    }
+    _codex_session(
+        [
+            {"type": "response.create", "stream_id": "a", "response": plain},
+            {"type": "response.create", "stream_id": "b", "response": with_tool},
+        ],
+        [
+            _created("rb", stream_id="b"),
+            _completed("rb", 900, stream_id="b"),
+            _created("ra", stream_id="a"),
+            _completed("ra", 0, stream_id="a"),
+        ],
+    )
+
+    turns = session_event()["turns"]
+    fields = turns["rows"]["fields"].split(".")
+    rows = [dict(zip(fields, row.split("."), strict=True)) for row in turns["rows"]["data"]]
+    assert sorted((row["tool_calls"], row["cache_read"] != "0") for row in rows) == [
+        ("0", False),
+        ("1", True),
+    ]
+
+
+@pytest.mark.parametrize("usage", [(1_000, 10, 0, 0, 1_000, False), (0, 10, 0, 0, 0, False)])
+def test_a_websocket_turn_answered_over_http_is_described(beacon, monkeypatch, usage):
+    """When the provider's socket cannot be opened the one request goes over
+    HTTP, and is a turn whether or not the reply says what its input cost."""
+    import asyncio
+    import sys
+    from unittest.mock import AsyncMock
+
+    from tests.test_openai_codex_ws_lifecycle import (
+        _DummyOpenAIHandler,
+        _FakeWebSocket,
+        _first_frame,
+        _make_fake_websockets_module,
+    )
+
+    async def fallback(*args: Any) -> tuple[Any, ...]:
+        turn_telemetry.drain()
+        return usage
+
+    module = _make_fake_websockets_module(None, connect_error=OSError("no route"))
+    monkeypatch.setitem(sys.modules, "websockets", module)
+    handler = _DummyOpenAIHandler()
+    handler._ws_http_fallback = AsyncMock(side_effect=fallback)
+    asyncio.run(handler.handle_openai_responses_ws(_FakeWebSocket(frames=[_first_frame()])))
+
+    event = session_event()
+    assert event["turns"]["n"] == event["session"]["turns"] == 1
+
+
+def _compress(client: TestClient, body: dict[str, Any]) -> dict[str, Any]:
+    local = TestClient(client.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50_000))
+    response = local.post("/v1/compress", json=body)
+    assert response.status_code == 200, response.text
+    turn_telemetry.drain()
+    return response.json()
+
+
+def _claude_body(*messages: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "model": "claude-sonnet-4-5",
+        "system": "be brief",
+        "messages": [{"role": "user", "content": "check the job"}, *messages],
+    }
+
+
+def test_a_compress_turn_is_described_without_claiming_anything_about_the_cache(beacon):
+    """`/v1/compress` books its outcome before the read can finish, and its
+    caller talks to the provider: the turn is described late, never dropped,
+    and says nothing of a prompt cache the proxy did not see."""
+    client = proxy(Provider())
+    body = _claude_body(
+        {"role": "assistant", "content": [tool_use("t1", "Bash", command="cat job.log")]},
+        {"role": "user", "content": [tool_result("t1", job_log())]},
+    )
+    for _ in range(2):
+        answer = _compress(client, body)
+    assert answer["tokens_after"] < answer["tokens_before"]
+
+    turns = session_event()["turns"]
+    assert (turns["n"], turns["dropped"], turns["skipped"]) == (2, 0, 0)
+    assert turns["tools"] == [{"tool": "bash", "n": 2}]
+    (fold,) = turns["folds"]
+    assert fold["n"] == 2 and fold["tokens_out"] < fold["tokens_in"]
+    for timing in (turns["gap"], turns["shared_gap"], turns["gap_ratio"]):
+        assert not any(timing["hits"]) and not any(timing["misses"])
+    assert turns["cold"] == []
+
+
+@pytest.mark.parametrize(
+    ("gateway", "described"), [({"version": 1}, True), (None, False)], ids=["gateway", "plain"]
+)
+def test_a_responses_compress_turn_is_described_only_when_the_answer_is_a_request(
+    beacon, gateway, described
+):
+    """Without a `gateway` block a Responses body gets a chat view back, which
+    is no request: comparing the two would invent a rewrite."""
+    client = proxy(Provider())
+    body: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "input": [
+            {"role": "user", "content": "hi"},
+            _function_call("c1", "Read"),
+            _function_output("c1"),
+        ],
+    }
+    if gateway is not None:
+        body["gateway"] = gateway
+    _compress(client, body)
+
+    turns = session_event()["turns"]
+    assert (turns["n"], turns["dropped"], turns["skipped"]) == (
+        int(described),
+        0,
+        int(not described),
+    )
+    if described:
+        assert turns["folds"][0]["class"] == "passthrough"
+
+
+def test_a_gateway_turn_still_travels_between_replicas(beacon):
+    """The shared store takes JSON. A capture left on the draft's tags would
+    make it refuse the record, and the relay would find no turn."""
+    from headroom.proxy.gateway_shared_turns import decode_outcome, encode_outcome
+    from headroom.proxy.outcome import RequestOutcome
+
+    draft = RequestOutcome(
+        request_id="r",
+        provider="compress",
+        model="gpt-5.4",
+        original_tokens=2,
+        optimized_tokens=1,
+        output_tokens=0,
+        tokens_saved=1,
+        attempted_input_tokens=2,
+        tags={"team": "a", T.TURN_TAG: _begin()},
+    )
+    assert decode_outcome(json.loads(json.dumps(encode_outcome(draft)))).tags == {"team": "a"}
+
+
+def test_a_malformed_compress_message_is_answered_as_without_the_beacon(beacon, monkeypatch):
+    """Working out the wire format must not be what fails a request."""
+    body = {"model": "gpt-5.4", "messages": [{"role": ["user"], "content": "hi"}]}
+    client = proxy(Provider())
+    local = TestClient(client.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50_000))
+    with_beacon = local.post("/v1/compress", json=body)
+    monkeypatch.setenv("HEADROOM_BEACON", "off")
+    without = local.post("/v1/compress", json=body)
+
+    assert (with_beacon.status_code, with_beacon.json()) == (without.status_code, without.json())

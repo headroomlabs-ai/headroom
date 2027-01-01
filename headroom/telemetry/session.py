@@ -1146,6 +1146,8 @@ class _Session:
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
     turn_stats: TurnStats = field(default_factory=TurnStats)
+    # The aggregator's lock, for a turn folded after its outcome was.
+    lock: threading.Lock = field(default_factory=threading.Lock)
     images: _ImageTally = field(default_factory=_ImageTally)
     credentials: dict[tuple[str, str], int] = field(default_factory=dict)
     # (entrypoint, workload) -> one count per `_USAGE_FIELDS` column.
@@ -1766,6 +1768,7 @@ class SessionAggregator:
                         started=now,
                         last_seen=now,
                         last_emit=now,
+                        lock=self._lock,
                     )
                     self._current = live
                 _fold(live, outcome, now, source, agent, launch)
@@ -1794,13 +1797,15 @@ class SessionAggregator:
         daemon threads are killed before they finish once atexit handlers are
         running, so the final report would never leave the process.
         """
-        with self._lock:
-            pending, self._current = self._current, None
-        if pending is None:
-            return
         sink = emit or self._emit
         try:
-            sink(pending.payload(reason))
+            with self._lock:
+                live, self._current = self._current, None
+                # Under the lock, so a turn being folded late is not read
+                # half-done. One still queued is lost with the session.
+                snapshot = live.payload(reason) if live is not None else None
+            if snapshot is not None:
+                sink(snapshot)
         except Exception:
             logger.debug("telemetry: session emit failed", exc_info=True)
 
@@ -2135,9 +2140,12 @@ def _fold_extra(
     # -- per-turn telemetry -------------------------------------------------
     # Last, so a fault here cannot cost a signal above it. The proxy hangs a
     # capture of the request on the tags it hands every outcome; paths that do
-    # not (MCP, WebSocket) simply contribute no turn.
+    # not (MCP, Gemini) simply contribute no turn.
     capture = tags.get(TURN_TAG) if is_dict_tags else None
-    if capture is not None:
+    if capture is None:
+        return
+
+    def fold() -> None:
         # The observation before the name: the read can finish between the
         # two, and a name read first would miss a turn the observation then
         # describes, filing it under the outcome's key instead. Read second,
@@ -2165,6 +2173,17 @@ def _fold_extra(
                 harness=label,
                 get=get,
             )
+
+    def fold_late() -> None:
+        # On the telemetry thread, after `record` has let go of the lock.
+        try:
+            with sess.lock:
+                fold()
+        except Exception:
+            logger.debug("telemetry: late turn fold failed", exc_info=True)
+
+    if not capture.after_read(fold_late):
+        fold()
 
 
 def _fold_conversation(

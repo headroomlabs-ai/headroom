@@ -10,7 +10,9 @@ way a user would from the shell.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -2663,6 +2665,979 @@ def test_unwrap_codex_removes_init_only_config_file(
     assert not config_file.exists()
 
 
+def _codex_init(config_file: Path, hooks_file: Path) -> None:
+    """Everything `headroom init -g codex` writes, without starting a proxy."""
+    from headroom.cli import init as init_cli
+
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    # init then registers the MCP server, which lands after the [features] table.
+    with config_file.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            f"\n{wrap_mod._CODEX_MCP_MARKER}\n[mcp_servers.headroom]\n"
+            f'command = "headroom"\nargs = ["mcp", "serve"]\n{wrap_mod._CODEX_MCP_END}\n'
+        )
+
+
+def test_unwrap_codex_removes_init_hooks_and_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """init's hooks keep starting a proxy on every Codex session, so unwrap
+    must take them and their feature flag out along with the routing."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n\n[mcp_servers.local_thing]\ncommand = "thing"\n'
+    config_file.write_text(original, encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+    assert "headroom-init-codex" in hooks_file.read_text(encoding="utf-8")
+    assert tomllib.loads(config_file.read_text(encoding="utf-8"))["features"]["hooks"] is True
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert not hooks_file.exists()
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in cleaned
+    assert "[features]" not in cleaned
+    assert tomllib.loads(cleaned) == tomllib.loads(original)
+
+
+def test_unwrap_codex_keeps_user_hooks_and_their_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-linter"}]}
+    hooks_file.write_text(json.dumps({"hooks": {"PreToolUse": [user_hook]}}), encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"PreToolUse": [user_hook]}
+    }
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert cleaned["features"]["hooks"] is True
+    assert "model_provider" not in cleaned
+    assert "model_providers" not in cleaned
+
+
+def test_unwrap_codex_keeps_user_feature_keys(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n\n[features]\nweb_search = true\n'
+    config_file.write_text(original, encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, False),
+        ("{not json", True),
+        ("[]", True),
+        ('{"hooks": {}}', False),
+        ('{"hooks": {"PreToolUse": []}}', False),
+        ('{"hooks": {"PreToolUse": [{"hooks": []}]}}', True),
+        ('{"hooks": [{"command": "mine"}]}', True),
+    ],
+)
+def test_hooks_file_has_hooks_keeps_flag_when_unsure(
+    tmp_path: Path, content: str | None, expected: bool
+) -> None:
+    """An unreadable or unexpected hooks.json counts as still in use, so unwrap
+    keeps the feature flag rather than silently disabling the user's hooks."""
+    hooks_file = tmp_path / "hooks.json"
+    if content is not None:
+        hooks_file.write_text(content, encoding="utf-8")
+
+    assert wrap_mod._hooks_file_has_hooks(hooks_file) is expected
+
+
+def test_remove_codex_managed_hooks_leaves_invalid_json_alone(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    hooks_file.write_text("{not json", encoding="utf-8")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+    assert hooks_file.read_text(encoding="utf-8") == "{not json"
+
+
+def test_unwrap_codex_cleans_hooks_left_by_earlier_unwrap(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Configs unwrapped before this fix still carry init's hooks and feature
+    flag with no routing block; a second unwrap must clean them up."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    assert "Headroom init provider" not in config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" in config_file.read_text(encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Nothing to undo" not in result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+def test_unwrap_codex_feature_only_remnant_keeps_user_loopback_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With only init's features block left, unwrap removes that block and
+    nothing else: a root loopback URL the user set for another local service
+    is not Headroom's routing."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\nopenai_base_url = "http://127.0.0.1:11434/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+@pytest.mark.parametrize("quotes", ['"""', "'''"])
+@pytest.mark.parametrize("routed", [False, True])
+def test_unwrap_codex_keeps_features_text_inside_multiline_string(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    quotes: str,
+    routed: bool,
+) -> None:
+    """A `[features]` line inside a multiline string is the user's text, not an
+    empty table header, so unwrap must not remove it."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = (
+        f"developer_instructions = {quotes}\n"
+        "Use these sections:\n[features]\n[examples]\n\n[features]\n\n[notes]\n"
+        f"{quotes}\n"
+    )
+    config_file.write_text(original, encoding="utf-8")
+    if routed:
+        init_cli._ensure_codex_provider(config_file, 8787)
+    # Written out rather than via init, to pin the real table after the string.
+    with config_file.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"\n[features]\n\n{init_cli._codex_feature_block()}\n")
+    assert tomllib.loads(config_file.read_text(encoding="utf-8"))["features"]["hooks"] is True
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+@pytest.mark.parametrize("flag", ["hooks = true", "codex_hooks = true"])
+def test_unwrap_codex_keeps_settings_written_inside_the_features_markers(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """Codex's TOML writer keeps a trailing comment last, so keys and tables it
+    adds later land before init's end marker. Only init's flag is Headroom's."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        'model = "gpt-5"\n\n[features]\n\n'
+        f"{init_cli._CODEX_FEATURE_MARKER_START}\n{flag}\nweb_search_request = true\n\n"
+        '[projects."C:/x"]\ntrust_level = "trusted"\nhooks = true\n'
+        f"{init_cli._CODEX_FEATURE_MARKER_END}\n",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in cleaned
+    assert tomllib.loads(cleaned) == {
+        "model": "gpt-5",
+        "features": {"web_search_request": True},
+        "projects": {"C:/x": {"trust_level": "trusted", "hooks": True}},
+    }
+
+
+def _unwrapped(runner: CliRunner, config_file: Path) -> dict:
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+    assert result.exit_code == 0, result.output
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert "Headroom" not in cleaned
+    return tomllib.loads(cleaned)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # A new root key goes after the last root key, inside init's provider block.
+        ('/v1"\n\n[model_providers.headroom]', '/v1"\n{key}\n\n[model_providers.headroom]'),
+        # A new table goes before the trailing comment, init's MCP end marker.
+        (f"\n{wrap_mod._CODEX_MCP_END}", f"\n{{table}}\n{wrap_mod._CODEX_MCP_END}"),
+    ],
+)
+def test_unwrap_codex_keeps_settings_codex_added_inside_init_blocks(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, before: str, after: str
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'approval_policy = "never"\n\n[tui]\nx = 1\n'
+    config_file.write_text(original, encoding="utf-8")
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    key = 'notify = [\n  "a",\n  "b",\n]\nmodel = "gpt-5"'
+    table = '[projects."/home/me/x"]\ntrust_level = "trusted"'
+    content = config_file.read_text(encoding="utf-8")
+    assert content.count(before) == 1
+    config_file.write_text(
+        content.replace(before, after.format(key=key, table=table)), encoding="utf-8"
+    )
+    added = tomllib.loads(key if "{key}" in after else table)
+
+    assert _unwrapped(runner, config_file) == {**tomllib.loads(original), **added}
+
+
+def test_unwrap_codex_keeps_dotted_feature_flag_for_user_hooks(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With dotted feature keys, init's flag sits inside its provider block."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text("features.web_search = true\n\n[tui]\nx = 1\n", encoding="utf-8")
+    hooks_file.write_text(
+        '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}',
+        encoding="utf-8",
+    )
+    _codex_init(config_file, hooks_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == {
+        "features": {"web_search": True, "hooks": True},
+        "tui": {"x": 1},
+    }
+
+
+def test_unwrap_codex_keeps_user_loopback_url_next_to_headroom_mcp(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An MCP install does not route Codex, so a local URL is the user's."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'openai_base_url = "http://127.0.0.1:11434/v1"\n'
+    config_file.write_text(
+        f"{original}\n{wrap_mod._CODEX_MCP_MARKER}\n[mcp_servers.headroom]\n"
+        f'command = "headroom"\n{wrap_mod._CODEX_MCP_END}\n',
+        encoding="utf-8",
+    )
+
+    assert _unwrapped(runner, config_file) == tomllib.loads(original)
+
+
+def test_init_then_unwrap_codex_leaves_multiline_strings_alone(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    text = '[features]\nopenai_base_url = "http://127.0.0.1:8787/v1"\n[x]\n'
+    config_file.write_text(f"developer_instructions = '''\n{text}'''\n", encoding="utf-8")
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    routed = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert routed["developer_instructions"] == text
+    assert routed["model_provider"] == "headroom"
+    assert routed["features"] == {"hooks": True}
+
+    assert _unwrapped(runner, config_file) == {"developer_instructions": text}
+
+
+@pytest.mark.parametrize(
+    ("broken", "after"),
+    [
+        ('notify = ["a", "b"', ""),
+        ('x = """abc', ""),
+        # Something after the block closes the value, so the block looks like its text.
+        ('notify = ["a"', "\n]\n"),
+        ('x = """abc', '\ny = """def\n'),
+        ('x = """abc', '\ny = """\ndef\n"""\n'),
+    ],
+)
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_changes_nothing_when_a_typo_hides_its_blocks(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    broken: str,
+    after: str,
+    snapshot: bool,
+) -> None:
+    """Codex cannot load such a file either, so ask for a fix instead of guessing."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file, backup_file = wrap_mod._codex_config_paths()
+    hooks_file = config_file.parent / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, hooks_file)
+    routed = config_file.read_text(encoding="utf-8")
+    source = backup_file if snapshot else config_file
+    source.write_text(f'model = "gpt-5"\n{broken}\n{routed}{after}', encoding="utf-8")
+    before = {path: path.read_bytes() for path in config_file.parent.iterdir()}
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1, result.output
+    assert "inside the value that starts on line 2," in " ".join(result.output.split())
+    assert "no longer routed" not in result.output
+    assert {path: path.read_bytes() for path in config_file.parent.iterdir()} == before
+
+    source.write_text(f'model = "gpt-5"\n{routed}', encoding="utf-8")
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "127.0.0.1" not in config_file.read_text(encoding="utf-8")
+    assert not hooks_file.exists()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "# --- Headroom init features ---",
+        "# --- Headroom MCP server ---",
+        "# --- Headroom MCP server: serena ---",
+    ],
+)
+def test_unwrap_codex_changes_nothing_when_a_typo_hides_one_block(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, marker: str
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    content = config_file.read_text(encoding="utf-8") + (
+        "\n# --- Headroom MCP server: serena ---\n[mcp_servers.serena]\n"
+        'command = "serena"\n# --- end Headroom MCP server: serena ---\n'
+    )
+    assert content.count(f"{marker}\n") == 1
+    before, after = content.split(f"{marker}\n")
+    config_file.write_text(f'{before}typo = ["a"\n{marker}\n{after}', encoding="utf-8")
+    files = {path: path.read_bytes() for path in config_file.parent.iterdir()}
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1, result.output
+    line = before.count("\n") + 1
+    assert f"inside the value that starts on line {line}," in " ".join(result.output.split())
+    assert {path: path.read_bytes() for path in config_file.parent.iterdir()} == files
+
+
+def test_unwrap_codex_keeps_hooks_when_the_config_cannot_be_read(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    (tmp_path / ".codex" / "config.toml").mkdir(parents=True)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    before = hooks_file.read_bytes()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 1
+    assert "could not unwrap Codex config" in result.output
+    assert hooks_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_cleans_a_config_saved_with_a_byte_order_mark(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, snapshot: bool
+) -> None:
+    """The mark sits on the first line, right in front of init's start marker."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file, backup_file = wrap_mod._codex_config_paths()
+    hooks_file = config_file.parent / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, hooks_file)
+    content = config_file.read_text(encoding="utf-8")
+    assert content.startswith("# --- Headroom init provider ---\n")
+    if snapshot:
+        # wrap never snapshots a config that has the MCP block.
+        content = content.partition(wrap_mod._CODEX_MCP_MARKER)[0]
+    source = backup_file if snapshot else config_file
+    source.write_text(f'{content}\n[tui]\ntheme = "dark"\n', encoding="utf-8-sig")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == {"tui": {"theme": "dark"}}
+
+
+# An empty typo is a file that parses.
+@pytest.mark.parametrize("typo", ["", "invalid = @", 'late = ["a"'])
+def test_unwrap_codex_cleans_around_a_typo_that_hides_nothing(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, typo: str
+) -> None:
+    """A syntax error elsewhere does not turn text in a closed string into settings."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    _codex_init(config_file, tmp_path / ".codex" / "hooks.json")
+    content = config_file.read_text(encoding="utf-8")
+    text = (
+        'Route like this:\nmodel_provider = "openai"\n[model_providers.headroom]\n'
+        'base_url = "http://127.0.0.1:9999/v1"\n'
+    )
+    instructions = f"developer_instructions = '''\n{text}'''\n"
+    table = "\n[model_providers.headroom]\n"
+    assert content.count(table) == 1
+    config_file.write_text(
+        content.replace(table, f"{instructions}{table}") + f"\n[tui]\n{typo}\n", encoding="utf-8"
+    )
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert instructions in cleaned
+    assert cleaned.endswith(f"{typo}\n")
+    assert "127.0.0.1:8787" not in cleaned
+    assert 'model_provider = "headroom"' not in cleaned
+    assert "mcp_servers" not in cleaned
+
+
+def test_unwrap_codex_removes_duplicate_routing_next_to_headroom_mcp(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A crashed older wrap can leave its routing keys twice, which does not parse."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    routing = 'model_provider = "headroom"\nopenai_base_url = "http://127.0.0.1:8787/v1"\n'
+    mcp = (
+        f"\n{wrap_mod._CODEX_MCP_MARKER}\n[mcp_servers.headroom]\n"
+        f'command = "headroom"\n{wrap_mod._CODEX_MCP_END}\n'
+    )
+    for copies in (1, 2):
+        config_file.write_text(f'model = "gpt-5"\n{routing * copies}{mcp}', encoding="utf-8")
+        assert _unwrapped(runner, config_file) == {"model": "gpt-5"}
+
+
+def test_unwrap_codex_drops_the_provider_note_behind_an_added_table(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = '[model_providers.headroom]\nname = "Mine"\nbase_url = "https://a.example/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_provider(config_file, 8787)
+    note = f"\n{init_cli._CODEX_PROVIDER_SNAPSHOT_PREFIX}"
+    content = config_file.read_text(encoding="utf-8")
+    assert content.count(note) == 1
+    added = '[model_providers.foo]\nname = "Foo"\n'
+    config_file.write_text(content.replace(note, f"\n{added}{note}"), encoding="utf-8")
+
+    providers = _unwrapped(runner, config_file)["model_providers"]
+    assert providers == tomllib.loads(original + added)["model_providers"]
+
+
+def test_unwrap_codex_ignores_markers_quoted_in_a_string(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = (
+        f"notes = '''\n{init_cli._CODEX_PROVIDER_MARKER_START}\nx\n"
+        f"{init_cli._CODEX_PROVIDER_MARKER_END}\n'''\n"
+        'openai_base_url = "http://127.0.0.1:11434/v1"\n'
+    )
+    config_file.write_text(original, encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert config_file.read_text(encoding="utf-8") == original
+
+
+def test_unwrap_codex_removes_a_marker_without_its_partner(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        f'model = "gpt-5"\n{init_cli._CODEX_PROVIDER_MARKER_START}\n[tui]\nx = 1\n',
+        encoding="utf-8",
+    )
+
+    assert _unwrapped(runner, config_file) == {"model": "gpt-5", "tui": {"x": 1}}
+
+
+def test_unwrap_codex_that_only_removes_hooks_does_not_report_nothing_to_undo(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert "found no Headroom wrap markers" not in result.output
+    assert not hooks_file.exists()
+
+
+def test_unwrap_codex_removes_flag_when_its_end_marker_is_gone(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Removing the MCP table after the flag takes its leading comment, init's
+    features end marker, along."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        f'model = "gpt-5"\n\n[features]\n\n{init_cli._CODEX_FEATURE_MARKER_START}\n'
+        "hooks = true\nweb_search = true\n",
+        encoding="utf-8",
+    )
+
+    assert _unwrapped(runner, config_file) == {"model": "gpt-5", "features": {"web_search": True}}
+
+
+@pytest.mark.parametrize("content", ["{not json", "\ufeff{}"])
+def test_unwrap_codex_warns_when_hooks_file_cannot_be_parsed(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text(content, encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "could not remove Headroom init hooks" in result.output
+    assert hooks_file.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_unwrap_codex_keeps_feature_flag_for_hooks_in_config_toml(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, snapshot: bool
+) -> None:
+    """Codex also reads hooks from config.toml, and those need the flag too."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = '[[hooks.Stop]]\n\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "mine"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    if snapshot:
+        runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+        assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == {
+        **tomllib.loads(original),
+        "features": {"hooks": True},
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("", False),
+        ("[hooks]\nStop = []\n", False),
+        ('[hooks.state."a"]\ntrusted_hash = "x"\n', False),
+        ("[[hooks.Stop]]\n", True),
+        ("not toml [", True),
+    ],
+)
+def test_codex_config_defines_hooks(content: str, expected: bool) -> None:
+    assert wrap_mod._codex_config_defines_hooks(content) is expected
+
+
+def test_remove_codex_managed_hooks_writes_through_a_symlinked_dotfile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """hooks.json is user scope, so a symlink into a dotfiles repo is kept, even
+    when unwrap runs from the directory that holds it."""
+    real = tmp_path / "dotfiles.json"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir()
+    ours = "headroom init hook ensure --profile init-user --marker headroom-init-codex"
+    entries = [{"hooks": [{"type": "command", "command": c}]} for c in (ours, "mine")]
+    real.write_text(json.dumps({"hooks": {"PreToolUse": entries}}), encoding="utf-8")
+    try:
+        hooks_file.symlink_to(real)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink fixture here: {exc}")
+    monkeypatch.chdir(tmp_path)
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert hooks_file.is_symlink()
+    assert json.loads(real.read_text(encoding="utf-8")) == {"hooks": {"PreToolUse": entries[1:]}}
+
+    # With only init's hook left, the target is emptied rather than the link removed.
+    real.write_text(json.dumps({"hooks": {"PreToolUse": entries[:1]}}), encoding="utf-8")
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert hooks_file.is_symlink()
+    assert json.loads(real.read_text(encoding="utf-8")) == {}
+
+
+def test_remove_codex_managed_hooks_only_searches_the_events_init_installs(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    ours = "headroom init hook ensure --profile init-user --marker headroom-init-codex"
+    entry = {"hooks": [{"type": "command", "command": ours}]}
+    hooks_file.write_text(
+        json.dumps({"hooks": {"SessionStart": [entry], "Stop": [entry]}}), encoding="utf-8"
+    )
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {"hooks": {"Stop": [entry]}}
+
+
+def test_remove_codex_managed_hooks_leaves_empty_events_alone(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    content = '{"hooks": {"PreToolUse": [], "Stop": []}}'
+    hooks_file.write_text(content, encoding="utf-8")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+    assert hooks_file.read_text(encoding="utf-8") == content
+
+
+def test_unwrap_codex_removes_routing_when_hooks_file_cannot_be_written(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text('model = "gpt-5"\n', encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    def deny(path: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(wrap_mod, "_remove_codex_managed_hooks", deny)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "could not remove Headroom init hooks" in result.output
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert "openai_base_url" not in cleaned
+    assert "model_provider" not in cleaned
+
+
+def test_unwrap_codex_feature_only_snapshot_keeps_user_loopback_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\nopenai_base_url = "http://127.0.0.1:11434/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+    runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+    assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Restored prior" in result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+def test_unwrap_codex_keeps_user_hooks_that_mention_the_marker(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only init's own `init hook ensure --marker headroom-init-codex` command
+    is Headroom's; user hooks whose command merely contains the text stay."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    stop_hook = {
+        "hooks": [{"type": "command", "command": "/usr/local/bin/headroom-init-codex-cleanup"}]
+    }
+    pre_hook = {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "audit --tag headroom-init-codex-extra"}],
+    }
+    _codex_init(config_file, hooks_file)
+    # Added after init: init's own dedupe would otherwise drop them first.
+    payload = json.loads(hooks_file.read_text(encoding="utf-8"))
+    payload["hooks"]["Stop"] = [stop_hook]
+    payload["hooks"]["PreToolUse"].append(pre_hook)
+    hooks_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"Stop": [stop_hook], "PreToolUse": [pre_hook]}
+    }
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("headroom init hook ensure --profile init-user --marker headroom-init-codex", True),
+        ('"C:/Program Files/headroom.exe" init hook ensure --marker headroom-init-codex', True),
+        ("headroom init hook ensure --marker headroom-init-codex-extra", False),
+        ("headroom init hook ensure --marker headroom-init-claude", False),
+        ("my-tool --marker headroom-init-codex", False),
+        ("/usr/local/bin/headroom-init-codex-cleanup", False),
+        # Quoting init never writes: someone edited the command.
+        ("headroom init hook ensure --marker 'headroom-init-codex'", False),
+        ("/opt/my\\ apps/headroom init hook ensure --marker headroom-init-codex", False),
+        # Every launcher and quoting style init has written.
+        (
+            "'/opt/my apps/headroom' init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        (
+            r"C:\Users\O'Brien\Scripts\headroom.EXE init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        (
+            r'"C:\Program Files\py\python.exe" -m headroom.cli init hook ensure'
+            " --profile init-user --marker headroom-init-codex",
+            True,
+        ),
+        (
+            "/usr/bin/python3.12 -P -m headroom.cli init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            True,
+        ),
+        # The invocation quoted, passed as arguments, or part of a longer command.
+        ('echo "init hook ensure --marker headroom-init-codex was invoked"', False),
+        ('echo "headroom init hook ensure --marker headroom-init-codex"', False),
+        ("echo headroom init hook ensure --marker headroom-init-codex", False),
+        ("echo init hook ensure --marker headroom-init-codex", False),
+        ("headroom init hook ensure --marker headroom-init-codex && my-tool", False),
+        ("my-tool; headroom init hook ensure --marker headroom-init-codex", False),
+        # Shell syntax touching the launcher path, so it splits as one word.
+        ("echo;/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        ("audit&&/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        ("/bin/audit||/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        ("/bin/audit|/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        ("/bin/audit&/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        ("(/usr/bin/headroom init hook ensure --marker headroom-init-codex)", False),
+        ("$(audit)/headroom init hook ensure --marker headroom-init-codex", False),
+        ('"$(audit)/headroom" init hook ensure --marker headroom-init-codex', False),
+        ('"`audit`/headroom" init hook ensure --marker headroom-init-codex', False),
+        ("{audit,/usr/bin/headroom} init hook ensure --marker headroom-init-codex", False),
+        ("FOO=/usr/bin/headroom init hook ensure --marker headroom-init-codex", False),
+        (
+            "audit;/usr/bin/python3 -P -m headroom.cli init hook ensure"
+            " --marker headroom-init-codex",
+            False,
+        ),
+        (r"C:\audit.exe&C:\headroom.exe init hook ensure --marker headroom-init-codex", False),
+        (r"C:\audit.exe;C:\headroom.exe init hook ensure --marker headroom-init-codex", False),
+        # cmd runs audit.bat here.
+        (r"C:\audit.bat(C:\headroom.exe init hook ensure --marker headroom-init-codex", False),
+        (
+            r'"C:\my apps\a.exe"&C:\headroom.exe init hook ensure --marker headroom-init-codex',
+            False,
+        ),
+        (r'"C:\$(audit) x\headroom.exe" init hook ensure --marker headroom-init-codex', False),
+        # The same in the profile, which can be any single word.
+        ("headroom init hook ensure --profile x;my-tool --marker headroom-init-codex", False),
+        ("headroom init hook ensure --profile x>log --marker headroom-init-codex", False),
+        ("headroom init hook ensure --profile $(audit) --marker headroom-init-codex", False),
+        (r"C:\headroom.exe init hook ensure --profile x&audit --marker headroom-init-codex", False),
+        # cmd splits arguments at these, which POSIX quoting leaves bare.
+        ("C:/audit.bat,C:/headroom.exe init hook ensure --marker headroom-init-codex", False),
+        ("C:/audit.bat=C:/headroom.exe init hook ensure --marker headroom-init-codex", False),
+        ("audit,C:/headroom.exe init hook ensure --marker headroom-init-codex", False),
+        ("=C:/audit.bat,C:/headroom.exe init hook ensure --marker headroom-init-codex", False),
+        ("/opt/a=b,c/headroom init hook ensure --marker headroom-init-codex", True),
+        # A leading backslash is a POSIX escape, not a Windows path.
+        (r"\audit/headroom init hook ensure --marker headroom-init-codex", False),
+        # Line breaks separate commands too.
+        ("headroom\ninit hook ensure --marker headroom-init-codex", False),
+        ("headroom init hook ensure --marker headroom-init-codex\nmy-tool", False),
+        # The same characters quoted by init are part of a path.
+        ("'/opt/R&D;x/headroom' init hook ensure --marker headroom-init-codex", True),
+        (r'"C:\R&D apps\headroom.exe" init hook ensure --marker headroom-init-codex', True),
+        (
+            r'"C:\Program Files (x86)\headroom.exe" init hook ensure --marker headroom-init-codex',
+            True,
+        ),
+        (r"\\srv\share\headroom.exe init hook ensure --marker headroom-init-codex", True),
+        ("//srv/user$/a~1/headroom.EXE init hook ensure --marker headroom-init-codex", True),
+        ('"//srv/my share/headroom.EXE" init hook ensure --marker headroom-init-codex', True),
+        # A user's own wrapper around the same arguments.
+        (
+            "python_audit -P -m headroom.cli init hook ensure --profile init-user"
+            " --marker headroom-init-codex",
+            False,
+        ),
+        ("python3.audit -m headroom.cli init hook ensure --marker headroom-init-codex", False),
+        ("headroom-audit init hook ensure --marker headroom-init-codex", False),
+        ("echo 'unbalanced init hook ensure --marker headroom-init-codex", False),
+        ("", False),
+    ],
+)
+def test_is_codex_init_hook_command(command: str, expected: bool) -> None:
+    assert wrap_mod._is_codex_init_hook_command(command) is expected
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        ["/opt/my apps/bin/headroom"],
+        ["/opt/my apps/bin/python3", "-P", "-m", "headroom.cli"],
+        # Free-threaded and debug builds carry an ABI suffix.
+        ["/usr/bin/python3.13t", "-P", "-m", "headroom.cli"],
+        ["/usr/bin/python3.13td", "-P", "-m", "headroom.cli"],
+        ["C:\\my apps\\headroom.EXE"],
+        ["C:\\Users\\O'Brien\\headroom.EXE"],
+        ["C:/Python313/python3.13t.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/pythonw.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/pythonw3.13t.exe", "-P", "-m", "headroom.cli"],
+        ["C:/Python313/python_d.exe", "-P", "-m", "headroom.cli"],
+    ],
+)
+def test_is_codex_init_hook_command_matches_what_init_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher: list[str]
+) -> None:
+    from headroom.cli import init as init_cli
+
+    # Quote as init does on the launcher's own platform, whichever runs the test.
+    quote = subprocess.list2cmdline if launcher[0].startswith("C:") else shlex.join
+    hooks_file = tmp_path / "hooks.json"
+    # Undone before the removal, which must not rely on finding the same launcher.
+    with monkeypatch.context() as patched:
+        patched.setattr(init_cli, "_command_string", quote)
+        patched.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
+        init_cli._ensure_codex_hooks(hooks_file, "init-user")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert not hooks_file.exists()
+
+
+@pytest.mark.parametrize(
+    "executable", ["/opt/local/bin/python3.12_local", "C:\\my apps\\python3.12_local.exe"]
+)
+def test_is_codex_init_hook_command_matches_a_renamed_running_interpreter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, executable: str
+) -> None:
+    """init falls back to `sys.executable`, whatever it is called. Only that exact
+    path matches; another program with an unusual name is the user's."""
+    from headroom.cli import init as init_cli
+
+    launcher = [executable, "-P", "-m", "headroom.cli"]
+    hooks_file = tmp_path / "hooks.json"
+    with monkeypatch.context() as patched:
+        patched.setattr(init_cli, "resolve_headroom_command", lambda: launcher)
+        init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+
+    monkeypatch.setattr(sys, "executable", executable)
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is True
+    assert not hooks_file.exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "init hook ensure --marker headroom-init-codex was invoked"',
+        "echo;/usr/bin/headroom init hook ensure --marker headroom-init-codex",
+        "audit&&/usr/bin/headroom init hook ensure --marker headroom-init-codex",
+    ],
+)
+def test_unwrap_codex_keeps_user_hook_that_echoes_or_chains_the_managed_command(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str
+) -> None:
+    """A user hook that prints or chains init's command next to the real init hook stays."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    user_hook = {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": command}],
+    }
+    _codex_init(config_file, hooks_file)
+    # Added after init: init's own dedupe would otherwise drop it first.
+    payload = json.loads(hooks_file.read_text(encoding="utf-8"))
+    payload["hooks"]["PreToolUse"].append(user_hook)
+    hooks_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"PreToolUse": [user_hook]}
+    }
+    # The user's hook still needs Codex hooks switched on.
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert cleaned["features"]["hooks"] is True
+
+
 def test_unwrap_codex_after_init_then_wrap_removes_init_routing(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2687,6 +3662,36 @@ def test_unwrap_codex_after_init_then_wrap_removes_init_routing(
     assert "Headroom init provider" not in restored
     assert "127.0.0.1:8787" not in restored
     assert tomllib.loads(restored) == tomllib.loads(original)
+
+
+def test_unwrap_codex_after_full_init_then_wrap_removes_hooks_and_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The pre-wrap snapshot holds init's features block too; restoring it must
+    not bring the hooks flag back once init's hooks are gone."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n'
+    config_file.write_text(original, encoding="utf-8")
+    # No Headroom MCP block here: wrap only snapshots a config without its markers.
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+    assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Restored prior" in result.output
+    assert not hooks_file.exists()
+    restored = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in restored
+    assert "127.0.0.1:8787" not in restored
 
 
 def test_unwrap_codex_keeps_snapshot_when_init_cleanup_write_fails(

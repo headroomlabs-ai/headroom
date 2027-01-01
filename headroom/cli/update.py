@@ -608,6 +608,8 @@ def _update_docker_deployments(
             existing_env = capture_persistent_docker_env(manifest)
             _stop_deployment(manifest)
             _start_deployment(manifest, existing_env=existing_env)
+        except click.Abort:
+            raise  # Ctrl-C cancels the whole update, not just this profile.
         except Exception as e:
             # One profile's failure (e.g. a local-only image that cannot be
             # pulled) must not leave later profiles on stale images.

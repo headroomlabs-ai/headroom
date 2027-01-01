@@ -57,7 +57,7 @@ headroom install apply --preset persistent-task --providers manual --target clau
 headroom install status
 ```
 
-1. **Auto-start.** Apply registers hidden Task Scheduler tasks `headroom-<profile>-startup` (at boot) and `headroom-<profile>-health` (every 5 minutes). Whichever fires first starts the proxy, so it is already up when your first agent launches. If Windows rejects the logged-off (S4U) registration for a non-elevated account, Headroom automatically falls back to a session-scoped health task that runs every 5 minutes while you are logged on and prints a warning. No admin prompt or manual step is required.
+1. **Auto-start.** Apply registers hidden Task Scheduler tasks `headroom-<profile>-startup` (at boot) and `headroom-<profile>-health` (every 5 minutes). Whichever fires first starts the proxy, so it is already up when your first agent launches. If Windows rejects the logged-off (S4U) registration for a non-elevated account, Headroom automatically falls back to a session-scoped health task that runs every 5 minutes while you are logged on and prints a warning (you may also see `Access is denied` from Task Scheduler; this is harmless, but the proxy is not recovered while you are logged off). No admin prompt or manual step is required.
 2. **Warm-join.** Every later agent joins the running proxy instead of starting another one. `headroom wrap claude|codex|copilot ...` checks for a matching persistent deployment on the requested port, reuses it when healthy, and serializes startup per port so concurrent launches never start duplicate proxies. For task-based deployments, `wrap` does not itself restart a stopped proxy (it warns that the deployment cannot be auto-recovered); the startup and health tasks attempt recovery on their next eligible trigger (the health task is scheduled every 5 minutes). Point agents at the persistent port and let your launcher run `headroom install agent ensure --profile <profile>` first if you need the proxy guaranteed up at launch.
 3. **Verify.** `headroom install status` should report `Status: running` and `Healthy: yes`, and `curl http://127.0.0.1:<port>/health` should return JSON with `"status": "healthy"` and `"ready": true`. Launch each agent and confirm it appears in the proxy log (`client=claude`, `client=codex`, ...).
 
@@ -101,9 +101,26 @@ headroom install restart
 headroom install remove
 ```
 
-`apply` creates or updates a named deployment profile, stores its manifest under `~/.headroom/deploy/<profile>/manifest.json`, applies reversible configuration changes, and starts the selected runtime.
+`apply` creates or updates a named deployment profile, stores its manifest under `~/.headroom/deploy/<profile>/manifest.json`, applies reversible configuration changes, and starts the selected runtime. A first start may download models before the proxy is ready; while the runtime is up, the command keeps waiting for about six minutes before it reports a failure.
 
 `status` distinguishes the default backend from the Anthropic and OpenAI protocol targets. When the health response includes a target's configuration, that target is shown as `configured` or `default`. If configuration is unavailable or omits a target, that target is shown as `unknown`; this does not mean it is unset. For example, a Docker bridge peer may not pass the loopback health-config gate. Target URLs and credentials are not printed. An OpenAI-compatible deployment can therefore have `Default backend: anthropic` and `OpenAI target: configured` at the same time.
+
+`start`, `stop`, and `restart` are intentionally rejected for `persistent-task`
+deployments. To bring the proxy up now, run the hidden command the scheduled
+task itself uses:
+
+```bash
+headroom install agent ensure --profile default
+```
+
+On Windows you can also trigger the health task:
+
+```powershell
+schtasks /Run /TN headroom-default-health
+```
+
+Replace `default` with your profile name. The health task starts a stopped proxy
+again, so use `headroom install remove` to take a task deployment down for good.
 
 ## Presets and runtime kinds
 
