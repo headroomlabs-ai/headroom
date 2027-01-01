@@ -455,3 +455,73 @@ def test_cache_hit_never_replays_a_foreign_content_type() -> None:
     assert resp.status_code == 200, resp.text
     assert resp.headers["content-type"].startswith("application/json")
     assert resp.json()["content"][0]["text"] == "cached"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_served_retrieval_returns_only_thinking_the_client_can_replay(
+    ccr_marker: str, stream: bool
+) -> None:
+    """The continuation's thinking is signed over a call the client never sees."""
+
+    def reply(content: list[dict], stop_reason: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": content,
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+            headers={"content-type": "application/json"},
+        )
+
+    call = {"type": "tool_use", "id": "t1", "name": "headroom_retrieve"}
+    replies = [
+        reply(
+            [
+                {"type": "thinking", "thinking": "", "signature": "sig-round-1"},
+                {**call, "input": {"hash": ccr_marker}},
+            ],
+            "tool_use",
+        ),
+        reply(
+            [
+                {"type": "thinking", "thinking": "", "signature": "sig-round-2"},
+                {"type": "text", "text": "It is on line 2."},
+            ],
+            "end_turn",
+        ),
+    ]
+    sent: list[dict] = []
+
+    async def fake_retry(method, url, headers, req_body, *args, **kwargs):  # noqa: ANN001
+        sent.append(json.loads(json.dumps(req_body)))
+        return replies[0]
+
+    async def fake_send(send, headers, req_body, **kwargs):  # noqa: ANN001
+        return await send(headers, req_body)
+
+    class _Continuation:
+        async def post(self, url, *, content, headers, timeout):  # noqa: ANN001
+            sent.append(json.loads(content))
+            return replies[1]
+
+    with TestClient(create_app(_config())) as client:
+        proxy = client.app.state.proxy
+        proxy._retry_request = fake_retry
+        proxy._send_buffered_as_stream = fake_send
+        proxy.http_client = _Continuation()
+        resp = client.post(
+            "/v1/messages",
+            json={**_body(with_thinking=False, marker=ccr_marker), "stream": stream},
+            headers=_headers(),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert len(sent) == 2
+    assert "sig-round-1" in json.dumps(sent[1]), "the model gets its own thinking back"
+    assert "It is on line 2." in resp.text
+    assert "sig-round-1" in resp.text and "sig-round-2" not in resp.text

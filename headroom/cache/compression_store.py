@@ -628,12 +628,17 @@ class CompressionStore:
         self,
         hash_key: str,
         query: str | None = None,
+        *,
+        record: bool = True,
     ) -> CompressionEntry | None:
         """Retrieve original content by hash.
 
         Args:
             hash_key: Hash key returned by store().
             query: Optional query for feedback tracking.
+            record: False for a read nobody asked for. It is not counted or
+                logged as a retrieval, and the compression feedback does not
+                learn from it.
 
         Returns:
             CompressionEntry if found and not expired, None otherwise.
@@ -649,6 +654,9 @@ class CompressionStore:
                 # CRITICAL FIX: Track stale heap entry
                 self._mark_heap_entries_stale()
                 return None
+
+            if not record:
+                return replace(entry, search_queries=list(entry.search_queries))
 
             # Track access for feedback
             entry.record_access(query)
@@ -729,6 +737,19 @@ class CompressionStore:
                 "created_at": entry.created_at,
                 "ttl": entry.ttl,
             }
+
+    def strategy_of(self, hash_key: str) -> str | None:
+        """The strategy an entry was stored under, or None when there is none.
+
+        A pure read, for measurement: it answers for an expired entry too and
+        never deletes one, so asking cannot change what a later retrieval of
+        the same hash reports. It does not take the store's lock either. The
+        backend guards its own read, and this is called from the telemetry
+        thread, where a slow backend must not hold up a request that is
+        storing or retrieving.
+        """
+        entry = self._backend.get(hash_key)
+        return None if entry is None else entry.compression_strategy
 
     def _log_retrieval_payload(
         self,

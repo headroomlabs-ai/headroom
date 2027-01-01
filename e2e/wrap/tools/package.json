@@ -19,7 +19,7 @@
     "cross-spawn": "7.1.2",
     "css-what": "8.1.0",
     "semver": "7.8.6",
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "zod": "4.6.7",
     "openclaw": {
       "minimatch": "11.0.31",

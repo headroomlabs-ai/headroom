@@ -279,6 +279,41 @@ def test_unwrap_removal_keeps_unrelated_hooks(tmp_path: Path) -> None:
     assert commands == ["mine"]
 
 
+def test_unwrap_removal_holds_the_settings_lock_from_read_to_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The filtering is shared with Codex cleanup; the lock must still cover all of it."""
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"env": {"KEEP": "1"}}), encoding="utf-8")
+    wrap_cli._ensure_claude_wrap_selfheal_hook(path)
+    events: list[str] = []
+    real_read, real_write = wrap_cli._read_text, wrap_cli._write_wrap_state
+
+    @contextmanager
+    def lock(settings_path: Path) -> Iterator[None]:
+        assert settings_path == path
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    def read(target: Path) -> str:
+        events.append("read")
+        return real_read(target)
+
+    def write(target: Path, content: str) -> None:
+        events.append("write")
+        real_write(target, content)
+
+    monkeypatch.setattr(wrap_cli, "_wrap_settings_lock", lock)
+    monkeypatch.setattr(wrap_cli, "_read_text", read)
+    monkeypatch.setattr(wrap_cli, "_write_wrap_state", write)
+
+    assert wrap_cli._remove_claude_wrap_selfheal_hook(path) is True
+    assert events == ["lock", "read", "write", "unlock"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"env": {"KEEP": "1"}}
+
+
 def test_unwrap_removal_noop_without_hook(tmp_path: Path) -> None:
     path = _settings(tmp_path)
     assert wrap_cli._remove_claude_wrap_selfheal_hook(path) is False

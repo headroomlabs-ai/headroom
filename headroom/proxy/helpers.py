@@ -3703,8 +3703,11 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     then JSON-decodes the result.  It raises ``ValueError`` on any
     decompression or parse failure so callers can return a clean 400.
     """
-    raw = await _read_request_body_bytes(request)
+    return _parse_request_json(await _read_request_body_bytes(request))
 
+
+def _parse_request_json(raw: bytes) -> dict[str, Any]:
+    """Parse and clean a decoded request body; see :func:`_read_request_json`."""
     # Decode and parse JSON
     try:
         text = raw.decode("utf-8")

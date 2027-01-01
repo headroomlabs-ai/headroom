@@ -20,7 +20,9 @@ Invariants protected here:
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 from typing import Any
 
 import pytest
@@ -330,6 +332,29 @@ def test_both_cache_fields_zero_is_a_confirmed_cold_turn(headroom_client) -> Non
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["usage_applied"] is True
+
+
+def test_a_waiting_turn_does_not_keep_an_evicted_session(make_headroom_client, monkeypatch) -> None:
+    """R-USAGE: the session budget frees an evicted tracker's transcript even
+    while its turn still waits for usage; that usage is then not applied."""
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "1")
+    client = make_headroom_client()
+    store = client.app.state.proxy.session_tracker_store
+    turn = _open_turn(client, session_id="evicted")
+    (tracker,) = store._trackers.values()
+    assert tracker.get_last_original_messages()
+    evicted = weakref.ref(tracker)
+    del tracker
+
+    _open_turn(client, session_id="newer")
+    gc.collect()
+    assert registry_of(client).get(turn["turn_id"]) is not None
+    assert evicted() is None
+
+    usage = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 2000}
+    resp = _post(client, {"turn_id": turn["turn_id"], "usage": usage})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["usage_applied"] is False
 
 
 # --------------------------------------------------------------------------- #
