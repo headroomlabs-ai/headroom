@@ -18,6 +18,7 @@ httpx = pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL  # noqa: E402
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
 
 
@@ -114,3 +115,63 @@ def test_openai_chat_pairs_the_conversation_with_the_stratum() -> None:
 
     assert resp.status_code == 200, resp.text
     _assert_paired(resp.headers.get("x-headroom-transforms", ""))
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "tools", "steered"),
+    [
+        ("claude-cli/2.1.358 (external, cli)", None, False),
+        (
+            "claude-cli/2.1.358 (external, cli)",
+            [{"name": "Bash", "input_schema": {"type": "object"}}],
+            True,
+        ),
+        ("my-chat-app/1.0", None, True),
+    ],
+)
+def test_claude_code_side_calls_are_not_steered(
+    monkeypatch: pytest.MonkeyPatch, user_agent: str, tools: list | None, steered: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    sent: list[dict] = []
+
+    async def _fake_retry(method, url, headers, body, *args, **kwargs):
+        sent.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+            headers={"content-type": "application/json"},
+        )
+
+    request = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 64,
+        "system": "Write a short title.",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    if tools:
+        request["tools"] = tools
+    with TestClient(create_app(_config())) as client:
+        client.app.state.proxy._retry_request = _fake_retry
+        resp = client.post(
+            "/v1/messages",
+            headers={
+                "x-api-key": "test-key",
+                "anthropic-version": "2023-06-01",
+                "user-agent": user_agent,
+            },
+            json=request,
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert (STEERING_SENTINEL in str(sent[0].get("system"))) is steered
+    labelled = "output_shaper:" in resp.headers.get("x-headroom-transforms", "")
+    assert labelled is steered

@@ -4467,6 +4467,7 @@ class AnthropicHandlerMixin:
                 from headroom.proxy.output_shaper import (
                     OutputShaperSettings,
                     classify_turn,
+                    is_side_call,
                     output_holdout_fraction,
                     resolve_verbosity_level,
                     shape_request,
@@ -4477,7 +4478,7 @@ class AnthropicHandlerMixin:
                     enabled=(shaper_enabled_for(getattr(self, "config", None))),
                     steering_enabled=steering_allowed_for(getattr(self, "config", None)),
                 )
-                if _shaper_settings.enabled:
+                if _shaper_settings.enabled and not is_side_call(client, body):
                     # Conversation-stable holdout assignment: a whole
                     # conversation is treatment or control. This keeps the A/B
                     # comparison clean AND keeps the prefix cache stable (we

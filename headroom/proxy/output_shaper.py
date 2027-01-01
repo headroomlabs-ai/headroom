@@ -464,6 +464,16 @@ def shape_openai_responses_request(
     return result
 
 
+def is_side_call(client: str | None, body: dict[str, Any]) -> bool:
+    """True for a helper request Claude Code makes beside the conversation.
+
+    Titles, checks and summaries carry no tools, and most answers are a few
+    tokens, so the steering block costs more than it can save. A conversation
+    always declares tools, so this never flips within one.
+    """
+    return client == "claude-code" and not body.get("tools")
+
+
 def shape_request(
     body: dict[str, Any],
     settings: OutputShaperSettings | None = None,
