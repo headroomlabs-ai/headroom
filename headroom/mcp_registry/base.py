@@ -14,6 +14,7 @@ registrars to install headroom across every detected agent.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -59,6 +60,10 @@ class ServerSpec:
     command: str
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    # Registrars with an enable/disable switch preserve it in comparisons and ownership.
+    enabled: bool = True
+    # Agent-specific options must participate in ownership checks too.
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -103,6 +108,10 @@ class MCPRegistrar(ABC):
     @abstractmethod
     def get_server(self, server_name: str) -> ServerSpec | None:
         """Return the registered :class:`ServerSpec`, or ``None`` if absent."""
+
+    def prepare_refresh(self, spec: ServerSpec) -> ServerSpec:
+        """Carry forward agent options valid for an automatic server refresh."""
+        return spec
 
     @abstractmethod
     def register_server(self, spec: ServerSpec, *, force: bool = False) -> RegisterResult:
@@ -158,18 +167,33 @@ def _specs_equivalent(a: ServerSpec, b: ServerSpec) -> bool:
         and a.command == b.command
         and tuple(a.args) == tuple(b.args)
         and dict(a.env) == dict(b.env)
+        and a.enabled == b.enabled
+        and a.extra == b.extra
     )
+
+
+def _changed_keys(a: Mapping[str, Any], b: Mapping[str, Any]) -> list[str]:
+    """Names (never values) of keys that were added, removed or changed.
+
+    Option and env values can hold credentials or connection settings, so
+    user-facing diagnostics must not render them.
+    """
+    return sorted(k for k in a.keys() | b.keys() if k not in a or k not in b or a[k] != b[k])
 
 
 def _diff_specs(existing: ServerSpec, requested: ServerSpec) -> str:
     """Render the difference between two specs for human consumption."""
     parts: list[str] = []
+    if existing.enabled != requested.enabled:
+        parts.append(f"enabled {existing.enabled} -> {requested.enabled}")
+    if existing.extra != requested.extra:
+        parts.append(f"extra options changed: {_changed_keys(existing.extra, requested.extra)}")
     if existing.command != requested.command:
         parts.append(f"command {existing.command!r} -> {requested.command!r}")
     if tuple(existing.args) != tuple(requested.args):
         parts.append(f"args {list(existing.args)} -> {list(requested.args)}")
     if dict(existing.env) != dict(requested.env):
-        parts.append(f"env {dict(existing.env)} -> {dict(requested.env)}")
+        parts.append(f"env vars changed: {_changed_keys(existing.env, requested.env)}")
     if not parts:
         return "spec differs in unidentified field(s)"
     return "; ".join(parts)

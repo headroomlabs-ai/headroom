@@ -755,18 +755,44 @@ def test_wrap_opencode_extra_model_invalid_spec_errors(
     assert "non-integer context window" in result.output
 
 
+@pytest.mark.parametrize("stale_entry", [False, True])
 def test_wrap_opencode_prepare_only_registers_serena_with_agent_context(
     runner: CliRunner,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stale_entry: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("HEADROOM_CONTEXT_TOOL", raising=False)
     _set_test_home(monkeypatch, tmp_path)
     # The eager --code-memory callback writes os.environ; delenv restores it after.
     monkeypatch.delenv("HEADROOM_CODE_MEMORY", raising=False)
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / ".headroom"))
 
-    with patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN):
+    config_file = tmp_path / ".config" / "opencode" / "opencode.json"
+    if stale_entry:
+        config_file.parent.mkdir(parents=True)
+        config_file.write_text(
+            json.dumps(
+                {
+                    "mcp": {
+                        "serena": {"type": "local", "command": ["stale-serena"]},
+                        "custom": {"type": "local", "command": ["custom-mcp"]},
+                    }
+                }
+            )
+        )
+        # Automatic wrap migration refreshes stale entries only when the ledger
+        # proves Headroom installed them; custom registrations stay untouched.
+        from headroom.mcp_registry import OpencodeRegistrar
+        from headroom.mcp_registry.ledger import record_install
+
+        record_install("opencode", OpencodeRegistrar(config_path=config_file).get_server("serena"))
+
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value=_OPENCODE_BIN),
+        patch.object(wrap_mod, "_index_serena_project"),
+    ):
         result = runner.invoke(
             main, ["wrap", "opencode", "--prepare-only", "--code-memory", "serena"]
         )
@@ -776,6 +802,8 @@ def test_wrap_opencode_prepare_only_registers_serena_with_agent_context(
     config = json.loads(config_file.read_text())
     serena_command = config["mcp"]["serena"]["command"]
     assert serena_command[serena_command.index("--context") + 1] == "agent"
+    if stale_entry:
+        assert config["mcp"]["custom"]["command"] == ["custom-mcp"]
 
 
 def test_wrap_opencode_no_mcp_skips_mcp_injection(
@@ -871,6 +899,32 @@ def test_unwrap_opencode_restores_from_backup(
     assert "Restored prior" in result.output
     assert not backup_file.exists()
     assert config_file.read_text(encoding="utf-8") == original
+
+
+def test_unwrap_opencode_keeps_both_files_when_config_is_truncated(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A truncated config with a backup is reported, not overwritten or unlinked."""
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+
+    config_file = tmp_path / ".config" / "opencode" / "opencode.json"
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    truncated = '{"model": "openai/gpt-4o", "mcp": {"enola": {"type": "loc'
+    backup = '{"model": "openai/gpt-4o"}'
+    config_file.write_text(truncated, encoding="utf-8")
+    backup_file.write_text(backup, encoding="utf-8")
+
+    with patch.object(wrap_mod, "_stop_local_proxy_for_unwrap", return_value="stopped"):
+        result = runner.invoke(main, ["unwrap", "opencode"])
+
+    assert result.exit_code != 0
+    assert "could not parse OpenCode config" in result.output
+    assert config_file.read_text(encoding="utf-8") == truncated
+    assert backup_file.read_text(encoding="utf-8") == backup
 
 
 @pytest.mark.parametrize(
