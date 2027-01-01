@@ -458,6 +458,29 @@ async def test_ws_delta_fetched_original_stays_verbatim(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name, saved", [("exec", True), ("submit_report", False)])
+async def test_ws_delta_cut_names_a_file_only_after_a_tool_that_opens_files(tmp_path, name, saved):
+    handler = _delta_compression_handler()
+    handler.file_fallback = FileRetrieval(tmp_path, tmp_path)
+    from headroom.transforms.content_router import CompressionStrategy, RouterCompressionResult
+
+    handler.openai_pipeline.transforms[0].compress = lambda content, **_kwargs: (
+        RouterCompressionResult(
+            original=content,
+            compressed="start [300 items compressed to 2. Retrieve more: hash=0123456789abcdef01234567]",
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+    )
+    call = {"type": "custom_tool_call", "call_id": "c1", "name": name, "input": "text(1);"}
+
+    original, _deltas, forwarded = await _relay_delta_outputs(handler, [call], ["c1"])
+
+    sent = forwarded[0]["input"][0]["output"]
+    assert ("Read full output: " in sent) is saved
+    assert saved or sent == original
+
+
+@pytest.mark.asyncio
 async def test_ws_delta_retrieval_old_compressor_signature_fails_open():
     handler = _delta_compression_handler()
     calls = 0

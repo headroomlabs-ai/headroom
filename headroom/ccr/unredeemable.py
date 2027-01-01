@@ -54,6 +54,10 @@ _FILE_TOOLS = frozenset(
 )
 
 
+def is_file_tool(name: str) -> bool:
+    return name.lower() in _FILE_TOOLS
+
+
 def file_tool_offered(tools: list[Any], tool_choice: Any = None, used: Iterable[str] = ()) -> bool:
     """Whether the model may call a tool that opens a local file.
 
@@ -64,7 +68,7 @@ def file_tool_offered(tools: list[Any], tool_choice: Any = None, used: Iterable[
     # OpenAI's hosted shell is named by its type alone, and runs on another machine.
     local = [t for t in tools if not (isinstance(t, dict) and t.get("type") == "shell")]
     return any(
-        name.lower() in _FILE_TOOLS and (allowed is None or name in allowed)
+        is_file_tool(name) and (allowed is None or name in allowed)
         for name in (*_tool_names(local), *used)
     )
 

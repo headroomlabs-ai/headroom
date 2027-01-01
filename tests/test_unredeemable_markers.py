@@ -109,7 +109,7 @@ def test_a_continuation_that_leaves_out_its_tools_still_names_a_file(tmp_path):
     payload = {**_payload([]), "previous_response_id": "resp_1"}
 
     body, *_rest = _run_executor(
-        payload, FileRetrieval(tmp_path, tmp_path), tool_names_by_call_id={"c1": "exec"}
+        payload, FileRetrieval(tmp_path, tmp_path), file_tools_used=["exec"]
     )
 
     assert "Read full output: " in body["input"][2]["output"]

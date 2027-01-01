@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -146,6 +146,7 @@ from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
 from headroom.ccr.unredeemable import (
     file_tool_offered,
+    is_file_tool,
     restore_unredeemable_markers,
     retrieval_tool_offered,
 )
@@ -4486,6 +4487,7 @@ class OpenAIHandlerMixin:
         savings_tags: dict[str, Any] | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        file_tools_used: Iterable[str] = (),
         keep_tool_schemas: bool = False,
         output_arm_key: str | None = None,
         token_counter: Any = None,
@@ -4658,9 +4660,7 @@ class OpenAIHandlerMixin:
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
-                can_open = file_tool_offered(
-                    offered, sent.get("tool_choice"), (tool_names_by_call_id or {}).values()
-                )
+                can_open = file_tool_offered(offered, sent.get("tool_choice"), file_tools_used)
                 result = await asyncio.to_thread(
                     _responses_result_without_unredeemable_markers,
                     result,
@@ -9937,9 +9937,18 @@ class OpenAIHandlerMixin:
             # for this connection (including rejected/repeated continuations).
             ws_tool_names_by_call_id: dict[str, str] = {}
             ws_tool_context_exhausted = False
+            # Tools called on this connection that can open a file: a continuation
+            # does not declare its tools again.
+            ws_file_tools: set[str] = set()
 
             def _remember_ws_tool_call(item: Any) -> None:
                 nonlocal ws_tool_context_exhausted
+                if isinstance(item, dict):
+                    used = "local_shell" if item.get("type") == "local_shell_call" else None
+                    if item.get("type") in {"function_call", "custom_tool_call"}:
+                        used = item.get("name")
+                    if isinstance(used, str) and is_file_tool(used):
+                        ws_file_tools.add(used)
                 if ws_tool_context_exhausted or not isinstance(item, dict):
                     return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
@@ -11194,6 +11203,7 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
+                                    file_tools_used=tuple(ws_file_tools),
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
