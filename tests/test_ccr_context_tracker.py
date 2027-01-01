@@ -426,6 +426,9 @@ class TestExpansionExecution:
         assert len(results) == 1
         assert results[0]["type"] == "full"
         assert results[0]["item_count"] == 100
+        # The model did not ask for it, so nothing may learn it was needed.
+        assert store.get_stats()["total_retrievals"] == 0
+        assert store.get_retrieval_events() == []
 
     def test_execute_nonexistent_hash(self):
         """Handle expansion of nonexistent hash gracefully."""

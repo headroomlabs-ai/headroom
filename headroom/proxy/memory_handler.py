@@ -43,6 +43,7 @@ from headroom.memory.storage_router import (
     BackendRouter,
     BackendRouterConfig,
     MemoryStorageMode,
+    ProjectKeyStrategy,
     RequestContext,
     ResolvedScope,
 )
@@ -187,6 +188,11 @@ class MemoryConfig:
     storage_mode: MemoryStorageMode = MemoryStorageMode.PROJECT
     storage_root: str = ""  # Defaults to dirname(db_path)/memories
     project_root_override: str = ""  # CLI ``--memory-project-root``
+    # GH #4712: ``cwd`` (default) keys a project on its directory — today's
+    # behaviour. ``git`` keys it on the repository's common git dir so
+    # linked worktrees and subdirectories of one repository share one
+    # memory DB. CLI ``--memory-project-key``.
+    project_key_strategy: ProjectKeyStrategy = field(default_factory=ProjectKeyStrategy)
     # PR-B6: Memory injection mode. AUTO_TAIL (default) auto-appends retrieved
     # memory to the latest user message tail. TOOL disables auto-injection;
     # the model must call ``memory_search`` to retrieve. Configurable per
@@ -211,6 +217,24 @@ class MemoryConfig:
     bridge_export_path: str = ""
 
 
+def _default_storage_root(config: MemoryConfig) -> Path:
+    """Root for the per-project stores when the operator named none.
+
+    The git strategy keys a project by its repository, so its files have to live
+    where every launch on this host agrees: a launch-local root would put one
+    repository's key under two different directories and two sessions in
+    different worktrees would not see each other's memories. The cwd strategy
+    keeps the launch-local layout, which is what its key already models.
+
+    An explicit ``--memory-db-path`` or ``--memory-storage-root`` is applied by
+    the caller (``helpers.memory_storage_root_from_config``) and lands in
+    ``config.storage_root``, so it never reaches this function.
+    """
+    if config.project_key_strategy.mode == "git":
+        return Path.home() / ".headroom" / "memory"
+    return Path(config.db_path).resolve().parent / "memories"
+
+
 class MemoryHandler:
     """Unified handler for memory operations in the proxy.
 
@@ -232,16 +256,26 @@ class MemoryHandler:
         self.config = config
         self.agent_type = agent_type
         self._backend: LocalBackend | Any = None
+        # Validate project-controlled SQLite store paths before resolving
+        # symlinks; an allowed operator-configured alias is then canonicalized
+        # so storage root and router backend keys agree with the real directory.
+        # Remote backends (Qdrant) never touch the local .headroom store.
+        if config.backend == "local":
+            from headroom.memory.storage_paths import guard_memory_db_path
+
+            validated_db_path = guard_memory_db_path(config.db_path, cwd=Path.cwd())
+            db_path = Path(os.path.realpath(validated_db_path))
+        else:
+            db_path = Path(os.path.abspath(config.db_path))
         storage_root = (
-            Path(config.storage_root)
-            if config.storage_root
-            else (Path(config.db_path).resolve().parent / "memories")
+            Path(config.storage_root) if config.storage_root else _default_storage_root(config)
         )
         self._router = BackendRouter(
             BackendRouterConfig(
                 mode=config.storage_mode,
                 root_dir=storage_root,
-                global_db_path=Path(config.db_path).resolve(),
+                global_db_path=db_path,
+                project_key_strategy=config.project_key_strategy,
             )
         )
         self._initialized = False
@@ -444,8 +478,9 @@ class MemoryHandler:
                         "Memory: onnxruntime not available, falling back to sentence-transformers"
                     )
 
+            global_db_path = self._router._config.global_db_path
             backend_config = LocalBackendConfig(
-                db_path=self.config.db_path,
+                db_path=str(global_db_path),
                 embedder_backend=embedder_backend,
                 embedder_model=embedder_model,
                 vector_dimension=vector_dimension,
@@ -453,7 +488,7 @@ class MemoryHandler:
             self._backend = LocalBackend(backend_config)
             await self._backend._ensure_initialized()
             logger.info(
-                f"Memory: Initialized LocalBackend at {self.config.db_path} "
+                f"Memory: Initialized LocalBackend at {global_db_path} "
                 f"(embedder: {embedder_backend})"
             )
 
@@ -463,7 +498,6 @@ class MemoryHandler:
             # remains the GLOBAL-mode fallback / legacy compatibility
             # backend; callers that pass a ``RequestContext`` route
             # through ``self._router`` instead.
-            global_db_path = Path(self.config.db_path).resolve()
             self._router._config.backend_config_template = backend_config
             # Seed the router's LRU with the already-initialized
             # legacy backend so GLOBAL-mode requests reuse it instead

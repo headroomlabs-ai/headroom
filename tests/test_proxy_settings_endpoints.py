@@ -116,11 +116,21 @@ class TestEndpointsGroup:
             "openai_base_url",
             "anthropic_extra_headers",
             "openai_extra_headers",
+            "allowed_base_urls",
+            "upstream_resolve_timeout_s",
         ):
             assert key in by_key, f"missing field {key}"
+        assert by_key["allowed_base_urls"]["type"] == "host-list"
+        assert by_key["upstream_resolve_timeout_s"]["type"] == "float"
         assert by_key["anthropic_extra_headers"]["secret"] is True
         assert by_key["openai_extra_headers"]["secret"] is True
         assert by_key["anthropic_base_url"]["secret"] is False
+
+    def test_malformed_allowlist_entry_is_a_field_error(self, client, workspace):
+        resp = client.post("/settings", json={"values": {"allowed_base_urls": "https://gw:844x"}})
+        assert resp.status_code == 422, resp.text
+        assert "allowed_base_urls" in resp.json()["field_errors"]
+        assert settings_store.load() == {}
 
     def test_get_settings_masks_extra_headers(self, client, workspace):
         settings_store.save({"anthropic_extra_headers": '{"Api-Key": "super-secret"}'})
@@ -209,17 +219,34 @@ class TestSameOriginGuard:
         )
         assert resp.status_code == 403, resp.text
 
-    def test_loopback_origin_allowed(self, client, workspace):
+    def test_same_origin_allowed(self, client, workspace):
+        resp = client.post(
+            "/settings",
+            json={"values": {"target_ratio": 0.4}},
+            headers={"Origin": "http://127.0.0.1"},
+        )
+        assert resp.status_code == 200, resp.text
+
+    def test_other_loopback_port_origin_rejected(self, client, workspace):
         resp = client.post(
             "/settings",
             json={"values": {"target_ratio": 0.4}},
             headers={"Origin": "http://127.0.0.1:8787"},
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 403, resp.text
 
     def test_absent_origin_allowed(self, client, workspace):
         # No Origin header at all (CLI tools, curl, TestClient's default) must pass.
         resp = client.post("/settings", json={"values": {"target_ratio": 0.4}})
+        assert resp.status_code == 200, resp.text
+
+    def test_local_tls_save_with_unrelated_origin_allowlist(self, client, workspace, monkeypatch):
+        monkeypatch.setenv("HEADROOM_CORS_ORIGINS", "https://other.example")
+        resp = client.post(
+            "/settings",
+            json={"values": {"target_ratio": 0.4}},
+            headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
+        )
         assert resp.status_code == 200, resp.text
 
 

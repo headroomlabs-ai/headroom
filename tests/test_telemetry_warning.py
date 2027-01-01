@@ -82,14 +82,14 @@ def test_buffered_session_is_not_sent_after_telemetry_off(monkeypatch):
     assert sent == []
 
 
-def test_beacon_on_overrides_telemetry_off(monkeypatch):
-    """HEADROOM_BEACON is the beacon's own switch and still wins."""
+def test_telemetry_off_overrides_deprecated_beacon_on(monkeypatch):
+    """Canonical HEADROOM_TELEMETRY=off stops uploads even with deprecated HEADROOM_BEACON=on."""
     for var in ("DO_NOT_TRACK", "HEADROOM_OFFLINE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HEADROOM_TELEMETRY", "off")
     monkeypatch.setenv("HEADROOM_BEACON", "on")
 
-    assert is_beacon_enabled() is True
+    assert is_beacon_enabled() is False
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +407,9 @@ class TestStatsEndpointTelemetryFlag:
 
         from httpx import ASGITransport, AsyncClient
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
             resp = await client.get("/stats")
 
         assert resp.status_code == 200
@@ -430,7 +432,9 @@ class TestStatsEndpointTelemetryFlag:
 
         from httpx import ASGITransport, AsyncClient
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
             resp = await client.get("/stats")
 
         assert resp.status_code == 200
@@ -454,7 +458,9 @@ class TestStatsEndpointTelemetryFlag:
 
         from httpx import ASGITransport, AsyncClient
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
             resp = await client.get("/stats")
 
         assert resp.status_code == 200

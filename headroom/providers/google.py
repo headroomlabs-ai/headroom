@@ -367,9 +367,11 @@ class GoogleProvider(Provider):
 
         # Fallback to hardcoded pricing
         input_price, output_price = None, None
-        for model_prefix, (inp, outp) in _PRICING.items():
+        # Longest prefix first, as in the OpenAI provider: in dict order
+        # "gemini-1.5-flash" shadows "gemini-1.5-flash-8b" and prices it 2x over.
+        for model_prefix in sorted(_PRICING, key=len, reverse=True):
             if model_lower.startswith(model_prefix):
-                input_price, output_price = inp, outp
+                input_price, output_price = _PRICING[model_prefix]
                 break
 
         if input_price is None:

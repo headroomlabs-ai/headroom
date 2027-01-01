@@ -10,6 +10,7 @@ cost. Large build/test logs must keep going through the lossy path.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 
 import pytest
@@ -216,9 +217,13 @@ def _ls_output(rows: int = 18) -> str:
 
 
 def _padded_output(length: int) -> str:
-    """A shell-like payload of exactly ``length`` characters."""
-    base = "line: some structured shell output\n"
-    return (base * (length // len(base) + 1))[:length]
+    """A shell-like payload of exactly ``length`` characters.
+
+    Lines are numbered so no lossless fold (run collapse) applies: the small
+    floor only holds back lossy compression.
+    """
+    lines = (f"line {i:04d}: some structured shell output\n" for i in range(length))
+    return "".join(itertools.islice(lines, length // 30 + 1))[:length]
 
 
 def test_small_bash_tool_result_stays_verbatim() -> None:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from headroom.proxy.helpers import merge_extra_headers
-from headroom.proxy.upstream_trust import ALLOWED_HOSTS_ENV, is_trusted_upstream
+from headroom.proxy.upstream_trust import ALLOWED_HOSTS_ENV, is_trusted_upstream, parse_origin
 
 
 @pytest.fixture(autouse=True)
@@ -122,3 +122,16 @@ def test_the_handlers_scope_extras_to_their_own_provider(monkeypatch: pytest.Mon
         config=SimpleNamespace(),
     )
     assert "x-operator-ant" not in headers
+
+
+def test_host_port_without_scheme_parses_as_https() -> None:
+    assert parse_origin("llm.internal:8443/v1") == ("https", "llm.internal", 8443)
+    cfg = SimpleNamespace(openai_api_url="llm.internal:8443/v1")
+    assert is_trusted_upstream("https://llm.internal:8443/v1", cfg)
+    assert not is_trusted_upstream("http://llm.internal:8443/v1", cfg)
+    assert not is_trusted_upstream("https://llm.internal/v1", cfg)
+
+
+def test_userinfo_destinations_are_not_trusted() -> None:
+    assert parse_origin("https://attacker@api.anthropic.com/v1") is None
+    assert is_trusted_upstream("https://attacker@api.anthropic.com/v1", None) is False

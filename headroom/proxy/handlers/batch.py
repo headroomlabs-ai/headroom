@@ -23,6 +23,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     refuse_if_over_budget,
+    upstream_text_for_log,
 )
 from headroom.proxy.outcome import RequestOutcome
 
@@ -200,12 +201,13 @@ class BatchHandlerMixin:
                 # Offload off the event loop (#1701): inline apply() blocks
                 # every other request; timeouts fall to the except below.
                 result = await self._run_compression_in_executor(
-                    lambda messages=messages, model=model, context_limit=context_limit: (
+                    lambda messages=messages, contents=contents, model=model, context_limit=context_limit: (
                         self.openai_pipeline.apply(
                             messages=messages,
                             model=model,
                             model_limit=context_limit,
                             context=extract_user_query(messages),
+                            turn_breaks=self._model_turn_breaks(messages, contents),
                         )
                     ),
                     timeout=COMPRESSION_TIMEOUT_SECONDS,
@@ -1134,7 +1136,10 @@ class BatchHandlerMixin:
                 result = response.json()
                 file_id: str | None = result.get("id")
                 return file_id
-            logger.error(f"Failed to upload file: {response.status_code} - {response.text}")
+            logger.error(
+                f"Failed to upload file: {response.status_code} - "
+                f"{upstream_text_for_log(response.text)}"
+            )
             return None
         except Exception as e:
             logger.error(f"Error uploading file: {e}")

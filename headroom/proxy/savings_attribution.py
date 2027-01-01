@@ -10,6 +10,8 @@ import warnings
 from collections.abc import Iterable, MutableMapping
 from typing import Any
 
+from headroom.telemetry.turns import TURN_TAG
+
 SAVINGS_ATTRIBUTION_TAG = "_headroom_savings_attribution"
 _NAME_RE = re.compile(r"[^a-z0-9_.-]+")
 _SCOPE_KEY = "headroom_savings_attribution"
@@ -111,6 +113,22 @@ def record_scope_savings(scope: MutableMapping[str, Any], source: object, **valu
         ledger = []
         state[_SCOPE_KEY] = ledger
     record_savings({SAVINGS_ATTRIBUTION_TAG: ledger}, source, **values)
+
+
+def drain_scope_savings(scope: MutableMapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Take the rows middleware recorded on ``scope`` since the last call.
+
+    An HTTP request has one outcome, so its handler binds the scope ledger to
+    that outcome's tags (``bind_scope``). A WebSocket scope lives for many
+    turns, so its handler drains the ledger into each turn instead.
+    """
+    state = scope.get("state") if scope is not None else None
+    ledger = state.get(_SCOPE_KEY) if isinstance(state, dict) else None
+    if not isinstance(ledger, list) or not ledger:
+        return []
+    rows = [dict(item) for item in ledger if isinstance(item, dict)]
+    ledger.clear()
+    return rows
 
 
 def record_scope_timing(scope: MutableMapping[str, Any], stage: object, ms: float) -> None:
@@ -305,7 +323,7 @@ def _row_for(rows: list[dict[str, Any]], key: tuple[str, bool, bool]) -> dict[st
     return next((row for row in rows if isinstance(row, dict) and _key(row) == key), None)
 
 
-_INTERNAL_TAGS = frozenset({SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG})
+_INTERNAL_TAGS = frozenset({SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG, TURN_TAG})
 
 
 def public_tags(tags: MutableMapping[str, Any] | None) -> dict[str, Any]:

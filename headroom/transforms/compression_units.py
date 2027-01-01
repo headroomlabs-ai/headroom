@@ -13,7 +13,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from headroom.ccr_files import FILE_HINT_PREFIX, FileRetrieval
+
 from .content_router import (
+    CCR_MARKER_HASH,
     CompressionStrategy,
     ContentRouter,
     RouterCompressionResult,
@@ -111,8 +114,19 @@ class RoutedCompressionUnit:
     slot: object
 
 
+# Marker lines must carry a real hash (or a file hint path/URL), not just the
+# literal phrase. File hints are concrete: FileRetrieval emits
+# "Read full output: /<abs path>" and GatewayRetrieval emits
+# "Read full output: GET https?://<gateway>/v1/ccr/<handle> ...". The hash
+# shape is shared with the router's already-compressed check. The suffix/path
+# parts are bounded or fixed-prefix matches so matching stays linear on
+# attacker-controlled lines.
 _CCR_MARKER_RE = re.compile(
-    r"(?m)^.*(?:Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>).*$"
+    rf"(?m)^.*(?:"
+    rf"Retrieve (?:more|original): hash={CCR_MARKER_HASH}"
+    rf"|<<ccr:{CCR_MARKER_HASH}[^<>\n]{{0,64}}>>"
+    rf"|{re.escape(FILE_HINT_PREFIX)}(?:/[^\r\n]+|GET https?://[^\s\r\n]+)"
+    rf").*$"
 )
 
 _LOSSY_UNMARKED_STRATEGIES = {
@@ -163,8 +177,12 @@ def _compress_live_text_with_markers(
             )
             parts.append(compressed_prefix)
             transforms.extend(prefix_transforms)
-        parts.append(match.group(0))
+        # The hint owns its line ending. Keep subsequent indentation and
+        # trailing whitespace in the byte-exact payload we publish.
         last_end = match.end()
+        if unit.text.startswith("\n", last_end):
+            last_end += 1
+        parts.append(unit.text[match.start() : last_end])
 
     suffix = unit.text[last_end:]
     if suffix:
@@ -183,6 +201,22 @@ def _compress_live_text_with_markers(
     return "".join(parts), transforms, last_router_result
 
 
+def _render_tool_retrieval(
+    unit: CompressionUnit, router: ContentRouter, original: str, replacement: str
+) -> str:
+    """Render only newly compressed text, leaving existing hints untouched."""
+    config = getattr(router, "config", None)
+    files: FileRetrieval | None = getattr(config, "file_retrieval", None)
+    if (
+        config is not None
+        and files is not None
+        and config.ccr_inject_marker
+        and unit.role == "tool"
+    ):
+        return files.render(original, replacement)
+    return replacement
+
+
 def _compress_marker_free_text(
     text: str,
     *,
@@ -190,11 +224,12 @@ def _compress_marker_free_text(
     router: ContentRouter,
     last_router_result: RouterCompressionResult | None,
 ) -> tuple[str, list[str], RouterCompressionResult | None]:
-    boundary = re.match(r"^(\s*)(.*?)(\s*)$", text, flags=re.DOTALL)
-    if boundary is None:
-        return text, [], last_router_result
-
-    leading, core, trailing = boundary.groups()
+    # Equivalent to the old `^(\s*)(.*?)(\s*)$` groups, but linear: `str` strip
+    # methods use the same Unicode whitespace class as `\s`.
+    stripped = text.lstrip()
+    leading = text[: len(text) - len(stripped)]
+    core = stripped.rstrip()
+    trailing = stripped[len(core) :]
     if len(core.encode("utf-8", errors="replace")) < unit.min_bytes:
         return text, [], last_router_result
 
@@ -204,12 +239,15 @@ def _compress_marker_free_text(
         question=unit.question,
         bias=unit.bias,
     )
-    if router_result.compressed == core:
+    replacement = _render_tool_retrieval(
+        unit, router, text, f"{leading}{router_result.compressed}{trailing}"
+    )
+    if replacement == text:
         return text, [], router_result
 
     strategy = router_result.strategy_used.value
     return (
-        f"{leading}{router_result.compressed}{trailing}",
+        replacement,
         [
             f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:{strategy}",
             strategy,
@@ -339,7 +377,7 @@ def compress_unit_with_router(
     finally:
         if target_ratio is not None:
             router._runtime_target_ratio = prior_target_ratio
-    replacement = router_result.compressed
+    replacement = _render_tool_retrieval(unit, router, unit.text, router_result.compressed)
     strategy = router_result.strategy_used.value
     if replacement == unit.text:
         return _with_reason(

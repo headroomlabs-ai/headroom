@@ -221,7 +221,7 @@ def test_wrap_omp_happy_path_injects_before_launch(runner: CliRunner, omp_home: 
         )
 
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="omp"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/omp"),
         patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool),
     ):
         result = runner.invoke(main, ["wrap", "omp", "--", "-p", "fix the bug"])
@@ -253,7 +253,7 @@ def test_wrap_omp_does_not_write_agents_md(
 ) -> None:
     """`wrap omp` redirects via models.yml only; it never authors AGENTS.md."""
     with (
-        patch("headroom.cli.wrap.shutil.which", return_value="omp"),
+        patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/omp"),
         patch("headroom.cli.wrap._launch_tool"),
     ):
         result = runner.invoke(main, ["wrap", "omp"])

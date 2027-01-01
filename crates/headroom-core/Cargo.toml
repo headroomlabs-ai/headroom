@@ -125,7 +125,7 @@ blake3 = "1"
 # image may lag behind. Sub-1 MB binary cost. WAL is enabled at
 # connection-open time (see `ccr/backends/sqlite.rs`); no extra feature
 # flags required.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # `redis` for the optional multi-worker CCR backend. Cfg-gated behind
 # the `redis` feature so deploys that don't need it pay no compile
 # cost. Default features include the sync `Connection` API used in
@@ -146,7 +146,7 @@ http = "1"
 # samples × 8 languages) confirmed 100% identical node-type + line-span
 # trees at these exact pins. Bumping any pin requires re-running the
 # canary and re-recording the code_aware_compressor fixtures.
-tree-sitter = "=0.27.2"
+tree-sitter = "=0.27.3"
 tree-sitter-python = "=0.25.0"
 tree-sitter-javascript = "=0.25.0"
 tree-sitter-typescript = "=0.23.2"
@@ -196,6 +196,9 @@ redis = ["dep:redis"]
 
 [dev-dependencies]
 proptest = "1"
+# CommonMark reference parser used only as a test oracle for TextCrusher's
+# fence-in-container guard; not linked into the library.
+pulldown-cmark = { version = "0.13", default-features = false }
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 
