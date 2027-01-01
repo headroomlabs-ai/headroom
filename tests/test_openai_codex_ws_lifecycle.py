@@ -458,12 +458,11 @@ async def test_ws_delta_fetched_original_stays_verbatim(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name, saved", [("exec", True), ("submit_report", False)])
-async def test_ws_delta_cut_names_a_file_only_after_a_tool_that_opens_files(tmp_path, name, saved):
-    handler = _delta_compression_handler()
-    handler.file_fallback = FileRetrieval(tmp_path, tmp_path)
+async def test_ws_cut_names_a_file_by_the_tools_of_the_response_it_continues(tmp_path):
     from headroom.transforms.content_router import CompressionStrategy, RouterCompressionResult
 
+    handler = _delta_compression_handler()
+    handler.file_fallback = FileRetrieval(tmp_path, tmp_path)
     handler.openai_pipeline.transforms[0].compress = lambda content, **_kwargs: (
         RouterCompressionResult(
             original=content,
@@ -471,13 +470,57 @@ async def test_ws_delta_cut_names_a_file_only_after_a_tool_that_opens_files(tmp_
             strategy_used=CompressionStrategy.KOMPRESS,
         )
     )
-    call = {"type": "custom_tool_call", "call_id": "c1", "name": name, "input": "text(1);"}
+    output = " ".join(f"synthetic_original_{i}" for i in range(300))
+    shell = {"type": "custom", "name": "exec"}
+    # Each turn continues response `previous`; its own is resp_<position>.
+    turns = [
+        ({"tools": [shell]}, None, True),
+        ({}, 0, True),
+        ({"tools": []}, 1, False),  # the shell is taken away
+        ({}, 2, False),
+        ({}, 1, True),  # back to a response that still had it
+        ({"tools": [{"type": "function", "name": "submit_report"}]}, 4, False),
+        ({}, 5, False),
+        ({}, "unknown", False),
+    ]
+    frames = []
+    for i, (body, previous, _) in enumerate(turns):
+        item = {"type": "custom_tool_call_output", "call_id": f"c{i}", "output": output}
+        response = {"model": "gpt-5.4", "input": [item], **body}
+        if previous is not None:
+            response["previous_response_id"] = f"resp_{previous}"
+        frames.append(json.dumps({"type": "response.create", "response": response}))
+    answered = asyncio.Semaphore(1)
 
-    original, _deltas, forwarded = await _relay_delta_outputs(handler, [call], ["c1"])
+    class Client(_FakeWebSocket):
+        async def receive_text(self):
+            await answered.acquire()
+            return await super().receive_text()
 
-    sent = forwarded[0]["input"][0]["output"]
-    assert ("Read full output: " in sent) is saved
-    assert saved or sent == original
+        async def send_text(self, text):
+            await super().send_text(text)
+            if json.loads(text)["type"] == "response.completed":
+                answered.release()
+
+    class Upstream(_FakeUpstream):
+        async def send(self, payload):
+            await super().send(payload)
+            self.asked.put_nowait(len(self.sent) - 1)
+
+        async def _iter(self):
+            while True:
+                response = {"id": f"resp_{await self.asked.get()}"}
+                for kind in ("created", "completed"):
+                    yield json.dumps({"type": f"response.{kind}", "response": response})
+
+    upstream = Upstream([])
+    upstream.asked = asyncio.Queue()
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
+        await asyncio.wait_for(handler.handle_openai_responses_ws(Client(frames=frames)), 5.0)
+
+    sent = [json.loads(frame)["response"]["input"][0]["output"] for frame in upstream.sent]
+    assert ["Read full output: " in text for text in sent] == [turn[2] for turn in turns]
+    assert all(text == output for text, turn in zip(sent, turns, strict=True) if not turn[2])
 
 
 @pytest.mark.asyncio

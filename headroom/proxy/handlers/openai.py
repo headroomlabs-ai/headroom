@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -146,7 +146,7 @@ from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
 from headroom.ccr.unredeemable import (
     file_tool_offered,
-    is_file_tool,
+    file_tools,
     restore_unredeemable_markers,
     retrieval_tool_offered,
 )
@@ -2578,6 +2578,8 @@ class _WsFrame:
     lane: str | None = None
     # What the beacon reports of its request; its own, never absorbed.
     capture: TurnCapture | None = None
+    # The tools of its request that open a local file.
+    file_tools: frozenset[str] = frozenset()
 
     def absorb(self, other: _WsFrame) -> None:
         """Take ``other``'s savings (never its running total)."""
@@ -2586,6 +2588,21 @@ class _WsFrame:
         accumulate_savings(self.rows, other.rows)
         accumulate_tool_schema_tags(self.tool_tags, other.tool_tags)
         other.saved, other.attempted, other.rows, other.tool_tags = 0, 0, [], {}
+
+
+def _declared_tools(body: dict[str, Any]) -> list[Any]:
+    """The tools a Responses request declares, in ``tools`` or Codex's carrier items."""
+    tools, items = body.get("tools"), body.get("input")
+    return [
+        *(tools if isinstance(tools, list) else ()),
+        # Only the carrier items: a resent earlier call also has a name, but
+        # declares nothing.
+        *(
+            item
+            for item in (items if isinstance(items, list) else ())
+            if isinstance(item, dict) and item.get("type") == "additional_tools"
+        ),
+    ]
 
 
 class _WsTurnMeasures:
@@ -2647,6 +2664,7 @@ class _WsTurnMeasures:
 
     _MAX_FAILED_FRAMES = 16
     _MAX_DEFERRED_CONVERSATIONS = 16
+    _MAX_FILE_TOOL_RESPONSES = 256
 
     def __init__(self, ledger: ConversationSavings | None = None) -> None:
         self._ledger = ledger
@@ -2660,6 +2678,8 @@ class _WsTurnMeasures:
         # Per conversation key, the pair of its newest-sent rewritten frame
         # whose response has ended: what the funnel's baseline must hold.
         self._latest: dict[str, _WsFrame] = {}
+        # Per response id, the file tools its request had; oldest dropped first.
+        self._file_tools: dict[str, frozenset[str]] = {}
 
     def _defer(self, frame: _WsFrame) -> None:
         if not (frame.saved or frame.attempted or frame.rows or frame.tool_tags):
@@ -2732,6 +2752,18 @@ class _WsTurnMeasures:
         if frame is not None and response_id:
             frame.response_id = response_id
             self._named = True
+            if frame.file_tools:
+                self._file_tools[response_id] = frame.file_tools
+                if len(self._file_tools) > self._MAX_FILE_TOOL_RESPONSES:
+                    del self._file_tools[next(iter(self._file_tools))]
+
+    def file_tools_of(self, create: dict[str, Any]) -> frozenset[str]:
+        """The tools of a request that open a local file: those it declares, or
+        when it declares none, those of the response it continues."""
+        declared = _declared_tools(create)
+        if declared or "tools" in create:
+            return file_tools(declared)
+        return self._file_tools.get(str(create.get("previous_response_id")), frozenset())
 
     def ended(self, response_id: str | None, *, completed: bool, lane: str | None = None) -> None:
         """``response.completed`` (``completed``: with usage), ``.failed`` or
@@ -4487,7 +4519,7 @@ class OpenAIHandlerMixin:
         savings_tags: dict[str, Any] | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
-        file_tools_used: Iterable[str] = (),
+        inherited_file_tools: frozenset[str] = frozenset(),
         keep_tool_schemas: bool = False,
         output_arm_key: str | None = None,
         token_counter: Any = None,
@@ -4646,25 +4678,15 @@ class OpenAIHandlerMixin:
         # the caller may still add the retrieval tool.
         if client_input is not None and result and isinstance(result[0], dict):
             sent = result[0]
-            sent_tools = sent.get("tools")
-            offered = [
-                *(sent_tools if isinstance(sent_tools, list) else ()),
-                # Only Codex's tool-carrier items: a resent earlier call also
-                # has a name, but declares nothing.
-                *(
-                    item
-                    for item in sent.get("input") or []
-                    if isinstance(item, dict) and item.get("type") == "additional_tools"
-                ),
-            ]
+            offered = _declared_tools(sent)
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
                 can_open = file_tool_offered(
                     offered,
                     sent.get("tool_choice"),
-                    # A list the client sends replaces the tools used before.
-                    () if offered or "tools" in sent else file_tools_used,
+                    # A list the client sends replaces the one it continues.
+                    frozenset() if offered or "tools" in sent else inherited_file_tools,
                 )
                 result = await asyncio.to_thread(
                     _responses_result_without_unredeemable_markers,
@@ -9942,18 +9964,9 @@ class OpenAIHandlerMixin:
             # for this connection (including rejected/repeated continuations).
             ws_tool_names_by_call_id: dict[str, str] = {}
             ws_tool_context_exhausted = False
-            # Tools called on this connection that can open a file: a continuation
-            # does not declare its tools again.
-            ws_file_tools: set[str] = set()
 
             def _remember_ws_tool_call(item: Any) -> None:
                 nonlocal ws_tool_context_exhausted
-                if isinstance(item, dict):
-                    used = "local_shell" if item.get("type") == "local_shell_call" else None
-                    if item.get("type") in {"function_call", "custom_tool_call"}:
-                        used = item.get("name")
-                    if isinstance(used, str) and is_file_tool(used):
-                        ws_file_tools.add(used)
                 if ws_tool_context_exhausted or not isinstance(item, dict):
                     return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
@@ -11042,6 +11055,9 @@ class OpenAIHandlerMixin:
                         first_frame.capture = _capture_ws_turn(
                             body, first_msg_received, first_msg_raw
                         )
+                        first_frame.file_tools = ws_measures.file_tools_of(
+                            _unwrap_response_create_body(body)
+                        )
                         ws_measures.sent(first_frame, _ws_create_lane(body))
                     await _send_upstream(first_msg_raw)
 
@@ -11208,7 +11224,7 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
-                                    file_tools_used=tuple(ws_file_tools),
+                                    inherited_file_tools=ws_measures.file_tools_of(inner_payload),
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -11561,6 +11577,9 @@ class OpenAIHandlerMixin:
                                     client_frame = _ws_frame()
                                     client_frame.capture = _capture_ws_turn(
                                         _inbound_frame_body, received_msg, msg
+                                    )
+                                    client_frame.file_tools = ws_measures.file_tools_of(
+                                        _unwrap_response_create_body(_inbound_frame_body)
                                     )
                                     ws_measures.sent(
                                         client_frame, _ws_create_lane(_inbound_frame_body)
@@ -12161,7 +12180,12 @@ class OpenAIHandlerMixin:
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
                                 # Headroom's own frame
-                                ws_measures.sent(_WsFrame(), _ws_create_lane(cont))
+                                cont_frame = _WsFrame(
+                                    file_tools=ws_measures.file_tools_of(
+                                        _unwrap_response_create_body(cont)
+                                    )
+                                )
+                                ws_measures.sent(cont_frame, _ws_create_lane(cont))
                                 # The continuation runs on the hidden response's
                                 # lane, so its terminal event must settle its own
                                 # turn, not a later client turn. It stages

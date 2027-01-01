@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any
 
 from headroom.ccr.tool_calls import client_retrieval_tool_name, extract_tool_name
@@ -54,23 +54,22 @@ _FILE_TOOLS = frozenset(
 )
 
 
-def is_file_tool(name: str) -> bool:
-    return name.lower() in _FILE_TOOLS
-
-
-def file_tool_offered(tools: list[Any], tool_choice: Any = None, used: Iterable[str] = ()) -> bool:
-    """Whether the model may call a tool that opens a local file.
-
-    ``used`` names tools called earlier on the same connection: a continuation leaves
-    out the tools it declared before.
-    """
-    allowed = _allowed_tool_names(tool_choice)
+def file_tools(tools: list[Any]) -> frozenset[str]:
+    """The names in ``tools`` of those that open a local file."""
     # OpenAI's hosted shell is named by its type alone, and runs on another machine.
     local = [t for t in tools if not (isinstance(t, dict) and t.get("type") == "shell")]
-    return any(
-        is_file_tool(name) and (allowed is None or name in allowed)
-        for name in (*_tool_names(local), *used)
-    )
+    return frozenset(name for name in _tool_names(local) if name.lower() in _FILE_TOOLS)
+
+
+def file_tool_offered(
+    tools: list[Any], tool_choice: Any = None, inherited: frozenset[str] = frozenset()
+) -> bool:
+    """Whether the model may call a tool that opens a local file.
+
+    ``inherited`` are the file tools of the response this request continues.
+    """
+    allowed = _allowed_tool_names(tool_choice)
+    return any(allowed is None or name in allowed for name in file_tools(tools) | inherited)
 
 
 def _allowed_tool_names(tool_choice: Any) -> set[str] | None:

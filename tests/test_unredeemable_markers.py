@@ -118,7 +118,7 @@ def test_a_continuation_goes_by_the_tools_used_before_unless_it_sends_its_own(
         del payload["tools"]
 
     body, *_rest = _run_executor(
-        payload, FileRetrieval(tmp_path, tmp_path), file_tools_used=["exec"]
+        payload, FileRetrieval(tmp_path, tmp_path), inherited_file_tools=frozenset({"exec"})
     )
 
     assert ("Read full output: " in body["input"][2]["output"]) is names_a_file
