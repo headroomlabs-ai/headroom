@@ -92,9 +92,12 @@ class LoopPattern:
     is_error_loop: bool
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
-    # Names this loop in the digest ("L2"), set only when another loop has the
-    # same signature, so the signature cannot say which one a rule is about.
+    # Names this loop in the digest ("L2"). Set when another loop has the same
+    # signature but the other kind, so a rule has to say which one it is about.
     ref: str = ""
+    # Another loop has the same signature and kind. The digest shows nothing
+    # that tells them apart, so no rule can be credited with one of them.
+    ambiguous: bool = False
 
     @property
     def kind(self) -> str:
@@ -331,9 +334,12 @@ def detect_loops(
         )
 
     loops.sort(key=lambda lp: lp.wasted_tokens, reverse=True)
-    shared = Counter(lp.signature for lp in loops)
+    by_signature = Counter(lp.signature for lp in loops)
+    by_kind = Counter((lp.signature, lp.kind) for lp in loops)
     for number, lp in enumerate(loops, start=1):
-        if shared[lp.signature] > 1:
+        if by_kind[lp.signature, lp.kind] > 1:
+            lp.ambiguous = True
+        elif by_signature[lp.signature] > 1:
             lp.ref = f"L{number}"
     return loops
 
@@ -407,9 +413,10 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
 
-    Loops that share a signature carry a ``ref``. Such a loop counts only for a
-    recommendation that gave that reference back and also names the signature:
-    wording alone cannot tell which of them a rule prevents.
+    Loops that share a signature need more than wording. One of another kind
+    carries a ``ref`` and counts only for a recommendation that gave it back and
+    also names the signature. Those of the same kind look alike in the digest,
+    so a rule about them keeps the model's own estimate.
     """
     if not loops:
         return
@@ -424,7 +431,7 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # Require a majority of the signature's salient tokens to appear so
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if lp.ref and lp.ref not in rec.loop_refs:
+                if lp.ambiguous or (lp.ref and lp.ref not in rec.loop_refs):
                     continue
                 if best is None or lp.wasted_tokens > best.wasted_tokens:
                     best = lp

@@ -823,35 +823,87 @@ class TestEditsOfOneFile:
             write(i, second, 1200) for i in range(3, 7)
         ]
 
-    def test_loops_sharing_a_file_are_credited_by_reference(self):
-        loops = self._loops(self._two_payloads())
-        assert [(lp.ref, lp.count, lp.wasted_tokens) for lp in loops] == [
-            ("L1", 4, 900),
-            ("L2", 3, 200),
-        ]
-        rule = "Write settings.json only when its content changed."
-        assert self._credit(loops, rule, "L1") == (True, 4, 900)
-        assert self._credit(loops, rule, "L2") == (True, 3, 200)
-        assert self._credit(loops, rule, "L1", "L2") == (True, 4, 900)
+    def _failed_and_repeated(self, path: str = "/repo/app.py") -> list[ToolCall]:
+        """Three failing edits, then one successful edit made five times."""
+        calls = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
+        calls += [self._edit(i, "# Read before retrying") for i in range(3, 8)]
+        for call in calls:
+            call.input_data["file_path"] = path
+        return calls
 
     @pytest.mark.parametrize(
         "rule",
-        ["Write settings.json once.", "Write alpha to settings.json.", "Write settings.json"],
+        [
+            "Write settings.json once.",
+            "Write alpha to settings.json.",
+            "Set retries to 2 in settings.json once; write settings.json with retries 2.",
+            "Write settings.json only when its content changed.",
+        ],
     )
-    def test_wording_alone_credits_no_loop_sharing_a_file(self, rule: str):
-        assert self._credit(self._loops(self._two_payloads()), rule) == (False, 0, 0)
+    @pytest.mark.parametrize("refs", [(), ("L1",), ("L2",), ("L1", "L2")])
+    def test_repeated_writes_of_one_file_are_not_credited_singly(
+        self, rule: str, refs: tuple[str, ...]
+    ):
+        loops = self._loops(self._two_payloads())
+        assert [(lp.ambiguous, lp.ref, lp.count, lp.wasted_tokens) for lp in loops] == [
+            (True, "", 4, 900),
+            (True, "", 3, 200),
+        ]
+        assert self._credit(loops, rule, *refs) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    def test_swapped_contents_give_the_same_digest_and_credit(self, ref: str):
+        """The digest cannot show which write is which, so the credit must not depend on it."""
+
+        def learn(first: str, second: str) -> tuple[str, list[tuple[bool, int, int]]]:
+            session = SessionData(session_id="w", tool_calls=self._two_payloads(first, second))
+            digest = _build_digest(_project(), [session])
+            rule = {
+                "section": "Settings",
+                "content": "- Write settings.json with retries 2 once.",
+                "estimated_tokens_saved": 50,
+                "loop_refs": [ref],
+            }
+            recs = _parse_llm_response({"context_file_rules": [rule]})
+            apply_loop_weighting(recs, creditable_loops(detect_loops([session]), digest))
+            return digest, [
+                (r.is_loop_guardrail, r.loop_occurrences, r.estimated_tokens_saved) for r in recs
+            ]
+
+        two, three = '{"retries": 2}', '{"retries": 3}'
+        assert learn(two, three) == learn(three, two)
+        assert learn(two, three)[1] == [(False, 0, 50)]
+
+    def test_failed_and_repeated_edits_of_one_file_are_credited_by_reference(self):
+        loops = self._loops(self._failed_and_repeated())
+        assert [(lp.ref, lp.is_error_loop, lp.wasted_tokens) for lp in loops] == [
+            ("L1", False, 400),
+            ("L2", True, 300),
+        ]
+        rule = "Read /repo/app.py before editing it to avoid failed replacements."
+        assert self._credit(loops, rule, "L1") == (True, 5, 400)
+        assert self._credit(loops, rule, "L2") == (True, 3, 300)
+        assert self._credit(loops, rule, "L1", "L2") == (True, 5, 400)
+        assert self._credit(loops, rule) == (False, 0, 0)
+
+    def test_only_the_loop_of_its_own_kind_keeps_a_reference(self):
+        calls = self._failed_and_repeated()
+        calls += [self._edit(i, "another edit") for i in range(8, 11)]
+        loops = self._loops(calls)
+        assert [(lp.is_error_loop, lp.ref, lp.ambiguous) for lp in loops] == [
+            (False, "", True),
+            (True, "L2", False),
+            (False, "", True),
+        ]
 
     @pytest.mark.parametrize("ref", ["L3", "L", "1", "l1", ""])
     def test_unknown_reference_is_not_credited(self, ref: str):
-        loops = self._loops(self._two_payloads())
-        assert self._credit(loops, "Write settings.json once.", ref) == (False, 0, 0)
+        loops = self._loops(self._failed_and_repeated())
+        assert self._credit(loops, "Edit /repo/app.py once.", ref) == (False, 0, 0)
 
-    @pytest.mark.parametrize("name", ["settings.json", "line\nbreak.json"])
-    def test_reference_the_digest_left_out_is_not_credited(self, name: str):
-        calls = self._two_payloads()
-        for call in calls:
-            call.input_data["file_path"] = name
-        loops = self._loops(calls)
+    @pytest.mark.parametrize("path", ["/repo/app.py", "line\nbreak.py"])
+    def test_reference_the_digest_left_out_is_not_credited(self, path: str):
+        loops = self._loops(self._failed_and_repeated(path))
         full = format_loops_for_digest(loops)
         cut = format_loops_for_digest(loops, max_chars=len(full) - 10)
         assert "loop_ref L1" in cut and "loop_ref L2" not in cut
@@ -859,29 +911,16 @@ class TestEditsOfOneFile:
         assert creditable_loops(loops, cut) == loops[:1]
 
     def test_reference_on_a_rule_about_something_else_is_not_credited(self):
-        loops = self._loops(self._two_payloads())
+        loops = self._loops(self._failed_and_repeated())
         assert self._credit(loops, "Run uv sync before pytest.", "L1") == (False, 0, 0)
-
-    def test_numeric_contents_are_told_apart(self):
-        loops = self._loops(self._two_payloads('{"retries": 2}', '{"retries": 3}'))
-        assert self._credit(loops, "Set retries in settings.json once.", "L2") == (True, 3, 200)
 
     def test_contents_stay_out_of_the_digest(self):
         secret = "sk-synthetic-0123456789"
         calls = self._two_payloads(f"API_KEY={secret}", f"API_KEY={secret}\nDEBUG=1")
         digest = _build_digest(_project(), [SessionData(session_id="edits", tool_calls=calls)])
         assert "synthetic" not in digest and "DEBUG" not in digest
-        assert '- [loop_ref L1, refetch-loop] Write: "settings.json" repeated 4x' in digest
-        assert '- [loop_ref L2, refetch-loop] Write: "settings.json" repeated 3x' in digest
-
-    def test_failed_and_repeated_edits_of_one_file_are_told_apart(self):
-        failed = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
-        repeated = [self._edit(i, "# Read before retrying") for i in range(3, 8)]
-        loops = self._loops(failed + repeated)
-        refs = {lp.is_error_loop: lp.ref for lp in loops}
-        rule = "Read /repo/app.py before editing it to avoid failed replacements."
-        assert self._credit(loops, rule, refs[True]) == (True, 3, 300)
-        assert self._credit(loops, rule, refs[False]) == (True, 5, 400)
+        assert '- [refetch-loop] Write: "settings.json" repeated 4x' in digest
+        assert '- [refetch-loop] Write: "settings.json" repeated 3x' in digest
 
     def test_one_loop_on_a_file_needs_no_reference(self):
         loops = self._loops(self._two_payloads()[:3])
@@ -891,7 +930,7 @@ class TestEditsOfOneFile:
 
     def test_reference_in_the_model_answer_reaches_the_weighting(self):
         def rule(section: str, refs: object) -> dict:
-            content = "- Write settings.json once."
+            content = "- Edit /repo/app.py once."
             return {"section": section, "content": content, "loop_refs": refs}
 
         answer = {
@@ -899,12 +938,12 @@ class TestEditsOfOneFile:
             "memory_file_rules": [rule("D", ["L1"]), rule("E", None)],
         }
         recs = _parse_llm_response(answer)
-        apply_loop_weighting(recs, self._loops(self._two_payloads()))
+        apply_loop_weighting(recs, self._loops(self._failed_and_repeated()))
         assert {r.section: r.loop_occurrences for r in recs} == {
             "A": 3,
             "B": 0,
             "C": 0,
-            "D": 4,
+            "D": 5,
             "E": 0,
         }
 

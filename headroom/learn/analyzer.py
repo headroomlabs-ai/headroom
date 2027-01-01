@@ -680,10 +680,13 @@ Rules:
 - A loop in the "Detected Loops" section is sufficient evidence on its own — emit
   its guardrail even if it appears only once as a loop, and set its
   estimated_tokens_saved to at least the measured wasted tokens reported there.
-- Some loops carry a loop_ref (e.g. "L2") because another loop has the same tool
-  and input; their message numbers show which calls each one is. Copy the
-  loop_ref of every loop a rule prevents into its loop_refs field. Never write a
-  loop_ref in section or content: it means nothing outside this digest.
+- Some loops carry a loop_ref (e.g. "L2") because a loop of the other kind has the
+  same tool and input. Copy the loop_ref of every loop a rule prevents into its
+  loop_refs field. Never write a loop_ref in section or content: it means nothing
+  outside this digest.
+- Loops with the same kind, tool and input are different calls on one file or
+  command. Instead of one guardrail each, emit a single rule about that file or
+  command, with the sum of their wasted tokens as its estimated_tokens_saved.
 - Only include patterns with CLEAR evidence from the data (2+ occurrences or explicit user direction)
 - Every recommendation must be specific and actionable (not "be careful" but "use X instead of Y")
 - Estimate tokens saved per recommendation (how many tokens would be saved per session if this rule existed)
