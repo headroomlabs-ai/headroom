@@ -1578,6 +1578,9 @@ def safe_decode_for_logging(raw: bytes, *, max_bytes: int | None = None) -> str:
 
 def parse_sse_events_from_byte_buffer(
     buf: bytearray,
+    scan_state: dict[str, Any] | None = None,
+    *,
+    max_event_size: int | None = None,
 ) -> list[tuple[str | None, str]]:
     """Drain complete ``event:`` + ``data:`` events from a bytes buffer.
 
@@ -1592,7 +1595,9 @@ def parse_sse_events_from_byte_buffer(
     ``decode("utf-8", errors="ignore")`` on a partial buffer; UTF-8
     multi-byte characters split across TCP reads will corrupt content.
     """
-    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(buf)
+    return sse_byte_buffer_policy.parse_sse_events_from_byte_buffer(
+        buf, scan_state, max_event_size=max_event_size
+    )
 
 
 # Maximum message array length (prevents DoS from deeply nested payloads)
@@ -3106,7 +3111,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     """True when the request history already contains a ``headroom_retrieve`` call.
 
     Anthropic emits it as an assistant ``tool_use`` content block; OpenAI as an
-    assistant ``tool_calls[].function.name``. When such a reference is present in
+    assistant ``tool_calls[].function.name``; Responses as a ``function_call``
+    input item. When such a reference is present in
     history but the tool is not re-declared in ``tools``, the provider rejects
     the whole request (``400 Tool reference 'headroom_retrieve' not found``,
     #2440). Used to force sticky re-injection on the sessionless path.
@@ -3118,6 +3124,8 @@ def history_references_ccr_tool(messages: Any) -> bool:
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        if msg.get("type") == "function_call" and msg.get("name") == CCR_TOOL_NAME:
+            return True
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
@@ -3141,7 +3149,7 @@ def history_references_ccr_tool(messages: Any) -> bool:
 
 def apply_session_sticky_ccr_tool(
     *,
-    provider: Literal["anthropic", "openai", "google"],
+    provider: Literal["anthropic", "openai", "openai_responses", "google"],
     session_id: str | None,
     request_id: str | None,
     existing_tools: list[dict[str, Any]] | None,
@@ -3174,8 +3182,11 @@ def apply_session_sticky_ccr_tool(
     """
     from headroom.ccr.tool_calls import client_retrieval_tool_name
 
-    if provider not in ("anthropic", "openai", "google"):
+    if provider not in ("anthropic", "openai", "openai_responses", "google"):
         raise ValueError(f"unsupported provider: {provider!r}")
+
+    if existing_tools and not isinstance(existing_tools, list):
+        return existing_tools, False  # malformed: the provider's to reject
 
     tools_out: list[dict[str, Any]] = list(existing_tools) if existing_tools else []
     # Only default Headroom aliases claim ownership, not arbitrary MCP servers.
@@ -3692,8 +3703,11 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     then JSON-decodes the result.  It raises ``ValueError`` on any
     decompression or parse failure so callers can return a clean 400.
     """
-    raw = await _read_request_body_bytes(request)
+    return _parse_request_json(await _read_request_body_bytes(request))
 
+
+def _parse_request_json(raw: bytes) -> dict[str, Any]:
+    """Parse and clean a decoded request body; see :func:`_read_request_json`."""
     # Decode and parse JSON
     try:
         text = raw.decode("utf-8")
@@ -4572,6 +4586,57 @@ def inject_tool_search_deferral(
         )
         out[last_resident_real_idx] = anchored
     return out
+
+
+def tool_search_deferral_enabled() -> bool:
+    """``HEADROOM_TOOL_SEARCH`` (default on); ``0`` opts out of core deferral."""
+    return os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "auto",
+    )
+
+
+def apply_tool_search_deferral(
+    tools: Any, tags: dict[str, Any], count_text: Callable[[str], int]
+) -> tuple[Any, int, int]:
+    """Core's Anthropic deferral plus its booking, shared by ``/v1/messages``
+    and the gateway contract. The caller has already decided the upstream
+    accepts the first-party shape.
+
+    Returns ``(tools, deferred_tools, deferred_tokens)``; ``tools`` comes back
+    by identity when nothing was deferred. ``tool_search_mode`` names WHO
+    deferred ("client" when the client already sends the search shape,
+    "headroom" when this did, "none" otherwise), so a stand-down is not
+    mistaken for the feature being off.
+
+    The saving is booked estimated, NOT realized: it is our own serialization
+    of what we asked the provider to defer, not a measurement of what it
+    excluded. ``usage`` carries no deferral field and ``count_tokens`` rejects
+    any request containing a tool-search tool, and an intermediary that
+    rebuilds the tools array (Bedrock Converse converters, gateway transforms)
+    drops ``defer_loading`` silently and still returns 200.
+    """
+    client_defers = request_already_defers_tools(tools)
+    deferred_tools = inject_tool_search_deferral(tools)
+    if deferred_tools is tools:
+        tags["tool_search_mode"] = "client" if client_defers else "none"
+        return tools, 0, 0
+    tags["tool_search_mode"] = "headroom"
+    deferred = [t for t in deferred_tools if isinstance(t, dict) and t.get("defer_loading")]
+    try:
+        saved_tokens = int(count_text(json.dumps(deferred, default=str)))
+    except Exception:  # a counter failure must not undo the deferral
+        logger.debug("tool search: deferred-token count failed; booking 0", exc_info=True)
+        saved_tokens = 0
+    tags["tool_search_deferred_tools"] = len(deferred)
+    tags["tool_search_deferred_tokens"] = saved_tokens
+    from headroom.proxy.savings_attribution import record_savings
+
+    record_savings(tags, "tool_search", tokens=saved_tokens, realized=False, estimated=True)
+    return deferred_tools, len(deferred), saved_tokens
 
 
 # ---------------------------------------------------------------------------

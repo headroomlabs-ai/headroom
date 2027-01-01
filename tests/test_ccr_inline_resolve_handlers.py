@@ -12,6 +12,8 @@ Every response fixture below therefore has zero tool calls.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
@@ -171,3 +173,70 @@ def test_anthropic_messages_path(inline_resolve):
         assert text == f"here it is: {ORIGINAL}"
     else:
         assert text == f"here it is: {marker}"
+
+
+def test_a_client_tool_call_after_a_hidden_retrieval_can_be_sent_back():
+    """Signed thinking stays as signed; text and look-alike tool arguments expand."""
+    marker = _marker()
+    opening = {"type": "thinking", "thinking": f"see {marker}", "signature": "sig-1"}
+    hidden = {"type": "thinking", "thinking": "after the lookup", "signature": "sig-2"}
+    retrieve = {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "headroom_retrieve",
+        "input": {"hash": marker.split(":")[1].split(",")[0]},
+    }
+    save = {"type": "tool_use", "id": "toolu_2", "name": "save"}
+    look_alike = {"type": "redacted_thinking", "data": marker}
+    base = {k: v for k, v in _anthropic_response(marker).items() if k != "content"}
+    base["stop_reason"] = "tool_use"
+    replies = [
+        {**base, "content": [opening, retrieve]},
+        {
+            **base,
+            "content": [hidden, {"type": "text", "text": marker}, {**save, "input": look_alike}],
+        },
+        _anthropic_response("done"),
+    ]
+    sent = []
+
+    def answer(request: dict) -> httpx.Response:
+        sent.append(json.loads(json.dumps(request)))
+        return httpx.Response(200, json=replies[len(sent) - 1])
+
+    async def fake_retry(method, url, headers, req_body, *args, **kwargs):
+        return answer(req_body)
+
+    class Continuation:
+        async def post(self, url, content=None, **kwargs):
+            return answer(json.loads(content))
+
+        async def aclose(self):
+            pass
+
+    messages = [{"role": "user", "content": f"earlier output: {marker}"}]
+    body = {"model": "claude-sonnet-4-20250514", "max_tokens": 64, "stream": False}
+    body["tools"] = [
+        {"name": name, "description": "d", "input_schema": {"type": "object"}}
+        for name in ("headroom_retrieve", "save")
+    ]
+    app = create_app(_config(inline_resolve=True))
+    with TestClient(app) as client:
+        client.app.state.proxy._retry_request = fake_retry
+        client.app.state.proxy.http_client = Continuation()
+        headers = {"Authorization": "Bearer test-key", "x-api-key": "test-key"}
+        first = client.post("/v1/messages", json={**body, "messages": messages}, headers=headers)
+        content = first.json()["content"]
+        result = {"type": "tool_result", "tool_use_id": "toolu_2", "content": "saved"}
+        messages += [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": [result]},
+        ]
+        client.post("/v1/messages", json={**body, "messages": messages}, headers=headers)
+
+    assert content == [
+        opening,
+        {"type": "text", "text": ORIGINAL},
+        {**save, "input": {**look_alike, "data": ORIGINAL}},
+    ]
+    assert len(sent) == 3 and sent[2]["messages"][1]["content"][0] == opening

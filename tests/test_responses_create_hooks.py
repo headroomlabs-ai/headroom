@@ -294,3 +294,28 @@ def test_http_hook_that_turns_on_streaming_takes_the_streaming_path() -> None:
 
     assert resp.status_code == 200, resp.text
     assert [b["stream"] for b in streamed] == [True]
+
+
+class _UnstableRouter(_Router):
+    """Declares its rewrites are not prefix-stable (model-decided per turn)."""
+
+    prefix_stable = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+async def test_a_declared_prefix_unstable_responses_create_hook_is_skipped_in_replay_mode(
+    monkeypatch: pytest.MonkeyPatch, prefix_mode: str
+) -> None:
+    from headroom.proxy.turn_hooks import run_responses_create_hooks
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    router = _UnstableRouter()
+    register_turn_hook(router)
+    body = {"model": "gpt-5.5", "input": "first"}
+
+    changed = await run_responses_create_hooks(body, headers={}, transport="http")
+
+    assert changed is (prefix_mode == "track")
+    assert body["model"] == ("gpt-5.4-mini" if prefix_mode == "track" else "gpt-5.5")
+    assert len(router.seen) == (1 if prefix_mode == "track" else 0)

@@ -32,6 +32,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -41,7 +42,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Mapping, MutableMapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -50,7 +51,8 @@ from typing import Any, NamedTuple, cast
 import tomllib
 
 from headroom._subprocess import identity_mismatch as _shared_identity_mismatch
-from headroom._subprocess import pid_alive, proc_identity, run
+from headroom._subprocess import pid_alive, proc_identity, python_child_env, run
+from headroom.binaries import which_outside_cwd
 
 # Fix Windows cp1252 encoding — box-drawing characters require UTF-8
 if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
@@ -294,9 +296,53 @@ def _read_text(path: Path) -> str:
     return fsutil.read_text(path)
 
 
-def _write_text(path: Path, content: str) -> None:
-    """Write a text file as UTF-8 without translating line endings (preserves CRLF)."""
-    fsutil.write_text(path, content)
+def _project_state_root(path: Path) -> Path | None:
+    """Project root for a project-local state path (``<root>/.claude/<file>``).
+
+    Returns ``None`` when the root is the user's home directory, matching the
+    shared policy that home/global state keeps dotfile-symlink support.
+    """
+    parent = path.parent
+    root = parent.parent if parent.name == ".claude" else parent
+    if fsutil.is_home_path(root):
+        return None
+    return root
+
+
+def _prepare_project_memory_db(*, cwd: Path | None = None) -> Path:
+    """Create ``<cwd>/.headroom`` safely and validate the memory DB targets.
+
+    The repository can commit ``.headroom`` or the SQLite files as symlinks;
+    create the directory through descriptor-anchored, no-follow operations and
+    refuse symlinked/escaping DB and graph-DB paths before anything uses them.
+    """
+    root = Path(os.path.abspath(cwd or Path.cwd()))
+    db_path = root / ".headroom" / "memory.db"
+    if fsutil.is_home_path(root):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        return db_path
+    from headroom.memory.storage_paths import guard_memory_db_path
+
+    return guard_memory_db_path(db_path, create_parent=True, cwd=root)
+
+
+_AUTO_SCOPE = object()
+
+
+def _write_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
+    """Write a text file as UTF-8 without translating line endings (preserves CRLF).
+
+    *root* selects the scope: omitted means infer from cwd (project writes are
+    confined and never follow symlinks); ``None`` is an explicit user/global
+    scope (custom ``CODEX_HOME`` etc. keep dotfile-symlink behavior); a Path is
+    that project root, written without following symlinks.
+    """
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
+        fsutil.write_text(path, content)
+    else:
+        assert isinstance(effective, Path)
+        fsutil.write_text(path, content, follow_symlinks=False, root=effective)
 
 
 def _read_settings_for_write(path: Path) -> dict[str, Any]:
@@ -459,9 +505,30 @@ def _claude_bedrock_bypass_reason(
     return None
 
 
-def _append_text(path: Path, content: str) -> None:
-    """Append to a text file as UTF-8 without translating line endings."""
-    fsutil.append_text(path, content)
+def _instruction_write_root(file_path: Path) -> Path | None:
+    """Nearest existing ancestor directory to confine a project instruction write.
+
+    Refuses a symlinked/non-directory ancestor so a missing nested path cannot
+    be created through a repository-committed symlink. Returns ``None`` when
+    that ancestor is ``$HOME`` (user-global state keeps dotfile symlinks).
+    """
+    root = fsutil.nearest_existing_dir(file_path.parent)
+    if fsutil.is_home_path(root):
+        return None
+    return root
+
+
+def _append_text(path: Path, content: str, *, root: Path | None | object = _AUTO_SCOPE) -> None:
+    """Append to a text file as UTF-8 without translating line endings.
+
+    *root* selects the scope exactly like :func:`_write_text`.
+    """
+    effective = fsutil.project_root_for(path) if root is _AUTO_SCOPE else root
+    if effective is None:
+        fsutil.append_text(path, content)
+    else:
+        assert isinstance(effective, Path)
+        fsutil.append_text(path, content, follow_symlinks=False, root=effective)
 
 
 _WRAP_PROXY_TIMEOUT_ENV = "HEADROOM_WRAP_PROXY_TIMEOUT"
@@ -1048,6 +1115,7 @@ def _start_proxy(
 
     cmd = [
         sys.executable,
+        "-P",
         "-m",
         "headroom.cli",
         "proxy",
@@ -1117,7 +1185,7 @@ def _start_proxy(
     stdio_log_file = open(stdio_log_path, "a", encoding="utf-8")  # noqa: SIM115
 
     # Ensure proxy subprocess uses UTF-8 (Windows defaults to cp1252)
-    proxy_env = os.environ.copy()
+    proxy_env = python_child_env()
     _scrub_copilot_proxy_seed_env(proxy_env)
     # A wrap-owned proxy must be a single authoritative process so its orphan
     # watchdog can observe all activity before deciding to self-terminate.
@@ -1533,11 +1601,15 @@ def _legacy_code_memory_options(command: Any) -> Any:
 
 
 def _require_binary(*names: str, install_hint: str) -> str:
-    """Return the first of ``names`` on PATH, or fail with how to install it."""
+    """Return the first of ``names`` on PATH, or fail with how to install it.
+
+    Uses :func:`which_outside_cwd` so a same-named file in the project being
+    worked on (or a relative PATH entry) is never launched as the agent CLI.
+    """
     for name in names:
-        found = shutil.which(name)
+        found = which_outside_cwd(name)
         if found:
-            return found
+            return str(found)
     shown = f"'{names[0]}'" + "".join(f" (or '{name}')" for name in names[1:])
     raise click.ClickException(f"{shown} not found in PATH.\n{install_hint}")
 
@@ -1704,6 +1776,12 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     from headroom.cli.init import _GLOBAL_PROFILE, _url_origin, _write_claude_init_owned_env
 
     path = settings_path or (Path.home() / ".claude" / "settings.json")
+    root = _project_state_root(path) if settings_path is not None else None
+    if root is not None:
+        try:
+            fsutil.check_write_path(path, root=root)
+        except OSError:
+            return False
     if not path.exists():
         return False
 
@@ -1736,7 +1814,7 @@ def _remove_claude_managed_hooks(settings_path: Path | None = None, *, port: int
     if not _strip_claude_managed_payload(payload, env_keys=env_keys):
         return False
 
-    _write_text(path, json.dumps(payload, indent=2) + "\n")
+    _write_text(path, json.dumps(payload, indent=2) + "\n", root=root)
     _write_claude_init_owned_env(path, {})
     if owns_route:
         # Only the record of the URL just removed: reverting a provider install
@@ -1895,7 +1973,7 @@ def _remove_claude_project_init_config(settings_path: Path, managed_route: str |
             return False
         if not _strip_claude_managed_payload(payload, env_keys=env_keys):
             return False
-        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
         _write_claude_init_owned_env(settings_path, {})
         if not keep_route:
             _retire_claude_routing_record(
@@ -2028,6 +2106,20 @@ def _wrap_state_unsafe_path(settings_path: Path) -> Path | None:
         if _is_symlink_no_follow(candidate):
             return candidate
     return None
+
+
+def _make_wrap_state_dir(settings_path: Path) -> None:
+    """Create the settings directory, never through a symlink inside a project."""
+    root = _project_state_root(settings_path)
+    if root is None:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        fsutil.makedirs_confined(settings_path.parent, root=root)
+
+
+def _write_wrap_state(path: Path, content: str) -> None:
+    """Write a project wrap-state file (settings, marker or owners), confined to its project."""
+    _write_text(path, content, root=_project_state_root(path))
 
 
 def _warn_unsafe_wrap_state(offending: Path) -> None:
@@ -2324,8 +2416,14 @@ def _wrap_settings_lock(settings_path: Path) -> Any:
         return nullcontext()
     lock_path = _wrap_settings_lock_path(settings_path)
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        _make_wrap_state_dir(settings_path)
+        flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         lock_file = os.fdopen(os.open(lock_path, flags, 0o600), "a+b")  # noqa: SIM115
     except OSError:
         # Matches _proxy_start_lock: a workspace that cannot hold lock state is
@@ -2410,7 +2508,7 @@ def _write_wrap_owners(settings_path: Path, owners: dict[str, Any]) -> bool:
         if signature is None:
             return False
         payload = {"version": 1, "owners": owners, "sig": signature}
-        _write_text(target, json.dumps(payload, indent=2) + "\n")
+        _write_wrap_state(target, json.dumps(payload, indent=2) + "\n")
         return True
     except OSError:
         return False
@@ -2583,7 +2681,7 @@ def _write_signed_wrap_marker(settings_path: Path, signed: Mapping[str, Any]) ->
     if _wrap_state_unsafe_path(settings_path) is not None:
         return False
     try:
-        _write_text(_wrap_marker_path(settings_path), json.dumps(signed))
+        _write_wrap_state(_wrap_marker_path(settings_path), json.dumps(signed))
         return True
     except OSError:
         return False
@@ -2671,17 +2769,17 @@ def _rehome_wrap_marker(
                     env_map = payload.get("env") if isinstance(payload, dict) else None
                     if isinstance(env_map, dict) and env_map.get(key) == departing_url:
                         env_map[key] = survivor_url
-                        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+                        _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
                         updated_settings = True
                 except (OSError, ValueError):
                     old_settings_text = None
                     updated_settings = False
         try:
-            _write_text(marker_path, json.dumps(signed))
+            _write_wrap_state(marker_path, json.dumps(signed))
         except OSError:
             if updated_settings and old_settings_text is not None:
                 try:
-                    _write_text(settings_path, old_settings_text)
+                    _write_wrap_state(settings_path, old_settings_text)
                 except OSError:
                     pass
             return False
@@ -2780,7 +2878,7 @@ def _retire_untrusted_wrap_marker_locked(
         payload.pop("env", None)
     try:
         if payload:
-            _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+            _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
         else:
             settings_path.unlink(missing_ok=True)
     except OSError:
@@ -3035,8 +3133,8 @@ def _ensure_claude_wrap_selfheal_hook(settings_path: Path) -> None:
             )
         hooks["SessionStart"] = entries
         payload["hooks"] = hooks
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _make_wrap_state_dir(settings_path)
+        _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
 
 
 def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
@@ -3051,54 +3149,187 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     with _wrap_settings_lock(settings_path):
         if _wrap_state_unsafe_path(settings_path) is not None:
             return False
-        if not settings_path.exists():
-            return False
-        try:
-            payload = json.loads(_read_text(settings_path))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(payload, dict):
-            return False
-        hooks = payload.get("hooks")
-        if not isinstance(hooks, dict):
-            return False
-        changed = False
-        for event, entries in list(hooks.items()):
-            if not isinstance(entries, list):
-                continue
-            retained: list[Any] = []
-            for entry in entries:
-                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                    kept = [
-                        item
-                        for item in entry["hooks"]
-                        if not (
-                            isinstance(item, dict)
-                            and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
-                        )
-                    ]
-                    if len(kept) != len(entry["hooks"]):
-                        changed = True
-                        if kept:
-                            retained.append({**entry, "hooks": kept})
-                        continue
-                retained.append(entry)
-            if retained:
-                hooks[event] = retained
-            else:
-                del hooks[event]
-                changed = True
-        if not changed:
-            return False
-        if hooks:
-            payload["hooks"] = hooks
-        else:
-            payload.pop("hooks", None)
-        if payload:
-            _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
-        else:
-            settings_path.unlink(missing_ok=True)
+        return _remove_marked_hooks(
+            settings_path,
+            lambda command: _WRAP_SELFHEAL_HOOK_MARKER in command,
+            write=_write_wrap_state,
+        )
+
+
+def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
+    """Remove the hooks ``headroom init codex`` added to Codex's hooks.json.
+
+    Matches only init's own ``init hook ensure ... --marker headroom-init-codex``
+    command under the events init installs, so user-authored hooks survive even
+    when their command mentions the marker. The file is deleted when nothing
+    else is left in it. Returns True if anything was removed.
+    """
+    return _remove_marked_hooks(
+        hooks_path,
+        _is_codex_init_hook_command,
+        # User scope: a symlinked dotfile is the user's own choice.
+        write=lambda path, content: _write_text(path, content, root=None),
+        events=("SessionStart", "PreToolUse"),
+    )
+
+
+def _codex_init_hook_words(command: str) -> list[str] | None:
+    """Split a hook command init could have written, or return None.
+
+    init quotes a word list with ``shlex.join`` on POSIX and ``list2cmdline`` on
+    Windows (`_command_string`). Quoting the split words again must give back the
+    same text, which rules out anything a shell would act on: operators,
+    substitutions, redirects, globs and line breaks.
+    """
+    if re.match(r'"?(?:[A-Za-z]:[\\/]|[\\/]{2}|\.\\)', command):
+        # list2cmdline only quotes whitespace, so a Windows path must also be free
+        # of operators outside quotes and of substitutions anywhere.
+        words = [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]
+        if (
+            subprocess.list2cmdline(words) == command
+            and not re.search(r"[;&|<>()^,=]", re.sub(r'"[^"]*"', "", command))
+            and not re.search(r"`|\$\(", command)
+        ):
+            return words
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None  # unbalanced quotes
+    if not words or shlex.join(words) != command:
+        return None
+    # Two characters shlex.join leaves bare still matter before a path:
+    # `FOO=/bin/headroom init` runs `init`, and cmd splits words at `,` and `=`.
+    if not words[0].startswith("/") and re.search(r"[,=]", words[0]):
+        return None
+    return words
+
+
+def _is_codex_init_hook_command(command: str) -> bool:
+    """True for the hook command ``headroom init codex`` writes.
+
+    The whole command must be that invocation: a Headroom launcher followed by
+    exactly init's arguments. A user command that quotes, prints or chains it
+    does not match.
+    """
+    from headroom.cli.init import _CODEX_HOOK_MARKER, _GLOBAL_PROFILE, _hook_command
+
+    # Exactly what init writes on this machine, whatever its path looks like.
+    if command == f"{_hook_command('--profile', _GLOBAL_PROFILE)} --marker {_CODEX_HOOK_MARKER}":
         return True
+
+    words = _codex_init_hook_words(command)
+    if not words:
+        return False
+    program = re.split(r"[\\/]", words[0])[-1].lower()
+    args = words[1:]
+    if not re.fullmatch(r"headroom(?:\.(?:exe|cmd|bat))?", program):
+        # Real interpreter names only (version, GUI `w`, free-threaded `t`,
+        # debug `d`/`_d`), so a user's own `python_audit` wrapper does not
+        # match. An interpreter with any other name must be the one running.
+        known_name = re.fullmatch(r"(?:python|pypy)w?[\d.]*t?d?w?(?:_d)?(?:\.exe)?", program)
+        running = words[0].replace("\\", "/") == sys.executable.replace("\\", "/")
+        if not known_name and not running:
+            return False
+        if args[:1] == ["-P"]:
+            args = args[1:]
+        if args[:2] != ["-m", "headroom.cli"]:
+            return False
+        args = args[2:]
+    if args[:3] != ["init", "hook", "ensure"]:
+        return False
+    args = args[3:]
+    if args[:1] == ["--profile"]:
+        args = args[2:]
+    return args == ["--marker", _CODEX_HOOK_MARKER]
+
+
+def _hooks_file_has_hooks(hooks_path: Path) -> bool:
+    """True when a Claude/Codex-style hooks JSON file still defines any hook."""
+    if not hooks_path.exists():
+        return False
+    try:
+        payload = json.loads(_read_text(hooks_path))
+    except (OSError, json.JSONDecodeError):
+        # Unreadable: assume the user still relies on it.
+        return True
+    if not isinstance(payload, dict):
+        return True
+    hooks = payload.get("hooks")
+    return any(hooks.values()) if isinstance(hooks, dict) else bool(hooks)
+
+
+def _codex_config_defines_hooks(content: str) -> bool:
+    """True when a Codex config.toml defines hooks of its own (``[[hooks.Stop]]``)."""
+    try:
+        hooks = loads_codex_config(content).get("hooks")
+    except ValueError:
+        # Unreadable: assume the user still relies on it.
+        return True
+    # Event names map to arrays; other keys, such as `hooks.state`, are not hooks.
+    return isinstance(hooks, dict) and any(
+        isinstance(entries, list) and entries for entries in hooks.values()
+    )
+
+
+def _remove_marked_hooks(
+    settings_path: Path,
+    is_managed: Callable[[str], bool],
+    *,
+    write: Callable[[Path, str], None],
+    events: Collection[str] | None = None,
+) -> bool:
+    """Drop hook commands ``is_managed`` accepts from a hooks JSON file.
+
+    Only ``events`` are searched when given. Entries, events and the file itself
+    are removed once removing a command leaves them empty. Returns True if anything was
+    removed. The caller does any path checks and locking, around the whole call.
+    """
+    if not settings_path.exists():
+        return False
+    try:
+        payload = json.loads(_read_text(settings_path))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    hooks = payload.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    changed = False
+    for event, entries in list(hooks.items()):
+        if not isinstance(entries, list) or (events is not None and event not in events):
+            continue
+        retained: list[Any] = []
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                kept = [
+                    item
+                    for item in entry["hooks"]
+                    if not (isinstance(item, dict) and is_managed(str(item.get("command", ""))))
+                ]
+                if len(kept) != len(entry["hooks"]):
+                    changed = True
+                    if kept:
+                        retained.append({**entry, "hooks": kept})
+                    continue
+            retained.append(entry)
+        if retained:
+            hooks[event] = retained
+        elif entries:
+            del hooks[event]
+    if not changed:
+        return False
+    if hooks:
+        payload["hooks"] = hooks
+    else:
+        payload.pop("hooks", None)
+    # Deleting a symlink would only unlink the file that still holds the hooks.
+    if payload or settings_path.is_symlink():
+        write(settings_path, json.dumps(payload, indent=2) + "\n")
+    else:
+        settings_path.unlink(missing_ok=True)
+    return True
 
 
 def _warn_wrap_state_unavailable() -> None:
@@ -3146,7 +3377,15 @@ def _write_claude_wrap_base_url(
     if not _guard_wrap_state(path):
         return None
     key = _claude_wrap_base_url_env_key(foundry_mode=foundry_mode, vertex_mode=vertex_mode)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _make_wrap_state_dir(path)
+    except OSError as exc:
+        click.echo(
+            f"  Warning: cannot use {path.parent} ({exc}); "
+            "skipping project-local Claude settings (using session-only routing).",
+            err=True,
+        )
+        return None
     with _wrap_settings_lock(path):
         if _wrap_state_unsafe_path(path) is not None:
             return None
@@ -3174,7 +3413,7 @@ def _write_claude_wrap_base_url(
         env_map[key] = proxy_url
         payload["env"] = env_map
         try:
-            _write_text(path, json.dumps(payload, indent=2) + "\n")
+            _write_wrap_state(path, json.dumps(payload, indent=2) + "\n")
         except BaseException:
             if signed_marker is not None:
                 _clear_wrap_marker(path, key=key, expected=signed_marker)
@@ -3196,7 +3435,7 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
     path = settings_path or (Path.cwd() / ".claude" / "settings.local.json")
     if not _guard_wrap_state(path):
         return None
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_wrap_state_dir(path)
     with _wrap_settings_lock(path):
         if _wrap_state_unsafe_path(path) is not None:
             return None
@@ -3207,7 +3446,7 @@ def _write_claude_wrap_tool_search(value: str, *, settings_path: Path | None = N
         _claim_wrap_key(path, _TOOL_SEARCH_ENV, previous, applied=value)
         env_map[_TOOL_SEARCH_ENV] = value
         payload["env"] = env_map
-        _write_text(path, json.dumps(payload, indent=2) + "\n")
+        _write_wrap_state(path, json.dumps(payload, indent=2) + "\n")
     return previous
 
 
@@ -3270,7 +3509,7 @@ def _recover_claude_wrap_tool_search(settings_path: Path) -> bool:
             payload["env"] = env_map
         else:
             payload.pop("env", None)
-        _write_text(settings_path, json.dumps(payload, indent=2) + "\n")
+        _write_wrap_state(settings_path, json.dumps(payload, indent=2) + "\n")
         _release_wrap_key(settings_path, _TOOL_SEARCH_ENV, force=True)
         return True
 
@@ -3373,7 +3612,7 @@ def _restore_claude_wrap_base_url(
             env_map[key] = restore_to
             payload["env"] = env_map
         if payload:
-            _write_text(path, json.dumps(payload, indent=2) + "\n")
+            _write_wrap_state(path, json.dumps(payload, indent=2) + "\n")
         else:
             path.unlink(missing_ok=True)
         _clear_wrap_marker(path, key=key, expected=_expected_marker)
@@ -3657,16 +3896,30 @@ def _inject_serena_instructions(file_path: Path, verbose: bool = False) -> bool:
     """
     if not _serena_instructions_opt_in():
         return False
-    if file_path.exists():
-        existing = _read_text(file_path)
-        if _SERENA_MARKER in existing:
-            if verbose:
-                click.echo(f"  Serena instructions already in {file_path.name}")
-            return True
-        _append_text(file_path, "\n\n" + SERENA_INSTRUCTIONS_BLOCK)
-    else:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(file_path, SERENA_INSTRUCTIONS_BLOCK)
+    try:
+        root = _instruction_write_root(file_path)
+        if root is not None:
+            fsutil.check_write_path(file_path, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
+    try:
+        if file_path.exists():
+            existing = _read_text(file_path)
+            if _SERENA_MARKER in existing:
+                if verbose:
+                    click.echo(f"  Serena instructions already in {file_path.name}")
+                return True
+            _append_text(file_path, "\n\n" + SERENA_INSTRUCTIONS_BLOCK, root=root)
+        else:
+            if root is not None:
+                fsutil.makedirs_confined(file_path.parent, root=root)
+            else:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text(file_path, SERENA_INSTRUCTIONS_BLOCK, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
 
     click.echo(f"  Serena instructions injected into {file_path}")
     return True
@@ -3868,7 +4121,8 @@ def _index_serena_project(*, verbose: bool = False) -> None:
     """
     global _SERENA_INDEX_PROC
 
-    if shutil.which("uvx") is None:
+    uvx_bin = which_outside_cwd("uvx")
+    if uvx_bin is None:
         if verbose:
             click.echo("  Serena: uvx not found — skipping pre-index")
         return
@@ -3889,7 +4143,7 @@ def _index_serena_project(*, verbose: bool = False) -> None:
     try:
         proc = subprocess.Popen(
             [
-                "uvx",
+                str(uvx_bin),
                 # PyPI (prebuilt wheels), not the git source that fails to build
                 # under proot-based filesystems (#2871).
                 "--from",
@@ -3962,7 +4216,7 @@ def _setup_serena_mcp(
             click.echo(f"  Serena MCP: {registrar.display_name} not detected — skipping")
         return
 
-    if shutil.which("uvx") is None:
+    if which_outside_cwd("uvx") is None:
         click.echo("  Serena MCP: uvx not found — install uv/uvx to enable Serena; skipping")
         return
 
@@ -4475,14 +4729,20 @@ def _strip_codex_headroom_blocks(
     *,
     remove_mcp: bool = False,
     remove_named_mcp: bool = True,
+    remove_root_routing: bool = True,
 ) -> str:
     """Remove all Headroom-managed blocks from a Codex ``config.toml`` string.
 
     Returns the cleaned content.  Safe to call on content that never contained
     any markers — it will be returned effectively unchanged (only trailing
     whitespace is normalized).
+
+    ``remove_root_routing=False`` keeps root routing keys, for a file Headroom
+    only added an MCP server to: a loopback ``openai_base_url`` is the user's.
     """
     import re
+
+    from headroom.providers.codex.config_toml import remove_marked_block
 
     def _remove_marker_span(text: str, start_marker: str, end_marker: str) -> str:
         while start_marker in text and end_marker in text:
@@ -4501,22 +4761,32 @@ def _strip_codex_headroom_blocks(
 
     if remove_mcp:
         # Remove Headroom-managed MCP blocks written by `wrap codex`.
-        content = _remove_marker_span(content, _CODEX_MCP_MARKER, _CODEX_MCP_END)
+        # Tables Codex added inside a block since then are the user's and stay.
+        blocks = [
+            ("headroom", _CODEX_MCP_MARKER, _CODEX_MCP_END),
+            ("headroom_memory", _MEMORY_MCP_MARKER, _MEMORY_MCP_END),
+        ]
         if remove_named_mcp:
-            content = re.sub(
-                r"(?ms)^# --- Headroom MCP server: [^\n]+ ---\n.*?"
-                r"^# --- end Headroom MCP server: [^\n]+ ---\n?",
-                "",
-                content,
+            blocks += [
+                (
+                    name,
+                    f"# --- Headroom MCP server: {name} ---",
+                    f"# --- end Headroom MCP server: {name} ---",
+                )
+                for name in re.findall(r"(?m)^# --- Headroom MCP server: ([^\n]+) ---$", content)
+            ]
+        for name, start_marker, end_marker in blocks:
+            content = remove_marked_block(
+                content, start_marker, end_marker, table=("mcp_servers", name)
             )
-        content = _remove_marker_span(content, _MEMORY_MCP_MARKER, _MEMORY_MCP_END)
 
     # Strip any leftover top-level keys that older (or crashed) versions of
     # `wrap codex` may have written outside the marker block. Root only:
     # [profiles.*] overrides are the user's.
     from headroom.cli.init import _strip_codex_root_routing_orphans
 
-    content = _strip_codex_root_routing_orphans(content)
+    if remove_root_routing:
+        content = _strip_codex_root_routing_orphans(content)
 
     # Remove an orphaned local-proxy provider structurally. Text-level table
     # matching cannot safely distinguish comments, multiline strings, and
@@ -4668,6 +4938,48 @@ def _codex_config_has_headroom_markers(content: str) -> bool:
         _MEMORY_MCP_MARKER,
     )
     return any(marker in content for marker in managed_markers)
+
+
+def _read_codex_config(path: Path) -> str:
+    """Read a Codex config without a leading byte-order mark.
+
+    Some editors add one on save. It would hide a marker on the first line, which
+    is where init's provider block starts when init created the file.
+    """
+    return _read_text(path).removeprefix("\ufeff")
+
+
+def _refuse_broken_codex_config() -> None:
+    """Stop unwrap when a typo hides Headroom's blocks in the file it would clean.
+
+    Codex cannot load such a file either. Changing nothing keeps the hooks and
+    the routing together until the user has fixed it.
+    """
+    from headroom.providers.codex.config_toml import broken_value_hiding_marker
+
+    config_file, backup_file = _codex_config_paths()
+    source = backup_file if backup_file.exists() else config_file
+    if not source.exists():
+        return
+    hiding = broken_value_hiding_marker(_read_codex_config(source))
+    if hiding is not None:
+        line, error = hiding
+        raise click.ClickException(
+            f"{source} is not valid TOML ({error}). A line that marks Headroom's settings is "
+            f"inside the value that starts on line {line}, so they cannot be told apart from "
+            "yours. Nothing was changed. Look for a missing quote or bracket on or above that "
+            "line, then run `headroom unwrap codex` again."
+        )
+
+
+def _codex_config_is_routed(content: str) -> bool:
+    """True when wrap, not just an MCP install, pointed this config at the proxy."""
+    if _CODEX_TOP_LEVEL_MARKER in content or _CODEX_END_MARKER in content:
+        return True
+    try:
+        return loads_codex_config(content).get("model_provider") == "headroom"
+    except ValueError:
+        return re.search(r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"', content) is not None
 
 
 def _snapshot_codex_config_if_unwrapped(config_file: Path, backup_file: Path) -> None:
@@ -5067,7 +5379,7 @@ def _inject_codex_provider_config(port: int) -> str | None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Codex config: injected Headroom provider (WS + HTTP) into {config_file}")
         if custom_upstream_base_url:
             click.echo(
@@ -5085,9 +5397,13 @@ def _inject_codex_provider_config(port: int) -> str | None:
     return custom_upstream_base_url
 
 
-def _restore_codex_provider_config() -> tuple[str, Path]:
+def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[str, Path]:
     """Undo ``_inject_codex_provider_config`` (and ``headroom init codex``
-    routing) for the active Codex config file.
+    routing and its ``[features].hooks`` flag) for the active Codex config file.
+
+    ``keep_feature_flag`` keeps init's hooks flag, for when hooks other than
+    Headroom's are still configured. It is also kept when the config itself
+    defines hooks.
 
     Returns a tuple of ``(status, config_file)`` where status is one of:
 
@@ -5100,10 +5416,35 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     * ``"noop"``     — nothing to undo; no Headroom marker and no backup.
     """
     from headroom.cli.init import (
+        _CODEX_FEATURE_MARKER_START,
         _CODEX_PROVIDER_MARKER_START,
         _codex_init_provider_snapshot,
+        _drop_empty_codex_features_table,
         _strip_codex_init_block,
+        _strip_codex_init_feature_block,
     )
+    from headroom.providers.codex.config_toml import has_marker_line
+
+    def _has_feature_block(text: str) -> bool:
+        """True when ``text`` carries init's hooks flag and nothing still needs it."""
+        return (
+            not keep_feature_flag
+            and has_marker_line(text, _CODEX_FEATURE_MARKER_START)
+            and not _codex_config_defines_hooks(text)
+        )
+
+    def _strip_init(text: str, *, restore_provider: bool = True) -> str:
+        # The routing strippers treat any root loopback `/v1` URL as Headroom's,
+        # so they only run when init's provider block shows init routed this
+        # file. A features block left by an older unwrap goes on its own, and
+        # a user's own local `openai_base_url` survives.
+        if has_marker_line(text, _CODEX_PROVIDER_MARKER_START):
+            return _strip_codex_init_block(
+                text,
+                restore_provider=restore_provider,
+                keep_feature_flag=not _has_feature_block(text),
+            )
+        return _strip_codex_init_feature_block(text) if _has_feature_block(text) else text
 
     config_file, backup_file = _codex_config_paths()
     helper_auth_path = config_file.parent / "auth.json"
@@ -5113,7 +5454,9 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     if backup_file.exists():
         try:
             helper_was_preexisting = (
-                codex_auth_helper_is_referenced(_read_text(backup_file), str(helper_path.resolve()))
+                codex_auth_helper_is_referenced(
+                    _read_codex_config(backup_file), str(helper_path.resolve())
+                )
                 is not False
             )
         except OSError:
@@ -5124,15 +5467,15 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
         # routing block; restoring it verbatim would leave Codex pinned to the
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
-        snapshot = _read_text(backup_file)
-        if _CODEX_PROVIDER_MARKER_START in snapshot:
-            cleaned = _strip_codex_init_block(snapshot)
+        snapshot = _read_codex_config(backup_file)
+        if has_marker_line(snapshot, _CODEX_PROVIDER_MARKER_START) or _has_feature_block(snapshot):
+            cleaned = _strip_init(snapshot)
             if not cleaned.strip():
                 config_file.unlink(missing_ok=True)
                 backup_file.unlink()
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             # Init's helper may predate wrap but its only reference was just
             # removed. Cleanup checks all retained providers before deleting it.
             cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
@@ -5145,9 +5488,10 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
 
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
-        original = _read_text(config_file)
-        has_init_block = _CODEX_PROVIDER_MARKER_START in original
-        if has_init_block or _codex_config_has_headroom_markers(original):
+        original = _read_codex_config(config_file)
+        has_provider_block = has_marker_line(original, _CODEX_PROVIDER_MARKER_START)
+        has_wrap_markers = _codex_config_has_headroom_markers(original)
+        if has_provider_block or has_wrap_markers or _has_feature_block(original):
             helper_was_referenced = codex_auth_helper_is_referenced(
                 original, str(helper_path.resolve())
             )
@@ -5164,17 +5508,24 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
             )
             # `headroom init codex` writes its own routing block, and nothing else
             # removes it (#3749). Strip it first so its markers go with its keys.
-            provider_snapshot = _codex_init_provider_snapshot(original) if has_init_block else None
-            content = (
-                _strip_codex_init_block(original, restore_provider=False)
-                if has_init_block
-                else original
+            provider_snapshot = (
+                _codex_init_provider_snapshot(original) if has_provider_block else None
             )
-            cleaned = _strip_codex_headroom_blocks(
-                content,
-                remove_mcp=True,
-                remove_named_mcp=remove_named_mcp,
+            content = _strip_init(original, restore_provider=False)
+            cleaned = (
+                _strip_codex_headroom_blocks(
+                    content,
+                    remove_mcp=True,
+                    remove_named_mcp=remove_named_mcp,
+                    remove_root_routing=has_provider_block or _codex_config_is_routed(original),
+                )
+                if has_provider_block or has_wrap_markers
+                else content
             )
+            if _has_feature_block(original):
+                # init's MCP block can follow the [features] header it added,
+                # hiding that the header is empty until the block is gone.
+                cleaned = _drop_empty_codex_features_table(cleaned)
             if provider_snapshot is not None:
                 cleaned = cleaned.rstrip() + "\n\n" + provider_snapshot
             if not cleaned.strip():
@@ -5184,7 +5535,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 if helper_was_referenced is True:
                     cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
                 return "removed", config_file
-            _write_text(config_file, cleaned)
+            _write_text(config_file, cleaned, root=None)
             if helper_was_referenced is True:
                 cleanup_codex_auth_helper(helper_auth_path, config_path=config_file)
             return "cleaned", config_file
@@ -5323,11 +5674,14 @@ def _inject_memory_mcp_config(user_id: str) -> None:
     # Use forward slashes in TOML paths (works on all platforms, avoids
     # backslash escaping issues on Windows)
     python_bin = sys.executable.replace("\\", "/")
+    # The generated config cannot filter the MCP client's inherited environment;
+    # -P keeps the session cwd off sys.path. -E is avoided because it would hide
+    # user-site installs.
     mcp_section = (
         f"\n{_MEMORY_MCP_MARKER}\n"
         f"[mcp_servers.headroom_memory]\n"
         f'command = "{python_bin}"\n'
-        f'args = ["-m", "headroom.memory.mcp_server", "--user", "{user_id}"]\n'
+        f'args = ["-P", "-m", "headroom.memory.mcp_server", "--user", "{user_id}"]\n'
         f"startup_timeout_sec = 30\n"
         f"tool_timeout_sec = 30\n"
         f"{_MEMORY_MCP_END}\n"
@@ -5364,7 +5718,7 @@ def _inject_memory_mcp_config(user_id: str) -> None:
 
         # Never replace a usable config with a malformed generated candidate.
         loads_codex_config(content)
-        _write_text(config_file, content)
+        _write_text(config_file, content, root=None)
         click.echo(f"  Memory MCP: registered in {config_file}")
     except Exception as e:
         click.echo(f"  Warning: could not register memory MCP: {e}")
@@ -5387,14 +5741,28 @@ def _inject_memory_agents_md(file_path: Path) -> bool:
         "Memory is your first source of truth for anything not visible in the current conversation.\n"
     )
 
-    if file_path.exists():
-        existing = _read_text(file_path)
-        if _MEMORY_AGENTS_MARKER in existing:
-            return True  # Already injected
-        _append_text(file_path, "\n\n" + memory_block)
-    else:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(file_path, memory_block)
+    try:
+        root = _instruction_write_root(file_path)
+        if root is not None:
+            fsutil.check_write_path(file_path, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
+    try:
+        if file_path.exists():
+            existing = _read_text(file_path)
+            if _MEMORY_AGENTS_MARKER in existing:
+                return True  # Already injected
+            _append_text(file_path, "\n\n" + memory_block, root=root)
+        else:
+            if root is not None:
+                fsutil.makedirs_confined(file_path.parent, root=root)
+            else:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text(file_path, memory_block, root=root)
+    except OSError as exc:
+        click.echo(f"  Warning: refusing to update {file_path}: {exc}", err=True)
+        return False
 
     click.echo(f"  Memory guidance injected into {file_path.name}")
     return True
@@ -7703,15 +8071,14 @@ def claude(
     # Memory sync BEFORE proxy startup — sync headroom DB ↔ Claude's files
     if memory:
         try:
-            mem_dir = Path.cwd() / ".headroom"
-            mem_dir.mkdir(parents=True, exist_ok=True)
-            _sync_db = str(mem_dir / "memory.db")
+            _sync_db = str(_prepare_project_memory_db())
             _sync_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
 
             click.echo(f"  Syncing memory (user={_sync_user})...")
             sync_result = run(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "headroom.memory.sync",
                     "--db",
@@ -7725,6 +8092,7 @@ def claude(
                 capture_output=True,
                 text=True,
                 timeout=30,
+                env=python_child_env(),
             )
             if sync_result.returncode == 0 and sync_result.stdout.strip():
                 import json as _json
@@ -8948,45 +9316,49 @@ def _prepare_codex_wrap_state(
     )
 
     # Setup memory MCP server for Codex (native tool integration)
+    memory_storage_ready = False
     if memory:
         click.echo("  Setting up memory for Codex...")
-        mem_dir = Path.cwd() / ".headroom"
-        mem_dir.mkdir(parents=True, exist_ok=True)
-        db_path = str(mem_dir / "memory.db")
-        mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
-
-        # Register MCP server in Codex config
-        _inject_memory_mcp_config(mem_user)
-
-        # Inject memory guidance into project AGENTS.md
-        agents_md = Path.cwd() / "AGENTS.md"
-        _inject_memory_agents_md(agents_md)
-
-        # Sync Claude's memories → DB so MCP search finds them
         try:
-            import asyncio
+            db_path = str(_prepare_project_memory_db())
+        except OSError as exc:
+            click.echo(f"  Warning: refusing project memory store: {exc}")
+        else:
+            memory_storage_ready = True
+            mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
 
-            from headroom.memory.sync import _build_sync_backend, sync_import
-            from headroom.memory.sync_adapters.claude_code import (
-                ClaudeCodeAdapter,
-                get_claude_memory_dir,
-            )
+            # Register MCP server in Codex config
+            _inject_memory_mcp_config(mem_user)
 
-            claude_memory_dir = get_claude_memory_dir()
+            # Inject memory guidance into project AGENTS.md
+            agents_md = Path.cwd() / "AGENTS.md"
+            _inject_memory_agents_md(agents_md)
 
-            async def _import_claude_memories() -> int:
-                backend = _build_sync_backend(db_path)
-                await backend._ensure_initialized()
-                adapter = ClaudeCodeAdapter(claude_memory_dir)
-                count = await sync_import(backend, adapter, mem_user)
-                await backend.close()
-                return count
+            # Sync Claude's memories → DB so MCP search finds them
+            try:
+                import asyncio
 
-            imported = asyncio.run(_import_claude_memories())
-            if imported:
-                click.echo(f"  Memory: imported {imported} memories from Claude")
-        except Exception as e:
-            click.echo(f"  Warning: Claude memory import failed: {e}")
+                from headroom.memory.sync import _build_sync_backend, sync_import
+                from headroom.memory.sync_adapters.claude_code import (
+                    ClaudeCodeAdapter,
+                    get_claude_memory_dir,
+                )
+
+                claude_memory_dir = get_claude_memory_dir()
+
+                async def _import_claude_memories() -> int:
+                    backend = _build_sync_backend(db_path)
+                    await backend._ensure_initialized()
+                    adapter = ClaudeCodeAdapter(claude_memory_dir)
+                    count = await sync_import(backend, adapter, mem_user)
+                    await backend.close()
+                    return count
+
+                imported = asyncio.run(_import_claude_memories())
+                if imported:
+                    click.echo(f"  Memory: imported {imported} memories from Claude")
+            except Exception as e:
+                click.echo(f"  Warning: Claude memory import failed: {e}")
 
     # Inject Headroom provider into Codex config so WebSocket traffic also
     # routes through the proxy.  Codex ignores OPENAI_BASE_URL for its WS
@@ -8996,7 +9368,7 @@ def _prepare_codex_wrap_state(
     # the config file.  Re-inject MCP config after if memory is enabled.
     if persistent_routing:
         _inject_codex_provider_config(port)
-        if memory:
+        if memory and memory_storage_ready:
             _inject_memory_mcp_config(os.environ.get("USER", os.environ.get("USERNAME", "default")))
 
 
@@ -9957,7 +10329,8 @@ def hermes(
     if prepare_only:
         return
 
-    hermes_bin = shutil.which("hermes")
+    hermes_found = which_outside_cwd("hermes")
+    hermes_bin = str(hermes_found) if hermes_found else None
     if not hermes_bin:
         click.echo("Error: 'hermes' not found in PATH.")
         click.echo("Install Hermes: https://hermes-agent.nousresearch.com/")
@@ -10087,7 +10460,8 @@ def openclaw(
         click.echo(json.dumps(entry, separators=(",", ":")))
         return
 
-    openclaw_bin = shutil.which("openclaw")
+    openclaw_found = which_outside_cwd("openclaw")
+    openclaw_bin = str(openclaw_found) if openclaw_found else None
     if not openclaw_bin:
         raise click.ClickException("'openclaw' not found in PATH. Install OpenClaw CLI first.")
 
@@ -10103,7 +10477,8 @@ def openclaw(
                 f"Invalid plugin path (missing openclaw.plugin.json): {plugin_dir}"
             )
 
-    npm_bin = shutil.which("npm")
+    npm_found = which_outside_cwd("npm")
+    npm_bin = str(npm_found) if npm_found else None
     if local_source_mode and not skip_build and not npm_bin:
         raise click.ClickException(
             "'npm' not found in PATH. Install Node/npm or rerun with --skip-build."
@@ -10119,10 +10494,10 @@ def openclaw(
     else:
         click.echo(f"  Plugin source: npm ({plugin_spec})")
 
-    if local_source_mode and not skip_build:
+    if local_source_mode and not skip_build and npm_bin:
         click.echo("  Building OpenClaw plugin (npm install + npm run build)...")
-        _run_checked([npm_bin or "npm", "install"], cwd=plugin_dir, action="npm install")
-        _run_checked([npm_bin or "npm", "run", "build"], cwd=plugin_dir, action="npm run build")
+        _run_checked([npm_bin, "install"], cwd=plugin_dir, action="npm install")
+        _run_checked([npm_bin, "run", "build"], cwd=plugin_dir, action="npm run build")
     elif not local_source_mode and skip_build:
         click.echo("  Skipping build: npm install mode does not build local source.")
 
@@ -10441,8 +10816,11 @@ def opencode(
     # Launch-time memory setup must follow the temporary provider check.
     def setup_opencode_memory() -> None:
         click.echo("  Setting up memory for OpenCode...")
-        mem_dir = Path.cwd() / ".headroom"
-        mem_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _prepare_project_memory_db()
+        except OSError as exc:
+            click.echo(f"  Warning: refusing project memory store: {exc}")
+            return
         mem_user = os.environ.get("USER", os.environ.get("USERNAME", "default"))
         _inject_memory_mcp_config(mem_user)
         agents_md = Path.cwd() / "AGENTS.md"
@@ -10653,7 +11031,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
             click.echo(f"  Nothing to undo: {config_file} is not valid JSON.")
             status = "noop"
         elif remove_managed_opencode_provider(data, managed_state):
-            _write_text(config_file, json.dumps(data, indent=2) + "\n")
+            _write_text(config_file, json.dumps(data, indent=2) + "\n", root=None)
             click.echo(
                 f"  Removed Headroom's provider entry from {config_file}; other content preserved."
             )
@@ -10669,7 +11047,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
         if _PROVIDER_MARKER_START in content or _MCP_MARKER_START in content:
             cleaned = strip_opencode_headroom_blocks(content)
             if cleaned.strip():
-                _write_text(config_file, cleaned + "\n")
+                _write_text(config_file, cleaned + "\n", root=None)
                 click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
                 status = "cleaned"
             else:
@@ -10745,7 +11123,8 @@ def unwrap_openclaw(
         )
         return
 
-    openclaw_bin = shutil.which("openclaw")
+    openclaw_found = which_outside_cwd("openclaw")
+    openclaw_bin = str(openclaw_found) if openclaw_found else None
     if not openclaw_bin:
         raise click.ClickException("'openclaw' not found in PATH. Install OpenClaw CLI first.")
 
@@ -10868,18 +11247,42 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     click.echo("  ╚═══════════════════════════════════════════════╝")
     click.echo()
 
+    from headroom.cli.init import _codex_hooks_path
+
     try:
-        status, config_file = _restore_codex_provider_config()
+        _refuse_broken_codex_config()
+    except OSError as e:
+        raise click.ClickException(f"could not unwrap Codex config: {e}") from e
+
+    # `headroom init codex` also adds hooks that start the proxy on every Codex
+    # session. Remove them first: whether other hooks remain decides if init's
+    # `[features].hooks` flag can go with the routing.
+    hooks_file = _codex_hooks_path(True)
+    try:
+        # The removal skips a file it cannot read or parse, so check that here.
+        if hooks_file.exists() and (hooks_text := _read_text(hooks_file).strip()):
+            json.loads(hooks_text)
+        hooks_removed = _remove_codex_managed_hooks(hooks_file)
+    except (OSError, ValueError) as e:
+        # Still undo the routing; the flag stays while these hooks remain.
+        hooks_removed = False
+        click.echo(f"  Warning: could not remove Headroom init hooks from {hooks_file}: {e}")
+    try:
+        status, config_file = _restore_codex_provider_config(
+            keep_feature_flag=_hooks_file_has_hooks(hooks_file)
+        )
     except Exception as e:  # pragma: no cover - filesystem-level errors
         raise click.ClickException(f"could not unwrap Codex config: {e}") from e
 
+    if hooks_removed:
+        click.echo(f"  Removed Headroom init hooks from {hooks_file}.")
     if status == "restored":
         click.echo(f"  Restored prior {config_file} from pre-wrap backup.")
     elif status == "cleaned":
         click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
     elif status == "removed":
         click.echo(f"  Removed {config_file} (contained only Headroom-written config).")
-    else:
+    elif not hooks_removed:
         if not os.environ.get("CODEX_HOME"):
             click.echo(
                 "  Warning: found no Headroom wrap markers in the default Codex config. "
@@ -11090,7 +11493,8 @@ def droid(
         click.echo(f"upstream={upstream}")
         return
 
-    droid_bin = shutil.which("droid")
+    droid_found = which_outside_cwd("droid")
+    droid_bin = str(droid_found) if droid_found else None
     if not droid_bin:
         click.echo("Error: 'droid' not found in PATH.")
         click.echo("Install Factory Droid: see https://docs.factory.ai")

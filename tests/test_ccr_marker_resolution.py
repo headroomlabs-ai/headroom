@@ -97,3 +97,19 @@ def test_resolve_markers_in_response_walks_nested_structure():
     assert resolved["choices"][0]["message"]["content"] == "here it is: full tool output"
     assert resolved["nested"]["list"] == ["a", "full tool output", "c"]
     assert resolved["unrelated"] == 42
+
+
+def test_signed_thinking_is_not_edited():
+    """The provider rejects a thinking block that differs from the one it signed."""
+    hash_key = _store_entry("full tool output")
+    marker = f"<<ccr:{hash_key},string,1KB>>"
+    thinking = {"type": "thinking", "thinking": f"see {marker}", "signature": "sig"}
+    block = {"type": "redacted_thinking", "data": marker}
+    note = {"type": "tool_use", "id": "t", "name": "save", "input": {"content": [block], **block}}
+    response = {"content": [dict(thinking), {"type": "text", "text": marker}, note]}
+
+    resolved = resolve_markers_in_response(response)
+
+    assert resolved["content"][:2] == [thinking, {"type": "text", "text": "full tool output"}]
+    expanded = {"type": "redacted_thinking", "data": "full tool output"}
+    assert resolved["content"][2]["input"] == {"content": [expanded], **expanded}

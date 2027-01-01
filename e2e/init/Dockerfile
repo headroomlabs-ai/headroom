@@ -4,7 +4,7 @@
 # `__isoc23_strtoll` (glibc 2.38+) that the same image's runtime libc
 # couldn't resolve. Building inside manylinux_2_28 (AlmaLinux 8, glibc
 # 2.28 baseline) yields a wheel portable to any glibc 2.28+ runtime.
-FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c AS builder
+FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a AS builder
 
 # No OpenSSL system deps required (rustls-everywhere refactor). See
 # e2e/wrap/Dockerfile for the full rationale.
@@ -38,7 +38,7 @@ RUN /opt/python/cp311-cp311/bin/pip install --require-hashes --only-binary :all:
 # for why we need glibc ≥ 2.38 (the wheel's `_core.so` references C23
 # symbols that bookworm's 2.36 doesn't export). The init e2e harness
 # only needs python (no node) — `headroom init -g <target>` is Python.
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/headroom-venv/bin:${PATH}" \

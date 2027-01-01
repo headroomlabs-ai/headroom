@@ -1,7 +1,10 @@
 """Request-body forwarding through the ASGI compression middleware."""
 
+import asyncio
 import json
+import logging
 
+import httpx
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -9,7 +12,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from headroom.integrations import _compress_backend as compress_backend
 from headroom.integrations.asgi import CompressionMiddleware
+from headroom.offline import OfflineEgressBlocked
 
 
 @pytest.mark.parametrize("compress", [True, False])
@@ -93,3 +98,109 @@ async def test_streamed_request_updates_mixed_case_content_length(monkeypatch):
 
     assert headers[0] == (b"Content-Length", str(len(request_body)).encode())
     assert (b"x-headroom-compressed", b"true") in sent[0]["headers"]
+
+
+def _echo_app() -> Starlette:
+    async def downstream(request: Request):
+        return JSONResponse({"received": len(await request.body())})
+
+    return Starlette(routes=[Route("/v1/messages", downstream, methods=["POST"])])
+
+
+def _post(app, body: bytes) -> int:
+    return (
+        TestClient(app, raise_server_exceptions=False)
+        .post("/v1/messages", content=body)
+        .status_code
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"[1]", b'"x"', b"null", b"nope", b'{"a":"\xff"}'],
+    ids=["array", "string", "null", "not-json", "not-utf8"],
+)
+def test_body_that_is_not_an_object_reaches_the_app(body):
+    # The wrapped app decides what a bad body means; the middleware never answers 500 for it.
+    assert _post(_echo_app(), body) == 200
+    assert _post(CompressionMiddleware(_echo_app()), body) == 200
+
+
+class _FakeClient:
+    def __init__(self, respond):
+        self._respond = respond
+
+    async def post(self, *args, **kwargs):
+        return self._respond()
+
+
+def _raise(exc: Exception):
+    def respond():
+        raise exc
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [
+        _raise(httpx.ConnectError("refused")),
+        _raise(httpx.ReadTimeout("timeout")),
+        lambda: httpx.Response(200, json=[1]),
+        lambda: httpx.Response(503),
+    ],
+    ids=["connect-error", "read-timeout", "list-body", "http-503"],
+)
+def test_cloud_failure_forwards_the_request_uncompressed(monkeypatch, respond):
+    monkeypatch.setattr(compress_backend, "guard_egress", lambda *args, **kwargs: None)
+    body = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    middleware = CompressionMiddleware(
+        _echo_app(), api_key="hdr_test", api_url="http://127.0.0.1:9"
+    )
+    middleware._client = _FakeClient(respond)
+
+    assert _post(middleware, body) == 200
+
+
+def test_offline_refusal_is_not_swallowed(monkeypatch):
+    # OfflineEgressBlocked is a BaseException on purpose: fail-open must not hide an air-gap refusal.
+    def refuse(*args, **kwargs):
+        raise OfflineEgressBlocked("blocked")
+
+    monkeypatch.setattr(compress_backend, "guard_egress", refuse)
+    body = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    middleware = CompressionMiddleware(_echo_app(), api_key="hdr_test")
+    scope = {"type": "http", "method": "POST", "path": "/v1/messages", "headers": []}
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        raise AssertionError("request must not be forwarded")
+
+    with pytest.raises(OfflineEgressBlocked):
+        asyncio.run(middleware(scope, receive, send))
+
+
+@pytest.mark.parametrize("exc_type", [ValueError, AttributeError, RuntimeError])
+def test_failed_compression_logs_no_payload_text(monkeypatch, caplog, exc_type):
+    # The fail-open handlers log metadata only, even at DEBUG: neither the exception text
+    # (which can quote the body) nor the request body may reach a log record.
+    canary = "sk-canary-0123456789"
+
+    def boom(*args):
+        raise exc_type(f"cannot compress {canary}")
+
+    monkeypatch.setattr(CompressionMiddleware, "_local_compress", boom)
+    body = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": canary}]})
+    middleware = CompressionMiddleware(_echo_app())
+
+    with caplog.at_level(logging.DEBUG, logger="headroom"):
+        assert _post(middleware, body.encode()) == 200
+
+    records = [r for r in caplog.records if r.name == "headroom.integrations.asgi"]
+    assert records, "the fail-open handler should still log that it forwarded the request"
+    for record in records:
+        assert canary not in record.getMessage()
+        assert canary not in repr(record.args)
+        assert record.exc_info is None
