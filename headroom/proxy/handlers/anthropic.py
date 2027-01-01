@@ -85,6 +85,7 @@ from headroom.proxy.handlers._debug_dump import (
     write_owner_only_json,
 )
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
+from headroom.proxy.handlers.streaming import _note_cache_use
 from headroom.proxy.helpers import (
     apply_tool_search_deferral,
     extract_tags,
@@ -701,6 +702,20 @@ class AnthropicHandlerMixin:
         )
         return httpx.Response(200, json=parsed, headers=headers)
 
+    def _note_reply_cache_use(self, prefix_tracker: Any, response: httpx.Response) -> None:
+        """Tell the tracker about the cache use a whole reply reports."""
+        if prefix_tracker is None or not 200 <= response.status_code < 300:
+            return
+        if _looks_like_sse_response(response):
+            self._note_sse_cache_use(prefix_tracker, {"sse_buffer": bytearray()}, response.content)
+            return
+        try:
+            usage = response.json().get("usage")
+        except (ValueError, AttributeError):
+            return  # not a Message; the caller deals with it
+        if isinstance(usage, dict):
+            _note_cache_use(prefix_tracker, dict(usage))
+
     async def _send_buffered_as_stream(
         self,
         send: Callable[[dict[str, str], dict[str, Any]], Awaitable[httpx.Response]],
@@ -709,6 +724,7 @@ class AnthropicHandlerMixin:
         *,
         url: str,
         request_id: str,
+        prefix_tracker: Any = None,
     ) -> httpx.Response:
         """Send a non-streaming request Headroom built as a stream, and fold the reply.
 
@@ -737,6 +753,9 @@ class AnthropicHandlerMixin:
         the fold has been checked against. Kill switch:
         ``HEADROOM_BUFFERED_UPSTREAM_STREAM=0``, a runtime-env knob, so
         ``headroom wrap`` also pushes it to a reused proxy.
+
+        Cache use the reply reports goes to ``prefix_tracker`` before the reply
+        is folded or replaced by an error.
         """
         from headroom.providers.claude.runtime import is_custom_anthropic_base_url
         from headroom.proxy import runtime_env
@@ -747,11 +766,14 @@ class AnthropicHandlerMixin:
             or runtime_env.getenv("HEADROOM_BUFFERED_UPSTREAM_STREAM", "1").strip().lower()
             in ("0", "false", "no", "off")
         ):
-            return await send(headers, body)
+            response = await send(headers, body)
+            self._note_reply_cache_use(prefix_tracker, response)
+            return response
 
         stream_headers = {k: v for k, v in headers.items() if k.lower() != "accept"}
         stream_headers["accept"] = "text/event-stream"
         response = await send(stream_headers, {**body, "stream": True})
+        self._note_reply_cache_use(prefix_tracker, response)
         if response.status_code != 200 or not _looks_like_sse_response(response):
             return response
         try:
@@ -2387,12 +2409,16 @@ class AnthropicHandlerMixin:
             )
             from headroom.proxy import runtime_env
 
-            if (
-                not _third_party_anthropic_upstream
-                and getattr(self, "anthropic_backend", None) is None
-                and runtime_env.getenv("HEADROOM_DEFERRED_TOOL_AFFINITY", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-            ):
+            # Where deferred tools reach the provider eagerly they key its
+            # cache; the miss diagnosis needs the same answer
+            # (RequestKeyFingerprint.deferred_tools_keyed).
+            _deferred_tools_keyed = (
+                _third_party_anthropic_upstream
+                or getattr(self, "anthropic_backend", None) is not None
+            )
+            if not _deferred_tools_keyed and runtime_env.getenv(
+                "HEADROOM_DEFERRED_TOOL_AFFINITY", "1"
+            ).strip().lower() not in ("0", "false", "no", "off"):
                 affinity_tools = cache_key_tools(affinity_tools)
             cache_affinity = segment_fingerprint(
                 {
@@ -2405,9 +2431,26 @@ class AnthropicHandlerMixin:
             )
             # Resolve the request's actual provider TTL before tracker lookup:
             # get_or_create may sweep expired sessions on this request.
-            from headroom.transforms.cold_prefix import anthropic_cache_ttl_seconds
+            from headroom.proxy.route_advice import resolver_for
+            from headroom.transforms.cold_prefix import (
+                anthropic_cache_ttl_seconds,
+                previous_turn_cache_ttl,
+            )
 
-            _cc_ttl = anthropic_cache_ttl_seconds(model, original_client_messages, system_prompt)
+            # A translating backend (LiteLLM: Bedrock, Vertex, OpenRouter) does
+            # not forward a top-level cache_control, so its TTL never applies.
+            _top_cache_control = (
+                body.get("cache_control")
+                if force_direct
+                or resolver_for(self).for_request(
+                    request, upstream_url=upstream_base_url or self.ANTHROPIC_API_URL
+                )
+                is None
+                else None
+            )
+            _cc_ttl = anthropic_cache_ttl_seconds(
+                model, original_client_messages, system_prompt, _top_cache_control
+            )
             # Resolve the tracker by conversation lineage within the session id
             # (#2085): one model + system prompt spans a Claude Code session and
             # all its parallel subagents, so concurrent conversations share this
@@ -2432,7 +2475,7 @@ class AnthropicHandlerMixin:
             # Pre-strict-override tracker truth: >0 only when a provider cache
             # prefix was actually confirmed (or restored) for this session.
             tracker_frozen_count = frozen_message_count
-            # Idle gap since the previous turn's response, snapshotted at fetch
+            # Idle gap since the last confirmed cache activity, snapshotted at fetch
             # (before get_or_create bumped the access clock). Forwarded to the
             # pipeline so the net-cost/TTL gate (HEADROOM_NET_COST_POLICY=1) can
             # decay P_alive as the ~300s prompt-cache lapse nears and admit
@@ -2440,6 +2483,10 @@ class AnthropicHandlerMixin:
             # policy is off (router ignores idle_seconds unless enabled) and near
             # 0 for back-to-back agent turns (cache still warm → no decay).
             idle_seconds = getattr(prefix_tracker, "_idle_seconds_at_fetch", 0.0)
+            # Liveness of the cached prefix runs on the TTL it was cached with.
+            _prev_cc_ttl = previous_turn_cache_ttl(
+                getattr(prefix_tracker, "_prev_cache_ttl_at_fetch", None), _cc_ttl
+            )
             # With no record of this lineage (a new conversation, or a lost
             # record: a restart without HEADROOM_PREFIX_STATE_FILE, another
             # proxy instance, an evicted tracker), each earlier user message is
@@ -2479,7 +2526,7 @@ class AnthropicHandlerMixin:
                 _no_record
                 and caches_only_at_breakpoints(model)
                 and not messages_can_hit_prompt_cache(
-                    original_client_messages, top_level_marker="cache_control" in body
+                    original_client_messages, top_level_marker=_top_cache_control is not None
                 )
             )
             from headroom.paths import retains_content
@@ -2527,7 +2574,7 @@ class AnthropicHandlerMixin:
                 "yes",
             ):
                 _cold_recompact_active = _cc_ttl is None or is_cold_prefix(
-                    prefix_tracker, ttl_seconds=_cc_ttl
+                    prefix_tracker, ttl_seconds=_prev_cc_ttl
                 )
                 if _cold_recompact_active:
                     logger.info(
@@ -2856,6 +2903,7 @@ class AnthropicHandlerMixin:
                                     request_id=request_id,
                                     compression_policy=compression_policy,
                                     cache_ttl_seconds=_cc_ttl,
+                                    previous_cache_ttl_seconds=_prev_cc_ttl,
                                     **proxy_pipeline_kwargs(self.config),
                                 ),
                                 lambda bg_result: comp_cache.update_from_result(
@@ -2907,6 +2955,7 @@ class AnthropicHandlerMixin:
                                             request_id=request_id,
                                             compression_policy=compression_policy,
                                             cache_ttl_seconds=_cc_ttl,
+                                            previous_cache_ttl_seconds=_prev_cc_ttl,
                                             skip_kompress=True,
                                             **proxy_pipeline_kwargs(self.config),
                                         ),
@@ -2964,6 +3013,7 @@ class AnthropicHandlerMixin:
                                         request_id=request_id,
                                         compression_policy=compression_policy,
                                         cache_ttl_seconds=_cc_ttl,
+                                        previous_cache_ttl_seconds=_prev_cc_ttl,
                                         **proxy_pipeline_kwargs(self.config),
                                     ),
                                     timeout=COMPRESSION_TIMEOUT_SECONDS,
@@ -3151,6 +3201,7 @@ class AnthropicHandlerMixin:
                                         request_id=request_id,
                                         compression_policy=compression_policy,
                                         cache_ttl_seconds=_cc_ttl,
+                                        previous_cache_ttl_seconds=_prev_cc_ttl,
                                         **proxy_pipeline_kwargs(self.config),
                                     ),
                                     timeout=COMPRESSION_TIMEOUT_SECONDS,
@@ -3657,9 +3708,11 @@ class AnthropicHandlerMixin:
                         )
 
             # CCR Proactive Expansion: Check if current query needs expanded context.
-            # Same workspace gate as track_compression above.
+            # Same workspace gate as track_compression above. Not in cache mode:
+            # an appended block would change the next turn's cached prefix.
             if (
                 self.ccr_context_tracker
+                and not is_cache_mode(self.config.mode)
                 and self.config.ccr_proactive_expansion
                 and ccr_workspace_key
             ):
@@ -3693,23 +3746,17 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] CCR: Proactively expanded {len(expansions)} context(s) "
                                 f"based on query relevance"
                             )
-                            if is_cache_mode(self.config.mode):
-                                logger.info(
-                                    f"[{request_id}] CCR: skipping proactive expansion append "
-                                    "in cache mode to preserve next-turn prefix stability"
+                            # After the last cache breakpoint, not into the
+                            # latest user turn: that turn is inside the
+                            # cached prefix (Claude Code's trailing system
+                            # marker sits after it). Mutating it makes the
+                            # next overlay/restart rewrite the conversation.
+                            optimized_messages = (
+                                self._append_proactive_expansion_after_cached_prefix(
+                                    optimized_messages,
+                                    expansion_text,
                                 )
-                            else:
-                                # After the last cache breakpoint, not into the
-                                # latest user turn: that turn is inside the
-                                # cached prefix (Claude Code's trailing system
-                                # marker sits after it). Mutating it makes the
-                                # next overlay/restart rewrite the conversation.
-                                optimized_messages = (
-                                    self._append_proactive_expansion_after_cached_prefix(
-                                        optimized_messages,
-                                        expansion_text,
-                                    )
-                                )
+                            )
 
             # Traffic Learner: Extract patterns from inbound tool results
             if self.traffic_learner and not (
@@ -4928,11 +4975,21 @@ class AnthropicHandlerMixin:
                                 (assistant_message,) if assistant_message is not None else ()
                             ),
                         )
+                        key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
+                            from headroom.cache.miss_forensics import fingerprint_or_none
+
+                            # A translating backend sends deferred tools eagerly.
+                            key_fingerprint = fingerprint_or_none(body, deferred_tools_keyed=True)
                             miss = note_cache_attribution(
                                 prefix_tracker.classify_cache_miss(
                                     cache_read_tokens=cr_tokens,
                                     current_forwarded_messages=tracker_forwarded,
+                                    key_fingerprint=key_fingerprint,
+                                    cache_write_tokens=cw_tokens,
+                                    model=model,
+                                    cache_write_5m_tokens=cw_5m_tokens,
+                                    cache_write_1h_tokens=cw_1h_tokens,
                                 )
                             )
                             from headroom.cache.ttl_observations import (
@@ -4944,15 +5001,13 @@ class AnthropicHandlerMixin:
                             )
                             if miss.is_miss:
                                 logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
                                 )
                                 await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                    provider_name, miss.reason, miss, model=model
                                 )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
                         if not snapshot_ambiguous:
                             prefix_tracker.update_from_response(
                                 cache_read_tokens=cr_tokens,
@@ -4960,10 +5015,11 @@ class AnthropicHandlerMixin:
                                 messages=next_forwarded_messages,
                                 message_token_counts=message_token_counts,
                                 original_messages=next_original_messages,
-                                cache_usage_reported=_cache_usage_reported(usage),
+                                key_fingerprint=key_fingerprint,
                                 max_frozen_messages=max_frozen_messages_for_injected_memory(
                                     memory_injected_text
                                 ),
+                                cache_usage_reported=_cache_usage_reported(usage),
                             )
                         elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
                             prefix_tracker.note_unrecorded_cache_use(
@@ -5356,6 +5412,7 @@ class AnthropicHandlerMixin:
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
                         hold_client_calls=bool(owned_marker),
                         declared_context_limit=declared_context_limit,
+                        deferred_tools_keyed=_deferred_tools_keyed,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5424,10 +5481,16 @@ class AnthropicHandlerMixin:
                             # own stream:false request keeps its bytes.
                             if buffered_stream_ccr:
                                 response = await self._send_buffered_as_stream(
-                                    send_upstream, headers, body, url=url, request_id=request_id
+                                    send_upstream,
+                                    headers,
+                                    body,
+                                    url=url,
+                                    request_id=request_id,
+                                    prefix_tracker=prefix_tracker,
                                 )
                             else:
                                 response = await send_upstream(headers, body)
+                                self._note_reply_cache_use(prefix_tracker, response)
                         self.pipeline_extensions.emit(
                             PipelineStage.POST_SEND,
                             operation="proxy.request",
@@ -5778,6 +5841,7 @@ class AnthropicHandlerMixin:
                                         continuation_body,
                                         url=url,
                                         request_id=request_id,
+                                        prefix_tracker=prefix_tracker,
                                     )
                                     nonlocal continuation_rounds
                                     continuation_rounds += 1
@@ -6019,6 +6083,7 @@ class AnthropicHandlerMixin:
                                         continuation_body,
                                         url=url,
                                         request_id=request_id,
+                                        prefix_tracker=prefix_tracker,
                                     )
                                     continuation_rounds += 1
 
@@ -6112,6 +6177,7 @@ class AnthropicHandlerMixin:
                                     continuation_body,
                                     url=url,
                                     request_id=request_id,
+                                    prefix_tracker=prefix_tracker,
                                 )
                                 nonlocal continuation_rounds
                                 continuation_rounds += 1
@@ -6269,31 +6335,42 @@ class AnthropicHandlerMixin:
                         # `hasattr` guard: some tests inject a SimpleNamespace stub
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
-                        if succeeded and hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = note_cache_attribution(
-                                prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cr_tokens,
-                                    current_forwarded_messages=tracker_forwarded,
-                                )
-                            )
-                            from headroom.cache.ttl_observations import (
-                                record_cache_observation,
-                            )
+                        key_fingerprint = None
+                        if cache_rounds and hasattr(prefix_tracker, "classify_cache_miss"):
+                            from headroom.cache.miss_forensics import fingerprint_or_none
 
-                            record_cache_observation(
-                                provider="anthropic", model=model, attribution=miss
+                            key_fingerprint = fingerprint_or_none(
+                                body, deferred_tools_keyed=_deferred_tools_keyed
                             )
-                            if miss.is_miss:
-                                logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                            # The counters are the last reply's: an error there has none to classify.
+                            if succeeded:
+                                miss = note_cache_attribution(
+                                    prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cr_tokens,
+                                        current_forwarded_messages=tracker_forwarded,
+                                        key_fingerprint=key_fingerprint,
+                                        cache_write_tokens=cw_tokens,
+                                        model=model,
+                                        cache_write_5m_tokens=cw_5m_tokens,
+                                        cache_write_1h_tokens=cw_1h_tokens,
+                                    )
                                 )
-                                await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                from headroom.cache.ttl_observations import (
+                                    record_cache_observation,
                                 )
+
+                                record_cache_observation(
+                                    provider="anthropic", model=model, attribution=miss
+                                )
+                                if miss.is_miss:
+                                    logger.info(
+                                        f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
+                                    )
+                                    await self.metrics.record_cache_miss_attribution(
+                                        provider_name, miss.reason, miss, model=model
+                                    )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
 
                         # No round got a 2xx: a rejected request says nothing
                         # about the cache, so the turn is not recorded.
@@ -6304,10 +6381,11 @@ class AnthropicHandlerMixin:
                                 messages=next_forwarded_messages,
                                 message_token_counts=message_token_counts,
                                 original_messages=next_original_messages,
-                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
+                                key_fingerprint=key_fingerprint,
                                 max_frozen_messages=max_frozen_messages_for_injected_memory(
                                     memory_injected_text
                                 ),
+                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
                             )
                         elif cache_rounds and hasattr(prefix_tracker, "note_unrecorded_cache_use"):
                             prefix_tracker.note_unrecorded_cache_use(
@@ -7112,7 +7190,7 @@ class AnthropicHandlerMixin:
             )
             model = params.get("model", "unknown")
             cache_ttl_seconds = anthropic_cache_ttl_seconds(
-                model, original_messages, params.get("system")
+                model, original_messages, params.get("system"), params.get("cache_control")
             )
 
             if _bypass or not license_ok:

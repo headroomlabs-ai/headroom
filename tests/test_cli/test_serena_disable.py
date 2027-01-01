@@ -113,6 +113,8 @@ def test_unwrap_codex_removes_headroom_installed_serena(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / ".headroom"))
+    # unwrap also cleans hooks.json, so never point it at the developer's own.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     spec = build_serena_spec("codex")
     record_install("codex", spec)
     registrar = _FakeRegistrar("codex", server=spec)

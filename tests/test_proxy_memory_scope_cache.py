@@ -1113,6 +1113,34 @@ async def test_a_continuation_that_fails_after_it_may_have_run_is_not_cold(
     assert seen[1:] == [False, False]
 
 
+@pytest.mark.asyncio
+@_SECOND_PROMPTS
+async def test_a_rejected_continuation_keeps_the_cache_key_of_its_turn(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, second_prompt: str
+) -> None:
+    """Round 1 ran, so turn 3's miss is compared with turn 2's request, not with nothing."""
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    compared: list[Any] = []
+    real = PrefixCacheTracker.classify_cache_miss
+
+    def classify(self: Any, **kwargs: Any) -> Any:
+        compared.append(self._request_key_fingerprint())
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(PrefixCacheTracker, "classify_cache_miss", classify)
+    replies = [
+        _json_reply(_CACHE_WRITE),
+        _json_reply(_CACHE_WRITE, "memory_save"),
+        httpx.Response(400, json=_error("invalid_request_error")),
+        _json_reply(_CACHE_WRITE),
+    ]
+    await _json_turns_cold(tmp_path, second_prompt, replies, continue_by="memory")
+    # Turn 1 and turn 3: turn 2 ended in an error, which has no counters to classify.
+    assert len(compared) == 2
+    assert compared[1] is not None
+
+
 class _ShortenFirstMessageOnPreSend:
     def on_pipeline_event(self, event: Any) -> Any:
         from headroom.pipeline import PipelineStage
@@ -1135,7 +1163,7 @@ async def test_rejected_json_turns_record_no_cache_miss_or_bust(
         async def bust(*args: Any) -> None:
             recorded.append("bust")
 
-        async def miss(*args: Any) -> None:
+        async def miss(*args: Any, **kwargs: Any) -> None:
             recorded.append("miss")
 
         proxy.metrics.record_cache_bust = bust

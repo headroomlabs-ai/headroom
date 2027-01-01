@@ -131,6 +131,43 @@ def test_a_turn_with_no_snapshot_leaves_the_turn_it_resumed_alone(before, report
     assert _known_cold(store, side) is (before == "cold")
 
 
+@pytest.mark.parametrize(("reported", "idle"), [(False, 0), (True, 600)])
+def test_a_skipped_snapshot_without_cache_counters_counts_as_use(reported, idle):
+    """As on a recorded turn: missing counters restart the idle gap, explicit zeros do not."""
+    store = SessionTrackerStore()
+    tracker = _turn(store, HISTORY, write=3200, reported=True)
+    ctx = contextvars.Context()
+    ctx.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
+    tracker._last_cache_activity -= 600
+    ctx.run(tracker.note_unrecorded_cache_use, 0, cache_usage_reported=reported)
+    _known_cold(store, GROWN + _AFTER)
+    assert tracker._idle_seconds_at_fetch == pytest.approx(idle, abs=60)
+
+
+def test_a_skipped_snapshot_keeps_its_cache_key_after_a_sibling_answers():
+    """The follow-up resumes the skipped turn, so its miss is compared with that turn's key."""
+    from headroom.cache.miss_forensics import RequestKeyFingerprint
+
+    def key(speed: str):
+        return RequestKeyFingerprint.from_request({"model": "m", "messages": [], "speed": speed})
+
+    store = SessionTrackerStore()
+    tracker = _turn(store, HISTORY, write=3200, reported=True)
+    skipped = contextvars.Context()
+    skipped.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN)
+    skipped.run(tracker.note_unrecorded_key, key("fast"))
+    skipped.run(tracker.note_unrecorded_cache_use, 3200, cache_usage_reported=True)
+
+    side = GROWN[:-1] + [{"role": "user", "content": "side question"}]
+    sibling = contextvars.Context()
+    sibling.run(store.resolve_tracker, "sid", "anthropic", messages=side)
+    sibling.run(tracker.update_from_response, 3200, 0, side, key_fingerprint=key("standard"))
+
+    after = contextvars.Context()
+    after.run(store.resolve_tracker, "sid", "anthropic", messages=GROWN + _AFTER)
+    assert after.run(tracker._request_key_fingerprint) == key("fast")
+
+
 def test_a_warm_side_query_off_an_earlier_turn_keeps_the_cold_mark():
     """A side query resumes turn 1 and so shares the main turn's number; its warm
     response must not clear the cold mark the main turn's 0/0 response left."""
@@ -374,7 +411,11 @@ def _history(turns: int, *, blocks: bool = True) -> list[dict[str, Any]]:
 
 
 def _pipeline_kwargs_seen(
-    requests: list[dict[str, Any]], usages: list[dict[str, int]], *, mode: str = "token"
+    requests: list[dict[str, Any]],
+    usages: list[dict[str, int]],
+    *,
+    mode: str = "token",
+    **overrides: Any,
 ) -> list[dict[str, Any]]:
     """POST each request to one new proxy; the kwargs its pipeline saw."""
     config = ProxyConfig(
@@ -388,6 +429,7 @@ def _pipeline_kwargs_seen(
         ccr_handle_responses=False,
         ccr_context_tracking=False,
         image_optimize=False,
+        **overrides,
     )
     seen: list[dict[str, Any]] = []
     responses = iter([_response(f"msg_{i}", usage) for i, usage in enumerate(usages)])
@@ -473,8 +515,18 @@ def test_a_zero_cache_side_query_after_a_turn_with_no_snapshot_is_not_resumed(mo
     assert len(calls) == 4
 
 
-@pytest.mark.parametrize(("usage", "cold"), [(WRITE, False), (COLD, True)])
-def test_bedrock_streamed_cache_use_with_no_snapshot_clears_the_cold_mark(monkeypatch, usage, cold):
+@pytest.mark.parametrize(
+    ("usage", "last_usage", "cold"),
+    [
+        (WRITE, {}, False),
+        (COLD, {}, True),
+        # Zeros in the closing event do not undo the write message_start reported.
+        (WRITE, COLD, False),
+    ],
+)
+def test_bedrock_streamed_cache_use_with_no_snapshot_clears_the_cold_mark(
+    monkeypatch, usage, last_usage, cold
+):
     """The same through a streaming backend (``_stream_response_bedrock``)."""
     from unittest.mock import MagicMock
 
@@ -488,12 +540,13 @@ def test_bedrock_streamed_cache_use_with_no_snapshot_clears_the_cold_mark(monkey
         return None if len(calls) == 2 else real(messages, injected)
 
     monkeypatch.setattr(handler, "strip_injected_memory_for_snapshot", second_is_ambiguous)
-    usages = iter([COLD, usage, READ])
+    usages = iter([(COLD, {}), (usage, last_usage), (READ, {})])
 
     async def stream_message(body, headers):  # noqa: ANN001
         message = {"id": "m", "type": "message", "role": "assistant", "content": []}
-        message["usage"] = {"input_tokens": 10, **next(usages)}
-        delta = {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}
+        first, last = next(usages)
+        message["usage"] = {"input_tokens": 10, **first}
+        delta = {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3, **last}}
         for event in (
             {"type": "message_start", "message": message},
             {"type": "message_delta", **delta},
@@ -622,6 +675,26 @@ def test_cache_mode_prices_a_fresh_unmarked_request_cold():
     seen = _pipeline_kwargs_seen([{"messages": _history(0)}], [WRITE], mode="cache")
     assert [kw.get("cache_cold") for kw in seen] == [True]
     assert "idle_seconds" not in seen[0]
+
+
+@pytest.mark.parametrize(("backend", "cold"), [(False, False), (True, True)])
+def test_a_top_level_marker_is_a_breakpoint_only_where_it_is_forwarded(monkeypatch, backend, cold):
+    """A translating backend drops a top-level ``cache_control``, so it caches nothing there."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from headroom.backends.base import BackendResponse
+
+    overrides = {}
+    if backend:
+        reply = BackendResponse(body=_response("m", COLD).json())
+        translating = MagicMock(send_message=AsyncMock(return_value=reply))
+        translating.name = "bedrock"
+        translating.map_model_id.side_effect = lambda model: model
+        monkeypatch.setattr("headroom.proxy.server.AnyLLMBackend", lambda *a, **k: translating)
+        overrides = {"backend": "anyllm", "anyllm_provider": "anthropic"}
+    request = {"messages": _history(0), "cache_control": MARKER}
+    (seen,) = _pipeline_kwargs_seen([request], [WRITE], **overrides)
+    assert seen["cache_cold"] is cold
 
 
 def _marked_last(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1265,14 +1338,16 @@ def test_a_second_worker_forwards_the_same_bytes(monkeypatch, tmp_path, mode):
     assert worker["messages"] == resumed["messages"]
 
 
-# The tracker fields 40b90ec3's reader takes from a saved state file. It reads
-# them by name and ignores any other.
+# The tracker fields c47e3d7e saves in a state file. Its reader takes them by name
+# and ignores any other.
 BASE_META_KEYS = {
     "key",
     "session",
     "affinity",
     "provider",
     "last_activity",
+    "last_cache_activity",
+    "last_turn_ttl",
     "cache_ttl",
     "state",
     "turns",
