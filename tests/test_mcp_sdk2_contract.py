@@ -13,6 +13,7 @@ These tests import the SDK for real so that class of breakage fails here first.
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ mcp_server = pytest.importorskip("mcp.server", reason="mcp SDK not installed")
 from headroom.ccr.mcp_server import (  # noqa: E402 - must follow importorskip
     CCR_TOOL_NAME,
     COMPRESS_TOOL_NAME,
+    READ_TOOL_NAME,
     STATS_TOOL_NAME,
     HeadroomMCPServer,
     _request_ctx,
@@ -97,6 +99,51 @@ def test_call_tool_tolerates_omitted_arguments() -> None:
     params = mcp_types.CallToolRequestParams(name="nope")
     result = asyncio.run(_server()._on_call_tool(None, params))
     assert isinstance(result, mcp_types.CallToolResult)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        pytest.param("nope", {}, id="unknown tool"),
+        pytest.param(COMPRESS_TOOL_NAME, {}, id="compress without content"),
+        pytest.param(COMPRESS_TOOL_NAME, {"content": 5}, id="exception in the handler"),
+        pytest.param(CCR_TOOL_NAME, {}, id="retrieve without hash"),
+        pytest.param(CCR_TOOL_NAME, {"hash": "0" * 24}, id="retrieve an unknown hash"),
+        pytest.param(READ_TOOL_NAME, {}, id="read without file_path"),
+        pytest.param(READ_TOOL_NAME, {"file_path": "none.txt"}, id="read a missing file"),
+        pytest.param(READ_TOOL_NAME, {"file_path": "."}, id="read a directory"),
+        pytest.param(READ_TOOL_NAME, {"file_path": "../x"}, id="read outside the workspace"),
+    ],
+)
+def test_failed_call_is_marked_is_error(name, arguments, monkeypatch, tmp_path) -> None:
+    """Without the flag a client shows a failed call as a successful one."""
+    monkeypatch.setattr("headroom.ccr.mcp_server._READ_ENABLED", True)
+    monkeypatch.setenv("HEADROOM_MCP_READ_ROOTS", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    params = mcp_types.CallToolRequestParams(name=name, arguments=arguments)
+    result = asyncio.run(_server()._on_call_tool(None, params))
+    assert json.loads(result.content[0].text)["error"]
+    assert result.is_error is True
+
+
+def test_successful_call_is_not_marked_is_error(monkeypatch, tmp_path) -> None:
+    """A file or an original that talks about errors is still a good answer."""
+    monkeypatch.setattr("headroom.ccr.mcp_server._READ_ENABLED", True)
+    monkeypatch.setenv("HEADROOM_MCP_READ_ROOTS", str(tmp_path))
+    text = '{"error": "card declined"}'
+    (tmp_path / "answer.json").write_text(text)
+    srv = _server()
+
+    def call(name, **arguments):
+        params = mcp_types.CallToolRequestParams(name=name, arguments=arguments)
+        return asyncio.run(srv._on_call_tool(None, params))
+
+    compressed = call(COMPRESS_TOOL_NAME, content=text)
+    retrieved = call(CCR_TOOL_NAME, hash=json.loads(compressed.content[0].text)["hash"])
+    read = call(READ_TOOL_NAME, file_path=str(tmp_path / "answer.json"))
+    assert json.loads(retrieved.content[0].text)["original_content"] == text
+    for result in (compressed, retrieved, read, call(STATS_TOOL_NAME)):
+        assert not result.is_error, result.content[0].text
 
 
 def test_current_client_resolves_from_request_context() -> None:
