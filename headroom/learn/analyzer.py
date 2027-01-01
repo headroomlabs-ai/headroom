@@ -656,8 +656,8 @@ Your job is to identify patterns that, if documented, would PREVENT TOKEN WASTE 
 
 Focus on (in priority order):
 1. **Loops (HIGHEST PRIORITY)** — patterns that REPEATED within a session. If the
-   digest has a "Detected Loops" section, every loop there MUST get a guardrail
-   rule, because loop waste scales with repetition. This includes re-fetch
+   digest has a "Detected Loops" section, every loop there MUST be covered by a
+   guardrail rule, because loop waste scales with repetition. This includes re-fetch
    loops: a command whose output was truncated, so the agent re-ran variants of
    it to fetch more. The fix names the command and prescribes getting the full
    output up front (e.g., "read the whole file" / "raise the output limit for X").
@@ -679,14 +679,18 @@ Focus on (in priority order):
 Rules:
 - A loop in the "Detected Loops" section is sufficient evidence on its own — emit
   its guardrail even if it appears only once as a loop, and set its
-  estimated_tokens_saved to at least the measured wasted tokens reported there.
-- Some loops carry a loop_ref (e.g. "L2") because a loop of the other kind has the
-  same tool and input. Copy the loop_ref of every loop a rule prevents into its
+  estimated_tokens_saved to at least the measured wasted tokens reported there
+  (for loops that show the same kind, tool and input, see below).
+- Some loops carry a loop_ref (e.g. "L2") because another loop has the same tool
+  and a very similar input. Copy the loop_ref of every loop a rule prevents into its
   loop_refs field. Never write a loop_ref in section or content: it means nothing
   outside this digest.
-- Loops with the same kind, tool and input are different calls on one file or
-  command. Instead of one guardrail each, emit a single rule about that file or
-  command, with the sum of their wasted tokens as its estimated_tokens_saved.
+- Loops that show the same kind, tool and input are different calls the digest
+  cannot tell apart: other contents for one file, or commands that differ after
+  the part shown. Emit one rule about that file or command instead of one each.
+  Set its estimated_tokens_saved to the sum of their wasted tokens only if the
+  sessions show that this one rule prevents all of them, otherwise to the lowest
+  of them.
 - Only include patterns with CLEAR evidence from the data (2+ occurrences or explicit user direction)
 - Every recommendation must be specific and actionable (not "be careful" but "use X instead of Y")
 - Estimate tokens saved per recommendation (how many tokens would be saved per session if this rule existed)

@@ -93,10 +93,12 @@ class LoopPattern:
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
     # Names this loop in the digest ("L2"). Set when another loop has the same
-    # signature but the other kind, so a rule has to say which one it is about.
+    # signature but reads differently there, so a rule has to say which one it
+    # is about.
     ref: str = ""
-    # Another loop has the same signature and kind. The digest shows nothing
-    # that tells them apart, so no rule can be credited with one of them.
+    # Another loop with the same signature also shows the same kind and input.
+    # The digest has nothing that tells them apart, so no rule can be credited
+    # with one of them.
     ambiguous: bool = False
 
     @property
@@ -334,10 +336,13 @@ def detect_loops(
         )
 
     loops.sort(key=lambda lp: lp.wasted_tokens, reverse=True)
+    # The signature is lowercased and cut, so targets the digest shows in full
+    # can share one. What it shows decides whether they can be told apart.
     by_signature = Counter(lp.signature for lp in loops)
-    by_kind = Counter((lp.signature, lp.kind) for lp in loops)
-    for number, lp in enumerate(loops, start=1):
-        if by_kind[lp.signature, lp.kind] > 1:
+    shown = [(lp.signature, lp.kind, lp.sample_input) for lp in loops]
+    by_display = Counter(shown)
+    for number, (lp, display) in enumerate(zip(loops, shown, strict=True), start=1):
+        if by_display[display] > 1:
             lp.ambiguous = True
         elif by_signature[lp.signature] > 1:
             lp.ref = f"L{number}"
@@ -380,7 +385,9 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
             "expensive kind of waste, since cost scales with repetition. A rule "
             "that prevents a loop is worth far more than one that prevents a "
             "one-off error. Emit a guardrail for EACH loop below and set its "
-            "estimated_tokens_saved to at least the measured wasted tokens shown."
+            "estimated_tokens_saved to at least the measured wasted tokens shown. "
+            "Exception: loops that show the same kind, tool and input share one "
+            "guardrail, and the rules say which of their figures it may claim."
         ),
         "",
     ]
@@ -403,6 +410,27 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+def _names_target(text: str, lp: LoopPattern, loops: list[LoopPattern]) -> bool:
+    """Whether *text* tells *lp*'s target from that of a loop sharing its signature.
+
+    Compares the words that differ between what the digest shows of the two,
+    with their case, so ``config.py`` does not name ``Config.py``.
+    """
+
+    def words(value: str) -> set[str]:
+        return {w.strip(".,;!?()[]*") for w in re.split(r"[\s/\\\"'`:#]+", value)} - {""}
+
+    named, own = words(text), words(lp.sample_input)
+    for other in loops:
+        if other.signature == lp.signature and other.sample_input != lp.sample_input:
+            theirs = words(other.sample_input)
+            only_own, only_theirs = own - theirs, theirs - own
+            told_apart = named & only_own if only_own else not named & only_theirs
+            if not told_apart:
+                return False
+    return True
+
+
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
     """Boost recommendations that address a detected loop, in place.
 
@@ -413,15 +441,16 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
 
-    Loops that share a signature need more than wording. One of another kind
-    carries a ``ref`` and counts only for a recommendation that gave it back and
-    also names the signature. Those of the same kind look alike in the digest,
-    so a rule about them keeps the model's own estimate.
+    Loops that share a signature need more than wording. One the digest shows
+    differently carries a ``ref`` and counts only for a recommendation that gave
+    it back and names its target, with the same case. Those that look alike
+    there are ``ambiguous``, so a rule about them keeps the model's own estimate.
     """
     if not loops:
         return
     for rec in recommendations:
-        haystack = f"{rec.section} {rec.content}".lower()
+        text = f"{rec.section} {rec.content}"
+        haystack = text.lower()
         best: LoopPattern | None = None
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
@@ -431,7 +460,9 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # Require a majority of the signature's salient tokens to appear so
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if lp.ambiguous or (lp.ref and lp.ref not in rec.loop_refs):
+                if lp.ambiguous:
+                    continue
+                if lp.ref and (lp.ref not in rec.loop_refs or not _names_target(text, lp, loops)):
                     continue
                 if best is None or lp.wasted_tokens > best.wasted_tokens:
                     best = lp

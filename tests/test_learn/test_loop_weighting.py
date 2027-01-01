@@ -886,6 +886,71 @@ class TestEditsOfOneFile:
         assert self._credit(loops, rule, "L1", "L2") == (True, 5, 400)
         assert self._credit(loops, rule) == (False, 0, 0)
 
+    def _repeat(self, tool: str, field: str, *values: str, **extra: str) -> list[ToolCall]:
+        """Each value used in three calls of 400, 800, ... bytes."""
+        calls = []
+        for number, value in enumerate(values):
+            for index in range(3 * number, 3 * number + 3):
+                call = _call(tool, f"c-{index}", {field: value, **extra}, msg_index=index)
+                call.output_bytes = 400 * (number + 1)
+                calls.append(call)
+        return calls
+
+    _LONG = "/repo/" + "deep/" * 19
+
+    @pytest.mark.parametrize(
+        ("tool", "extra", "first", "second"),
+        [
+            ("Write", {"content": "{}"}, "/repo/Config.py", "/repo/config.py"),
+            ("Read", {}, f"{_LONG}data-a.json", f"{_LONG}data-b.json"),
+        ],
+    )
+    def test_targets_the_digest_shows_apart_are_credited_by_reference(
+        self, tool: str, extra: dict, first: str, second: str
+    ):
+        session = SessionData("s", self._repeat(tool, "file_path", first, second, **extra))
+        loops = detect_loops([session])
+        assert loops[0].signature == loops[1].signature
+        assert [(lp.sample_input, lp.ref, lp.wasted_tokens) for lp in loops] == [
+            (second, "L1", 400),
+            (first, "L2", 200),
+        ]
+        digest = _build_digest(_project(), [session])
+        assert f'[loop_ref L1, refetch-loop] {tool}: "{second}"' in digest
+        assert f'[loop_ref L2, refetch-loop] {tool}: "{first}"' in digest
+        loops = creditable_loops(loops, digest)
+        for target, right, wrong, saved in ((first, "L2", "L1", 200), (second, "L1", "L2", 400)):
+            name = target.rsplit("/", 1)[-1]
+            for rule in (f"Use `{target}` once.", f"Use {target}.", f"In /repo/deep, use {name}."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, right, wrong) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+                assert self._credit(loops, rule) == (False, 0, 0)
+        both = f"Use {first} and {second} once."
+        assert self._credit(loops, both, "L1", "L2") == (True, 3, 400)
+        lines = f"Use {first}:42 once, not {second}."
+        assert self._credit(loops, lines, "L2") == (True, 3, 200)
+        assert self._credit(loops, f"Use {second}.bak once.", "L1", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        ("tool", "field", "first", "second"),
+        [
+            ("Read", "file_path", f"{_LONG * 2}data-a.json", f"{_LONG * 2}data-b.json"),
+            (
+                "Bash",
+                "command",
+                f"pytest --rootdir {_LONG} -k invoices",
+                f"pytest --rootdir {_LONG} -k shipments",
+            ),
+        ],
+    )
+    def test_inputs_that_differ_after_the_part_shown_are_not_credited(
+        self, tool: str, field: str, first: str, second: str
+    ):
+        loops = self._loops(self._repeat(tool, field, first, second))
+        assert [(lp.ambiguous, lp.ref) for lp in loops] == [(True, ""), (True, "")]
+        assert self._credit(loops, f"Run {first} once.", "L1", "L2") == (False, 0, 0)
+
     def test_only_the_loop_of_its_own_kind_keeps_a_reference(self):
         calls = self._failed_and_repeated()
         calls += [self._edit(i, "another edit") for i in range(8, 11)]
