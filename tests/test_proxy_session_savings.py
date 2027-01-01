@@ -4198,3 +4198,46 @@ def test_anthropic_and_gemini_output_schemas_use_estimated_basis():
     for key in ("responseSchema", "responseJsonSchema", "response_schema"):
         gemini = {"contents": [], "generationConfig": {key: {"type": "object"}}}
         assert _complete_gemini_local_input_tokens(_SchemaTokenizer(), gemini) is None
+
+
+def test_streaming_continuation_usage_drops_the_local_session_basis(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.streaming import _add_round_usage
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "savings.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        stream_state = {
+            "input_tokens": 600,
+            "output_tokens": 25,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "ttfb_ms": 10.0,
+            "total_bytes": 120,
+        }
+        _add_round_usage(stream_state, {"input_tokens": 1000})
+        asyncio.run(
+            proxy._finalize_stream_response(
+                body={"messages": [{"role": "user", "content": "hi"}]},
+                provider="openai",
+                model="gpt-4o",
+                request_id="req-stream-continued",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                session_local_input_tokens=600,
+                transforms_applied=[],
+                optimization_latency=1.0,
+                stream_state=stream_state,
+                start_time=0.0,
+                tags={SESSION_TAG: "stream-continued"},
+            )
+        )
+        row = proxy.metrics.savings_tracker.session_response("stream-continued")
+        assert row is not None
+        assert row["total_input_tokens"] == 1600
+        assert row["savings_percent"] == pytest.approx(20.0)
+        assert row["savings_percent_basis"] == "estimated"

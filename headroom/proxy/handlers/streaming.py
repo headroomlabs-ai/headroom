@@ -174,7 +174,12 @@ def _new_round_state(sse_dialect: str) -> dict[str, Any]:
 
 
 def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
-    """Add a server-side continuation round's usage to the turn's totals."""
+    """Add a server-side continuation round's usage to the turn's totals.
+
+    Also marks the turn as having extra upstream calls, which the local input
+    count taken before the first call does not cover.
+    """
+    stream_state["extra_upstream_calls"] = True
     for key, value in round_usage.items():
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # Gemini may report a counter as null; it adds nothing.
@@ -783,6 +788,7 @@ class StreamingMixin:
             continuation_request = continuation_client.build_request(
                 "POST", url, content=continuation_bytes, headers=headers
             )
+            stream_state["extra_upstream_calls"] = True
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
             stream_state["continuation_rounds"] = rounds
@@ -921,6 +927,7 @@ class StreamingMixin:
             body = next_body
             assert self.http_client is not None
             client = self._select_streaming_client(url)
+            stream_state["extra_upstream_calls"] = True
             continuation = await client.send(
                 client.build_request("POST", url, content=json.dumps(body), headers=headers),
                 stream=True,
@@ -1174,6 +1181,9 @@ class StreamingMixin:
         # that wants one request's size or a call count needs to know.
         if stream_state.get("continuation_rounds"):
             outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
+
+        if stream_state.get("extra_upstream_calls"):
+            session_local_input_tokens = None
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
