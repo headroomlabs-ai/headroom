@@ -174,7 +174,12 @@ def _new_round_state(sse_dialect: str) -> dict[str, Any]:
 
 
 def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
-    """Add a server-side continuation round's usage to the turn's totals."""
+    """Add a server-side continuation round's usage to the turn's totals.
+
+    Also marks the turn as having extra upstream calls, which the local input
+    count taken before the first call does not cover.
+    """
+    stream_state["extra_upstream_calls"] = True
     for key, value in round_usage.items():
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # Gemini may report a counter as null; it adds nothing.
@@ -783,6 +788,7 @@ class StreamingMixin:
             continuation_request = continuation_client.build_request(
                 "POST", url, content=continuation_bytes, headers=headers
             )
+            stream_state["extra_upstream_calls"] = True
             continuation = await continuation_client.send(continuation_request, stream=True)
             rounds += 1
             stream_state["continuation_rounds"] = rounds
@@ -921,6 +927,7 @@ class StreamingMixin:
             body = next_body
             assert self.http_client is not None
             client = self._select_streaming_client(url)
+            stream_state["extra_upstream_calls"] = True
             continuation = await client.send(
                 client.build_request("POST", url, content=json.dumps(body), headers=headers),
                 stream=True,
@@ -1109,6 +1116,7 @@ class StreamingMixin:
         # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
@@ -1173,6 +1181,9 @@ class StreamingMixin:
         # that wants one request's size or a call count needs to know.
         if stream_state.get("continuation_rounds"):
             outcome_tags["continuation_rounds"] = stream_state["continuation_rounds"]
+
+        if stream_state.get("extra_upstream_calls"):
+            session_local_input_tokens = None
 
         provider_input_tokens = stream_state.get("input_tokens")
         effective_optimized_tokens = optimized_tokens
@@ -1358,6 +1369,7 @@ class StreamingMixin:
             original_tokens=effective_original_tokens,
             optimized_tokens=effective_optimized_tokens,
             provider_input_tokens=billed_provider_input,
+            session_local_input_tokens=session_local_input_tokens,
             output_tokens=output_tokens,
             tokens_saved=tokens_saved,
             transforms_applied=transforms_applied,
@@ -1411,6 +1423,7 @@ class StreamingMixin:
         session_key: str | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1463,6 +1476,7 @@ class StreamingMixin:
                 session_key=session_key,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
+                session_local_input_tokens=session_local_input_tokens,
                 savings_measure=savings_measure,
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
@@ -1502,6 +1516,7 @@ class StreamingMixin:
         session_key: str,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
@@ -1970,6 +1985,7 @@ class StreamingMixin:
                 status_code=upstream_response.status_code,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
+                session_local_input_tokens=session_local_input_tokens,
                 savings_measure=savings_measure,
             )
             self._cleanup_mid_turn_stream(session_key)
@@ -2452,6 +2468,7 @@ class StreamingMixin:
                     ),
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    session_local_input_tokens=session_local_input_tokens,
                     savings_measure=savings_measure,
                 )
                 # A next turn naming this response keeps this request's arm.
@@ -2508,6 +2525,7 @@ class StreamingMixin:
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2785,6 +2803,7 @@ class StreamingMixin:
                     request_id=request_id,
                     original_tokens=original_tokens,
                     optimized_tokens=optimized_tokens,
+                    session_local_input_tokens=session_local_input_tokens,
                     provider_input_tokens=(
                         billed_input_for_provider(
                             "anthropic",
@@ -2848,6 +2867,7 @@ class StreamingMixin:
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        session_local_input_tokens: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -3065,6 +3085,7 @@ class StreamingMixin:
                     request_id=request_id,
                     original_tokens=original_tokens,
                     optimized_tokens=optimized_tokens,
+                    session_local_input_tokens=session_local_input_tokens,
                     # OpenAI-shape usage from the backend: the headline figure
                     # already includes cached tokens (cache_write above is
                     # subtracted from it, not added).

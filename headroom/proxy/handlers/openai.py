@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -85,6 +85,7 @@ from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, drain_sc
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
+from headroom.proxy.session_policy import get_current_session, session_from_tags
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
 from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.proxy.tool_schema_savings_policy import (
@@ -1750,6 +1751,158 @@ def _responses_input_to_waste_messages(instructions: Any, input_data: Any) -> li
                 {"role": role if isinstance(role, str) and role else "user", "content": text}
             )
     return messages
+
+
+_OPENAI_CHAT_NON_TEXT_BLOCK_TYPES = frozenset({"image_url", "input_audio", "file"})
+_RESPONSES_NON_TEXT_BLOCK_TYPES = frozenset(
+    {
+        "input_image",
+        "input_file",
+        "image_url",
+        "input_audio",
+        "audio",
+        "computer_screenshot",
+        "image_generation_call",
+    }
+)
+
+
+def _openai_chat_has_non_text_media(messages: object) -> bool:
+    """Return True when OpenAI chat messages carry image, audio, or file input.
+
+    Covers content blocks and the message-level ``audio`` reference that replays
+    earlier assistant audio, whose ID alone cannot establish a token count.
+    """
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("audio"):
+            return True
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in _OPENAI_CHAT_NON_TEXT_BLOCK_TYPES:
+                return True
+    return False
+
+
+# Request fields besides ``messages`` whose JSON the provider bills as input.
+_OPENAI_CHAT_SCHEMA_FIELDS = ("tools", "functions", "response_format")
+
+
+def _chat_has_countable_schemas(body: Mapping[str, Any]) -> bool:
+    """Return True when a chat body carries billed input outside ``messages``."""
+    return any(body.get(key) for key in _OPENAI_CHAT_SCHEMA_FIELDS)
+
+
+def _complete_openai_chat_local_input_tokens(
+    tokenizer: Any,
+    msg_tokens_after: int,
+    body: Mapping[str, Any],
+    *,
+    recount_messages: bool = False,
+) -> int | None:
+    """Compute complete local forwarded input tokens for OpenAI chat without redundant recounts."""
+    messages = body.get("messages", [])
+    if _openai_chat_has_non_text_media(messages):
+        return None
+    msg_tokens = int(tokenizer.count_messages(messages)) if recount_messages else msg_tokens_after
+    schema_tokens = sum(
+        int(tokenizer.count_text(json.dumps(body[key], default=str)))
+        for key in _OPENAI_CHAT_SCHEMA_FIELDS
+        if body.get(key)
+    )
+    return msg_tokens + schema_tokens
+
+
+def _responses_has_non_text_media(body: Mapping[str, Any]) -> bool:
+    """Return True when a Responses API payload carries image, audio, or file parts.
+
+    Parts are found directly in ``input`` or ``messages`` and nested under an
+    item's ``content`` or ``output`` (tool-call results).
+    """
+    stack: list[Any] = [body.get("input"), body.get("messages")]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            if current.get("type") in _RESPONSES_NON_TEXT_BLOCK_TYPES:
+                return True
+            stack.append(current.get("content"))
+            stack.append(current.get("output"))
+    return False
+
+
+def _responses_has_encrypted_reasoning(body: Mapping[str, Any]) -> bool:
+    """Return True when a Responses payload replays opaque encrypted reasoning items."""
+    for key in ("input", "messages"):
+        raw = body.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "reasoning"
+                and item.get("encrypted_content") is not None
+            ):
+                return True
+    return False
+
+
+def _responses_has_uncounted_prompt_input(body: Mapping[str, Any]) -> bool:
+    """Return True for input the local count cannot see.
+
+    That is a stored prompt template, an output schema, or a reference to a
+    stored item (``type`` is optional on an item reference).
+    """
+    items = body.get("input")
+    if isinstance(items, list) and any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    ):
+        return True
+    text = body.get("text")
+    schema = isinstance(text, Mapping) and (text.get("format") or {}).get("type") == "json_schema"
+    return bool(body.get("prompt")) or schema
+
+
+def _complete_openai_responses_local_input_tokens(
+    tokenizer: Any,
+    body: Mapping[str, Any],
+    *,
+    base_tokens: int,
+    recount_messages: bool,
+    include_tools: bool,
+) -> int | None:
+    """Compute complete local forwarded input tokens for a Responses API request."""
+    if (
+        _responses_has_non_text_media(body)
+        or _responses_has_encrypted_reasoning(body)
+        or _responses_has_uncounted_prompt_input(body)
+    ):
+        return None
+    msg_tokens = (
+        int(
+            tokenizer.count_messages(
+                _responses_input_to_waste_messages(body.get("instructions"), body.get("input"))
+            )
+        )
+        if recount_messages
+        else base_tokens
+    )
+    tools = body.get("tools")
+    tool_tokens = (
+        int(tokenizer.count_text(_json_debug_dumps(tools))) if include_tools and tools else 0
+    )
+    return msg_tokens + tool_tokens
 
 
 def _responses_input_to_learner_messages(
@@ -6127,6 +6280,7 @@ class OpenAIHandlerMixin:
             tokenizer.count_messages, original_client_messages
         )
         optimized_tokens = await asyncio.to_thread(tokenizer.count_messages, body["messages"])
+        _chat_msg_tokens_after = optimized_tokens
         if tool_tokens_before_compaction > 0:
             try:
                 tool_tokens_after_compaction = tokenizer.count_text(_json_debug_dumps(tools))
@@ -6208,7 +6362,8 @@ class OpenAIHandlerMixin:
             # tool-schema delta already folded into the headline above and keeping the
             # scale consistent with original_tokens (both provider tokenizer).
             try:
-                _th_msg_after = tokenizer.count_messages(body["messages"])
+                _th_msg_after = await asyncio.to_thread(tokenizer.count_messages, body["messages"])
+                _chat_msg_tokens_after = _th_msg_after
                 optimized_tokens = _th_msg_after
                 if 0 < tool_tokens_after_compaction < tool_tokens_before_compaction:
                     optimized_tokens += tool_tokens_after_compaction
@@ -6273,6 +6428,7 @@ class OpenAIHandlerMixin:
         # reached the shaper before, so they saw zero output savings (#2302).
         # Mutating `body` in place is sufficient here — the outbound request
         # serializes `body` fresh, so no body-mutation tracker is needed.
+        _chat_shaper_changed = False
         if not _bypass:
             from headroom.proxy.output_savings import (
                 assign_arm,
@@ -6318,11 +6474,30 @@ class OpenAIHandlerMixin:
                         body, _shaper_settings, level_override=_level
                     )
                     if _shape_result.changed:
+                        _chat_shaper_changed = True
                         transforms_applied.extend(_shape_result.labels or [])
                         logger.info(
                             f"[{request_id}] OutputShaper(chat, L{_level}/{_src}): "
                             f"{_shape_result.labels}"
                         )
+
+        _openai_session_local_input: int | None = None
+        if session_from_tags(tags) or get_current_session():
+            if _openai_chat_has_non_text_media(body.get("messages")):
+                _openai_session_local_input = None
+            elif not _chat_has_countable_schemas(body) and not _chat_shaper_changed:
+                _openai_session_local_input = _chat_msg_tokens_after
+            else:
+                try:
+                    _openai_session_local_input = await asyncio.to_thread(
+                        _complete_openai_chat_local_input_tokens,
+                        tokenizer,
+                        _chat_msg_tokens_after,
+                        body,
+                        recount_messages=_chat_shaper_changed,
+                    )
+                except Exception:
+                    _openai_session_local_input = None
 
         # Route through LiteLLM/any-llm backend if configured -- or through a
         # per-request one an extension asked for (see proxy/route_advice.py).
@@ -6368,6 +6543,7 @@ class OpenAIHandlerMixin:
                         backend=request_backend,
                         conversation_key=chat_conversation_key,
                         conversation_tokens_saved=chat_conversation_saved,
+                        session_local_input_tokens=_openai_session_local_input,
                     )
                 else:
                     # Non-streaming: use send_openai_message() → JSON
@@ -6420,6 +6596,7 @@ class OpenAIHandlerMixin:
                     # legacy reasons; align it in a follow-up.
                     # TODO(#realignment): align anthropic.py CCR block to
                     # re-raise on exception so both providers fail loud.
+                    _backend_continued = False
                     if (
                         self.ccr_response_handler
                         and backend_response.body
@@ -6428,6 +6605,7 @@ class OpenAIHandlerMixin:
                             backend_response.body, "openai"
                         )
                     ):
+                        _backend_continued = True
                         logger.info(
                             f"[{request_id}] CCR: Detected retrieval tool call "
                             f"on backend path, handling via {request_backend.name}"
@@ -6643,6 +6821,9 @@ class OpenAIHandlerMixin:
                             # provider's own number rides along separately for
                             # billing — see RequestOutcome's field docs.
                             optimized_tokens=optimized_tokens,
+                            session_local_input_tokens=(
+                                None if _backend_continued else _openai_session_local_input
+                            ),
                             provider_input_tokens=total_input_tokens,
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
@@ -6760,6 +6941,7 @@ class OpenAIHandlerMixin:
                     outcome_provider=openai_chat_outcome_provider,
                     conversation_key=chat_conversation_key,
                     conversation_tokens_saved=chat_conversation_saved,
+                    session_local_input_tokens=_openai_session_local_input,
                     # The proxy's own headroom_retrieve is withheld from the
                     # client and answered in a continuation round, on every
                     # turn it is declared: a model may call it for a marker
@@ -7328,6 +7510,15 @@ class OpenAIHandlerMixin:
                         original_tokens=original_tokens,
                         # Same-tokenizer pair; provider count carried separately.
                         optimized_tokens=optimized_tokens,
+                        session_local_input_tokens=(
+                            None
+                            if (
+                                _hook_usage.extra_calls
+                                or _ccr_final_json is not None
+                                or _memory_continued
+                            )
+                            else _openai_session_local_input
+                        ),
                         provider_input_tokens=total_input_tokens,
                         output_tokens=output_tokens,
                         thinking_tokens=_thinking.tokens,
@@ -7934,6 +8125,8 @@ class OpenAIHandlerMixin:
         optimized_messages = messages
         optimized_tokens = original_tokens
         tokens_saved = 0
+        _resp_mutated_after_count = False
+        _resp_modified = False
         # Eligible-only denominator for the active compression ratio.
         # Populated by `_compress_openai_responses_payload` if it runs;
         # stays 0 on bypass / passthrough paths so we don't fabricate a
@@ -8060,6 +8253,7 @@ class OpenAIHandlerMixin:
                                     if current_input
                                     else memory_context
                                 )
+                                _resp_mutated_after_count = True
                                 body_mutation_tracker.mark_mutated("responses_memory_context")
                                 log_memory_injection(
                                     request_id=request_id,
@@ -8075,6 +8269,7 @@ class OpenAIHandlerMixin:
                                 )
                                 if bytes_appended > 0:
                                     body["input"] = new_input
+                                    _resp_mutated_after_count = True
                                     body_mutation_tracker.mark_mutated("responses_memory_context")
                                     log_memory_injection(
                                         request_id=request_id,
@@ -8148,6 +8343,7 @@ class OpenAIHandlerMixin:
                             resp_tools, client_resp_tools
                         )
                         body["tools"] = resp_tools
+                        _resp_mutated_after_count = True
                         include = body.get("include")
                         if isinstance(include, list):
                             if "reasoning.encrypted_content" not in include:
@@ -8280,6 +8476,7 @@ class OpenAIHandlerMixin:
                     # for A/B baseline accounting.
                     transforms_applied = [*_transforms, *list(transforms_applied)]
                 if _modified:
+                    _resp_modified = True
                     body_mutation_tracker.mark_mutated("responses_compression")
                     tokens_saved = int(_tokens_saved)
                     # tokens_saved includes tool schema/desc compaction, which
@@ -8375,6 +8572,7 @@ class OpenAIHandlerMixin:
             )
             _append_unique_transforms(transforms_applied, _shape_result.labels)
             if _shape_result.changed:
+                _resp_mutated_after_count = True
                 body_mutation_tracker.mark_mutated("responses_output_shaping")
                 logger.info(
                     "[%s] /v1/responses output shaping labels=%s",
@@ -8537,6 +8735,34 @@ class OpenAIHandlerMixin:
                     describe_exception(exc),
                 )
 
+        _responses_session_local_input: int | None = None
+        if (
+            (session_from_tags(tags) or get_current_session())
+            and not (body.get("previous_response_id") or body.get("conversation"))
+            and not _responses_has_non_text_media(body)
+            and not _responses_has_encrypted_reasoning(body)
+            and not _responses_has_uncounted_prompt_input(body)
+        ):
+            if isinstance(body.get("input"), list):
+                _responses_session_local_input = (
+                    savings_measure.sent_tokens if savings_measure is not None else None
+                )
+            elif not _resp_mutated_after_count and (_resp_modified or not body.get("tools")):
+                _responses_session_local_input = optimized_tokens
+            else:
+                try:
+                    _responses_session_local_input = await asyncio.to_thread(
+                        _complete_openai_responses_local_input_tokens,
+                        tokenizer,
+                        body,
+                        base_tokens=optimized_tokens,
+                        recount_messages=_resp_mutated_after_count,
+                        include_tools=bool(body.get("tools"))
+                        and (_resp_mutated_after_count or not _resp_modified),
+                    )
+                except Exception:
+                    _responses_session_local_input = None
+
         try:
             if stream and not buffered_stream_ccr:
                 # Streaming for Responses API uses semantic events
@@ -8561,6 +8787,7 @@ class OpenAIHandlerMixin:
                     waste_signals=waste_signals_dict,
                     conversation_key=responses_conversation_key,
                     conversation_tokens_saved=tokens_saved,
+                    session_local_input_tokens=_responses_session_local_input,
                     savings_measure=savings_measure,
                     output_arm_key=_output_arm_key,
                     serve_ccr_retrieval=serve_responses_retrieval_in_stream,
@@ -8809,12 +9036,14 @@ class OpenAIHandlerMixin:
                     # tool_calls. Runs before memory tool handling below so a
                     # retrieve call never gets treated as an unresolved tool_call
                     # by the memory-tool branch.
+                    _resp_ccr_continued = False
                     if (
                         _ccr_response_handler
                         and resp_json
                         and response.status_code == 200
                         and _ccr_response_handler.has_ccr_tool_calls(resp_json, "openai_responses")
                     ):
+                        _resp_ccr_continued = True
                         logger.info(
                             f"[{request_id}] CCR: Detected retrieval tool call (responses), handling..."
                         )
@@ -8912,6 +9141,7 @@ class OpenAIHandlerMixin:
                             raise
 
                     # Memory: handle memory tool calls in Responses API response
+                    _resp_memory_continued = False
                     if (
                         self.memory_handler
                         and memory_user_id
@@ -8959,6 +9189,7 @@ class OpenAIHandlerMixin:
                                 )
 
                             if tool_outputs:
+                                _resp_memory_continued = True
                                 # Make a stateless continuation with the complete
                                 # item history instead of relying on retained state.
                                 continuation_body = {
@@ -9034,6 +9265,15 @@ class OpenAIHandlerMixin:
                             status_code=response.status_code,
                             original_tokens=effective_original_tokens,
                             optimized_tokens=effective_optimized_tokens,
+                            session_local_input_tokens=(
+                                None
+                                if (
+                                    _resp_hook_usage.extra_calls
+                                    or _resp_ccr_continued
+                                    or _resp_memory_continued
+                                )
+                                else _responses_session_local_input
+                            ),
                             provider_input_tokens=total_input_tokens,
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,

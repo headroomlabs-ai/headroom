@@ -944,8 +944,8 @@ def _normalize_projects(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def _empty_session_entry() -> dict[str, Any]:
-    # Deliberately extends the project entry's shape (see _empty_project_entry) with an internal first_activity_at field that _session_view does not emit.
-    return {**_empty_project_entry(), "first_activity_at": None}
+    # Deliberately extends the project entry's shape (see _empty_project_entry) with internal local_input_tokens and first_activity_at fields; neither is emitted by _session_view.
+    return {**_empty_project_entry(), "local_input_tokens": None, "first_activity_at": None}
 
 
 def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict[str, Any]]:
@@ -978,6 +978,10 @@ def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict
         normalized["total_input_cost_usd"] = round(
             _coerce_float(entry.get("total_input_cost_usd")), 6
         )
+        raw_local = entry.get("local_input_tokens")
+        normalized["local_input_tokens"] = (
+            None if raw_local is None or isinstance(raw_local, bool) else _coerce_int(raw_local)
+        )
         last_activity = _parse_timestamp(entry.get("last_activity_at"))
         normalized["last_activity_at"] = _to_utc_iso(last_activity) if last_activity else None
         first_activity = _parse_timestamp(entry.get("first_activity_at"))
@@ -1004,8 +1008,15 @@ def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict
 
 def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
     """Build the public response row for one session entry."""
+    local_input = entry.get("local_input_tokens")
+    if local_input is not None and not isinstance(local_input, bool):
+        denom_input = _coerce_int(local_input)
+        basis = "local"
+    else:
+        denom_input = _coerce_int(entry.get("total_input_tokens"))
+        basis = "estimated"
     tokens_saved = _coerce_int(entry.get("tokens_saved"))
-    total_before = tokens_saved + _coerce_int(entry.get("total_input_tokens"))
+    total_before = tokens_saved + denom_input
     return {
         "requests": _coerce_int(entry.get("requests")),
         "tokens_saved": tokens_saved,
@@ -1016,8 +1027,7 @@ def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
         "savings_percent": round(
             (tokens_saved / total_before * 100) if total_before > 0 else 0.0, 2
         ),
-        # Saved tokens are counted locally but input is provider-billed, so the ratio is approximate.
-        "savings_percent_basis": "estimated",
+        "savings_percent_basis": basis,
     }
 
 
@@ -1069,7 +1079,7 @@ def _combine_session_entries(
     left: Mapping[str, Any],
     right: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Sum two contiguous session entries while preserving activity bounds."""
+    """Sum two contiguous session entries while preserving activity bounds and basis."""
     entry = _empty_session_entry()
     entry["requests"] = _coerce_int(left.get("requests")) + _coerce_int(right.get("requests"))
     entry["tokens_saved"] = _coerce_int(left.get("tokens_saved")) + _coerce_int(
@@ -1088,6 +1098,17 @@ def _combine_session_entries(
         + _coerce_float(right.get("total_input_cost_usd")),
         6,
     )
+    left_local = left.get("local_input_tokens")
+    right_local = right.get("local_input_tokens")
+    if (
+        left_local is not None
+        and not isinstance(left_local, bool)
+        and right_local is not None
+        and not isinstance(right_local, bool)
+    ):
+        entry["local_input_tokens"] = _coerce_int(left_local) + _coerce_int(right_local)
+    else:
+        entry["local_input_tokens"] = None
     left_first = left.get("first_activity_at") or left.get("last_activity_at")
     right_first = right.get("first_activity_at") or right.get("last_activity_at")
     if left_first is not None and right_first is not None:
@@ -1114,6 +1135,10 @@ def _delta_to_session_entry(delta: Mapping[str, Any]) -> dict[str, Any]:
     )
     entry["total_input_tokens"] = _coerce_int(delta.get("total_input_tokens"))
     entry["total_input_cost_usd"] = round(_coerce_float(delta.get("total_input_cost_usd")), 6)
+    delta_local = delta.get("local_input_tokens")
+    entry["local_input_tokens"] = (
+        None if delta_local is None or isinstance(delta_local, bool) else _coerce_int(delta_local)
+    )
     entry["first_activity_at"] = delta.get("first_activity_at") or delta_last
     entry["last_activity_at"] = delta_last
     return entry
@@ -1810,6 +1835,7 @@ class SavingsTracker:
         *,
         model: str,
         input_tokens: int,
+        local_input_tokens: int | None = None,
         tokens_saved: int,
         # Tool-schema deferral for this request, DISJOINT from ``tokens_saved``
         # (which is the bare message figure). The caller has always had this
@@ -1866,6 +1892,9 @@ class SavingsTracker:
         delta_tokens_saved = _coerce_int(tokens_saved)
         delta_tool_tokens_saved = max(_coerce_int(tool_search_saved), 0)
         delta_input_tokens = _coerce_int(input_tokens)
+        delta_local_input_tokens = (
+            None if local_input_tokens is None else max(_coerce_int(local_input_tokens), 0)
+        )
         delta_output_tokens_saved = max(_coerce_int(output_tokens_saved), 0)
         delta_output_tokens_saved_high = (
             delta_output_tokens_saved
@@ -2129,6 +2158,7 @@ class SavingsTracker:
                 savings_usd_delta=delta_savings_usd,
                 input_tokens_delta=delta_input_tokens,
                 input_cost_usd_delta=delta_input_cost_usd,
+                local_input_tokens_delta=delta_local_input_tokens,
             )
 
             # In --mode cache, headroom's own compression (tokens_saved) is
@@ -2384,6 +2414,7 @@ class SavingsTracker:
         savings_usd_delta: float = 0.0,
         input_tokens_delta: int = 0,
         input_cost_usd_delta: float = 0.0,
+        local_input_tokens_delta: int | None = None,
     ) -> None:
         """Accumulate per-session savings. Caller must hold ``self._lock``.
 
@@ -2517,6 +2548,12 @@ class SavingsTracker:
         entry["total_input_cost_usd"] = round(
             entry["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
         )
+        if is_new:
+            entry["local_input_tokens"] = local_input_tokens_delta
+        elif entry.get("local_input_tokens") is not None and local_input_tokens_delta is not None:
+            entry["local_input_tokens"] += local_input_tokens_delta
+        else:
+            entry["local_input_tokens"] = None
         iso_ts = _to_utc_iso(timestamp_dt)
         prev_first_entry = entry.get("first_activity_at")
         if is_new or prev_first_entry is None or iso_ts < prev_first_entry:
@@ -2554,6 +2591,7 @@ class SavingsTracker:
                     "compression_savings_usd": round(savings_usd_delta, 6),
                     "total_input_tokens": max(input_tokens_delta, 0),
                     "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
+                    "local_input_tokens": local_input_tokens_delta,
                     "first_activity_at": iso_ts,
                     "last_activity_at": iso_ts,
                 }
@@ -2572,6 +2610,13 @@ class SavingsTracker:
                 pending["total_input_cost_usd"] = round(
                     pending["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
                 )
+                if (
+                    pending.get("local_input_tokens") is not None
+                    and local_input_tokens_delta is not None
+                ):
+                    pending["local_input_tokens"] += local_input_tokens_delta
+                else:
+                    pending["local_input_tokens"] = None
                 prev_first = pending.get("first_activity_at")
                 if prev_first is None or iso_ts < prev_first:
                     pending["first_activity_at"] = iso_ts

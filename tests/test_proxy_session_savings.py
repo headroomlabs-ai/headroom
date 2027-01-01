@@ -652,6 +652,72 @@ def test_tracker_includes_tool_deferral_tokens_in_session_totals(tmp_path):
     assert listed["compression_savings_usd"] == pytest.approx(0.004)
 
 
+def test_session_savings_percent_uses_local_forwarded_tokens_not_billed_input(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=str(path))
+    tracker.record_request(
+        model="gpt-4o",
+        input_tokens=800,
+        local_input_tokens=600,
+        tokens_saved=400,
+        session_id="local-ruler",
+    )
+    row = tracker.session_response("local-ruler")
+    assert row is not None
+    assert row["total_input_tokens"] == 800
+    assert row["savings_percent"] == pytest.approx(40.0)
+    assert row["savings_percent_basis"] == "local"
+    assert tracker.lifetime_response()["sessions"]["local-ruler"] == row
+
+    # End-to-end through emit_request_outcome with differing provider and local counts.
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "outcome.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        outcome = RequestOutcome(
+            request_id="req-ruler",
+            provider="openai",
+            model="gpt-4o",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=800,
+            session_local_input_tokens=600,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "outcome-ruler"},
+        )
+        asyncio.run(emit_request_outcome(proxy, outcome))
+        out_row = proxy.metrics.savings_tracker.session_response("outcome-ruler")
+        assert out_row is not None
+        assert out_row["total_input_tokens"] == 800
+        assert out_row["savings_percent"] == pytest.approx(40.0)
+        assert out_row["savings_percent_basis"] == "local"
+
+        # Omitting session_local_input_tokens leaves the row on estimated basis.
+        estimated = RequestOutcome(
+            request_id="req-estimated",
+            provider="openai",
+            model="gpt-4o",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=800,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "outcome-estimated"},
+        )
+        asyncio.run(emit_request_outcome(proxy, estimated))
+        est_row = proxy.metrics.savings_tracker.session_response("outcome-estimated")
+        assert est_row is not None
+        assert est_row["total_input_tokens"] == 800
+        assert est_row["savings_percent"] == pytest.approx(33.33)
+        assert est_row["savings_percent_basis"] == "estimated"
+
+
 def test_legacy_session_without_local_input_tokens_stays_estimated(tmp_path):
     path = tmp_path / "savings.json"
     now = datetime.now(UTC)
@@ -682,6 +748,7 @@ def test_legacy_session_without_local_input_tokens_stays_estimated(tmp_path):
     tracker.record_request(
         model="gpt-4o",
         input_tokens=800,
+        local_input_tokens=600,
         tokens_saved=400,
         session_id="legacy-row",
         timestamp=now + timedelta(seconds=1),
@@ -700,24 +767,28 @@ def test_multi_worker_session_deltas_merge_across_saves_and_reads(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=500,
+        local_input_tokens=500,
         tokens_saved=100,
         session_id="sess-shared",
     )
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=20,
         session_id="sess-a",
     )
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=600,
+        local_input_tokens=600,
         tokens_saved=200,
         session_id="sess-shared",
     )
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=40,
         session_id="sess-b",
     )
@@ -737,6 +808,7 @@ def test_multi_worker_session_deltas_merge_across_saves_and_reads(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=150,
+        local_input_tokens=150,
         tokens_saved=50,
         session_id="sess-shared",
     )
@@ -865,6 +937,7 @@ def test_same_session_id_expires_after_inactivity_window_and_preserves_unstamped
     tracker.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-a",
         timestamp=now - timedelta(hours=25),
@@ -874,6 +947,7 @@ def test_same_session_id_expires_after_inactivity_window_and_preserves_unstamped
     tracker.record_request(
         model="gpt-4o",
         input_tokens=160,
+        local_input_tokens=160,
         tokens_saved=40,
         session_id="sess-a",
         timestamp=now,
@@ -903,6 +977,7 @@ def test_same_session_id_expires_after_inactivity_window_and_preserves_unstamped
     reloaded.record_request(
         model="gpt-4o",
         input_tokens=80,
+        local_input_tokens=80,
         tokens_saved=20,
         session_id="legacy-unstamped",
         timestamp=now,
@@ -943,6 +1018,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-bridge",
         timestamp=t0,
@@ -950,6 +1026,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-gap",
         timestamp=t0,
@@ -960,6 +1037,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=20,
         session_id="sess-other",
         timestamp=t_mid,
@@ -970,6 +1048,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-bridge",
         timestamp=t1,
@@ -977,6 +1056,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=25,
         session_id="sess-bridge",
         timestamp=t2,
@@ -985,6 +1065,7 @@ def test_multi_worker_merge_preserves_active_session_spanning_window_and_expires
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=25,
         session_id="sess-gap",
         timestamp=t2,
@@ -1024,6 +1105,7 @@ def test_cross_worker_untagged_traffic_expires_idle_sessions(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-stale",
         timestamp=stale_at,
@@ -1034,6 +1116,7 @@ def test_cross_worker_untagged_traffic_expires_idle_sessions(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=10,
         session_id=None,
         timestamp=now,
@@ -1046,6 +1129,7 @@ def test_cross_worker_untagged_traffic_expires_idle_sessions(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=10,
         session_id=None,
         timestamp=now,
@@ -1053,6 +1137,463 @@ def test_cross_worker_untagged_traffic_expires_idle_sessions(tmp_path):
     worker_b.flush()
     persisted = json.loads(path.read_text(encoding="utf-8"))
     assert "sess-stale" not in persisted["sessions"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+def test_streaming_finalizer_keeps_local_session_basis_separate_from_provider_usage(
+    tmp_path, monkeypatch, provider
+):
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / f"{provider}.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        session_id = f"stream-{provider}"
+        stream_state = {
+            "input_tokens": 800,
+            "output_tokens": 25,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "ttfb_ms": 10.0,
+            "total_bytes": 120,
+        }
+        body = (
+            {"messages": [{"role": "user", "content": "hi"}]}
+            if provider == "openai"
+            else {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        )
+        asyncio.run(
+            proxy._finalize_stream_response(
+                body=body,
+                provider=provider,
+                model="gpt-4o" if provider == "openai" else "gemini-2.5-pro",
+                request_id=f"req-stream-{provider}",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                session_local_input_tokens=600,
+                transforms_applied=[],
+                optimization_latency=1.0,
+                stream_state=stream_state,
+                start_time=0.0,
+                tags={SESSION_TAG: session_id},
+            )
+        )
+        row = proxy.metrics.savings_tracker.session_response(session_id)
+        assert row is not None
+        assert row["total_input_tokens"] == 800
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"
+
+
+def test_anthropic_session_local_input_includes_unchanged_system_and_tools(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.anthropic import _complete_anthropic_local_input_tokens
+
+    class _StubTokenizer:
+        def count_text(self, text: str) -> int:
+            assert "deferred_tool" not in text
+            return 400 if text == "SYS" else 600 if "eager_tool" in text else 999
+
+    body = {
+        "system": [{"type": "text", "text": "SYS"}],
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"name": "eager_tool", "description": "kept"},
+            {"name": "deferred_tool", "description": "skipped", "defer_loading": True},
+        ],
+    }
+    complete = _complete_anthropic_local_input_tokens(_StubTokenizer(), 600, body)
+    assert complete == 1600
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "anthropic.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        outcome = RequestOutcome(
+            request_id="req-anth",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            original_tokens=1000,
+            optimized_tokens=600,
+            provider_input_tokens=1600,
+            session_local_input_tokens=complete,
+            output_tokens=20,
+            tokens_saved=400,
+            attempted_input_tokens=1000,
+            tags={SESSION_TAG: "anth-sess"},
+        )
+        asyncio.run(emit_request_outcome(proxy, outcome))
+        row = proxy.metrics.savings_tracker.session_response("anth-sess")
+        assert row is not None
+        assert row["savings_percent"] == pytest.approx(20.0)
+        assert row["savings_percent_basis"] == "local"
+
+    # Image/document blocks have provider-specific token costs; fall back to estimated.
+    media_body = {
+        "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}]}]
+    }
+    assert _complete_anthropic_local_input_tokens(_StubTokenizer(), 600, media_body) is None
+
+
+def test_openai_chat_session_local_input_skips_recount_and_offloads_tools():
+    from headroom.proxy.handlers.openai import (
+        _complete_openai_chat_local_input_tokens,
+        _openai_chat_has_non_text_media,
+    )
+
+    calls: list[tuple[str, object]] = []
+
+    class _CountingTokenizer:
+        def count_messages(self, messages):
+            calls.append(("messages", messages))
+            return 500
+
+        def count_text(self, text: str) -> int:
+            calls.append(("text", text))
+            return 300 if "lookup" in text else 0
+
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    }
+    assert _complete_openai_chat_local_input_tokens(_CountingTokenizer(), 600, body) == 900
+    assert [kind for kind, _ in calls] == ["text"]
+
+    calls.clear()
+    assert (
+        _complete_openai_chat_local_input_tokens(
+            _CountingTokenizer(), 600, body, recount_messages=True
+        )
+        == 800
+    )
+    assert [kind for kind, _ in calls] == ["messages", "text"]
+
+    media_msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
+    assert _openai_chat_has_non_text_media(media_msgs) is True
+    assert (
+        _complete_openai_chat_local_input_tokens(
+            _CountingTokenizer(), 600, {"messages": media_msgs}
+        )
+        is None
+    )
+
+
+def test_openai_chat_event_loop_skips_sync_recount_and_untagged_tool_count(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "chat.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = False
+
+    event_loop_thread = threading.get_ident()
+    count_calls: list[tuple[str, int]] = []
+
+    class _ThreadCheckingTokenizer:
+        def count_messages(self, _messages):
+            count_calls.append(("messages", threading.get_ident()))
+            return 100
+
+        def count_text(self, text: str) -> int:
+            count_calls.append(("text", threading.get_ident()))
+            return 40 if "lookup" in text else 0
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"r1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":140,"completion_tokens":5}}',
+        json=lambda: {
+            "id": "r1",
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 140, "completion_tokens": 5},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy,
+            "_count_tokens_offloaded",
+            AsyncMock(return_value=(_ThreadCheckingTokenizer(), 100)),
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        payload = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }
+        # Untagged request skips session-only tool schema counting entirely.
+        resp_untagged = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={"authorization": "Bearer sk-test"},
+        )
+        assert resp_untagged.status_code == 200
+        assert not any(kind == "text" for kind, _ in count_calls)
+
+        # Tagged request runs tool counting off the event loop and never calls count_messages inline.
+        count_calls.clear()
+        resp_tagged = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "chat-offload-sess",
+            },
+        )
+        assert resp_tagged.status_code == 200
+        text_threads = [tid for kind, tid in count_calls if kind == "text"]
+        assert text_threads, "expected tool schema count for tagged session"
+        assert all(tid != event_loop_thread for tid in text_threads)
+        msg_threads = [tid for kind, tid in count_calls if kind == "messages"]
+        assert all(tid != event_loop_thread for tid in msg_threads)
+        row = proxy.metrics.savings_tracker.session_response("chat-offload-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "local"
+
+
+def test_gemini_session_local_input_includes_function_responses_and_rejects_binary_or_cached():
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _StubTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            if "functionResponse" in text:
+                return 500
+            if "functionDeclarations" in text:
+                return 200
+            return 0
+
+    body = {
+        "systemInstruction": {"parts": [{"text": "SYS"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "post-comp text"}]},
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "read", "response": {"out": "big"}}}],
+            },
+        ],
+        "tools": [{"functionDeclarations": [{"name": "read"}]}],
+    }
+    expected_text = len("SYS") + len("post-comp text")
+    assert _complete_gemini_local_input_tokens(_StubTokenizer(), body) == expected_text + 500 + 200
+    assert (
+        _complete_gemini_local_input_tokens(
+            _StubTokenizer(), {**body, "cachedContent": "cachedContents/123"}
+        )
+        is None
+    )
+    binary_body = {
+        "contents": [
+            {"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}
+        ]
+    }
+    assert _complete_gemini_local_input_tokens(_StubTokenizer(), binary_body) is None
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+        {"inline_data": {"mime_type": "image/png", "data": "AA=="}},
+        {"fileData": {"mimeType": "application/pdf", "fileUri": "files/abc"}},
+        {"file_data": {"mime_type": "application/pdf", "file_uri": "files/abc"}},
+    ],
+)
+@pytest.mark.parametrize("response_key", ["functionResponse", "function_response"])
+def test_gemini_nested_function_response_media_has_no_local_count(response_key, media):
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _LenTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            return len(text)
+
+    body = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{response_key: {"name": "lookup", "response": {}, "parts": [media]}}],
+            }
+        ]
+    }
+    assert _complete_gemini_local_input_tokens(_LenTokenizer(), body) is None
+
+
+@pytest.mark.parametrize(
+    "function_response",
+    [
+        {"name": "lookup", "response": {"out": "text"}},
+        {"name": "lookup", "response": {"inlineData": "a tool field, not media"}},
+        {"name": "lookup", "response": {}, "parts": [{"text": "nested text"}]},
+    ],
+)
+def test_gemini_text_function_response_keeps_local_count(function_response):
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    class _LenTokenizer:
+        def count_messages(self, messages) -> int:
+            return sum(len(str(m.get("content", ""))) for m in messages)
+
+        def count_text(self, text: str) -> int:
+            return len(text)
+
+    body = {"contents": [{"role": "user", "parts": [{"functionResponse": function_response}]}]}
+    assert _complete_gemini_local_input_tokens(_LenTokenizer(), body) > 0
+
+
+def test_openai_responses_buffered_sets_session_local_input_when_complete(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "responses.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_1","output":[],"usage":{"input_tokens":800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_1",
+            "output": [],
+            "usage": {"input_tokens": 800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    {**b, "input": "short"},
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o", "input": "long text", "stream": False},
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-local-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-local-sess")
+        assert row is not None
+        assert row["total_input_tokens"] == 800
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"
+
+        # Incremental requests with previous_response_id stay on the estimated basis.
+        resp_inc = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-4o",
+                "input": "next",
+                "previous_response_id": "resp_1",
+                "stream": False,
+            },
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-inc-sess",
+            },
+        )
+        assert resp_inc.status_code == 200
+        inc_row = proxy.metrics.savings_tracker.session_response("resp-inc-sess")
+        assert inc_row is not None
+        assert inc_row["savings_percent_basis"] == "estimated"
+
+
+def test_anthropic_bedrock_stream_forwards_session_local_input_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "bedrock.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+
+    from types import SimpleNamespace
+
+    class _FakeBedrockBackend:
+        name = "bedrock"
+
+        async def stream_message(self, _body, _headers):
+            yield SimpleNamespace(
+                event_type="message_start",
+                data={
+                    "message": {
+                        "usage": {
+                            "input_tokens": 800,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                        }
+                    }
+                },
+                raw_sse=None,
+            )
+            yield SimpleNamespace(
+                event_type="message_delta",
+                data={"usage": {"output_tokens": 10}},
+                raw_sse=None,
+            )
+            yield SimpleNamespace(event_type="message_stop", data={}, raw_sse=None)
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+
+        async def _run():
+            resp = await proxy._stream_response_bedrock(
+                body={"messages": [{"role": "user", "content": "hi"}]},
+                headers={},
+                provider="anthropic",
+                model="claude-sonnet-4-5",
+                request_id="req-bedrock",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                transforms_applied=[],
+                tags={SESSION_TAG: "bedrock-sess"},
+                optimization_latency=1.0,
+                backend=_FakeBedrockBackend(),
+                session_local_input_tokens=600,
+            )
+            async for _chunk in resp.body_iterator:
+                pass
+
+        asyncio.run(_run())
+        row = proxy.metrics.savings_tracker.session_response("bedrock-sess")
+        assert row is not None
+        assert row["savings_percent"] == pytest.approx(40.0)
+        assert row["savings_percent_basis"] == "local"
 
 
 def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(tmp_path):
@@ -1072,6 +1613,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-active",
         timestamp=t_a,
@@ -1079,6 +1621,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=80,
         session_id="sess-gap-b",
         timestamp=t_gap_a,
@@ -1086,6 +1629,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=60,
         session_id="sess-idle-both",
         timestamp=t_idle_a,
@@ -1095,6 +1639,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-active",
         timestamp=t_b,
@@ -1102,6 +1647,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=40,
         session_id="sess-gap-b",
         timestamp=t_gap_b,
@@ -1109,6 +1655,7 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=30,
         session_id="sess-idle-both",
         timestamp=t_idle_b,
@@ -1142,6 +1689,154 @@ def test_cross_worker_pending_delta_preserved_when_sibling_keeps_session_active(
     assert reloaded.session_response("sess-idle-both") is None
 
 
+def test_openai_responses_encrypted_reasoning_uses_estimated_basis(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from headroom.proxy.handlers.openai import _responses_has_encrypted_reasoning
+
+    body = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "reasoning", "encrypted_content": "gAAAAA-opaque-ciphertext"},
+            {"role": "user", "content": "hi"},
+        ],
+        "stream": False,
+    }
+    assert _responses_has_encrypted_reasoning(body) is True
+    assert (
+        _responses_has_encrypted_reasoning({"input": [{"role": "user", "content": "hi"}]}) is False
+    )
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "resp-enc.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_enc","output":[],"usage":{"input_tokens":1800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_enc",
+            "output": [],
+            "usage": {"input_tokens": 1800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    b,
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json=body,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-enc-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-enc-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "estimated"
+
+
+@pytest.mark.parametrize(
+    "reference", [{"type": "item_reference", "id": "msg_123"}, {"id": "msg_123"}]
+)
+def test_openai_responses_item_reference_uses_estimated_basis(tmp_path, monkeypatch, reference):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    body = {"model": "gpt-4o", "input": [reference], "stream": False}
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "resp-ref.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    config.optimize = True
+
+    class _StubTokenizer:
+        def count_messages(self, _messages):
+            return 1000
+
+        def count_text(self, _text: str) -> int:
+            return 600
+
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"resp_ref","output":[],"usage":{"input_tokens":1800,"output_tokens":20}}',
+        json=lambda: {
+            "id": "resp_ref",
+            "output": [],
+            "usage": {"input_tokens": 1800, "output_tokens": 20},
+        },
+    )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        monkeypatch.setattr(
+            proxy, "_count_tokens_offloaded", AsyncMock(return_value=(_StubTokenizer(), 1000))
+        )
+        monkeypatch.setattr(proxy, "_retry_request", AsyncMock(return_value=fake_response))
+        monkeypatch.setattr(
+            proxy,
+            "_compress_openai_responses_payload_in_executor",
+            AsyncMock(
+                side_effect=lambda b, **_kw: (
+                    b,
+                    True,
+                    400,
+                    ["comp"],
+                    None,
+                    1000,
+                    600,
+                    1000,
+                    {},
+                )
+            ),
+        )
+        resp = client.post(
+            "/v1/responses",
+            json=body,
+            headers={
+                "authorization": "Bearer sk-test",
+                "x-headroom-session-id": "resp-ref-sess",
+            },
+        )
+        assert resp.status_code == 200
+        row = proxy.metrics.savings_tracker.session_response("resp-ref-sess")
+        assert row is not None
+        assert row["savings_percent_basis"] == "estimated"
+
+
 def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lifetime(tmp_path):
     import json
 
@@ -1157,6 +1852,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-bridged",
         timestamp=t_a,
@@ -1164,6 +1860,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-stale",
         timestamp=t_a,
@@ -1172,6 +1869,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=300,
+        local_input_tokens=300,
         tokens_saved=75,
         session_id="sess-bridged",
         timestamp=t_b,
@@ -1180,6 +1878,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
         worker_b.record_request(
             model="gpt-4o",
             input_tokens=100,
+            local_input_tokens=100,
             tokens_saved=10,
             session_id="sess-b",
             timestamp=t_b_recent,
@@ -1194,6 +1893,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=25,
         session_id="sess-bridged",
         timestamp=now,
@@ -1201,6 +1901,7 @@ def test_session_cleanup_below_flush_threshold_preserves_sibling_history_and_lif
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=10,
         session_id="sess-other",
         timestamp=now,
@@ -1292,6 +1993,7 @@ def test_cross_worker_expired_delta_preserves_undated_saved_session(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=210,
+        local_input_tokens=210,
         tokens_saved=90,
         session_id="legacy-undated",
         timestamp=t_expired,
@@ -1300,6 +2002,7 @@ def test_cross_worker_expired_delta_preserves_undated_saved_session(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=20,
         session_id="other-sess",
         timestamp=now,
@@ -1343,6 +2046,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-chain",
         timestamp=t_a,
@@ -1350,6 +2054,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-legacy-hop",
         timestamp=t_a,
@@ -1357,6 +2062,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_c.record_request(
         model="gpt-4o",
         input_tokens=160,
+        local_input_tokens=160,
         tokens_saved=40,
         session_id="sess-direct",
         timestamp=t_a,
@@ -1365,6 +2071,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-chain",
         timestamp=t_b1,
@@ -1372,6 +2079,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-legacy-hop",
         timestamp=t_b1,
@@ -1379,6 +2087,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=80,
+        local_input_tokens=80,
         tokens_saved=20,
         session_id="sess-direct",
         timestamp=t_b1,
@@ -1389,6 +2098,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=10,
         session_id="sess-other",
         timestamp=t_cleanup,
@@ -1398,6 +2108,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=300,
+        local_input_tokens=300,
         tokens_saved=75,
         session_id="sess-chain",
         timestamp=t_b2,
@@ -1405,6 +2116,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=300,
+        local_input_tokens=300,
         tokens_saved=75,
         session_id="sess-legacy-hop",
         timestamp=t_b2,
@@ -1412,6 +2124,7 @@ def test_cross_worker_bridged_delta_survives_subsequent_sibling_saves(tmp_path):
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=120,
+        local_input_tokens=120,
         tokens_saved=30,
         session_id="sess-direct",
         timestamp=t_b2,
@@ -1473,6 +2186,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-gap",
         timestamp=t_a,
@@ -1480,6 +2194,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=400,
+        local_input_tokens=400,
         tokens_saved=100,
         session_id="sess-removed",
         timestamp=t_a,
@@ -1488,6 +2203,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-gap",
         timestamp=t_b1,
@@ -1495,6 +2211,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="sess-removed",
         timestamp=t_b1,
@@ -1505,6 +2222,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_a.record_request(
         model="gpt-4o",
         input_tokens=100,
+        local_input_tokens=100,
         tokens_saved=10,
         session_id="sess-other",
         timestamp=t_cleanup,
@@ -1514,6 +2232,7 @@ def test_cross_worker_bridged_timestamp_cannot_revive_after_real_idle_gap(tmp_pa
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=240,
+        local_input_tokens=240,
         tokens_saved=60,
         session_id="sess-gap",
         timestamp=t_b2,
@@ -1732,6 +2451,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-active",
             timestamp=t0,
@@ -1742,6 +2462,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     worker_c.record_request(
         model="gpt-4o",
         input_tokens=60,
+        local_input_tokens=60,
         tokens_saved=15,
         session_id="sess-active",
         timestamp=clock[0],
@@ -1750,6 +2471,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=80,
+        local_input_tokens=80,
         tokens_saved=20,
         session_id="sess-active",
         timestamp=clock[0],
@@ -1796,6 +2518,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
         a2.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-recreated",
             timestamp=t0,
@@ -1805,6 +2528,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     b2.record_request(
         model="gpt-4o",
         input_tokens=80,
+        local_input_tokens=80,
         tokens_saved=20,
         session_id="sess-recreated",
         timestamp=clock[0],
@@ -1819,6 +2543,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     d2.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=5,
         session_id="sess-recreated",
         timestamp=clock[0],
@@ -1827,6 +2552,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     b2.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-recreated",
         timestamp=clock[0],
@@ -1846,6 +2572,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
         a3.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-truly-idle",
             timestamp=t0,
@@ -1855,6 +2582,7 @@ def test_untagged_save_prune_preserves_sibling_buffered_continuation(tmp_path, m
     b3.record_request(
         model="gpt-4o",
         input_tokens=80,
+        local_input_tokens=80,
         tokens_saved=20,
         session_id="sess-truly-idle",
         timestamp=clock[0],
@@ -1886,6 +2614,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-fresh-writer",
             timestamp=t0,
@@ -1895,6 +2624,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-fresh-writer",
         timestamp=clock[0],
@@ -1928,6 +2658,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
         a2.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-deferred",
             timestamp=t0,
@@ -1936,6 +2667,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
     b2.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-deferred",
         timestamp=clock[0],
@@ -1967,6 +2699,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
         a3.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-true-gap",
             timestamp=t0,
@@ -1983,6 +2716,7 @@ def test_bounded_merge_base_survives_fresh_writer_and_excludes_true_idle_gaps(
     b3.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-true-gap",
         timestamp=clock[0],
@@ -2048,6 +2782,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-three",
             timestamp=t0,
@@ -2060,6 +2795,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-three",
             timestamp=clock[0],
@@ -2068,6 +2804,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-three",
         timestamp=clock[0],
@@ -2076,6 +2813,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     worker_c.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-three",
         timestamp=clock[0],
@@ -2108,6 +2846,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
         a2.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-dual",
             timestamp=t0,
@@ -2116,6 +2855,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     b2.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-dual",
         timestamp=clock[0],
@@ -2128,6 +2868,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     a2.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-dual",
         timestamp=clock[0],
@@ -2155,6 +2896,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
         a3.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-masked",
             timestamp=t0,
@@ -2163,6 +2905,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     b3.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-masked",
         timestamp=clock[0],
@@ -2174,6 +2917,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     a3.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-masked",
         timestamp=clock[0],
@@ -2184,6 +2928,7 @@ def test_merge_base_edge_cases_across_stale_workers_and_recreated_epochs(tmp_pat
     b3.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-masked",
         timestamp=clock[0],
@@ -2257,6 +3002,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
         a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-a",
             timestamp=t0,
@@ -2270,6 +3016,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-a",
         timestamp=clock[0],
@@ -2278,6 +3025,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     c.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-a",
         timestamp=clock[0],
@@ -2308,6 +3056,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
         a_b.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-b",
             timestamp=t0,
@@ -2319,6 +3068,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     b_b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-b",
         timestamp=clock[0],
@@ -2327,6 +3077,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     c_b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-b",
         timestamp=clock[0],
@@ -2358,6 +3109,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
         a_c.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-c",
             timestamp=t0,
@@ -2369,6 +3121,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     b_c.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-c",
         timestamp=clock[0],
@@ -2377,6 +3130,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     c_c.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-c",
         timestamp=clock[0],
@@ -2403,6 +3157,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
         a_d.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-rev",
             timestamp=t0,
@@ -2414,6 +3169,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
         a_d.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id="sess-rev",
             timestamp=clock[0],
@@ -2422,6 +3178,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     b_d.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-rev",
         timestamp=clock[0],
@@ -2430,6 +3187,7 @@ def test_expired_pending_increment_survives_unrelated_writer_and_flush_orders(
     c_d.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id="sess-rev",
         timestamp=clock[0],
@@ -2468,6 +3226,7 @@ def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_pat
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=40,
+            local_input_tokens=40,
             tokens_saved=10,
             session_id=sid,
             timestamp=t0,
@@ -2481,6 +3240,7 @@ def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_pat
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id=sid,
         timestamp=clock[0],
@@ -2489,6 +3249,7 @@ def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_pat
     worker_d.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id=sid,
         timestamp=clock[0],
@@ -2497,6 +3258,7 @@ def test_archived_expired_delta_reconnecting_active_row_folds_merge_base(tmp_pat
     worker_c.record_request(
         model="gpt-4o",
         input_tokens=40,
+        local_input_tokens=40,
         tokens_saved=10,
         session_id=sid,
         timestamp=clock[0],
@@ -2846,6 +3608,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
         deferred.record_request(
             model="gpt-4o",
             input_tokens=100 + i,
+            local_input_tokens=100 + i,
             tokens_saved=10,
             session_id=f"d-{i:03d}",
             timestamp=t0 + timedelta(seconds=i),
@@ -2883,6 +3646,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
         tracker.record_request(
             model="gpt-4o",
             input_tokens=100 + i,
+            local_input_tokens=100 + i,
             tokens_saved=20,
             session_id=f"f-{i:03d}",
             timestamp=t0 + timedelta(seconds=i),
@@ -2890,6 +3654,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
     tracker.record_request(
         model="gpt-4o",
         input_tokens=150,
+        local_input_tokens=150,
         tokens_saved=20,
         session_id="f-511",
         timestamp=t0 + timedelta(seconds=512),
@@ -2912,6 +3677,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
     tracker.record_request(
         model="gpt-4o",
         input_tokens=200,
+        local_input_tokens=200,
         tokens_saved=50,
         session_id="f-511",
         timestamp=t0 + timedelta(seconds=513),
@@ -2943,6 +3709,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
         worker_a.record_request(
             model="gpt-4o",
             input_tokens=100 + i,
+            local_input_tokens=100 + i,
             tokens_saved=10,
             session_id=f"a-{i:03d}",
             timestamp=t0 + timedelta(seconds=i),
@@ -2955,6 +3722,7 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
     worker_b.record_request(
         model="gpt-4o",
         input_tokens=300,
+        local_input_tokens=300,
         tokens_saved=30,
         session_id="b-latest",
         timestamp=t0 + timedelta(seconds=400),
@@ -2976,6 +3744,253 @@ def test_pending_session_deltas_bounded_during_deferred_and_failed_saves_and_ret
     for i in range(45, 300):
         row = reloaded_merge.session_response(f"a-{i:03d}")
         assert row is not None and row["requests"] == 1
+
+
+def test_anthropic_tool_result_nested_media_falls_back_to_estimated_basis(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.anthropic import (
+        _anthropic_has_non_text_media,
+        _complete_anthropic_local_input_tokens,
+    )
+
+    class _StubTokenizer:
+        def count_text(self, _text: str) -> int:
+            return 0
+
+    tokenizer = _StubTokenizer()
+    image_block = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "abc"},
+    }
+    doc_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": "pdf"},
+    }
+
+    direct_image = {"messages": [{"role": "user", "content": [image_block]}]}
+    direct_doc = {"messages": [{"role": "user", "content": [doc_block]}]}
+    tool_result_image_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_img_list",
+                        "content": [{"type": "text", "text": "screenshot"}, image_block],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_image_dict = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_img_dict",
+                        "content": image_block,
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_doc_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_doc_list",
+                        "content": [doc_block],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_result_doc_dict = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_doc_dict",
+                        "content": doc_block,
+                    }
+                ],
+            }
+        ]
+    }
+    nested_container_doc = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_nested_doc",
+                        "content": [
+                            {
+                                "type": "web_fetch_result",
+                                "content": doc_block,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    nested_tool_result_image = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_outer",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu_inner",
+                                "content": [image_block],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    for media_body in (
+        direct_image,
+        direct_doc,
+        tool_result_image_list,
+        tool_result_image_dict,
+        tool_result_doc_list,
+        tool_result_doc_dict,
+        nested_container_doc,
+        nested_tool_result_image,
+    ):
+        assert _anthropic_has_non_text_media(media_body) is True
+        assert (
+            _complete_anthropic_local_input_tokens(
+                tokenizer, 600, media_body, deferred_billed_eagerly=True
+            )
+            is None
+        )
+
+    tool_result_text_str = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_txt", "content": "ok"}],
+            }
+        ]
+    }
+    tool_result_text_list = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_txt_list",
+                        "content": [{"type": "text", "text": "ok"}],
+                    }
+                ],
+            }
+        ]
+    }
+    tool_use_image_input = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "render",
+                        "input": {"type": "image"},
+                    }
+                ],
+            }
+        ]
+    }
+    for text_body in (tool_result_text_str, tool_result_text_list, tool_use_image_input):
+        assert _anthropic_has_non_text_media(text_body) is False
+        assert (
+            _complete_anthropic_local_input_tokens(
+                tokenizer, 600, text_body, deferred_billed_eagerly=True
+            )
+            == 600
+        )
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "anthropic_media.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        for session_id, req_id, media_body in (
+            ("anth-tool-result-image", "req-anth-tr-img", tool_result_image_list),
+            ("anth-tool-result-doc", "req-anth-tr-doc", tool_result_doc_list),
+        ):
+            local_tokens = _complete_anthropic_local_input_tokens(
+                tokenizer, 600, media_body, deferred_billed_eagerly=True
+            )
+            assert local_tokens is None
+            asyncio.run(
+                emit_request_outcome(
+                    proxy,
+                    RequestOutcome(
+                        request_id=req_id,
+                        provider="anthropic",
+                        model="claude-sonnet-4-5",
+                        original_tokens=1000,
+                        optimized_tokens=600,
+                        provider_input_tokens=1600,
+                        session_local_input_tokens=local_tokens,
+                        output_tokens=20,
+                        tokens_saved=400,
+                        attempted_input_tokens=1000,
+                        tags={SESSION_TAG: session_id},
+                    ),
+                )
+            )
+            row = proxy.metrics.savings_tracker.session_response(session_id)
+            assert row is not None
+            assert row["savings_percent_basis"] == "estimated"
+            assert row["total_input_tokens"] == 1600
+            assert row["savings_percent"] == pytest.approx(20.0)
+
+        text_local_tokens = _complete_anthropic_local_input_tokens(
+            tokenizer, 600, tool_result_text_list, deferred_billed_eagerly=True
+        )
+        assert text_local_tokens == 600
+        asyncio.run(
+            emit_request_outcome(
+                proxy,
+                RequestOutcome(
+                    request_id="req-anth-tr-text",
+                    provider="anthropic",
+                    model="claude-sonnet-4-5",
+                    original_tokens=1000,
+                    optimized_tokens=600,
+                    provider_input_tokens=1600,
+                    session_local_input_tokens=text_local_tokens,
+                    output_tokens=20,
+                    tokens_saved=400,
+                    attempted_input_tokens=1000,
+                    tags={SESSION_TAG: "anth-tool-result-text"},
+                ),
+            )
+        )
+        text_row = proxy.metrics.savings_tracker.session_response("anth-tool-result-text")
+        assert text_row is not None
+        assert text_row["savings_percent_basis"] == "local"
+        assert text_row["savings_percent"] == pytest.approx(40.0)
 
 
 def test_extract_tags_reserves_internal_session_and_headroom_tags(tmp_path, monkeypatch):
@@ -3066,6 +4081,45 @@ def test_extract_tags_reserves_internal_session_and_headroom_tags(tmp_path, monk
         assert set(proxy.metrics.savings_tracker._sessions_snapshot_locked().keys()) == {"native"}
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "function_call_output", "output": [{"type": "input_image", "file_id": "f"}]},
+        {"type": "function_call_output", "output": [{"type": "input_file", "file_id": "f"}]},
+        {"type": "custom_tool_call_output", "output": [{"type": "input_image", "file_id": "f"}]},
+        {"type": "computer_call_output", "output": {"type": "computer_screenshot", "file_id": "f"}},
+        {"type": "image_generation_call", "result": "aGk="},
+    ],
+)
+def test_responses_media_in_tool_output_falls_back_to_estimated_basis(item):
+    from headroom.proxy.handlers.openai import (
+        _complete_openai_responses_local_input_tokens,
+        _responses_has_non_text_media,
+    )
+
+    body = {"input": [{"call_id": "a", **item}]}
+    assert _responses_has_non_text_media(body) is True
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None, body, base_tokens=600, recount_messages=False, include_tools=False
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("output", ["done", [{"type": "input_text", "text": "done"}]])
+def test_responses_text_tool_output_keeps_local_count(output):
+    from headroom.proxy.handlers.openai import _complete_openai_responses_local_input_tokens
+
+    body = {"input": [{"type": "function_call_output", "call_id": "a", "output": output}]}
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None, body, base_tokens=600, recount_messages=False, include_tools=False
+        )
+        == 600
+    )
+
+
 def test_openai_chat_replayed_assistant_audio_uses_estimated_basis(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -3153,3 +4207,106 @@ def test_unreadable_sibling_snapshot_defers_save_until_recovery(
 
     sessions = json.loads(path.read_text())["sessions"]
     assert {key: row["tokens_saved"] for key, row in sessions.items()} == {"a": 400, "b": 100}
+
+
+class _SchemaTokenizer:
+    def count_messages(self, _messages):
+        return 100
+
+    def count_text(self, _text: str) -> int:
+        return 40
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"functions": [{"name": "lookup", "parameters": {"type": "object"}}]},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "r"}}},
+    ],
+)
+def test_openai_chat_local_input_counts_forwarded_schemas(extra):
+    from headroom.proxy.handlers.openai import (
+        _chat_has_countable_schemas,
+        _complete_openai_chat_local_input_tokens,
+    )
+
+    body = {"messages": [{"role": "user", "content": "hi"}], **extra}
+    assert _chat_has_countable_schemas(body) is True
+    assert _complete_openai_chat_local_input_tokens(_SchemaTokenizer(), 600, body) == 640
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"prompt": {"id": "pmpt_1"}}, {"text": {"format": {"type": "json_schema"}}}],
+)
+def test_responses_uncounted_prompt_inputs_use_estimated_basis(extra):
+    from headroom.proxy.handlers.openai import _complete_openai_responses_local_input_tokens
+
+    assert (
+        _complete_openai_responses_local_input_tokens(
+            None,
+            {"input": "hi", **extra},
+            base_tokens=600,
+            recount_messages=False,
+            include_tools=False,
+        )
+        is None
+    )
+
+
+def test_anthropic_and_gemini_output_schemas_use_estimated_basis():
+    from headroom.proxy.handlers.anthropic import _complete_anthropic_local_input_tokens
+    from headroom.proxy.handlers.gemini import _complete_gemini_local_input_tokens
+
+    for extra in (
+        {"output_config": {"format": {"type": "json_schema"}}},
+        {"output_format": {"type": "json_schema"}},
+    ):
+        anthropic = {"messages": [], **extra}
+        assert _complete_anthropic_local_input_tokens(_SchemaTokenizer(), 600, anthropic) is None
+    for key in ("responseSchema", "responseJsonSchema", "response_schema"):
+        gemini = {"contents": [], "generationConfig": {key: {"type": "object"}}}
+        assert _complete_gemini_local_input_tokens(_SchemaTokenizer(), gemini) is None
+
+
+def test_streaming_continuation_usage_drops_the_local_session_basis(tmp_path, monkeypatch):
+    from headroom.proxy.handlers.streaming import _add_round_usage
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "savings.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(cache_enabled=False, rate_limit_enabled=False, log_requests=False)
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        stream_state = {
+            "input_tokens": 600,
+            "output_tokens": 25,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "ttfb_ms": 10.0,
+            "total_bytes": 120,
+        }
+        _add_round_usage(stream_state, {"input_tokens": 1000})
+        asyncio.run(
+            proxy._finalize_stream_response(
+                body={"messages": [{"role": "user", "content": "hi"}]},
+                provider="openai",
+                model="gpt-4o",
+                request_id="req-stream-continued",
+                original_tokens=1000,
+                optimized_tokens=600,
+                tokens_saved=400,
+                session_local_input_tokens=600,
+                transforms_applied=[],
+                optimization_latency=1.0,
+                stream_state=stream_state,
+                start_time=0.0,
+                tags={SESSION_TAG: "stream-continued"},
+            )
+        )
+        row = proxy.metrics.savings_tracker.session_response("stream-continued")
+        assert row is not None
+        assert row["total_input_tokens"] == 1600
+        assert row["savings_percent"] == pytest.approx(20.0)
+        assert row["savings_percent_basis"] == "estimated"
