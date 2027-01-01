@@ -1128,7 +1128,21 @@ class CodexWriter(ContextWriter):
 
 
 class GeminiWriter(ContextWriter):
-    """Writes learned patterns to GEMINI.md for Gemini CLI."""
+    """Writes learned patterns to GEMINI.md or context target for Gemini CLI & Antigravity."""
+
+    def __init__(self, context_target: str | None = None) -> None:
+        self._context_target = context_target
+
+    def set_context_target(self, context_target: str | None) -> None:
+        """Override where CONTEXT_FILE recommendations are written."""
+        self._context_target = context_target
+
+    def context_path(self, project: ProjectInfo) -> Path:
+        """Return the file CONTEXT_FILE recommendations are written to."""
+        if self._context_target is not None:
+            target = Path(self._context_target).expanduser()
+            return target if target.is_absolute() else project.project_path / target
+        return project.context_file or (project.project_path / "GEMINI.md")
 
     def write(
         self,
@@ -1142,14 +1156,17 @@ class GeminiWriter(ContextWriter):
         if not recommendations:
             return result
 
-        gemini_md = project.context_file or (project.project_path / "GEMINI.md")
-        _write_block(
-            result,
-            gemini_md,
-            recommendations,
-            dry_run,
-            root=_project_write_root(gemini_md, project.project_path),
-        )
+        gemini_md = self.context_path(project)
+        root = _project_write_root(gemini_md, project.project_path)
+        if (
+            root is None
+            and self._context_target is not None
+            and not Path(self._context_target).expanduser().is_absolute()
+            and project.project_path != Path.home()
+        ):
+            # A relative --target must stay inside the project root.
+            root = project.project_path
+        _write_block(result, gemini_md, recommendations, dry_run, root=root)
 
         return result
 

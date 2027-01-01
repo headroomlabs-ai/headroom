@@ -2495,12 +2495,13 @@ class TestProjectSymlinkSafety:
 
         assert list(outside_dir.iterdir()) == []
 
-    def test_writer_refuses_relative_target_escaping_project(self, tmp_path):
+    @pytest.mark.parametrize("writer_cls", [ClaudeCodeWriter, GeminiWriter])
+    def test_writer_refuses_relative_target_escaping_project(self, tmp_path, writer_cls):
         proj = _project(tmp_path)
         recs = [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")]
 
         with pytest.raises(OSError, match="outside"):
-            ClaudeCodeWriter(context_target="../outside/NOTES.md").write(recs, proj, dry_run=False)
+            writer_cls(context_target="../outside/NOTES.md").write(recs, proj, dry_run=False)
 
         assert not (tmp_path / "outside" / "NOTES.md").exists()
 

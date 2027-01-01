@@ -91,6 +91,7 @@ class LoopPattern:
     is_error_loop: bool
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
+    cwd: str = ""  # Working directory of a shell loop, "" when it has none
 
     @property
     def kind(self) -> str:
@@ -176,14 +177,32 @@ def _canonical_signature(tc: ToolCall) -> str:
     return f"{tc.name.lower()}::{raw}"
 
 
-def _group_key(signature: str) -> str:
-    """Fixed-size grouping key for a canonical signature.
+def _shell_cwd(tc: ToolCall) -> str:
+    """Working directory of a shell call without trailing separators, or "".
+
+    Kept out of the signature (which feeds fuzzy rule matching and is shown
+    nowhere) and out of its case/whitespace normalization: the same command in
+    another directory is separate work, and directories can differ by case.
+    """
+    if tc.name.lower() not in ("bash", "shell") or not isinstance(tc.input_data, dict):
+        return ""
+    cwd = tc.input_data.get("cwd")
+    if not isinstance(cwd, str):
+        return ""
+    cwd = cwd.strip()
+    return cwd.rstrip("/\\") or cwd  # a bare root stays "/"
+
+
+def _group_key(signature: str, cwd: str = "") -> str:
+    """Fixed-size grouping key for a canonical signature and working directory.
 
     The signature is lossless, so it can be as large as the tool input itself.
     Hashing keeps the grouping tables bounded regardless of input size; the
-    digest is never surfaced, only used to bucket identical signatures.
+    digest is never surfaced, only used to bucket identical signatures. The
+    NUL separator keeps the two fields from running into each other.
     """
-    return hashlib.blake2b(signature.encode("utf-8", "replace"), digest_size=16).hexdigest()
+    material = f"{signature}\x00{cwd}" if cwd else signature
+    return hashlib.blake2b(material.encode("utf-8", "replace"), digest_size=16).hexdigest()
 
 
 def _fuzzy_signature(signature: str) -> str:
@@ -263,7 +282,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(sig)
+            key = _group_key(sig, _shell_cwd(tc))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by
@@ -300,6 +319,7 @@ def detect_loops(
                 is_error_loop=is_error_loop,
                 wasted_tokens=wasted,
                 msg_indices=sorted(c.msg_index for c in calls),
+                cwd=_shell_cwd(calls[0]),
             )
         )
 
@@ -333,8 +353,9 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
     used = sum(len(ln) + 1 for ln in header)  # each line plus its newline
     entries: list[str] = []
     for lp in loops:
+        where = f" (in {lp.cwd})" if lp.cwd else ""
         entry = (
-            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
+            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}"{where} '
             f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
             f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
         )
@@ -353,6 +374,168 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+# A directory name ends where no word character follows, nor a dot that starts
+# an extension (``app.py`` is a file, ``app.`` ends a sentence).
+_NAME_END = r"(?![\w-]|\.[\w-])"
+# A quoted command ends where its last word does not run on into an extension,
+# a child path or a script suffix (``app.py``, ``tests/unit``, ``test:watch``).
+_COMMAND_END = r"(?![\w-]|[.:][\w-]|[/\\][\w.-])"
+
+
+def _mentions(needle: str, text: str) -> bool:
+    """Whether *needle* occurs in *text* as a whole word or path."""
+    return re.search(rf"(?<![\w-]){re.escape(needle)}{_NAME_END}", text) is not None
+
+
+def _names_path(path: str, text: str) -> bool:
+    """Whether *text* names *path* completely: a terminal separator may follow,
+    but not one that continues into a child component."""
+    pattern = rf"(?<![\w-]){re.escape(path)}{_NAME_END}(?![/\\](?:[\w-]|\.[\w.-]))"
+    return re.search(pattern, text) is not None
+
+
+def _loop_commands(lp: LoopPattern) -> tuple[str, str]:
+    """A loop's command as its signature normalized it and as the digest showed
+    it, both lowercased and whitespace-collapsed, for masking in rule text."""
+    sample = lp.sample_input.removesuffix("...")
+    return lp.signature.partition("::")[2], " ".join(sample.split()).lower()
+
+
+def _canonical_text(text: str) -> str:
+    """*text* normalized the way :func:`_canonical_signature` normalizes a
+    shell command, so a quoted ``head -n 50 logs`` reads ``head logs``."""
+    return " ".join(_INT_RE.sub("N", _PAGINATION_RE.sub(" ", text)).split()).lower()
+
+
+_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+
+
+def _reorders(quoted: str, command: str) -> bool:
+    """Whether *quoted* is *command* with its block of flags moved, as in
+    ``pytest tests -q`` for ``pytest -q tests``. Flags and other words each
+    keep their order, and the flags must be one contiguous run in both: a
+    flag's value cannot be told from an operand, so ``grep -e foo -i file``
+    is not ``grep -i foo -e file``, nor is ``cp a b`` the same as ``cp b a``.
+    The run must also end one of the two, since a flag that ends a command
+    takes no value: ``grep -e error logs`` is not ``grep error -e logs``.
+    A ``--`` never moves, as it makes the words after it operands: in
+    ``git diff -- main`` ``main`` is a path, in ``git diff main --`` a branch."""
+
+    def parts(words: list[str]) -> tuple[list[str], list[str], bool] | None:
+        at = [i for i, w in enumerate(words) if w.startswith("-")]
+        if not at or at[-1] - at[0] + 1 != len(at) or "--" in words:
+            return None
+        flags = [words[i] for i in at]
+        return [w for w in words if not w.startswith("-")], flags, at[-1] == len(words) - 1
+
+    q, c = parts(quoted.split()), parts(command.split())
+    return q is not None and c is not None and q[:2] == c[:2] and (q[2] or c[2])
+
+
+def _complete_signatures(
+    text: str, matches: list[LoopPattern], all_tokens: set[str]
+) -> tuple[set[str], list[tuple[str, set[str]]]]:
+    """Signatures among *matches* whose whole command rule *text* spells out,
+    and per code span the shell signatures it spells out whole.
+
+    A shell command is spelled out when it, or a variant sharing its
+    signature, appears as one phrase, so prose words that merely cover its
+    tokens ("run ... per build") do not spell out ``npm run build``. A
+    command stored cut at the signature limit matches as a prefix; an uncut
+    one also matches a code span that moves its flags (:func:`_reorders`).
+    A command found only inside a longer spelled-out one (``npm test``
+    within ``npm test --watch``) is not spelled out. Other tools' inputs have no word
+    order, so all of their signature's tokens appearing (*all_tokens*) counts.
+
+    Each code span comes back as written (lowercased, whitespace-collapsed,
+    as :func:`_directory_match` reads text) with the signatures it equals or
+    reorders, so loops one quote names can be ranked together and the quote
+    masked from their directory lookup.
+    """
+    canonical = _canonical_text(text)
+    # Normalization leaves backticks alone, so both texts hold the same spans.
+    quotes = [
+        (" ".join(raw.group(1).lower().split()), span.group(1), span.span(1))
+        for raw, span in zip(
+            _CODE_SPAN_RE.finditer(text), _CODE_SPAN_RE.finditer(canonical), strict=True
+        )
+    ]
+    quoted: list[set[str]] = [set() for _ in quotes]
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for lp in matches:
+        if not lp.signature.startswith(("bash::", "shell::")):
+            continue
+        body, sample = _loop_commands(lp)
+        for form, cut in (
+            (body, len(body) >= _SIGNATURE_MATCH_LIMIT),
+            (sample, lp.sample_input.endswith("...")),
+        ):
+            needle = _canonical_text(form)
+            if needle:
+                end = "" if cut else _COMMAND_END
+                pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
+                found = [m.span() for m in re.finditer(pattern, canonical)]
+                # A cut form is shared by commands that differ past the cut,
+                # so only a whole command ties a quote to its loop.
+                for members, (_, span_text, at) in zip(quoted, quotes, strict=True):
+                    if cut:
+                        continue
+                    if span_text == needle:
+                        members.add(lp.signature)
+                    elif _reorders(span_text, needle):
+                        members.add(lp.signature)
+                        found.append(at)
+                spans.setdefault(lp.signature, []).extend(found)
+
+    def inside_longer(span: tuple[int, int], sig: str) -> bool:
+        start, end = span
+        return any(
+            s <= start and end <= e and e - s > end - start
+            for other, found in spans.items()
+            if other != sig
+            for s, e in found
+        )
+
+    shell = {
+        sig for sig, found in spans.items() if any(not inside_longer(span, sig) for span in found)
+    }
+    named = [(raw, members) for (raw, _, _), members in zip(quotes, quoted, strict=True) if members]
+    return shell | all_tokens, named
+
+
+def _directory_match(text: str, cwd: str, commands: tuple[str, ...]) -> int:
+    """How specifically rule *text* names *cwd*, most specific highest.
+
+    3: the complete path as written; 2: the complete path ignoring case; 1:
+    only its last component; 0: not at all. Before the last component is
+    looked for, standalone mentions of the loop's own *commands* (its
+    signature body and the sample the digest showed) are masked, so
+    ``make test`` does not name a directory called ``test``. A multiword
+    command is masked with an optional trailing separator on its last operand
+    (``ls -l logs/``); a one-word command followed by a separator (``make/``)
+    is a directory reference and stays, as does one inside a longer word
+    (``makefile``).
+    """
+    path = cwd.rstrip("/\\")
+    if not path:
+        return 0
+    haystack = " ".join(text.lower().split())  # commands are whitespace-collapsed too
+    # A one-component path can equal a command operand, which only masking
+    # below tells apart, so full-path ranks need a separator in the path.
+    if re.search(r"[/\\]", path):
+        if _names_path(path, text):
+            return 3
+        if _names_path(path.lower(), haystack):
+            return 2
+    path = path.lower()
+    for command in commands:
+        if command:
+            tail = r"[/\\]?(?![\w/\\-])" if " " in command else r"(?![\w/\\-])"
+            haystack = re.sub(rf"(?<![\w-]){re.escape(command)}{tail}", " ", haystack)
+    base = re.split(r"[/\\]", path)[-1]
+    return 1 if base and _mentions(base, haystack) else 0
+
+
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
     """Boost recommendations that address a detected loop, in place.
 
@@ -362,12 +545,18 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     tokens and tag it as loop-derived. Because measured loop waste aggregates
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
+
+    When the same shell command loops in several directories, a rule that
+    names one of them is credited with that directory's loop only; an exact
+    full path outranks a case-folded one, which outranks a bare last component.
     """
     if not loops:
         return
     for rec in recommendations:
-        haystack = f"{rec.section} {rec.content}".lower()
-        best: LoopPattern | None = None
+        text = f"{rec.section} {rec.content}"
+        haystack = text.lower()
+        matches: list[LoopPattern] = []
+        all_tokens: set[str] = set()
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
@@ -376,8 +565,45 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # Require a majority of the signature's salient tokens to appear so
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if best is None or lp.wasted_tokens > best.wasted_tokens:
-                    best = lp
+                matches.append(lp)
+                if overlap == len(sig_tokens) and not lp.signature.startswith(
+                    ("bash::", "shell::")
+                ):
+                    all_tokens.add(lp.signature)
+        # A rule that spells out a loop's whole command is about that command,
+        # not about a sibling sharing one word (``npm test`` vs ``npm install``).
+        complete, quotes = _complete_signatures(text, matches, all_tokens)
+        matches = [lp for lp in matches if lp.signature in complete] or matches
+        # Loops sharing a signature are variants of one command (pagination,
+        # integers), so each is masked with every variant's rendering. A
+        # quote that spells out several signatures (moved flags) makes them
+        # variants of one command too, masked with that quote as written.
+        group = {lp.signature: lp.signature for lp in matches}
+        variants: dict[str, set[str]] = {}
+        for lp in matches:
+            variants.setdefault(lp.signature, set()).update(_loop_commands(lp))
+        for raw, members in quotes:
+            members &= group.keys()
+            if not members:
+                continue
+            merged = {group[sig] for sig in members}
+            for sig in group:
+                if group[sig] in merged:
+                    group[sig] = min(merged)
+            for sig in members:
+                variants[sig].add(raw)
+        masks = {
+            sig: tuple(sorted(forms, key=len, reverse=True)) for sig, forms in variants.items()
+        }
+        ranked = [(_directory_match(text, lp.cwd, masks[lp.signature]), lp) for lp in matches]
+        # Directory rank narrows only among loops of the same command; loops of
+        # different commands compete on measured waste alone.
+        top: dict[str, int] = {}
+        for rank, lp in ranked:
+            key = group[lp.signature]
+            top[key] = max(top.get(key, 0), rank)
+        pool = [lp for rank, lp in ranked if rank == top[group[lp.signature]]]
+        best = max(pool, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True
