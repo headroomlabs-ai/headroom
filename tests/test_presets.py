@@ -429,3 +429,15 @@ def test_compressor_selection_limits_lite_on_v1_compress(compressors, lite, cut,
     sent = response.json()["messages"][2]["content"]
     assert "Successfully installed foo" in sent
     assert ("router:kompress_lite" in response.json()["transforms_applied"]) is cut
+
+
+def test_a_bad_lite_rule_file_stops_only_a_router_that_runs_lite(monkeypatch):
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    monkeypatch.setenv("HEADROOM_LITE_RULES", "/missing.yaml")
+
+    # What `--compressor smart_crusher` builds, with the proxy's disk cache on.
+    ContentRouter(ContentRouterConfig(enable_lite=False, result_cache_disk=True))
+    with pytest.raises(ConfigurationError, match="missing.yaml"):
+        ContentRouter(ContentRouterConfig(result_cache_disk=True))

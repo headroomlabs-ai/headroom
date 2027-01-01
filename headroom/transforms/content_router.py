@@ -2575,7 +2575,7 @@ def _config_namespace(config: Any) -> str:
     h = hashlib.blake2b(digest_size=8)
     h.update(
         f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}"
-        f"|lite={lite.ruleset_version()}".encode()
+        f"|lite={lite.ruleset_version() if config.enable_lite else ''}".encode()
     )
     return h.hexdigest() + ":"
 
