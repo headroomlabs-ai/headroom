@@ -3433,9 +3433,14 @@ class OpenAIHandlerMixin:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") not in ("function_call", "custom_tool_call"):
+            # A native call has no name field: its type is its name.
+            native_name = {
+                "apply_patch_call": "apply_patch",
+                "local_shell_call": "local_shell",
+            }.get(str(item.get("type")))
+            if not native_name and item.get("type") not in ("function_call", "custom_tool_call"):
                 continue
-            name = item.get("name")
+            name = native_name or item.get("name")
             call_id = item.get("call_id")
             if name:
                 # Hermes deferred tools arrive wrapped as `tool_call` with
@@ -3512,34 +3517,34 @@ class OpenAIHandlerMixin:
         )
 
         read_command_by_call_id: dict[str, str] = {}
-        if read_protection_enabled():
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                item_type = item.get("type")
-                if item_type == "function_call":
-                    command = _tool_call_command_text(item.get("arguments"))
-                elif item_type == "local_shell_call":
-                    command = _tool_call_command_text(item.get("action"))
-                elif item_type == "custom_tool_call":
-                    # One script can run several commands; its single output is a
-                    # read when any of them is, or when one's cmd is not a string
-                    # literal and so might be (over-protecting only costs savings).
-                    commands = _custom_tool_call_commands(item.get("input"))
-                    command = next(
-                        (c for c in commands if c is not None and _is_read_command(c)),
-                        "exec_command(<cmd not a string literal>)" if None in commands else "",
-                    )
-                else:
-                    continue
-                call_id = item.get("call_id")
-                if (
-                    command
-                    and isinstance(call_id, str)
-                    and call_id
-                    and (item_type == "custom_tool_call" or _is_read_command(command))
-                ):
-                    read_command_by_call_id[call_id] = command
+        protect_reads = read_protection_enabled()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "function_call":
+                command = _tool_call_command_text(item.get("arguments"))
+            elif item_type == "local_shell_call":
+                command = _tool_call_command_text(item.get("action"))
+            elif item_type == "custom_tool_call":
+                # One script can run several commands; its single output is a
+                # read when any of them is, or when one's cmd is not a string
+                # literal and so might be (over-protecting only costs savings).
+                commands = _custom_tool_call_commands(item.get("input"))
+                command = next(
+                    (c for c in commands if c is not None and _is_read_command(c)),
+                    "exec_command(<cmd not a string literal>)" if None in commands else "",
+                )
+            else:
+                continue
+            call_id = item.get("call_id")
+            if (
+                command
+                and isinstance(call_id, str)
+                and call_id
+                and (item_type == "custom_tool_call" or _is_read_command(command))
+            ):
+                read_command_by_call_id[call_id] = command
         # Outputs protected by read-command detection. Also unioned into the
         # cross-turn dedup protection set below: a [↑…] fold of a read would
         # break the exact-bytes contract just like lossy compression would.
@@ -3569,7 +3574,11 @@ class OpenAIHandlerMixin:
                 call_id = item.get("call_id")
                 if isinstance(call_id, str) and call_id in headroom_retrieve_call_ids:
                     continue
-                if isinstance(call_id, str) and call_id in read_command_by_call_id:
+                if (
+                    protect_reads
+                    and isinstance(call_id, str)
+                    and call_id in read_command_by_call_id
+                ):
                     # Finalize by CONTENT (same gate as ContentRouter.apply):
                     # protect unless the output is confidently non-code DATA.
                     if _read_output_should_be_protected(
@@ -3965,6 +3974,34 @@ class OpenAIHandlerMixin:
                 tokens_saved_total += dd_saved
                 if "router:responses_cross_turn_dedup" not in transforms:
                     transforms.append("router:responses_cross_turn_dedup")
+
+        # After dedup: a short name means something else in each output. An output
+        # sent without its call (previous_response_id) may be a file read, so it stays.
+        nameable_call_ids = {
+            item["call_id"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type")
+            in ("function_call", "local_shell_call", "custom_tool_call", "apply_patch_call")
+            and isinstance(item.get("call_id"), str)
+            and item["call_id"]
+        } - (read_command_by_call_id.keys() | byte_exact_call_ids | excluded_call_ids)
+        for item_idx, slot_ref, _original in candidates:
+            named_item = updated_items[item_idx]
+            if (
+                named_item.get("type") not in self.OPENAI_RESPONSES_OUTPUT_TYPES
+                or not isinstance(named_item.get("call_id"), str)
+                or named_item["call_id"] not in nameable_call_ids
+            ):
+                continue
+            named = router.named_repeats(
+                {slot: text for text, slot in _slot_texts(named_item)}.get(slot_ref), tokenizer
+            )
+            if named is not None and _set_slot_text(named_item, slot_ref, named[0]):
+                modified = True
+                tokens_saved_total += named[1]
+                if "router:name_repeats" not in transforms:
+                    transforms.append("router:name_repeats")
 
         return (
             updated,

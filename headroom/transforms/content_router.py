@@ -116,9 +116,11 @@ from .lossless_provider import (
 )
 from .mixed_content import ContentSection, mixed_content_indicators
 from .relevance_split import build_relevance_query, plan_relevance_split, segment
+from .repeat_names import name_repeats
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
+    from .compression_units import TokenCounterLike
     from .kompress_remote import RemoteKompressBatch
 
 logger = logging.getLogger(__name__)
@@ -7699,8 +7701,107 @@ class ContentRouter(Transform):
             from ..cache.compression_store import request_compression_store
 
             with request_compression_store(explicit_store):
-                return self._apply(messages, tokenizer, **kwargs)
-        return self._apply(messages, tokenizer, **kwargs)
+                result = self._apply(messages, tokenizer, **kwargs)
+        else:
+            result = self._apply(messages, tokenizer, **kwargs)
+        if os.environ.get("HEADROOM_NAME_REPEATS") == "1":
+            self._name_repeats(
+                messages,
+                result,
+                tokenizer,
+                kwargs.get("frozen_message_count") or 0,
+                {int(i) for i in kwargs.get("protect") or ()},
+            )
+        return result
+
+    def named_repeats(self, text: Any, tokenizer: TokenCounterLike) -> tuple[str, int] | None:
+        """One tool output with its long repeats named, and the tokens that saves.
+
+        ``None`` when HEADROOM_NAME_REPEATS is not ``1`` or naming gains nothing.
+        Callers leave out file reads and excluded tools, whose bytes the agent
+        edits by exact match, and call this after cross-turn dedup: ``§1`` means
+        something else in each output, so dedup must never compare named lines.
+        """
+        if os.environ.get("HEADROOM_NAME_REPEATS") != "1" or not isinstance(text, str):
+            return None
+        named = name_repeats(text)
+        if named == text or self._looks_like_diff(text):
+            return None
+        if text.lstrip()[:1] in ("{", "[", '"'):
+            try:
+                json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return None  # a caller may parse it
+        gain = tokenizer.count_text(text) - tokenizer.count_text(named)
+        return (named, gain) if gain > 0 else None
+
+    def _name_repeats(
+        self,
+        originals: list[dict[str, Any]],
+        result: TransformResult,
+        tokenizer: Tokenizer,
+        frozen: int,
+        protect: set[int],
+    ) -> None:
+        """Run :meth:`named_repeats` over the new tool outputs, after every other fold."""
+        names = self._build_tool_name_map(originals)
+        arguments: dict[str, Any] = {}
+        for message in originals:
+            content = message.get("content")
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    arguments[block.get("id", "")] = block.get("input")
+            for call in message.get("tool_calls") or []:
+                arguments[call.get("id", "")] = (call.get("function") or {}).get("arguments")
+        configured = self.config.exclude_tools
+        excluded = {
+            *(DEFAULT_EXCLUDE_TOOLS if configured is None else configured),
+            *DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
+            "headroom_retrieve",
+        }
+
+        def named(call_id: Any, text: Any) -> str | None:
+            name = names.get(call_id)
+            if (
+                not name
+                or is_tool_excluded(name, excluded)
+                or _is_read_command(_tool_call_command_text(arguments.get(call_id)))
+            ):
+                return None
+            found = self.named_repeats(text, tokenizer)
+            if found is None:
+                return None
+            result.tokens_after -= found[1]
+            result.transforms_applied.append("router:name_repeats")
+            return found[0]
+
+        for index, message in enumerate(result.messages):
+            if index < frozen or index in protect:
+                continue
+            content = message.get("content")
+            if message.get("role") == "tool":
+                text = named(message.get("tool_call_id"), content)
+                if text is not None:
+                    result.messages[index] = {**message, "content": text}
+                continue
+            if not isinstance(content, list):
+                continue
+            blocks = list(content)
+            for at, block in enumerate(blocks):
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                body = block.get("content")
+                inner = body[0] if isinstance(body, list) and len(body) == 1 else None
+                text = named(
+                    block.get("tool_use_id"), inner.get("text") if isinstance(inner, dict) else body
+                )
+                if text is not None:
+                    new = [{**inner, "text": text}] if isinstance(inner, dict) else text
+                    blocks[at] = {**block, "content": new}
+            if blocks != content:
+                result.messages[index] = {**message, "content": blocks}
 
     def _apply(
         self,
