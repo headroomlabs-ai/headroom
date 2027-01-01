@@ -87,8 +87,9 @@ def _applied(turn: list[dict], config: dict | None = None, kwargs: dict | None =
     return str(router.apply(messages, tokenizer, **(kwargs or {})).messages)
 
 
-def _responses(name: str, command: str, *more: dict) -> str:
-    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+def _responses(name: str, command: str, *more: dict, exclude: set[str] | None = None) -> str:
+    config = ContentRouterConfig(enable_kompress=False, exclude_tools=exclude)
+    router = ContentRouter(config)
     handler = OpenAIHandlerMixin()
     handler.openai_pipeline = SimpleNamespace(transforms=[router])
     handler.openai_provider = SimpleNamespace(get_token_counter=lambda _model: _Words())
@@ -170,16 +171,32 @@ def test_operator_protections_hold(monkeypatch, wire, config, kwargs) -> None:
     assert "§1" not in wire("deploy", "ls", config, kwargs)
 
 
-def test_native_patch_results_are_named_when_their_call_is_present(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("call", "excluded", "copies"),
+    [
+        ("apply_patch", None, 1),
+        ("apply_patch", {"apply_patch"}, 12),
+        ("local_shell", None, 1),
+        ("local_shell", {"local_shell"}, 12),
+    ],
+)
+def test_native_calls_are_named_unless_excluded(monkeypatch, call, excluded, copies) -> None:
     monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
     other = COUNTS.replace("adapters", "importers")
     sent = _responses(
         "shell",
         "cat notes.txt",
-        {"type": "apply_patch_call", "call_id": "p1", "operation": {"type": "update_file"}},
-        {"type": "apply_patch_call_output", "call_id": "p1", "output": other},
+        {"type": f"{call}_call", "call_id": "p1"},
+        {"type": f"{call}_call_output", "call_id": "p1", "output": other},
+        exclude=excluded,
     )
-    assert sent.count(DIRECTORY.replace("adapters", "importers")) == 1
+    assert sent.count(DIRECTORY.replace("adapters", "importers")) == copies
+
+
+def test_a_configured_exclusion_holds_on_responses(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
+    assert "§1" in _responses("deploy", "ls")
+    assert "§1" not in _responses("deploy", "ls", exclude={"deploy"})
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])

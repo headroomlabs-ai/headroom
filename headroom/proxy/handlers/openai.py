@@ -3433,9 +3433,14 @@ class OpenAIHandlerMixin:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") not in ("function_call", "custom_tool_call"):
+            # A native call has no name field: its type is its name.
+            native_name = {
+                "apply_patch_call": "apply_patch",
+                "local_shell_call": "local_shell",
+            }.get(str(item.get("type")))
+            if not native_name and item.get("type") not in ("function_call", "custom_tool_call"):
                 continue
-            name = item.get("name")
+            name = native_name or item.get("name")
             call_id = item.get("call_id")
             if name:
                 # Hermes deferred tools arrive wrapped as `tool_call` with
@@ -3980,7 +3985,7 @@ class OpenAIHandlerMixin:
             in ("function_call", "local_shell_call", "custom_tool_call", "apply_patch_call")
             and isinstance(item.get("call_id"), str)
             and item["call_id"]
-        } - (read_command_by_call_id.keys() | byte_exact_call_ids)
+        } - (read_command_by_call_id.keys() | byte_exact_call_ids | excluded_call_ids)
         for item_idx, slot_ref, _original in candidates:
             named_item = updated_items[item_idx]
             if (
