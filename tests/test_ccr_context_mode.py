@@ -181,7 +181,8 @@ def test_a_held_copy_outlasts_its_ttl_and_other_requests(monkeypatch, clock, ext
         later = {"messages": [{"role": "user", "content": second}], **client_tool}
         assert _run(later, store_text=second) == {"refused": True}
         assert context_mode.SAVED.keys() == [KEY]
-        clock.now += 5
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS  # past the entry's own TTL too
+        assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
     clock.now += 0.5  # the time starts at release
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
     clock.now += 1
@@ -203,6 +204,25 @@ def test_an_id_the_model_wrote_does_not_evict_a_required_copy(monkeypatch) -> No
     assert context_mode.SAVED.keys() == [KEY]
     _run(body, reply=[f"see {second_key}"])  # and after A's request ended
     assert context_mode.SAVED.keys() == [KEY]
+
+
+def test_a_worker_that_outlives_its_request_reserves_nothing(monkeypatch) -> None:
+    """A timed-out compression goes on in its thread after the request ended."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    with _open_request(ORIGINAL, previous_response_id="r") as in_request:
+        pass
+    with pytest.raises(StorageError):
+        in_request(lambda: get_compression_store().store(ORIGINAL, "short"))
+    assert context_mode.SAVED.stats() == {"copy_entries": 0, "copy_bytes": 0}
+
+
+@pytest.mark.parametrize("bad", ["30m", "-5"])
+def test_a_bad_copy_setting_falls_back_to_the_default(monkeypatch, bad: str) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_TTL_SECONDS", bad)
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", bad)
+    _run(_request(previous_response_id="r"))
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
 
 
 def test_two_requests_can_hold_one_copy(monkeypatch, clock) -> None:
@@ -402,14 +422,17 @@ def test_expired_copies_are_freed_without_being_read(monkeypatch) -> None:
     assert context_mode.SAVED.keys() == []
 
 
-def test_v1_compress_replaces_dead_references() -> None:
+@pytest.mark.parametrize("optimize", [True, False])
+def test_v1_compress_replaces_dead_references_unless_told_not_to(optimize: bool) -> None:
     from headroom.proxy.server import ProxyConfig, create_app
 
     config = ProxyConfig(optimize=False, cache_enabled=False, rate_limit_enabled=False)
-    body = {"model": "gpt-4o", "messages": [{"role": "user", "content": _marker(DEAD)}]}
+    messages = [{"role": "user", "content": _marker(DEAD)}]
+    body = {"model": "gpt-4o", "messages": messages, "config": {"optimize": optimize}}
     with TestClient(
         create_app(config), client=("127.0.0.1", 1), base_url="http://127.0.0.1"
     ) as client:
         response = client.post("/v1/compress", json=body)
     assert response.status_code == 200
-    assert DEAD not in response.text
+    assert (response.json()["messages"] == messages) is not optimize
+    assert (DEAD in response.text) is not optimize

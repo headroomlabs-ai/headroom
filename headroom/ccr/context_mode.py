@@ -61,15 +61,30 @@ def _size(entry: CompressionEntry) -> int:
     return len(entry.original_content.encode("utf-8", "surrogatepass"))
 
 
+def _setting(name: str, default: int, least: int) -> int:
+    """An integer setting; a bad value must not cost a request its originals."""
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw or default)
+    except ValueError:
+        value = least - 1
+    if value < least:
+        logger.warning(
+            "%s=%r is not an integer of at least %d; using %d", name, raw, least, default
+        )
+        return default
+    return value
+
+
 def _limit(key: str, entry: CompressionEntry) -> int:
-    limit = int(os.getenv("HEADROOM_CCR_COPY_MAX_BYTES") or DEFAULT_COPY_MAX_BYTES)
+    limit = _setting("HEADROOM_CCR_COPY_MAX_BYTES", DEFAULT_COPY_MAX_BYTES, least=0)
     if _size(entry) > limit:
         logger.warning("CCR copy of %s exceeds %d bytes; not saved", safe_id(key), limit)
     return limit
 
 
 def _restarted(entry: CompressionEntry) -> CompressionEntry:
-    ttl = int(os.getenv("HEADROOM_CCR_COPY_TTL_SECONDS") or DEFAULT_COPY_TTL_SECONDS)
+    ttl = _setting("HEADROOM_CCR_COPY_TTL_SECONDS", DEFAULT_COPY_TTL_SECONDS, least=1)
     return replace(entry, created_at=time.time(), ttl=ttl)
 
 
@@ -100,8 +115,14 @@ class SavedCopy:
             self._drop(next(iter(self._entries)))
 
     def hold(self, key: str, entry: CompressionEntry, owner: RequestState) -> bool:
-        """Reserve a copy until ``owner`` ends; False when it does not fit."""
+        """Reserve a copy until ``owner`` ends; False when it does not fit.
+
+        Also False once ``owner`` ended: a timed-out compression keeps running
+        in its worker thread, and nothing would release what it holds.
+        """
         with self._lock:
+            if owner.ended:
+                return False
             self._purge()
             if key in self._held:
                 self._held[key][1].add(owner)
@@ -116,6 +137,7 @@ class SavedCopy:
     def release(self, owner: RequestState) -> None:
         """End ``owner``'s holds. A copy's time starts when its last hold ends."""
         with self._lock:
+            owner.ended = True
             for key in [k for k, (_, owners) in self._held.items() if owner in owners]:
                 entry, owners = self._held[key]
                 owners.discard(owner)
@@ -152,7 +174,7 @@ class SavedCopy:
     def get(self, key: str) -> CompressionEntry | None:
         with self._lock:
             if key in self._held:
-                return self._held[key][0]
+                return _restarted(self._held[key][0])  # the store checks its age
             entry = self._entries.get(key)
             if entry is not None and entry.is_expired():
                 self._drop(key)
@@ -211,6 +233,8 @@ class RequestState:
     no_resend: bool = False
     #: The client's own retrieval tool is answered without this request.
     own_tool: bool = False
+    #: Set when the request released its copies; it can hold no more.
+    ended: bool = False
     _history: HistoryIndex | None = None
 
     @property

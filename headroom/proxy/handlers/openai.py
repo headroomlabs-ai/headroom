@@ -13163,7 +13163,10 @@ class OpenAIHandlerMixin:
         try:
             original_body_bytes = await _read_request_body_bytes(request)
             body = _parse_request_json(original_body_bytes)
-            await apply_context_mode(original_body_bytes, body)
+            options = body.get("config")
+            # ``config.optimize: false`` gets its turn back as sent.
+            if not (isinstance(options, dict) and options.get("optimize") is False):
+                await apply_context_mode(original_body_bytes, body)
         except RequestBodyTooLarge:
             raise
         except Exception:
