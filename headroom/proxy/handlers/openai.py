@@ -11056,7 +11056,8 @@ class OpenAIHandlerMixin:
                             body, first_msg_received, first_msg_raw
                         )
                         first_frame.file_tools = ws_measures.file_tools_of(
-                            _unwrap_response_create_body(body)
+                            # As sent: a request hook may have changed its tools.
+                            _unwrap_response_create_body(json.loads(first_msg_raw))
                         )
                         ws_measures.sent(first_frame, _ws_create_lane(body))
                     await _send_upstream(first_msg_raw)
@@ -11579,7 +11580,7 @@ class OpenAIHandlerMixin:
                                         _inbound_frame_body, received_msg, msg
                                     )
                                     client_frame.file_tools = ws_measures.file_tools_of(
-                                        _unwrap_response_create_body(_inbound_frame_body)
+                                        _unwrap_response_create_body(_outbound_frame_body)
                                     )
                                     ws_measures.sent(
                                         client_frame, _ws_create_lane(_inbound_frame_body)

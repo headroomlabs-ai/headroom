@@ -482,7 +482,19 @@ async def test_ws_cut_names_a_file_by_the_tools_of_the_response_it_continues(tmp
         ({"tools": [{"type": "function", "name": "submit_report"}]}, 4, False),
         ({}, 5, False),
         ({}, "unknown", False),
+        ({"tools": [shell], "drop_shell": True}, 1, False),
+        ({}, 8, False),
     ]
+    compress = handler._compress_openai_responses_payload
+
+    def drop_the_shell(payload, **kwargs):
+        if payload.pop("drop_shell", None):  # a request hook
+            result = compress(payload, **kwargs)
+            result[0]["tools"] = []
+            return (result[0], True, *result[2:])
+        return compress(payload, **kwargs)
+
+    handler._compress_openai_responses_payload = drop_the_shell
     frames = []
     for i, (body, previous, _) in enumerate(turns):
         item = {"type": "custom_tool_call_output", "call_id": f"c{i}", "output": output}
