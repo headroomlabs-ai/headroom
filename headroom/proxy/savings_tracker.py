@@ -3419,7 +3419,13 @@ class SavingsTracker:
             with _exclusive_file_lock(lock_path):
                 sessions_to_write: dict[str, dict[str, Any]] | None = None
                 merge_base_to_write: dict[str, dict[str, Any]] = {}
-                current_stat = _stat_token(self._path)
+                # Any read failure other than "no file yet" must abort the save:
+                # writing without the sibling snapshot would erase its sessions.
+                # The outer handler keeps pending deltas for the next attempt.
+                try:
+                    current_stat = _stat_token_from_stat(self._path.stat())
+                except FileNotFoundError:
+                    current_stat = None
                 if current_stat is not None and current_stat != self._last_disk_stat:
                     try:
                         with open(self._path, encoding="utf-8") as handle:
@@ -3485,7 +3491,7 @@ class SavingsTracker:
                                     reference_time=ref_time,
                                 )
                             )
-                    except (OSError, json.JSONDecodeError):
+                    except json.JSONDecodeError:
                         pass
                 if sessions_to_write is None:
                     local_sessions = self._state.get("sessions", {})

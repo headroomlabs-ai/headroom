@@ -4103,3 +4103,38 @@ def test_openai_chat_replayed_assistant_audio_uses_estimated_basis(tmp_path, mon
         row = proxy.metrics.savings_tracker.session_response("chat-audio-sess")
         assert row is not None
         assert row["savings_percent_basis"] == "estimated"
+
+
+@pytest.mark.parametrize("failing_call", ["open", "stat"])
+def test_unreadable_sibling_snapshot_defers_save_until_recovery(
+    tmp_path, monkeypatch, failing_call
+):
+    import builtins
+
+    path = tmp_path / "savings.json"
+    first = SavingsTracker(path=str(path), save_flush_every=100)
+    first.record_request(model="gpt-4o", input_tokens=1000, tokens_saved=400, session_id="a")
+    second = SavingsTracker(path=str(path))
+    second.record_request(model="gpt-4o", input_tokens=500, tokens_saved=100, session_id="b")
+
+    def _fails(real):
+        def wrapper(target, *args, **kwargs):
+            if str(target) == str(path):
+                raise OSError("transient")
+            return real(target, *args, **kwargs)
+
+        return wrapper
+
+    with monkeypatch.context() as patch:
+        if failing_call == "open":
+            patch.setattr(builtins, "open", _fails(builtins.open))
+        else:
+            patch.setattr(type(path), "stat", _fails(type(path).stat))
+        first.flush()
+
+    assert set(json.loads(path.read_text())["sessions"]) == {"b"}
+
+    first.flush()
+
+    sessions = json.loads(path.read_text())["sessions"]
+    assert {key: row["tokens_saved"] for key, row in sessions.items()} == {"a": 400, "b": 100}
