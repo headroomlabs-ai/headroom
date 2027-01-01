@@ -106,6 +106,7 @@ from .content_detector import (
     _try_detect_structured_config,
 )
 from .content_detector import detect_content_type as _regex_detect_content_type
+from .cut_json import minify_cut_json, table_cut_json
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
 from .lossless_compaction import command_allows_cleanup, has_clock, terminal_cleanup
@@ -4982,6 +4983,7 @@ class ContentRouter(Transform):
         else ``(content, None)``.
         """
         from headroom.transforms.lossless_compaction import (
+            _lossless_compaction_enabled,
             compact_lossless,
             rust_lossless_pass,
         )
@@ -5052,6 +5054,11 @@ class ContentRouter(Transform):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
+        # Cut JSON is still labelled JSON, whose own compressors need it whole.
+        if _lossless_compaction_enabled() and not self._keeps_file_bytes(content, strategy):
+            for cut_json in (minify_cut_json(content), table_cut_json(content)):
+                if cut_json is not None and len(cut_json) < len(best):
+                    best, best_label = cut_json, "lossless_cut_json"
 
         # A registered lossless provider (headroom.transforms.lossless_provider)
         # competes on the GENERAL path too, not only on excluded-tool output via
