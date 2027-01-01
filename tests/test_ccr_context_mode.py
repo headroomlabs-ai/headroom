@@ -6,6 +6,8 @@ import gc
 import hashlib
 import json
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -136,15 +138,81 @@ def test_a_cut_does_not_evict_a_copy_an_earlier_request_needs(monkeypatch, extra
     assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock the test moves: ``clock.now += seconds``."""
+    fake = SimpleNamespace(now=time.time())
+    monkeypatch.setattr(time, "time", lambda: fake.now)
+    return fake
+
+
+@contextmanager
+def _open_request(text: str, **extra):
+    """A request in progress whose history holds ``text``; released at the end."""
+    body = {"messages": [{"role": "user", "content": text}], **extra}
+    state = context_mode.RequestState(path="/v1/responses")
+
+    def run(action):
+        token = context_mode._state.set(state)
+        try:
+            return action()
+        finally:
+            context_mode._state.reset(token)
+
+    run(lambda: context_mode.note_request(json.dumps(body).encode(), body))
+    try:
+        yield run
+    finally:
+        context_mode.SAVED.release(state)
+
+
 @pytest.mark.parametrize("extra", NEEDS_COPY)
-def test_a_copys_time_starts_when_the_turn_ends(monkeypatch, extra: dict) -> None:
+def test_a_held_copy_outlasts_its_ttl_and_other_requests(monkeypatch, clock, extra: dict) -> None:
+    """A is cut, its reply outlasts the TTL, and B wants the same bytes meanwhile."""
     monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
-    put, saves = context_mode.SAVED.put, []
-    monkeypatch.setattr(
-        context_mode.SAVED, "put", lambda key, *a, **kw: (saves.append(key), put(key, *a, **kw))[1]
-    )
-    _run(_request(**extra))
-    assert saves == [KEY, KEY]  # before the cut, and after the reply
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    monkeypatch.setenv("HEADROOM_CCR_COPY_TTL_SECONDS", "1")
+    second = "another output\n" * 300
+    client_tool = {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}
+
+    with _open_request(ORIGINAL, **extra) as in_a:
+        in_a(lambda: get_compression_store().store(ORIGINAL, "short"))
+        clock.now += 5
+        later = {"messages": [{"role": "user", "content": second}], **client_tool}
+        assert _run(later, store_text=second) == {"refused": True}
+        assert context_mode.SAVED.keys() == [KEY]
+        clock.now += 5
+    clock.now += 0.5  # the time starts at release
+    assert get_compression_store().retrieve(KEY).original_content == ORIGINAL
+    clock.now += 1
+    context_mode.SAVED.purge()
+    assert context_mode.SAVED.stats() == {"copy_entries": 0, "copy_bytes": 0}
+
+
+def test_an_id_the_model_wrote_does_not_evict_a_required_copy(monkeypatch) -> None:
+    """B comes only from history and is quoted in the reply; A must survive that."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    second = "another output\n" * 300
+    second_key = hashlib.sha256(second.encode()).hexdigest()[:24]
+    note = context_mode.note_markers
+    monkeypatch.setattr(context_mode, "note_markers", lambda keys: note([*keys, second_key]))
+    body = {"messages": [{"role": "user", "content": t} for t in (ORIGINAL, second)]}
+
+    _run({**body, "previous_response_id": "r"}, reply=[f"see {second_key}"])
+    assert context_mode.SAVED.keys() == [KEY]
+    _run(body, reply=[f"see {second_key}"])  # and after A's request ended
+    assert context_mode.SAVED.keys() == [KEY]
+
+
+def test_two_requests_can_hold_one_copy(monkeypatch, clock) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    with _open_request(ORIGINAL, previous_response_id="r1") as first:
+        first(lambda: get_compression_store().store(ORIGINAL, "short"))
+        _run(_request(previous_response_id="r2"))
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS + 1
+        context_mode.SAVED.purge()
+        assert context_mode.SAVED.stats() == {"copy_entries": 1, "copy_bytes": len(ORIGINAL)}
 
 
 def test_late_copy_saves_an_id_the_model_wrote_across_two_chunks(monkeypatch) -> None:
@@ -169,7 +237,7 @@ def test_late_copy_saves_a_cut_no_marker_scan_reported(monkeypatch) -> None:
     assert context_mode.SAVED.keys() == [KEY]
 
 
-def test_a_copy_that_does_not_fit_is_refused_and_protected_ones_stay(monkeypatch) -> None:
+def test_a_copy_that_does_not_fit_is_refused_and_required_ones_stay(monkeypatch) -> None:
     def entry(text: str) -> CompressionEntry:
         return CompressionEntry(
             hash=text[:12],
@@ -188,10 +256,12 @@ def test_a_copy_that_does_not_fit_is_refused_and_protected_ones_stay(monkeypatch
     monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "250")
     saved = context_mode.SavedCopy()
     assert not saved.put("big", entry("b" * 300))
-    assert saved.put("one", entry("1" * 100)) and saved.put("two", entry("2" * 100))
-    assert not saved.put("three", entry("3" * 100), protect={"one", "two"})
+    assert saved.put("one", entry("1" * 100), required=True)
+    assert saved.put("two", entry("2" * 100))
+    owner = context_mode.RequestState()
+    assert not saved.hold("three", entry("3" * 100), owner)
     assert saved.keys() == ["one", "two"]
-    assert saved.put("three", entry("3" * 100), protect={"one"})
+    assert saved.put("three", entry("3" * 100))
     assert saved.keys() == ["one", "three"]
 
 
