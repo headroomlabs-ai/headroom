@@ -432,8 +432,10 @@ another/file.py:1:some code here
         )
         result = compressor.compress(content)
 
-        # File with ERROR should be selected
-        assert "important/file.py" in result.compressed
+        # Only the file with ERROR should be selected, the other two only counted
+        rows, _, omitted = result.compressed.partition("\n")
+        assert rows == "important/file.py:1:ERROR critical failure"
+        assert omitted == "[... and 2 more matches in 2 other files]"
 
     def test_output_preserves_input_order_within_file(self):
         """Kept rows retain their input order rather than sorting line numbers."""

@@ -159,6 +159,14 @@ pub struct FileMatches {
     pub order: usize,
 }
 
+/// Oversized hits of one file. Their rows are not kept for selection.
+#[derive(Debug, Clone, Default)]
+pub struct OversizedHits {
+    pub count: usize,
+    /// Position of the first one, on the scale of [`FileMatches::order`].
+    pub order: usize,
+}
+
 impl FileMatches {
     pub fn new(file: impl Into<String>) -> Self {
         Self {
@@ -267,6 +275,8 @@ pub struct SearchCompressorStats {
     /// apart from malformed lines so bounded real hits still count toward CCR
     /// retrieval eligibility; unrecognized oversized lines go to `lines_unparsed`.
     pub lines_oversized: usize,
+    /// The same lines by file, so that a file without a kept row can be named.
+    pub oversized_by_file: BTreeMap<String, OversizedHits>,
     pub files_dropped: usize,
     pub matches_dropped_by_per_file_cap: usize,
     pub matches_dropped_by_global_cap: usize,
@@ -375,14 +385,36 @@ impl SearchCompressor {
 
         let (compressed_body, summaries) = self.format_output(&selected, &scored);
         let compressed_count: usize = selected.values().map(|fm| fm.matches.len()).sum();
-        let ratio = compressed_body.len() as f64 / content.len().max(1) as f64;
+        // The marker decision looks at the rows alone: the line added below
+        // must not cost a cut its marker.
+        let rows_ratio = compressed_body.len() as f64 / content.len().max(1) as f64;
 
         let mut compressed = compressed_body;
+        let mut reserved = compressed.len();
+        if self.config.enable_ccr {
+            reserved += CCR_MARKER_MAX_BYTES;
+        }
+        // A quarter of the saving stays a saving: callers return the whole
+        // input when the result is not smaller.
+        let budget =
+            (content.len().saturating_sub(reserved) / 4 * 3).min(OMITTED_FILES_LINE_MAX_BYTES);
+        if let Some(line) = omitted_files_line(&selected, &scored, &stats.oversized_by_file, budget)
+        {
+            if !compressed.is_empty() {
+                compressed.push_str(if self.config.group_by_file {
+                    "\n\n"
+                } else {
+                    "\n"
+                });
+            }
+            compressed.push_str(&line);
+        }
+        let ratio = compressed.len() as f64 / content.len().max(1) as f64;
         let mut cache_key = None;
         if self.config.enable_ccr {
             if original_count < self.config.min_matches_for_ccr {
                 stats.ccr_skip_reason = Some("below min_matches_for_ccr");
-            } else if ratio >= self.config.min_compression_ratio_for_ccr {
+            } else if rows_ratio >= self.config.min_compression_ratio_for_ccr {
                 stats.ccr_skip_reason = Some("compression ratio too high");
             } else if let Some(store) = store {
                 let key = md5_hex_24(ccr_source);
@@ -455,8 +487,14 @@ impl SearchCompressor {
                 // Only oversized real grep hits count toward retrieval
                 // eligibility; a huge diagnostic must stay an unparsed line.
                 let prefix = bounded_prefix(line, MAX_SEARCH_LINE_BYTES);
-                if parse_match_line(prefix.trim_start()).is_some() {
+                if let Some((file, _, _)) = parse_match_line(prefix.trim_start()) {
                     stats.lines_oversized += 1;
+                    let order = out.len() + stats.oversized_by_file.len();
+                    stats
+                        .oversized_by_file
+                        .entry(file.to_string())
+                        .or_insert(OversizedHits { count: 0, order })
+                        .count += 1;
                 } else {
                     stats.lines_unparsed += 1;
                 }
@@ -468,7 +506,7 @@ impl SearchCompressor {
                     let mut m = SearchMatch::new(file, line_no, body);
                     m.marker = rest[file.len()..rest.len() - body.len()].to_string();
                     m.indent = line[..line.len() - rest.len()].to_string();
-                    let order = out.len();
+                    let order = out.len() + stats.oversized_by_file.len();
                     out.entry(file.to_string())
                         .or_insert_with(|| FileMatches {
                             order,
@@ -689,41 +727,63 @@ impl SearchCompressor {
             }
         }
 
-        // A file with no kept row has no section to carry a summary. Name it
-        // here, or the output reads as if only the files above had matches.
-        let mut absent: Vec<&FileMatches> = original
-            .iter()
-            .filter(|(file, _)| !selected.contains_key(*file))
-            .map(|(_, fm)| fm)
-            .collect();
-        if !absent.is_empty() {
-            const MAX_SHOWN: usize = 8;
-            absent.sort_by_key(|fm| fm.order);
-            let omitted: usize = absent.iter().map(|fm| fm.matches.len()).sum();
-            let shown: Vec<&str> = absent
-                .iter()
-                .take(MAX_SHOWN)
-                .map(|fm| fm.file.as_str())
-                .collect();
-            let more = if absent.len() > MAX_SHOWN {
-                format!(", +{} more", absent.len() - MAX_SHOWN)
-            } else {
-                String::new()
-            };
-            if grouped && !lines.is_empty() {
-                lines.push(String::new());
-            }
-            lines.push(format!(
-                "[... and {} more matches in {} other files: {}{}]",
-                omitted,
-                absent.len(),
-                shown.join(", "),
-                more
-            ));
-        }
-
         (lines.join("\n"), summaries)
     }
+}
+
+/// Upper bound for the retrieval marker, with room for two long counts.
+const CCR_MARKER_MAX_BYTES: usize = 112;
+
+/// Enough for eight long paths; a misread row of a minified file can yield a
+/// "path" of many kilobytes.
+const OMITTED_FILES_LINE_MAX_BYTES: usize = 2048;
+
+/// One line for the files no row of which was kept: without it the output
+/// reads as if only the files shown had matches. It lists as many names as fit
+/// in `budget` bytes, eight at most. `None` when every file has a row, or when
+/// not even the totals fit.
+fn omitted_files_line(
+    selected: &BTreeMap<String, FileMatches>,
+    parsed: &BTreeMap<String, FileMatches>,
+    oversized: &BTreeMap<String, OversizedHits>,
+    budget: usize,
+) -> Option<String> {
+    const MAX_SHOWN: usize = 8;
+    let rows = parsed
+        .iter()
+        .map(|(file, fm)| (file, fm.order, fm.matches.len()));
+    let skipped = oversized.iter().map(|(file, o)| (file, o.order, o.count));
+    let mut absent: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (file, order, count) in rows.chain(skipped) {
+        if !selected.contains_key(file) {
+            let (first, hits) = absent.entry(file).or_insert((order, 0));
+            *first = order.min(*first);
+            *hits += count;
+        }
+    }
+    if absent.is_empty() {
+        return None;
+    }
+    let omitted: usize = absent.values().map(|(_, hits)| hits).sum();
+    let mut files: Vec<(&str, usize)> = absent.iter().map(|(f, (o, _))| (*f, *o)).collect();
+    files.sort_by_key(|(_, order)| *order);
+    let names: Vec<&str> = files.iter().map(|(file, _)| *file).collect();
+    (0..=names.len().min(MAX_SHOWN)).rev().find_map(|shown| {
+        let mut line = format!(
+            "[... and {} more matches in {} other files",
+            omitted,
+            names.len()
+        );
+        if shown > 0 {
+            line.push_str(": ");
+            line.push_str(&names[..shown].join(", "));
+            if names.len() > shown {
+                line.push_str(&format!(", +{} more", names.len() - shown));
+            }
+        }
+        line.push(']');
+        (line.len() <= budget).then_some(line)
+    })
 }
 
 // ─── Parser ─────────────────────────────────────────────────────────────
@@ -1933,6 +1993,65 @@ logs/2026-05-04/app.log:7:ERROR bang";
                  src/f10.py, src/f11.py, src/f12.py, src/f13.py, src/f14.py, +6 more]",
                 "group_by_file={group_by_file}"
             );
+        }
+    }
+
+    #[test]
+    fn oversized_hits_of_files_without_a_kept_row_are_counted() {
+        // The same 400 rows and one hit over the line limit, in a new file or
+        // in one that lost all its rows to the cap.
+        let rows: String = (1..=20)
+            .flat_map(|f| (1..=20).map(move |i| format!("src/f{f}.py:{i}:value_{f}_{i} = {i}\n")))
+            .collect();
+        let body = "x".repeat(MAX_SEARCH_LINE_BYTES);
+        for (file, totals, names) in [
+            (
+                "src/min.js",
+                "281 more matches in 15 other files",
+                "src/min.js, src/f7.py",
+            ),
+            (
+                "src/f20.py",
+                "281 more matches in 14 other files",
+                "src/f20.py, src/f7.py",
+            ),
+        ] {
+            let content = format!("{file}:900:{body}\n{rows}");
+            let (r, stats) = SearchCompressor::new(SearchCompressorConfig::default())
+                .compress(&content, "", 1.0);
+            let last = r.compressed.lines().last().unwrap();
+            assert_eq!(stats.lines_oversized, 1);
+            assert_eq!(r.original_match_count, 401);
+            assert!(last.contains(totals), "{last}");
+            assert!(last.contains(names), "{last}");
+        }
+    }
+
+    #[test]
+    fn omitted_files_line_never_uses_up_the_saving() {
+        // One short hit per file: a cut row is hardly longer than its path, so
+        // the names would cost as much as the rows they stand for.
+        for (files, max_files) in [(3, 1), (3, 2), (6, 2), (20, 15), (40, 15)] {
+            let content: String = (1..=files)
+                .map(|f| format!("src/f{f}.py:1:hit\n"))
+                .collect();
+            for enable_ccr in [false, true] {
+                let cfg = SearchCompressorConfig {
+                    max_files,
+                    enable_ccr,
+                    min_compression_ratio_for_ccr: 1.0,
+                    ..SearchCompressorConfig::default()
+                };
+                let store = InMemoryCcrStore::new();
+                let (r, stats) =
+                    SearchCompressor::new(cfg).compress_with_store(&content, "", 1.0, Some(&store));
+                assert!(
+                    r.compressed.len() < content.len(),
+                    "{files} files, {max_files} kept, ccr={enable_ccr}:\n{}",
+                    r.compressed
+                );
+                assert_eq!(stats.ccr_emitted, enable_ccr && files >= 10);
+            }
         }
     }
 
