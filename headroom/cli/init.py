@@ -81,8 +81,10 @@ from headroom.providers.claude.runtime import (
 )
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
+    remove_marked_block,
     root_assignment_lines,
     split_toml_lines,
+    top_level_lines,
 )
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
@@ -640,7 +642,7 @@ def _replace_marker_block(
         # header; appended after a table (e.g. [features]) TOML scopes those keys
         # into that table and Codex rejects the config (#260).
         lines = split_toml_lines(content)
-        for index, line in enumerate(lines):
+        for index, line in top_level_lines(content):
             if _TOML_TABLE_HEADER_RE.search(line):
                 head = "\n".join(lines[:index]).rstrip()
                 tail = "\n".join(lines[index:]).lstrip("\n")
@@ -657,6 +659,12 @@ def _remove_marker_block(content: str, marker_start: str, marker_end: str) -> st
     return content[:start].rstrip() + "\n\n" + content[end:].lstrip()
 
 
+_CODEX_ROOT_ROUTING_ORPHAN_RE = re.compile(
+    r'[ \t]*(?:model_provider[ \t]*=[ \t]*"headroom"'
+    r'|openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1")[ \t]*\r?\n?$'
+)
+
+
 def _strip_codex_root_routing_orphans(content: str) -> str:
     """Drop Headroom loopback routing keys left at the document root.
 
@@ -664,18 +672,12 @@ def _strip_codex_root_routing_orphans(content: str) -> str:
     clean: the same keys inside ``[profiles.*]`` tables are user-owned
     per-profile overrides, even when they point at Headroom.
     """
-    import re
-
-    first_table = re.search(r"(?m)^[ \t]*\[", content)
-    split = first_table.start() if first_table else len(content)
-    root, rest = content[:split], content[split:]
-    root = re.sub(r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"[ \t]*\r?\n', "", root)
-    root = re.sub(
-        r'(?m)^[ \t]*openai_base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[ \t]*\r?\n',
-        "",
-        root,
+    roots = root_assignment_lines(content)
+    return "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in roots or not _CODEX_ROOT_ROUTING_ORPHAN_RE.match(line)
     )
-    return root + rest
 
 
 _CODEX_PROVIDER_SNAPSHOT_PREFIX = "# Headroom init previous provider: "
@@ -692,36 +694,125 @@ def _codex_init_provider_snapshot(content: str) -> str | None:
     return snapshot
 
 
-def _strip_codex_init_block(content: str, *, restore_provider: bool = True) -> str:
-    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string."""
-    import re
+def _drop_empty_codex_features_table(content: str) -> str:
+    """Drop a ``[features]`` header with nothing under it.
 
+    init adds a bare header when the user had none, so it must go once init's
+    block was its only content. A header followed by comments is kept, and so is
+    the same text inside a multi-line string.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = [(index, line) for index, line in top_level_lines(content) if line.strip()]
+    # Only blank lines can sit between a header and the next top-level line.
+    following = [*top_level[1:], (len(lines), "[")]
+    for (start, line), (end, next_line) in reversed(list(zip(top_level, following))):
+        if line.rstrip() == "[features]" and next_line.startswith("["):
+            del lines[start:end]
+    return "".join(lines)
+
+
+_CODEX_INIT_FEATURE_FLAG_RE = re.compile(
+    r"^[ \t]*(?:features\.)?(?:codex_)?hooks[ \t]*=[ \t]*true[ \t]*(?:#.*)?$"
+)
+
+
+def _strip_codex_init_feature_block(content: str) -> str:
+    """Remove init's ``[features].hooks`` block, and the header if it was all init added.
+
+    Touches nothing else, so a config that only carries this block keeps the
+    user's own routing keys. Codex's TOML writer keeps a trailing comment at the
+    end of the file, so settings it adds later can sit between the markers: only
+    the marker lines and init's own flag are removed.
+    """
+    lines = split_toml_lines(content, keepends=True)
+    top_level = dict(top_level_lines(content))
+    start = next(
+        (i for i, line in top_level.items() if line.strip() == _CODEX_FEATURE_MARKER_START), None
+    )
+    if start is None:
+        return content
+    end = next(
+        (
+            i
+            for i, line in top_level.items()
+            if i > start and line.strip() == _CODEX_FEATURE_MARKER_END
+        ),
+        None,
+    )
+    if end is None:
+        # Removing the table after the block takes the end marker, its leading
+        # comment, along. Only the flag right after our marker is init's then.
+        end = start
+        if start + 1 < len(lines) and _CODEX_INIT_FEATURE_FLAG_RE.match(lines[start + 1].rstrip()):
+            end = start + 1
+    kept: list[str] = []
+    in_later_table = False
+    for index in range(start + 1, end):
+        line = lines[index]
+        if index in top_level and not in_later_table:
+            in_later_table = line.lstrip(" \t").startswith("[")
+            if _CODEX_INIT_FEATURE_FLAG_RE.match(line.rstrip()):
+                continue
+        kept.append(line)
+    parts = (
+        "".join(lines[:start]).rstrip(),
+        "".join(kept).strip(),
+        "".join(lines[end + 1 :]).strip(),
+    )
+    return _drop_empty_codex_features_table("\n\n".join(part for part in parts if part) + "\n")
+
+
+_CODEX_ORPHAN_PROVIDER_TABLE_RE = re.compile(
+    r"\[model_providers\.headroom\][^\[]*?"
+    r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*'
+)
+
+
+def _strip_codex_init_block(
+    content: str, *, restore_provider: bool = True, keep_feature_flag: bool = False
+) -> str:
+    """Remove all Headroom init-managed blocks and orphan keys from a Codex config.toml string.
+
+    ``keep_feature_flag`` leaves init's ``[features].hooks`` block in place, for
+    when hooks other than Headroom's still rely on it.
+    """
     provider_snapshot = _codex_init_provider_snapshot(content)
 
-    # Remove any provider marker → end marker span, possibly repeated.
-    while _CODEX_PROVIDER_MARKER_START in content and _CODEX_PROVIDER_MARKER_END in content:
-        start = content.index(_CODEX_PROVIDER_MARKER_START)
-        end_idx = content.index(_CODEX_PROVIDER_MARKER_END, start)
-        if end_idx < start:
-            break
-        end = end_idx + len(_CODEX_PROVIDER_MARKER_END)
-        content = content[:start].rstrip("\n") + "\n" + content[end:].lstrip("\n")
+    if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
+        content = _strip_codex_init_feature_block(content)
 
-    # Remove stale unpaired markers.
-    content = content.replace(_CODEX_PROVIDER_MARKER_START + "\n", "")
-    content = content.replace(_CODEX_PROVIDER_MARKER_END + "\n", "")
+    # init's note about the previous provider goes even when a table Codex added
+    # in front of it stays, or a later unwrap would restore an outdated provider.
+    notes = {
+        index
+        for index, line in top_level_lines(content)
+        if line.startswith(_CODEX_PROVIDER_SNAPSHOT_PREFIX)
+    }
+    content = "".join(
+        line
+        for index, line in enumerate(split_toml_lines(content, keepends=True))
+        if index not in notes
+    )
+    # Settings Codex added inside the block after init are the user's and stay.
+    content = remove_marked_block(
+        content,
+        _CODEX_PROVIDER_MARKER_START,
+        _CODEX_PROVIDER_MARKER_END,
+        table=("model_providers", "headroom"),
+        root_keys=("model_provider", "openai_base_url"),
+    )
 
     # Strip any orphan top-level keys that a crashed or partial write may have
     # left outside the marker block.
     content = _strip_codex_root_routing_orphans(content)
 
     # Strip any orphaned [model_providers.headroom] table that is recognisably ours.
-    orphan_headroom_table = re.compile(
-        r"(?ms)^\[model_providers\.headroom\][^\[]*?"
-        r'base_url[ \t]*=[ \t]*"http://127\.0\.0\.1:\d+/v1"[^\[]*?'
-        r"(?=^\[|\Z)"
-    )
-    content = orphan_headroom_table.sub("", content)
+    lines = split_toml_lines(content, keepends=True)
+    headers = [index for index, line in top_level_lines(content) if line.startswith("[")]
+    for start, end in reversed(list(zip(headers, [*headers[1:], len(lines)]))):
+        if _CODEX_ORPHAN_PROVIDER_TABLE_RE.fullmatch("".join(lines[start:end])):
+            del lines[start:end]
+    content = "".join(lines)
     if restore_provider and provider_snapshot is not None:
         content = content.rstrip() + "\n\n" + provider_snapshot
 
@@ -845,7 +936,11 @@ def _codex_dotted_feature_block() -> str:
 
 def _codex_features_table_index(lines: list[str]) -> int | None:
     return next(
-        (index for index, line in enumerate(lines) if _CODEX_FEATURES_TABLE_RE.search(line)),
+        (
+            index
+            for index, line in top_level_lines("\n".join(lines))
+            if _CODEX_FEATURES_TABLE_RE.search(line)
+        ),
         None,
     )
 
