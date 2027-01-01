@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
+import functools
 import json
 import logging
 import os
@@ -45,12 +46,14 @@ from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
+    skipped_in_replay,
 )
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.history_index import HistoryIndex
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
 from headroom.log_safety import describe_exception, safe_id
@@ -82,19 +85,31 @@ from headroom.proxy.handlers._debug_dump import (
     write_owner_only_json,
 )
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
+from headroom.proxy.handlers.streaming import _note_cache_use
 from headroom.proxy.helpers import (
+    apply_tool_search_deferral,
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
+    project_key_strategy_from_config,
     refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
+    tool_search_deferral_enabled,
     upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
+from headroom.proxy.memory_scope import (
+    InjectedMemory,
+    capture_injected_memory,
+    max_frozen_messages_for_injected_memory,
+    message_token_counts_for_stripped_snapshot,
+    resolve_memory_scope,
+    strip_injected_memory_for_snapshot,
+)
 from headroom.proxy.model_router import estimate_input_tokens, request_max_tokens
 from headroom.proxy.nonstream_sse_policy import should_recover_sse_reply
 from headroom.proxy.outcome import RequestOutcome
@@ -104,6 +119,8 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
+from headroom.proxy.upstream_trust import operator_upstream_bearer
 from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
 
@@ -128,6 +145,20 @@ _LOCAL_OMLX_MODEL_PREFIXES: tuple[str, ...] = (
     "yi-",
     "nemotron",
 )
+
+
+def _cache_usage_reported(usage: Any) -> bool:
+    """True when a response's ``usage`` carries both prompt-cache counters.
+
+    Both must be ints: a gateway that drops either, or sends it as null,
+    reports no cache activity it can vouch for (a lone
+    ``cache_read_input_tokens: 0`` has no write signal), which must not read
+    as a cold cache.
+    """
+    return isinstance(usage, dict) and all(
+        isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+    )
 
 
 def is_omlx_local_model(model: Any) -> bool:
@@ -217,6 +248,16 @@ def _build_outbound_anthropic_headers(
     )
 
 
+def _leading_system_count(messages: list[Any]) -> int:
+    """How many messages at the start are ``system`` messages Headroom added."""
+    count = 0
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "system"):
+            break
+        count += 1
+    return count
+
+
 def _normalize_omlx_upstream_path(path: str) -> str:
     """Normalize ``/omlx/...`` proxy route prefixes to the upstream Anthropic path."""
     if path.startswith("/omlx"):
@@ -234,6 +275,9 @@ def _notify_subscription_tracker_if_cloud(
     if routed_to_omlx:
         return
     auth_header = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+    minted = operator_upstream_bearer.get()
+    if minted is not None and auth_header == f"Bearer {minted}":
+        return  # minted for the operator's upstream, not a Claude subscription
     if auth_header.startswith("Bearer ") and not auth_header.startswith("Bearer sk-ant-api"):
         from headroom.subscription.tracker import get_subscription_tracker as _get_sub_tracker
 
@@ -602,6 +646,20 @@ class AnthropicHandlerMixin:
         )
         return httpx.Response(200, json=parsed, headers=headers)
 
+    def _note_reply_cache_use(self, prefix_tracker: Any, response: httpx.Response) -> None:
+        """Tell the tracker about the cache use a whole reply reports."""
+        if prefix_tracker is None or not 200 <= response.status_code < 300:
+            return
+        if _looks_like_sse_response(response):
+            self._note_sse_cache_use(prefix_tracker, {"sse_buffer": bytearray()}, response.content)
+            return
+        try:
+            usage = response.json().get("usage")
+        except (ValueError, AttributeError):
+            return  # not a Message; the caller deals with it
+        if isinstance(usage, dict):
+            _note_cache_use(prefix_tracker, dict(usage))
+
     async def _send_buffered_as_stream(
         self,
         send: Callable[[dict[str, str], dict[str, Any]], Awaitable[httpx.Response]],
@@ -610,6 +668,7 @@ class AnthropicHandlerMixin:
         *,
         url: str,
         request_id: str,
+        prefix_tracker: Any = None,
     ) -> httpx.Response:
         """Send a non-streaming request Headroom built as a stream, and fold the reply.
 
@@ -638,6 +697,9 @@ class AnthropicHandlerMixin:
         the fold has been checked against. Kill switch:
         ``HEADROOM_BUFFERED_UPSTREAM_STREAM=0``, a runtime-env knob, so
         ``headroom wrap`` also pushes it to a reused proxy.
+
+        Cache use the reply reports goes to ``prefix_tracker`` before the reply
+        is folded or replaced by an error.
         """
         from headroom.providers.claude.runtime import is_custom_anthropic_base_url
         from headroom.proxy import runtime_env
@@ -648,11 +710,14 @@ class AnthropicHandlerMixin:
             or runtime_env.getenv("HEADROOM_BUFFERED_UPSTREAM_STREAM", "1").strip().lower()
             in ("0", "false", "no", "off")
         ):
-            return await send(headers, body)
+            response = await send(headers, body)
+            self._note_reply_cache_use(prefix_tracker, response)
+            return response
 
         stream_headers = {k: v for k, v in headers.items() if k.lower() != "accept"}
         stream_headers["accept"] = "text/event-stream"
         response = await send(stream_headers, {**body, "stream": True})
+        self._note_reply_cache_use(prefix_tracker, response)
         if response.status_code != 200 or not _looks_like_sse_response(response):
             return response
         try:
@@ -732,6 +797,7 @@ class AnthropicHandlerMixin:
                 system_prompt=_extract_sys_prompt(body),
                 base_user_id=resolve_memory_identity(request, default=""),
                 project_root_override=(getattr(config, "memory_project_root_override", "") or None),
+                key_strategy=project_key_strategy_from_config(config),
             )
             ident = ProjectResolver().resolve(ctx)
         except Exception as exc:  # noqa: BLE001
@@ -1757,6 +1823,21 @@ class AnthropicHandlerMixin:
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
             )
+            from headroom.proxy.tenant_key import get_current_tenant_key
+            from headroom.proxy.turn_telemetry import begin_turn, first_message_conversation
+
+            begin_turn(
+                tags,
+                dialect="anthropic",
+                inbound=original_body_bytes,
+                model=model,
+                # Called by the read job, not here, on the client's bytes:
+                # trimming and injection below change `body`. The tenant is
+                # read now: it belongs to this request's context.
+                conversation=functools.partial(
+                    first_message_conversation, tenant=get_current_tenant_key()
+                ),
+            )
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
             # preserves the rawPredict wire format, where the model only exists in the URL.
@@ -1948,6 +2029,7 @@ class AnthropicHandlerMixin:
                     project_root_override=(
                         getattr(self.memory_handler.config, "project_root_override", "") or None
                     ),
+                    key_strategy=project_key_strategy_from_config(getattr(self, "config", None)),
                 )
 
             # Canonical memory-injection gate. Reads `request.headers`
@@ -1966,6 +2048,17 @@ class AnthropicHandlerMixin:
                 mode_name=get_memory_injection_mode(),
             )
             memory_decision.apply_to_tags(tags)
+            # Memory-affected requests must not share response-cache entries
+            # across scopes: the injected context (or memory-tool answer) is
+            # derived from the caller's memory scope, not the raw request.
+            memory_scope, tracker_partition = resolve_memory_scope(
+                decision=memory_decision,
+                memory_handler=self.memory_handler,
+                user_id=memory_user_id,
+                request_context=memory_request_ctx,
+                mode=getattr(self.config, "mode", None),
+            )
+            memory_context_injectable = tracker_partition is not None
 
             # Snapshot cache-key fields from the request body ONCE here
             # (pre-upstream) and reuse them verbatim at the cache.set site
@@ -2024,7 +2117,9 @@ class AnthropicHandlerMixin:
             # Only resolved when the cache can be used, so streaming and
             # cache-disabled requests never pay for identity resolution.
             cache_partition = (
-                compute_request_cache_partition(request) if self.cache and not stream else None
+                compute_request_cache_partition(request, memory_scope=memory_scope)
+                if self.cache and not stream and not memory_context_injectable
+                else None
             )
             # Check cache (non-streaming only)
             cache_hit = False
@@ -2153,10 +2248,15 @@ class AnthropicHandlerMixin:
 
             # Hook: pre_compress — let hooks modify messages before compression.
             # Cache mode skips the hooks that rewrite or steer messages (they
-            # would bust the provider's prefix cache), but post_compress only
-            # observes, so the user query it reports is captured in both modes.
+            # would bust the provider's prefix cache), and so does replay mode
+            # for hooks that set ``prefix_stable = False``; post_compress only
+            # observes, so the user query it reports is captured in all modes.
             _hook_user_query = extract_user_query(messages) if self.config.hooks else ""
-            if self.config.hooks and not is_cache_mode(self.config.mode):
+            if (
+                self.config.hooks
+                and not is_cache_mode(self.config.mode)
+                and not skipped_in_replay(self.config.hooks)
+            ):
                 from headroom.hooks import CompressContext
 
                 _hook_ctx = CompressContext(
@@ -2252,12 +2352,16 @@ class AnthropicHandlerMixin:
             )
             from headroom.proxy import runtime_env
 
-            if (
-                not _third_party_anthropic_upstream
-                and getattr(self, "anthropic_backend", None) is None
-                and runtime_env.getenv("HEADROOM_DEFERRED_TOOL_AFFINITY", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-            ):
+            # Where deferred tools reach the provider eagerly they key its
+            # cache; the miss diagnosis needs the same answer
+            # (RequestKeyFingerprint.deferred_tools_keyed).
+            _deferred_tools_keyed = (
+                _third_party_anthropic_upstream
+                or getattr(self, "anthropic_backend", None) is not None
+            )
+            if not _deferred_tools_keyed and runtime_env.getenv(
+                "HEADROOM_DEFERRED_TOOL_AFFINITY", "1"
+            ).strip().lower() not in ("0", "false", "no", "off"):
                 affinity_tools = cache_key_tools(affinity_tools)
             cache_affinity = segment_fingerprint(
                 {
@@ -2270,9 +2374,26 @@ class AnthropicHandlerMixin:
             )
             # Resolve the request's actual provider TTL before tracker lookup:
             # get_or_create may sweep expired sessions on this request.
-            from headroom.transforms.cold_prefix import anthropic_cache_ttl_seconds
+            from headroom.proxy.route_advice import resolver_for
+            from headroom.transforms.cold_prefix import (
+                anthropic_cache_ttl_seconds,
+                previous_turn_cache_ttl,
+            )
 
-            _cc_ttl = anthropic_cache_ttl_seconds(model, original_client_messages, system_prompt)
+            # A translating backend (LiteLLM: Bedrock, Vertex, OpenRouter) does
+            # not forward a top-level cache_control, so its TTL never applies.
+            _top_cache_control = (
+                body.get("cache_control")
+                if force_direct
+                or resolver_for(self).for_request(
+                    request, upstream_url=upstream_base_url or self.ANTHROPIC_API_URL
+                )
+                is None
+                else None
+            )
+            _cc_ttl = anthropic_cache_ttl_seconds(
+                model, original_client_messages, system_prompt, _top_cache_control
+            )
             # Resolve the tracker by conversation lineage within the session id
             # (#2085): one model + system prompt spans a Claude Code session and
             # all its parallel subagents, so concurrent conversations share this
@@ -2285,6 +2406,7 @@ class AnthropicHandlerMixin:
                 messages=session_messages,
                 cache_affinity=cache_affinity,
                 cache_ttl_seconds=_cc_ttl,
+                partition=tracker_partition,
             )
             # Snapshot lineage state once.  Reusing the same pair for delta
             # extraction, byte-stable replay, and breakpoint placement keeps
@@ -2296,7 +2418,7 @@ class AnthropicHandlerMixin:
             # Pre-strict-override tracker truth: >0 only when a provider cache
             # prefix was actually confirmed (or restored) for this session.
             tracker_frozen_count = frozen_message_count
-            # Idle gap since the previous turn's response, snapshotted at fetch
+            # Idle gap since the last confirmed cache activity, snapshotted at fetch
             # (before get_or_create bumped the access clock). Forwarded to the
             # pipeline so the net-cost/TTL gate (HEADROOM_NET_COST_POLICY=1) can
             # decay P_alive as the ~300s prompt-cache lapse nears and admit
@@ -2304,6 +2426,10 @@ class AnthropicHandlerMixin:
             # policy is off (router ignores idle_seconds unless enabled) and near
             # 0 for back-to-back agent turns (cache still warm → no decay).
             idle_seconds = getattr(prefix_tracker, "_idle_seconds_at_fetch", 0.0)
+            # Liveness of the cached prefix runs on the TTL it was cached with.
+            _prev_cc_ttl = previous_turn_cache_ttl(
+                getattr(prefix_tracker, "_prev_cache_ttl_at_fetch", None), _cc_ttl
+            )
             if is_cache_mode(self.config.mode):
                 frozen_message_count = self._strict_previous_turn_frozen_count(
                     original_client_messages,
@@ -2327,7 +2453,7 @@ class AnthropicHandlerMixin:
                 "yes",
             ):
                 _cold_recompact_active = _cc_ttl is None or is_cold_prefix(
-                    prefix_tracker, ttl_seconds=_cc_ttl
+                    prefix_tracker, ttl_seconds=_prev_cc_ttl
                 )
                 if _cold_recompact_active:
                     logger.info(
@@ -2650,6 +2776,7 @@ class AnthropicHandlerMixin:
                                     request_id=request_id,
                                     compression_policy=compression_policy,
                                     cache_ttl_seconds=_cc_ttl,
+                                    previous_cache_ttl_seconds=_prev_cc_ttl,
                                     **proxy_pipeline_kwargs(self.config),
                                 ),
                                 lambda bg_result: comp_cache.update_from_result(
@@ -2698,6 +2825,7 @@ class AnthropicHandlerMixin:
                                             request_id=request_id,
                                             compression_policy=compression_policy,
                                             cache_ttl_seconds=_cc_ttl,
+                                            previous_cache_ttl_seconds=_prev_cc_ttl,
                                             skip_kompress=True,
                                             **proxy_pipeline_kwargs(self.config),
                                         ),
@@ -2752,6 +2880,7 @@ class AnthropicHandlerMixin:
                                         request_id=request_id,
                                         compression_policy=compression_policy,
                                         cache_ttl_seconds=_cc_ttl,
+                                        previous_cache_ttl_seconds=_prev_cc_ttl,
                                         **proxy_pipeline_kwargs(self.config),
                                     ),
                                     timeout=COMPRESSION_TIMEOUT_SECONDS,
@@ -2930,6 +3059,7 @@ class AnthropicHandlerMixin:
                                         request_id=request_id,
                                         compression_policy=compression_policy,
                                         cache_ttl_seconds=_cc_ttl,
+                                        previous_cache_ttl_seconds=_prev_cc_ttl,
                                         **proxy_pipeline_kwargs(self.config),
                                     ),
                                     timeout=COMPRESSION_TIMEOUT_SECONDS,
@@ -3436,9 +3566,11 @@ class AnthropicHandlerMixin:
                         )
 
             # CCR Proactive Expansion: Check if current query needs expanded context.
-            # Same workspace gate as track_compression above.
+            # Same workspace gate as track_compression above. Not in cache mode:
+            # an appended block would change the next turn's cached prefix.
             if (
                 self.ccr_context_tracker
+                and not is_cache_mode(self.config.mode)
                 and self.config.ccr_proactive_expansion
                 and ccr_workspace_key
             ):
@@ -3472,23 +3604,17 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] CCR: Proactively expanded {len(expansions)} context(s) "
                                 f"based on query relevance"
                             )
-                            if is_cache_mode(self.config.mode):
-                                logger.info(
-                                    f"[{request_id}] CCR: skipping proactive expansion append "
-                                    "in cache mode to preserve next-turn prefix stability"
+                            # After the last cache breakpoint, not into the
+                            # latest user turn: that turn is inside the
+                            # cached prefix (Claude Code's trailing system
+                            # marker sits after it). Mutating it makes the
+                            # next overlay/restart rewrite the conversation.
+                            optimized_messages = (
+                                self._append_proactive_expansion_after_cached_prefix(
+                                    optimized_messages,
+                                    expansion_text,
                                 )
-                            else:
-                                # After the last cache breakpoint, not into the
-                                # latest user turn: that turn is inside the
-                                # cached prefix (Claude Code's trailing system
-                                # marker sits after it). Mutating it makes the
-                                # next overlay/restart rewrite the conversation.
-                                optimized_messages = (
-                                    self._append_proactive_expansion_after_cached_prefix(
-                                        optimized_messages,
-                                        expansion_text,
-                                    )
-                                )
+                            )
 
             # Traffic Learner: Extract patterns from inbound tool results
             if self.traffic_learner and not (
@@ -3525,6 +3651,7 @@ class AnthropicHandlerMixin:
             # Gate both context and tools on request policy and storage scope.
             # Missing scope also blocks replay of previously injected definitions.
             memory_context_injected = False
+            memory_injected_text: InjectedMemory | str | None = None
             memory_tools_injected = False
             # Memory tools this proxy injected and must execute itself; the
             # streaming path withholds their calls from the client.
@@ -3604,6 +3731,9 @@ class AnthropicHandlerMixin:
                                 )
                                 if optimized_messages is not before:
                                     memory_context_injected = True
+                                    memory_injected_text = capture_injected_memory(
+                                        before, optimized_messages, memory_context
+                                    )
                                     log_memory_injection(
                                         request_id=request_id,
                                         session_id=session_id,
@@ -3741,6 +3871,42 @@ class AnthropicHandlerMixin:
             # deterministically to the exact bytes forwarded (and thus recorded as the
             # next prefix), so Anthropic always caches/matches the same stripped prefix.
             _strip_streaming_only_content_fields(optimized_messages)
+            if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
+                restored = restore_unredeemable_markers(
+                    optimized_messages,
+                    original_client_messages,
+                    endpoint="/v1/messages",
+                    request_id=request_id,
+                    inserted=self._is_proactive_expansion_block,
+                )
+                if restored is not optimized_messages:
+                    # The restored items carry the client's markers, not the
+                    # breakpoint placed on the cut, so place them again.
+                    # CCR instructions may ride in a leading system message the
+                    # client never sent; align the client's messages and last
+                    # turn's forwarded ones past it, so every client checkpoint
+                    # keeps its own position and TTL and a rewritten tail is
+                    # compared with its own previous message.
+                    aligned_client = original_client_messages
+                    aligned_previous = previous_forwarded_messages
+                    extra = len(restored) - len(original_client_messages)
+                    if extra > 0 and all(m.get("role") == "system" for m in restored[:extra]):
+                        aligned_client = restored[:extra] + original_client_messages
+                        if aligned_previous:
+                            missing = extra - _leading_system_count(aligned_previous)
+                            if missing > 0:
+                                aligned_previous = restored[:missing] + aligned_previous
+                    optimized_messages = normalize_message_cache_control(
+                        restored,
+                        aligned_previous,
+                        client_messages=aligned_client,
+                    )
+                    # Off the event loop: the restored items are the client's
+                    # full outputs, too big for the tokenizer's memo.
+                    optimized_tokens = await asyncio.to_thread(
+                        tokenizer.count_messages, optimized_messages
+                    )
+                    tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body
             body["messages"] = optimized_messages
             if tools or _original_tools is not None:
@@ -4001,64 +4167,20 @@ class AnthropicHandlerMixin:
                     )
                     is None
                 )
-                and os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower()
-                in ("1", "true", "yes", "on", "auto")
+                and tool_search_deferral_enabled()
             ):
-                from headroom.proxy.helpers import inject_tool_search_deferral
-
-                _ts_before = body.get("tools")
-                # Report WHO deferred. A stand-down because the client already
-                # sent the server-side tool_search shape used to look identical
-                # in /stats to the feature being switched off. The deferral is
-                # still happening and still saving tokens — it is just not ours
-                # to book, so name the mode and book nothing against it.
-                from headroom.proxy.helpers import request_already_defers_tools
-
-                _ts_client_defers = request_already_defers_tools(_ts_before)
-                _ts_after = inject_tool_search_deferral(_ts_before)
-                # "headroom" only when we actually deferred something. Injection
-                # also declines on a small tool surface or when nothing is
-                # deferrable, and calling that "headroom" would overstate our
-                # role on exactly the requests where we did nothing.
-                tags["tool_search_mode"] = (
-                    "client"
-                    if _ts_client_defers
-                    else ("headroom" if _ts_after is not _ts_before else "none")
+                _ts_after, _ts_deferred_count, _ts_saved_tokens = apply_tool_search_deferral(
+                    # Resolve count_text lazily, inside the helper's try: a
+                    # tokenizer without it must book 0, not fail the request.
+                    body.get("tools"),
+                    tags,
+                    lambda text: tokenizer.count_text(text),
                 )
-                if _ts_after is not _ts_before:
-                    _ts_deferred = [
-                        t for t in _ts_after if isinstance(t, dict) and t.get("defer_loading")
-                    ]
-                    try:
-                        _ts_saved_tokens = tokenizer.count_text(
-                            json.dumps(_ts_deferred, default=str)
-                        )
-                    except Exception:
-                        _ts_saved_tokens = 0
+                if _ts_deferred_count:
                     body["tools"] = _ts_after
                     tools = _ts_after
-                    tags["tool_search_deferred_tools"] = len(_ts_deferred)
-                    tags["tool_search_deferred_tokens"] = _ts_saved_tokens
-                    from headroom.proxy.savings_attribution import record_savings
-
-                    # estimated, NOT realized: this is our own serialization of
-                    # what we asked the provider to defer, not a measurement of
-                    # what it actually excluded. There is no way to verify it —
-                    # ``usage`` carries no deferral field, and ``count_tokens``
-                    # rejects any request containing a tool-search tool. An
-                    # intermediary that rebuilds the tools array (Bedrock
-                    # Converse converters, gateway transforms) drops
-                    # ``defer_loading`` silently and returns 200, so a confident
-                    # number here can be a pure fiction on those routes.
-                    record_savings(
-                        tags,
-                        "tool_search",
-                        tokens=_ts_saved_tokens,
-                        realized=False,
-                        estimated=True,
-                    )
                     transforms_applied.append(
-                        f"router:tool_search_deferral:{len(_ts_deferred)}tools:"
+                        f"router:tool_search_deferral:{_ts_deferred_count}tools:"
                         f"{_ts_saved_tokens}tok"
                     )
 
@@ -4560,6 +4682,7 @@ class AnthropicHandlerMixin:
                             original_messages=original_client_messages,
                             prefix_tracker=prefix_tracker,
                             optimized_messages=optimized_messages,
+                            injected_memory_text=memory_injected_text,
                             backend=request_backend,
                             conversation_key=_conversation_key,
                             conversation_tokens_saved=_conversation_saved,
@@ -4678,8 +4801,22 @@ class AnthropicHandlerMixin:
                         # mode falls back to full unmodified passthrough every
                         # turn instead of compressing the append-only delta.
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
+                        )
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
+                            optimized_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(
@@ -4688,10 +4825,30 @@ class AnthropicHandlerMixin:
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
+                        key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            from headroom.cache.miss_forensics import fingerprint_or_none
+
+                            # A translating backend sends deferred tools eagerly.
+                            key_fingerprint = fingerprint_or_none(body, deferred_tools_keyed=True)
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                    key_fingerprint=key_fingerprint,
+                                    cache_write_tokens=cw_tokens,
+                                    model=model,
+                                    cache_write_5m_tokens=cw_5m_tokens,
+                                    cache_write_1h_tokens=cw_1h_tokens,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -4702,21 +4859,26 @@ class AnthropicHandlerMixin:
                             )
                             if miss.is_miss:
                                 logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
                                 )
                                 await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                    provider_name, miss.reason, miss, model=model
                                 )
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            original_messages=next_original_messages,
-                        )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                                key_fingerprint=key_fingerprint,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
+                                cache_usage_reported=_cache_usage_reported(usage),
+                            )
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -4869,8 +5031,8 @@ class AnthropicHandlerMixin:
                 if retrieve_tool_is_offered and not owned_marker:
                     logger.info(
                         f"[{request_id}] CCR: headroom_retrieve is resident but this "
-                        "request carries no redeemable marker, so server-side "
-                        "retrieval cannot fire; keeping the streaming path (#3071)"
+                        "request carries no redeemable marker; keeping the "
+                        "streaming path (#3071)"
                     )
                 elif retrieve_tool_is_offered and not new_owned_marker:
                     logger.info(
@@ -4881,7 +5043,16 @@ class AnthropicHandlerMixin:
                 buffered_stream_ccr = (
                     wants_buffered_stream_ccr and not outbound_locked_to_client_bytes
                 )
-                serve_ccr_retrieval_in_stream = bool(owned_marker) and not buffered_stream_ccr
+                # A model can call the tool with a hash it only read about, e.g.
+                # in a compaction summary. The client was never told about a
+                # tool the proxy injected, so the proxy answers that call too,
+                # with a miss that says to run the original tool again. A
+                # client that declares the tool itself can still answer it.
+                serve_ccr_retrieval_in_stream = (
+                    retrieve_tool_is_offered
+                    and not buffered_stream_ccr
+                    and (bool(owned_marker) or not has_ccr_retrieve_tool(_original_tools))
+                )
                 if wants_buffered_stream_ccr and outbound_locked_to_client_bytes:
                     logger.info(
                         f"[{request_id}] CCR: signed thinking blocks force byte-faithful "
@@ -4910,9 +5081,37 @@ class AnthropicHandlerMixin:
                 # and the ordering rule spans tools/system/messages, which no
                 # single transform is in a position to check (#2939).
                 from headroom.proxy.helpers import (
+                    enforce_cache_breakpoint_budget,
                     enforce_cache_control_ttl_order,
                     log_cache_breakpoints,
                 )
+
+                # Anthropic rejects a fifth breakpoint with a 400. The message
+                # breakpoint Headroom places when the client marked none can be
+                # that fifth (client already used four on system/tools); the
+                # guard drops the oldest message markers first, so the
+                # client's own system/tools breakpoints win. client_messages
+                # is None: re-normalizing would just place the generated
+                # marker again.
+                (
+                    _bp_system,
+                    _bp_messages,
+                    _bp_tools,
+                    _bp_stats,
+                ) = enforce_cache_breakpoint_budget(
+                    body.get("system"),
+                    body.get("messages"),
+                    body.get("tools"),
+                    request_id=request_id,
+                )
+                if _bp_stats["repaired"]:
+                    if body.get("system") is not None:
+                        body["system"] = _bp_system
+                    body["messages"] = _bp_messages
+                    if body.get("tools") is not None:
+                        body["tools"] = _bp_tools
+                        tools = _bp_tools
+                    body_mutation_tracker.mark_mutated("cache_breakpoint_budget")
 
                 (
                     _ttl_system,
@@ -4989,6 +5188,10 @@ class AnthropicHandlerMixin:
                     tokens_saved = 0
                     _conversation_saved = None
                     transforms_applied = []
+                    # The restored client body discards the memory append too;
+                    # snapshot tracking must not try to strip an edit that was
+                    # never forwarded.
+                    memory_injected_text = None
 
                 log_cache_breakpoints(
                     request_id=request_id,
@@ -5047,6 +5250,7 @@ class AnthropicHandlerMixin:
                         memory_user_id=memory_user_id,
                         pipeline_timing=pipeline_timing,
                         prefix_tracker=prefix_tracker,
+                        injected_memory_text=memory_injected_text,
                         original_messages=original_client_messages,
                         conversation_key=_conversation_key,
                         conversation_tokens_saved=_conversation_saved,
@@ -5059,7 +5263,9 @@ class AnthropicHandlerMixin:
                         server_memory_tool_names=server_memory_tool_names,
                         client_beta=client_anthropic_beta or "",
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
+                        hold_client_calls=bool(owned_marker),
                         declared_context_limit=declared_context_limit,
+                        deferred_tools_keyed=_deferred_tools_keyed,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5128,10 +5334,16 @@ class AnthropicHandlerMixin:
                             # own stream:false request keeps its bytes.
                             if buffered_stream_ccr:
                                 response = await self._send_buffered_as_stream(
-                                    send_upstream, headers, body, url=url, request_id=request_id
+                                    send_upstream,
+                                    headers,
+                                    body,
+                                    url=url,
+                                    request_id=request_id,
+                                    prefix_tracker=prefix_tracker,
                                 )
                             else:
                                 response = await send_upstream(headers, body)
+                                self._note_reply_cache_use(prefix_tracker, response)
                         self.pipeline_extensions.emit(
                             PipelineStage.POST_SEND,
                             operation="proxy.request",
@@ -5367,6 +5579,9 @@ class AnthropicHandlerMixin:
                                     f"handling: {e}"
                                 )
 
+                        from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
+
+                        first_resp_json = resp_json
                         # Extra model requests made below inside this turn: CCR
                         # retrievals, the memory continuation and response-hook
                         # re-drives. The outcome is tagged with the count, as
@@ -5471,6 +5686,7 @@ class AnthropicHandlerMixin:
                                         continuation_body,
                                         url=url,
                                         request_id=request_id,
+                                        prefix_tracker=prefix_tracker,
                                     )
                                     nonlocal continuation_rounds
                                     continuation_rounds += 1
@@ -5670,10 +5886,15 @@ class AnthropicHandlerMixin:
                                         },
                                     )
                                 elif tool_results:
-                                    # Create continuation messages
+                                    # Create continuation messages. After a
+                                    # retrieval this history lacks its round,
+                                    # so that round's thinking cannot go back.
                                     assistant_msg = {
                                         "role": "assistant",
-                                        "content": turn_content,
+                                        "content": drop_hidden_round_thinking(
+                                            resp_json, first_resp_json
+                                        ).get("content")
+                                        or [],
                                     }
                                     user_msg = {
                                         "role": "user",
@@ -5703,6 +5924,7 @@ class AnthropicHandlerMixin:
                                         continuation_body,
                                         url=url,
                                         request_id=request_id,
+                                        prefix_tracker=prefix_tracker,
                                     )
                                     continuation_rounds += 1
 
@@ -5791,6 +6013,7 @@ class AnthropicHandlerMixin:
                                     continuation_body,
                                     url=url,
                                     request_id=request_id,
+                                    prefix_tracker=prefix_tracker,
                                 )
                                 nonlocal continuation_rounds
                                 continuation_rounds += 1
@@ -5803,9 +6026,14 @@ class AnthropicHandlerMixin:
                                 _hook_usage.record(continuation_json)
                                 return continuation_json
 
+                            # Hooks re-ask from this reply, so it must be one
+                            # their history can carry.
+                            hook_input = drop_hidden_round_thinking(resp_json, first_resp_json)
                             hooked_json = await run_response_hooks(
-                                _req_ctx, resp_json, _turn_hook_call_model
+                                _req_ctx, hook_input, _turn_hook_call_model
                             )
+                            if hooked_json is hook_input:
+                                hooked_json = resp_json
                             _hook_usage.settle(hooked_json)
                             if hooked_json is not resp_json:
                                 resp_json = hooked_json
@@ -5864,6 +6092,20 @@ class AnthropicHandlerMixin:
                                 - _hook_usage.cache_write_tokens,
                             )
 
+                        # After the accounting above, which counts all thinking.
+                        visible_json = drop_hidden_round_thinking(resp_json, first_resp_json)
+                        if visible_json is not resp_json:
+                            resp_json = visible_json
+                            response = httpx.Response(
+                                status_code=response.status_code,
+                                content=json.dumps(resp_json).encode(),
+                                headers={
+                                    key: value
+                                    for key, value in response.headers.items()
+                                    if key.lower() not in ("content-encoding", "content-length")
+                                },
+                            )
+
                         # Track cache bust: tokens that lost their cache discount due to compression.
                         # If we had X tokens cached last turn and only Y hit cache this turn,
                         # then (X - Y) tokens were busted by our modifications.
@@ -5882,14 +6124,36 @@ class AnthropicHandlerMixin:
                         # CCR expansion turn: the client never resends it, so
                         # overlay must replay the pre-injection bytes (#4287).
                         next_original_messages = copy.deepcopy(original_client_messages)
-                        tracker_forwarded = self._without_proactive_expansion_messages(
+                        # Strip memory before removing proxy expansion blocks:
+                        # the verified injection location is recorded against
+                        # optimized_messages, and expansion removal can shift
+                        # block indices onto a later client quote with the same
+                        # anchor + memory text.
+                        forwarded_for_counts = self._without_proactive_expansion_messages(
                             optimized_messages
+                        )
+                        stripped_forwarded = strip_injected_memory_for_snapshot(
+                            optimized_messages, memory_injected_text
+                        )
+                        snapshot_ambiguous = stripped_forwarded is None
+                        tracker_forwarded = (
+                            forwarded_for_counts
+                            if snapshot_ambiguous
+                            else self._without_proactive_expansion_messages(stripped_forwarded)
                         )
                         next_forwarded_messages = copy.deepcopy(tracker_forwarded)
                         assistant_message = self._assistant_message_from_response_json(resp_json)
                         if assistant_message is not None:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
+                        message_token_counts = message_token_counts_for_stripped_snapshot(
+                            prefix_tracker,
+                            forwarded_for_counts,
+                            memory_injected_text,
+                            extra_messages=(
+                                (assistant_message,) if assistant_message is not None else ()
+                            ),
+                        )
 
                         # Cache-miss attribution (#1313): when this turn expected a
                         # prompt-cache hit but got cr_tokens == 0, decide whether the
@@ -5902,10 +6166,23 @@ class AnthropicHandlerMixin:
                         # `hasattr` guard: some tests inject a SimpleNamespace stub
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
+                        key_fingerprint = None
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            from headroom.cache.miss_forensics import fingerprint_or_none
+
+                            key_fingerprint = fingerprint_or_none(
+                                body, deferred_tools_keyed=_deferred_tools_keyed
+                            )
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                    key_fingerprint=key_fingerprint,
+                                    cache_write_tokens=cw_tokens,
+                                    model=model,
+                                    cache_write_5m_tokens=cw_5m_tokens,
+                                    cache_write_1h_tokens=cw_1h_tokens,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -5916,22 +6193,30 @@ class AnthropicHandlerMixin:
                             )
                             if miss.is_miss:
                                 logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                    f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                    f"expected_cached={miss.expected_cached_tokens:,} "
-                                    f"prefix_changed={miss.prefix_changed} "
-                                    f"ttl_exceeded={miss.ttl_exceeded}"
+                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
                                 )
                                 await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason
+                                    provider_name, miss.reason, miss, model=model
                                 )
+                            if snapshot_ambiguous:
+                                prefix_tracker.note_unrecorded_key(key_fingerprint)
 
-                        prefix_tracker.update_from_response(
-                            cache_read_tokens=cr_tokens,
-                            cache_write_tokens=cw_tokens,
-                            messages=next_forwarded_messages,
-                            original_messages=next_original_messages,
-                        )
+                        if not snapshot_ambiguous:
+                            prefix_tracker.update_from_response(
+                                cache_read_tokens=cr_tokens,
+                                cache_write_tokens=cw_tokens,
+                                messages=next_forwarded_messages,
+                                message_token_counts=message_token_counts,
+                                original_messages=next_original_messages,
+                                key_fingerprint=key_fingerprint,
+                                max_frozen_messages=max_frozen_messages_for_injected_memory(
+                                    memory_injected_text
+                                ),
+                                cache_usage_reported=_cache_usage_reported(
+                                    resp_json.get("usage") if isinstance(resp_json, dict) else None
+                                ),
+                                rejected=not 200 <= response.status_code < 300,
+                            )
 
                         # Cache response under the SAME key it was looked up by:
                         # cache_lookup_messages is the raw pre-mutation snapshot, not
@@ -6730,7 +7015,7 @@ class AnthropicHandlerMixin:
             )
             model = params.get("model", "unknown")
             cache_ttl_seconds = anthropic_cache_ttl_seconds(
-                model, original_messages, params.get("system")
+                model, original_messages, params.get("system"), params.get("cache_control")
             )
 
             if _bypass or not license_ok:

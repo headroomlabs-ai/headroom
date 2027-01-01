@@ -31,7 +31,7 @@ def test_wrap_aider_sets_provider_envs(
     def fake_launch_tool(**kwargs):  # noqa: ANN003
         captured.update(kwargs)
 
-    with patch("headroom.cli.wrap.shutil.which", return_value="aider"):
+    with patch("headroom.cli.wrap.shutil.which", return_value="/usr/bin/aider"):
         with patch("headroom.cli.wrap._launch_tool", side_effect=fake_launch_tool):
             result = runner.invoke(main, ["wrap", "aider", "--", "--model", "gpt-4o"])
 

@@ -14,8 +14,8 @@ framing overhead", so its error scales with how chatty the framing is rather
 than with the answer — a stream split into many small deltas is punished for
 the split, and one delivered in a few large chunks is not.
 
-The stream's own text is right there in the buffer, so extract it and count
-that instead. ``bytes // 40`` survives only as the last resort for a stream
+The stream's own text is right there in its events, so count that instead, as
+they arrive: a finished stream may be too large to have been kept whole. ``bytes // 40`` survives only as the last resort for a stream
 whose text could not be recovered at all.
 
 Pure and I/O-free so the parsing is testable without a proxy or a network.
@@ -23,7 +23,6 @@ Pure and I/O-free so the parsing is testable without a proxy or a network.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -37,31 +36,8 @@ WIRE_BYTES_PER_TOKEN = 40
 TEXT_CHARS_PER_TOKEN = 4
 
 
-def _iter_sse_payloads(sse: str) -> Iterator[Any]:
-    """Yield each ``data:`` payload in an SSE stream as a parsed object.
-
-    Tolerates the things real streams do that a naive split does not: an
-    event whose ``data:`` is spread over multiple lines, ``[DONE]``, and CRLF
-    or bare-CR line endings (both valid SSE; JSON payloads escape their own
-    CRs, so normalising them cannot touch the data).
-    """
-    sse = sse.replace("\r\n", "\n").replace("\r", "\n")
-    for block in sse.split("\n\n"):
-        lines = [ln for ln in block.split("\n") if ln.startswith("data:")]
-        if not lines:
-            continue
-        # Multi-line data: fields concatenate, per the SSE spec.
-        raw = "".join(ln[5:].lstrip() for ln in lines).strip()
-        if not raw or raw == "[DONE]":
-            continue
-        try:
-            yield json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-
-
-def extract_stream_text(sse: str) -> str:
-    """Return the assistant text carried by a completed SSE stream.
+def event_text(obj: dict[str, Any]) -> Iterator[str]:
+    """Yield the generated text one parsed SSE event carries.
 
     Handles the three surfaces this proxy forwards:
 
@@ -73,57 +49,40 @@ def extract_stream_text(sse: str) -> str:
     output tokens, so omitting them would under-count exactly the turns where
     output is most expensive.
     """
-    if not sse:
-        return ""
+    # --- OpenAI chat completions ------------------------------------------ #
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if not isinstance(delta, dict):
+                continue
+            for key in ("content", "reasoning_content", "refusal"):
+                if isinstance(value := delta.get(key), str):
+                    yield value
+            # Tool-call arguments stream as text and are billed as output.
+            tool_calls = delta.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for call in tool_calls:
+                    fn = call.get("function") if isinstance(call, dict) else None
+                    args = fn.get("arguments") if isinstance(fn, dict) else None
+                    if isinstance(args, str):
+                        yield args
+        return
 
-    parts: list[str] = []
-    for obj in _iter_sse_payloads(sse):
-        if not isinstance(obj, dict):
-            continue
+    obj_type = obj.get("type")
+    delta = obj.get("delta")
 
-        # --- OpenAI chat completions -------------------------------------- #
-        choices = obj.get("choices")
-        if isinstance(choices, list):
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                delta = choice.get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                for key in ("content", "reasoning_content", "refusal"):
-                    value = delta.get(key)
-                    if isinstance(value, str):
-                        parts.append(value)
-                # Tool-call arguments stream as text and are billed as output.
-                tool_calls = delta.get("tool_calls")
-                if isinstance(tool_calls, list):
-                    for call in tool_calls:
-                        fn = call.get("function") if isinstance(call, dict) else None
-                        args = fn.get("arguments") if isinstance(fn, dict) else None
-                        if isinstance(args, str):
-                            parts.append(args)
-            continue
+    # --- Anthropic messages ----------------------------------------------- #
+    if obj_type == "content_block_delta":
+        if isinstance(delta, dict):
+            for key in ("text", "thinking", "partial_json"):
+                if isinstance(value := delta.get(key), str):
+                    yield value
+        return
 
-        obj_type = obj.get("type")
-
-        # --- Anthropic messages ------------------------------------------- #
-        if obj_type == "content_block_delta":
-            delta = obj.get("delta")
-            if isinstance(delta, dict):
-                for key in ("text", "thinking", "partial_json"):
-                    value = delta.get(key)
-                    if isinstance(value, str):
-                        parts.append(value)
-            continue
-
-        # --- OpenAI responses --------------------------------------------- #
-        if isinstance(obj_type, str) and obj_type.endswith(".delta"):
-            value = obj.get("delta")
-            if isinstance(value, str):
-                parts.append(value)
-            continue
-
-    return "".join(parts)
+    # --- OpenAI responses ------------------------------------------------- #
+    if isinstance(obj_type, str) and obj_type.endswith(".delta") and isinstance(delta, str):
+        yield delta
 
 
 # Terminal stop reasons that mean "the output-token ceiling cut this turn off".
@@ -136,39 +95,55 @@ _CEILING_STOP_REASONS = frozenset({"max_tokens", "length", "max_output_tokens"})
 _CEILING_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
 
-def _hit_output_ceiling(sse_text: str) -> bool:
-    """Whether the stream ended because it hit the request's output ceiling."""
-    for obj in _iter_sse_payloads(sse_text):
-        if not isinstance(obj, dict):
-            continue
+def _is_ceiling_reason(reason: Any) -> bool:
+    # Runs while the client is being served, so a malformed (unhashable)
+    # reason must not raise.
+    return isinstance(reason, str) and reason in _CEILING_STOP_REASONS
 
-        # OpenAI chat completions — choices[].finish_reason
-        choices = obj.get("choices")
-        if isinstance(choices, list):
-            for choice in choices:
-                if isinstance(choice, dict) and choice.get("finish_reason") in (
-                    _CEILING_STOP_REASONS
-                ):
-                    return True
-            continue
 
-        # Anthropic messages — message_delta.delta.stop_reason
-        delta = obj.get("delta")
-        if isinstance(delta, dict) and delta.get("stop_reason") in _CEILING_STOP_REASONS:
-            return True
+def _hit_output_ceiling(obj: dict[str, Any]) -> bool:
+    """Whether this event says the turn ended at the request's output ceiling."""
+    # OpenAI chat completions — choices[].finish_reason
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        return any(
+            isinstance(choice, dict) and _is_ceiling_reason(choice.get("finish_reason"))
+            for choice in choices
+        )
 
-        # OpenAI responses — response.incomplete_details.reason
-        response = obj.get("response")
-        if isinstance(response, dict):
-            details = response.get("incomplete_details")
-            if isinstance(details, dict) and details.get("reason") in _CEILING_STOP_REASONS:
-                return True
-    return False
+    # Anthropic messages — message_delta.delta.stop_reason
+    delta = obj.get("delta")
+    if isinstance(delta, dict) and _is_ceiling_reason(delta.get("stop_reason")):
+        return True
+
+    # OpenAI responses — response.incomplete_details.reason
+    response = obj.get("response")
+    details = response.get("incomplete_details") if isinstance(response, dict) else None
+    return isinstance(details, dict) and _is_ceiling_reason(details.get("reason"))
+
+
+class StreamOutputCounter:
+    """What the estimate needs from a stream, folded one event at a time.
+
+    Holds two numbers instead of the stream, so an answer of any length is
+    counted in full with constant memory.
+    """
+
+    def __init__(self) -> None:
+        self.text_chars = 0
+        self.hit_ceiling = False
+
+    def add(self, event: dict[str, Any]) -> None:
+        self.text_chars += sum(map(len, event_text(event)))
+        self.hit_ceiling = self.hit_ceiling or _hit_output_ceiling(event)
 
 
 def _requested_ceiling(body: Any) -> int | None:
     """The output-token ceiling the request asked for, or ``None``."""
     if not isinstance(body, dict):
+        return None
+    if body.get("n") not in (None, 1):
+        # The ceiling applies to each choice, not to their total.
         return None
     for field in _CEILING_FIELDS:
         value = body.get(field)
@@ -178,7 +153,13 @@ def _requested_ceiling(body: Any) -> int | None:
     return None
 
 
-def estimate_output_tokens(*, sse_text: str, total_bytes: int, body: Any = None) -> tuple[int, str]:
+def estimate_output_tokens(
+    counter: StreamOutputCounter,
+    *,
+    total_bytes: int,
+    body: Any = None,
+    events_dropped: bool = False,
+) -> tuple[int, str]:
     """Return ``(tokens, source)`` for a stream with no provider usage chunk.
 
     ``source`` names which rung of the ladder produced the number so the caller
@@ -202,16 +183,19 @@ def estimate_output_tokens(*, sse_text: str, total_bytes: int, body: Any = None)
     many. ``body`` is the provider request as sent, so the value read here is
     the ceiling the upstream actually enforced — not whatever the client
     originally asked for before the proxy's own levers touched it.
+
+    ``events_dropped`` says ``counter`` missed an event too large to parse, so
+    its text count is only a floor and the raw wire decides above it.
     """
-    if _hit_output_ceiling(sse_text):
+    if counter.hit_ceiling:
         ceiling = _requested_ceiling(body)
         if ceiling is not None:
             return ceiling, "exact_ceiling"
 
-    text = extract_stream_text(sse_text)
-    if text:
-        # At least one token for any non-empty answer: integer division would
-        # report 0 for a 1-3 character reply ("OK", "42"), and a turn that
-        # produced output must never be recorded as having produced none.
-        return max(1, len(text) // TEXT_CHARS_PER_TOKEN), "estimated_text"
-    return max(0, total_bytes) // WIRE_BYTES_PER_TOKEN, "estimated_bytes"
+    # At least one token for any non-empty answer: integer division would
+    # report 0 for a 1-3 character reply ("OK", "42"), and a turn that
+    # produced output must never be recorded as having produced none.
+    text_tokens = max(1, counter.text_chars // TEXT_CHARS_PER_TOKEN) if counter.text_chars else 0
+    if text_tokens and not events_dropped:
+        return text_tokens, "estimated_text"
+    return max(text_tokens, total_bytes // WIRE_BYTES_PER_TOKEN), "estimated_bytes"

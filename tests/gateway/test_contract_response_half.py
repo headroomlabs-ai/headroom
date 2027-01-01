@@ -20,7 +20,9 @@ Invariants protected here:
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 from typing import Any
 
 import pytest
@@ -332,6 +334,29 @@ def test_both_cache_fields_zero_is_a_confirmed_cold_turn(headroom_client) -> Non
     assert resp.json()["usage_applied"] is True
 
 
+def test_a_waiting_turn_does_not_keep_an_evicted_session(make_headroom_client, monkeypatch) -> None:
+    """R-USAGE: the session budget frees an evicted tracker's transcript even
+    while its turn still waits for usage; that usage is then not applied."""
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "1")
+    client = make_headroom_client()
+    store = client.app.state.proxy.session_tracker_store
+    turn = _open_turn(client, session_id="evicted")
+    (tracker,) = store._trackers.values()
+    assert tracker.get_last_original_messages()
+    evicted = weakref.ref(tracker)
+    del tracker
+
+    _open_turn(client, session_id="newer")
+    gc.collect()
+    assert registry_of(client).get(turn["turn_id"]) is not None
+    assert evicted() is None
+
+    usage = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 2000}
+    resp = _post(client, {"turn_id": turn["turn_id"], "usage": usage})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["usage_applied"] is False
+
+
 # --------------------------------------------------------------------------- #
 # R-OUTCOME                                                                     #
 # --------------------------------------------------------------------------- #
@@ -427,9 +452,11 @@ def test_outcome_status_from_provider(headroom_client, outcome_spy) -> None:
     assert outcomes[0].status_code == 529
 
 
-def test_expiry_records_draft_and_then_404(headroom_client, outcome_spy) -> None:
+def test_expiry_records_draft_and_a_late_relay_books_usage_only(
+    headroom_client, outcome_spy
+) -> None:
     """R-OUTCOME: a turn the gateway never completes is recorded as-is (output 0)
-    when the registry sweeps it, and a late relay is a 404."""
+    when the registry sweeps it; a late relay books its usage once, saving nothing."""
     outcomes = outcome_spy(headroom_client)
     turn = _open_turn(headroom_client, session_id="outcome-expire")
     registry = registry_of(headroom_client)
@@ -443,12 +470,17 @@ def test_expiry_records_draft_and_then_404(headroom_client, outcome_spy) -> None
     headroom_client.portal.call(lambda: registry.sweep(deadline))
     assert registry.get(turn["turn_id"]) is None
     late = _post(headroom_client, {"turn_id": turn["turn_id"], "usage": {"prompt_tokens": 1}})
-    assert late.status_code == 404
-    assert late.json()["error"]["type"] == "unknown_turn"
+    assert late.status_code == 200, late.text
+    assert late.json()["status"] == "late"
+    again = _post(headroom_client, {"turn_id": turn["turn_id"], "usage": {"prompt_tokens": 1}})
+    assert again.json()["error"]["type"] == "unknown_turn"
     # The record is scheduled as a task; the request above let the loop run it.
-    assert len(outcomes) == 1
+    assert len(outcomes) == 2
     assert outcomes[0].output_tokens == 0
     assert outcomes[0].original_tokens == turn["tokens_before"]
+    assert outcomes[1].provider_input_tokens == 1 and outcomes[1].tokens_saved == 0
+    # The expiry's estimated prompt travels with it, to be counted once.
+    assert outcomes[1].usage_correction and outcomes[1].expiry_booked_input_tokens > 0
 
 
 def test_ttl_env_is_honoured(make_headroom_client, monkeypatch, outcome_spy) -> None:
@@ -460,8 +492,8 @@ def test_ttl_env_is_honoured(make_headroom_client, monkeypatch, outcome_spy) -> 
     turn = _open_turn(client, session_id="ttl-zero")
     time.sleep(0.05)
     late = _post(client, {"turn_id": turn["turn_id"], "usage": {"prompt_tokens": 1}})
-    assert late.status_code == 404, late.text
-    assert len(outcomes) == 1
+    assert late.json().get("status") == "late", late.text
+    assert len(outcomes) == 2  # booked on expiry, then the late usage
 
 
 def test_registry_stats_shape(headroom_client) -> None:

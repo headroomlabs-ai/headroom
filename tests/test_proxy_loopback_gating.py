@@ -10,6 +10,8 @@ arbitrary network client — they are gated to the loopback interface via
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -241,6 +243,59 @@ def test_cross_origin_post_rejected(path: str) -> None:
         content="{}",
     )
     assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("path", CSRF_GUARDED)
+@pytest.mark.parametrize("origin", ["http://localhost:3000", "http://127.0.0.1:3000"])
+def test_cross_port_loopback_origin_post_rejected(path: str, origin: str) -> None:
+    resp = _loopback_client().post(
+        path,
+        headers={"Origin": origin, "Content-Type": "text/plain"},
+        content="{}",
+    )
+    assert resp.status_code == 403, resp.text
+
+
+def test_settings_post_from_another_loopback_port_rejected() -> None:
+    resp = _loopback_client().post(
+        "/settings",
+        json={"values": {}},
+        headers={"origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("path", ["/cache/clear", "/settings"])
+@pytest.mark.parametrize("env_name", ["HEADROOM_CORS_ORIGINS", "HEADROOM_WS_ORIGINS"])
+def test_origin_allowlists_do_not_authorize_mutating_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, env_name: str
+) -> None:
+    monkeypatch.setenv(env_name, "http://localhost:3000")
+    resp = _loopback_client().post(
+        path,
+        json={},
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost", "http://localhost:443"])
+def test_same_host_tls_reverse_proxy_with_loopback_host_allowed(base_url: str) -> None:
+    client = TestClient(_make_app(), base_url=base_url, client=("127.0.0.1", 12345))
+
+    allowed = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://localhost", "X-Forwarded-Proto": "https"},
+    )
+    refused = client.post(
+        "/settings",
+        json={"values": {}},
+        headers={"Origin": "https://evil.example", "X-Forwarded-Proto": "https"},
+    )
+
+    assert allowed.status_code == 200, allowed.text
+    assert refused.status_code == 403, refused.text
 
 
 @pytest.mark.parametrize("path", CSRF_GUARDED)
@@ -532,7 +587,8 @@ def test_dns_rebinding_host_header_rejected() -> None:
     # shape) must still be rejected by the second gate.
     client = TestClient(_make_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
     resp = client.get("/transformations/feed", headers={"host": "attacker.example"})
-    assert resp.status_code == 404, resp.text
+    # Refused at the security gate, before the route's own 404 guard.
+    assert resp.status_code == 403, resp.text
 
 
 @pytest.mark.parametrize(
@@ -630,6 +686,45 @@ def test_stats_per_request_metadata_is_loopback_only() -> None:
     local = _client(loopback=True).get("/stats").json()
     assert "recent_requests" in local
     assert "config" in local
+
+
+@pytest.mark.parametrize("path", ["/stats", "/stats?cached=1"])
+def test_stats_recent_cache_misses_are_loopback_only(path: str) -> None:
+    """The per-miss rows under prefix_cache.miss_attribution.recent name the
+    model and the changed tool, so they follow the recent_requests gate while
+    the cause counters stay public. With ``?cached=1`` the network call primes
+    the shared snapshot first: stripping must copy it, not mutate it, or the
+    loopback call after it would lose the rows."""
+    from types import SimpleNamespace
+
+    app = _make_app()
+    metrics = app.state.proxy.metrics
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic",
+            "prefix_change",
+            SimpleNamespace(
+                cause="tools_added",
+                cause_detail="tool:WebSearch",
+                idle_seconds=4.2,
+                rewrite_tokens=1200,
+                rewrite_usd=0.0045,
+            ),
+            model="claude-sonnet-4-5",
+        )
+    )
+
+    network = TestClient(app).get(path).json()
+    network_block = network["prefix_cache"]["miss_attribution"]
+    assert network_block["causes"] == {"tools_added": 1}
+    assert "recent" not in network_block
+
+    local = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+    local_block = local.get(path).json()["prefix_cache"]["miss_attribution"]
+    assert local_block["causes"] == {"tools_added": 1}
+    assert len(local_block["recent"]) == 1
+    assert local_block["recent"][0]["detail"] == "tool:WebSearch"
+    assert local_block["recent"][0]["model"] == "claude-sonnet-4-5"
 
 
 def test_stats_metadata_served_to_trusted_gateway_peer(
@@ -970,7 +1065,7 @@ def test_token_does_not_exempt_a_loopback_peer_from_the_host_check(
     local = TestClient(app, base_url="http://127.0.0.1:8787", client=("127.0.0.1", 1))
     assert local.get(path).status_code != 404
     rebound = TestClient(app, base_url="http://attacker.example", client=("127.0.0.1", 1))
-    assert rebound.get(path).status_code == 404
+    assert rebound.get(path).status_code == 403
 
 
 def test_dashboard_shell_is_not_gated() -> None:
@@ -1191,15 +1286,38 @@ def test_settings_write_allowed_for_real_loopback() -> None:
     assert resp.status_code == 200, resp.text
 
 
-@pytest.mark.parametrize("host", ["headroom-remote.invalid", "evil.example:8787"])
+@pytest.mark.parametrize(
+    ("host", "refused"),
+    # The relay Host (no token configured) passes the gate as a remote caller
+    # and meets the routes' own 404; any other foreign Host is refused at the
+    # security gate (403).
+    [("headroom-remote.invalid", 404), ("evil.example:8787", 403)],
+)
 def test_local_only_routes_refuse_the_hosts_the_rust_front_relays_for_remote_callers(
-    host: str,
+    host: str, refused: int
 ) -> None:
     # The Rust front reaches this proxy from 127.0.0.1. For a caller that is
     # not local on its side it sends a non-loopback Host (the reserved
     # headroom-remote.invalid when the Host would otherwise name loopback),
     # so these routes must refuse a loopback peer carrying such a Host.
     client = TestClient(_make_app(), base_url=f"http://{host}", client=("127.0.0.1", 12345))
+    assert client.get("/admin/upstream").status_code == refused
+    assert client.get("/debug/tasks").status_code == refused
+    assert client.get("/transformations/feed").status_code == refused
+
+
+def test_local_only_routes_refuse_a_proven_rust_front_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The front's proof stands in for the proxy token, not for being local.
+    from headroom.proxy.server import FRONT_RELAY_PROOF_HEADER, front_relay_proof
+
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "s3cr3t-token")
+    client = TestClient(
+        _make_app(),
+        base_url="http://headroom-remote.invalid",
+        client=("127.0.0.1", 12345),
+        headers={FRONT_RELAY_PROOF_HEADER: front_relay_proof("s3cr3t-token")},
+    )
     assert client.get("/admin/upstream").status_code == 404
     assert client.get("/debug/tasks").status_code == 404
-    assert client.get("/transformations/feed").status_code == 404

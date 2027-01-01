@@ -23,7 +23,11 @@ from typing import Any
 
 from headroom.log_safety import describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
-from headroom.pricing.litellm_pricing import estimate_cost_from_tokens
+from headroom.pricing.litellm_pricing import (
+    call_litellm,
+    catalog_key,
+    estimate_cost_from_tokens,
+)
 from headroom.tokenizers import EstimatingTokenCounter
 
 from .base import Provider, TokenCounter
@@ -278,7 +282,9 @@ class CohereProvider(Provider):
         if LITELLM_AVAILABLE:
             for model_variant in [f"cohere/{model}", model]:
                 try:
-                    info = litellm.get_model_info(model_variant)
+                    info = call_litellm(
+                        litellm.get_model_info, catalog_key(model_variant) or model_variant
+                    )
                     if info and "max_input_tokens" in info:
                         result = info["max_input_tokens"]
                         if result is not None:
@@ -353,9 +359,11 @@ class CohereProvider(Provider):
 
         # Find pricing
         input_price, output_price = None, None
-        for model_prefix, (inp, outp) in _PRICING.items():
+        # Longest prefix first, as in the OpenAI provider: in dict order
+        # "command" shadows "command-light" and prices it over 3x over.
+        for model_prefix in sorted(_PRICING, key=len, reverse=True):
             if model_lower.startswith(model_prefix):
-                input_price, output_price = inp, outp
+                input_price, output_price = _PRICING[model_prefix]
                 break
 
         if input_price is None:
