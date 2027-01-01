@@ -458,3 +458,13 @@ def test_each_compressor_keeps_its_own_settings_within_a_request() -> None:
         in_request(lambda: None)
         assert in_request(lambda: first._rust) is in_request(lambda: first._rust)
         assert in_request(lambda: first._rust) is not in_request(lambda: second._rust)
+
+
+def test_citing_a_saved_copy_again_restarts_its_time(monkeypatch, clock) -> None:
+    """The client compacted the original away, so only the copy is left."""
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    context_mode.save_from_history(_request(), {KEY})
+    clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS - 1
+    context_mode.save_from_history({"messages": [{"role": "user", "content": "compacted"}]}, {KEY})
+    clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS - 1
+    assert context_mode.SAVED.get(KEY).original_content == ORIGINAL

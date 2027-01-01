@@ -420,11 +420,12 @@ def written_ids(response: Any) -> set[str]:
 
 
 def save_from_history(history: Any, hashes: set[str]) -> None:
-    """Keep late copies of ``hashes`` that a gateway turn's request can give back."""
+    """Keep late copies of ``hashes`` a gateway turn's model wrote."""
     index = HistoryIndex(history)
     for hash_key in hashes:
         try:
-            entry = _from_history(index, hash_key)
+            # Saved on an earlier turn: citing it again restarts its time.
+            entry = _from_history(index, hash_key) or SAVED.get(hash_key)
         except ValueError as exc:  # the same miss a retrieval from this history gets
             logger.warning("CCR: no late copy of %s: %s", safe_id(hash_key), exc)
             continue
