@@ -102,6 +102,9 @@ class _ExampleTurn:
     def observation(self, transforms_applied: Any) -> Any:
         return self._observation
 
+    def after_read(self, fold: Any) -> bool:
+        return False
+
     def conversation_or(self, key: str | None) -> str | None:
         return key
 
