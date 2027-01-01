@@ -102,6 +102,9 @@ class _ExampleTurn:
     def observation(self, transforms_applied: Any) -> Any:
         return self._observation
 
+    def after_read(self, fold: Any) -> bool:
+        return False
+
     def conversation_or(self, key: str | None) -> str | None:
         return key
 
@@ -245,6 +248,6 @@ def telemetry(show: bool, as_json: bool) -> None:
     click.echo()
     if beacon_on:
         click.echo(
-            "Turn the beacon off:   HEADROOM_BEACON=off   (or HEADROOM_TELEMETRY=off, DO_NOT_TRACK=1)"
+            "Turn the beacon off:   HEADROOM_TELEMETRY=off   (deprecated alias: HEADROOM_BEACON=off, or DO_NOT_TRACK=1)"
         )
     click.echo("See the exact payload: headroom telemetry --show")

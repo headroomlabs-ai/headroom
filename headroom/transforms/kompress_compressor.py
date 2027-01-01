@@ -57,8 +57,31 @@ HF_MODEL_ID = "chopratejas/kompress-v2-base"
 # CLI flags, and CamelCase names carry semantic meaning that agents cannot
 # reconstruct from context — dropping them degrades reasoning correctness.
 # Disable with HEADROOM_KOMPRESS_MUST_KEEP=0.
+_FIELD_PREFIX = r"[a-zA-Z_][a-zA-Z0-9_]*="
+_FIELD = rf"{_FIELD_PREFIX}[^=\s]+"
+_WINDOWS_FIELD_PATH = re.compile(
+    r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\"
+)
+_LETTERS = re.compile(r"[^\W0-9]+")
+_DIMENSION_UNITS = {"x", "by", "in", "ft", "yd", "mm", "cm", "m"}
+_DIMENSION_WORDS = _DIMENSION_UNITS | {"w", "h", "d", "l"}
+_TRAILING = "]).,;:!?"
+_STRING_PREFIXES = {"r", "u", "b", "f", "br", "rb", "fr", "rf"}
+_FIELD_CONTINUATION = re.compile(rf"{_FIELD_PREFIX}[^=\s]\S*")
+_FIELD_RE = re.compile(
+    # A group may span words. For a word with an opening bracket, a closing
+    # delimiter alone counts as a value only inside a complete wrapper.
+    rf"^(?:{_FIELD}|(?:\[{_FIELD}\]|\({_FIELD}\))[.,;:!?]*"
+    rf"|[\[(]{_FIELD_PREFIX}[^=\s\])][^=\s]*"
+    # A quoted value may contain equals signs.
+    rf"|[\[(]?{_FIELD_PREFIX}(?:[^=\s\"'\])][^=\s\"']*)?[\"']\S*)$"
+)
 _KOMPRESS_MUST_KEEP_RE = re.compile(
     r"\b0x[0-9A-Fa-f]+\b"  # hex addresses/IDs: 0x7fff2038
+    # Require a digit in bare hex IDs so ordinary words such as "defaced" can drop.
+    r"|\b(?=[0-9a-fA-F]{7,64}\b)[a-fA-F]*[0-9][0-9a-fA-F]*\b"
+    r"|\b_?[a-z][a-z0-9]*_[a-z0-9_]+\b"  # snake_case names
+    rf"|{_FIELD_RE.pattern}"
     r"|(?<![\w.])\d+(?:\.\d+)?(?![\w.])"  # standalone numbers: 42, 3.14
     r"|[A-Z_]{2,}"  # ALLCAPS: SIGILL, HTTP, EOF, ERROR
     r"|[a-z_][a-z0-9_]*\.[a-z0-9_]+"  # dotted.paths: libsystem_kernel.dylib
@@ -133,17 +156,249 @@ def _words_seen_whole(word_ids: list[int | None], n_tokens: int, n_words: int) -
     return last if cut else last + 1
 
 
+def _is_word_char(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _brackets_balance(value: str, suffix_start: int) -> bool:
+    """Whether brackets pair up outside double quotes, ignoring trailing group closers."""
+    expected: list[str] = []
+    quote_end = -1
+    for index, char in enumerate(value):
+        if index <= quote_end:
+            continue
+        if char == '"':
+            quote_end = value.find(char, index + 1)
+        elif char in "[(":
+            expected.append("]" if char == "[" else ")")
+        elif char in "])":
+            if expected and expected[-1] == char:
+                expected.pop()
+            elif index < suffix_start:
+                return False
+    return not expected
+
+
+def _are_inch_marks(value: str, index: int, end: int) -> bool:
+    """Whether two double quotes belong to one measurement, such as 6"x(8")."""
+    if value[index - 1] not in "0123456789" or value[end - 1] not in "0123456789":
+        return False
+    start = index
+    while start and (
+        _is_word_char(value[start - 1])
+        or (start > 1 and value[start - 1] in ".,:/+-" and value[start - 2] in "0123456789")
+    ):
+        start -= 1
+    # The first number must stand alone, unlike v2.0"x(3".
+    return all(
+        word.lower() in _DIMENSION_UNITS for word in _LETTERS.findall(value, start, index)
+    ) and all(word.lower() in _DIMENSION_WORDS for word in _LETTERS.findall(value, index, end))
+
+
+def _opens_quote(value: str, index: int, balanced: bool) -> bool:
+    if not _is_word_char(value[index - 1 : index]):
+        return True
+    # An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
+    end = value.find(value[index], index + 1)
+    if end == -1:
+        return False
+    if value[index] == '"':
+        return not _are_inch_marks(value, index, end)
+    # Two single quotes after words are apostrophes when the brackets already pair up
+    # (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
+    return not (balanced and _is_word_char(value[index + 1]) and _is_word_char(value[end - 1]))
+
+
+def _may_span_words(value: str, index: int) -> bool:
+    """Whether an unpaired quote after a word may open a value with spaces, as in r"a b"."""
+    if value[index] == '"':
+        return value[index - 1] not in "0123456789"
+    return value[:index].lower() in _STRING_PREFIXES
+
+
+def _starts_value(word: str, index: int) -> bool:
+    """Whether a quote opens a value of its own instead of closing an earlier one."""
+    previous = word[index - 1 : index]
+    if previous not in ("", "=", "[", "("):
+        return False
+    if word[index + 1 : index + 2].strip(_TRAILING):
+        return True
+    # A quoted delimiter is a value (pattern="]"), unless the next quote opens
+    # another field (message="set a=",b="c").
+    end = word.find(word[index], index + 1)
+    return previous == "=" and end != -1 and word[end - 1] != "="
+
+
+def _find_quote_end(
+    words: list[str],
+    start: int,
+    offset: int,
+    quote: str,
+    line_ids: list[int] | None,
+    windows_path: bool,
+    searched: dict[str, int],
+) -> tuple[int, int] | None:
+    """Find the closing quote on the same line, as a word index and an offset in that word.
+
+    ``searched`` holds, per quote, the word before which no closing quote exists,
+    so repeated unpaired quotes do not scan the line again.
+    """
+    fallback = None
+    last = start + 1 if start < searched.get(quote, 0) else len(words)
+    for i in range(start, last):
+        if line_ids is not None and line_ids[i] != line_ids[start]:
+            last = i
+            break
+        word = words[i]
+        index = offset if i == start else 0
+        while index < len(word):
+            char = word[index]
+            following = word[index + 1 : index + 2]
+            if char == "\\":
+                # A Windows directory may end in a backslash before its quote.
+                if windows_path and following == quote and not word[index + 2 :].strip(_TRAILING):
+                    return i, index + 1
+                index += 2
+                continue
+            if char == quote:
+                previous = word[index - 1 : index]
+                if i != start and _starts_value(word, index):
+                    # This quote opens another value, so the first one is unpaired.
+                    searched[quote] = i
+                    return fallback
+                if quote == '"' or not (_is_word_char(previous) and _is_word_char(following)):
+                    return i, index
+                # An apostrophe closes the value only when nothing else does.
+                if i == start and fallback is None:
+                    fallback = (i, index)
+            index += 1
+    searched[quote] = max(last, searched.get(quote, 0))
+    return fallback
+
+
+def _scan_field_value(
+    words: list[str],
+    word_index: int,
+    value: str,
+    line_ids: list[int] | None,
+    closers: list[tuple[str, bool]],
+    searched: dict[str, int],
+) -> int:
+    """Track the groups a field value opens and closes. Return the last word it reaches."""
+    windows_path = _WINDOWS_FIELD_PATH.search(words[word_index]) is not None
+    index = 0
+    offset = len(words[word_index]) - len(value)
+    suffix_start = len(value.rstrip(_TRAILING))
+    balanced = _brackets_balance(value, suffix_start)
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and not windows_path:
+            index += 1
+        elif char in "\"'":
+            opens = _opens_quote(value, index, balanced)
+            if opens or _may_span_words(value, index):
+                end = _find_quote_end(
+                    words, word_index, offset + index + 1, char, line_ids, windows_path, searched
+                )
+                if end is None:
+                    if opens:
+                        break
+                elif end[0] == word_index:
+                    index = end[1] - offset
+                else:
+                    # Continue after the closing quote in a later word.
+                    word_index, offset = end[0], end[1] + 1
+                    value = words[word_index][offset:]
+                    windows_path = False
+                    suffix_start = len(value.rstrip(_TRAILING))
+                    balanced = _brackets_balance(value, suffix_start)
+                    index = 0
+                    continue
+        elif char in "[(":
+            closers.append(("]" if char == "[" else ")", False))
+        elif char in "])":
+            if index >= suffix_start:
+                _close_field_group(closers, char, attached=True)
+            elif closers and char == closers[-1][0]:
+                closers.pop()
+            if not closers:
+                break
+        index += 1
+    return word_index
+
+
+def _close_field_group(
+    closers: list[tuple[str, bool]], end: str, *, attached: bool = False
+) -> bool:
+    # A lone delimiter value may have closed its group. Prefer a literal
+    # value unless a later delimiter needs to close an outer group.
+    for i in range(len(closers) - 1, -1, -1):
+        expected, may_be_closed = closers[i]
+        if end == expected:
+            # Across an ambiguous inner group, a suffix may belong to a
+            # filename. Let later standalone delimiters settle both groups.
+            if attached and i + 1 < len(closers):
+                closers[i] = (expected, True)
+            else:
+                del closers[i:]
+            return True
+        if not may_be_closed:
+            break
+    return False
+
+
 def _add_kompress_must_keep_words(
     kept_ids: set[int],
     chunk_words: list[str],
     chunk_start: int,
+    line_ids: list[int] | None = None,
 ) -> None:
     """Add semantically fragile words that should never be model-dropped."""
     if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
         return
-    for word_idx, word in enumerate(chunk_words):
+    closers: list[tuple[str, bool]] = []
+    searched: dict[str, int] = {}
+    next_word = 0
+    for i, word in enumerate(chunk_words):
+        # A quoted value may already have covered this word.
+        if i < next_word:
+            continue
+        if line_ids is not None and i and line_ids[i] != line_ids[i - 1]:
+            closers.clear()
+        token = word.rstrip(".,;:!?")
+        if (
+            closers
+            and token
+            and all(char in "])" and _close_field_group(closers, char) for char in token)
+        ):
+            kept_ids.add(i + chunk_start)
+            continue
         if _KOMPRESS_MUST_KEEP_RE.search(word):
-            kept_ids.add(word_idx + chunk_start)
+            kept_ids.add(i + chunk_start)
+        grouped = bool(closers) or word.startswith(("[", "("))
+        if not grouped and '"' not in word and "'" not in word:
+            continue
+        # A retained URL can contain more equals signs in its query.
+        if not _FIELD_RE.fullmatch(word) and not (
+            closers and i + chunk_start in kept_ids and _FIELD_CONTINUATION.fullmatch(word)
+        ):
+            closers.clear()
+            continue
+        if word.startswith(("[", "(")):
+            closers.append(("]" if word[0] == "[" else ")", False))
+        value = word.partition("=")[2]
+        if closers and value == closers[-1][0]:
+            closers[-1] = (value, True)
+            continue
+        if value.startswith(("]", ")")):
+            value = value[1:]
+        last = _scan_field_value(chunk_words, i, value, line_ids, closers, searched)
+        if last > i:
+            # Keep a quoted value whole, including its spaces and closing quote.
+            kept_ids.update(range(i + chunk_start, last + chunk_start + 1))
+            next_word = last + 1
+        if not grouped:
+            closers.clear()
 
 
 _TABULAR_ROW_SPLIT_RE = re.compile(r"\s{2,}")
@@ -2622,12 +2877,10 @@ class KompressCompressor(Transform):
                         if bool(mask_list[idx]):
                             kept_ids.add(wid + chunk_start)
 
-                # Hard override: always keep must-keep tokens regardless of model score.
-                # Numbers, error names, paths, and flags carry meaning agents cannot
-                # reconstruct from context. Disable via HEADROOM_KOMPRESS_MUST_KEEP=0.
-                _add_kompress_must_keep_words(kept_ids, chunk_words[:scored], chunk_start)
                 chunk_start += scored
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids:
                     kept_ids.add(i)
@@ -3076,10 +3329,6 @@ class KompressCompressor(Transform):
                             if score > self.config.score_threshold:
                                 kept_ids_per_text[text_idx].add(wid + chunk_start)
 
-                    _add_kompress_must_keep_words(
-                        kept_ids_per_text[text_idx], chunk_words, chunk_start
-                    )
-
             except Exception as e:
                 logger.warning(
                     "Kompress batch forward pass failed: %s — passthrough affected texts", e
@@ -3100,6 +3349,8 @@ class KompressCompressor(Transform):
             line_ids = line_id_lists[text_idx]
             n_words = len(words)
 
+            # A field group may cross a scoring chunk boundary.
+            _add_kompress_must_keep_words(kept_ids, words, 0, line_ids)
             for i, line_id in enumerate(line_ids):
                 if line_id in protected_line_ids_list[text_idx]:
                     kept_ids.add(i)

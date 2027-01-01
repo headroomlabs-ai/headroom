@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 
 from headroom.cache.memory_budget import approx_bytes, budget_bytes
 from headroom.cache.prefix_replay import prefix_replay_enabled
+from headroom.cache.prefix_tracker import _requested_cache_ttl, _RequestedCacheTtl
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
@@ -790,6 +791,10 @@ class PendingTurn:
     # The exact steering block output shaping placed on this OpenAI chat or
     # Responses body; a re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
+    # The tracker's key and the cache TTL the request half fetched, so the
+    # response half (another request, another context) records this turn's TTL.
+    # Never the tracker: this turn can outlive its eviction.
+    requested_cache_ttl: _RequestedCacheTtl | None = None
     # Responses turns: how many messages the hooks' view of the pre-shaping
     # body had, so a re-drive can tell the view from what a hook appended.
     view_len: int | None = None
@@ -2552,6 +2557,7 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        requested_cache_ttl=_requested_cache_ttl.get(),
         breakpoint_placed=breakpoint_placed,
         view_len=(
             len(ctx.messages)
@@ -2775,6 +2781,8 @@ async def apply_session_usage(
                     tracker = newer
             if tracker is None:
                 return None  # expired everywhere
+            # Runs in a copied context, so the set stays with this call.
+            _requested_cache_ttl.set(turn.requested_cache_ttl)
             last_returned = tracker.get_last_forwarded_messages()
             if not last_returned:
                 return None
@@ -2783,6 +2791,7 @@ async def apply_session_usage(
                 cache_write_tokens=cache_write,
                 messages=last_returned,
                 original_messages=tracker.get_last_original_messages(),
+                cache_usage_reported=usage.cache_read is not None and usage.cache_write is not None,
             )
             if shared is not None:
                 shared.publish(store, turn.session_key, tracker)

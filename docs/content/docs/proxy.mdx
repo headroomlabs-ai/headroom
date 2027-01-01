@@ -356,6 +356,7 @@ Kompress is the ModernBERT/ONNX compressor that ContentRouter falls back to for 
 | `HEADROOM_KOMPRESS_BACKEND` | `auto` | Compute backend: `auto`, `onnx_cpu`, `onnx_coreml`, `pytorch`, `pytorch_mps`. |
 | `HEADROOM_LITE` | `0` | Kompress-lite: drop known noise lines from tool output (pytest headers and passing progress, pip/npm/cargo/apt chatter, git hints, warnings from installed packages) using the rule files in `headroom/lite/rules/`. Deterministic, so stateless setups get the same bytes every turn. Never touches file reads, never runs in lossless mode, never drops a line naming an error. |
 | `HEADROOM_LITE_RULES` | none | Extra rule files or directories (separated by `:`, `;` on Windows), applied after the built-in ones. Check them with `headroom lite check FILE`; try them with `headroom lite run --rules FILE OUTPUT.txt`. |
+| `HEADROOM_NAME_REPEATS` | `0` | Set to `1` to name a long string once per tool output and use the short name for its other copies (`§1 = /srv/app/services/billing`, then `§1/cost.py`). Exact: the original can always be rebuilt. File reads, excluded tools and diffs are left alone. |
 
 ### Reversible compression (CCR) and lossless mode
 
@@ -367,7 +368,7 @@ By default Headroom stores originals so the model can recover them via `headroom
 | `--lossless` / `HEADROOM_LOSSLESS` | `false` | Format-native lossless compaction only — no CCR marker, no retrieval tool. |
 | `--ccr-buffered-chat-streaming` / `HEADROOM_CCR_BUFFERED_CHAT_STREAMING` | `false` | Answer `headroom_retrieve` on streaming `/v1/chat/completions`. A turn carrying a redeemable marker runs as `stream: false` upstream and is re-emitted as `chat.completion.chunk` frames, so its text arrives all at once; other turns keep their real stream |
 | `--ccr-inject-system-instructions` / `HEADROOM_CCR_INJECT_SYSTEM_INSTRUCTIONS` | `false` | Append compressed context instructions to the system message listing active retrieval hashes (disabled under `--no-ccr`/`--lossless`; skipped in cache mode once prefix freezes). |
-| `--no-ccr-proactive-expansion` | expansion on | Stop proactively re-expanding compressed content when the model appears to need it. |
+| `--no-ccr-proactive-expansion` | expansion on | Stop proactively re-expanding compressed content when the model appears to need it. Expansion runs only in token mode; in cache mode it would break the prompt cache. |
 
 ### File-read handling
 
@@ -1031,10 +1032,11 @@ headroom init -g codex  # ~/.codex/config.toml, for every project
 
 That routing is persistent: it applies to every Codex session in that scope
 until you remove it. `headroom unwrap codex` removes the `-g` routing; for a
-project, delete the `# --- Headroom init provider ---` block from
-`.codex/config.toml`. Unwrap removes only the routing: the Headroom
-`SessionStart` hook that `init` adds to Codex's `hooks.json` stays, and still
-starts a proxy when a Codex session begins until you delete it. On Windows,
+project, delete the `# --- Headroom init provider ---` and
+`# --- Headroom init features ---` blocks from `.codex/config.toml` and the
+Headroom entries from `.codex/hooks.json` by hand. Unwrap also removes the hooks
+that `init -g` adds to Codex's `hooks.json`, and the `[features].hooks` flag that
+enables them unless you have hooks of your own. On Windows,
 nothing starts the proxy for this routing, so Codex cannot connect while the
 proxy is down; use `headroom install apply` if you need a supervised proxy.
 

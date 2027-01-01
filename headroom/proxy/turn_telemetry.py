@@ -10,6 +10,10 @@ that learn something later can add it without a new parameter:
 * :func:`note_cache_attribution`, where the turn's prompt-cache outcome is
   attributed.
 
+Two doors hold their capture themselves: a WebSocket session has one per
+``response.create`` frame (:func:`capture_ws_frame`), and ``/v1/compress``
+hands over the body it answered with (:meth:`TurnCapture.note_answered_body`).
+
 The bodies are read by ``headroom._core.turn_features`` (Rust) on a single
 background thread, after the forwarded bytes are known and while the provider
 is answering. Nothing here runs on the request path beyond creating the
@@ -156,6 +160,7 @@ class TurnCapture:
 
     __slots__ = (
         "_cache_miss",
+        "_cache_seen",
         "_cache_ttl_s",
         "_dialect",
         "_endpoint",
@@ -201,6 +206,8 @@ class TurnCapture:
         self._endpoint = "other"
         self._expected_cached: int | None = None
         self._cache_ttl_s = 0
+        # False when the caller, not the proxy, talks to the provider.
+        self._cache_seen = True
 
     def note_forwarded_body(self, outbound: bytes, url: str = "") -> None:
         """Start reading the request, now that the forwarded bytes are known.
@@ -212,17 +219,54 @@ class TurnCapture:
         inbound = self._inbound
         if inbound is None:
             return
-        self._inbound = None
         self._endpoint = endpoint_kind(url)
+        size = len(inbound) + (0 if outbound is inbound else len(outbound))
+        self._read(lambda: (inbound, outbound), max(len(inbound), len(outbound)), size)
+
+    def note_answered_body(self, body: dict[str, Any]) -> None:
+        """Start reading a request whose caller forwards `body` itself.
+
+        For ``/v1/compress``: the proxy sees neither the provider nor its
+        prompt cache. `body` is serialised on the telemetry thread. Compression
+        shrinks it, so the client's size stands in for its own.
+        """
+        inbound = self._inbound
+        if inbound is None:
+            return
+        self._cache_seen = False
+        self._read(lambda: (inbound, _dump(body)), len(inbound), 2 * len(inbound))
+
+    def _read(self, bodies: Callable[[], tuple[bytes, bytes]], largest: int, size: int) -> None:
+        """Queue the read of the client's body and the forwarded one."""
+        self._inbound = None
         # Past the size compression itself stops at, a request is nearly all
         # image data, and the scan is linear in its size.
-        if max(len(inbound), len(outbound)) > COMPRESSION_BODY_MAX_BYTES:
+        if largest > COMPRESSION_BODY_MAX_BYTES:
             return
         self.skipped = False
         dialect = self._dialect
-        size = len(inbound) + (0 if outbound is inbound else len(outbound))
         name, self._name = self._name, None
-        self._future = _submit(lambda: _read_request(inbound, outbound, dialect, name), size)
+        self._future = _submit(lambda: _read_request(*bodies(), dialect, name), size)
+
+    def after_read(self, fold: Callable[[], None]) -> bool:
+        """Run `fold` on the telemetry thread, after the read under way.
+
+        For an outcome booked before the read could finish: ``/v1/compress``
+        calls no provider, so its turn would always be dropped. False when
+        there is nothing to wait for; the caller then folds the turn itself.
+        """
+        future = self._future
+        if self._cache_seen or future is None or future.done():
+            return False
+        with _lock:
+            executor = _executor
+        if executor is None:
+            return False
+        try:
+            executor.submit(fold)
+        except RuntimeError:  # shut down
+            return False
+        return True
 
     @property
     def conversation(self) -> str | None:
@@ -326,7 +370,22 @@ class TurnCapture:
             tenant=self._tenant,
             system_digest=raw["system_digest"],
             tools_digest=raw["tools_digest"],
+            cache_seen=self._cache_seen,
         )
+
+
+def _dump(body: Any) -> bytes:
+    """`body` as compact JSON, the way a client writes it."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def _unwrapped(frame: bytes) -> bytes:
+    """The request inside a ``response.create`` frame that wraps it."""
+    from headroom.proxy.output_savings_policy import _unwrap_response_create_body
+
+    parsed = json.loads(frame)
+    inner = _unwrap_response_create_body(parsed)
+    return frame if inner is parsed else _dump(inner)
 
 
 def _read_request(
@@ -470,6 +529,55 @@ def begin_turn(
     )
     tags[TURN_TAG] = capture
     _current.set(capture)
+
+
+def capture_ws_frame(
+    received: str,
+    sent: str,
+    *,
+    model: Any,
+    url: str,
+    wrapped: bool,
+    session_id: str | None,
+) -> TurnCapture | None:
+    """Describe one Responses ``response.create`` frame. None when the beacon is off.
+
+    `received` is the client's frame and `sent` the one going upstream;
+    `wrapped` says the client put the request under ``response``. The capture
+    is returned, not bound to the context: frames of one socket are answered
+    out of order, so each travels with its own frame.
+    """
+    from headroom.proxy.output_savings_policy import model_family
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled():
+        return None
+    # Characters bound bytes from below: do not encode what is not read.
+    if max(len(received), len(sent)) > COMPRESSION_BODY_MAX_BYTES:
+        return None
+    # A frame can hold a lone surrogate; the reader refuses it, not the relay.
+    inbound = received.encode("utf-8", "surrogatepass")
+    outbound = inbound if sent == received else sent.encode("utf-8", "surrogatepass")
+    tenant = get_current_tenant_key()
+    capture = TurnCapture(
+        dialect="openai_responses",
+        inbound=inbound,
+        family=model_family(str(model or "")),
+        model=str(model or ""),
+        conversation=lambda body: responses_conversation(
+            body, session_id=session_id, tenant=tenant
+        ),
+    )
+    if not wrapped:
+        capture.note_forwarded_body(outbound, url)
+        return capture
+    capture._endpoint = endpoint_kind(url)
+    capture._read(
+        lambda: (_unwrapped(inbound), _unwrapped(outbound)),
+        max(len(inbound), len(outbound)),
+        len(inbound) + len(outbound),
+    )
+    return capture
 
 
 def note_forwarded_body(outbound: bytes, url: str = "") -> None:

@@ -15,11 +15,10 @@ description: Install Headroom via pip, npm, or Docker. Includes all Python extra
 
 ## Python
 
-Headroom requires **Python 3.10+** and is published as `headroom-ai` on PyPI.
-Release wheels are built for CPython **3.10 through 3.13** on Linux
-(manylinux_2_28 x86_64 / aarch64), macOS (Apple Silicon and Intel), and
-Windows x86_64. The Rust extension uses the CPython stable ABI, so those wheels
-are forward-compatible with newer supported CPython versions; optional
+Headroom requires **Python 3.11+** and is published as `headroom-ai` on PyPI.
+Release wheels use the CPython stable ABI (`cp310-abi3`), so one wheel per
+platform covers CPython 3.11 and newer on Linux (manylinux_2_28 x86_64 /
+aarch64), macOS (Apple Silicon and Intel), and Windows x86_64. Optional
 dependencies may impose their own Python/platform limits. Platforms outside
 that matrix fall back to the source distribution and need a Rust/native
 toolchain.
@@ -167,6 +166,37 @@ To install the prerequisites:
 
 If you'd rather avoid a source build, use a supported interpreter/platform or
 run Headroom through Docker — see the [Docker](#docker) section below.
+
+### Windows
+
+If PowerShell cannot find `headroom` after `uv tool install`, run
+`uv tool update-shell` and open a new PowerShell window.
+
+`headroom wrap claude` launches Claude Code, which has its own requirements.
+If it stops with Claude Code's message `Claude Code on Windows requires
+git-bash ... set CLAUDE_CODE_GIT_BASH_PATH`, install Git for Windows:
+
+```powershell
+winget install --id Git.Git -e
+# without admin rights:
+winget install --id Git.Git -e --scope user
+```
+
+A user-scope install lands in `%LOCALAPPDATA%\Programs\Git\`, not
+`C:\Program Files\Git\`. Point the `CLAUDE_CODE_GIT_BASH_PATH` user
+environment variable at its `bin\bash.exe`, for example:
+
+```powershell
+[Environment]::SetEnvironmentVariable("CLAUDE_CODE_GIT_BASH_PATH", "$env:LOCALAPPDATA\Programs\Git\bin\bash.exe", "User")
+```
+
+Never use `C:\Windows\System32\bash.exe`; that is WSL. A bare `git.exe` (as
+bundled with GitHub Desktop or Visual Studio, or MinGit) is not enough.
+
+Open a new PowerShell window, check `claude --version` first, then run
+`headroom wrap claude`. Newer Claude Code releases can fall back to PowerShell
+without Git Bash; see the
+[Claude Code setup guide](https://code.claude.com/docs/en/setup).
 
 ### pipx
 
@@ -332,7 +362,7 @@ These are common issues faced during initial setup and how to resolve them.
 
 ### Python version error
 
-This project requires **Python 3.10+**.
+This project requires **Python 3.11+**.
 
 Check your version:
 

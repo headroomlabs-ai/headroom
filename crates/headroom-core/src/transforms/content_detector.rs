@@ -650,6 +650,15 @@ fn try_detect_code(content: &str) -> Option<DetectionResult> {
     if lines.is_empty() {
         return None;
     }
+    // Short scripts may have too few keyword matches to identify the language.
+    if super::code_compressor::has_shell_shebang(lines[0]) {
+        return Some(DetectionResult::new(
+            ContentType::SourceCode,
+            0.95,
+            json!({"language": "bash"}).as_object().cloned().unwrap(),
+        ));
+    }
+
     // Track scores in **first-match insertion order** to mirror Python's
     // dict semantics. Python:
     //
@@ -871,6 +880,57 @@ PASSED test_two
         let r = detect_content_type(content);
         assert_eq!(r.content_type, ContentType::BuildOutput);
         assert!(r.confidence >= 0.5);
+    }
+
+    #[test]
+    fn shell_shebang_with_crlf() {
+        let result =
+            detect_content_type("#!/usr/bin/env -S bash -e\r\ncd build\r\nexec make all\r\n");
+        assert_eq!(result.content_type, ContentType::SourceCode);
+        assert_eq!(result.metadata["language"], "bash");
+    }
+
+    #[test]
+    fn shell_shebang_identifies_short_scripts() {
+        for header in [
+            "#!/bin/bash",
+            "#!/bin/sh -e",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S sh -e",
+            "#!/usr/bin/env -S bash # use Bash from PATH",
+            "#!/usr/bin/env -S \"/opt/my bin/bash\" -e",
+            "#!/usr/bin/env -S -- bash",
+            "#!/usr/bin/env -S -- X=1 /bin/bash",
+            "#!/usr/bin/env -S X=foo#bar bash",
+            "#!/usr/bin/env -S \"bash\"",
+            "#!/usr/bin/env -S \"/bin/bash\" -e",
+            "#!/usr/bin/env -S -u HOME -C /tmp -i FOO=1 bash",
+        ] {
+            let result = detect_content_type(&format!("{header}\ncd build\nexec make all"));
+            assert_eq!(result.content_type, ContentType::SourceCode);
+            assert_eq!(result.metadata["language"], "bash");
+        }
+        for header in [
+            "#!/usr/bin/other bash",
+            "#!/bin/bashful",
+            "#!/usr/bin/env -S -u X node bash",
+            "#!/usr/bin/env -S -C bash node",
+            "#!/usr/bin/env -S \"node bash\"",
+            "#!/usr/bin/env -S node # bash",
+            "#!/usr/bin/env -S X=1 # bash",
+            "#!/usr/bin/env -S -- node bash",
+            "#!/usr/bin/env -S -- -i bash",
+            "#!/usr/bin/env -S #/bin/bash",
+            "#!/usr/bin/env -S X=a\x0bnode bash",
+            "#!/usr/bin/env -S X=a\x0cnode bash",
+            "#!/usr/bin/env -S X=a\rnode bash",
+            "Documentation\n#!/bin/bash",
+        ] {
+            assert_eq!(
+                detect_content_type(header).content_type,
+                ContentType::PlainText
+            );
+        }
     }
 
     #[test]
