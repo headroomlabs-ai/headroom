@@ -27,6 +27,7 @@ from typing import Any, cast
 from headroom import paths as _paths
 from headroom.log_safety import safe_id
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.price_table_generation import price_table_generation, stale_lookups_in_flight
 from headroom.pricing.deepseek_tiers import (
     LEGACY_MODEL_IDS,
     OFF_PEAK_RATES_PER_1M,
@@ -135,7 +136,8 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
     "claude-mythos-5-2": 1000000,
     "claude-mythos-5-1": 1000000,
     "claude-mythos-5": 1000000,
-    # Claude Opus 5.5 / Opus 5 - 1M context
+    # Claude Opus 5.6 / 5.5 / 5 - 1M context
+    "claude-opus-5-6": 1000000,
     "claude-opus-5-5": 1000000,
     "claude-opus-5": 1000000,
     # Claude Opus 4.8 - 1M context
@@ -146,7 +148,8 @@ ANTHROPIC_CONTEXT_LIMITS: dict[str, int] = {
     "claude-opus-4-6": 1000000,
     # Claude 4.5 (Opus 4.5)
     "claude-opus-4-5-20251101": 200000,
-    # Claude Sonnet 5.5 / Sonnet 5 - 1M context
+    # Claude Sonnet 5.6 / 5.5 / 5 - 1M context
+    "claude-sonnet-5-6": 1000000,
     "claude-sonnet-5-5": 1000000,
     "claude-sonnet-5": 1000000,
     # Claude Sonnet 4.6 - 1M context window
@@ -193,7 +196,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
     "claude-mythos-5-2": {"input": 8.00, "output": 40.00, "cached_input": 0.20},
     "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cached_input": 0.25},
     "claude-mythos-5": {"input": 10.00, "output": 50.00, "cached_input": 1.00},
-    # Claude Opus 5.5: $4 in / $20 out, cache read $0.20 (0.05x input).
+    # Claude Opus 5.6 / 5.5: $4 in / $20 out, cache read $0.20 (0.05x input).
+    "claude-opus-5-6": {"input": 4.00, "output": 20.00, "cached_input": 0.20},
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cached_input": 0.20},
     # Claude Opus 5: $5 in / $25 out, cache read $0.50.
     "claude-opus-5": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
@@ -205,6 +209,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
     "claude-opus-4-6": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
     # Claude 4.5 (current Opus tier — same rates as 4.6–4.8)
     "claude-opus-4-5-20251101": {"input": 5.00, "output": 25.00, "cached_input": 0.50},
+    # Claude Sonnet 5.6: $2 in / $10 out, cache read $0.10 (0.05x input).
+    "claude-sonnet-5-6": {"input": 2.00, "output": 10.00, "cached_input": 0.10},
     # Claude Sonnet 5.5 / 5: $2 in / $10 out, cache read $0.20. Sonnet 5's
     # launch rate became its standard price; the scheduled 2026-09-01 rise to
     # $3/$15 was cancelled.
@@ -859,8 +865,10 @@ class AnthropicProvider(Provider):
             self._context_limits.update(context_limits)
 
         # Dynamically resolved limits belong to an exact model id. Keep them
-        # separate from the configured entries used for release/alias matching.
-        self._context_limit_cache: dict[str, int] = {}
+        # separate from the configured entries used for release/alias matching,
+        # each with the price-table generation it was resolved at: a refreshed
+        # table may list another window.
+        self._context_limit_cache: dict[str, tuple[int, int]] = {}
 
     @property
     def name(self) -> str:
@@ -926,9 +934,18 @@ class AnthropicProvider(Provider):
         # Check explicit and loaded limits
         if model in self._context_limits:
             return self._context_limits[model]
-        if model in self._context_limit_cache:
-            return self._context_limit_cache[model]
+        generation = price_table_generation()
+        cached = self._context_limit_cache.get(model)
+        if cached is not None and cached[0] == generation:
+            return cached[1]
+        stale = stale_lookups_in_flight()  # see GenerationCached.__call__
+        limit = self._resolve_context_limit(model)
+        if not stale:
+            self._context_limit_cache[model] = (generation, limit)
+        return limit
 
+    def _resolve_context_limit(self, model: str) -> int:
+        """Resolve a limit nobody configured for exactly ``model``: steps 4-7 above."""
         # Releases and aliases of a known id (e.g. "claude-3-5-sonnet" matches
         # "claude-3-5-sonnet-20241022"); see `_is_release_of`.
         for known_model, limit in self._context_limits.items():
@@ -939,16 +956,14 @@ class AnthropicProvider(Provider):
         _, litellm_get_model_info = _get_litellm_clients()
         if litellm_get_model_info is not None:
             try:
-                info = litellm_get_model_info(model)
+                from headroom.pricing.litellm_pricing import call_litellm, catalog_key
+
+                info = call_litellm(litellm_get_model_info, catalog_key(model) or model)
                 if info:
                     if "max_input_tokens" in info and info["max_input_tokens"] is not None:
-                        limit = int(info["max_input_tokens"])
-                        self._context_limit_cache[model] = limit
-                        return limit
+                        return int(info["max_input_tokens"])
                     if "max_tokens" in info and info["max_tokens"] is not None:
-                        limit = int(info["max_tokens"])
-                        self._context_limit_cache[model] = limit
-                        return limit
+                        return int(info["max_tokens"])
             except Exception as e:
                 logger.debug(f"LiteLLM get_model_info failed for {model}: {e}")
 
@@ -957,21 +972,17 @@ class AnthropicProvider(Provider):
         if tier and tier in _PATTERN_DEFAULTS:
             limit = cast(int, _PATTERN_DEFAULTS[tier]["context"])
             self._warn_unknown_model(model, limit, f"inferred from '{tier}' tier")
-            # Cache for future calls
-            self._context_limit_cache[model] = limit
             return limit
 
         # Fallback for unknown Claude models
         if model.startswith("claude"):
             limit = cast(int, _UNKNOWN_CLAUDE_DEFAULT["context"])
             self._warn_unknown_model(model, limit, "using default Claude limit")
-            self._context_limit_cache[model] = limit
             return limit
 
         # Non-Claude model - use conservative default
         limit = 128000
         self._warn_unknown_model(model, limit, "unknown provider, using conservative default")
-        self._context_limit_cache[model] = limit
         return limit
 
     def _warn_unknown_model(self, model: str, limit: int, reason: str) -> None:

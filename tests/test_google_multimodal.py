@@ -191,11 +191,23 @@ class TestHasNonTextParts:
             "executable_code",
             "code_execution_result",
             "thought_signature",
+            # Server-side (built-in) tool parts, echoed back in contents[] on
+            # later turns; previously not detected, so they were dropped too.
+            "toolCall",
+            "toolResponse",
+            "tool_call",
+            "tool_response",
         ],
     )
     def test_each_non_text_key_detected(self, proxy, non_text_key):
         """Each non-text part type is correctly detected."""
         content = {"role": "user", "parts": [{non_text_key: {"dummy": "data"}}]}
+        assert proxy._has_non_text_parts(content) is True
+
+    def test_part_without_text_field_detected(self, proxy):
+        """A part kind not listed by name is still non-text: the rebuild can only
+        carry text, so treating it as text would drop it."""
+        content = {"role": "model", "parts": [{"someFuturePart": {"dummy": "data"}}]}
         assert proxy._has_non_text_parts(content) is True
 
     def test_content_without_parts_key(self, proxy):
@@ -776,3 +788,45 @@ class TestRebuildGeminiContents:
         hybrid = result[1]
         part_keys = {k for p in hybrid["parts"] for k in p}
         assert "functionCall" in part_keys, "functionCall lost from hybrid entry"
+
+    @pytest.mark.parametrize(
+        "call_key,response_key",
+        [("toolCall", "toolResponse"), ("tool_call", "tool_response")],
+        ids=["camelCase", "snake_case"],
+    )
+    def test_server_side_tool_entry_survives(self, proxy, call_key, response_key):
+        """A text-less server-side tool entry (toolCall + toolResponse) between two
+        text turns must survive the round-trip at its position. Before the fix it
+        was not detected as non-text, so it was dropped and the following user
+        turn moved into its slot."""
+        tool_entry = {
+            "role": "model",
+            "parts": [
+                {call_key: {"id": "srv_1", "toolType": "GOOGLE_SEARCH_WEB", "args": {"q": "x"}}},
+                {response_key: {"id": "srv_1", "toolType": "GOOGLE_SEARCH_WEB", "response": {}}},
+            ],
+        }
+        contents = [
+            {"role": "user", "parts": [{"text": "Question 1"}]},
+            tool_entry,
+            {"role": "user", "parts": [{"text": "Question 2"}]},
+        ]
+
+        result = self._round_trip(proxy, contents)
+
+        assert result == contents
+
+    def test_text_beside_server_side_tool_part_keeps_tool_part(self, proxy):
+        """An entry with text and a toolCall part comes back whole, not as text only."""
+        entry = {
+            "role": "model",
+            "parts": [
+                {"text": "Checking the status page."},
+                {"toolCall": {"id": "srv_1", "toolType": "URL_CONTEXT", "args": {}}},
+            ],
+        }
+        contents = [{"role": "user", "parts": [{"text": "Question"}]}, entry]
+
+        result = self._round_trip(proxy, contents)
+
+        assert result == contents

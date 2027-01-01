@@ -492,8 +492,11 @@ struct CodeStructure {
     /// Set when the fixed assembly order (declarations before top-level
     /// code) would move a Python definition across executable code.
     reorder_unsafe: bool,
+    /// Set when grouping by kind would move a Python definition or import
+    /// above an earlier definition: assemble in source order instead.
+    keep_source_order: bool,
     /// `(start_byte, end_byte, text)` per emitted top-level fragment, filled
-    /// for languages with `LangConfig::source_ordered`.
+    /// for languages with `LangConfig::source_ordered` and for Python.
     source_order: Vec<(usize, usize, String)>,
 }
 
@@ -603,11 +606,53 @@ struct SymbolAnalysis {
     bare_names: HashMap<String, String>,
     /// qname → body line count.
     body_line_counts: HashMap<String, i64>,
+    /// qname → position in `calls`.
+    call_index: HashMap<String, usize>,
+    /// Short name → position of the first qualified key in `calls` ending in
+    /// `.short_name` (insertion order).
+    calls_by_short_name: HashMap<String, usize>,
 }
 
 impl SymbolAnalysis {
-    fn calls_of(&self, qname: &str) -> Option<&BTreeSet<String>> {
-        self.calls.iter().find(|(k, _)| k == qname).map(|(_, v)| v)
+    fn new(
+        scores: Vec<(String, f64)>,
+        calls: Vec<(String, BTreeSet<String>)>,
+        bare_names: HashMap<String, String>,
+        body_line_counts: HashMap<String, i64>,
+    ) -> Self {
+        let mut call_index = HashMap::with_capacity(calls.len());
+        let mut calls_by_short_name = HashMap::new();
+        for (i, (key, _)) in calls.iter().enumerate() {
+            call_index.entry(key.clone()).or_insert(i);
+            if let Some((_, short)) = key.rsplit_once('.') {
+                calls_by_short_name.entry(short.to_string()).or_insert(i);
+            }
+        }
+        Self {
+            scores,
+            calls,
+            bare_names,
+            body_line_counts,
+            call_index,
+            calls_by_short_name,
+        }
+    }
+
+    /// The `calls` entry for a function: its own name, else the first
+    /// qualified key ending in `.func_name` (insertion order). Mirrors
+    /// `_SymbolAnalysis.call_key`; the indexes replace a scan of every key
+    /// per compressed body, which was quadratic in the number of functions.
+    fn call_entry(&self, func_name: &str) -> Option<&BTreeSet<String>> {
+        let i = if let Some(&i) = self.call_index.get(func_name) {
+            Some(i)
+        } else if func_name.contains('.') {
+            // Not a bare identifier: keep the plain suffix scan.
+            let suffix = format!(".{func_name}");
+            self.calls.iter().position(|(k, _)| k.ends_with(&suffix))
+        } else {
+            self.calls_by_short_name.get(func_name).copied()
+        };
+        i.map(|i| &self.calls[i].1)
     }
 }
 
@@ -736,28 +781,16 @@ fn make_omitted_comment(
     analysis: &SymbolAnalysis,
 ) -> String {
     let mut calls_info = String::new();
-    if let Some(func_name) = func_name {
-        // Candidate keys: the bare name first, then every qname ending in
-        // `.func_name` (insertion order). Pick the first present in `calls`.
-        let suffix = format!(".{func_name}");
-        let mut candidates: Vec<&str> = vec![func_name];
-        for (k, _) in &analysis.calls {
-            if k.ends_with(&suffix) {
-                candidates.push(k.as_str());
-            }
-        }
-        for key in candidates {
-            if let Some(called) = analysis.calls_of(key) {
-                if !called.is_empty() {
-                    // BTreeSet iterates sorted == Python sorted(called).
-                    let sorted_calls: Vec<&str> =
-                        called.iter().take(5).map(|s| s.as_str()).collect();
-                    calls_info = format!("; calls: {}", sorted_calls.join(", "));
-                    if called.len() > 5 {
-                        calls_info.push_str(&format!(" +{} more", called.len() - 5));
-                    }
-                }
-                break;
+    if let Some(called) = func_name
+        .filter(|f| !f.is_empty())
+        .and_then(|f| analysis.call_entry(f))
+    {
+        if !called.is_empty() {
+            // BTreeSet iterates sorted == Python sorted(called).
+            let sorted_calls: Vec<&str> = called.iter().take(5).map(|s| s.as_str()).collect();
+            calls_info = format!("; calls: {}", sorted_calls.join(", "));
+            if called.len() > 5 {
+                calls_info.push_str(&format!(" +{} more", called.len() - 5));
             }
         }
     }
@@ -1019,9 +1052,9 @@ const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'
 /// Split an `env -S` string as GNU env does, conservatively: space, tab and
 /// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
 /// carriage return anywhere (the splitting depends on the coreutils
-/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
-/// not modelled, so they yield `None`.
-fn split_env_string(s: &str) -> Option<Vec<String>> {
+/// version), escapes, `$` expansion and unbalanced quotes yield `None`.
+/// The flag records whether an unquoted comment ended the argument list.
+fn split_env_string(s: &str) -> Option<(Vec<String>, bool)> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote: Option<char> = None;
@@ -1036,7 +1069,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
                 word.get_or_insert_with(String::new);
             }
             (None, '\\' | '$') => return None,
-            (None, '#') if word.is_none() => return None,
+            (None, '#') if word.is_none() => return Some((words, true)),
             (None, ' ' | '\t' | '\n') => words.extend(word.take()),
             (None, c) => word.get_or_insert_with(String::new).push(c),
         }
@@ -1045,7 +1078,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
         return None;
     }
     words.extend(word);
-    Some(words)
+    Some((words, false))
 }
 
 /// Read the shebang opening `sample`. A direct interpreter path names its
@@ -1055,6 +1088,10 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
 /// value, and `VAR=value` assignments precede the program. Anything else
 /// makes the shebang ambiguous.
 fn read_shebang(sample: &str) -> Shebang {
+    fn base(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or_default()
+    }
+
     let Some(rest) = sample
         .trim_start_matches('\u{feff}')
         .lines()
@@ -1070,15 +1107,15 @@ fn read_shebang(sample: &str) -> Shebang {
     // read with confidence.
     let unquoted =
         |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
-    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
     if path.is_empty() || !unquoted(path) {
         return Shebang::Ambiguous;
     }
     if base(path) != "env" {
-        return Shebang::Program(base(path));
+        return Shebang::Program(base(path).to_string());
     }
     // Tokens before `-S` are plain words; `-S` splits everything after it.
     let mut tokens: Vec<String> = Vec::new();
+    let mut has_comment = false;
     let mut remaining = args.trim_start();
     while !remaining.is_empty() {
         let (word, tail) = remaining.split_once([' ', '\t']).unwrap_or((remaining, ""));
@@ -1087,9 +1124,10 @@ fn read_shebang(sample: &str) -> Shebang {
             .or_else(|| (word == "--split-string").then_some(""))
             .or_else(|| word.strip_prefix("-S"));
         if let Some(attached) = split {
-            let Some(words) = split_env_string(&format!("{attached} {tail}")) else {
+            let Some((words, comment)) = split_env_string(&format!("{attached} {tail}")) else {
                 return Shebang::Ambiguous;
             };
+            has_comment = comment;
             tokens.extend(words);
             break;
         }
@@ -1100,8 +1138,11 @@ fn read_shebang(sample: &str) -> Shebang {
         remaining = tail.trim_start();
     }
     let mut tokens = tokens.into_iter();
+    let mut options = true;
     while let Some(token) = tokens.next() {
         match token.as_str() {
+            "--" if options => options = false,
+            t if !options && t.starts_with('-') => return Shebang::Ambiguous,
             "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
             "-u" | "--unset" | "-C" | "--chdir" => {
                 if tokens.next().is_none() {
@@ -1111,9 +1152,20 @@ fn read_shebang(sample: &str) -> Shebang {
             t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
             t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
             t if t.starts_with('-') => return Shebang::Ambiguous,
-            t if t.contains('=') => {}
-            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
-            t => return Shebang::Program(base(t)),
+            t if t.contains('=') => options = false,
+            t => {
+                let program = base(t);
+                // BusyBox selects an applet from its arguments. For other
+                // launchers, only relax the comment and path rules when
+                // the interpreter itself is a supported shell.
+                if program.is_empty()
+                    || program == "busybox"
+                    || (!is_shell(program) && (has_comment || t.contains(ENV_SPLIT_SEPARATORS)))
+                {
+                    return Shebang::Ambiguous;
+                }
+                return Shebang::Program(program.to_string());
+            }
         }
     }
     Shebang::Ambiguous
@@ -1121,6 +1173,10 @@ fn read_shebang(sample: &str) -> Shebang {
 
 fn is_shell(program: &str) -> bool {
     matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
+}
+
+pub(super) fn has_shell_shebang(line: &str) -> bool {
+    matches!(read_shebang(line), Shebang::Program(program) if is_shell(&program))
 }
 
 /// True when the shebang forbids rewriting `code` as `language`: it is
@@ -1325,6 +1381,192 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     (best.0, confidence)
 }
 
+// ─── Syntax breaker ─────────────────────────────────────────────────────
+
+/// Per-language invalid-syntax circuit breaker. Mirrors the Python
+/// reference's process-wide breaker: when 10 of a language's last 20
+/// compressions produced output that failed validation (and was discarded),
+/// pause AST compression for that language for 30 minutes instead of paying
+/// the parse/compress latency for work that is thrown away.
+/// `HEADROOM_CODE_SYNTAX_BREAKER=0|false|off` disables it.
+mod syntax_breaker {
+    use std::collections::{HashMap, VecDeque};
+    use std::time::{Duration, Instant};
+
+    use super::CodeLanguage;
+
+    const WINDOW: usize = 20;
+    const MIN_FAILURES: usize = 10;
+    pub(super) const COOLDOWN: Duration = Duration::from_secs(1800);
+
+    #[derive(Default)]
+    pub(super) struct Breaker {
+        outcomes: HashMap<CodeLanguage, VecDeque<bool>>,
+        open_until: HashMap<CodeLanguage, Instant>,
+    }
+
+    impl Breaker {
+        pub(super) fn is_open(&self, language: CodeLanguage, now: Instant) -> bool {
+            self.open_until.get(&language).is_some_and(|t| *t > now)
+        }
+
+        /// Record one validation outcome; returns the failure count when
+        /// this outcome tripped the breaker.
+        pub(super) fn record(
+            &mut self,
+            language: CodeLanguage,
+            valid: bool,
+            now: Instant,
+        ) -> Option<usize> {
+            // An outcome from a compression that started before the trip
+            // must not refill the window cleared for the next cooldown.
+            if self.is_open(language, now) {
+                return None;
+            }
+            let window = self.outcomes.entry(language).or_default();
+            if window.len() == WINDOW {
+                window.pop_front();
+            }
+            window.push_back(valid);
+            let failures = window.iter().filter(|ok| !**ok).count();
+            if failures < MIN_FAILURES {
+                return None;
+            }
+            self.open_until.insert(language, now + COOLDOWN);
+            // A fresh window after the cooldown must re-earn the trip.
+            window.clear();
+            Some(failures)
+        }
+    }
+
+    fn enabled() -> bool {
+        let v = std::env::var("HEADROOM_CODE_SYNTAX_BREAKER").unwrap_or_default();
+        !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
+    }
+
+    /// The process-wide breaker shared by every proxy worker thread.
+    fn with_process_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
+        let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Breaker::default))
+    }
+
+    #[cfg(not(test))]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        with_process_breaker(f)
+    }
+
+    // Under `cargo test` each test thread gets its own breaker, so a test
+    // that trips a language cannot pause it for the tests beside it (the
+    // live-zone route runs on the caller's thread). A thread holding a
+    // `ProcessBreaker` guard uses the release-build process-wide one.
+    #[cfg(test)]
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
+        static USE_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        if USE_PROCESS.with(std::cell::Cell::get) {
+            with_process_breaker(f)
+        } else {
+            LOCAL.with(|b| f(&mut b.borrow_mut()))
+        }
+    }
+
+    /// While the returned guard lives, this thread uses the process-wide
+    /// breaker that release builds use.
+    #[cfg(test)]
+    #[must_use = "the thread reverts to its own breaker when the guard is dropped"]
+    pub(super) fn use_process_breaker() -> ProcessBreaker {
+        USE_PROCESS.with(|u| u.set(true));
+        ProcessBreaker
+    }
+
+    #[cfg(test)]
+    pub(super) struct ProcessBreaker;
+
+    #[cfg(test)]
+    impl Drop for ProcessBreaker {
+        fn drop(&mut self) {
+            USE_PROCESS.with(|u| u.set(false));
+        }
+    }
+
+    pub(super) fn is_open(language: CodeLanguage) -> bool {
+        if !enabled() {
+            return false;
+        }
+        let open = with_breaker(|b| b.is_open(language, Instant::now()));
+        if open {
+            tracing::debug!(
+                language = language.value(),
+                "code compression skipped: syntax breaker open"
+            );
+        }
+        open
+    }
+
+    pub(super) fn record(language: CodeLanguage, valid: bool) {
+        if !enabled() {
+            return;
+        }
+        let tripped = with_breaker(|b| b.record(language, valid, Instant::now()));
+        if let Some(failures) = tripped {
+            tracing::warn!(
+                language = language.value(),
+                failures,
+                window = WINDOW,
+                "code compression paused for 30 min: repeated invalid-syntax output was \
+                 discarded (HEADROOM_CODE_SYNTAX_BREAKER=0 disables this breaker)"
+            );
+        }
+    }
+}
+
+/// Test-only validation-failure seam: lets a test make every rewrite in a
+/// language fail validation, to drive the syntax breaker through the real
+/// compressor and live-zone route. Compiled out of non-test builds.
+mod test_seam {
+    use super::CodeLanguage;
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::RefCell<Vec<CodeLanguage>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// While the returned guard lives, every rewrite in `language` on this
+    /// thread fails validation; dropping it (also on panic) lifts that.
+    #[cfg(test)]
+    #[must_use = "the forcing ends when the guard is dropped"]
+    pub(super) fn force_invalid_output(language: CodeLanguage) -> ForcedInvalid {
+        FORCED.with(|f| f.borrow_mut().push(language));
+        ForcedInvalid(language)
+    }
+
+    #[cfg(test)]
+    pub(super) struct ForcedInvalid(CodeLanguage);
+
+    #[cfg(test)]
+    impl Drop for ForcedInvalid {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.borrow_mut().retain(|l| *l != self.0));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_forced_invalid(language: CodeLanguage) -> bool {
+        FORCED.with(|f| f.borrow().contains(&language))
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn output_forced_invalid(_language: CodeLanguage) -> bool {
+        false
+    }
+}
+
 // ─── Compressor ─────────────────────────────────────────────────────────
 
 /// AST-preserving code compressor. Construct with a config and call
@@ -1344,7 +1586,18 @@ struct Ctx<'a> {
     body_limits: &'a HashMap<String, i64>,
     analysis: &'a SymbolAnalysis,
     config: &'a CodeCompressorConfig,
+    /// Python recovery pass: keep a definition's original text wherever its
+    /// rewrite alone breaks the module (`recover_invalid_python_nodes`).
+    recover: bool,
+    /// Module re-parses the recovery pass may still spend; once spent, a
+    /// changed definition keeps its original text.
+    recovery_parses_left: std::cell::Cell<usize>,
 }
+
+/// Upper bound on whole-module re-parses in one recovery pass, so a large
+/// file with many definitions cannot turn one request into hundreds of
+/// parses. The reference re-parses once per changed definition.
+const MAX_RECOVERY_PARSES: usize = 32;
 
 impl CodeAwareCompressor {
     pub fn new(config: CodeCompressorConfig) -> Self {
@@ -1419,18 +1672,59 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
-        // Parse + compress (tree-sitter always available here).
-        let Some((compressed, structure, symbol_scores)) =
-            self.compress_with_ast(code, detected_lang, context)
+        // A language that keeps failing its own output validation is paused.
+        if syntax_breaker::is_open(detected_lang) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
+        }
+
+        // Python rejects `cat -n`-style line-numbered text (a Read tool
+        // result) at `ast.parse`; tree-sitter recovers from it and would let
+        // a rewrite through, so detect it and treat it as invalid input.
+        if detected_lang == CodeLanguage::Python && is_line_numbered(code) {
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
+        }
+
+        // Parse + compress. `None` mirrors the reference's
+        // `except Exception` path (no grammar, parse failure).
+        let Some((mut compressed, mut structure, mut symbol_scores)) =
+            self.compress_with_ast(code, detected_lang, context, false)
         else {
-            // AST exception path → fallback/passthrough.
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         };
 
+        // Verify syntax validity (ERROR + MISSING). The test seam applies to
+        // every validation, the recovery retry's included.
+        let output_valid = |out: &str| {
+            self.verify_syntax(out, detected_lang)
+                && !test_seam::output_forced_invalid(detected_lang)
+        };
+        let mut syntax_valid = output_valid(&compressed);
+        if !syntax_valid {
+            // Blame the compressor only for input that parsed: fragments
+            // (an offset Read, a file cut mid-function) were invalid before
+            // compression; they go back unchanged and must not trip the
+            // breaker.
+            if !self.verify_syntax(code, detected_lang) {
+                return CodeCompressionResult {
+                    syntax_valid: false,
+                    ..passthrough_result(code, original_tokens, detected_lang, confidence)
+                };
+            }
+            if detected_lang == CodeLanguage::Python {
+                // Retry keeping, per definition, the original text wherever
+                // the rewrite alone breaks the module.
+                if let Some(retry) = self.compress_with_ast(code, detected_lang, context, true) {
+                    (compressed, structure, symbol_scores) = retry;
+                    syntax_valid = output_valid(&compressed);
+                }
+            }
+        }
         let compressed_tokens = estimate_tokens(&compressed);
-
-        // Verify syntax validity (ERROR + MISSING).
-        let syntax_valid = self.verify_syntax(&compressed, detected_lang);
+        syntax_breaker::record(detected_lang, syntax_valid);
+        // Never serve broken code.
         if !syntax_valid {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
@@ -1439,6 +1733,11 @@ impl CodeAwareCompressor {
 
         // Guard against over-aggressive compression (data loss).
         if ratio < 0.05 {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
+        }
+
+        // Never grow the input: a rewrite ships only when strictly shorter.
+        if compressed != code && compressed.chars().count() >= code.chars().count() {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
@@ -1471,6 +1770,7 @@ impl CodeAwareCompressor {
         code: &str,
         language: CodeLanguage,
         context: &str,
+        recover: bool,
     ) -> Option<AstCompression> {
         let tree = parse_code(code, language)?;
         let root = tree.root_node();
@@ -1490,25 +1790,27 @@ impl CodeAwareCompressor {
                 body_limits: &body_limits,
                 analysis: &analysis,
                 config: &self.config,
+                recover: recover && language == CodeLanguage::Python,
+                recovery_parses_left: std::cell::Cell::new(MAX_RECOVERY_PARSES),
             };
             let structure = ctx.extract_structure(root);
             // Expose scores under short names (max per short name).
-            let mut symbol_scores: Vec<(String, f64)> = Vec::new();
+            let mut symbol_scores: OrderedMap<f64> = OrderedMap::default();
             for (qname, score) in &analysis.scores {
                 let short = analysis
                     .bare_names
                     .get(qname)
                     .cloned()
                     .unwrap_or_else(|| qname.clone());
-                if let Some(existing) = symbol_scores.iter_mut().find(|(k, _)| *k == short) {
-                    if *score > existing.1 {
-                        existing.1 = *score;
+                if let Some(existing) = symbol_scores.get_mut(&short) {
+                    if *score > *existing {
+                        *existing = *score;
                     }
                 } else {
-                    symbol_scores.push((short, *score));
+                    symbol_scores.put(short, *score);
                 }
             }
-            (structure, symbol_scores)
+            (structure, symbol_scores.into_vec())
         } else {
             (extract_generic_structure(code), Vec::new())
         };
@@ -1520,7 +1822,7 @@ impl CodeAwareCompressor {
             return Some((code.to_string(), structure, Vec::new()));
         }
 
-        let compressed = if source_ordered {
+        let compressed = if source_ordered || structure.keep_source_order {
             assemble_in_source_order(&structure, code)
         } else {
             assemble_compressed(&structure)
@@ -1535,6 +1837,57 @@ impl CodeAwareCompressor {
             None => false,
         }
     }
+}
+
+/// True when `code` is `cat -n`-style line-numbered text (`  12\tline` or
+/// `12→line`), as a Read tool result is: the first non-blank line and at
+/// least half of all non-blank lines carry a line-number prefix.
+fn is_line_numbered(code: &str) -> bool {
+    fn numbered(line: &str) -> bool {
+        let rest = line.trim_start_matches([' ', '\t']);
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        digits > 0 && (rest[digits..].starts_with('\t') || rest[digits..].starts_with('→'))
+    }
+    let mut lines = code.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !numbered(first) {
+        return false;
+    }
+    let (mut total, mut hits) = (1usize, 1usize);
+    for line in lines {
+        total += 1;
+        hits += usize::from(numbered(line));
+    }
+    hits * 2 >= total
+}
+
+/// The serialized result the Rust port must produce for a result recorded
+/// from the Python reference. The port never ships a rewrite that is not
+/// strictly shorter than its input; where the reference grows the input
+/// (e.g. a C++ namespace re-emitted next to its extracted members), the
+/// expected result is the passthrough. Used by the parity comparators.
+pub fn expected_parity_output(recorded: &serde_json::Value) -> serde_json::Value {
+    let (Some(original), Some(compressed)) = (
+        recorded["original"].as_str(),
+        recorded["compressed"].as_str(),
+    ) else {
+        return recorded.clone();
+    };
+    if compressed == original || compressed.chars().count() < original.chars().count() {
+        return recorded.clone();
+    }
+    let mut passthrough = recorded.clone();
+    passthrough["compressed"] = serde_json::json!(original);
+    passthrough["compressed_tokens"] = recorded["original_tokens"].clone();
+    passthrough["compression_ratio"] = serde_json::json!(1.0);
+    passthrough["preserved_imports"] = serde_json::json!(0);
+    passthrough["preserved_signatures"] = serde_json::json!(0);
+    passthrough["compressed_bodies"] = serde_json::json!(0);
+    passthrough["symbol_scores"] = serde_json::json!({});
+    passthrough["syntax_valid"] = serde_json::json!(true);
+    passthrough
 }
 
 /// Build a passthrough result (compressed == original). Used for every
@@ -1705,13 +2058,48 @@ fn assemble_compressed(structure: &CodeStructure) -> String {
 
 // ─── Symbol importance + body budget (impl CodeAwareCompressor) ─────────
 
-/// Insertion-ordered put: update value if key present (keeps position),
-/// else append. Mirrors Python dict assignment semantics.
-fn ordered_put<V>(v: &mut Vec<(String, V)>, key: String, val: V) {
-    if let Some(e) = v.iter_mut().find(|(k, _)| *k == key) {
-        e.1 = val;
-    } else {
-        v.push((key, val));
+/// Insertion-ordered map with hashed lookups. Putting a key again keeps its
+/// first position and takes the new value, like Python dict assignment.
+/// Replaces a `Vec` searched linearly per put, which was quadratic.
+struct OrderedMap<V> {
+    entries: Vec<(String, V)>,
+    index: HashMap<String, usize>,
+}
+
+impl<V> Default for OrderedMap<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<V> OrderedMap<V> {
+    fn put(&mut self, key: String, val: V) {
+        if let Some(&i) = self.index.get(&key) {
+            self.entries[i].1 = val;
+        } else {
+            self.index.insert(key.clone(), self.entries.len());
+            self.entries.push((key, val));
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let i = *self.index.get(key)?;
+        Some(&mut self.entries[i].1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, (String, V)> {
+        self.entries.iter()
+    }
+
+    fn into_vec(self) -> Vec<(String, V)> {
+        self.entries
     }
 }
 
@@ -1734,7 +2122,7 @@ impl CodeAwareCompressor {
         let is_def = |k: &str| lang.is_function(k) || lang.is_class(k);
 
         // Pass 1: collect definitions with qualified names (DFS, ordered).
-        let mut definitions: Vec<(String, Node)> = Vec::new();
+        let mut definitions: OrderedMap<Node> = OrderedMap::default();
         let mut bare_names: HashMap<String, String> = HashMap::new();
         collect_definitions(
             root,
@@ -1757,7 +2145,7 @@ impl CodeAwareCompressor {
         let defined_short_names: BTreeSet<String> = bare_names.values().cloned().collect();
         let mut function_calls: Vec<(String, BTreeSet<String>)> = Vec::new();
         let mut body_line_counts: HashMap<String, i64> = HashMap::new();
-        for (qname, node) in &definitions {
+        for (qname, node) in definitions.iter() {
             let func_short = bare_names.get(qname).cloned().unwrap_or_default();
             let mut calls: BTreeSet<String> = BTreeSet::new();
             collect_calls(*node, code, &defined_short_names, &func_short, &mut calls);
@@ -1773,7 +2161,7 @@ impl CodeAwareCompressor {
             *short_name_def_count.entry(short.clone()).or_insert(0) += 1;
         }
         let mut ref_counts: HashMap<String, i64> = HashMap::new();
-        for (qname, _) in &definitions {
+        for (qname, _) in definitions.iter() {
             let short = &bare_names[qname];
             let count = *all_identifiers.get(short).unwrap_or(&0);
             let def_count = *short_name_def_count.get(short).unwrap_or(&1);
@@ -1785,14 +2173,13 @@ impl CodeAwareCompressor {
 
         // Raw importance signals per symbol.
         let mut raw_signals: Vec<(String, f64)> = Vec::new();
-        for (qname, _) in &definitions {
+        // `function_calls` was filled in `definitions` order, one entry per
+        // (unique) key, so entry `i` belongs to definition `i`.
+        for (i, (qname, _)) in definitions.iter().enumerate() {
             let short = bare_names[qname].clone();
             let refs = *ref_counts.get(qname).unwrap_or(&0);
-            let fan_out = function_calls
-                .iter()
-                .find(|(k, _)| k == qname)
-                .map(|(_, s)| s.len())
-                .unwrap_or(0) as f64;
+            debug_assert_eq!(&function_calls[i].0, qname);
+            let fan_out = function_calls[i].1.len() as f64;
             let is_public = is_public_symbol(&short, language);
 
             let mut raw = refs as f64;
@@ -1839,12 +2226,7 @@ impl CodeAwareCompressor {
             }
         }
 
-        SymbolAnalysis {
-            scores,
-            calls: function_calls,
-            bare_names,
-            body_line_counts,
-        }
+        SymbolAnalysis::new(scores, function_calls, bare_names, body_line_counts)
     }
 
     /// Allocate per-symbol body-line budgets. Mirrors `_allocate_body_budget`.
@@ -1919,7 +2301,7 @@ fn collect_definitions<'t>(
     code: &str,
     is_def: &dyn Fn(&str) -> bool,
     decorator_node: Option<&str>,
-    definitions: &mut Vec<(String, Node<'t>)>,
+    definitions: &mut OrderedMap<Node<'t>>,
     bare_names: &mut HashMap<String, String>,
 ) {
     let nt = node.kind();
@@ -1930,7 +2312,7 @@ fn collect_definitions<'t>(
             } else {
                 format!("{parent_name}.{short}")
             };
-            ordered_put(definitions, qualified.clone(), node);
+            definitions.put(qualified.clone(), node);
             bare_names.insert(qualified.clone(), short);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -1958,7 +2340,7 @@ fn collect_definitions<'t>(
                         } else {
                             format!("{parent_name}.{short}")
                         };
-                        ordered_put(definitions, qualified.clone(), child);
+                        definitions.put(qualified.clone(), child);
                         bare_names.insert(qualified.clone(), short);
                         let mut gc = child.walk();
                         for grandchild in child.children(&mut gc) {
@@ -2029,6 +2411,58 @@ fn collect_calls(
 // ─── Structure extraction (impl Ctx) ────────────────────────────────────
 
 impl<'a> Ctx<'a> {
+    /// Recovery pass: keep `candidate` only if splicing it in place of the
+    /// node's original text still parses. Mirrors `candidate_validator`, but
+    /// spends at most `MAX_RECOVERY_PARSES` module parses.
+    fn validated(&self, node: Node, candidate: String) -> String {
+        if !self.recover {
+            return candidate;
+        }
+        let original = self.node_text(node);
+        if candidate == original {
+            return candidate;
+        }
+        let left = self.recovery_parses_left.get();
+        if left == 0 {
+            return original.to_string();
+        }
+        self.recovery_parses_left.set(left - 1);
+        let module = format!(
+            "{}{}{}",
+            &self.code[..node.start_byte()],
+            candidate,
+            &self.code[node.end_byte()..]
+        );
+        if parse_code(&module, self.language).is_some_and(|t| !has_syntax_issues(t.root_node())) {
+            candidate
+        } else {
+            original.to_string()
+        }
+    }
+
+    /// Position of a captured root `child` (possibly decorated) in the
+    /// grouped assembly order (`assemble_compressed`): imports, then type
+    /// aliases, then classes, then functions. `None` for anything else.
+    fn grouped_rank(&self, child: Node) -> Option<u8> {
+        let definition = if self.lang.decorator_node == Some(child.kind()) {
+            child.child_by_field_name("definition")?
+        } else {
+            child
+        };
+        let kind = definition.kind();
+        if self.lang.is_import(kind) {
+            Some(0)
+        } else if self.lang.is_type(kind) {
+            Some(1)
+        } else if self.lang.is_class(kind) {
+            Some(2)
+        } else if self.lang.is_function(kind) {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
     fn node_text(&self, node: Node) -> &'a str {
         &self.code[node.start_byte()..node.end_byte()]
     }
@@ -2134,6 +2568,10 @@ impl<'a> Ctx<'a> {
         let mut st = ExtractState::default();
         let mut cursor = root.walk();
         let root_children: Vec<Node> = root.children(&mut cursor).collect();
+        let python = self.language == CodeLanguage::Python;
+        // Python falls back to source order when grouping would reorder
+        // definitions, so it records the fragments too.
+        let record_order = self.lang.source_ordered || python;
 
         // Visit each top-level node with a rollback point. A wrapper no
         // handler recognizes (an include guard, `#ifdef`, a TypeScript
@@ -2159,7 +2597,7 @@ impl<'a> Ctx<'a> {
                 st.structure.truncate_to(&snapshot);
                 st.captured.truncate(captured_before);
                 st.import_entries.truncate(imports_before);
-            } else if self.lang.source_ordered {
+            } else if record_order {
                 // Whatever this root node added to the buckets is its text.
                 let st_ref = &st.structure;
                 let added: Vec<String> = [
@@ -2192,12 +2630,23 @@ impl<'a> Ctx<'a> {
                 || self.lang.is_container(k)
                 || self.lang.decorator_node == Some(k)
         };
-        let python = self.language == CodeLanguage::Python;
         let mut saw_top_level_code = false;
         let mut demoted_import_starts: HashSet<usize> = HashSet::new();
+        // Highest grouped-assembly rank seen so far at the Python root.
+        let mut max_rank: Option<u8> = None;
         for child in &root_children {
             let range = (child.start_byte(), child.end_byte());
             if st.captured.contains(&range) {
+                // Grouping would move this definition above an earlier one;
+                // Python evaluates decorators, defaults and class bodies as
+                // each definition runs, so keep the source order instead.
+                if python {
+                    let rank = self.grouped_rank(*child);
+                    if rank.is_some_and(|r| max_rank.is_some_and(|m| r < m)) {
+                        st.structure.keep_source_order = true;
+                    }
+                    max_rank = max_rank.max(rank);
+                }
                 // Python runs top-level statements in source order: an import
                 // after executable code stays in place with that code.
                 if python && saw_top_level_code && self.lang.is_import(child.kind()) {
@@ -2229,7 +2678,7 @@ impl<'a> Ctx<'a> {
                     st.structure.top_level_code.push(text.to_string());
                     saw_top_level_code = true;
                 }
-                if self.lang.source_ordered {
+                if record_order {
                     st.structure.source_order.push((
                         child.start_byte(),
                         child.end_byte(),
@@ -2298,9 +2747,11 @@ impl<'a> Ctx<'a> {
                     };
                     let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                     let export_suffix = &self.code[child.end_byte()..node.end_byte()];
-                    st.structure.function_signatures.push(format!(
-                        "{leading}{export_prefix}{compressed}{export_suffix}"
-                    ));
+                    let full =
+                        self.validated(node, format!("{export_prefix}{compressed}{export_suffix}"));
+                    st.structure
+                        .function_signatures
+                        .push(format!("{leading}{full}"));
                     break;
                 }
             }
@@ -2332,7 +2783,10 @@ impl<'a> Ctx<'a> {
             }
             match definition_compressed {
                 Some(def) if !decorator_text.is_empty() => {
-                    let full_def = format!("{leading}{}\n{}", decorator_text.join("\n"), def);
+                    let full_def = format!(
+                        "{leading}{}",
+                        self.validated(node, format!("{}\n{def}", decorator_text.join("\n")))
+                    );
                     if has_class_child {
                         st.structure.class_definitions.push(full_def);
                     } else {
@@ -2342,7 +2796,7 @@ impl<'a> Ctx<'a> {
                 Some(def) => st
                     .structure
                     .function_signatures
-                    .push(format!("{leading}{def}")),
+                    .push(format!("{leading}{}", self.validated(node, def))),
                 None => {}
             }
             st.captured.push(range);
@@ -2351,7 +2805,7 @@ impl<'a> Ctx<'a> {
         // Function/method definitions.
         if self.lang.is_function(nt) {
             let leading = self.leading_comment_text(node, &mut st.captured);
-            let compressed = self.compress_function_ast(node);
+            let compressed = self.validated(node, self.compress_function_ast(node));
             st.structure
                 .function_signatures
                 .push(format!("{leading}{compressed}"));
@@ -2366,6 +2820,7 @@ impl<'a> Ctx<'a> {
                 return;
             };
             let leading = self.leading_comment_text(node, &mut st.captured);
+            let compressed = self.validated(node, compressed);
             let target = if wraps_class {
                 &mut st.structure.class_definitions
             } else {
@@ -2379,7 +2834,7 @@ impl<'a> Ctx<'a> {
         // doc comments stay attached (`#[cfg(test)]` on `mod tests`).
         if self.lang.is_container(nt) {
             let leading = self.leading_comment_text(node, &mut st.captured);
-            let compressed = self.compress_class_ast(node);
+            let compressed = self.validated(node, self.compress_class_ast(node));
             st.structure
                 .class_definitions
                 .push(format!("{leading}{compressed}"));
@@ -2389,7 +2844,7 @@ impl<'a> Ctx<'a> {
         // Class definitions.
         if self.lang.is_class(nt) {
             let leading = self.leading_comment_text(node, &mut st.captured);
-            let compressed = self.compress_class_ast(node);
+            let compressed = self.validated(node, self.compress_class_ast(node));
             st.structure
                 .class_definitions
                 .push(format!("{leading}{compressed}"));
@@ -3362,6 +3817,119 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
     }
 
+    #[test]
+    fn invalid_input_is_returned_unchanged_and_flagged_invalid() {
+        // #4975: a fragment (file cut mid-function) was invalid before
+        // compression; it goes back unchanged and reports invalid syntax.
+        let code = format!("{}def cut(y):\n    return (y +\n", long_python_fn("whole"));
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
+    fn syntax_breaker_trips_after_ten_failures_and_reopens_after_cooldown() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Typescript;
+        for _ in 0..10 {
+            assert_eq!(b.record(lang, true, t0), None);
+        }
+        for i in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None, "failure {i}");
+        }
+        assert!(!b.is_open(lang, t0));
+        assert_eq!(b.record(lang, false, t0), Some(10));
+        assert!(b.is_open(lang, t0));
+        assert!(!b.is_open(CodeLanguage::Python, t0));
+        let later = t0 + syntax_breaker::COOLDOWN;
+        assert!(!b.is_open(lang, later));
+        // The window was cleared: one more failure does not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
+    }
+
+    #[test]
+    fn line_numbered_python_is_returned_unchanged() {
+        // A Read tool result (`cat -n` style) is not Python source.
+        let source = format!(
+            "import os\n\n{}\n\n{}",
+            long_python_fn("f"),
+            long_python_fn("g")
+        );
+        let code: String = source
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{}\t{l}\n", i + 1))
+            .collect();
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        // Declined as invalid input, not merely by the size guard.
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
+    fn a_rewrite_that_is_not_shorter_is_not_shipped() {
+        // Two-statement bodies: the omission marker is longer than the line
+        // it replaces, so the valid rewrite is longer than the input.
+        let code: String = (0..6)
+            .map(|i| format!("def f{i}():\n    a()\n    b()\n"))
+            .collect();
+        let rewrite = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses")
+            .0;
+        assert!(rewrite.chars().count() >= code.chars().count());
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+    }
+
+    #[test]
+    fn outcomes_recorded_while_open_do_not_carry_into_the_next_window() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Go;
+        for _ in 0..10 {
+            b.record(lang, false, t0);
+        }
+        assert!(b.is_open(lang, t0));
+        // Late failures from compressions already in flight when it opened.
+        for _ in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None);
+        }
+        let later = t0 + syntax_breaker::COOLDOWN;
+        // After the cooldown a single failure must not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
+        assert!(!b.is_open(lang, later));
+    }
+
+    #[test]
+    fn an_open_breaker_returns_the_input_unchanged() {
+        // Breaker state is per test thread under `cargo test`; the env var
+        // is process-wide, so hold the env lock and pin it to enabled.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let methods: String = (0..3)
+            .map(|i| {
+                let body: String = (0..10)
+                    .map(|j| format!("        int v{j} = {j};\n"))
+                    .collect();
+                format!("    public int m{i}() {{\n{body}        return {i};\n    }}\n")
+            })
+            .collect();
+        let code = format!("public class Box {{\n{methods}}}\n");
+        assert_ne!(
+            eager().compress_with(&code, Some("java"), "").compressed,
+            code
+        );
+        for _ in 0..10 {
+            syntax_breaker::record(CodeLanguage::Java, false);
+        }
+        let r = eager().compress_with(&code, Some("java"), "");
+        assert_eq!(r.compressed, code);
+    }
+
     fn perl_script() -> String {
         let subs: String = (0..6)
             .map(|i| {
@@ -3653,6 +4221,11 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // it, even with a hint.
         let body = js_parseable_shell_body();
         for shebang in [
+            "#!/usr/bin/env -S busybox sh # use the bundled shell",
+            "#!/usr/bin/env -S \"/opt/my bin/busybox\" sh",
+            "#!/usr/bin/env -S busybox sh",
+            "#!/usr/bin/env -S launcher sh # shell",
+            "#!/usr/bin/env -S \"/opt/my bin/launcher\" sh",
             "#!/usr/bin/env --frobnicate bash",
             "#!/usr/bin/env -S \"bash",
             "#!/usr/bin/env -S ${SHELL}",
@@ -3765,6 +4338,129 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                     manifest.block_outcomes[0].action
                 ),
                 other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
+    }
+
+    /// True when the live-zone route rewrote `code`.
+    fn live_zone_rewrites(code: &str) -> bool {
+        matches!(
+            live_zone_outcome(code),
+            crate::transforms::live_zone::LiveZoneOutcome::Modified { .. }
+        )
+    }
+
+    fn long_typescript() -> String {
+        (0..8)
+            .map(|i| {
+                let body: String = (0..12).map(|j| format!("  const v{j} = {j} * 2;\n")).collect();
+                format!("function handler{i}(input: string): number {{\n{body}  return input.length;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn breaker_pauses_a_failing_language_on_the_live_zone_route() {
+        // Breaker and seam state are per test thread; the env var is
+        // process-wide, so hold the env lock and restore it on exit.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        assert!(
+            live_zone_rewrites(&ts),
+            "TypeScript block must be compressible"
+        );
+        assert!(live_zone_rewrites(&py), "Python block must be compressible");
+
+        // Every TypeScript rewrite now fails validation: ten of them open
+        // the breaker (each is discarded, so the block passes through).
+        {
+            let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+            for _ in 0..10 {
+                assert!(!live_zone_rewrites(&ts));
+            }
+        }
+
+        // (a) The breaker is open: TypeScript passes through even though its
+        // rewrites would validate again.
+        assert!(!live_zone_rewrites(&ts));
+        // (b) Another language still compresses.
+        assert!(live_zone_rewrites(&py));
+        // (c) The opt-out restores compression for the paused language.
+        let _opt_out = ScopedEnv::set("HEADROOM_CODE_SYNTAX_BREAKER", "0");
+        assert!(live_zone_rewrites(&ts));
+    }
+
+    #[test]
+    fn a_trip_on_one_worker_thread_pauses_the_language_on_another() {
+        // Release builds share one breaker across the proxy's worker
+        // threads. Worker A trips TypeScript through the live-zone route;
+        // worker B, a different thread, then sees TypeScript paused while
+        // Python still compresses. A thread on its own (test-local) breaker
+        // is unaffected. No other test uses the process-wide breaker.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(live_zone_rewrites(&ts), "TypeScript must be compressible");
+                    let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+                    for _ in 0..10 {
+                        assert!(!live_zone_rewrites(&ts));
+                    }
+                })
+                .join()
+                .expect("worker A");
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(!live_zone_rewrites(&ts), "paused on another worker");
+                    assert!(live_zone_rewrites(&py), "other languages still compress");
+                })
+                .join()
+                .expect("worker B");
+            scope
+                .spawn(|| assert!(live_zone_rewrites(&ts)))
+                .join()
+                .expect("test-local thread");
+        });
+    }
+
+    /// Sets or clears an env var for a scope and restores its previous
+    /// value (or absence) on drop, including on panic. Hold
+    /// `test_support::env_lock()` for as long as it lives.
+    struct ScopedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
             }
         }
     }
@@ -4538,6 +5234,35 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(parses(&out, "typescript"));
     }
 
+    /// Mirrors `test_call_key_matches_the_suffix_scan_it_replaces`: the
+    /// indexes pick the key the old scan did, the bare name first, else the
+    /// first qualified key (insertion order) ending in `.name`.
+    #[test]
+    fn call_entry_matches_the_suffix_scan_it_replaces() {
+        let set =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| s.to_string()).collect() };
+        let calls = vec![
+            ("A.go".to_string(), set(&["load"])),
+            ("B.go".to_string(), set(&["save"])),
+            ("A.B.stop".to_string(), set(&[])),
+        ];
+        let with_bare = {
+            let mut c = calls.clone();
+            c.push(("go".to_string(), set(&["run"])));
+            SymbolAnalysis::new(Vec::new(), c, HashMap::new(), HashMap::new())
+        };
+        assert_eq!(with_bare.call_entry("go"), Some(&set(&["run"])));
+        let a = SymbolAnalysis::new(Vec::new(), calls, HashMap::new(), HashMap::new());
+        assert_eq!(a.call_entry("go"), Some(&set(&["load"])));
+        assert_eq!(a.call_entry("stop"), Some(&set(&[])));
+        assert_eq!(a.call_entry("B.stop"), Some(&set(&[])));
+        assert_eq!(a.call_entry("missing"), None);
+        assert_eq!(
+            make_omitted_comment(Some("go"), 3, "  ", "#", &a),
+            "  # [3 lines omitted; calls: load]"
+        );
+    }
+
     /// Mirrors `test_cpp_class_terminator_and_its_comments_appear_once`: what
     /// follows a C++ class on its closing row has one owner (the template
     /// wrapper when it holds the class, else the class) and appears once.
@@ -4707,8 +5432,11 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
         let lf = compress_as(&code, "typescript").compressed;
         let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
+        // The input already has two blank lines, so also check that the
+        // method body was compressed: returning the input must fail.
+        assert!(lf.len() < code.len() / 2, "{lf}");
         assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
-        assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
+        assert_eq!(crlf.replace('\r', ""), lf, "{crlf}");
     }
 
     /// Mirrors `test_function_template_trailing_comment_appears_once`: a
@@ -5220,5 +5948,323 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
         let out = compress_as(&code, "cpp").compressed;
         assert_eq!(out.matches("int first = 1;").count(), 1, "{out}");
+    }
+
+    // ─── Layer 4 safety (ported) ───
+
+    #[test]
+    fn python_definition_after_top_level_code_is_returned_unchanged() {
+        // #4630: declarations are assembled before top-level code, so the
+        // class would be defined before `marker = 1` runs.
+        // The long function makes the reordered rewrite shorter, so only the
+        // ordering check (not the size guard) can return the input.
+        let code = format!(
+            "import decimal\nmarker = 1\nclass Money(decimal.Decimal):\n    pass\n\n{}",
+            long_python_fn("convert")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+    }
+
+    #[test]
+    fn python_import_after_code_keeps_source_order() {
+        // #4630: hoisting `import plugin` above the path update breaks it.
+        let code = "import sys; sys.path.insert(0, 'vendor'); import plugin\n";
+        let r = eager().compress_with(code, Some("python"), "");
+        let out = &r.compressed;
+        assert_ne!(out, code);
+        assert!(out.lines().all(|l| l.trim() != ";"), "{out}");
+        let (a, b, c) = (
+            out.find("import sys").unwrap(),
+            out.find("sys.path.insert").unwrap(),
+            out.find("import plugin").unwrap(),
+        );
+        assert!(a < b && b < c, "{out}");
+    }
+
+    #[test]
+    fn rust_attributes_stay_attached_to_their_items() {
+        // #4624: outer attributes are siblings of the item they decorate.
+        let body: String = (0..10)
+            .map(|i| format!("        let v{i} = {i};\n"))
+            .collect();
+        let code = format!(
+            "use std::fmt;\n\n#[derive(Debug, Clone)]\npub struct Point {{\n    x: i32,\n}}\n\n\
+             impl Point {{\n    #[inline]\n    pub fn new() -> Self {{\n{body}        Point {{ x: 0 }}\n    }}\n}}\n\n\
+             /// Doc comment.\n#[must_use]\npub fn helper() -> i32 {{\n{body}        0\n}}\n"
+        );
+        let r = eager().compress_with(&code, Some("rust"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .contains("#[derive(Debug, Clone)]\npub struct Point {"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed
+                .contains("/// Doc comment.\n#[must_use]\npub fn helper()"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed.contains("    #[inline]\n    pub fn new()"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn multi_line_class_header_keeps_its_opening_brace() {
+        // #4623: the member list's `{` shares a line with the header's tail.
+        let body: String = (0..10)
+            .map(|i| format!("        let v{i} = {i};\n"))
+            .collect();
+        let code = format!(
+            "impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {{\n    fn show(&self) -> usize {{\n{body}        0\n    }}\n}}\n"
+        );
+        let r = eager().compress_with(&code, Some("rust"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .starts_with("impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {\n"),
+            "{}",
+            r.compressed
+        );
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        assert!(r.syntax_valid);
+    }
+
+    #[test]
+    fn one_line_class_is_emitted_once() {
+        let body: String = (0..10).map(|i| format!("  const v{i} = {i};\n")).collect();
+        let code =
+            format!("class Marker {{ value = 1; }}\n\nfunction run(x) {{\n{body}  return x;\n}}\n");
+        let r = eager().compress_with(&code, Some("javascript"), "");
+        assert_ne!(r.compressed, code);
+        assert_eq!(
+            r.compressed.matches("class Marker").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn multibyte_comment_before_a_declaration_keeps_its_modifiers() {
+        let body: String = (0..10).map(|i| format!("  const v{i} = {i};\n")).collect();
+        let code = format!("export /* 日本語 */ async function f(x) {{\n{body}  return x;\n}}\n");
+        let r = eager().compress_with(&code, Some("javascript"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .starts_with("export /* 日本語 */ async function f(x) {"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    /// Byte offsets of each needle in `out`, panicking when one is missing.
+    fn positions(out: &str, needles: &[&str]) -> Vec<usize> {
+        needles
+            .iter()
+            .map(|n| out.find(n).unwrap_or_else(|| panic!("{n} missing:\n{out}")))
+            .collect()
+    }
+
+    #[test]
+    fn python_definitions_keep_their_order_when_grouping_would_move_them() {
+        // Grouping emits classes before functions. A class after a function
+        // could then run before it: `@register` before `register` exists, or
+        // a class body changing state a default reads. Such modules are
+        // assembled in source order and still compress.
+        for (prefix, class) in [
+            ("", "@register\nclass Handler:\n    pass"),
+            (
+                "",
+                "class Handler:\n    def run(self, hook=register):\n        return hook",
+            ),
+            (
+                "import os\n\n",
+                "class Config:\n    timeout = os.environ.get('TIMEOUT', default=get)",
+            ),
+            ("", "class Handler:\n    pass"),
+        ] {
+            let code = format!(
+                "{prefix}def register(cls):\n    return cls\n\ndef get():\n    return 1\n\n\
+                 {class}\n\n{}",
+                long_python_fn("helper")
+            );
+            let r = eager().compress_with(&code, Some("python"), "");
+            assert_ne!(r.compressed, code, "{class}");
+            assert!(r.syntax_valid);
+            let at = positions(&r.compressed, &["def register", "def get", class]);
+            assert!(at[0] < at[1] && at[1] < at[2], "{}", r.compressed);
+        }
+        // An import after a definition stays after it too.
+        let code = format!(
+            "def register(cls):\n    return cls\n\nimport plugin\n\n{}",
+            long_python_fn("helper")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_ne!(r.compressed, code);
+        let at = positions(&r.compressed, &["def register", "import plugin"]);
+        assert!(at[0] < at[1], "{}", r.compressed);
+    }
+
+    #[test]
+    fn continued_comment_on_the_brace_row_keeps_statements_executable() {
+        let body: String = (0..10).map(|i| format!("    out[{i}] = {i};\n")).collect();
+        let code = format!(
+            "void run(int *out)\n{{ // setup \\\n   continues here\n    *out = 1;\n{body}}}\n"
+        );
+        let r = eager().compress_with(&code, Some("c"), "");
+        // Either unchanged, or `*out = 1;` is still on a code row.
+        if r.compressed != code {
+            assert!(
+                r.compressed.contains("continues here\n    *out = 1;"),
+                "{}",
+                r.compressed
+            );
+        }
+    }
+
+    #[test]
+    fn python_recovery_spends_at_most_its_parse_budget() {
+        // In the recovery pass every changed definition costs one module
+        // parse; past the budget a definition keeps its original text.
+        for (n, compressed) in [
+            (MAX_RECOVERY_PARSES, MAX_RECOVERY_PARSES),
+            (MAX_RECOVERY_PARSES + 1, MAX_RECOVERY_PARSES),
+        ] {
+            let code: String = (0..n)
+                .map(|i| format!("{}\n", long_python_fn(&format!("f{i}"))))
+                .collect();
+            let (out, _, _) = eager()
+                .compress_with_ast(&code, CodeLanguage::Python, "", true)
+                .expect("parses");
+            assert_eq!(out.matches("lines omitted").count(), compressed, "n={n}");
+            if n > MAX_RECOVERY_PARSES {
+                // The last definition is past the budget and stays whole.
+                assert!(out.contains(
+                    &long_python_fn(&format!("f{}", n - 1))
+                        .trim_end()
+                        .to_string()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn forced_python_failures_also_fail_the_recovery_retry() {
+        // An invalid Python rewrite is retried with per-definition recovery.
+        // The validation-failure seam must apply to that retry as well, or
+        // a forced failure would be "recovered" and shipped instead of
+        // passing through and counting toward the breaker.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let code: String = (0..4)
+            .map(|i| format!("{}\n", long_python_fn(&format!("f{i}"))))
+            .collect();
+        assert_ne!(
+            eager().compress_with(&code, Some("python"), "").compressed,
+            code
+        );
+        let _forced = test_seam::force_invalid_output(CodeLanguage::Python);
+        for _ in 0..10 {
+            let r = eager().compress_with(&code, Some("python"), "");
+            assert_eq!(r.compressed, code);
+        }
+        assert!(syntax_breaker::is_open(CodeLanguage::Python));
+    }
+
+    #[test]
+    fn python_recovery_keeps_a_broken_definition_and_compresses_the_rest() {
+        // First-line docstring extraction turns `"""Say "hi"` into
+        // `"""Say "hi""""`, which does not parse. The recovery retry keeps
+        // that definition's original text and still compresses the other.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let quoted = format!(
+            "def quoted(x):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n{body}    return x\n"
+        );
+        let code = format!("{quoted}\n\ndef plain(x):\n{body}    return x\n");
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert!(r.compressed.contains(quoted.trim_end()), "{}", r.compressed);
+        assert_eq!(
+            r.compressed.matches("lines omitted").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn python_recovery_keeps_definition_order() {
+        // The recovery retry keeps `connect` whole; grouping would still
+        // emit `Backend` first, so `connect`'s default would read
+        // 'backend' instead of None.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let connect = format!(
+            "def connect(backend=registry['default']):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n\
+             {body}    return backend\n"
+        );
+        let backend = "class Backend:\n    registry['default'] = 'backend'\n";
+        let code = format!(
+            "registry = {{'default': None}}\n\n{connect}\n\n{backend}\n\n{}",
+            long_python_fn("helper")
+        );
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert_ne!(r.compressed, code);
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        let at = positions(
+            &r.compressed,
+            &["registry = {", connect.trim_end(), backend.trim_end()],
+        );
+        assert!(at[0] < at[1] && at[1] < at[2], "{}", r.compressed);
+    }
+
+    #[test]
+    fn python_recovery_keeps_a_type_alias_after_the_function_it_rebinds() {
+        // Type aliases are assembled before functions; emitting
+        // `type Alias = int` first would leave `Alias` bound to the function.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let alias_fn = format!(
+            "def Alias(x):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n{body}    return x\n"
+        );
+        let code = format!(
+            "{alias_fn}\n\ntype Alias = int\n\n\n{}",
+            long_python_fn("helper")
+        );
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        let at = positions(&r.compressed, &[alias_fn.trim_end(), "type Alias = int"]);
+        assert!(at[0] < at[1], "{}", r.compressed);
     }
 }

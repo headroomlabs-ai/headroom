@@ -384,6 +384,28 @@ class TestSQLiteBackend:
         assert got is not None
         assert got.retrieval_count == 1
 
+    def test_unrecorded_retrieve_leaves_sqlite_feedback_unchanged(self, db_path):
+        backend, observer = SQLiteBackend(db_path), SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend)
+        try:
+            key = store.store("Original inventory", "Summary")
+            preview = store.retrieve(key, query="preview", record=False)
+            assert preview is not None and preview.original_content == "Original inventory"
+            assert (preview.retrieval_count, preview.search_queries) == (0, [])
+            assert store.get_retrieval_events() == []
+            saved = observer.get(key)
+            assert saved is not None
+            assert (saved.retrieval_count, saved.search_queries) == (0, [])
+
+            assert store.retrieve(key, query="requested") is not None
+            saved = observer.get(key)
+            assert saved is not None
+            assert (saved.retrieval_count, saved.search_queries) == (1, ["requested"])
+            assert [event.query for event in store.get_retrieval_events()] == ["requested"]
+        finally:
+            _close(observer)
+            _close(backend)
+
     def test_retrieve_does_not_overwrite_a_peer_workers_renewal(self, db_path, monkeypatch):
         reader_backend, writer_backend = SQLiteBackend(db_path), SQLiteBackend(db_path)
         reader = CompressionStore(backend=reader_backend, enable_feedback=False)

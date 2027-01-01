@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from headroom.proxy.output_verbosity_policy import (
@@ -94,7 +95,11 @@ def apply_openai_chat_verbosity_steering(
     text = steering_text(level)
     if text is None:
         return False
+    return _apply_openai_chat_steering_block(body, text)
 
+
+def _apply_openai_chat_steering_block(body: dict[str, Any], text: str) -> bool:
+    """Place the steering block ``text`` in an OpenAI chat body; True when it changed."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return False
@@ -131,6 +136,45 @@ def apply_openai_chat_verbosity_steering(
         content.append({"type": "text", "text": text})
         return True
     return False
+
+
+def with_openai_chat_steering(messages: Any, block: str | None) -> Any:
+    """``messages`` with the steering block ``block`` placed the way shaping placed it.
+
+    A re-drive rebuilds the chat transcript from the hook's view, which never
+    saw the block output shaping put on the provider body. ``block`` is the
+    exact text shaping applied this turn (None: it applied none, so there is
+    nothing to replay). Placing it again through the same injector on the
+    same client messages yields the same bytes the first round sent, so the
+    provider's cached prefix holds and no other client text is touched.
+    ``messages`` is not mutated: the list and the message the block lands on
+    are copies.
+    """
+    if block is None or not isinstance(messages, list):
+        return messages
+    copied = list(messages)
+    target_index = openai_chat_steering_target_index(copied)
+    if target_index is not None:
+        copied[target_index] = copy.deepcopy(copied[target_index])
+    _apply_openai_chat_steering_block({"messages": copied}, block)
+    return copied
+
+
+def with_responses_steering(instructions: Any, block: str | None) -> Any:
+    """Responses ``instructions`` carrying ``block`` the way shaping placed it.
+
+    The Responses counterpart of :func:`with_openai_chat_steering`: the same
+    placement as :func:`apply_openai_responses_verbosity_steering`, so
+    instructions shaping already steered come back byte for byte, and ones a
+    hook rewrote keep the edit with the block on their tail.
+    """
+    if block is None:
+        return instructions
+    if instructions is None:
+        return block
+    if not isinstance(instructions, str):
+        return instructions
+    return replace_or_append_steering_block(instructions, block)[0]
 
 
 def input_already_steered(items: Any) -> bool:

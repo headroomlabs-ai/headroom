@@ -68,6 +68,16 @@ _ENV_VARS = (
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    # ensure_process_trust() patches httpcore2 process-wide; undo it per test.
+    try:
+        import httpcore2
+        from httpcore2._async import connection as async_connection
+        from httpcore2._sync import connection as sync_connection
+    except ImportError:
+        pass
+    else:
+        for module in (httpcore2, sync_connection, async_connection):
+            monkeypatch.setattr(module, "default_ssl_context", module.default_ssl_context)
     tls_diagnostics._probe_cache.clear()
     tls_diagnostics._logged_hosts.clear()
 
@@ -293,6 +303,97 @@ class TestProcessTrust:
         monkeypatch.setattr(truststore, "inject_into_ssl", lambda: calls.append(1))
         monkeypatch.setattr(ssl_context, "_process_trust_injected", False)
         yield calls
+
+    @pytest.fixture
+    def hub(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """A fresh Hub client per test, able to reach the loopback server."""
+        pytest.importorskip("httpx2")
+        from huggingface_hub import close_session, constants
+
+        # CI exports HF_HUB_OFFLINE; these requests never leave 127.0.0.1.
+        monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+        monkeypatch.setattr(ssl_context, "_system_ctx_cache", {})
+        close_session()
+        yield
+        close_session()
+
+    async def test_hub_downloads_follow_the_configured_trust(
+        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int], hub: None
+    ) -> None:
+        import httpx2
+        from huggingface_hub import close_session, get_async_session, get_session
+
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", fake_zscaler["root"])
+        ensure_process_trust()
+        assert get_session().get(fake_zscaler["url"]).status_code == 200
+
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+        monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        close_session()
+        with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+            get_session().get(fake_zscaler["url"])
+        async with get_async_session() as client:
+            with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.get(fake_zscaler["url"])
+
+    @pytest.mark.parametrize("setting", ["default", "additive_bundle", "strict_off"])
+    async def test_hub_trust_keeps_the_bundled_roots(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        fake_zscaler: dict,
+        _reset: list[int],
+        hub: None,
+        setting: str,
+    ) -> None:
+        import certifi
+        from huggingface_hub import get_async_session, get_session
+
+        extra = tmp_path / "extra.pem"
+        public = Path(certifi.where()).read_text(encoding="utf-8")
+        end = "-----END CERTIFICATE-----"
+        extra.write_text(public[public.index("-----BEGIN") : public.index(end)] + end + "\n")
+        # The server's root exists only in the "bundled" store, never in the OS one.
+        monkeypatch.setattr(certifi, "where", lambda: fake_zscaler["root"])
+        if setting != "default":
+            monkeypatch.setenv("HEADROOM_CERT_STORE", "bundled")
+        if setting == "additive_bundle":
+            monkeypatch.setenv("HEADROOM_CA_BUNDLE", str(extra))
+        if setting == "strict_off":
+            monkeypatch.setenv("HEADROOM_TLS_STRICT", "0")
+        ensure_process_trust()
+
+        if setting != "default":
+            # No OS-only root slipped in alongside the configured ones.
+            roots = 2 if setting == "additive_bundle" else 1
+            assert len(ssl_context._httpx2_context().get_ca_certs()) == roots
+        assert get_session().get(fake_zscaler["url"]).status_code == 200
+        async with get_async_session() as client:
+            assert (await client.get(fake_zscaler["url"])).status_code == 200
+
+    async def test_https_proxy_handshake_follows_the_configured_trust(
+        self, monkeypatch: pytest.MonkeyPatch, fake_zscaler: dict, _reset: list[int], hub: None
+    ) -> None:
+        import httpx2
+
+        # The proxy's root is in no OS store, only in the additive bundle.
+        monkeypatch.setenv("HEADROOM_CA_BUNDLE", fake_zscaler["root"])
+        ensure_process_trust()
+
+        # A plain-http target makes the proxy handshake the only TLS one.
+        proxy, target = fake_zscaler["url"], "http://hub.invalid/"
+        with httpx2.Client(proxy=proxy, trust_env=False) as client:
+            assert client.get(target).status_code == 200
+        async with httpx2.AsyncClient(proxy=proxy, trust_env=False) as client:
+            assert (await client.get(target)).status_code == 200
+
+    def test_httpx2_clients_never_share_a_context(self, _reset: list[int]) -> None:
+        # truststore toggles check_hostname on the context during a handshake.
+        httpx2 = pytest.importorskip("httpx2")
+        ensure_process_trust()
+        first, second = (httpx2.Client()._transport._pool._ssl_context for _ in range(2))
+        assert first is not second
+        assert first is not build_websocket_ssl()
 
     def test_injects_once(self, _reset: list[int]) -> None:
         assert ensure_process_trust() is True

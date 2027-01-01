@@ -137,3 +137,37 @@ class TestAnthropicMessagesRouteCompression:
         data = self._anthropic_payload()
         _, out = self._run("embeddings", data)
         assert out["messages"] == data["messages"]
+
+
+def test_local_compression_off_loop_with_request_context(monkeypatch):
+    import contextvars
+    import threading
+
+    marker = contextvars.ContextVar("marker")
+    callback = HeadroomCallback()
+    monkeypatch.setattr(callback, "_api_key", None)
+    seen = []
+
+    def compress(messages, model):
+        seen.append((threading.get_ident(), marker.get(), model))
+        return {
+            "messages": messages[:1],
+            "tokens_saved": 3,
+            "tokens_before": 6,
+            "tokens_after": 3,
+            "compression_ratio": 0.5,
+        }
+
+    monkeypatch.setattr(callback, "_local_compress", compress)
+
+    async def call():
+        marker.set("request")
+        return await callback.async_pre_call_hook(
+            data={"messages": [{"content": "a"}, {"content": "b"}], "model": "gpt-4o"},
+            call_type="acompletion",
+        )
+
+    assert asyncio.run(call())["messages"] == [{"content": "a"}]
+    assert seen[0][0] != threading.get_ident()
+    assert seen[0][1:] == ("request", "gpt-4o")
+    assert callback.total_tokens_saved == 3
