@@ -549,3 +549,23 @@ def test_the_default_copy_drops_finished_turns_but_never_a_running_one(monkeypat
 
     assert "refused" not in _run(later, store_text=second)
     assert context_mode.SAVED.keys() == [hashlib.sha256(second.encode()).hexdigest()[:24]]
+
+
+@pytest.mark.parametrize(
+    "tool, makes_room", [("headroom_retrieve", True), ("mcp__headroom__headroom_retrieve", False)]
+)
+def test_a_late_copy_makes_room_unless_its_request_had_no_other_way(
+    monkeypatch, tool: str, makes_room: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    with _open_request(ORIGINAL, tools=[{"name": tool}]) as in_request:
+        in_request(lambda: get_compression_store().store(ORIGINAL, "short"))
+    assert context_mode.SAVED.keys() == [KEY]
+
+    cited = "another output\n" * 300
+    cited_key = hashlib.sha256(cited.encode()).hexdigest()[:24]
+    context_mode.save_from_history({"messages": [{"role": "user", "content": cited}]}, {cited_key})
+    assert context_mode.SAVED.keys() == [cited_key if makes_room else KEY]

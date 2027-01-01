@@ -123,8 +123,9 @@ class SavedCopy:
 
     A copy that a cut depends on is *held* by its request: its bytes stay
     reserved and it neither expires nor makes room until :meth:`release`. After
-    that, with the late copy, it is *required*: it expires, but still never
-    makes room. Any other copy is optional and may make room for a newer one.
+    that, with the late copy, it is *required* if a request that held it can be
+    answered no other way: it expires, but still never makes room. Any other
+    copy is optional and may make room for a newer one.
     """
 
     def __init__(self) -> None:
@@ -160,8 +161,11 @@ class SavedCopy:
             evicted = self._make_room(key, entry)
             if evicted is None:
                 return False
+            required = key in self._required
             for old in [*evicted, key]:
                 self._drop(old)
+            if required:
+                self._required.add(key)
             self._held[key] = (_original_only(entry), {owner})
             self._bytes += _size(entry)
             return True
@@ -173,11 +177,11 @@ class SavedCopy:
             for key in [k for k, (_, owners) in self._held.items() if owner in owners]:
                 entry, owners = self._held[key]
                 owners.discard(owner)
+                if late_copy() and owner.must_copy:
+                    self._required.add(key)
                 if not owners:
                     del self._held[key]
                     self._entries[key] = _restarted(entry)
-                    if late_copy():
-                        self._required.add(key)
 
     def _make_room(
         self, key: str, entry: CompressionEntry, optional: bool = False
@@ -202,6 +206,8 @@ class SavedCopy:
         with self._lock:
             self._purge()
             if key in self._held:
+                if required:
+                    self._required.add(key)
                 return True
             evicted = self._make_room(key, entry, optional=True)
             if evicted is None:
