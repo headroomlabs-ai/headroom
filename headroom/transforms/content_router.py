@@ -5276,6 +5276,16 @@ class ContentRouter(Transform):
             return None
         return folded, label
 
+    def fold_below_floor(self, content: str) -> tuple[str, str] | None:
+        """The fold of a tool output too small for the lossy path, or ``None``.
+
+        For callers that hold back file reads themselves. Errors keep their bytes.
+        """
+        if self._is_protected_error(content):
+            return None
+        folded, label = self._lossless_first(content, CompressionStrategy.TEXT)
+        return (folded, label) if label is not None else None
+
     def _terminal_cleanup(self, content: str, command: str) -> str | None:
         """``content`` without colour codes, or ``None`` to keep its bytes.
 

@@ -3517,11 +3517,14 @@ class OpenAIHandlerMixin:
         )
 
         read_command_by_call_id: dict[str, str] = {}
+        # Calls of a shell command that is not a file read.
+        foldable_call_ids: set[str] = set()
         protect_reads = read_protection_enabled()
         for item in items:
             if not isinstance(item, dict):
                 continue
             item_type = item.get("type")
+            commands: list[str | None] = []
             if item_type == "function_call":
                 command = _tool_call_command_text(item.get("arguments"))
             elif item_type == "local_shell_call":
@@ -3545,6 +3548,8 @@ class OpenAIHandlerMixin:
                 and (item_type == "custom_tool_call" or _is_read_command(command))
             ):
                 read_command_by_call_id[call_id] = command
+            elif (command or commands) and isinstance(call_id, str):
+                foldable_call_ids.add(call_id)
         # Outputs protected by read-command detection. Also unioned into the
         # cross-turn dedup protection set below: a [↑…] fold of a read would
         # break the exact-bytes contract just like lossy compression would.
@@ -3670,6 +3675,9 @@ class OpenAIHandlerMixin:
                 metadata["compress_assistant"] = "true"
             if role == "user" and item_idx not in live_user_item_idxs and compress_user_units:
                 metadata["compress_user"] = "true"
+            call_id = item.get("call_id") if isinstance(item, dict) else None
+            if isinstance(call_id, str) and call_id in foldable_call_ids:
+                metadata["fold_small"] = "true"
             min_bytes = (
                 self.OPENAI_RESPONSES_MESSAGE_ROUTER_MIN_BYTES
                 if item_type == "message"
@@ -3727,10 +3735,11 @@ class OpenAIHandlerMixin:
             else:
                 large_unit_indexes.append(unit_idx)
         # A continuation (previous_response_id / conversation) carries only
-        # items never forwarded before, so replay may batch them.
+        # items never forwarded before, so it may batch them.
         incremental = bool(payload.get("previous_response_id") or payload.get("conversation"))
-        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")) or (
-            prefix_replay_enabled() and not incremental
+        if (
+            is_cache_mode(getattr(getattr(self, "config", None), "mode", "token"))
+            or not incremental
         ):
             # Appending outputs can push an old below-floor unit into a batch.
             # Preserve its first-forwarded bytes instead of retroactively

@@ -354,7 +354,23 @@ def compress_unit_with_router(
     if protection_reason is not None:
         return _with_reason(reason=protection_reason)
     if text_bytes < unit.min_bytes:
-        return _with_reason(reason="below_unit_floor")
+        # The floor keeps small text off the lossy compressors; a fold loses nothing.
+        # The caller says which outputs are known not to be file reads.
+        fold = router.fold_below_floor(unit.text) if "fold_small" in unit.metadata else None
+        tokens_after = tokenizer.count_text(fold[0]) if fold else tokens_before
+        if fold is None or tokens_after >= tokens_before:
+            return _with_reason(reason="below_unit_floor")
+        return replace(
+            base,
+            compressed=fold[0],
+            modified=True,
+            tokens_after=tokens_after,
+            tokens_saved=tokens_before - tokens_after,
+            transforms_applied=[
+                f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:{fold[1]}"
+            ],
+            strategy=CompressionStrategy.LOSSLESS.value,
+        )
     if deadline_started_at is not None and not router.share_request_deadline(deadline_started_at):
         return _with_reason(reason="deadline_exceeded")
 
