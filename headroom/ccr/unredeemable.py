@@ -44,6 +44,11 @@ def retrieval_tool_offered(tools: Any, tool_choice: Any = None) -> bool:
     return client_retrieval_tool_name([{"name": name} for name in names]) is not None
 
 
+def any_tool_allowed(tool_choice: Any) -> bool:
+    """Whether ``tool_choice`` leaves every declared tool callable, a file reader among them."""
+    return _allowed_tool_names(tool_choice) is None
+
+
 def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
     """Tool names ``tool_choice`` leaves callable; ``None`` means every declared tool."""
     if isinstance(tool_choice, str):

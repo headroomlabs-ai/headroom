@@ -84,6 +84,10 @@ def file_retrieval_requested() -> bool:
     return _mode_is("file")
 
 
+def file_fallback_requested() -> bool:
+    return _mode_is("auto")
+
+
 def saved_files(proxy: Any) -> FileRetrieval | None:
     """Where ``proxy`` keeps originals as files, for every request or only as a fallback."""
     return getattr(proxy, "file_retrieval", None) or getattr(proxy, "file_fallback", None)
@@ -104,7 +108,7 @@ class FileRetrieval:
     @classmethod
     def fallback_from_env(cls) -> FileRetrieval | None:
         """``auto``: files only for a request that offers no retrieval tool."""
-        return cls._configured() if _mode_is("auto") else None
+        return cls._configured() if file_fallback_requested() else None
 
     @classmethod
     def _configured(cls) -> FileRetrieval:

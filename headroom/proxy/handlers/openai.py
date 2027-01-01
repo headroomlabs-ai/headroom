@@ -144,7 +144,11 @@ from headroom.cache.prefix_replay import (
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
-from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
+from headroom.ccr.unredeemable import (
+    any_tool_allowed,
+    restore_unredeemable_markers,
+    retrieval_tool_offered,
+)
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -4654,12 +4658,17 @@ class OpenAIHandlerMixin:
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
+                # Opening a file takes a tool call too. A continuation may leave out the
+                # tools it declared before.
+                can_open = any_tool_allowed(sent.get("tool_choice")) and bool(
+                    offered or sent.get("previous_response_id") or sent.get("conversation")
+                )
                 result = await asyncio.to_thread(
                     _responses_result_without_unredeemable_markers,
                     result,
                     client_input,
                     request_id=request_id,
-                    files=getattr(self, "file_fallback", None),
+                    files=getattr(self, "file_fallback", None) if can_open else None,
                 )
         if len(result) == 8:
             return (*result, timing)

@@ -4965,6 +4965,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             payload["ccr_http_retrieval"] = True
         elif proxy.file_retrieval is not None:
             payload["ccr_file_retrieval"] = True
+        elif proxy.file_fallback is not None:
+            payload["ccr_file_fallback"] = True
         rust_core_error = getattr(app.state, "rust_core_error", None)
         if rust_core_error:
             payload["rust_core_error"] = rust_core_error

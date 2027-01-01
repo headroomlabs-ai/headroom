@@ -8,6 +8,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from headroom.ccr_files import FileRetrieval
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 
@@ -79,6 +81,33 @@ def test_responses_cut_names_a_file_when_no_retrieval_tool_is_offered(tmp_path):
     path = re.search(r"Read full output: (\S+\.txt)", output)
     assert path and Path(path[1]).read_text() == _LOG
     assert tokens_saved > 0
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        {"tool_choice": "none"},
+        {"tool_choice": {"type": "function", "name": "submit_report"}},
+        {"tools": []},
+    ],
+    ids=["no tools allowed", "another tool forced", "no tools"],
+)
+def test_responses_cut_is_restored_when_the_model_cannot_open_a_file(tmp_path, turn):
+    payload = {**_payload([{"type": "custom", "name": "exec"}]), **turn}
+    client_input = copy.deepcopy(payload["input"])
+
+    body, *_rest = _run_executor(payload, FileRetrieval(tmp_path, tmp_path))
+
+    assert body["input"] == client_input
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_continuation_that_leaves_out_its_tools_still_names_a_file(tmp_path):
+    payload = {**_payload([]), "previous_response_id": "resp_1"}
+
+    body, *_rest = _run_executor(payload, FileRetrieval(tmp_path, tmp_path))
+
+    assert "Read full output: " in body["input"][2]["output"]
 
 
 def test_responses_cut_stays_when_the_client_offers_retrieval():
