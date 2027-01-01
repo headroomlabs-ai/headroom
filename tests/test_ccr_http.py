@@ -1,5 +1,6 @@
 """Gateway retrieval tests with the real compression pipeline."""
 
+import json
 import os
 import re
 from pathlib import Path
@@ -377,3 +378,152 @@ async def test_preview_and_publication_use_gateway_names(tmp_path: Path):
     disk_key = files._filename("alice-hash", handle)
     assert manifest.read_text() == disk_key + "\n"
     assert [p.name for p in root.glob("*.json")] == [disk_key]
+
+
+def _turn(shape, call_id, args, result):
+    """One tool call and its result, as the client sends it in ``shape``."""
+    if shape == "anthropic":
+        return [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": call_id, "name": "sh", "input": args}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": result}],
+            },
+        ]
+    if shape == "chat":
+        return [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "sh", "arguments": json.dumps(args)},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": result},
+        ]
+    return [
+        {"type": "function_call", "call_id": call_id, "name": "sh", "arguments": json.dumps(args)},
+        {"type": "function_call_output", "call_id": call_id, "output": result},
+    ]
+
+
+def _results(shape, response):
+    """The tool result texts in a /v1/compress response, in order."""
+    body = response.json()
+    if shape == "responses":
+        items = body["body"]["input"]
+        return [i["output"] for i in items if i.get("type") == "function_call_output"]
+    if shape == "chat":
+        return [m["content"] for m in body["messages"] if m["role"] == "tool"]
+    return [
+        b["content"]
+        for m in body["messages"]
+        if isinstance(m["content"], list)
+        for b in m["content"]
+        if b["type"] == "tool_result"
+    ]
+
+
+def _compress(client, shape, history, **config):
+    key = "input" if shape == "responses" else "messages"
+    response = client.post(
+        "/v1/compress",
+        headers=ALICE,
+        json={
+            "model": "claude-sonnet-4-5" if shape == "anthropic" else "gpt-4o",
+            "config": {"mode": "ccr", "protect_recent": 0, **config},
+            key: history,
+            "gateway": {},
+        },
+    )
+    assert response.status_code == 200, response.text[:300]
+    return _results(shape, response)
+
+
+URL = re.compile(r"https://gateway\.example(/v1/ccr/[0-9a-f]{64}\.(?:json|txt))")
+
+
+def _log() -> str:
+    """Plain lines, so a slice of it is as compressible as the whole."""
+    lines = [
+        f"2026-01-01T00:00:{i % 60:02d}Z INFO worker-{i % 5} processed batch {i} in {i % 900} ms"
+        for i in range(1500)
+    ]
+    lines[700] = "2026-01-01T00:11:40Z ERROR worker-0 batch 700 failed: lease expired"
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+@pytest.mark.parametrize("session", [None, "s1"])
+@pytest.mark.parametrize("part", ["whole", "slice"])
+@pytest.mark.parametrize("shape", ["anthropic", "chat", "responses"])
+def test_fetched_original_is_not_compressed_again(
+    gateway, monkeypatch, shape, part, session, prefix_mode
+):
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    config = {"session_id": session} if session else {}
+    with TestClient(app()) as client:
+        history = [{"role": "user", "content": "find the failing row"}]
+        history += _turn(shape, "c1", {"cmd": "worker-log"}, _log())
+        (hint,) = _compress(client, shape, history, **config)
+        url = URL.search(hint)
+        assert url, hint[-300:]
+
+        # The agent follows the link with its own tool.
+        query = "" if part == "whole" else f"?offset=200&limit={len(_log()) - 400}"
+        fetched = client.get(url[1] + query, headers=ALICE).text
+        command = {"cmd": f'curl -H "Authorization: $T" "{url[0]}{query}"'}
+        history += _turn(shape, "c2", command, fetched)
+        for turn in range(2):
+            results = _compress(client, shape, history, **config)
+            assert results == [hint, fetched], f"turn {turn}"
+            history.append({"role": "assistant", "content": "looking"})
+            history.append({"role": "user", "content": "continue"})
+
+
+@pytest.mark.parametrize("shape", ["anthropic", "chat"])
+def test_only_the_call_naming_this_gateway_is_exempt(gateway, shape):
+    link = f"https://gateway.example/v1/ccr/{'a' * 64}.json"
+    other = output().replace("healthy", "ready")
+    with TestClient(app()) as client:
+        history = []
+        # Another host, a malformed handle, and a link only quoted by a result.
+        for i, (args, result) in enumerate(
+            [
+                ({"url": link.replace("gateway.example", "evil.example")}, output()),
+                ({"url": f"https://gateway.example/v1/ccr/{'a' * 63}.json"}, output()),
+                ({"cmd": "cat notes"}, output().replace("healthy", link)),
+                ({"url": link}, other),
+            ]
+        ):
+            history += _turn(shape, f"c{i}", args, result)
+        if shape == "chat":  # one assistant message with parallel calls
+            calls = [m["tool_calls"][0] for m in history if m["role"] == "assistant"]
+            history = [{"role": "assistant", "content": None, "tool_calls": calls}] + [
+                m for m in history if m["role"] == "tool"
+            ]
+        *compressed, fetched = _compress(client, shape, history)
+    assert fetched == other
+    assert all(URL.search(text) and len(text) < len(other) for text in compressed)
+
+
+def test_native_local_shell_fetch_is_not_compressed_again(gateway):
+    with TestClient(app()) as client:
+        history = _turn("responses", "c1", {"cmd": "worker-log"}, _log())
+        (hint,) = _compress(client, "responses", history, session_id="s1")
+        url = URL.search(hint)
+        assert url, hint[-300:]
+        call = {
+            "type": "local_shell_call",
+            "call_id": "c2",
+            "action": {"type": "exec", "command": ["curl", url[0]]},
+        }
+        history += [call, {"type": "function_call_output", "call_id": "c2", "output": _log()}]
+        assert _compress(client, "responses", history, session_id="s1") == [hint, _log()]

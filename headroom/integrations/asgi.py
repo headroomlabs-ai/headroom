@@ -164,8 +164,21 @@ class CompressionMiddleware(CompressBackend):
                         result.get("compression_ratio", 0) * 100,
                     )
 
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
-            logger.debug("Headroom middleware: skipping non-JSON request: %s", e)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            # ValueError covers bad JSON and non-UTF-8 bytes; AttributeError covers a body or
+            # cloud reply that is valid JSON but not an object.
+            logger.debug(
+                "Headroom middleware: skipping request that is not a chat body: %s",
+                type(e).__name__,
+            )
+        except Exception as e:
+            # Fail open: a Headroom Cloud outage must not turn a request the wrapped app would
+            # answer into a 500. OfflineEgressBlocked is a BaseException, so the air-gap refusal
+            # still propagates. Log the type only, never request content.
+            logger.warning(
+                "Headroom middleware: compression failed, forwarding uncompressed: %s",
+                type(e).__name__,
+            )
 
         # Create a new receive that returns the (possibly modified) body
         body_sent = False

@@ -510,3 +510,97 @@ def test_wrap_file_mode_avoids_hash_proxy(monkeypatch: pytest.MonkeyPatch) -> No
         wrap._ensure_proxy_unlocked(8787, True)
     monkeypatch.setattr(wrap, "_query_proxy_health", lambda port: {"ccr_file_retrieval": True})
     assert wrap._ensure_proxy_unlocked(8787, True) == (None, 8787)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"name": "bash", "input": {"command": "cat {path}"}},
+        {"name": "bash", "input": {"command": "sed -n '1,400p' {path}"}},
+        {"name": "read_file", "input": {"file_path": "{path}"}},
+    ],
+)
+def test_fetched_file_is_not_compressed_again(tmp_path: Path, call: dict) -> None:
+    from headroom.providers.anthropic import AnthropicProvider
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    files = FileRetrieval(tmp_path, tmp_path)
+    # Cross-turn dedup would otherwise fold the repeat into a pointer.
+    router = ContentRouter(ContentRouterConfig(file_retrieval=files, enable_cross_turn_dedup=True))
+    tokenizer = AnthropicProvider().get_token_counter("claude-sonnet-4-5")
+    original = output()
+    path = str(tmp_path / f"{'a' * 64}.json")
+    args = {k: v.format(path=path) for k, v in call["input"].items()}
+    history = []
+    for i, tool_input in enumerate([args, args]):
+        history += [
+            {
+                "role": "assistant",
+                "content": [{**call, "type": "tool_use", "id": f"c{i}", "input": tool_input}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": f"c{i}", "content": original}],
+            },
+        ]
+    result = router.apply(history, tokenizer, protect_recent=0)
+    assert result.messages == history
+
+
+def test_fetched_file_is_not_compressed_on_native_responses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    monkeypatch.setenv("HEADROOM_CCR_FILE_DIR", str(tmp_path / "files"))
+    app = create_app(ProxyConfig(optimize=True, cache_enabled=False))
+    path = str(tmp_path / "files" / f"{'a' * 64}.json")
+    calls = [
+        {"type": "function_call", "arguments": json.dumps({"cmd": f"cat {path}"})},
+        {"type": "custom_tool_call", "input": f'exec_command({{cmd: "cat {path}"}})'},
+        {"type": "local_shell_call", "action": {"command": ["cat", path]}},
+    ]
+    items = []
+    for i, call in enumerate(calls):
+        items.append({**call, "call_id": f"c{i}", "name": "shell"})
+        items.append({"type": "function_call_output", "call_id": f"c{i}", "output": output()})
+    with TestClient(app):
+        payload, modified, *_ = (
+            app.state.proxy._compress_openai_responses_live_text_units_with_router(
+                {"model": "gpt-4o", "input": items}, model="gpt-4o", request_id="test"
+            )
+        )
+    assert not modified
+    assert payload["input"] == items
+
+
+def test_repeated_fetch_survives_responses_cross_turn_dedup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    monkeypatch.setenv("HEADROOM_CCR_FILE_DIR", str(tmp_path / "files"))
+    app = create_app(ProxyConfig(optimize=True, cache_enabled=False))
+    path = str(tmp_path / "files" / f"{'a' * 64}.txt")
+    fetched = "\n".join(f"worker-{i % 5} processed batch {i}" for i in range(100))
+    items = []
+    # The last call is ordinary output, so the pass runs at all.
+    for i, cmd in enumerate([f"curl {path}", f"curl {path}", "build"]):
+        args = json.dumps({"cmd": cmd})
+        items.append({"type": "function_call", "call_id": f"c{i}", "name": "sh", "arguments": args})
+        out = output() if cmd == "build" else fetched
+        items.append({"type": "function_call_output", "call_id": f"c{i}", "output": out})
+    with TestClient(app):
+        proxy = app.state.proxy
+        for transform in proxy.openai_pipeline.transforms:
+            transform._cross_turn_dedup_enabled = True
+        payload, *_ = proxy._compress_openai_responses_live_text_units_with_router(
+            {"model": "gpt-4o", "input": items}, model="gpt-4o", request_id="test"
+        )
+    assert [i.get("output") for i in payload["input"][:4]] == [i.get("output") for i in items[:4]]

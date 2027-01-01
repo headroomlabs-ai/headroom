@@ -22,6 +22,8 @@ from typing import Any
 
 import pytest
 
+from headroom.proxy.row_write import commit_row
+
 pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -126,6 +128,7 @@ def outcome_spy(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], list[Any]]:
         outcomes: list[Any] = []
 
         async def _spy(outcome: Any, *args: Any, **kwargs: Any) -> None:
+            commit_row()  # as the funnel it stands in for does
             outcomes.append(outcome)
 
         monkeypatch.setattr(proxy, "_record_request_outcome", _spy)
