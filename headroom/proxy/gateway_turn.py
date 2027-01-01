@@ -40,6 +40,7 @@ import contextvars
 import copy
 import dataclasses
 import functools
+import itertools
 import json
 import logging
 import math
@@ -80,6 +81,7 @@ from headroom.proxy.gateway_shared_turns import (
     claim_window_open,
     decode_outcome,
     encode_outcome,
+    handler_labels,
 )
 from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
 from headroom.proxy.outcome import RequestOutcome
@@ -1160,11 +1162,15 @@ def _request_labels(turn: PendingTurn | None = None) -> dict[str, Any]:
     """The attribution of ``turn``'s request half (default: the current request),
     for a record booked where that request's context is gone: another replica,
     or a relay that arrives after the turn expired."""
-    from headroom.proxy.attribution import get_current_attribution
+    from headroom.proxy.attribution import get_current_attribution, get_current_conversation
     from headroom.proxy.project_context import get_current_project
 
     def read() -> dict[str, Any]:
-        return {"labels": dict(get_current_attribution()), "project": get_current_project()}
+        return {
+            "labels": dict(get_current_attribution()),
+            "project": get_current_project(),
+            "conversation": get_current_conversation(),
+        }
 
     if turn is None:
         return read()
@@ -1184,7 +1190,7 @@ def _bind_labels(record: dict[str, Any]) -> None:
 
     set_current_attribution(normalize_attribution(record.get("labels")))
     set_current_project(record.get("project"))
-    set_current_conversation(None)
+    set_current_conversation(record.get("conversation"))
 
 
 def _forget_booking(bookings: dict[str, Any], turn_id: str, _task: Any) -> None:
@@ -1430,7 +1436,8 @@ def leave_rows(proxy: Any, turn_id: str, rows: list[RequestOutcome]) -> None:
     # The budget holding an expiry's estimate ends with this process: the next
     # one books what the bill adds to that estimate, as any other replica does.
     records = [encode_outcome(dataclasses.replace(r, expiry_estimate_ref=None)) for r in rows]
-    if shared is None or not shared.leave(turn_id, records, _request_labels()):
+    labels = {**_request_labels(), "attributions": [handler_labels(r) for r in rows]}
+    if shared is None or not shared.leave(turn_id, records, labels):
         logger.error(
             "gateway turn %s: %d usage row(s) not booked before shutdown are lost: %s",
             turn_id,
@@ -1453,17 +1460,20 @@ async def book_left_over(proxy: Any, turn_id: str | None = None) -> tuple[bool, 
             retry = retry or record is CLAIMED or record is UNAVAILABLE
             continue
         try:
-            rows = [decode_outcome(row) for row in record["rows"]]
+            own = itertools.chain(record.get("attributions") or (), itertools.repeat(None))
+            rows = [decode_outcome(row, labels) for row, labels in zip(record["rows"], own)]
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("gateway turns: left rows %s unusable here (%s)", name, exc)
             shared.release_left(name)  # a replica of the version that wrote them can
             continue
+        bound = _request_labels()
         _bind_labels(record)  # not those of the relay or sweep that found them
         try:
             await book_rows(proxy, str(record["turn_id"]), rows)
         except Exception:  # logged by book_rows; what failed may have run in part
             logger.warning("gateway turns: left rows %s were not all booked", name)
         finally:
+            _bind_labels(bound)
             shared.settle_left(name)
         booked = True
     return booked, retry
@@ -2621,6 +2631,7 @@ def register_pending_turn(
             "client": client,
             "wire_shape": wire_shape,
             **_request_labels(),
+            "attribution": handler_labels(outcome_draft),
         }
         stored = shared.put(turn_id, record, ttl)
         turn.shared = stored is True
@@ -2727,7 +2738,7 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None
     if not isinstance(record, dict):
         return None, record is UNAVAILABLE or record is CLAIMED
     try:
-        draft = decode_outcome(record["outcome"])
+        draft = decode_outcome(record["outcome"], record.get("attribution"))
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
         shared.unclaim(turn_id)  # its owner can still book its own copy

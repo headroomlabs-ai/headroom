@@ -168,7 +168,9 @@ return 1
 
 # Transcript copies are left out: the record stays small, and full-message
 # logging (``log_full_messages``) keeps them on the owning replica only.
-_DROPPED_FIELDS = frozenset({"request_messages", "compressed_messages"})
+# ``attribution`` travels beside the outcome (see ``handler_labels``): a replica of
+# an older version rejects an outcome with a field it does not know.
+_DROPPED_FIELDS = frozenset({"request_messages", "compressed_messages", "attribution"})
 
 
 def encode_outcome(outcome: RequestOutcome) -> dict[str, Any]:
@@ -185,8 +187,16 @@ def encode_outcome(outcome: RequestOutcome) -> dict[str, Any]:
     return fields
 
 
-def decode_outcome(fields: dict[str, Any]) -> RequestOutcome:
+def handler_labels(outcome: RequestOutcome) -> dict[str, str] | None:
+    """``outcome.attribution`` for the record around the encoded outcome, where a
+    replica that does not know it ignores it."""
+    return dict(outcome.attribution) if outcome.attribution else None
+
+
+def decode_outcome(fields: dict[str, Any], attribution: Any = None) -> RequestOutcome:
     fields = dict(fields)
+    if isinstance(attribution, dict):
+        fields["attribution"] = attribution
     if isinstance(fields.get("savings_measure"), dict):
         fields["savings_measure"] = ItemMeasure(**fields["savings_measure"])
     fields["transforms_applied"] = tuple(fields.get("transforms_applied") or ())

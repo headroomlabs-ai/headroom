@@ -2820,3 +2820,105 @@ def test_every_call_of_a_re_driven_turn_counts_under_its_labels(labelled_ledgers
     final = openai_text_response("done", {"prompt_tokens": 1200, "completion_tokens": 7})
     assert _relay_round(a, turn_id, 1, final).json()["action"] == "done"
     assert _booked_labels(a) == _all_as_alpha(1, 2100)
+
+
+def _outcome(attribution: dict[str, str] | None = None) -> Any:
+    from headroom.proxy.outcome import RequestOutcome
+
+    return RequestOutcome(
+        request_id="r",
+        provider="compress",
+        model="gpt-4o",
+        original_tokens=1000,
+        optimized_tokens=600,
+        output_tokens=0,
+        tokens_saved=400,
+        attempted_input_tokens=1000,
+        attribution=attribution,
+    )
+
+
+@pytest.mark.parametrize("attribution", [None, {"team": "alpha"}])
+def test_an_encoded_outcome_has_no_field_an_older_replica_lacks(attribution):
+    """A replica from before labels passes every encoded field to its own
+    ``RequestOutcome``, which has no ``attribution``."""
+    from headroom.proxy.gateway_shared_turns import encode_outcome
+    from headroom.proxy.outcome import RequestOutcome
+
+    known = {f.name for f in dataclasses.fields(RequestOutcome)} - {"attribution"}
+    assert set(json.loads(json.dumps(encode_outcome(_outcome(attribution))))) <= known
+
+
+@pytest.mark.parametrize("booked_by", ["relay", "left-rows"])
+def test_labels_a_handler_supplied_reach_another_replica(labelled_ledgers, booked_by):
+    from headroom.proxy import gateway_turn
+
+    a, b, _ = labelled_ledgers
+    proxy, draft = a.app.state.proxy, _outcome({"team": "handler"})
+    if booked_by == "left-rows":
+        # The second row's labels must not come from the first.
+        a.portal.call(gateway_turn.leave_rows, proxy, "t.left", [draft, _outcome()])
+        b.portal.call(gateway_turn.book_left_over, b.app.state.proxy)
+        teams = _booked_labels(b)["team"]
+        assert {label: requests for label, (requests, _) in teams.items()} == {"handler": 1}
+        assert b.app.state.proxy.metrics.savings_tracker.snapshot()["lifetime"]["requests"] == 2
+        return
+
+    async def register() -> None:
+        gateway_turn.register_pending_turn(
+            proxy,
+            turn_id="t.relay",
+            session_key=None,
+            session_id=None,
+            provider="openai",
+            model="gpt-4o",
+            body={"model": "gpt-4o", "messages": []},
+            ctx=None,
+            obligations=[gateway_turn.OBLIGATION_RELAY_USAGE],
+            outcome_draft=draft,
+            tags={},
+            client=None,
+        )
+
+    a.portal.call(register)
+    assert _relay(b, "t.relay").status_code == 200
+    assert _booked_labels(b)["team"] == {"handler": (1, 900)}
+
+
+def test_a_turn_booked_elsewhere_keeps_the_conversation_its_client_named(
+    labelled_ledgers, monkeypatch
+):
+    from headroom.proxy.attribution import get_current_conversation
+
+    a, b, _ = labelled_ledgers
+    seen: list[str | None] = []
+
+    async def spy(outcome: Any) -> None:
+        seen.append(get_current_conversation())
+
+    monkeypatch.setattr(b.app.state.proxy, "_record_request_outcome", spy)
+    a.headers["X-Claude-Code-Session-Id"] = "alpha-session"
+    turn_id = compress(a, _chat(big_tool_history(), "conv-named")).json()["turn_id"]
+    b.headers["X-Claude-Code-Session-Id"] = "bravo-session"
+    assert _relay(b, turn_id).status_code == 200
+    assert seen == ["alpha-session"]
+
+
+def test_booking_left_rows_leaves_the_sweepers_own_labels(labelled_ledgers):
+    from headroom.proxy import gateway_turn
+    from headroom.proxy.attribution import get_current_attribution, set_current_attribution
+
+    a, b, _ = labelled_ledgers
+
+    async def leave() -> None:
+        set_current_attribution({"team": "alpha"})
+        gateway_turn.leave_rows(a.app.state.proxy, "t.left", [_outcome()])
+
+    async def sweep() -> dict[str, str]:
+        set_current_attribution({"team": "sweeper"})
+        assert await gateway_turn.book_left_over(b.app.state.proxy) == (True, False)
+        return dict(get_current_attribution())
+
+    a.portal.call(leave)
+    assert b.portal.call(sweep) == {"team": "sweeper"}
+    assert set(_booked_labels(b)["team"]) == {"alpha"}
