@@ -156,6 +156,55 @@ jobs:
           path: dist/*.whl
           retention-days: 1
 
+  mcp-wheel:
+    name: Test installed headroom mcp serve
+    needs: build-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headroom-wheel
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the wheel with the MCP extra
+        run: |
+          python -m venv "$RUNNER_TEMP/mcp"
+          wheel=$(realpath dist/headroom_ai-*.whl)
+          "$RUNNER_TEMP/mcp/bin/pip" install "$wheel[mcp]"
+      - name: Check the installed MCP command
+        uses: lxingy3/mcp-statecheck@663688cfa57753d9f36c2224928b81e3394f2aa9 # v0.2.0
+        env:
+          HEADROOM_TELEMETRY: "off"
+        with:
+          arguments: >-
+            ["check", "--timeout", "45", "--output", "${{ runner.temp }}/first.json",
+            "--stdio", "--", "env", "-C", "${{ runner.temp }}",
+            "${{ runner.temp }}/mcp/bin/headroom", "mcp", "serve"]
+      - name: Check the command with stats disabled
+        uses: lxingy3/mcp-statecheck@663688cfa57753d9f36c2224928b81e3394f2aa9 # v0.2.0
+        env:
+          HEADROOM_MCP_STATS: "off"
+          HEADROOM_TELEMETRY: "off"
+        with:
+          arguments: >-
+            ["check", "--timeout", "45", "--output", "${{ runner.temp }}/second.json",
+            "--stdio", "--", "env", "-C", "${{ runner.temp }}",
+            "${{ runner.temp }}/mcp/bin/headroom", "mcp", "serve"]
+      - name: Check that only headroom_stats disappeared
+        run: |
+          jq -c '[.normalized_events[].payload.tools[]?.name] | sort' "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json"
+          jq -e --slurpfile normal "$RUNNER_TEMP/first.json" '
+            def names: [.normalized_events[].payload.tools[]?.name] | sort;
+            ($normal[0] | names) as $all |
+            ($all | contains(["headroom_compress", "headroom_stats", "headroom_retrieve"])) and
+            (names == ($all - ["headroom_stats"]))
+          ' "$RUNNER_TEMP/second.json"
+
   build-wheel-windows:
     needs: changes
     if: needs.changes.outputs.packaging == 'true'
