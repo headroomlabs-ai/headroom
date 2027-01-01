@@ -674,6 +674,10 @@ Rules:
 - A loop in the "Detected Loops" section is sufficient evidence on its own — emit
   its guardrail even if it appears only once as a loop, and set its
   estimated_tokens_saved to at least the measured wasted tokens reported there.
+- Some loops carry a loop_ref (e.g. "L2") because another loop has the same tool
+  and input; their message numbers show which calls each one is. Copy the
+  loop_ref of every loop a rule prevents into its loop_refs field. Never write a
+  loop_ref in section or content: it means nothing outside this digest.
 - Only include patterns with CLEAR evidence from the data (2+ occurrences or explicit user direction)
 - Every recommendation must be specific and actionable (not "be careful" but "use X instead of Y")
 - Estimate tokens saved per recommendation (how many tokens would be saved per session if this rule existed)
@@ -718,7 +722,8 @@ Return ONLY valid JSON matching this schema — no other text:
       "section": "string — section heading (e.g., 'Environment', 'File Paths', 'Commands')",
       "content": "string — markdown content, 1-3 bullet points (a Repo Map may have more)",
       "estimated_tokens_saved": "integer — tokens saved per session if rule existed",
-      "evidence_count": "integer — number of occurrences supporting this rule"
+      "evidence_count": "integer — number of occurrences supporting this rule",
+      "loop_refs": "array of strings — loop_ref values of the loops this rule prevents, else []"
     }
   ],
   "memory_file_rules": [
@@ -726,7 +731,8 @@ Return ONLY valid JSON matching this schema — no other text:
       "section": "string — section heading",
       "content": "string — markdown content, 1-3 bullet points",
       "estimated_tokens_saved": "integer",
-      "evidence_count": "integer"
+      "evidence_count": "integer",
+      "loop_refs": "array of strings"
     }
   ]
 }
@@ -1370,6 +1376,7 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
                 confidence=0.9,
                 evidence_count=_safe_int(rule.get("evidence_count", 1)),
                 estimated_tokens_saved=_safe_int(rule.get("estimated_tokens_saved", 0)),
+                loop_refs=_loop_refs(rule.get("loop_refs")),
             )
         )
 
@@ -1388,6 +1395,7 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
                 confidence=0.7,
                 evidence_count=_safe_int(rule.get("evidence_count", 1)),
                 estimated_tokens_saved=_safe_int(rule.get("estimated_tokens_saved", 0)),
+                loop_refs=_loop_refs(rule.get("loop_refs")),
             )
         )
 
@@ -1436,6 +1444,7 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
             content=content,
             evidence_count=first.evidence_count + rec.evidence_count,
             estimated_tokens_saved=saved,
+            loop_refs=first.loop_refs + rec.loop_refs,
         )
     return result
 
@@ -1449,6 +1458,11 @@ def _as_str(val: object) -> str:
     drop the malformed rule.
     """
     return val if isinstance(val, str) else ""
+
+
+def _loop_refs(val: object) -> tuple[str, ...]:
+    """The loop references of a rule; anything but a list of strings is none."""
+    return tuple(v.strip() for v in val if isinstance(v, str)) if isinstance(val, list) else ()
 
 
 def _safe_int(val: object) -> int:

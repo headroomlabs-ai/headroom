@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .models import Recommendation, SessionData, ToolCall
@@ -92,9 +92,9 @@ class LoopPattern:
     is_error_loop: bool
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
-    # What a repeated Edit or Write changed, set only when another loop has the
-    # same signature (the file) and this is what tells them apart.
-    detail: str = ""
+    # Names this loop in the digest ("L2"), set only when another loop has the
+    # same signature, so the signature cannot say which one a rule is about.
+    ref: str = ""
 
     @property
     def kind(self) -> str:
@@ -192,25 +192,6 @@ def _group_key(identity: str) -> str:
 
 def _changed_file(tc: ToolCall) -> bool:
     return not tc.is_error and tc.name.lower() in ("edit", "write")
-
-
-def _set_details(loops: list[tuple[LoopPattern, ToolCall]]) -> None:
-    """Tell apart loops sharing one signature by what their Edit or Write changed.
-
-    New text comes before replaced text. Each excerpt starts at the word where it
-    parts from the most similar other change, so changes opening with the same
-    long context still show their difference within the limit.
-    """
-    changes: list[tuple[LoopPattern, str]] = []
-    for lp, tc in loops:
-        if _changed_file(tc) and isinstance(tc.input_data, dict):
-            fields = sorted(tc.input_data, key=lambda k: k != "new_string")
-            values = [str(tc.input_data[k]) for k in fields if k != "file_path"]
-            changes.append((lp, " ".join(" ".join(values).split())))
-    for lp, text in changes:
-        shared = (os.path.commonprefix([text, other]) for o, other in changes if o is not lp)
-        start = max((prefix.rfind(" ") + 1 for prefix in shared), default=0)
-        lp.detail = text[start : start + _SIGNATURE_MATCH_LIMIT]
 
 
 def _call_identity(tc: ToolCall, signature: str) -> str:
@@ -322,7 +303,6 @@ def detect_loops(
             bucket.extend(_without_replays(distinct, seen_ids.setdefault(key, set())))
 
     loops: list[LoopPattern] = []
-    by_signature: dict[str, list[tuple[LoopPattern, ToolCall]]] = {}
     for key, calls in groups.items():
         # No post-merge threshold re-check: every group here was seeded by a
         # session that cleared the bar on its own distinct calls, and merging
@@ -349,12 +329,12 @@ def detect_loops(
                 msg_indices=sorted(c.msg_index for c in calls),
             )
         )
-        by_signature.setdefault(signatures[key], []).append((loops[-1], calls[0]))
-    for sharing in by_signature.values():
-        if len(sharing) > 1:
-            _set_details(sharing)
 
     loops.sort(key=lambda lp: lp.wasted_tokens, reverse=True)
+    shared = Counter(lp.signature for lp in loops)
+    for number, lp in enumerate(loops, start=1):
+        if shared[lp.signature] > 1:
+            lp.ref = f"L{number}"
     return loops
 
 
@@ -384,9 +364,9 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
     used = sum(len(ln) + 1 for ln in header)  # each line plus its newline
     entries: list[str] = []
     for lp in loops:
-        change = f'with "{lp.detail}" ' if lp.detail else ""
+        ref = f"loop_ref {lp.ref}, " if lp.ref else ""
         entry = (
-            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" {change}'
+            f'- [{ref}{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
             f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
             f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
         )
@@ -399,32 +379,10 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
     return "\n".join([*header, *entries, ""])
 
 
-def _word_tokens(text: str) -> set[str]:
-    return {t for t in re.split(r"[^a-z0-9]+", text) if len(t) > 2}
-
-
 def _signature_tokens(signature: str) -> set[str]:
     """Word tokens from a canonical signature, for fuzzy rule matching."""
-    return _word_tokens(signature.split("::", 1)[-1])
-
-
-def _named_loop(haystack: str, loops: list[LoopPattern]) -> LoopPattern | None:
-    """The one loop a recommendation is about, out of loops sharing a signature.
-
-    Different edits of one file can each repeat, and the file alone does not say
-    which one a rule prevents. The rule has to name one of the changes more than
-    the others; a tie is ambiguous and gives None. A rule that names none can
-    only mean a loop without a change of its own, such as failed edits.
-    """
-    if len(loops) == 1:
-        return loops[0]
-    # The file's own path and the tool are in every rule about these loops.
-    words = _word_tokens(haystack) - _word_tokens(loops[0].signature)
-    hits = [len(_word_tokens(lp.detail.lower()) & words) for lp in loops]
-    if any(hits):
-        named = [lp for lp, n in zip(loops, hits) if n == max(hits)]
-        return named[0] if len(named) == 1 else None
-    return max((lp for lp in loops if not lp.detail), key=lambda lp: lp.wasted_tokens, default=None)
+    body = signature.split("::", 1)[-1]
+    return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
@@ -437,27 +395,27 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
 
-    Loops that share a signature are told apart by :func:`_named_loop`.
+    Loops that share a signature carry a ``ref``. Such a loop counts only for a
+    recommendation that gave that reference back and also names the signature:
+    wording alone cannot tell which of them a rule prevents.
     """
     if not loops:
         return
-    by_signature: dict[str, list[LoopPattern]] = {}
-    for lp in loops:
-        by_signature.setdefault(lp.signature, []).append(lp)
     for rec in recommendations:
         haystack = f"{rec.section} {rec.content}".lower()
         best: LoopPattern | None = None
-        for signature, sharing in by_signature.items():
-            sig_tokens = _signature_tokens(signature)
+        for lp in loops:
+            sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
                 continue
             overlap = sum(1 for t in sig_tokens if t in haystack)
             # Require a majority of the signature's salient tokens to appear so
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                named = _named_loop(haystack, sharing)
-                if named and (best is None or named.wasted_tokens > best.wasted_tokens):
-                    best = named
+                if lp.ref and lp.ref not in rec.loop_refs:
+                    continue
+                if best is None or lp.wasted_tokens > best.wasted_tokens:
+                    best = lp
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True

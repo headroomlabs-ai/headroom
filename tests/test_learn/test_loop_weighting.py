@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from headroom.learn.analyzer import SessionAnalyzer, _build_digest
+from headroom.learn.analyzer import SessionAnalyzer, _build_digest, _parse_llm_response
 from headroom.learn.fixtures import (
     error_loop_session,
     one_off_error_session,
@@ -798,115 +798,109 @@ class TestEditsOfOneFile:
         calls.append(self._edit(3, "found it"))
         assert [(lp.count, lp.is_error_loop) for lp in self._loops(calls)] == [(3, True)]
 
-    def _credit(self, loops: list[LoopPattern], content: str) -> tuple[bool, int, int]:
+    def _credit(self, loops: list[LoopPattern], content: str, *refs: str) -> tuple[bool, int, int]:
         rec = Recommendation(
             target=RecommendationTarget.CONTEXT_FILE,
             section="Repeated writes",
             content=content,
             estimated_tokens_saved=0,
+            loop_refs=refs,
         )
         apply_loop_weighting([rec], loops)
         return rec.is_loop_guardrail, rec.loop_occurrences, rec.estimated_tokens_saved
 
-    def _two_payloads(self) -> list[ToolCall]:
+    def _two_payloads(self, first: str = "alpha", second: str = "beta once") -> list[ToolCall]:
+        """Three 400-byte writes of one content, then four 1,200-byte writes of another."""
+
         def write(index: int, content: str, size: int) -> ToolCall:
-            data = {"file_path": "config.json", "content": content}
+            data = {"file_path": "settings.json", "content": content}
             call = _call("Write", f"w-{index}", data, msg_index=index)
             call.output_bytes = size
             return call
 
-        return [write(i, "mode = alpha", 400) for i in range(3)] + [
-            write(i, "mode = beta", 1200) for i in range(3, 7)
+        return [write(i, first, 400) for i in range(3)] + [
+            write(i, second, 1200) for i in range(3, 7)
         ]
 
-    def test_rule_gets_the_waste_of_the_write_it_names(self):
+    def test_loops_sharing_a_file_are_credited_by_reference(self):
         loops = self._loops(self._two_payloads())
-        assert [(lp.count, lp.wasted_tokens) for lp in loops] == [(4, 900), (3, 200)]
-        assert self._credit(loops, "Write alpha to config.json once.") == (True, 3, 200)
-        assert self._credit(loops, "Write beta to config.json once.") == (True, 4, 900)
+        assert [(lp.ref, lp.count, lp.wasted_tokens) for lp in loops] == [
+            ("L1", 4, 900),
+            ("L2", 3, 200),
+        ]
+        rule = "Write settings.json only when its content changed."
+        assert self._credit(loops, rule, "L1") == (True, 4, 900)
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+        assert self._credit(loops, rule, "L1", "L2") == (True, 4, 900)
 
     @pytest.mark.parametrize(
-        "rule", ["Write config.json once.", "Write alpha or beta to config.json once."]
+        "rule",
+        ["Write settings.json once.", "Write alpha to settings.json.", "Write settings.json"],
     )
-    def test_rule_that_fits_both_writes_is_not_credited(self, rule: str):
+    def test_wording_alone_credits_no_loop_sharing_a_file(self, rule: str):
         assert self._credit(self._loops(self._two_payloads()), rule) == (False, 0, 0)
 
-    def test_digest_tells_the_writes_apart(self):
-        digest = format_loops_for_digest(self._loops(self._two_payloads()))
-        assert '"config.json" with "beta" repeated 4x' in digest
-        assert '"config.json" with "alpha" repeated 3x' in digest
+    @pytest.mark.parametrize("ref", ["L3", "L", "1", "l1", ""])
+    def test_unknown_reference_is_not_credited(self, ref: str):
+        loops = self._loops(self._two_payloads())
+        assert self._credit(loops, "Write settings.json once.", ref) == (False, 0, 0)
 
-    def test_rule_about_the_file_gets_its_failed_edits(self):
+    def test_reference_on_a_rule_about_something_else_is_not_credited(self):
+        loops = self._loops(self._two_payloads())
+        assert self._credit(loops, "Run uv sync before pytest.", "L1") == (False, 0, 0)
+
+    def test_numeric_contents_are_told_apart(self):
+        loops = self._loops(self._two_payloads('{"retries": 2}', '{"retries": 3}'))
+        assert self._credit(loops, "Set retries in settings.json once.", "L2") == (True, 3, 200)
+
+    def test_contents_stay_out_of_the_digest(self):
+        secret = "sk-synthetic-0123456789"
+        calls = self._two_payloads(f"API_KEY={secret}", f"API_KEY={secret}\nDEBUG=1")
+        digest = _build_digest(_project(), [SessionData(session_id="edits", tool_calls=calls)])
+        assert "synthetic" not in digest and "DEBUG" not in digest
+        assert '- [loop_ref L1, refetch-loop] Write: "settings.json" repeated 4x' in digest
+        assert '- [loop_ref L2, refetch-loop] Write: "settings.json" repeated 3x' in digest
+
+    def test_failed_and_repeated_edits_of_one_file_are_told_apart(self):
         failed = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
-        repeated = [self._edit(i, "import json") for i in range(3, 7)]
+        repeated = [self._edit(i, "# Read before retrying") for i in range(3, 8)]
         loops = self._loops(failed + repeated)
-        assert self._credit(loops, "Read /repo/app.py before editing it.") == (True, 3, 300)
-        assert self._credit(loops, "Add import json to /repo/app.py once.") == (True, 4, 300)
+        refs = {lp.is_error_loop: lp.ref for lp in loops}
+        rule = "Read /repo/app.py before editing it to avoid failed replacements."
+        assert self._credit(loops, rule, refs[True]) == (True, 3, 300)
+        assert self._credit(loops, rule, refs[False]) == (True, 5, 400)
 
-    def test_changes_opening_with_the_same_long_text_are_told_apart(self):
-        def edit(index: int, new: str) -> ToolCall:
-            call = self._edit(index, "same line " * 20)
-            call.input_data["new_string"] = f"{'same line ' * 20}{new}"
-            return call
-
-        loops = self._loops([edit(i, "alpha" if i < 3 else "beta") for i in range(7)])
-        assert sorted(lp.detail.split()[0] for lp in loops) == ["alpha", "beta"]
-        assert self._credit(loops, "Add alpha to /repo/app.py once.")[:2] == (True, 3)
-
-    def test_two_of_three_changes_opening_alike_are_told_apart(self):
-        texts = ["shared " * 20 + "alpha omega", "shared " * 20 + "beta", "alpha"]
-        calls = [
-            _call("Write", f"w-{i}", {"file_path": "a.txt", "content": texts[i // 3]}, msg_index=i)
-            for i in range(9)
-        ]
-        loops = self._loops(calls)
-        assert sorted(lp.detail for lp in loops) == ["alpha", "alpha omega", "beta"]
-
-    def test_new_text_of_an_edit_is_named_before_what_it_replaced(self):
-        failed = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
-        done = [self._edit(i, "context " * 20) for i in range(3, 7)]
-        for call in done:
-            call.input_data["new_string"] = "alpha"
-        loops = self._loops(failed + done)
-        assert self._credit(loops, "Add alpha to /repo/app.py once.")[:2] == (True, 4)
-
-    def test_words_of_the_path_do_not_name_a_change(self):
-        texts = ["write config json alpha", "mode beta"]
-        calls = [
-            _call(
-                "Write",
-                f"w-{i}",
-                {"file_path": "config.json", "content": texts[i >= 3]},
-                msg_index=i,
-            )
-            for i in range(7)
-        ]
-        loops = self._loops(calls)
-        assert self._credit(loops, "Write beta to config.json once.")[:2] == (True, 4)
-
-    def test_one_loop_on_a_file_needs_no_detail(self):
+    def test_one_loop_on_a_file_needs_no_reference(self):
         loops = self._loops(self._two_payloads()[:3])
-        assert loops[0].detail == ""
-        assert " with " not in format_loops_for_digest(loops).splitlines()[-1]
-        assert self._credit(loops, "Write config.json once.") == (True, 3, 200)
+        assert loops[0].ref == ""
+        assert "loop_ref" not in format_loops_for_digest(loops)
+        assert self._credit(loops, "Write settings.json once.") == (True, 3, 200)
 
-    def test_names_with_double_colons_tell_the_writes_apart(self):
-        def write(index: int, name: str) -> ToolCall:
-            data = {"file_path": "main.rs", "content": f"{name}::run()"}
-            return _call("Write", f"w-{index}", data, msg_index=index)
+    def test_reference_in_the_model_answer_reaches_the_weighting(self):
+        def rule(section: str, refs: object) -> dict:
+            content = "- Write settings.json once."
+            return {"section": section, "content": content, "loop_refs": refs}
 
-        loops = self._loops([write(i, "alpha" if i < 3 else "beta") for i in range(7)])
-        assert self._credit(loops, "Write alpha::run() to main.rs once.")[:2] == (True, 3)
+        answer = {
+            "context_file_rules": [rule("A", ["L2"]), rule("B", "L1"), rule("C", [1, None])],
+            "memory_file_rules": [rule("D", ["L1"]), rule("E", None)],
+        }
+        recs = _parse_llm_response(answer)
+        apply_loop_weighting(recs, self._loops(self._two_payloads()))
+        assert {r.section: r.loop_occurrences for r in recs} == {
+            "A": 3,
+            "B": 0,
+            "C": 0,
+            "D": 4,
+            "E": 0,
+        }
 
-    def test_long_commands_with_one_signature_still_credit_the_costliest(self):
-        base = "pytest " + "tests/unit/orders " * 6
-        calls = [
-            _call("Bash", f"b-{i}", {"command": base + ("alpha" if i < 3 else "beta")}, msg_index=i)
-            for i in range(7)
+    def test_joined_sections_keep_both_references(self):
+        rules = [
+            {"section": "Writes", "content": f"- Rule {n}.", "loop_refs": [f"L{n}"]} for n in (1, 2)
         ]
-        loops = self._loops(calls)
-        assert len({lp.signature for lp in loops}) == 1 and len(loops) == 2
-        assert self._credit(loops, "Run pytest on tests/unit/orders once.")[:2] == (True, 4)
+        recs = _parse_llm_response({"context_file_rules": rules})
+        assert [r.loop_refs for r in recs] == [("L1", "L2")]
 
 
 def _mixed_calls() -> list[ToolCall]:
