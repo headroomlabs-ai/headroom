@@ -304,6 +304,28 @@ class TestSignalExtraction:
         assert (sig.asst_responses, sig.asst_words, sig.long_outputs) == (1, 401, 1)
         assert (sig.skip_eligible, sig.fast_skips) == (0, 0)
 
+    def test_text_after_a_reaction_to_bare_thinking_is_not_skip_eligible(self, tmp_path):
+        thinking, text = _reply_lines(
+            "msg_1",
+            [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "word " * 400}],
+            ts=["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"],
+            out_tokens=600,
+        )
+        thinking["message"]["usage"] = {}
+        p = _write_session(
+            tmp_path,
+            "s",
+            [
+                thinking,
+                _user("wait", ts="2026-01-01T00:00:02Z"),
+                text,
+                _user("next", ts="2026-01-01T00:00:04Z"),
+            ],
+        )
+        sig, _ = extract_signals([p])
+        assert (sig.asst_responses, sig.asst_words, sig.long_outputs) == (1, 400, 1)
+        assert (sig.skip_eligible, sig.fast_skips) == (0, 0)
+
     def test_echo_of_a_split_reply_is_measured_on_the_whole_reply(self, tmp_path):
         # Neither half reaches the eight words echo_ratio needs on its own.
         asked = "alpha beta gamma delta epsilon zeta eta theta iota kappa"

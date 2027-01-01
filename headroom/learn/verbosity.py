@@ -289,7 +289,9 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
                         has_tools=False,  # filled after the session scan
                         ts=ts,
                         echo=echo,
-                        words_before_reaction=words,
+                        # A human can answer before the reply's first words, while
+                        # it only holds thinking; none of it was theirs to skip.
+                        words_before_reaction=(0 if msg_id and msg_id not in unanswered else words),
                     )
                     responses.append(response)
                     if msg_id:
