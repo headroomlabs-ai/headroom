@@ -7740,6 +7740,13 @@ class ContentRouter(Transform):
 
         originals = messages
         files = self.config.file_retrieval if self.config.ccr_inject_marker else None
+        # Originals the agent fetched back through our own link. They are
+        # exempt in every mode, exactly like headroom_retrieve results.
+        fetched_ids = (
+            self.config.file_retrieval.fetched_call_ids(messages)
+            if self.config.file_retrieval is not None
+            else set()
+        )
         # Pre-process: Read lifecycle management (stale/superseded detection).
         # Lossless mode keeps every Read: a stale notice drops the bytes.
         if self.config.read_lifecycle.enabled and not self.config.lossless:
@@ -7884,7 +7891,7 @@ class ContentRouter(Transform):
             tool_id
             for tool_id, name in tool_name_map.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
-        }
+        } | fetched_ids
 
         # Read protection (HEADROOM_PROTECT_READS=1): for bash-family agents the
         # exclude-by-tool-NAME set above never catches file reads (they are `bash`
@@ -8117,8 +8124,17 @@ class ContentRouter(Transform):
                     idle_f = float(idle_seconds)
                 except (TypeError, ValueError):
                     idle_f = None
+                # The cached prefix decays on the TTL it was cached with (the
+                # previous turn's); new writes are priced at this request's.
+                # With caching off no older TTL applies.
+                alive_ttl = netcost_ttl
+                prev_ttl = (
+                    kwargs.get("previous_cache_ttl_seconds") if request_ttl is not None else None
+                )
+                if isinstance(prev_ttl, (int, float)) and math.isfinite(prev_ttl) and prev_ttl > 0:
+                    alive_ttl = float(prev_ttl)
                 if idle_f is not None and math.isfinite(idle_f) and idle_f >= 0.0:
-                    netcost_p_alive_override = max(0.0, 1.0 - idle_f / netcost_ttl)
+                    netcost_p_alive_override = max(0.0, 1.0 - idle_f / alive_ttl)
 
         # Tasks: list of (slot_index, content, context, bias, content_key,
         # enforce_reversibility, precomputed_detection). The detection is the one
@@ -9446,6 +9462,8 @@ class ContentRouter(Transform):
                 if is_tool_excluded(name, DEFAULT_VERBATIM_EXCLUDE_TOOLS)
                 or is_tool_excluded(name, DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS)
             }
+            if self.config.file_retrieval is not None:
+                verbatim_tool_ids |= self.config.file_retrieval.fetched_call_ids(messages)
             read_command_tool_ids = self._protect_read_tool_ids
             read_commands = self._tool_call_commands
 
@@ -9865,6 +9883,16 @@ class ContentRouter(Transform):
             if block_type == "tool_result":
                 # Check if tool is excluded from compression
                 tool_use_id = block.get("tool_use_id", "")
+                # Mirrors the OpenAI-shape guard above (issue #1077): a headroom_retrieve
+                # result IS already-retrieved, original CCR content and must never be
+                # recompressed. Precomputed set (mirrors excluded_tool_ids immediately
+                # below) rather than a per-iteration is_tool_excluded() call.
+                if tool_use_id in ccr_retrieve_tool_ids:
+                    new_blocks.append(block)
+                    transforms_applied.append("router:excluded:ccr_retrieve")
+                    if route_counts is not None:
+                        route_counts["ccr_retrieve"] = route_counts.get("ccr_retrieve", 0) + 1
+                    continue
                 # Flatten OpenAI-style list-form content up front (see fix-7 note below)
                 # so both the read-protection content check and the compressor see the
                 # same text.
@@ -9903,16 +9931,6 @@ class ContentRouter(Transform):
                     if route_counts is not None:
                         route_counts.setdefault("read_protected", 0)
                         route_counts["read_protected"] += 1
-                    continue
-                # Mirrors the OpenAI-shape guard above (issue #1077): a headroom_retrieve
-                # result IS already-retrieved, original CCR content and must never be
-                # recompressed. Precomputed set (mirrors excluded_tool_ids immediately
-                # below) rather than a per-iteration is_tool_excluded() call.
-                if tool_use_id in ccr_retrieve_tool_ids:
-                    new_blocks.append(block)
-                    transforms_applied.append("router:excluded:ccr_retrieve")
-                    if route_counts is not None:
-                        route_counts["ccr_retrieve"] = route_counts.get("ccr_retrieve", 0) + 1
                     continue
                 if tool_use_id in excluded_tool_ids:
                     tool_name = tool_name_map.get(tool_use_id, "") if tool_name_map else ""

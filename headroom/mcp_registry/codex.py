@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from headroom import fsutil
-from headroom.providers.codex.config_toml import loads_codex_config, split_toml_lines
+from headroom.providers.codex.config_toml import (
+    loads_codex_config,
+    split_toml_lines,
+    table_path,
+)
 
 from .base import (
     MCPRegistrar,
@@ -55,26 +59,6 @@ def _marker_end(server_name: str) -> str:
     return f"# --- end Headroom MCP server: {server_name} ---"
 
 
-def _table_path(line: str) -> list[str] | None:
-    """Key path of a ``[table]`` or ``[[array]]`` header line, else ``None``.
-
-    Parsed by tomllib so quoted keys (``[mcp_servers."foo#bar"]``) and trailing
-    comments are read as TOML reads them. Only a header line starts with ``[``
-    and parses on its own; a continuation line of a multi-line array does not.
-    """
-    if not line.lstrip().startswith("["):
-        return None
-    try:
-        node: Any = tomllib.loads(line)
-    except tomllib.TOMLDecodeError:
-        return None
-    path: list[str] = []
-    while isinstance(node, dict) and node:
-        key, node = next(iter(node.items()))
-        path.append(key)
-    return path
-
-
 def _evict_foreign_tables(content: str, server_name: str, start: str, end: str) -> str:
     """Move tables Headroom does not own out of its marker span.
 
@@ -97,7 +81,7 @@ def _evict_foreign_tables(content: str, server_name: str, start: str, end: str) 
     foreign: list[str] = []
     in_foreign = False
     for line in lines[i + 1 : j]:
-        path = _table_path(line)
+        path = table_path(line)
         if path is not None:
             in_foreign = path[:2] != ["mcp_servers", server_name]
         (foreign if in_foreign else kept).append(line)
@@ -557,7 +541,7 @@ def _trailing_assignment_table(content: str, server_name: str) -> list[str] | No
         # A line that looks like a header inside a multi-line string is not
         # one: the text before a real header always parses on its own, the
         # text before a fake one ends inside an unterminated string.
-        path = _table_path(line) if _parses("".join(seen)) else None
+        path = table_path(line) if _parses("".join(seen)) else None
         if path is not None:
             last = path
         seen.append(line)
