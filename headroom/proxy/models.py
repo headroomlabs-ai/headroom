@@ -437,7 +437,8 @@ class ProxyConfig:
     # with 504 and recycles the shared client (0 disables). httpx's timeouts do
     # not bound httpcore's internal HTTP/2 waits, so without this one jammed
     # connection parks every request indefinitely. Never shorter than the
-    # request's own pool + connect timeouts. See headroom/proxy/upstream_watchdog.py.
+    # request's own pool + connect timeouts. Abandoned requests using up
+    # a connection's HTTP/2 streams recycle the client even at 0. See headroom/proxy/upstream_watchdog.py.
     upstream_watchdog_seconds: int = 60
     # Anthropic buffered reads can legitimately run longer than the generic
     # proxy request cap. Keep the generic timeout unchanged elsewhere.

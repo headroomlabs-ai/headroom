@@ -94,6 +94,8 @@ def _iter_causes(exc: BaseException) -> list[BaseException]:
 
 def _is_tls_failure(exc: BaseException) -> bool:
     for item in _iter_causes(exc):
+        if isinstance(item, (ssl.SSLWantReadError, ssl.SSLWantWriteError)):
+            continue  # only "waiting for bytes": in the chain of any timeout over TLS
         if isinstance(item, ssl.SSLError):
             return True
         text = str(item).upper()
