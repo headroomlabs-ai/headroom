@@ -77,10 +77,10 @@ Retrieve original uncompressed content by hash.
 
 **Parameters:**
 - `hash` (required) -- hash key from a previous compression
-- `query` (optional) -- search within the original to return only matching items
+- `query`, `context_lines`, `start_line`, `end_line` (optional) -- return only part of the original. Available when the server runs with `HEADROOM_CCR_SLICE=1`, see [Get back only the matching lines](/docs/ccr#get-back-only-the-matching-lines-opt-in). Without it the whole original comes back.
 
 **Returns:**
-- `original_content` (full retrieval) or `results` (filtered search)
+- `original_content` -- the original, or the part asked for
 - `source` -- `"local"` or `"proxy"`
 
 Retrieval checks the local store first, then falls back to the proxy's store. Hashes from either source work transparently.
@@ -90,7 +90,7 @@ Retrieval checks the local store first, then falls back to the proxy's store. Ha
 Session compression statistics.
 
 **Returns:**
-- `compressions`, `retrievals`, `tokens_saved`, `savings_percent`
+- `compressions`, `retrievals`, `total_tokens_saved`, `savings_percent`
 - `estimated_cost_saved_usd`
 - `recent_events` -- last 10 compression/retrieval events
 - `sub_agents` -- stats from sub-agent MCP instances
@@ -232,7 +232,7 @@ MCP results in context.
 
 Use these checks when the MCP share looks high:
 
-- Run `headroom_stats` and compare `tokens_saved` with the number of MCP calls.
+- Run `headroom_stats` and compare `total_tokens_saved` with the number of MCP calls.
 - Use `/compact` after large MCP-backed investigation steps so old MCP tool
   results stop occupying the active context window.
 - Prefer the proxy path for automatic compression of normal Claude Code traffic:
