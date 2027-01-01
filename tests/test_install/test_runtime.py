@@ -2203,14 +2203,21 @@ def test_runtime_alive_rejects_a_container_that_keeps_restarting(
         backend="anthropic",
         container_name="headroom-default",
     )
+    calls: list[list[str]] = []
+    monkeypatch.setattr("headroom.install.runtime._docker_command", lambda: "/custom/docker")
     monkeypatch.setattr(
         "headroom.install.runtime.subprocess.run",
-        lambda command, **kwargs: types.SimpleNamespace(
-            stdout=restarting if "status=restarting" in command else listed
+        lambda command, **kwargs: (
+            calls.append(list(command))
+            or types.SimpleNamespace(
+                stdout=restarting if "status=restarting" in command else listed
+            )
         ),
     )
 
     assert runtime_alive(manifest) is alive
+    assert calls
+    assert all(command[0] == "/custom/docker" for command in calls)
 
 
 def test_stop_runtime_for_docker_stops_and_removes_container(monkeypatch) -> None:
