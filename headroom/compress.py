@@ -62,7 +62,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from .agent_savings import apply_agent_savings_profile
+from .agent_savings import apply_agent_savings_profile, get_agent_savings_profile
 from .observability import get_otel_metrics
 from .pipeline import PipelineExtensionManager, PipelineStage, summarize_routing_markers
 from .utils import extract_user_query as _extract_user_query
@@ -139,9 +139,10 @@ class CompressConfig:
     own logic based on array dedup."""
 
     min_tokens_to_compress: int = 250
-    """Minimum token count for a message to be compressed.
-    Messages shorter than this are left unchanged. Default 250.
-    Set lower for voice agents where turns are short."""
+    """Minimum tokens per string message, not per conversation (default 250).
+    Set to 0 to disable this size check. Other protections still apply.
+    Content blocks use a separate character threshold set by the router
+    or savings profile. Use diagnostics=True to inspect routing decisions."""
 
     # Model variant
     kompress_model: str | None = None
@@ -235,7 +236,9 @@ def compress(
         config: Compression options (CompressConfig). Overrides defaults.
         **kwargs: Shorthand for CompressConfig fields. These override config:
             compress_user_messages, target_ratio, protect_recent,
-            protect_analysis_context, kompress_model, frozen_message_count.
+            protect_analysis_context, min_tokens_to_compress, savings_profile,
+            kompress_model, frozen_message_count. A savings profile sets its
+            own min_tokens_to_compress, which replaces the one passed here.
 
     Returns:
         CompressResult with compressed messages and metrics.
@@ -265,8 +268,14 @@ def compress(
     for key, value in kwargs.items():
         if key in config_fields:
             setattr(cfg, key, value)
+    profile_options: dict[str, int] = {}
     if cfg.savings_profile:
-        apply_agent_savings_profile(cfg, cfg.savings_profile)
+        profile = get_agent_savings_profile(cfg.savings_profile)
+        apply_agent_savings_profile(cfg, profile)
+        # Block-list messages bypass the string token gate. Leave the router
+        # default intact unless the profile explicitly sets a block threshold.
+        if profile.min_chars_for_block is not None:
+            profile_options["min_chars_for_block_compression"] = profile.min_chars_for_block
 
     collect_diagnostics = cfg.diagnostics or os.environ.get("HEADROOM_DIAGNOSTICS", "") == "1"
 
@@ -341,6 +350,7 @@ def compress(
             kompress_model=cfg.kompress_model,
             frozen_message_count=cfg.frozen_message_count,
             collect_diagnostics=collect_diagnostics,
+            **profile_options,
         )
 
         tokens_before = result.tokens_before

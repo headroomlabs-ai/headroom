@@ -47,7 +47,7 @@ Headroom is designed to compress LLM context without losing accuracy. This page 
 
 ## What Headroom Does NOT Compress
 
-- **Short messages** (below `min_tokens_to_compress`, 50 tokens by default -- `headroom/transforms/content_router.py:4806`) -- overhead exceeds savings
+- **Short messages** (below `min_tokens_to_compress`: 250 tokens per message in `compress()`, 50 in a bare `ContentRouter`) -- overhead exceeds savings. The limit applies to each message, not to the conversation, so a batch of short RAG chunks can pass through unchanged. Pass `min_tokens_to_compress=0` to `compress()` to remove it for one call; content blocks have a separate character limit (see below)
 - **Source code** -- passes through unchanged to preserve correctness
 - **grep/search results** -- compact structured format, already minimal
 - **Images** -- counted at fixed token cost (~1,600 tokens), not compressed
@@ -59,7 +59,7 @@ Headroom includes an AST-aware CodeCompressor (tree-sitter, 11 languages: Python
 
 **Why code mostly passes through:**
 
-1. **Size gates, not a word count**: a message under `min_tokens` (50 tokens by default; savings profiles set this anywhere from 10-250) is skipped, and a block under `min_chars_for_block_compression` (500 characters) is skipped -- both measured in tokens/characters, never words (`headroom/transforms/content_router.py:4806,1596`)
+1. **Size gates, not a word count**: a string message under `min_tokens_to_compress` (250 tokens in `compress()`, 50 in a bare `ContentRouter`; savings profiles set this anywhere from 10-250) is skipped, and a content block under `min_chars_for_block_compression` (500 characters; 25 in the `coding` profile) is skipped -- both measured in tokens/characters, never words
 2. **Recent code protection** (`protect_recent_code=4`): Code in the last 4 messages is never compressed
 3. **Analysis intent protection** (`protect_analysis_context=True`): If the most recent user message contains keywords like "analyze", "review", "explain", "fix", "debug" -- ALL code in the conversation is protected
 
