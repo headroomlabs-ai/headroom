@@ -1029,6 +1029,13 @@ class TestShellCallsNameTheirFiles:
             # A command in parentheses or after a shell keyword names its files too.
             [(f"lines=$(cat {n})", "/repo") for n in range(3)],
             [(f"if cat {n}; then echo ok; fi", "/repo") for n in range(3)],
+            # The command around a parenthesis goes on after it, with its own files.
+            [
+                (f"grep ERROR <(gzip -cd baseline.log.gz) logs/2026-12-0{day}*.log", "/repo")
+                for day in (1, 2, 3)
+            ],
+            [(f"cat <(sort base.txt) {n}", "/repo") for n in range(3)],
+            [(f"wc -l $(cat files.txt) {n}", "/repo") for n in range(3)],
         ],
         ids=[
             "numbered-files",
@@ -1064,6 +1071,9 @@ class TestShellCallsNameTheirFiles:
             "input-redirection-of-any-command",
             "command-substitution",
             "after-a-shell-keyword",
+            "outer-files-after-process-substitution",
+            "outer-operand-after-process-substitution",
+            "outer-operand-after-command-substitution",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1105,6 +1115,10 @@ class TestShellCallsNameTheirFiles:
             [(f"tail -n {10 * (n + 1)} 0 2>&1|less", "/repo") for n in range(3)],
             # A process substitution is a command of its own: its limit is no operand.
             [(f"grep Headroom <(head -n {10 * (n + 1)} README.md)", "/repo") for n in range(3)],
+            [
+                (f"grep ERROR <(head -n {10 * (n + 1)} base.log) logs/2026-12-01.log", "/repo")
+                for n in range(3)
+            ],
         ],
         ids=[
             "tail-limit",
@@ -1129,6 +1143,7 @@ class TestShellCallsNameTheirFiles:
             "input-redirection-to-growing-head",
             "growing-limit-before-redirection",
             "growing-limit-in-process-substitution",
+            "growing-limit-in-substitution-before-outer-files",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):

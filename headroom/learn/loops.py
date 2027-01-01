@@ -183,8 +183,8 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
     # Shell keywords a command may follow: `if cat 0; then`, `do cat 0`.
     **dict.fromkeys(("{", "!", "if", "elif", "then", "else", "do", "while", "until"), frozenset()),
 }
-# An operator word ends its command: what follows is another one. So does a
-# parenthesis: `<(head -n 10 a)` and `$(cat 0)` hold commands of their own. A
+# An operator word ends its command: what follows is another one. A
+# parenthesis holds commands of their own (`<(head -n 10 a)`, `$(cat 0)`). A
 # redirection does not: it and its target are no operands of the command, but
 # the file an input redirection reads is named all the same (`cat <0`).
 _OPERATOR_RE = re.compile(r"[|&;<>]+|[()]")
@@ -342,16 +342,28 @@ def _commands(words: list[str]) -> list[list[int]]:
     A line ending in a continuation (``\\`` in sh, a backtick in PowerShell)
     goes on with the same command; the continuation is not one of its words.
     An operator word ends its command and belongs to none, except a
-    redirection: the command goes on past it and its target.
+    redirection: the command goes on past it and its target. A parenthesis
+    holds commands of their own, and the command it sits in goes on after it:
+    in ``grep x <(gzip -cd a.gz) b.log``, ``b.log`` is grep's.
     """
     commands: list[list[int]] = []
     current: list[int] = []
+    enclosing: list[list[int]] = []
     for i, word in enumerate(words):
         if word == "\n" and i and words[i - 1] in _LINE_CONTINUATIONS:
             continue
         if word in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
             continue
         if _REDIRECTION_RE.fullmatch(word) or _redirection_target(words, i - 1):
+            continue
+        if word == "(":
+            enclosing.append(current)
+            current = []
+            continue
+        if word == ")":
+            if current:
+                commands.append(current)
+            current = enclosing.pop() if enclosing else []
             continue
         if word != "\n" and not _OPERATOR_RE.fullmatch(word):
             current.append(i)
