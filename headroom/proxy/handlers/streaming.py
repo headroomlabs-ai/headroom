@@ -1229,6 +1229,9 @@ class StreamingMixin:
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
+        # Whether deferred tools key the provider cache on this route (see
+        # RequestKeyFingerprint.deferred_tools_keyed); Anthropic only.
+        deferred_tools_keyed: bool = False,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
 
@@ -1400,21 +1403,31 @@ class StreamingMixin:
             # append) against last turn's.
             # `hasattr` guard: stub trackers in tests may implement only the
             # freeze API, not the full PrefixCacheTracker surface.
+            key_fingerprint = None
             if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
+                from headroom.cache.miss_forensics import fingerprint_or_none
+
+                key_fingerprint = fingerprint_or_none(
+                    body, deferred_tools_keyed=deferred_tools_keyed
+                )
                 miss = note_cache_attribution(
                     prefix_tracker.classify_cache_miss(
                         cache_read_tokens=cache_read_tokens,
                         current_forwarded_messages=forwarded_messages,
+                        key_fingerprint=key_fingerprint,
+                        cache_write_tokens=cache_write_tokens,
+                        model=model,
+                        cache_write_5m_tokens=cache_write_5m_tokens,
+                        cache_write_1h_tokens=cache_write_1h_tokens,
                     )
                 )
                 if miss.is_miss:
-                    logger.info(
-                        f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                        f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                        f"expected_cached={miss.expected_cached_tokens:,} "
-                        f"prefix_changed={miss.prefix_changed} ttl_exceeded={miss.ttl_exceeded}"
+                    logger.info(f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}")
+                    await self.metrics.record_cache_miss_attribution(
+                        provider, miss.reason, miss, model=model
                     )
-                    await self.metrics.record_cache_miss_attribution(provider, miss.reason)
+                if snapshot_ambiguous:
+                    prefix_tracker.note_unrecorded_key(key_fingerprint)
 
             tracker_cache_write = cache_write_tokens
             if provider == "gemini" and tracker_cache_write == 0:
@@ -1439,6 +1452,7 @@ class StreamingMixin:
                     messages=next_forwarded,
                     message_token_counts=message_token_counts,
                     original_messages=next_original,
+                    key_fingerprint=key_fingerprint,
                     max_frozen_messages=max_frozen_messages_for_injected_memory(
                         injected_memory_text
                     ),
@@ -1540,6 +1554,7 @@ class StreamingMixin:
         hold_client_calls: bool = True,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
+        deferred_tools_keyed: bool = False,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1593,6 +1608,7 @@ class StreamingMixin:
                 hold_client_calls=hold_client_calls,
                 output_arm_key=output_arm_key,
                 declared_context_limit=declared_context_limit,
+                deferred_tools_keyed=deferred_tools_keyed,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1633,6 +1649,7 @@ class StreamingMixin:
         hold_client_calls: bool = True,
         output_arm_key: str | None = None,
         declared_context_limit: int | None = None,
+        deferred_tools_keyed: bool = False,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -2096,6 +2113,7 @@ class StreamingMixin:
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
                 savings_measure=savings_measure,
+                deferred_tools_keyed=deferred_tools_keyed,
             )
             self._cleanup_mid_turn_stream(session_key)
             return Response(
@@ -2593,6 +2611,7 @@ class StreamingMixin:
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
                     savings_measure=savings_measure,
+                    deferred_tools_keyed=deferred_tools_keyed,
                 )
                 # A next turn naming this response keeps this request's arm.
                 remember_response_arm_key(stream_state.get("response_id"), output_arm_key)
@@ -2895,22 +2914,36 @@ class StreamingMixin:
                             next_original.append(_copy.deepcopy(asst_msg))
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
                     cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
+                    key_fingerprint = None
                     if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
+                        from headroom.cache.miss_forensics import fingerprint_or_none
+
+                        # A translating backend sends deferred tools eagerly.
+                        key_fingerprint = fingerprint_or_none(body, deferred_tools_keyed=True)
                         miss = note_cache_attribution(
                             prefix_tracker.classify_cache_miss(
                                 cache_read_tokens=cache_read_tokens,
                                 current_forwarded_messages=tracker_messages,
+                                key_fingerprint=key_fingerprint,
+                                cache_write_tokens=cache_write_tokens,
+                                model=model,
+                                cache_write_5m_tokens=int(
+                                    stream_state.get("cache_creation_ephemeral_5m_input_tokens")
+                                    or 0
+                                ),
+                                cache_write_1h_tokens=int(
+                                    stream_state.get("cache_creation_ephemeral_1h_input_tokens")
+                                    or 0
+                                ),
                             )
                         )
                         if miss.is_miss:
-                            logger.info(
-                                f"[{request_id}] CACHE-MISS-ATTRIBUTION: reason={miss.reason} "
-                                f"idle={miss.idle_seconds:.0f}s ttl={miss.cache_ttl_seconds}s "
-                                f"expected_cached={miss.expected_cached_tokens:,} "
-                                f"prefix_changed={miss.prefix_changed} "
-                                f"ttl_exceeded={miss.ttl_exceeded}"
+                            logger.info(f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}")
+                            await self.metrics.record_cache_miss_attribution(
+                                provider, miss.reason, miss, model=model
                             )
-                            await self.metrics.record_cache_miss_attribution(provider, miss.reason)
+                        if snapshot_ambiguous:
+                            prefix_tracker.note_unrecorded_key(key_fingerprint)
                     if not snapshot_ambiguous:
                         message_token_counts = message_token_counts_for_stripped_snapshot(
                             prefix_tracker,
@@ -2924,6 +2957,7 @@ class StreamingMixin:
                             messages=next_forwarded,
                             message_token_counts=message_token_counts,
                             original_messages=next_original,
+                            key_fingerprint=key_fingerprint,
                             max_frozen_messages=max_frozen_messages_for_injected_memory(
                                 injected_memory_text
                             ),
