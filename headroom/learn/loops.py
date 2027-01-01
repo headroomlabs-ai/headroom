@@ -189,6 +189,8 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
 # the file an input redirection reads is named all the same (`cat <0`).
 _OPERATOR_RE = re.compile(r"[|&;<>]+|[()]")
 _REDIRECTION_RE = re.compile(r"&?[<>]+[&|]?")
+# What ends a `case` arm; the next arm's pattern follows.
+_CASE_ARM_ENDS = frozenset({";;", ";&", ";;&"})
 _INPUT_REDIRECTIONS = frozenset({"<", "<>"})
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
@@ -196,9 +198,10 @@ _KEPT = "\x00"
 # each run of operators and each parenthesis outside quotes, spaced or not:
 # `cat 0|head` is `cat 0 | head`. A quoted part, or a character after `\` or a backtick, stays
 # in its word (`grep 'a|b'`, `\;`). A lone escape before a line break, or a
-# quote that is never closed, is a word by itself.
+# quote that is never closed, is a word by itself. A `#` that starts a word
+# starts a comment, one word up to the end of its line.
 _SHELL_WORD_RE = re.compile(
-    r"""\n|[|&;<>]+|[()]"""
+    r"""(?<![^\s|&;<>()])#[^\n]*|\n|[|&;<>]+|[()]"""
     r"""|(?:[^\s|&;<>()'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
     r"""|[\\`'"]"""
 )
@@ -344,15 +347,40 @@ def _commands(words: list[str]) -> list[list[int]]:
     An operator word ends its command and belongs to none, except a
     redirection: the command goes on past it and its target. A parenthesis
     holds commands of their own, and the command it sits in goes on after it:
-    in ``grep x <(gzip -cd a.gz) b.log``, ``b.log`` is grep's.
+    in ``grep x <(gzip -cd a.gz) b.log``, ``b.log`` is grep's. A ``case``
+    pattern, with its ``(`` and ``)``, is no command, and a comment is no word.
     """
     commands: list[list[int]] = []
     current: list[int] = []
     enclosing: list[list[int]] = []
+    open_cases = 0
+    in_pattern = False
     for i, word in enumerate(words):
+        if word.startswith("#"):
+            continue
         if word == "\n" and i and words[i - 1] in _LINE_CONTINUATIONS:
             continue
         if word in _LINE_CONTINUATIONS and words[i + 1 : i + 2] == ["\n"]:
+            continue
+        if in_pattern:
+            # `daily)`, `(daily)` or `a|b)`: the arm's command starts after `)`.
+            if word == "esac":
+                open_cases -= 1
+            in_pattern = word not in (")", "esac")
+            continue
+        if word == "in" and len(current) == 2 and words[current[0]] == "case":
+            commands.append(current)
+            current = []
+            open_cases += 1
+            in_pattern = True
+            continue
+        if open_cases and (word in _CASE_ARM_ENDS or (word == "esac" and not current)):
+            if current:
+                commands.append(current)
+            current = []
+            if word == "esac":
+                open_cases -= 1
+            in_pattern = word != "esac"
             continue
         if _REDIRECTION_RE.fullmatch(word) or _redirection_target(words, i - 1):
             continue
@@ -371,8 +399,8 @@ def _commands(words: list[str]) -> list[list[int]]:
         if current:
             commands.append(current)
         current = []
-    if current:
-        commands.append(current)
+    # A `(` that is never closed leaves the commands it interrupted unfinished.
+    commands.extend(command for command in (*enclosing, current) if command)
     return commands
 
 

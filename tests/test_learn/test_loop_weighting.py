@@ -1036,6 +1036,23 @@ class TestShellCallsNameTheirFiles:
             ],
             [(f"cat <(sort base.txt) {n}", "/repo") for n in range(3)],
             [(f"wc -l $(cat files.txt) {n}", "/repo") for n in range(3)],
+            # A case arm's command starts after its pattern, opened with `(` or not.
+            [
+                (f"case daily in (daily) cat logs/2026-12-0{day}*.log;; esac", "/repo")
+                for day in (1, 2, 3)
+            ],
+            [
+                (
+                    f"diff <(case daily in daily) cat logs/2026-12-0{day}*.log;; esac) base.txt",
+                    "/repo",
+                )
+                for day in (1, 2, 3)
+            ],
+            # A `(` in a comment opens nothing.
+            [
+                (f"grep -F '(' logs/2026-12-0{day}*.log # lines with an opening (", "/repo")
+                for day in (1, 2, 3)
+            ],
         ],
         ids=[
             "numbered-files",
@@ -1074,6 +1091,9 @@ class TestShellCallsNameTheirFiles:
             "outer-files-after-process-substitution",
             "outer-operand-after-process-substitution",
             "outer-operand-after-command-substitution",
+            "case-arm-with-opening-parenthesis",
+            "case-arm-in-process-substitution",
+            "parenthesis-in-a-comment",
         ],
     )
     def test_distinct_files_and_directories_are_not_one_loop(self, commands):
@@ -1119,6 +1139,7 @@ class TestShellCallsNameTheirFiles:
                 (f"grep ERROR <(head -n {10 * (n + 1)} base.log) logs/2026-12-01.log", "/repo")
                 for n in range(3)
             ],
+            [(f"case $1 in tail) tail -n {10 * (n + 1)} 0;; esac", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1144,6 +1165,7 @@ class TestShellCallsNameTheirFiles:
             "growing-limit-before-redirection",
             "growing-limit-in-process-substitution",
             "growing-limit-in-substitution-before-outer-files",
+            "growing-limit-in-a-case-arm",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
