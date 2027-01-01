@@ -48,6 +48,8 @@ def _replace(text: str, known: Callable[[str], bool]) -> str:
 
 
 _SIGNED = ("thinking", "redacted_thinking", "reasoning")
+#: Gemini, Responses and Bedrock Converse mark a signed block with a key instead.
+_SIGNED_KEYS = ("thoughtSignature", "encrypted_content", "reasoningContent")
 
 
 def _rewrite(node: Any, known: Callable[[str], bool]) -> Any:
@@ -60,7 +62,7 @@ def _rewrite(node: Any, known: Callable[[str], bool]) -> Any:
         return node if all(a is b for a, b in zip(node, items, strict=True)) else items
     if isinstance(node, dict):
         # The provider rejects a request whose signed blocks were edited.
-        if node.get("type") in _SIGNED or "thoughtSignature" in node or "encrypted_content" in node:
+        if node.get("type") in _SIGNED or any(key in node for key in _SIGNED_KEYS):
             return node
         out = {key: _rewrite(value, known) for key, value in node.items()}
         return node if all(out[key] is node[key] for key in node) else out

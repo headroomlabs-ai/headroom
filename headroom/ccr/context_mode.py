@@ -83,6 +83,11 @@ def _limit(key: str, entry: CompressionEntry) -> int:
     return limit
 
 
+def _original_only(entry: CompressionEntry) -> CompressionEntry:
+    """What retrieval needs; the text left out would not count toward the cap."""
+    return replace(entry, compressed_content="", query_context=None, search_queries=[])
+
+
 def _restarted(entry: CompressionEntry) -> CompressionEntry:
     ttl = _setting("HEADROOM_CCR_COPY_TTL_SECONDS", DEFAULT_COPY_TTL_SECONDS, least=1)
     return replace(entry, created_at=time.time(), ttl=ttl)
@@ -130,7 +135,7 @@ class SavedCopy:
             if self._bytes - self._saved_size(key) + _size(entry) > _limit(key, entry):
                 return False
             self._drop(key)
-            self._held[key] = (entry, {owner})
+            self._held[key] = (_original_only(entry), {owner})
             self._bytes += _size(entry)
             return True
 
@@ -165,7 +170,7 @@ class SavedCopy:
             required = required or key in self._required
             for old in [*evicted, key]:
                 self._drop(old)
-            self._entries[key] = _restarted(entry)
+            self._entries[key] = _restarted(_original_only(entry))
             self._bytes += _size(entry)
             if required:
                 self._required.add(key)
@@ -227,7 +232,8 @@ class RequestState:
     path: str = ""
     raw: bytes = b""
     entries: dict[str, CompressionEntry] = field(default_factory=dict)
-    crushers: dict[bool, Any] = field(default_factory=dict)
+    #: Rust crushers per SmartCrusher, as each has its own settings.
+    crushers: dict[Any, dict[bool, Any]] = field(default_factory=dict)
     live: set[str] = field(default_factory=set)
     #: The client relies on history the provider holds and will not resend it.
     no_resend: bool = False
@@ -280,13 +286,21 @@ def note_request(raw: bytes, body: dict[str, Any]) -> None:
 def _compression_only(path: str, body: dict[str, Any]) -> bool:
     """True for a ``/v1/compress`` call whose retrievals cannot see its messages.
 
-    A gateway turn in ``ccr`` mode can: it holds the request until the response
-    is reported.
+    A gateway turn in ``ccr`` mode can if the gateway re-drives: Headroom then
+    holds the request until the response is reported.
     """
     if not path.startswith("/v1/compress"):
         return False
     config = body.get("config")
-    return not (body.get("gateway") and isinstance(config, dict) and config.get("mode") == "ccr")
+    if not (isinstance(config, dict) and config.get("mode") == "ccr"):
+        return True
+    from headroom.proxy.gateway_turn import GatewayRequestError, parse_gateway_block
+
+    try:
+        caps = parse_gateway_block(body)
+    except GatewayRequestError:  # the handler answers it with a 400
+        return True
+    return caps is None or not caps.redrive_allowed
 
 
 def note_markers(hashes: list[str]) -> None:
@@ -294,6 +308,27 @@ def note_markers(hashes: list[str]) -> None:
     state = current()
     if state is not None:
         state.live.update(hashes)
+
+
+def _from_history(history: HistoryIndex, hash_key: str) -> CompressionEntry | None:
+    original = history.get(hash_key)
+    if original is None:
+        return None
+    from headroom.cache.compression_store import CompressionEntry
+
+    return CompressionEntry(
+        hash=hash_key,
+        original_content=original,
+        compressed_content="",
+        original_tokens=0,
+        compressed_tokens=0,
+        original_item_count=0,
+        compressed_item_count=0,
+        tool_name=None,
+        tool_call_id=None,
+        query_context=None,
+        created_at=time.time(),
+    )
 
 
 class ContextBackend:
@@ -309,24 +344,7 @@ class ContextBackend:
         entry = state.entries.get(hash_key)
         if entry is not None:
             return entry
-        original = state.history.get(hash_key)
-        if original is None:
-            return SAVED.get(hash_key)
-        from headroom.cache.compression_store import CompressionEntry
-
-        return CompressionEntry(
-            hash=hash_key,
-            original_content=original,
-            compressed_content="",
-            original_tokens=0,
-            compressed_tokens=0,
-            original_item_count=0,
-            compressed_item_count=0,
-            tool_name=None,
-            tool_call_id=None,
-            query_context=None,
-            created_at=time.time(),
-        )
+        return _from_history(state.history, hash_key) or SAVED.get(hash_key)
 
     def set(self, hash_key: str, entry: CompressionEntry) -> bool:
         """False makes the caller keep the original instead of cutting it."""
@@ -392,6 +410,26 @@ def _save(state: RequestState, hash_key: str) -> None:
     entry = ContextBackend().get(hash_key) if current() is state else None
     if entry is not None:
         SAVED.put(hash_key, entry, required=state.must_copy)
+
+
+def written_ids(response: Any) -> set[str]:
+    """IDs the model wrote in a provider response a gateway reported."""
+    if not (context_mode() and late_copy()):
+        return set()
+    return set(_ID.findall(" ".join(_model_text(response))))
+
+
+def save_from_history(history: Any, hashes: set[str]) -> None:
+    """Keep late copies of ``hashes`` that a gateway turn's request can give back."""
+    index = HistoryIndex(history)
+    for hash_key in hashes:
+        try:
+            entry = _from_history(index, hash_key)
+        except ValueError as exc:  # the same miss a retrieval from this history gets
+            logger.warning("CCR: no late copy of %s: %s", safe_id(hash_key), exc)
+            continue
+        if entry is not None:
+            SAVED.put(hash_key, entry)
 
 
 class _OutputWatch:
@@ -482,8 +520,11 @@ class ContextMiddleware:
                 for hash_key in set(watch.feed(message.get("body") or b"", last)) & ids:
                     _save(state, hash_key)
 
+        # A compression call returns the request for the model, not its answer;
+        # the gateway reports that to the response half, which looks there.
+        watching = late_copy() and not state.path.startswith("/v1/compress")
         try:
-            await self.app(scope, receive, watched_send if late_copy() else send)
+            await self.app(scope, receive, watched_send if watching else send)
         finally:
             SAVED.release(state)
             _state.reset(token)

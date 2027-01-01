@@ -262,7 +262,7 @@ def test_a_copy_that_does_not_fit_is_refused_and_required_ones_stay(monkeypatch)
         return CompressionEntry(
             hash=text[:12],
             original_content=text,
-            compressed_content="short",
+            compressed_content="short" * 1000,  # not kept, so not counted
             original_tokens=0,
             compressed_tokens=0,
             original_item_count=0,
@@ -277,6 +277,7 @@ def test_a_copy_that_does_not_fit_is_refused_and_required_ones_stay(monkeypatch)
     saved = context_mode.SavedCopy()
     assert not saved.put("big", entry("b" * 300))
     assert saved.put("one", entry("1" * 100), required=True)
+    assert saved.get("one").compressed_content == "" and saved.get("one").query_context is None
     assert saved.put("two", entry("2" * 100))
     owner = context_mode.RequestState()
     assert not saved.hold("three", entry("3" * 100), owner)
@@ -368,6 +369,7 @@ def test_signed_blocks_are_never_rewritten() -> None:
     blocks = [
         {"type": "thinking", "thinking": _marker(DEAD), "signature": "sig"},
         {"text": _marker(DEAD), "thoughtSignature": "sig"},
+        {"reasoningContent": {"reasoningText": {"text": _marker(DEAD), "signature": "sig"}}},
     ]
     body = {"messages": [{"role": "assistant", "content": json.loads(json.dumps(blocks))}]}
 
@@ -380,7 +382,17 @@ def test_signed_blocks_are_never_rewritten() -> None:
     [
         ("/v1/messages", {}, True),
         ("/v1/compress", {}, False),
-        ("/v1/compress", {"gateway": {"turn_id": "t1"}, "config": {"mode": "ccr"}}, True),
+        ("/v1/compress", {"gateway": {"can_redrive": True}, "config": {"mode": "ccr"}}, True),
+        ("/v1/compress", {"gateway": {"can_redrive": True}}, False),
+        ("/v1/compress", {"gateway": {}, "config": {"mode": "ccr"}}, False),
+        (
+            "/v1/compress",
+            {
+                "gateway": {"can_redrive": True, "session_affinity": False},
+                "config": {"mode": "ccr"},
+            },
+            False,
+        ),
     ],
 )
 def test_compression_only_calls_are_not_cut(path: str, extra: dict, cut: bool) -> None:
@@ -436,3 +448,13 @@ def test_v1_compress_replaces_dead_references_unless_told_not_to(optimize: bool)
     assert response.status_code == 200
     assert (response.json()["messages"] == messages) is not optimize
     assert (DEAD in response.text) is not optimize
+
+
+def test_each_compressor_keeps_its_own_settings_within_a_request() -> None:
+    from headroom.transforms.smart_crusher import SmartCrusher
+
+    with _open_request(ORIGINAL) as in_request:
+        first, second = SmartCrusher(), SmartCrusher()
+        in_request(lambda: None)
+        assert in_request(lambda: first._rust) is in_request(lambda: first._rust)
+        assert in_request(lambda: first._rust) is not in_request(lambda: second._rust)
