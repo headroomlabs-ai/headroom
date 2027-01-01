@@ -727,6 +727,51 @@ def test_stats_recent_cache_misses_are_loopback_only(path: str) -> None:
     assert local_block["recent"][0]["model"] == "claude-sonnet-4-5"
 
 
+@pytest.mark.parametrize("path", ["/stats", "/stats?cached=1", "/stats-lifetime"])
+def test_projects_labels_and_cache_misses_are_hidden_together(
+    path: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One network response withholds all of them, whatever key they sit under,
+    and the snapshot it shares with a loopback caller keeps them."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "savings.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    app = _make_app()
+    metrics = app.state.proxy.metrics
+    asyncio.run(
+        metrics.record_request(
+            provider="openai",
+            model="gpt-4o",
+            input_tokens=100,
+            output_tokens=5,
+            tokens_saved=50,
+            latency_ms=1.0,
+            project="hidden-project",
+            attribution={"team": "hidden-team"},
+        )
+    )
+    asyncio.run(
+        metrics.record_cache_miss_attribution(
+            "anthropic",
+            "prefix_change",
+            SimpleNamespace(cause="tools_added", cause_detail="tool:HiddenTool"),
+            model="hidden-model",
+        )
+    )
+    markers = ["hidden-project", "hidden-team"]
+    if path != "/stats-lifetime":
+        markers += ["HiddenTool", "hidden-model"]
+
+    network = TestClient(app).get(path)
+    assert network.status_code == 200
+    assert [m for m in markers if m in network.text] == []
+    assert '"by_dimension":' not in network.text  # its constant limit stays public
+
+    local = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)).get(path)
+    assert [m for m in markers if m not in local.text] == []
+
+
 def test_stats_metadata_served_to_trusted_gateway_peer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
