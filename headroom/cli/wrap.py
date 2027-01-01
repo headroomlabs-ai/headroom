@@ -6527,7 +6527,7 @@ def _recover_persistent_proxy(port: int) -> bool:
         start_persistent_docker,
         wait_ready,
     )
-    from headroom.install.supervisors import start_supervisor
+    from headroom.install.supervisors import start_supervisor, task_recovery_hint
 
     manifest = _find_persistent_manifest(port)
     if manifest is None:
@@ -6542,7 +6542,9 @@ def _recover_persistent_proxy(port: int) -> bool:
         click.echo(f"  Recovering persistent deployment '{manifest.profile}' on port {port}...")
     elif manifest.supervisor_kind == SupervisorKind.TASK.value:
         click.echo(
-            f"  Warning: task-based deployment '{manifest.profile}' cannot be auto-recovered via wrap"
+            f"  Warning: task-based deployment '{manifest.profile}' cannot be auto-recovered via wrap. "
+            f"{task_recovery_hint(manifest)} "
+            "If wrap starts a temporary proxy instead, exit that session first: it holds the port."
         )
         return False
 
@@ -6916,9 +6918,18 @@ def _ensure_proxy_unlocked(
                                 "could not be restarted with requested features."
                             )
                 elif helpers._check_proxy(port) and not helpers._foreign_listener(port):
-                    raise click.ClickException(
+                    from headroom.install.models import SupervisorKind
+                    from headroom.install.supervisors import task_recovery_hint
+
+                    message = (
                         f"Persistent deployment '{manifest.profile}' on port {port} is not healthy."
                     )
+                    if manifest.supervisor_kind == SupervisorKind.TASK.value:
+                        message += (
+                            f" If another wrap session started a temporary proxy on port {port}, "
+                            f"exit it first. {task_recovery_hint(manifest)}"
+                        )
+                    raise click.ClickException(message)
                 # A foreign (non-Headroom) listener squatting the manifest's
                 # port is treated like a stale deployment: fall through and
                 # start a fresh proxy on another port.

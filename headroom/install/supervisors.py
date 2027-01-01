@@ -703,6 +703,15 @@ def install_supervisor(manifest: DeploymentManifest, *, start: bool = True) -> l
 _SCHTASKS_ABSENT_TEXT = ("cannot find the file specified", "does not exist in the system")
 
 
+def task_recovery_hint(manifest: DeploymentManifest) -> str:
+    """Tell the user how to bring a task-scheduled deployment back by hand."""
+
+    hint = f"Run `headroom install agent ensure --profile {manifest.profile}`"
+    if _is_windows():
+        hint += f" (or `schtasks /Run /TN {manifest.service_name}-health`)"
+    return hint + " to start or recover it."
+
+
 def start_supervisor(manifest: DeploymentManifest) -> None:
     """Start the installed supervisor or runtime for a deployment."""
 

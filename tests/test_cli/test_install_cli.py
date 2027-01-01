@@ -1711,7 +1711,15 @@ def test_install_apply_keeps_snapshot_when_active_persistence_fails(
     assert json.loads(recovery.read_text(encoding="utf-8"))["targets"] == ["old"]
 
 
-def test_install_start_rejects_task_lifecycle(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("action", "hint"),
+    [
+        ("start", "headroom install agent ensure --profile default"),
+        ("restart", "headroom install agent ensure --profile default"),
+        ("stop", "headroom install remove --profile default"),
+    ],
+)
+def test_install_start_rejects_task_lifecycle(monkeypatch, action: str, hint: str) -> None:
     runner = CliRunner()
 
     class Manifest:
@@ -1723,15 +1731,17 @@ def test_install_start_rejects_task_lifecycle(monkeypatch) -> None:
         preset = "persistent-task"
         runtime_kind = "python"
         supervisor_kind = "task"
+        service_name = "headroom-default"
         scope = "user"
         health_url = "http://127.0.0.1:8787/readyz"
 
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: Manifest())
 
-    result = runner.invoke(main, ["install", "start"])
+    result = runner.invoke(main, ["install", action])
 
     assert result.exit_code != 0
-    assert "headroom install start" in result.output
+    assert f"headroom install {action}" in result.output
+    assert hint in result.output
 
 
 def test_install_apply_uses_docker_runtime_for_persistent_docker(monkeypatch) -> None:
