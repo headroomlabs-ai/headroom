@@ -118,7 +118,7 @@ from .lossless_provider import (
 )
 from .mixed_content import ContentSection, mixed_content_indicators
 from .relevance_split import build_relevance_query, plan_relevance_split, segment
-from .repeat_names import name_repeats
+from .repeat_names import name_repeats, spell_out
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
@@ -9707,6 +9707,11 @@ class ContentRouter(Transform):
 
             if len(dblocks) < 2:
                 return messages
+            # An output sent with short names still has to match its next copy, which is raw.
+            dblocks = [
+                replace(block, text=spell_out(block.text)) if block.protected else block
+                for block in dblocks
+            ]
             deduped, stats = dedup_blocks(dblocks)
             if not stats.get("spans_folded"):
                 return messages
