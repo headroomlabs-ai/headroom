@@ -37,7 +37,7 @@ from headroom.transforms.content_router import (
     _build_compressor_registry,
 )
 
-# The nine recognized built-in selection names.
+# The recognized built-in selection names.
 _BUILTIN_NAMES = {
     "smart_crusher",
     "kompress",
@@ -48,6 +48,7 @@ _BUILTIN_NAMES = {
     "config",
     "html",
     "image",
+    "lite",
 }
 
 
@@ -106,7 +107,7 @@ def _router_config_for_selection(compressors: set[str]) -> ContentRouterConfig:
 # ─────────────────────────── selection mapping ───────────────────────────────
 
 
-def test_flag_map_covers_the_nine_recognized_names() -> None:
+def test_flag_map_covers_the_recognized_names() -> None:
     assert set(BUILTIN_COMPRESSOR_FLAGS) == _BUILTIN_NAMES
 
 
@@ -247,7 +248,7 @@ def test_proxyconfig_accepts_compressor_set() -> None:
 # ─────────────────────────── registry inventory ──────────────────────────────
 
 
-def test_builtin_descriptors_cover_the_nine_names() -> None:
+def test_builtin_descriptors_cover_the_recognized_names() -> None:
     names = {d.name for d in _BUILTIN_COMPRESSOR_DESCRIPTORS}
     assert names == _BUILTIN_NAMES
 

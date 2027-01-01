@@ -379,3 +379,53 @@ def test_saved_kompress_setting_wins_over_the_preset(monkeypatch, tmp_path):
     result, config = _run_proxy_cli(["--preset", "provider"], {})
     assert result.exit_code == 0, result.output
     assert config.disable_kompress is False
+
+
+@pytest.mark.parametrize(
+    ("compressors", "lite", "cut"),
+    [
+        (None, None, True),
+        ({"lite"}, None, True),
+        ({"smart_crusher"}, None, False),
+        (None, "0", False),
+    ],
+    ids=["default", "lite-selected", "lite-not-selected", "lite-off"],
+)
+def test_compressor_selection_limits_lite_on_v1_compress(compressors, lite, cut, monkeypatch):
+    """`--preset provider --compressor smart_crusher` must leave Lite out, also
+    in the router `/v1/compress` derives from the proxy's own."""
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    env = {presets.PRESET_ENV: "provider"} | ({"HEADROOM_LITE": lite} if lite else {})
+    presets.apply_preset(env)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    pip = "Requirement already satisfied: six in /usr/lib/python3\n" * 20
+    call = {"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+    body = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "install"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": pip + "Successfully installed foo"},
+            {"role": "user", "content": "next"},
+        ],
+    }
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        disable_kompress=True,
+        compressors=compressors,
+    )
+    with TestClient(create_app(config), client=("127.0.0.1", 1), base_url="http://127.0.0.1") as c:
+        response = c.post("/v1/compress", json=body)
+
+    assert response.status_code == 200
+    sent = response.json()["messages"][2]["content"]
+    assert "Successfully installed foo" in sent
+    assert ("router:kompress_lite" in response.json()["transforms_applied"]) is cut
