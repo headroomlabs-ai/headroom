@@ -120,6 +120,7 @@ from .repeat_names import name_repeats
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
+    from .compression_units import TokenCounterLike
     from .kompress_remote import RemoteKompressBatch
 
 logger = logging.getLogger(__name__)
@@ -7707,6 +7708,22 @@ class ContentRouter(Transform):
             self._name_repeats(messages, result, tokenizer, kwargs.get("frozen_message_count") or 0)
         return result
 
+    def named_repeats(self, text: Any, tokenizer: TokenCounterLike) -> tuple[str, int] | None:
+        """One tool output with its long repeats named, and the tokens that saves.
+
+        ``None`` when HEADROOM_NAME_REPEATS is not ``1`` or naming gains nothing.
+        Callers leave out file reads and excluded tools, whose bytes the agent
+        edits by exact match, and call this after cross-turn dedup: ``§1`` means
+        something else in each output, so dedup must never compare named lines.
+        """
+        if os.environ.get("HEADROOM_NAME_REPEATS") != "1" or not isinstance(text, str):
+            return None
+        named = name_repeats(text)
+        if named == text or self._looks_like_diff(text):
+            return None
+        gain = tokenizer.count_text(text) - tokenizer.count_text(named)
+        return (named, gain) if gain > 0 else None
+
     def _name_repeats(
         self,
         originals: list[dict[str, Any]],
@@ -7714,47 +7731,55 @@ class ContentRouter(Transform):
         tokenizer: Tokenizer,
         frozen: int,
     ) -> None:
-        """Name long repeats in the new tool outputs (HEADROOM_NAME_REPEATS=1), last of all folds.
-
-        File reads and excluded tools keep their bytes: the agent edits by exact match.
-        """
-        calls: dict[str, tuple[str, str]] = {}
+        """Run :meth:`named_repeats` over the new tool outputs, after every other fold."""
+        calls: dict[str, tuple[str, Any]] = {}
         for message in originals:
             content = message.get("content")
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    command = (block.get("input") or {}).get("command")
-                    calls[block.get("id", "")] = (
-                        block.get("name", ""),
-                        command if isinstance(command, str) else "",
-                    )
+                    calls[block.get("id", "")] = (block.get("name", ""), block.get("input"))
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                calls[call.get("id", "")] = (function.get("name", ""), function.get("arguments"))
+
+        def named(call_id: Any, text: Any) -> str | None:
+            name, arguments = calls.get(call_id, ("", None))
+            if (
+                not name
+                or is_tool_excluded(name, DEFAULT_EXCLUDE_TOOLS)
+                or _is_read_command(_tool_call_command_text(arguments))
+            ):
+                return None
+            found = self.named_repeats(text, tokenizer)
+            if found is None:
+                return None
+            result.tokens_after -= found[1]
+            result.transforms_applied.append("router:name_repeats")
+            return found[0]
+
         for index, message in enumerate(result.messages):
+            if index < frozen:
+                continue
             content = message.get("content")
-            if index < frozen or not isinstance(content, list):
+            if message.get("role") == "tool":
+                text = named(message.get("tool_call_id"), content)
+                if text is not None:
+                    result.messages[index] = {**message, "content": text}
+                continue
+            if not isinstance(content, list):
                 continue
             blocks = list(content)
             for at, block in enumerate(blocks):
                 if not isinstance(block, dict) or block.get("type") != "tool_result":
                     continue
-                name, command = calls.get(block.get("tool_use_id", ""), ("", ""))
-                if (
-                    not name
-                    or is_tool_excluded(name, DEFAULT_EXCLUDE_TOOLS)
-                    or _is_read_command(command)
-                ):
-                    continue
                 body = block.get("content")
                 inner = body[0] if isinstance(body, list) and len(body) == 1 else None
-                text = inner.get("text") if isinstance(inner, dict) else body
-                if not isinstance(text, str) or self._looks_like_diff(text):
-                    continue
-                named = name_repeats(text)
-                gain = tokenizer.count_text(text) - tokenizer.count_text(named)
-                if gain > 0:
-                    new = [{**inner, "text": named}] if inner else named
+                text = named(
+                    block.get("tool_use_id"), inner.get("text") if isinstance(inner, dict) else body
+                )
+                if text is not None:
+                    new = [{**inner, "text": text}] if isinstance(inner, dict) else text
                     blocks[at] = {**block, "content": new}
-                    result.transforms_applied.append("router:name_repeats")
-                    result.tokens_after -= gain
             if blocks != content:
                 result.messages[index] = {**message, "content": blocks}
 
