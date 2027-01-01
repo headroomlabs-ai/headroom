@@ -400,3 +400,16 @@ def test_expired_copies_are_freed_without_being_read(monkeypatch) -> None:
     monkeypatch.setattr(time, "time", lambda: real() + context_mode.DEFAULT_COPY_TTL_SECONDS + 1)
     context_mode.SAVED.purge()
     assert context_mode.SAVED.keys() == []
+
+
+def test_v1_compress_replaces_dead_references() -> None:
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    config = ProxyConfig(optimize=False, cache_enabled=False, rate_limit_enabled=False)
+    body = {"model": "gpt-4o", "messages": [{"role": "user", "content": _marker(DEAD)}]}
+    with TestClient(
+        create_app(config), client=("127.0.0.1", 1), base_url="http://127.0.0.1"
+    ) as client:
+        response = client.post("/v1/compress", json=body)
+    assert response.status_code == 200
+    assert DEAD not in response.text

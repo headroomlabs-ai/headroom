@@ -13096,6 +13096,7 @@ class OpenAIHandlerMixin:
             _parse_request_json,
             _read_request_body_bytes,
             _read_request_json,
+            apply_context_mode,
         )
         from headroom.tokenizers.base import hook_token_counts
 
@@ -13162,6 +13163,7 @@ class OpenAIHandlerMixin:
         try:
             original_body_bytes = await _read_request_body_bytes(request)
             body = _parse_request_json(original_body_bytes)
+            await apply_context_mode(original_body_bytes, body)
         except RequestBodyTooLarge:
             raise
         except Exception:
