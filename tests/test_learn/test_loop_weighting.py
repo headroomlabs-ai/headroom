@@ -932,6 +932,83 @@ class TestEditsOfOneFile:
         assert self._credit(loops, lines, "L2") == (True, 3, 200)
         assert self._credit(loops, f"Use {second}.bak once.", "L1", "L2") == (False, 0, 0)
 
+    @pytest.mark.parametrize("folders", ["deep/" * 19, "".join(f"part{n}/" for n in range(15))])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("shipments.json", "invoices.json"),
+            ("shipment-configuration.json", "inventory-configuration.json"),
+            ("old invoices.json", "new invoices.json"),
+        ],
+    )
+    def test_a_file_name_is_enough_under_a_long_folder_path(
+        self, folders: str, first: str, second: str
+    ):
+        """Neither the capped signature nor the cut preview has to hold the file name."""
+        paths = [f"/repo/{folders}{name}" for name in (first, second)]
+        session = SessionData("s", self._repeat("Read", "file_path", *paths))
+        loops = detect_loops([session])
+        assert loops[0].signature == loops[1].signature
+        loops = creditable_loops(loops, _build_digest(_project(), [session]))
+        assert [(lp.ref, lp.wasted_tokens) for lp in loops] == [("L1", 400), ("L2", 200)]
+        for path, right, wrong, saved in ((paths[0], "L2", "L1", 200), (paths[1], "L1", "L2", 400)):
+            name = path.rsplit("/", 1)[-1]
+            for rule in (f"Read {name} once.", f"Read `{path}` once."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, right, wrong) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+                assert self._credit(loops, rule) == (False, 0, 0)
+            assert self._credit(loops, f"Read {name}.bak once.", right) == (False, 0, 0)
+            assert self._credit(loops, "Read each file once.", right) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    def test_a_file_name_cut_by_the_digest_names_no_file(self, ref: str):
+        names = ("shipment-configuration.json", "inventory-configuration.json")
+        paths = [f"{self._LONG}{name}" for name in names]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        shown = loops[1].sample_input
+        assert shown.endswith("/shipment-configurat")
+        assert self._credit(loops, f"Read {shown} once.", ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "In /repo/deep, read old receipts.json once.",
+            "Read old receipts.json once; archive invoices.json.",
+        ],
+    )
+    def test_parts_of_a_file_name_do_not_name_it(self, rule: str, ref: str):
+        paths = [f"{self._LONG}{name} invoices.json" for name in ("old", "new")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("folders", ["/repo/" + "deep/" * 19, "a/" * 50])
+    def test_equal_loops_are_credited_by_file_name(self, folders: str):
+        calls = self._repeat("Read", "file_path", f"{folders}b.json", f"{folders}c.json")
+        for call in calls:
+            call.output_bytes = 400
+        loops = self._loops(calls)
+        assert [(lp.ref, lp.wasted_tokens) for lp in loops] == [("L1", 200), ("L2", 200)]
+        assert self._credit(loops, "Read c.json once.", "L2") == (True, 3, 200)
+        assert self._credit(loops, "Read c.json once.", "L1") == (False, 0, 0)
+
+    def test_a_path_inside_another_one_is_not_credited(self):
+        inner = "deep/" * 20 + "shipments.json"
+        outer = f"deep/{inner}"
+        loops = self._loops(self._repeat("Read", "file_path", inner, outer))
+        assert [(lp.ref, lp.target) for lp in loops] == [("L1", outer), ("L2", inner)]
+        assert self._credit(loops, f"Read {outer} once.", "L1") == (True, 3, 400)
+        assert self._credit(loops, f"Read {outer} once.", "L2") == (False, 0, 0)
+
+    def test_a_shared_file_name_does_not_say_which_folder(self):
+        folder = "/repo/" + "deep/" * 19
+        paths = [f"{folder}{name}/index.ts" for name in ("a", "b")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, "Read index.ts once.", "L1", "L2") == (False, 0, 0)
+        assert self._credit(loops, "Read b/index.ts once.", "L1") == (True, 3, 400)
+        assert self._credit(loops, "Read b/index.ts once.", "L2") == (False, 0, 0)
+
     @pytest.mark.parametrize(
         ("tool", "field", "first", "second"),
         [

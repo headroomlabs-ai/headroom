@@ -100,6 +100,12 @@ class LoopPattern:
     # The digest has nothing that tells them apart, so no rule can be credited
     # with one of them.
     ambiguous: bool = False
+    # What the call is about, such as the whole file path. ``sample_input`` is
+    # cut for the digest, possibly inside the file name a rule gives in full.
+    target: str = ""
+
+    def __post_init__(self) -> None:
+        self.target = self.target or self.sample_input
 
     @property
     def kind(self) -> str:
@@ -332,6 +338,7 @@ def detect_loops(
                 is_error_loop=is_error_loop,
                 wasted_tokens=wasted,
                 msg_indices=sorted(c.msg_index for c in calls),
+                target=calls[0].input_summary,
             )
         )
 
@@ -410,24 +417,52 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+def _overlaps(haystack: str, lp: LoopPattern) -> bool:
+    """Whether a majority of the signature's salient tokens appear in *haystack*.
+
+    Anything less would over-credit a generic rule.
+    """
+    tokens = _signature_tokens(lp.signature)
+    found = sum(1 for t in tokens if t in haystack)
+    return bool(tokens) and found >= max(1, (len(tokens) + 1) // 2)
+
+
+def _is_about_a_file(lp: LoopPattern) -> bool:
+    return _IDENTITY_FIELDS.get(lp.tool.lower()) == ("file_path",)
+
+
+def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
+    """Whether *text* has the file of *lp*, with as many folders as set it apart."""
+    theirs = ["/" + other.target.replace("\\", "/") for other in others]
+    parts = lp.target.replace("\\", "/").split("/")
+    tails = ("/".join(parts[-count:]) for count in range(1, len(parts) + 1))
+    name = next((t for t in tails if not any(o.endswith("/" + t) for o in theirs)), "")
+    if not name:
+        return False
+    pattern = r"(?<![\w.-])" + re.escape(name) + r"(?![\w/-]|\.\w)"
+    return re.search(pattern, text.replace("\\", "/")) is not None
+
+
 def _names_target(text: str, lp: LoopPattern, loops: list[LoopPattern]) -> bool:
     """Whether *text* tells *lp*'s target from that of a loop sharing its signature.
 
-    Compares the words that differ between what the digest shows of the two,
-    with their case, so ``config.py`` does not name ``Config.py``.
+    Case counts, so ``config.py`` does not name ``Config.py``. A file needs its
+    name in one piece; other inputs, such as commands, a word only they have.
     """
+    others = [o for o in loops if o.signature == lp.signature and o.target != lp.target]
+    if _is_about_a_file(lp):
+        return _names_file(text, lp, others)
 
     def words(value: str) -> set[str]:
         return {w.strip(".,;!?()[]*") for w in re.split(r"[\s/\\\"'`:#]+", value)} - {""}
 
-    named, own = words(text), words(lp.sample_input)
-    for other in loops:
-        if other.signature == lp.signature and other.sample_input != lp.sample_input:
-            theirs = words(other.sample_input)
-            only_own, only_theirs = own - theirs, theirs - own
-            told_apart = named & only_own if only_own else not named & only_theirs
-            if not told_apart:
-                return False
+    named, own = words(text), words(lp.target)
+    for other in others:
+        theirs = words(other.target)
+        only_own, only_theirs = own - theirs, theirs - own
+        told_apart = named & only_own if only_own else not named & only_theirs
+        if not told_apart:
+            return False
     return True
 
 
@@ -453,19 +488,16 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
         haystack = text.lower()
         best: LoopPattern | None = None
         for lp in loops:
-            sig_tokens = _signature_tokens(lp.signature)
-            if not sig_tokens:
+            if lp.ambiguous or (lp.ref and lp.ref not in rec.loop_refs):
                 continue
-            overlap = sum(1 for t in sig_tokens if t in haystack)
-            # Require a majority of the signature's salient tokens to appear so
-            # we don't over-credit a generic rule.
-            if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if lp.ambiguous:
-                    continue
-                if lp.ref and (lp.ref not in rec.loop_refs or not _names_target(text, lp, loops)):
-                    continue
-                if best is None or lp.wasted_tokens > best.wasted_tokens:
-                    best = lp
+            # A long folder path can fill the signature, so a file loop with a
+            # reference is matched by its path alone.
+            if not (lp.ref and _is_about_a_file(lp)) and not _overlaps(haystack, lp):
+                continue
+            if lp.ref and not _names_target(text, lp, loops):
+                continue
+            if best is None or lp.wasted_tokens > best.wasted_tokens:
+                best = lp
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True
