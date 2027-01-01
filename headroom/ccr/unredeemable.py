@@ -91,6 +91,7 @@ def restore_unredeemable_markers(
     endpoint: str,
     request_id: str,
     inserted: Callable[[Any], bool] | None = None,
+    save: Callable[[Any, Any], Any] | None = None,
 ) -> list[Any]:
     """``sent`` with each item that gained a CCR marker put back as the client sent it.
 
@@ -99,7 +100,8 @@ def restore_unredeemable_markers(
     system message the CCR instructions added; when another transform changed
     the count, nothing is restored and a warning is logged. ``inserted`` names
     content blocks the proxy added (proactive expansion): they are kept and
-    skipped when blocks are matched to the client's.
+    skipped when blocks are matched to the client's. ``save(original, item)``
+    may give the item another way back, such as a file, in place of its markers.
     """
     if not isinstance(originals, list):
         return sent
@@ -139,6 +141,10 @@ def restore_unredeemable_markers(
     def restore(item: Any, original: Any) -> Any:
         if item == original:
             return item
+        if save is not None and gained_marker(item, original):
+            saved = save(original, item)
+            if not gained_marker(saved, original):
+                return saved
         content, original_content = (
             (item.get("content"), original.get("content"))
             if isinstance(item, dict) and isinstance(original, dict)
@@ -176,10 +182,10 @@ def restore_unredeemable_markers(
     if not changed:
         return sent
     logger.info(
-        "[%s] CCR: %s offers no retrieval tool; forwarding %d compressed item(s) "
-        "as the client sent them",
+        "[%s] CCR: %s offers no retrieval tool; forwarding %d compressed item(s) %s",
         request_id,
         endpoint,
         changed,
+        "as the client sent them" if save is None else "with their originals in files",
     )
     return head + restored

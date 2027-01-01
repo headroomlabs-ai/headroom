@@ -29,7 +29,12 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
 from headroom.ccr.history_index import HistoryIndex
-from headroom.ccr_files import bind_file_session, bind_http_file_session
+from headroom.ccr_files import (
+    FileRetrieval,
+    bind_file_session,
+    bind_http_file_session,
+    saved_files,
+)
 from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import (
@@ -1900,9 +1905,15 @@ def _can_serve_openai_chat_stream_retrieval(
 
 
 def _responses_result_without_unredeemable_markers(
-    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+    result: tuple[Any, ...],
+    client_input: list[Any],
+    *,
+    request_id: str,
+    files: FileRetrieval | None = None,
 ) -> tuple[Any, ...]:
     """A Responses compression result with marker-carrying input items restored.
+
+    With ``files``, a shortened tool output stays and names the file its original is in.
 
     The tokens saved it reports shrink by the share of the cut that was undone,
     so savings are booked only for what went out shortened.
@@ -1912,7 +1923,11 @@ def _responses_result_without_unredeemable_markers(
     if not isinstance(sent, list):
         return result
     restored = restore_unredeemable_markers(
-        sent, client_input, endpoint="/v1/responses", request_id=request_id
+        sent,
+        client_input,
+        endpoint="/v1/responses",
+        request_id=request_id,
+        save=files.responses_output if files is not None else None,
     )
     if restored is sent:
         return result
@@ -3455,7 +3470,7 @@ class OpenAIHandlerMixin:
             for call_id, name in function_name_by_call_id.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
         }
-        files = getattr(self, "file_retrieval", None)
+        files = saved_files(self)
         if files is not None:
             headroom_retrieve_call_ids |= files.fetched_call_ids(items)
 
@@ -4639,8 +4654,12 @@ class OpenAIHandlerMixin:
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
-                result = _responses_result_without_unredeemable_markers(
-                    result, client_input, request_id=request_id
+                result = await asyncio.to_thread(
+                    _responses_result_without_unredeemable_markers,
+                    result,
+                    client_input,
+                    request_id=request_id,
+                    files=getattr(self, "file_fallback", None),
                 )
         if len(result) == 8:
             return (*result, timing)
@@ -9918,7 +9937,7 @@ class OpenAIHandlerMixin:
                     return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
-                files = getattr(self, "file_retrieval", None)
+                files = saved_files(self)
                 if files is not None and files.fetched_call_ids([item]):
                     # A fetched original: exempt the same way. Includes
                     # local_shell_call, which carries no tool name.

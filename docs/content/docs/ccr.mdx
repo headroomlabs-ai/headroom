@@ -139,6 +139,11 @@ File mode skips read maturation because that pass emits hash-only references.
 For `POST /v1/compress`, send `"config": {"mode": "ccr"}` to enable retrieval.
 The default endpoint mode stays marker-free.
 
+Set `HEADROOM_CCR_RETRIEVAL=auto` to use files only where they are needed: a
+Responses request that offers the model no retrieval tool. Codex is one, because it
+runs MCP tools inside its own `exec` tool. Every other request keeps the
+`headroom_retrieve` tool. Without `auto`, Headroom sends such a request unshortened.
+
 ### Docker and gateways
 
 Use a dedicated directory for each trusted user or isolated runner. All agents

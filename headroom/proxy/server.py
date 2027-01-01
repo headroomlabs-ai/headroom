@@ -86,6 +86,7 @@ from headroom.ccr import (
     parse_tool_call,
 )
 from headroom.ccr.response_handler import retrieval_payload
+from headroom.ccr_files import saved_files
 from headroom.config import (
     DEFAULT_EXCLUDE_TOOLS,
     CacheAlignerConfig,
@@ -1278,7 +1279,8 @@ def _check_state_level(config: ProxyConfig, level: str) -> None:
         RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
         f"{PAYLOAD_PREVIEW_ENV} (tool output in logs)": payload_preview_enabled(),
         f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
-        "HEADROOM_CCR_RETRIEVAL=file (originals on disk)": ccr_retrieval == "file",
+        f"HEADROOM_CCR_RETRIEVAL={ccr_retrieval} (originals on disk)": ccr_retrieval
+        in ("file", "auto"),
         f"{STORE_ENV} (session transcripts in Redis)": bool(os.environ.get(STORE_ENV, "").strip()),
         # Kept in process memory for the next turn: allowed in no_content only.
         "HEADROOM_BACKGROUND_COMPRESSION": level == "none"
@@ -1655,6 +1657,11 @@ class HeadroomProxy(
                 raise ValueError("HTTP retrieval requires CCR markers")
             files = self.gateway_retrieval
         self.file_retrieval = files
+        self.file_fallback = (
+            FileRetrieval.fallback_from_env()
+            if config.ccr_inject_marker and not config.lossless
+            else None
+        )
         if files is not None:
             config.ccr_inject_tool = False
             config.ccr_inject_system_instructions = False
@@ -4448,11 +4455,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 from headroom.pricing.live_prices import refresh_periodically
 
                 app.state.price_refresh_task = asyncio.create_task(refresh_periodically())
-                if proxy.file_retrieval is not None:
-                    await asyncio.to_thread(proxy.file_retrieval.cleanup)
-                    app.state.ccr_cleanup_task = asyncio.create_task(
-                        proxy.file_retrieval.cleanup_periodically()
-                    )
+                if (files := saved_files(proxy)) is not None:
+                    await asyncio.to_thread(files.cleanup)
+                    app.state.ccr_cleanup_task = asyncio.create_task(files.cleanup_periodically())
                 if config.periodic_toin_stats_enabled:
                     app.state.periodic_toin_stats_task = asyncio.create_task(
                         _log_toin_stats_periodically()

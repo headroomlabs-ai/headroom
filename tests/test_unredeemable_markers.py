@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
+from pathlib import Path
 
+from headroom.ccr_files import FileRetrieval
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 
 _MARKER = "[300 lines compressed. Retrieve more: hash=abcdef0123456789abcdef01]"
@@ -24,9 +27,10 @@ def _payload(tools: list[dict]) -> dict:
     }
 
 
-def _run_executor(payload: dict) -> tuple:
+def _run_executor(payload: dict, files: FileRetrieval | None = None) -> tuple:
     """Run the Responses compression entry point with a compressor that cuts the log."""
     handler = object.__new__(OpenAIHandlerMixin)
+    handler.file_fallback = files
     client_bytes = len(json.dumps(payload).encode())
 
     async def run_inline(fn, *, timeout):  # noqa: ANN001, ANN202
@@ -60,6 +64,21 @@ def test_responses_cut_is_restored_when_no_retrieval_tool_is_offered():
     assert body["input"] == client_input
     assert _MARKER not in json.dumps(body)
     assert tokens_saved == 0
+
+
+def test_responses_cut_names_a_file_when_no_retrieval_tool_is_offered(tmp_path):
+    # Codex runs MCP tools inside its `exec` tool, so headroom_retrieve is never declared.
+    payload = _payload([{"type": "custom", "name": "exec"}])
+
+    body, _modified, tokens_saved, *_rest = _run_executor(
+        payload, FileRetrieval(tmp_path, tmp_path)
+    )
+
+    output = body["input"][2]["output"]
+    assert "hash=" not in output
+    path = re.search(r"Read full output: (\S+\.txt)", output)
+    assert path and Path(path[1]).read_text() == _LOG
+    assert tokens_saved > 0
 
 
 def test_responses_cut_stays_when_the_client_offers_retrieval():

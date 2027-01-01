@@ -604,3 +604,13 @@ def test_repeated_fetch_survives_responses_cross_turn_dedup(
             {"model": "gpt-4o", "input": items}, model="gpt-4o", request_id="test"
         )
     assert [i.get("output") for i in payload["input"][:4]] == [i.get("output") for i in items[:4]]
+
+
+def test_a_result_with_many_cuts_names_its_file_once(tmp_path: Path) -> None:
+    files = FileRetrieval(tmp_path, tmp_path)
+    original = "a row with everything in it\n" * 400
+    rendered = files.render(original, "".join(f"row {i} <<ccr:{i:012x}>>\n" for i in range(50)))
+    assert rendered.count(str(tmp_path)) == 1
+    path = re.search(r"Read full output: (\S+\.txt)", rendered)
+    assert path and Path(path[1]).read_text() == original
+    assert rendered.count("same file") == 49
