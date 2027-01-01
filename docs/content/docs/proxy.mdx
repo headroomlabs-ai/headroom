@@ -356,6 +356,7 @@ Kompress is the ModernBERT/ONNX compressor that ContentRouter falls back to for 
 | `HEADROOM_KOMPRESS_BACKEND` | `auto` | Compute backend: `auto`, `onnx_cpu`, `onnx_coreml`, `pytorch`, `pytorch_mps`. |
 | `HEADROOM_LITE` | `0` | Kompress-lite: drop known noise lines from tool output (pytest headers and passing progress, pip/npm/cargo/apt chatter, git hints, warnings from installed packages) using the rule files in `headroom/lite/rules/`. Deterministic, so stateless setups get the same bytes every turn. Never touches file reads, never runs in lossless mode, never drops a line naming an error. |
 | `HEADROOM_LITE_RULES` | none | Extra rule files or directories (separated by `:`, `;` on Windows), applied after the built-in ones. Check them with `headroom lite check FILE`; try them with `headroom lite run --rules FILE OUTPUT.txt`. |
+| `HEADROOM_NAME_REPEATS` | `0` | Set to `1` to name a long string once per tool output and use the short name for its other copies (`§1 = /srv/app/services/billing`, then `§1/cost.py`). Exact: the original can always be rebuilt. File reads, excluded tools and diffs are left alone. |
 
 ### Reversible compression (CCR) and lossless mode
 
