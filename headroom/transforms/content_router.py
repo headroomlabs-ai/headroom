@@ -7727,7 +7727,7 @@ class ContentRouter(Transform):
         named = name_repeats(text)
         if named == text or self._looks_like_diff(text):
             return None
-        if text.lstrip()[:1] in ("{", "["):
+        if text.lstrip()[:1] in ("{", "[", '"'):
             try:
                 json.loads(text)
             except (ValueError, RecursionError):

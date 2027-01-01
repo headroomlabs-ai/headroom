@@ -144,6 +144,7 @@ def test_json_stays_parseable(monkeypatch) -> None:
     rows = json.dumps([{"file": f"{DIRECTORY}/{name}.py"} for name in "abcdefghijkl"], indent=1)
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     assert router.named_repeats(rows, _Words()) is None
+    assert router.named_repeats(json.dumps(f"{DIRECTORY}/ " * 24), _Words()) is None
     assert router.named_repeats(COUNTS, _Words()) is not None
 
 
@@ -167,3 +168,30 @@ def test_operator_protections_hold(monkeypatch, wire, config, kwargs) -> None:
     monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
     assert "§1" in wire("deploy", "ls")
     assert "§1" not in wire("deploy", "ls", config, kwargs)
+
+
+def test_native_patch_results_are_named_when_their_call_is_present(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
+    other = COUNTS.replace("adapters", "importers")
+    sent = _responses(
+        "shell",
+        "cat notes.txt",
+        {"type": "apply_patch_call", "call_id": "p1", "operation": {"type": "update_file"}},
+        {"type": "apply_patch_call_output", "call_id": "p1", "output": other},
+    )
+    assert sent.count(DIRECTORY.replace("adapters", "importers")) == 1
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("call_id", [[], {}, "", None])
+def test_a_malformed_call_id_does_not_stop_the_others(monkeypatch, enabled, call_id) -> None:
+    """Raising here would make a large request fail, even with naming off."""
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", enabled)
+    sent = _responses(
+        "shell",
+        "ls",
+        {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": call_id, "output": COUNTS + "\nend"},
+    )
+    assert ("§1" in sent) is (enabled == "1")
+    assert sent.count(DIRECTORY) >= 12
