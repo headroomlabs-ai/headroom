@@ -59,6 +59,11 @@ def persist_rust_ccr_entry(original: str, compressed: str, cache_key: str, *, so
 _TOKEN_ESTIMATOR = EstimatingTokenCounter()
 
 
+def saves_tokens(original: str, compressed: str) -> bool:
+    """Whether ``compressed`` is smaller by the router's shared estimate."""
+    return _TOKEN_ESTIMATOR.count_text(compressed) < _TOKEN_ESTIMATOR.count_text(original)
+
+
 def rust_cut_retrievable(
     original: str, compressed: str, cache_key: str | None, *, enable_ccr: bool, source: str
 ) -> bool:
@@ -73,9 +78,7 @@ def rust_cut_retrievable(
     estimate) is refused before anything is stored. On ``False`` the caller
     returns the input unchanged.
     """
-    if compressed != original and _TOKEN_ESTIMATOR.count_text(
-        compressed
-    ) >= _TOKEN_ESTIMATOR.count_text(original):
+    if compressed != original and not saves_tokens(original, compressed):
         return False
     if cache_key is not None:
         return persist_rust_ccr_entry(original, compressed, cache_key, source=source)
