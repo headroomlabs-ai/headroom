@@ -64,26 +64,27 @@ class _Words:
         return len(text) // 4
 
 
-def _anthropic(name: str, command: str) -> str:
+def _anthropic(name: str, command: str, *options: dict) -> str:
     call = {"type": "tool_use", "id": "t1", "name": name, "input": {"command": command}}
     output = {"type": "tool_result", "tool_use_id": "t1", "content": COUNTS}
-    return _applied(
-        [{"role": "assistant", "content": [call]}, {"role": "user", "content": [output]}]
-    )
+    turn = [{"role": "assistant", "content": [call]}, {"role": "user", "content": [output]}]
+    return _applied(turn, *options)
 
 
-def _chat(name: str, command: str) -> str:
+def _chat(name: str, command: str, *options: dict) -> str:
     function = {"name": name, "arguments": json.dumps({"command": command})}
     call = {"id": "t1", "type": "function", "function": function}
     output = {"role": "tool", "tool_call_id": "t1", "content": COUNTS}
-    return _applied([{"role": "assistant", "content": None, "tool_calls": [call]}, output])
+    turn = [{"role": "assistant", "content": None, "tool_calls": [call]}, output]
+    return _applied(turn, *options)
 
 
-def _applied(turn: list[dict]) -> str:
-    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+def _applied(turn: list[dict], config: dict | None = None, kwargs: dict | None = None) -> str:
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False, **(config or {})))
     model = "claude-sonnet-4-5"
     tokenizer = Tokenizer(get_tokenizer(model), model)
-    return str(router.apply([{"role": "user", "content": "count"}, *turn], tokenizer).messages)
+    messages = [{"role": "user", "content": "count"}, *turn]
+    return str(router.apply(messages, tokenizer, **(kwargs or {})).messages)
 
 
 def _responses(name: str, command: str, *more: dict) -> str:
@@ -136,3 +137,33 @@ def test_dedup_never_links_lines_that_only_look_alike_once_named(monkeypatch) ->
     assert (
         sent.count(DIRECTORY) == 1 and sent.count(DIRECTORY.replace("adapters", "importers")) == 1
     )
+
+
+def test_json_stays_parseable(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
+    rows = json.dumps([{"file": f"{DIRECTORY}/{name}.py"} for name in "abcdefghijkl"], indent=1)
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    assert router.named_repeats(rows, _Words()) is None
+    assert router.named_repeats(COUNTS, _Words()) is not None
+
+
+def test_an_output_sent_without_its_call_is_left_alone(monkeypatch) -> None:
+    """With previous_response_id the call is not in the request, so it may be a file read."""
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
+    orphan = COUNTS.replace("adapters", "importers")
+    sent = _responses(
+        "shell", "ls", {"type": "function_call_output", "call_id": "old", "output": orphan}
+    )
+    assert sent.count(DIRECTORY.replace("adapters", "importers")) == 12
+
+
+@pytest.mark.parametrize("wire", [_anthropic, _chat])
+@pytest.mark.parametrize(
+    ("config", "kwargs"),
+    [({"exclude_tools": {"deploy"}}, {}), ({}, {"protect": [2]})],
+    ids=["excluded-by-config", "protected-by-hook"],
+)
+def test_operator_protections_hold(monkeypatch, wire, config, kwargs) -> None:
+    monkeypatch.setenv("HEADROOM_NAME_REPEATS", "1")
+    assert "§1" in wire("deploy", "ls")
+    assert "§1" not in wire("deploy", "ls", config, kwargs)

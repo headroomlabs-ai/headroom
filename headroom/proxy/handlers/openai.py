@@ -3970,12 +3970,19 @@ class OpenAIHandlerMixin:
                 if "router:responses_cross_turn_dedup" not in transforms:
                     transforms.append("router:responses_cross_turn_dedup")
 
-        # After dedup: a short name means something else in each output.
+        # After dedup: a short name means something else in each output. An output
+        # sent without its call (previous_response_id) may be a file read, so it stays.
+        nameable_call_ids = {
+            item.get("call_id")
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") in ("function_call", "local_shell_call", "custom_tool_call")
+        } - (read_command_by_call_id.keys() | byte_exact_call_ids)
         for item_idx, slot_ref, _original in candidates:
             named_item = updated_items[item_idx]
             if (
                 named_item.get("type") not in self.OPENAI_RESPONSES_OUTPUT_TYPES
-                or named_item.get("call_id") in read_command_by_call_id
+                or named_item.get("call_id") not in nameable_call_ids
             ):
                 continue
             named = router.named_repeats(

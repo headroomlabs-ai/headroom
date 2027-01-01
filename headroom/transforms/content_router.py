@@ -7705,7 +7705,13 @@ class ContentRouter(Transform):
         else:
             result = self._apply(messages, tokenizer, **kwargs)
         if os.environ.get("HEADROOM_NAME_REPEATS") == "1":
-            self._name_repeats(messages, result, tokenizer, kwargs.get("frozen_message_count") or 0)
+            self._name_repeats(
+                messages,
+                result,
+                tokenizer,
+                kwargs.get("frozen_message_count") or 0,
+                {int(i) for i in kwargs.get("protect") or ()},
+            )
         return result
 
     def named_repeats(self, text: Any, tokenizer: TokenCounterLike) -> tuple[str, int] | None:
@@ -7721,6 +7727,13 @@ class ContentRouter(Transform):
         named = name_repeats(text)
         if named == text or self._looks_like_diff(text):
             return None
+        if text.lstrip()[:1] in ("{", "["):
+            try:
+                json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return None  # a caller may parse it
         gain = tokenizer.count_text(text) - tokenizer.count_text(named)
         return (named, gain) if gain > 0 else None
 
@@ -7730,24 +7743,31 @@ class ContentRouter(Transform):
         result: TransformResult,
         tokenizer: Tokenizer,
         frozen: int,
+        protect: set[int],
     ) -> None:
         """Run :meth:`named_repeats` over the new tool outputs, after every other fold."""
-        calls: dict[str, tuple[str, Any]] = {}
+        names = self._build_tool_name_map(originals)
+        arguments: dict[str, Any] = {}
         for message in originals:
             content = message.get("content")
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    calls[block.get("id", "")] = (block.get("name", ""), block.get("input"))
+                    arguments[block.get("id", "")] = block.get("input")
             for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
-                calls[call.get("id", "")] = (function.get("name", ""), function.get("arguments"))
+                arguments[call.get("id", "")] = (call.get("function") or {}).get("arguments")
+        configured = self.config.exclude_tools
+        excluded = {
+            *(DEFAULT_EXCLUDE_TOOLS if configured is None else configured),
+            *DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
+            "headroom_retrieve",
+        }
 
         def named(call_id: Any, text: Any) -> str | None:
-            name, arguments = calls.get(call_id, ("", None))
+            name = names.get(call_id)
             if (
                 not name
-                or is_tool_excluded(name, DEFAULT_EXCLUDE_TOOLS)
-                or _is_read_command(_tool_call_command_text(arguments))
+                or is_tool_excluded(name, excluded)
+                or _is_read_command(_tool_call_command_text(arguments.get(call_id)))
             ):
                 return None
             found = self.named_repeats(text, tokenizer)
@@ -7758,7 +7778,7 @@ class ContentRouter(Transform):
             return found[0]
 
         for index, message in enumerate(result.messages):
-            if index < frozen:
+            if index < frozen or index in protect:
                 continue
             content = message.get("content")
             if message.get("role") == "tool":
