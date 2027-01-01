@@ -412,9 +412,44 @@ def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
     return {str(key): (str(value) if value else None) for key, value in payload.items()}
 
 
+def _claude_routing_key(settings_path: Path) -> str:
+    """Canonical identity of a settings file for routing records (resolved once at write)."""
+    try:
+        return str(settings_path.resolve())
+    except OSError:
+        return os.path.abspath(str(settings_path))
+
+
+def _claude_routing_evidence(
+    records: dict[str, str | None] | None, settings_path: Path
+) -> tuple[str, str | None]:
+    """Return ``(kind, value)`` evidence for *settings_path*: none, canonical, conflict, or alias_only."""
+    if records is None:
+        return "none", None
+    direct = _claude_routing_key(settings_path)
+    if direct in records:
+        canonical_value = records[direct]
+        if any(
+            value != canonical_value
+            for key, value in records.items()
+            if key != direct and os.path.realpath(key) == direct
+        ):
+            return "conflict", None
+        return "canonical", canonical_value
+    values = {value for key, value in records.items() if os.path.realpath(key) == direct}
+    if not values:
+        return "none", None
+    if len(values) > 1:
+        return "conflict", None
+    return "alias_only", next(iter(values))
+
+
 def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
     records = _claude_routing_records(profile) or {}
-    records[str(settings_path)] = base_url
+    direct = _claude_routing_key(settings_path)
+    # Drop alias keys for this file so only the latest decision is recorded.
+    records = {key: value for key, value in records.items() if os.path.realpath(key) != direct}
+    records[direct] = base_url
     path = _claude_routing_records_path(profile)
     path.parent.mkdir(parents=True, exist_ok=True)
     fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
@@ -487,18 +522,37 @@ def _claude_owned_routing(
     leaves the deployment and the settings as they were.
     """
     records = _claude_routing_records(profile)
-    recorded = records.get(str(settings_path)) if records is not None else None
+    kind, recorded = _claude_routing_evidence(records, settings_path)
     pending = (
         recorded[len(_LEGACY_ROUTING_PENDING) :]
         if recorded and recorded.startswith(_LEGACY_ROUTING_PENDING)
         else None
     )
-    if records is not None and pending is None:
+    if kind == "canonical" and pending is None:
         return _ClaudeRoutingOwnership(base_url=recorded)
-    if pending is None and (previous is None or "claude" not in previous.targets):
+    if kind == "conflict":
+        canonical = records.get(_claude_routing_key(settings_path)) if records else None
+        env = _json_file(settings_path).get("env")
+        current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+        if not canonical or canonical != current:
+            return _ClaudeRoutingOwnership()
+        return _legacy_loopback_ownership(current, settings_path, None)
+    if kind == "alias_only":
+        if recorded is None or pending is not None:
+            return _ClaudeRoutingOwnership()
+    elif records is not None and pending is None:
+        return _ClaudeRoutingOwnership()
+    elif pending is None and (previous is None or "claude" not in previous.targets):
         return _ClaudeRoutingOwnership()
     env = _json_file(settings_path).get("env")
     current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    expected = recorded if kind == "alias_only" else None
+    return _legacy_loopback_ownership(current, settings_path, pending, expected=expected)
+
+
+def _legacy_loopback_ownership(
+    current: Any, settings_path: Path, pending: str | None, *, expected: str | None = None
+) -> _ClaudeRoutingOwnership:
     port = loopback_port(str(current)) if current else None
     if port is None or str(current) != _claude_proxy_url(port):
         # Init only ever wrote the bare ``http://127.0.0.1:<port>``. A path,
@@ -508,6 +562,8 @@ def _claude_owned_routing(
     current = str(current)
     if pending is not None and current != pending:
         # Replaced since it was deferred: not the URL the old init wrote.
+        return _ClaudeRoutingOwnership()
+    if expected is not None and current != expected:
         return _ClaudeRoutingOwnership()
     if _legacy_routing_removal_confirmed(current, settings_path):
         return _ClaudeRoutingOwnership(base_url=current)
