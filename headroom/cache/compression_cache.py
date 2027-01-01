@@ -14,6 +14,10 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from headroom.ccr_files import FileRetrieval
 
 logger = logging.getLogger(__name__)
 
@@ -187,8 +191,10 @@ class CompressionCache:
     when the cache exceeds max_entries.
     """
 
-    def __init__(self, max_entries: int = 10000) -> None:
+    def __init__(self, max_entries: int = 10000, files: FileRetrieval | None = None) -> None:
         self.max_entries = max_entries
+        # ``FileRetrieval`` or None: see its ``fetched_call_ids``.
+        self.files = files
         # Reentrant lock guarding all mutable state below. Required because
         # the proxy is async and dispatches multiple concurrent requests per
         # session (Claude Code background tools, parallel agents, etc.) into
@@ -344,6 +350,18 @@ class CompressionCache:
 
             return True  # Seen recently within TTL — defer to preserve cache
 
+    def clear(self) -> None:
+        """Forget every compression and stability record.
+
+        For a session whose stored state turned out to belong to another
+        conversation: nothing learned from it may be replayed into this one.
+        """
+        with self._lock:
+            self._cache.clear()
+            self._stable_hashes.clear()
+            self._first_seen.clear()
+            self._total_tokens_saved = 0
+
     def get_stats(self) -> dict:
         """Return cache statistics."""
         with self._lock:
@@ -428,12 +446,22 @@ class CompressionCache:
         # `get_compressed` re-acquires the lock (RLock); single contiguous
         # critical section so concurrent `store_compressed` cannot mutate
         # `_cache` mid-iteration.
+        # A fetched original has the same bytes as the result it was saved
+        # from, so a content-keyed swap would hand back the link.
+        fetched = self.files.fetched_call_ids(messages) if self.files is not None else set()
         with self._lock:
             result: list[dict] = []
             for msg in messages:
                 replacement = msg
                 for index, unit in _tool_result_units(msg):
                     if not _can_swap_tool_result_content(unit):
+                        continue
+                    call_id = (
+                        unit.get("tool_call_id")
+                        if index is None
+                        else unit["content"][0].get("tool_use_id")
+                    )
+                    if call_id in fetched:
                         continue
                     content = _extract_tool_result_content(unit)
                     if content is not None:

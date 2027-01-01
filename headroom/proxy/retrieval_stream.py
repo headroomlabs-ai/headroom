@@ -53,7 +53,7 @@ from headroom.proxy.memory_tool_stream import (
     _parse_frame,
     _render_frame,
 )
-from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
+from headroom.proxy.sse_byte_buffer_policy import SSE_SCAN_OVERLAP, find_sse_event_terminator
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,7 @@ class RetrievalStreamFilter:
             DEFAULT_MAX_RETAINED_BYTES if max_retained_bytes is None else max_retained_bytes
         )
         self._buffer = bytearray()
+        self._scan_from = 0
         self._retained = 0
         self._holding = False
         # The round reached its terminal event.
@@ -100,14 +101,17 @@ class RetrievalStreamFilter:
         """Consume upstream bytes; return the frames to forward now."""
         self._buffer.extend(chunk)
         out: list[bytes] = []
-        while (match := find_sse_event_terminator(self._buffer)) is not None:
+        while (match := find_sse_event_terminator(self._buffer, self._scan_from)) is not None:
             idx, terminator_len = match
             frame = bytes(self._buffer[: idx + terminator_len])
             del self._buffer[: idx + terminator_len]
+            self._scan_from = 0
             out.extend(self._route(frame))
+        self._scan_from = max(0, len(self._buffer) - SSE_SCAN_OVERLAP)
         retained = len(self._buffer) + self._retained
         if retained > self._max_retained_bytes:
             self._buffer.clear()
+            self._scan_from = 0
             self._drop_retained()
             raise MemoryToolStreamOverflowError(
                 f"retrieval stream filter would retain {retained} bytes "
@@ -142,8 +146,13 @@ class RetrievalStreamFilter:
     # Wire-format specifics.
 
     @property
-    def has_client_calls(self) -> bool:
+    def client_call_count(self) -> int:
+        """How many calls to the client's own tools the round made."""
         raise NotImplementedError
+
+    @property
+    def has_client_calls(self) -> bool:
+        return self.client_call_count > 0
 
     @property
     def delivers_without_retrieval(self) -> bool:
@@ -190,8 +199,8 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
         self._tail: list[tuple[dict[str, Any] | None, bytes]] = []
 
     @property
-    def has_client_calls(self) -> bool:
-        return any(self._is_client(call) for call in self._calls.values())
+    def client_call_count(self) -> int:
+        return sum(self._is_client(call) for call in self._calls.values())
 
     @staticmethod
     def _is_client(call: dict[str, Any]) -> bool:
@@ -443,8 +452,8 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
         self._dropped_any = False
 
     @property
-    def has_client_calls(self) -> bool:
-        return bool(self._client_calls)
+    def client_call_count(self) -> int:
+        return len(self._client_calls)
 
     def retrieval_calls(self) -> list[dict[str, Any]]:
         return [self._hidden[i] for i in sorted(self._hidden) if i in self._hidden_done]
@@ -620,8 +629,8 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         self._tail: list[tuple[dict[str, Any], bytes]] = []
 
     @property
-    def has_client_calls(self) -> bool:
-        return bool(self._client_calls)
+    def client_call_count(self) -> int:
+        return len(self._client_calls)
 
     @property
     def delivers_without_retrieval(self) -> bool:

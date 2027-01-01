@@ -18,6 +18,7 @@ import pytest
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    drop_hidden_round_thinking,
     format_receipt,
 )
 from headroom.proxy.server import HeadroomProxy
@@ -468,7 +469,7 @@ class _StubCCRHandler:
         self.calls: list[dict[str, Any]] = []
 
     def serve_withheld_retrievals(
-        self, tool_calls: list[dict[str, Any]], history: Any = None
+        self, tool_calls: list[dict[str, Any]], *, history: Any = None, client_calls: int = 0
     ) -> list[dict[str, Any]]:
         self.calls.append(tool_calls[0])
         return [RETRIEVE_RESULT]
@@ -894,7 +895,12 @@ async def _drain(gen: Any) -> list[dict[str, Any]]:
     return _events(b"".join([frame async for frame in gen]))
 
 
-def _continue(proxy: HeadroomProxy, flt: MemoryToolStreamFilter, response: Any) -> Any:
+def _continue(
+    proxy: HeadroomProxy,
+    flt: MemoryToolStreamFilter,
+    response: Any,
+    stream_state: dict[str, Any] | None = None,
+) -> Any:
     body = {"model": "claude-test", "messages": [{"role": "user", "content": "hi"}]}
     return proxy._continue_memory_tool_stream(
         flt,
@@ -905,7 +911,7 @@ def _continue(proxy: HeadroomProxy, flt: MemoryToolStreamFilter, response: Any) 
         memory_user_id="user-1",
         memory_request_ctx=None,
         server_memory_tool_names=MEMORY_TOOLS,
-        stream_state={},
+        stream_state={} if stream_state is None else stream_state,
         request_id="test-mem",
     )
 
@@ -978,6 +984,31 @@ class TestContinuationEdgeCases:
         assert proxy.memory_handler.handle_memory_tool_calls.await_count == 2
         assert [e["type"] for e in events][-2:] == ["message_delta", "message_stop"]
         assert events[-2]["delta"]["stop_reason"] == "end_turn"
+
+    @pytest.mark.asyncio
+    async def test_continuation_over_the_buffer_cap_still_bills_its_usage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import headroom.proxy.helpers as helpers
+
+        round_one = _sse([TEXT, SAVE], "tool_use")
+        reply = _sse([{"type": "text", "text": "Saved."}] * 8, "end_turn")
+        cap = len(reply) // 2
+        assert max(map(len, reply.split(b"\n\n"))) < cap
+
+        async def billed(limit: int) -> dict:
+            proxy = _proxy([reply], SAVE_RESULT)
+            flt = MemoryToolStreamFilter(MEMORY_TOOLS)
+            flt.feed(round_one)
+            response = proxy._parse_sse_to_response(round_one.decode(), "anthropic")
+            monkeypatch.setattr(helpers, "MAX_SSE_BUFFER_SIZE", limit)
+            state: dict = {}
+            await _drain(_continue(proxy, flt, response, stream_state=state))
+            return {k: v for k, v in state.items() if k.endswith("_tokens")}
+
+        uncapped = await billed(10 * 1024 * 1024)
+        assert uncapped["output_tokens"] > 0
+        assert await billed(cap) == uncapped
 
     @pytest.mark.asyncio
     async def test_client_sees_output_usage_of_every_round(self) -> None:
@@ -1619,3 +1650,20 @@ async def test_receipts_off_is_byte_identical_to_a_stream_without_the_receipt() 
     receipt_indices = _receipt_block_indices(on_raw)
     assert receipt_indices, "the receipts-on stream carried no receipt block"
     assert _drop_blocks(on_raw, receipt_indices) == off_raw
+
+
+def test_only_the_thinking_a_reply_opened_with_is_restored() -> None:
+    """A later block is signed over the text before it, which the final reply lacks."""
+
+    def thinking(signature: str) -> dict[str, Any]:
+        return {"type": "thinking", "thinking": "", "signature": signature}
+
+    text = {"type": "text", "text": "Looking."}
+    first = {"content": [thinking("a"), text, thinking("b")]}
+    answer = {"type": "text", "text": "Done."}
+    hidden = {"content": [thinking("c"), answer]}
+    assert drop_hidden_round_thinking(hidden, first)["content"] == [thinking("a"), answer]
+    # The opening reply handed back, whole or edited by a hook, is left alone.
+    edited = {"content": [thinking("a"), text, thinking("b"), answer]}
+    assert drop_hidden_round_thinking(first, first) is first
+    assert drop_hidden_round_thinking(edited, first) is edited

@@ -12,6 +12,7 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - exercised only on Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
+from headroom import binaries
 from headroom.install.models import DeploymentManifest
 from headroom.providers.codex.config_toml import loads_codex_config
 from headroom.providers.codex.install import (
@@ -24,6 +25,14 @@ from headroom.providers.codex.install import (
     codex_uses_chatgpt_auth,
     revert_provider_scope,
 )
+from tests._checkout_path import enter_checkout_subdir
+
+
+@pytest.fixture(autouse=True)
+def _installed_codex(monkeypatch):
+    monkeypatch.setattr(
+        "headroom.providers.codex.install.which_outside_cwd", lambda name: Path("/usr/bin/codex")
+    )
 
 
 def _manifest(tmp_path: Path) -> DeploymentManifest:
@@ -242,6 +251,26 @@ def test_missing_or_failed_login_status_fails_closed(monkeypatch, tmp_path: Path
     assert codex_uses_chatgpt_auth(tmp_path / "auth.json") is False
 
 
+@pytest.mark.parametrize("trusted", [True, False])
+def test_login_status_never_starts_a_codex_shipped_by_the_checkout(
+    monkeypatch, tmp_path: Path, trusted: bool
+) -> None:
+    monkeypatch.setattr(
+        "headroom.providers.codex.install.which_outside_cwd", binaries.which_outside_cwd
+    )
+    codex = enter_checkout_subdir(monkeypatch, tmp_path, "codex", trusted=trusted)
+    started: list[str] = []
+
+    def probe(command: list[str], **kwargs):
+        started.append(command[0])
+        return _login_status(stderr="Logged in using ChatGPT\n")
+
+    monkeypatch.setattr("headroom.providers.codex.install.run", probe)
+
+    assert _codex_login_status(tmp_path) is trusted
+    assert started == ([str(codex)] if trusted else [])
+
+
 def test_login_status_probe_uses_codex_contract(monkeypatch, tmp_path: Path) -> None:
     calls: list[tuple[list[str], dict]] = []
 
@@ -252,7 +281,7 @@ def test_login_status_probe_uses_codex_contract(monkeypatch, tmp_path: Path) -> 
     monkeypatch.setattr("headroom.providers.codex.install.run", probe)
 
     assert _codex_login_status(tmp_path) is True
-    assert calls[0][0] == ["codex", "login", "status"]
+    assert calls[0][0] == [str(Path("/usr/bin/codex")), "login", "status"]
     assert calls[0][1]["timeout"] == 3
     assert calls[0][1]["env"]["CODEX_HOME"] == str(tmp_path)
     assert calls[0][1]["capture_output"] is True

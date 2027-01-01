@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -82,8 +82,10 @@ from headroom.ccr import (
     ContextTracker,
     ContextTrackerConfig,
     ResponseHandlerConfig,
+    parse_tool_arguments,
     parse_tool_call,
 )
+from headroom.ccr.response_handler import retrieval_payload
 from headroom.config import (
     DEFAULT_EXCLUDE_TOOLS,
     CacheAlignerConfig,
@@ -176,6 +178,7 @@ from headroom.proxy.helpers import (
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
+    tool_search_deferral_enabled,
 )
 from headroom.proxy.internal_header_policy import FRONT_RELAY_PROOF_HEADER
 from headroom.proxy.kompress_health_detail_policy import (
@@ -187,7 +190,13 @@ from headroom.proxy.kompress_health_detail_policy import (
     public_detail,
 )
 from headroom.proxy.loop_callback_failure_policy import is_known_websocket_callback_failure
-from headroom.proxy.loopback_guard import is_loopback_host, is_loopback_host_header
+from headroom.proxy.loopback_guard import (
+    _normalized_http_origin,
+    effective_request_scheme,
+    is_ip_literal_host_header,
+    is_loopback_host,
+    is_loopback_host_header,
+)
 from headroom.proxy.malloc_trim import trim_periodically
 from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
 
@@ -949,13 +958,17 @@ from headroom.proxy.handlers import (  # noqa: E402
 )
 from headroom.proxy.handlers.openai import (  # noqa: E402
     _is_allowed_websocket_origin,
-    _is_loopback_ws_origin,
     _normalize_origin,
+    _origin_matches_env_allowlist,
 )
 
 
 def _is_cors_listed_origin(origin: str) -> bool:
-    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing)."""
+    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing).
+
+    Explicit CORS entries are a full-origin grant independent of the
+    destination scheme.
+    """
     normalized = _normalize_origin(origin)
     if normalized is None:
         return False
@@ -965,6 +978,48 @@ def _is_cors_listed_origin(origin: str) -> bool:
         if entry.strip() and entry.strip() != "*"
     )
     return normalized in listed
+
+
+def _is_local_peer(request: Request) -> bool:
+    """True for a native loopback peer or a vouched-for container host gateway."""
+    from headroom.proxy.loopback_guard import (
+        _container_gateway_vouched,
+        is_container_host_gateway,
+    )
+
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    if is_loopback_host(peer):
+        return True
+    return is_container_host_gateway(peer) and _container_gateway_vouched(request)
+
+
+def _host_origin_is_allowlisted(request: Request, host_header: str) -> bool:
+    """True when this request's own Host origin is explicitly env-allowlisted."""
+    entries = [
+        entry.strip()
+        for env_name in ("HEADROOM_WS_ORIGINS", "HEADROOM_CORS_ORIGINS")
+        for entry in os.environ.get(env_name, "").split(",")
+        if entry.strip() and entry.strip() != "*"
+    ]
+    if not entries:
+        return False
+    scheme = effective_request_scheme(request)
+    return _origin_matches_env_allowlist(f"{scheme}://{host_header}", entries)
+
+
+def _has_browser_provenance(headers: Any) -> bool:
+    """True when a request carries browser-set Origin/Referer/Sec-Fetch provenance."""
+    return any(
+        headers.get(name)
+        for name in (
+            "referer",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-user",
+        )
+    )
 
 
 #: :data:`FRONT_RELAY_PROOF_HEADER` (imported) is what the Rust front adds to a
@@ -1144,32 +1199,55 @@ def _is_refused_browser_request(request: Request) -> bool:
     proxy token, so a page open in the user's browser must not be able to
     drive it with a "simple" request (``text/plain`` body, no preflight).
 
-    Requests without ``Origin`` (CLI tools, SDKs, coding agents) pass. With
-    ``Origin``, these pass: loopback pages (the dashboard), the origins the
-    WebSocket routes accept (``HEADROOM_WS_ORIGINS`` / ``HEADROOM_CORS_ORIGINS``),
-    and, for a non-loopback peer, a page served from this proxy's own address
-    (a remote dashboard). A loopback peer gets no same-origin pass.
-    A cross-site subresource load (``<img>``, ``<script>``) carries no
-    ``Origin`` on GET, so ``Sec-Fetch-Site: cross-site`` is refused too, except
-    for a top-level navigation. A loopback peer under a foreign ``Host`` is
-    refused before this, by :func:`_refused_loopback_host`.
+    Requests without browser provenance pass. With ``Origin``, an origin
+    listed in ``HEADROOM_WS_ORIGINS`` / ``HEADROOM_CORS_ORIGINS`` passes, as
+    does a page served from this proxy's own scheme/Host origin unless the
+    peer is local with a non-loopback Host or is remote with a non-IP-literal
+    Host (DNS rebinding; the Host origin must be allowlisted instead). Without
+    ``Origin``, a cross-site subresource load is refused unless it is a
+    top-level navigation; any other browser provenance under a Host untrusted
+    for that peer is refused on every method except a cross-site/``none``
+    top-level navigation. Non-browser clients send no provenance and pass.
     """
     headers = request.headers
     origin = headers.get("origin")
+    host_header = headers.get("host")
+    local_peer = _is_local_peer(request)
+
     if origin:
-        if _is_trusted_page_origin(origin):
+        request_scheme = effective_request_scheme(request)
+        if _is_allowed_websocket_origin(
+            dict(headers), request_scheme=request_scheme
+        ) or _is_cors_listed_origin(origin):
             return False
-        client = getattr(request, "client", None)
-        peer = getattr(client, "host", None) if client is not None else None
-        host_header = headers.get("host")
-        return (
-            is_loopback_host(peer)
-            or not host_header
-            or not _request_has_same_origin_or_no_provenance(request, host_header)
-        )
+        if not host_header or (local_peer and not is_loopback_host_header(host_header)):
+            return True
+        if not _request_has_same_origin_or_no_provenance(request, host_header):
+            return True
+        if not local_peer and not is_ip_literal_host_header(host_header):
+            return not _host_origin_is_allowlisted(request, host_header)
+        return False
+
     fetch_site = (headers.get("sec-fetch-site") or "").lower()
     fetch_mode = (headers.get("sec-fetch-mode") or "").lower()
-    return fetch_site == "cross-site" and fetch_mode != "navigate"
+    if fetch_site == "cross-site" and fetch_mode != "navigate":
+        return True
+    if _has_browser_provenance(headers):
+        # Browser provenance under a Host untrusted for this peer is a
+        # DNS-rebinding request. Non-browser clients (the Rust front relaying
+        # remote SDK traffic, tunnels) send none of these, so they still pass.
+        if host_header and _host_origin_is_allowlisted(request, host_header):
+            return False
+        host_trusted = (
+            is_loopback_host_header(host_header)
+            if local_peer
+            else is_ip_literal_host_header(host_header)
+        )
+        if not host_trusted and not (
+            fetch_mode == "navigate" and fetch_site in {"cross-site", "none"}
+        ):
+            return True
+    return False
 
 
 def _is_cors_preflight(request: Request) -> bool:
@@ -1182,15 +1260,6 @@ def _is_cors_preflight(request: Request) -> bool:
         request.method == "OPTIONS"
         and bool(request.headers.get("origin"))
         and "access-control-request-method" in request.headers
-    )
-
-
-def _is_trusted_page_origin(origin: str) -> bool:
-    """A loopback page, or an origin listed in HEADROOM_WS_ORIGINS / HEADROOM_CORS_ORIGINS."""
-    return (
-        _is_loopback_ws_origin(origin)
-        or _is_allowed_websocket_origin({"origin": origin})
-        or _is_cors_listed_origin(origin)
     )
 
 
@@ -1821,6 +1890,7 @@ class HeadroomProxy(
         # attached by headroom.proxy.gateway_extension.install, which
         # create_app runs by default (HEADROOM_GATEWAY_CONTRACT=0 leaves it out).
         self.gateway_turns = None
+        self._gateway_tasks: list[asyncio.Task[Any]] = []
 
         self.logger = (
             RequestLogger(
@@ -1843,6 +1913,10 @@ class HeadroomProxy(
         # Extensions append ``observer(url, headers, payload)`` to see each frame
         # sent upstream on a Responses WebSocket (see _notify_ws_upstream_observers).
         self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
+        # Extensions append httpx request hooks here at install time. They run on
+        # every HTTP request sent upstream, after its final URL is chosen, and
+        # clients the watchdog rebuilds keep them.
+        self.upstream_request_hooks: list[Callable[[httpx.Request], Awaitable[None]]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
         self._upstream_retirer = UpstreamClientRetirer()
@@ -2529,7 +2603,10 @@ class HeadroomProxy(
 
         if not retains_content():
             # HEADROOM_STATE=none: the cache lives only as long as the request.
-            return CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+            return CompressionCache(
+                max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                files=getattr(self, "file_retrieval", None),
+            )
         with self._compression_caches_lock:
             now = time.time()
             self._maybe_cleanup_compression_caches(now)
@@ -2565,7 +2642,10 @@ class HeadroomProxy(
                             MAX_COMPRESSION_CACHE_SESSIONS,
                         )
 
-                cache = CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
+                cache = CompressionCache(
+                    max_entries=COMPRESSION_CACHE_MAX_ENTRIES,
+                    files=getattr(self, "file_retrieval", None),
+                )
                 self._compression_caches[session_id] = cache
             else:
                 self._compression_caches.move_to_end(session_id)
@@ -2804,6 +2884,15 @@ class HeadroomProxy(
             self._undo_exit_signal_save = _save_prefix_state_on_exit_signal(
                 self.session_tracker_store, self._prefix_state_file
             )
+        from headroom.proxy.gateway_turn import start_gateway_tasks
+
+        self._gateway_tasks = start_gateway_tasks(self)
+        from headroom.cache.prefix_replay import warn_prefix_unstable
+        from headroom.proxy.turn_hooks import registered_turn_hooks
+
+        warn_prefix_unstable(
+            [*registered_turn_hooks(), self.config.hooks], self.pipeline_extensions.extensions
+        )
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",
@@ -2819,6 +2908,7 @@ class HeadroomProxy(
         ensure_process_trust_if_owned()
         _verify = build_httpx_verify()
         _http2, _client_kwargs = _provider_httpx_client_options(self.config, _verify)
+        _client_kwargs["event_hooks"]["request"].extend(self.upstream_request_hooks)
         # `install_upstream_pinning` is what makes the SSRF guard's verdict
         # binding: a caller-supplied upstream that passed `is_safe_upstream_url`
         # is dialled at the address that was checked, instead of being resolved
@@ -2890,7 +2980,7 @@ class HeadroomProxy(
                 _eff.get("min_chars_for_block_compression", "default(500)"),
                 _eff.get("compress_user_messages", False),
                 _dedupe,
-                os.environ.get("HEADROOM_TOOL_SEARCH", "1") in ("1", "true", "yes", "on", "auto"),
+                tool_search_deferral_enabled(),
             )
         except Exception:  # never let a banner line block startup
             logger.debug("effective savings-profile banner skipped", exc_info=True)
@@ -3206,6 +3296,15 @@ class HeadroomProxy(
         if self._undo_exit_signal_save is not None:
             self._undo_exit_signal_save()
             self._undo_exit_signal_save = None
+        gateway_tasks = getattr(self, "_gateway_tasks", [])
+        for task in gateway_tasks:
+            task.cancel()
+        await asyncio.gather(*gateway_tasks, return_exceptions=True)
+        self._gateway_tasks = []
+
+        from headroom.proxy.gateway_turn import drain_bookings
+
+        await drain_bookings(SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
         await self._upstream_retirer.shutdown()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
             await close_upstream_client(self.http_client_h1, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
@@ -3407,6 +3506,7 @@ class HeadroomProxy(
         """
         from headroom.proxy.body_forwarding import select_outbound_body
         from headroom.proxy.helpers import log_outbound_request
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         last_error = None
         reasons = list(mutation_reasons or [])
@@ -3417,6 +3517,7 @@ class HeadroomProxy(
             mutation_reasons=reasons,
         )
         outbound_bytes, source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
 
         log_outbound_request(
@@ -3691,7 +3792,6 @@ def _request_can_view_dashboard_metadata(
         return True
 
     from headroom.proxy.forwarded_headers import peer_is_trusted_gateway, resolve_client_ip
-    from headroom.proxy.loopback_guard import is_ip_literal_host_header
 
     try:
         host_header = request.headers.get("host")
@@ -3742,10 +3842,7 @@ def _request_can_view_stats_metadata(
 def _request_has_same_origin_or_no_provenance(request: Request, host_header: str) -> bool:
     """Accept no browser provenance, otherwise require same-origin headers."""
 
-    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
-
-    forwarded_proto = trusted_forwarded_headers(request)["proto"]
-    request_scheme = forwarded_proto or request.url.scheme
+    request_scheme = effective_request_scheme(request)
     expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
     if expected_origin is None:
         return False
@@ -3755,23 +3852,6 @@ def _request_has_same_origin_or_no_provenance(request: Request, host_header: str
         if header_value and _normalized_http_origin(header_value) != expected_origin:
             return False
     return True
-
-
-def _normalized_http_origin(value: str) -> tuple[str, str, int] | None:
-    """Return a normalized HTTP(S) origin tuple."""
-
-    try:
-        parsed = urlsplit(value.strip())
-        port = parsed.port
-    except ValueError:
-        return None
-
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-    if port is None:
-        port = 80 if scheme == "http" else 443
-    return scheme, parsed.hostname.lower(), port
 
 
 #: Feedback-pattern keys built verbatim from agent query text. They are useful
@@ -5121,29 +5201,19 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _upstream_check_cache["error"] = None if reachable else "; ".join(failures)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
-    # CORS: scoped to localhost by default. The old wildcard origin combined
-    # with allow_credentials=True let any web page the user had open read the
-    # proxy's content endpoints (e.g. /v1/retrieve returns raw, uncompressed
-    # tool outputs) via a cross-origin fetch to 127.0.0.1 (CWE-346).
-    #
-    # The default matches any loopback origin on any port via a regex, so it
-    # works regardless of the --port the proxy was started on without the app
-    # needing to know its own bound port (the port lives in the CLI/uvicorn
-    # layer, not in ProxyConfig). Set HEADROOM_CORS_ORIGINS (comma-separated)
-    # to pin an explicit allowlist for Docker or remote-dashboard deployments;
-    # "*" restores the old wildcard behaviour if the operator accepts the risk.
-    _default_loopback_origin_regex = r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?"
+    # CORS: no cross-origin reads by default. A page on another loopback port
+    # is still a different origin (dev server, Jupyter, local app), and the
+    # same-origin dashboard does not need CORS. Set HEADROOM_CORS_ORIGINS
+    # (comma-separated) to permit explicit cross-origin pages for Docker or
+    # remote-dashboard deployments; "*" restores the old wildcard read policy
+    # if the operator accepts the risk.
     _cors_origins_env = os.environ.get("HEADROOM_CORS_ORIGINS", "").strip()
-    if _cors_origins_env:
-        _cors_allow_origins = [o.strip() for o in _cors_origins_env.split(",") if o.strip()]
-        _cors_allow_origin_regex: str | None = None
-    else:
-        _cors_allow_origins = []
-        _cors_allow_origin_regex = _default_loopback_origin_regex
+    _cors_allow_origins = (
+        [o.strip() for o in _cors_origins_env.split(",") if o.strip()] if _cors_origins_env else []
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_allow_origins,
-        allow_origin_regex=_cors_allow_origin_regex,
         allow_credentials=False,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "Authorization", "X-Headroom-Proxy-Token"],
@@ -5723,13 +5793,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     def _require_same_origin_or_trusted_dashboard_client(request: Request) -> None:
         """Same-origin CSRF guard for settings writes, trusted-dashboard aware.
 
-        ``require_same_origin`` only accepts an ``Origin`` that itself names a
-        loopback host, so a browser POST from a trusted-gateway dashboard
-        client was rejected even though the paired GET routes allow that same
-        caller (issue #2466). For non-loopback callers, accept an ``Origin``
-        that matches this request's own Host header, provided the caller is
-        already an IP-literal-Host, CIDR-trusted dashboard client. Loopback
-        callers keep the stricter loopback-only origin check unchanged.
+        ``require_same_origin`` compares ``Origin`` against the request's own
+        scheme and Host (loopback callers keep that exact-origin check). For
+        non-loopback callers, accept an ``Origin`` that matches this request's
+        own Host header, provided the caller is already an IP-literal-Host,
+        CIDR-trusted dashboard client (issue #2466).
         """
         if not _request_is_loopback(request, allow_gateway_peer=False):
             origin = request.headers.get("origin")
@@ -6458,12 +6526,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         # Model-routing section: populated only when an extension registered a
         # routing-stats provider (headroom.proxy.routing_stats); None otherwise.
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
         from headroom.proxy.routing_stats import get_routing_stats
 
         return {
             "summary": summary,
             "agent_usage": agent_usage,
             "routing": get_routing_stats(),
+            # Plugin condensing by outcome (condensed / as_written_pinned),
+            # per request and per conversation.
+            "condense_outcomes": get_condense_outcomes().snapshot(),
             "savings": {
                 "total_tokens": total_tokens_all_layers,
                 "per_project": persistent_savings.get("projects", {}),
@@ -6966,6 +7038,23 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 payload["persistence"] = {**persistence, "error": None}
         return payload
 
+    _savings_at_start = proxy.metrics.savings_tracker.lifetime_totals()
+
+    @app.get("/stats/savings")
+    async def stats_savings():
+        """Requests, input tokens before/after, tokens and estimated dollars
+        saved, since this process started and over the persisted lifetime."""
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+        from headroom.proxy.savings_summary import savings_summary
+
+        tracker = proxy.metrics.savings_tracker
+        return savings_summary(
+            tracker.lifetime_totals(),
+            _savings_at_start,
+            persisted=tracker.persisted,
+            condense=get_condense_outcomes().snapshot(),
+        )
+
     @app.post(
         "/stats/reset",
         dependencies=[Depends(_require_loopback), Depends(_require_same_origin)],
@@ -6973,6 +7062,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def stats_reset():
         """Reset in-memory proxy stats for local test/debug isolation."""
         await proxy.metrics.reset_runtime()
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+
+        get_condense_outcomes().reset()
         if proxy.cost_tracker:
             proxy.cost_tracker.reset_runtime()
         async with _stats_snapshot_lock:
@@ -7590,12 +7682,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # Retrieval is by hash: always return the full original content.
             entry = store.retrieve(hash_key)
             if entry:
-                retrieval_data = {
-                    "hash": hash_key,
-                    "original_content": entry.original_content,
-                    "original_item_count": entry.original_item_count,
-                    "compressed_item_count": entry.compressed_item_count,
-                }
+                retrieval_data = retrieval_payload(
+                    hash_key,
+                    entry.original_content,
+                    parse_tool_arguments(tool_call, provider),
+                    original_item_count=entry.original_item_count,
+                    compressed_item_count=entry.compressed_item_count,
+                )
             else:
                 miss_status = store.get_entry_status(hash_key, clean_expired=True)
                 retrieval_data = {

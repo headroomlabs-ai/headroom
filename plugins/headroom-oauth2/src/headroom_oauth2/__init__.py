@@ -11,7 +11,7 @@ import os
 import urllib.parse
 from typing import Any
 
-from .middleware import OAuth2Middleware
+from .middleware import OAuth2Middleware, withhold_bearer_from_untrusted_origin
 from .provider import OAuth2ClientCredentials, OAuth2Error
 
 __all__ = ["OAuth2ClientCredentials", "OAuth2Error", "OAuth2Middleware", "install", "parse_headers"]
@@ -153,7 +153,21 @@ def install(app: Any, config: Any) -> None:
             "OpenAI-compatible / passthrough backend (e.g. --backend litellm-openai).",
             backend or "<default>",
         )
-    app.add_middleware(OAuth2Middleware, provider=provider)
+    proxy = getattr(getattr(app, "state", None), "proxy", None)
+    backend_available = (
+        getattr(proxy, "anthropic_backend", None) is not None
+        if proxy is not None and hasattr(proxy, "anthropic_backend")
+        else True
+    )
+    request_hooks = getattr(proxy, "upstream_request_hooks", None)
+    if request_hooks is not None:
+        request_hooks.append(withhold_bearer_from_untrusted_origin)
+    app.add_middleware(
+        OAuth2Middleware,
+        provider=provider,
+        config=config,
+        backend_available=backend_available,
+    )
     log.info(
         "headroom-oauth2: client-credentials auth installed (token_url=%s, style=%s)",
         _redact_url(provider.token_url),

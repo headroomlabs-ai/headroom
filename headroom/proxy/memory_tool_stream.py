@@ -39,11 +39,13 @@ import json
 import logging
 import re
 from collections.abc import Collection
+from itertools import takewhile
 from typing import Any
 
 from headroom.proxy.sse_byte_buffer_policy import (
     SSE_DATA_LINE_PREFIX,
     SSE_EVENT_LINE_PREFIX,
+    SSE_SCAN_OVERLAP,
     find_sse_event_terminator,
 )
 
@@ -51,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 _BLOCK_EVENTS = ("content_block_start", "content_block_delta", "content_block_stop")
 _TAIL_EVENTS = ("message_delta", "message_stop")
+THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 # Same budget as the proxy's SSE reconstruction buffer. Legitimate streams
 # retain a few KiB at most: one partial frame plus the memory calls' input.
@@ -59,6 +62,39 @@ DEFAULT_MAX_RETAINED_BYTES = 10 * 1024 * 1024
 
 class MemoryToolStreamOverflowError(Exception):
     """The filter would have to retain more than ``max_retained_bytes``."""
+
+
+def drop_hidden_round_thinking(final: Any, first: Any) -> Any:
+    """``final`` with the thinking the client can send back: that of ``first``.
+
+    A thinking block is signed over the conversation that produced it. One from
+    a continuation round follows a proxy-run call and result that the client's
+    history lacks, so the client's next request is rejected with a 400 ("bound
+    to a different conversation", or "cannot be modified" when two rounds'
+    blocks end up side by side). ``first``, the reply to the client's own
+    request, is the only one whose thinking is valid there, so the blocks it
+    opened with lead the message, as they do when the turn is streamed. One
+    after other content is signed over that content, which ``final`` lacks.
+    Returns ``final`` itself when that changes nothing.
+    """
+    if final is first or not isinstance(final, dict) or not isinstance(first, dict):
+        return final
+    content = final.get("content")
+    if not isinstance(content, list):
+        return final
+
+    def is_thinking(block: Any) -> bool:
+        return isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES
+
+    opening = first.get("content")
+    if not isinstance(opening, list):
+        opening = []
+    leading = list(takewhile(is_thinking, opening))
+    thinking = [block for block in content if is_thinking(block)]
+    # All from the opening round: the reply itself, handed back or edited by a hook.
+    if all(block in opening for block in thinking) if thinking else not leading:
+        return final
+    return {**final, "content": [*leading, *(b for b in content if not is_thinking(b))]}
 
 
 def _parse_frame(frame: bytes) -> tuple[str | None, dict[str, Any] | None]:
@@ -221,6 +257,8 @@ class MemoryToolStreamFilter:
             dropping the client call for the model to re-issue, which is
             only possible while that call has not reached the client.
             Text before the first tool call still streams live.
+        hide_thinking: True for continuation rounds, whose thinking the
+            client could not send back; see ``drop_hidden_round_thinking``.
     """
 
     def __init__(
@@ -231,10 +269,14 @@ class MemoryToolStreamFilter:
         forward_message_start: bool = True,
         max_retained_bytes: int | None = None,
         hold_tool_use: bool = False,
+        hide_thinking: bool = False,
     ) -> None:
         self._tool_names = frozenset(tool_names)
         self._hold_tool_use = hold_tool_use
         self._holding = False
+        self._hide_thinking = hide_thinking
+        # Upstream indices of thinking blocks left out of the client's stream.
+        self._hidden_thinking: set[int] = set()
         # Frames held from the first tool_use on, with their upstream index;
         # client indices are assigned when they are released.
         self._held: list[tuple[str, dict[str, Any], bytes, int]] = []
@@ -250,6 +292,7 @@ class MemoryToolStreamFilter:
         self._tail_bytes = 0
         self._forward_message_start = forward_message_start
         self._buffer = bytearray()
+        self._scan_from = 0
         self._index_map: dict[int, int] = {}
         # Withheld tool_use blocks by upstream index, with their streamed
         # input JSON, so the calls can run even when the whole response
@@ -347,13 +390,15 @@ class MemoryToolStreamFilter:
         """
         self._buffer.extend(chunk)
         out: list[bytes] = []
-        while (match := find_sse_event_terminator(self._buffer)) is not None:
+        while (match := find_sse_event_terminator(self._buffer, self._scan_from)) is not None:
             idx, terminator_len = match
             frame = bytes(self._buffer[: idx + terminator_len])
             del self._buffer[: idx + terminator_len]
+            self._scan_from = 0
             forwarded = self._route(frame)
             if forwarded is not None:
                 out.append(forwarded)
+        self._scan_from = max(0, len(self._buffer) - SSE_SCAN_OVERLAP)
         retained = (
             len(self._buffer)
             + self._tail_bytes
@@ -362,6 +407,7 @@ class MemoryToolStreamFilter:
         )
         if retained > self._max_retained_bytes:
             self._buffer.clear()
+            self._scan_from = 0
             self._hidden.clear()
             self._hidden_bytes.clear()
             self._hidden_stopped.clear()
@@ -415,6 +461,14 @@ class MemoryToolStreamFilter:
                 self._hidden_stopped.discard(upstream_index)
                 self._holding = self._hold_tool_use
                 return None
+            self._hidden_thinking.discard(upstream_index)
+            if (
+                self._hide_thinking
+                and isinstance(block, dict)
+                and block.get("type") in THINKING_BLOCK_TYPES
+            ):
+                self._hidden_thinking.add(upstream_index)
+                return None
             is_tool_use = isinstance(block, dict) and block.get("type") == "tool_use"
             if self._hold_tool_use and (self._holding or is_tool_use):
                 self._holding = True
@@ -426,6 +480,8 @@ class MemoryToolStreamFilter:
                 self._index_map[upstream_index] = self.next_index
                 self.next_index += 1
 
+        if upstream_index in self._hidden_thinking:
+            return None
         if upstream_index in self._hidden:
             delta = payload.get("delta")
             if (
@@ -523,4 +579,5 @@ class MemoryToolStreamFilter:
                 len(self._buffer),
             )
             self._buffer.clear()
+            self._scan_from = 0
         return frames
