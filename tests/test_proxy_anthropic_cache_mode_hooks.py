@@ -184,6 +184,31 @@ def test_token_mode_runs_every_hook_with_one_user_query(monkeypatch) -> None:  #
     assert event.tokens_saved > 0
 
 
+class _PrefixUnstableHooks(_RecordingHooks):
+    """Declares its rewrites are not prefix-stable (clock, turn number, store)."""
+
+    prefix_stable = False
+
+
+@pytest.mark.parametrize("prefix_mode", ["track", "replay"])
+def test_a_declared_prefix_unstable_compression_hook_is_skipped_in_replay_mode(
+    monkeypatch, prefix_mode: str
+) -> None:  # noqa: ANN001
+    """Replay re-runs compression over the whole history every turn, so a hook
+    whose rewrites or biases can change turn to turn must not steer it. The
+    observing ``post_compress`` still fires."""
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    _force_compression(monkeypatch)
+    hooks = _PrefixUnstableHooks()
+
+    _send_compressible_turn(hooks, mode="token")
+
+    if prefix_mode == "replay":
+        assert hooks.calls == ["post_compress"]
+    else:
+        assert hooks.calls == ["pre_compress", "compute_biases", "post_compress"]
+
+
 @pytest.mark.parametrize("mode", ["cache", "token"])
 def test_a_retained_event_keeps_the_transforms_it_was_counted_with(monkeypatch, mode: str) -> None:  # noqa: ANN001
     """Passes that run after post_compress must not rewrite a delivered event.

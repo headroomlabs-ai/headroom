@@ -724,6 +724,25 @@ const MUST_KEEP_WORDS: &[&str] = &[
     "xor",
 ];
 
+const FIELD_PREFIX: &str = r"[a-zA-Z_][a-zA-Z0-9_]*=";
+static WINDOWS_FIELD_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\[(]?(?:\w+_)?(?:path|file|dir|directory|folder)=[^/\\]*\\|=(?:[a-z]:|\.\.?|\\\\[^\\]+\\[^\\]+)\\").unwrap()
+});
+const DIMENSION_UNITS: &[&str] = &["x", "by", "in", "ft", "yd", "mm", "cm", "m"];
+const DIMENSION_LABELS: &[&str] = &["w", "h", "d", "l"];
+static FIELD_CONTINUATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^{FIELD_PREFIX}[^=\s]\S*$")).unwrap());
+static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    let prefix = FIELD_PREFIX;
+    let field = format!(r"{prefix}[^=\s]+");
+    let wrapped = format!(r"(?:\[{field}\]|\({field}\))[.,;:!?]*");
+    // The closing bracket of a multi-field group may be on a later word.
+    let first = format!(r"[\[(]{prefix}[^=\s\])][^=\s]*");
+    // A quoted value may contain equals signs.
+    let quoted = format!(r#"[\[(]?{prefix}(?:[^=\s"'\])][^=\s"']*)?["']\S*"#);
+    Regex::new(&format!(r"^(?:{field}|{wrapped}|{first}|{quoted})$")).unwrap()
+});
+
 /// Whether `word` matches Python's `_KOMPRESS_MUST_KEEP_RE` anywhere (a
 /// `re.search`): hex ids, standalone numbers, ALLCAPS, dotted paths, unix
 /// paths, file extensions, CLI flags, CamelCase, and [`MUST_KEEP_WORDS`].
@@ -732,6 +751,22 @@ const MUST_KEEP_WORDS: &[&str] = &[
 /// `regex` crate lacks; each branch is the search-equivalent of its
 /// alternative, with Python's Unicode `\w`, `\d` and `\b`.
 fn is_must_keep(word: &str) -> bool {
+    static SNAKE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^_?[a-z][a-z0-9]*_[a-z0-9_]+$").unwrap());
+    if FIELD.is_match(word) {
+        return true;
+    }
+    // Python and Rust disagree on word boundaries next to variation selectors
+    // and superscript digits. Use the same character classes as Python.
+    for part in word.split(|c| !py_is_word(c)) {
+        if SNAKE.is_match(part)
+            || ((7..=64).contains(&part.len())
+                && part.bytes().all(|b| b.is_ascii_hexdigit())
+                && part.bytes().any(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)?").expect("valid regex"));
     let c: Vec<char> = word.chars().collect();
@@ -840,15 +875,317 @@ fn py_ignorecase_eq(p: char, t: char) -> bool {
     lower == p.to_ascii_lowercase()
 }
 
-/// Add the must-keep words of a chunk (global indices) to `kept_ids`, unless
-/// [`must_keep_enabled`] is off.
-fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, chunk_words: &[&str], chunk_start: usize) {
+/// Characters that may follow a complete field value.
+const TRAILING: [char; 8] = [']', ')', '.', ',', ';', ':', '!', '?'];
+const STRING_PREFIXES: [&str; 8] = ["r", "u", "b", "f", "br", "rb", "fr", "rf"];
+
+/// Whether brackets pair up outside double quotes, ignoring trailing group closers.
+fn brackets_balance(value: &str, suffix_start: usize) -> bool {
+    let mut expected = Vec::new();
+    let mut quote_end = None;
+    for (index, ch) in value.char_indices() {
+        if quote_end.is_some_and(|end| index <= end) {
+            continue;
+        }
+        match ch {
+            '"' => quote_end = value[index + 1..].find('"').map(|end| index + 1 + end),
+            '[' => expected.push(']'),
+            '(' => expected.push(')'),
+            ']' | ')' => {
+                if expected.last() == Some(&ch) {
+                    expected.pop();
+                } else if index < suffix_start {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    expected.is_empty()
+}
+
+/// Whether two double quotes belong to one measurement, such as 6"x(8").
+fn are_inch_marks(before: &str, inner: &str) -> bool {
+    let after_digit = |text: &str| text.ends_with(|c: char| c.is_ascii_digit());
+    if !after_digit(before) || !after_digit(inner) {
+        return false;
+    }
+    let listed = |word: &str, list: &[&str]| list.iter().any(|w| w.eq_ignore_ascii_case(word));
+    let only_dimensions = |text: &str, labels: &[&str]| {
+        text.split(|c: char| !py_is_word(c) || c.is_ascii_digit())
+            .filter(|word| !word.is_empty())
+            .all(|word| listed(word, DIMENSION_UNITS) || listed(word, labels))
+    };
+    // The first number must stand alone, unlike v2.0"x(3".
+    let mut start = before.len();
+    while let Some(ch) = before[..start].chars().next_back() {
+        let previous = start - ch.len_utf8();
+        let joins_digits =
+            matches!(ch, '.' | ',' | ':' | '/' | '+' | '-') && after_digit(&before[..previous]);
+        if !py_is_word(ch) && !joins_digits {
+            break;
+        }
+        start = previous;
+    }
+    let number = &before[start..];
+    only_dimensions(number, &[]) && only_dimensions(inner, DIMENSION_LABELS)
+}
+
+fn opens_quote(value: &str, index: usize, quote: char, balanced: bool) -> bool {
+    if !value[..index].chars().next_back().is_some_and(py_is_word) {
+        return true;
+    }
+    // An unpaired quote after a word is an apostrophe or a unit (O'Brien, 6'2").
+    let rest = &value[index + 1..];
+    let Some(end) = rest.find(quote) else {
+        return false;
+    };
+    let inner = &rest[..end];
+    if quote == '"' {
+        return !are_inch_marks(&value[..index], inner);
+    }
+    // Two single quotes after words are apostrophes when the brackets already pair up
+    // (O'Connor/report[Q1's].txt), and a literal otherwise (r'abc[').
+    !(balanced
+        && inner.chars().next().is_some_and(py_is_word)
+        && inner.chars().next_back().is_some_and(py_is_word))
+}
+
+/// Whether an unpaired quote after a word may open a value with spaces, as in r"a b".
+fn may_span_words(before: &str, quote: char) -> bool {
+    if quote == '"' {
+        return !before.ends_with(|c: char| c.is_ascii_digit());
+    }
+    STRING_PREFIXES
+        .iter()
+        .any(|prefix| prefix.eq_ignore_ascii_case(before))
+}
+
+/// Whether a quote opens a value of its own instead of closing an earlier one.
+fn starts_value(word: &str, index: usize, quote: char) -> bool {
+    let previous = word[..index].chars().next_back();
+    if !matches!(previous, None | Some('=' | '[' | '(')) {
+        return false;
+    }
+    let rest = &word[index + 1..];
+    if rest.chars().next().is_some_and(|c| !TRAILING.contains(&c)) {
+        return true;
+    }
+    // A quoted delimiter is a value (pattern="]"), unless the next quote opens
+    // another field (message="set a=",b="c").
+    previous == Some('=')
+        && rest
+            .split_once(quote)
+            .is_some_and(|(inner, _)| !inner.ends_with('='))
+}
+
+/// Find the closing quote on the same line, as a word index and a byte offset
+/// in that word. `searched` holds the word before which no closing quote
+/// exists, so repeated unpaired quotes do not scan the line again.
+fn find_quote_end(
+    words: &[&str],
+    line_ids: &[usize],
+    (start, offset): (usize, usize),
+    quote: char,
+    windows_path: bool,
+    searched: &mut usize,
+) -> Option<(usize, usize)> {
+    let only_trailing = |text: &str| text.chars().all(|c| TRAILING.contains(&c));
+    let mut fallback = None;
+    let mut last = if start < *searched {
+        start + 1
+    } else {
+        words.len()
+    };
+    for i in start..last {
+        if line_ids[i] != line_ids[start] {
+            last = i;
+            break;
+        }
+        let word = words[i];
+        let from = if i == start { offset } else { 0 };
+        let mut previous = word[..from].chars().next_back();
+        let mut chars = word[from..].char_indices();
+        while let Some((index, ch)) = chars.next() {
+            let index = from + index;
+            let following = word[index + ch.len_utf8()..].chars().next();
+            if ch == '\\' {
+                // A Windows directory may end in a backslash before its quote.
+                if windows_path && following == Some(quote) && only_trailing(&word[index + 2..]) {
+                    return Some((i, index + 1));
+                }
+                previous = chars.next().map(|(_, escaped)| escaped);
+                continue;
+            }
+            if ch == quote {
+                if i != start && starts_value(word, index, quote) {
+                    // This quote opens another value, so the first one is unpaired.
+                    *searched = i;
+                    return fallback;
+                }
+                if quote == '"'
+                    || !(previous.is_some_and(py_is_word) && following.is_some_and(py_is_word))
+                {
+                    return Some((i, index));
+                }
+                // An apostrophe closes the value only when nothing else does.
+                if i == start && fallback.is_none() {
+                    fallback = Some((i, index));
+                }
+            }
+            previous = Some(ch);
+        }
+    }
+    *searched = last.max(*searched);
+    fallback
+}
+
+/// Track the groups a field value opens and closes. Returns the last word it reaches.
+fn scan_field_value(
+    words: &[&str],
+    line_ids: &[usize],
+    mut word_index: usize,
+    mut offset: usize,
+    closers: &mut Vec<(char, bool)>,
+    searched: &mut [usize; 2],
+) -> usize {
+    let mut windows_path = WINDOWS_FIELD_PATH.is_match(words[word_index]);
+    'words: loop {
+        let value = &words[word_index][offset..];
+        let suffix_start = value.trim_end_matches(TRAILING).len();
+        let balanced = brackets_balance(value, suffix_start);
+        let mut quote_end = None;
+        let mut chars = value.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if quote_end.is_some_and(|end| index <= end) {
+                continue;
+            }
+            match ch {
+                '\\' if !windows_path => {
+                    chars.next();
+                }
+                '"' | '\'' => {
+                    let opens = opens_quote(value, index, ch, balanced);
+                    if !opens && !may_span_words(&value[..index], ch) {
+                        continue;
+                    }
+                    let from = (word_index, offset + index + 1);
+                    let searched = &mut searched[usize::from(ch == '"')];
+                    match find_quote_end(words, line_ids, from, ch, windows_path, searched) {
+                        None if opens => return word_index,
+                        None => {}
+                        Some((word, end)) if word == word_index => quote_end = Some(end - offset),
+                        Some((word, end)) => {
+                            // Continue after the closing quote in a later word.
+                            word_index = word;
+                            offset = end + 1;
+                            windows_path = false;
+                            continue 'words;
+                        }
+                    }
+                }
+                '[' => closers.push((']', false)),
+                '(' => closers.push((')', false)),
+                ']' | ')' => {
+                    if index >= suffix_start {
+                        close_field_group(closers, ch, true);
+                    } else if closers.last().is_some_and(|&(end, _)| end == ch) {
+                        closers.pop();
+                    }
+                    if closers.is_empty() {
+                        return word_index;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return word_index;
+    }
+}
+
+// A lone delimiter value may have closed its group. Prefer a literal value
+// unless a later delimiter needs to close an outer group.
+fn close_field_group(closers: &mut Vec<(char, bool)>, end: char, attached: bool) -> bool {
+    for (i, &(expected, may_be_closed)) in closers.iter().enumerate().rev() {
+        if end == expected {
+            // Across an ambiguous inner group, a suffix may belong to a
+            // filename. Let later standalone delimiters settle both groups.
+            if attached && i + 1 < closers.len() {
+                closers[i].1 = true;
+            } else {
+                closers.truncate(i);
+            }
+            return true;
+        }
+        if !may_be_closed {
+            break;
+        }
+    }
+    false
+}
+
+/// Apply retention after scoring so a field group can span chunks on one line.
+fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, words: &[&str], line_ids: &[usize]) {
     if !must_keep_enabled() {
         return;
     }
-    for (i, w) in chunk_words.iter().enumerate() {
-        if is_must_keep(w) {
-            kept_ids.insert(chunk_start + i);
+    let mut closers = Vec::new();
+    let mut searched = [0; 2];
+    let mut next_word = 0;
+    for (i, word) in words.iter().enumerate() {
+        // A quoted value may already have covered this word.
+        if i < next_word {
+            continue;
+        }
+        if i > 0 && line_ids[i] != line_ids[i - 1] {
+            closers.clear();
+        }
+        let token = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if !closers.is_empty()
+            && !token.is_empty()
+            && token
+                .chars()
+                .all(|ch| matches!(ch, ']' | ')') && close_field_group(&mut closers, ch, false))
+        {
+            kept_ids.insert(i);
+            continue;
+        }
+        if is_must_keep(word) {
+            kept_ids.insert(i);
+        }
+        let grouped = !closers.is_empty() || word.starts_with(['[', '(']);
+        if !grouped && !word.contains(['"', '\'']) {
+            continue;
+        }
+        // A retained URL can contain more equals signs in its query.
+        let continuation =
+            !closers.is_empty() && kept_ids.contains(&i) && FIELD_CONTINUATION.is_match(word);
+        if !continuation && !FIELD.is_match(word) {
+            closers.clear();
+            continue;
+        }
+        match word.as_bytes()[0] {
+            b'[' => closers.push((']', false)),
+            b'(' => closers.push((')', false)),
+            _ => {}
+        }
+        let (_, value) = word.split_once('=').expect("field has an equals sign");
+        if let Some((expected, may_be_closed)) = closers.last_mut() {
+            if value.len() == 1 && value.starts_with(*expected) {
+                *may_be_closed = true;
+                continue;
+            }
+        }
+        let value = value.strip_prefix([']', ')']).unwrap_or(value);
+        let offset = word.len() - value.len();
+        let last = scan_field_value(words, line_ids, i, offset, &mut closers, &mut searched);
+        if last > i {
+            // Keep a quoted value whole, including its spaces and closing quote.
+            kept_ids.extend(i..=last);
+            next_word = last + 1;
+        }
+        if !grouped {
+            closers.clear();
         }
     }
 }
@@ -1382,9 +1719,10 @@ fn compress_words(
             options.target_ratio,
             &mut kept_ids,
         );
-        add_must_keep_words(&mut kept_ids, &chunk_words[..scored], chunk_start);
         chunk_start += scored;
     }
+
+    add_must_keep_words(&mut kept_ids, &words, &line_ids);
 
     // Tabular rows stay whole, so a column is never dropped in one row and
     // kept in the next.
@@ -2502,6 +2840,497 @@ mod tests {
         std::env::set_var("HEADROOM_KOMPRESS_MUST_KEEP", "0");
         assert!(tabular_protected_line_ids(table).is_empty());
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+    }
+
+    #[test]
+    fn identifiers_survive_low_scores() {
+        for word in [
+            "ab3dff582d24",
+            "(a123def)",
+            "test_rejects_mismatch",
+            "cache_key",
+            "job=done",
+            "_resolve_revision",
+            "[status=active]",
+            "(status=active).",
+            "[status=active",
+            "reason=timeout]",
+            "[delimiter=]].",
+            "delimiter=]",
+            "expected=)",
+            "[delimiter=]]",
+            "(expected=))",
+            "(status=active)",
+            "➡️ab3dff582d24",
+            "➡️cache_key",
+        ] {
+            assert!(is_must_keep(word), "{word}");
+        }
+        for word in [
+            "defaced",
+            "a123de",
+            "plain",
+            "a==b",
+            "²ab3dff582d24",
+            "²cache_key",
+            "[a==b]",
+            "[status=]",
+            "(status=).",
+            "[a==b",
+            "(status=)",
+        ] {
+            assert!(!is_must_keep(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn field_closers_stop_at_the_matching_delimiter() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        for (field, expected) in [
+            (
+                "[status=active (region=west reason=timeout )]",
+                "[status=active (region=west reason=timeout )]",
+            ),
+            (
+                "(status=active [region=west reason=timeout ])",
+                "(status=active [region=west reason=timeout ])",
+            ),
+            (
+                "[status=active (region=west reason=timeout )];",
+                "[status=active (region=west reason=timeout )];",
+            ),
+            ("[status=active (region=west ))", "[status=active (region=west"),
+            ("[status=active (region=west ])", "[status=active (region=west"),
+            ("[status=active (region=west );text", "[status=active (region=west"),
+            ("[status=active (region=west ;", "[status=active (region=west"),
+            ("[status=active (region=west detail=) file=/tmp/report] state=ready ) ]", "[status=active (region=west detail=) file=/tmp/report] state=ready ) ]"),
+            ("(status=active [region=west detail=] file=/tmp/report) state=ready ] )", "(status=active [region=west detail=] file=/tmp/report) state=ready ] )"),
+            ("[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]", "[status=active (region=west detail=) file=/tmp/report] state=ready code=200 ) reason=ok ]"),
+            ("[status=active (region=west detail=) file=/tmp/report] ) ]", "[status=active (region=west detail=) file=/tmp/report] ) ]"),
+            ("(status=active [region=west detail=] file=/tmp/report) ] )", "(status=active [region=west detail=] file=/tmp/report) ] )"),
+            ("(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )", "(request=fetch (context=worker [region=west (job=done detail=) reason=timeout] ) )"),
+            ("[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]", "[request=fetch [context=worker (region=west [job=done detail=] reason=timeout), ] ]"),
+            (
+                "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
+                "[status=active (region=west detail=) file=/tmp/report]draft.log ) ]",
+            ),
+            (
+                "(status=active [region=west detail=] file=/tmp/report)draft.log ] )",
+                "(status=active [region=west detail=] file=/tmp/report)draft.log ] )",
+            ),
+            (
+                "[status=active (region=west detail=) reason=timeout ]",
+                "[status=active (region=west detail=) reason=timeout ]",
+            ),
+            (
+                "[status=active (region=west detail=) reason=timeout ) ]",
+                "[status=active (region=west detail=) reason=timeout ) ]",
+            ),
+            (
+                "[status=active (region=west detail=) ) reason=timeout ]",
+                "[status=active (region=west detail=) ) reason=timeout ]",
+            ),
+            (
+                "(status=active [region=west detail=] reason=timeout )",
+                "(status=active [region=west detail=] reason=timeout )",
+            ),
+            (
+                "[status=active (region=west detail=) ]",
+                "[status=active (region=west detail=) ]",
+            ),
+            (
+                "[status=active (region=west detail=) ) ]",
+                "[status=active (region=west detail=) ) ]",
+            ),
+            (
+                "(status=active [region=west detail=] )",
+                "(status=active [region=west detail=] )",
+            ),
+            (
+                "(status=active [region=west detail=] ] )",
+                "(status=active [region=west detail=] ] )",
+            ),
+            (
+                "[status=active delimiter=] ]",
+                "[status=active delimiter=] ]",
+            ),
+            (
+                "(status=active delimiter=) )",
+                "(status=active delimiter=) )",
+            ),
+            ("[status=active]/worker ];", "[status=active]/worker"),
+            ("(status=active)/worker )", "(status=active)/worker"),
+            ("[status=items[0] ];", "[status=items[0] ];"),
+            (r"[pattern=\] status=ready ]", r"[pattern=\] status=ready ]"),
+            (r"(pattern=\) status=ready )", r"(pattern=\) status=ready )"),
+            (
+                r"[path=\\server\share\[logs] status=ready ]",
+                r"[path=\\server\share\[logs] status=ready ]",
+            ),
+            (
+                r"[path=..\logs\[archive] status=ready ]",
+                r"[path=..\logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=logs\[archive] status=ready ]",
+                r"[path=logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=\[archive] status=ready ]",
+                r"[path=\[archive] status=ready ]",
+            ),
+            (
+                r"[path=/tmp/report\] status=ready ]",
+                r"[path=/tmp/report\] status=ready ]",
+            ),
+            (
+                r"(file=./report\) status=ready )",
+                r"(file=./report\) status=ready )",
+            ),
+            (
+                r"[path=C:logs\[archive] status=ready ]",
+                r"[path=C:logs\[archive] status=ready ]",
+            ),
+            (
+                r"[path=\\server\[share] status=ready ]",
+                r"[path=\\server\[share] status=ready ]",
+            ),
+            (
+                r"[pattern=logs\] status=ready ]",
+                r"[pattern=logs\] status=ready ]",
+            ),
+            (
+                r"[path=C:\logs\[archive] status=ready ]",
+                r"[path=C:\logs\[archive] status=ready ]",
+            ),
+            (
+                "[status=active url=/api?mode=full ]",
+                "[status=active url=/api?mode=full ]",
+            ),
+            (
+                "[pattern=\"]\" status=active ]",
+                "[pattern=\"]\" status=active ]",
+            ),
+            (
+                "(pattern=\"[\" status=active )",
+                "(pattern=\"[\" status=active )",
+            ),
+            (
+                "[pattern=']' status=active ]",
+                "[pattern=']' status=active ]",
+            ),
+            (
+                r#"[status=active message="disk full" ]"#,
+                r#"[status=active message="disk full" ]"#,
+            ),
+            (
+                r#"(status=active message="disk is full" )"#,
+                r#"(status=active message="disk is full" )"#,
+            ),
+            (
+                r#"[status=active (message="disk full") ]"#,
+                r#"[status=active (message="disk full") ]"#,
+            ),
+            (
+                r#"[message="disk full", region=west ]"#,
+                r#"[message="disk full", region=west ]"#,
+            ),
+            (
+                r#"[status=active message='disk full' ]"#,
+                r#"[status=active message='disk full' ]"#,
+            ),
+            (
+                r#"[status=active message='can't open file' ]"#,
+                r#"[status=active message='can't open file' ]"#,
+            ),
+            (
+                r#"[status=active message="a ] b" region=west ]"#,
+                r#"[status=active message="a ] b" region=west ]"#,
+            ),
+            (
+                r#"[status=active message="say \"hi there\" now" ]"#,
+                r#"[status=active message="say \"hi there\" now" ]"#,
+            ),
+            (
+                r#"[status=active pattern=r"a [" ]"#,
+                r#"[status=active pattern=r"a [" ]"#,
+            ),
+            (
+                r#"[status=active pattern=rb'a (' ]"#,
+                r#"[status=active pattern=rb'a (' ]"#,
+            ),
+            (
+                r#"[status=active path="C:\my docs\" region=west ]"#,
+                r#"[status=active path="C:\my docs\" region=west ]"#,
+            ),
+            (
+                r#"[a="x y",b="z w" ]"#,
+                r#"[a="x y",b="z w" ]"#,
+            ),
+            (
+                r#"message="disk full""#,
+                r#"message="disk full""#,
+            ),
+            (
+                r#"message='disk is full',"#,
+                r#"message='disk is full',"#,
+            ),
+            (
+                r#"[status=active message=" disk full " ]"#,
+                r#"[status=active message=" disk full " ]"#,
+            ),
+            (
+                r#"[owner=R'Kelly pattern=']' ]"#,
+                r#"[owner=R'Kelly pattern=']' ]"#,
+            ),
+            (
+                r#"[status=active message="key=value missing" ]"#,
+                r#"[status=active message="key=value missing" ]"#,
+            ),
+            (
+                r#"(status=active message="a=1 b=2" )"#,
+                r#"(status=active message="a=1 b=2" )"#,
+            ),
+            (
+                r#"[query="a=b c" region=west ]"#,
+                r#"[query="a=b c" region=west ]"#,
+            ),
+            (
+                r#"[message="a=b" status=active ]"#,
+                r#"[message="a=b" status=active ]"#,
+            ),
+            (
+                r#"[status=active message='x==y failed' ]"#,
+                r#"[status=active message='x==y failed' ]"#,
+            ),
+            (
+                r#"[status=active pattern=r"a=b c" ]"#,
+                r#"[status=active pattern=r"a=b c" ]"#,
+            ),
+            (
+                r#"[status=active message='can't set a=b' ]"#,
+                r#"[status=active message='can't set a=b' ]"#,
+            ),
+            (
+                r#"message="key=value missing""#,
+                r#"message="key=value missing""#,
+            ),
+            (
+                r#"[status=active message="=] a" ]"#,
+                r#"[status=active message="=] a" ]"#,
+            ),
+            (
+                r#"a=="b=c d""#,
+                r#""#,
+            ),
+            (
+                r#"[a=="b=c" ]"#,
+                r#""#,
+            ),
+            (
+                r#"[owner="disk pattern="]" ]"#,
+                r#"[owner="disk pattern="]" ]"#,
+            ),
+            (
+                r#"(owner="disk pattern=")" )"#,
+                r#"(owner="disk pattern=")" )"#,
+            ),
+            (
+                r#"[message="set a=",b="c d" ]"#,
+                r#"[message="set a=",b="c d" ]"#,
+            ),
+            (
+                r#"message="disk full"#,
+                r#"message="disk"#,
+            ),
+            (
+                r#"[status=active size=6" free ]"#,
+                r#"[status=active size=6""#,
+            ),
+            (
+                r#"[status=active owner="disk region="west" ]"#,
+                r#"[status=active owner="disk region="west" ]"#,
+            ),
+            (
+                r#"message="disk full" now"#,
+                r#"message="disk full""#,
+            ),
+            (
+                r#"owner=O'Brien met O'Connor"#,
+                r#"owner=O'Brien"#,
+            ),
+            (
+                r#"[status=active (region=west owner=O'Brien) ]"#,
+                r#"[status=active (region=west owner=O'Brien) ]"#,
+            ),
+            (
+                r#"(status=active [region=west owner=O'Brien] )"#,
+                r#"(status=active [region=west owner=O'Brien] )"#,
+            ),
+            (
+                r#"[status=active (region=west owner=O'Brien's) ]"#,
+                r#"[status=active (region=west owner=O'Brien's) ]"#,
+            ),
+            (
+                r#"[status=active (region=west owner='O'Brien') ]"#,
+                r#"[status=active (region=west owner='O'Brien') ]"#,
+            ),
+            (
+                r#"[status=active (region=west height=6'2") ]"#,
+                r#"[status=active (region=west height=6'2") ]"#,
+            ),
+            (
+                r#"[status=active (region=west owner=R'Kelly) ]"#,
+                r#"[status=active (region=west owner=R'Kelly) ]"#,
+            ),
+            (
+                r#"[pattern=r"]" status=active ]"#,
+                r#"[pattern=r"]" status=active ]"#,
+            ),
+            (
+                r#"(pattern=rb'[' status=active )"#,
+                r#"(pattern=rb'[' status=active )"#,
+            ),
+            (
+                r#"(pattern=prefix"[" status=active )"#,
+                r#"(pattern=prefix"[" status=active )"#,
+            ),
+            (
+                r#"(pattern=prefix'[' status=active )"#,
+                r#"(pattern=prefix'[' status=active )"#,
+            ),
+            (
+                r#"[path=/home/O'Connor/report[Q1's].txt status=active ]"#,
+                r#"[path=/home/O'Connor/report[Q1's].txt status=active ]"#,
+            ),
+            (
+                r#"[status=active (path=/home/O'Connor/report[Q1's]) ]"#,
+                r#"[status=active (path=/home/O'Connor/report[Q1's]) ]"#,
+            ),
+            (
+                r#"(path=/home/O'Connor/report(Q1's).txt status=active )"#,
+                r#"(path=/home/O'Connor/report(Q1's).txt status=active )"#,
+            ),
+            (
+                r#"[pattern=r'abc[' status=active ]"#,
+                r#"[pattern=r'abc[' status=active ]"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix'(') ]"#,
+                r#"[status=active (pattern=prefix'(') ]"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix"abc(") ]"#,
+                r#"[status=active (pattern=prefix"abc(") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=prefix"abc["] )"#,
+                r#"(status=active [pattern=prefix"abc["] )"#,
+            ),
+            (
+                r#"[status=active (pattern=prefix'abc(') ]"#,
+                r#"[status=active (pattern=prefix'abc(') ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6"x(8") ) ]"#,
+                r#"[status=active (dimensions=6"x(8") ) ]"#,
+            ),
+            (
+                r#"[status=active dimensions=6"×(8")×2ft ]"#,
+                r#"[status=active dimensions=6"×(8")×2ft ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6"x2ft(8") ) ]"#,
+                r#"[status=active (dimensions=6"x2ft(8") ) ]"#,
+            ),
+            (
+                r#"[status=active (size=1/2"W×(3/4"H)) ]"#,
+                r#"[status=active (size=1/2"W×(3/4"H)) ]"#,
+            ),
+            (
+                r#"[status=active (pattern=6"abc(8") ]"#,
+                r#"[status=active (pattern=6"abc(8") ]"#,
+            ),
+            (
+                r#"[status=active (pattern=v2"abc(3") ]"#,
+                r#"[status=active (pattern=v2"abc(3") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=v2"abc[3"] )"#,
+                r#"(status=active [pattern=v2"abc[3"] )"#,
+            ),
+            (
+                r#"[status=active (pattern=v2"x(3") ]"#,
+                r#"[status=active (pattern=v2"x(3") ]"#,
+            ),
+            (
+                r#"[status=active (pattern=v2.0"x(3") ]"#,
+                r#"[status=active (pattern=v2.0"x(3") ]"#,
+            ),
+            (
+                r#"(status=active [pattern=v2.0.1"x[3"] )"#,
+                r#"(status=active [pattern=v2.0.1"x[3"] )"#,
+            ),
+            (
+                r#"[status=active (pattern=v2-1"x(3") ]"#,
+                r#"[status=active (pattern=v2-1"x(3") ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=2.5"x(3.5")) ]"#,
+                r#"[status=active (dimensions=2.5"x(3.5")) ]"#,
+            ),
+            (
+                r#"[status=active (size=1-1/2"x(3")) ]"#,
+                r#"[status=active (size=1-1/2"x(3")) ]"#,
+            ),
+            (
+                r#"[status=active (dimensions=6.5"×(8")) ]"#,
+                r#"[status=active (dimensions=6.5"×(8")) ]"#,
+            ),
+            (
+                r#"[status=active dimensions=6"x(8") ]"#,
+                r#"[status=active dimensions=6"x(8") ]"#,
+            ),
+            (
+                r#"[status=active (height=6'2"x(8'1")) ]"#,
+                r#"[status=active (height=6'2"x(8'1")) ]"#,
+            ),
+            (
+                r#"(pattern=v2"abc[" status=active )"#,
+                r#"(pattern=v2"abc[" status=active )"#,
+            ),
+            (
+                r#"[path=O'Connor"["/report[Q1's].txt status=active ]"#,
+                r#"[path=O'Connor"["/report[Q1's].txt status=active ]"#,
+            ),
+            (
+                "[pattern=\"a\\\"]\" status=active ]",
+                "[pattern=\"a\\\"]\" status=active ]",
+            ),
+        ] {
+            let (words, lines) = words_by_line(field);
+            let mut kept = BTreeSet::new();
+            add_must_keep_words(&mut kept, &words, &lines);
+            assert_eq!(
+                join_kept_words_by_line(&words, &lines, &kept),
+                expected,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_closers_stay_on_their_source_line() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        let text =
+            "alpha beta gamma [status=active reason=timeout ] (job=done ) [key=value\n] tail";
+        let result = compress_with_fake(|_| false, text);
+        assert_eq!(
+            result.compressed,
+            "[status=active reason=timeout ] (job=done ) [key=value"
+        );
     }
 
     #[test]
