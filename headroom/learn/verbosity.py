@@ -65,8 +65,9 @@ class _Response:
     model: str
     turn_kind: str
     has_tools: bool
-    ts: float | None
+    ts: float | None  # last line written before a human reacted
     echo: float
+    words_before_reaction: int  # what the human had in front of them
 
 
 @dataclass
@@ -199,6 +200,16 @@ def _human_text(content: Any) -> str | None:
     return t
 
 
+def _message_id(msg: dict[str, Any]) -> str | None:
+    """The API message id shared by every transcript line of one reply.
+
+    Claude Code writes one line per content block (thinking, text, each tool
+    call) and repeats the reply's whole ``usage`` on every one of them.
+    """
+    msg_id = msg.get("id")
+    return msg_id if isinstance(msg_id, str) and msg_id else None
+
+
 def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
     """Parse one transcript into responses + human messages + has_tools flag."""
     responses: list[_Response] = []
@@ -206,6 +217,11 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
     has_tools = False
     prior_messages: list[dict[str, Any]] = []
     recent_context: list[str] = []
+    by_message_id: dict[str, _Response] = {}
+    turn_kinds: dict[str, str] = {}  # by message id, as of the reply's first line
+    contexts: dict[str, list[str]] = {}  # echo context, by message id, as of then
+    texts: dict[str, str] = {}  # by message id, the whole reply so far
+    unanswered: set[str] = set()  # message ids no human has reacted to yet
 
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -235,20 +251,51 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
                 + usage.get("cache_creation_input_tokens", 0)
             )
             out_tok = usage.get("output_tokens", 0)
+            msg_id = _message_id(msg)
+            if msg_id and msg_id not in turn_kinds:
+                turn_kinds[msg_id] = classify_turn(prior_messages).value
+                contexts[msg_id] = recent_context[-_ECHO_CONTEXT_LOOKBACK:]
+                unanswered.add(msg_id)
+            known = by_message_id.get(msg_id) if msg_id else None
+            if known is not None and msg_id in unanswered and ts is not None:
+                known.ts = ts  # the reply was still being written
             if words > 0 or out_tok > 0:
-                ctx = " ".join(recent_context[-_ECHO_CONTEXT_LOOKBACK:])
-                responses.append(
-                    _Response(
+                if msg_id and text:
+                    text = texts[msg_id] = f"{texts.get(msg_id, '')} {text}".strip()
+                ctx = " ".join(
+                    contexts[msg_id] if msg_id else recent_context[-_ECHO_CONTEXT_LOOKBACK:]
+                )
+                echo = echo_ratio(text, ctx) if text and ctx else 0.0
+                if known is not None:
+                    # Another content block of a reply already recorded.
+                    known.output_tokens = max(known.output_tokens, out_tok)
+                    known.input_tokens = max(known.input_tokens, in_tok)
+                    if words > 0:
+                        known.words += words
+                        known.echo = echo
+                        # Text that arrives after the human reacted was not what
+                        # they reacted to, so the fast-skip pairing leaves it out.
+                        if msg_id in unanswered:
+                            known.words_before_reaction = known.words
+                else:
+                    response = _Response(
                         words=words,
                         output_tokens=out_tok,
                         input_tokens=in_tok,
                         model=str(msg.get("model", "")),
-                        turn_kind=classify_turn(prior_messages).value,
+                        turn_kind=(
+                            turn_kinds[msg_id] if msg_id else classify_turn(prior_messages).value
+                        ),
                         has_tools=False,  # filled after the session scan
                         ts=ts,
-                        echo=echo_ratio(text, ctx) if text and ctx else 0.0,
+                        echo=echo,
+                        # A human can answer before the reply's first words, while
+                        # it only holds thinking; none of it was theirs to skip.
+                        words_before_reaction=(0 if msg_id and msg_id not in unanswered else words),
                     )
-                )
+                    responses.append(response)
+                    if msg_id:
+                        by_message_id[msg_id] = response
             prior_messages.append({"role": "assistant", "content": content})
 
         elif ltype == "user":
@@ -264,6 +311,7 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
             human = _human_text(content)
             if human is None:
                 continue
+            unanswered.clear()
             if _INTERRUPT_MARKER in human:
                 humans.append(_HumanMsg(ts=ts, is_interrupt=True))
             else:
@@ -288,6 +336,7 @@ def _ordered_events(path: Path) -> list[tuple[float | None, str, _Response | _Hu
     responses, humans, _ = _parse_session(path)
     # The two lists are already in file order; interleave by re-walking lines.
     ri = hi = 0
+    seen_ids: set[str] = set()
     for line in lines:
         try:
             d = json.loads(line)
@@ -306,7 +355,12 @@ def _ordered_events(path: Path) -> list[tuple[float | None, str, _Response | _Hu
             words, _ = _assistant_words_and_text(msg.get("content", []))
             usage = msg.get("usage", {}) if isinstance(msg.get("usage"), dict) else {}
             out_tok = usage.get("output_tokens", 0)
+            msg_id = _message_id(msg)
+            if msg_id in seen_ids:
+                continue  # merged into the reply's first line by _parse_session
             if (words > 0 or out_tok > 0) and ri < len(responses):
+                if msg_id:
+                    seen_ids.add(msg_id)
                 out.append((responses[ri].ts, "assistant", responses[ri]))
                 ri += 1
         elif ltype == "user":
@@ -382,12 +436,12 @@ def extract_signals(
                 if (
                     last_resp is not None
                     and not hm.is_interrupt
-                    and last_resp.words >= _MIN_WORDS_FOR_SKIP
+                    and last_resp.words_before_reaction >= _MIN_WORDS_FOR_SKIP
                     and ts is not None
                     and last_resp.ts is not None
                 ):
                     sig.skip_eligible += 1
-                    read_secs = last_resp.words / _READING_WPM * 60.0
+                    read_secs = last_resp.words_before_reaction / _READING_WPM * 60.0
                     if (ts - last_resp.ts) < _SKIP_READ_FRACTION * read_secs:
                         sig.fast_skips += 1
                 last_resp = None
