@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from .._shared import classify_error, is_error_content, normalize_tool_name
@@ -28,6 +29,16 @@ def _optional_id(part: dict) -> str | None:
     """Return a call/response ID, treating malformed (non-string) IDs as missing."""
     value = part.get("id")
     return value if isinstance(value, str) else None
+
+
+# The fields Gemini CLI's shell tool puts after the output, up to the end of the
+# result or the line that closes a wrapped or masked one.
+_SHELL_FOOTER_RE = re.compile(
+    r"^(Exit Code: \d+)$"
+    r"(?:\n(?:Signal|Background PIDs|Process Group PGID): .*)*"
+    r"\n*(?:\Z|</untrusted_context>|Output too large\. )",
+    re.MULTILINE,
+)
 
 
 class GeminiPlugin(LearnPlugin, ConversationScanner):
@@ -94,6 +105,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                 continue
 
             project_path = self._detect_project_path(session_files[0])
+            if project_path is None:
+                project_path = self._read_project_root(project_dir)
 
             gemini_md = None
             if project_path and path_exists(project_path):
@@ -104,7 +117,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
             projects.append(
                 ProjectInfo(
                     name=project_path.name if project_path else project_dir.name,
-                    project_path=project_path or Path.cwd(),
+                    # Not the working directory: the sessions may be another project's.
+                    project_path=project_path or project_dir,
                     data_path=chats_dir,
                     context_file=gemini_md,
                     memory_file=None,
@@ -149,6 +163,10 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
 
     def _scan_json_session(self, json_path: Path) -> SessionData | None:
         """Parse a Gemini JSON session file."""
+        if json_path.with_suffix(".jsonl").exists():
+            # Resuming a JSON session copies it to JSONL and leaves the old file behind.
+            return None
+
         try:
             with open(json_path, encoding="utf-8", errors="replace") as f:
                 data = json.load(f)
@@ -181,6 +199,22 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                     except json.JSONDecodeError:
                         continue
 
+                    if self._is_recorded_message(entry):
+                        messages.append(entry)
+                        continue
+
+                    # Gemini CLI 0.44-0.63 saves a rewritten history this way. Like its own
+                    # reader, skip messages without an id: they can't be matched to the
+                    # copy already read.
+                    update = entry.get("$set")
+                    if isinstance(update, dict) and isinstance(update.get("messages"), list):
+                        messages.extend(
+                            msg
+                            for msg in update["messages"]
+                            if self._is_recorded_message(msg) and _optional_id(msg) is not None
+                        )
+                        continue
+
                     entry_type = entry.get("type", "")
 
                     if entry_type == "session_metadata":
@@ -204,6 +238,90 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
 
         return self._parse_messages(session_id, messages)
 
+    @staticmethod
+    def _is_recorded_message(msg: object) -> bool:
+        """Whether this is a message as Gemini CLI's ChatRecordingService writes it."""
+        return (
+            isinstance(msg, dict)
+            and msg.get("type") in ("user", "gemini")
+            and "role" not in msg
+            and "parts" not in msg
+        )
+
+    def _to_api_messages(self, messages: list) -> list:
+        """Convert messages recorded by Gemini CLI to the Gemini API format.
+
+        A recorded message is ``{id, type, content, toolCalls, tokens}``, and each
+        entry of ``toolCalls`` holds both the call and its ``result``. Messages
+        already in the API format are returned unchanged.
+        """
+        # JSONL sessions append a message again, under the same id, when it changes.
+        # Messages that were rewound or left out of a rewritten history are kept:
+        # their tool calls did run.
+        latest: dict[str | int, object] = {}
+        for index, msg in enumerate(messages):
+            recorded_id = _optional_id(msg) if self._is_recorded_message(msg) else None
+            latest[index if recorded_id is None else recorded_id] = msg
+
+        converted: list = []
+        for msg in latest.values():
+            if not isinstance(msg, dict) or not self._is_recorded_message(msg):
+                converted.append(msg)
+                continue
+
+            parts: list[dict] = []
+            if msg["type"] == "user":
+                content = msg.get("content")
+                for part in content if isinstance(content, list) else [content]:
+                    text = part.get("text") if isinstance(part, dict) else part
+                    # Gemini CLI records the context it injects as user messages too.
+                    if isinstance(text, str) and not text.lstrip().startswith(
+                        ("<session_context>", "<hook_context>")
+                    ):
+                        parts.append({"text": text})
+                converted.append({"role": "user", "parts": parts})
+                continue
+
+            tool_calls = msg.get("toolCalls")
+            for call in tool_calls if isinstance(tool_calls, list) else []:
+                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                    continue
+                name = call["name"]
+                parts.append(
+                    {"functionCall": {"id": call.get("id"), "name": name, "args": call.get("args")}}
+                )
+                result = call.get("result")
+                for part in result if isinstance(result, list) else [result]:
+                    response = part.get("functionResponse") if isinstance(part, dict) else None
+                    # A result can also hold the responses of the turn's other calls.
+                    if isinstance(response, dict) and response.get("id") == call.get("id"):
+                        body = response.get("response")
+                        if (
+                            call.get("status") in ("error", "cancelled")
+                            and isinstance(body, dict)
+                            and "error" not in body
+                        ):
+                            # Masking replaces the error with a preview under "output".
+                            response = {
+                                **response,
+                                "response": {"error": body.get("output") or call["status"]},
+                            }
+                        parts.append({"functionResponse": {**response, "name": name}})
+                        break
+
+            tokens = msg.get("tokens") or {}
+            converted.append(
+                {
+                    "role": "model",
+                    "parts": parts,
+                    "usageMetadata": {
+                        "promptTokenCount": tokens.get("input", 0),
+                        "candidatesTokenCount": tokens.get("output", 0),
+                    },
+                }
+            )
+        return converted
+
     def _parse_messages(self, session_id: str, messages: list) -> SessionData | None:
         """Parse Gemini API format messages into normalized SessionData."""
         # name -> pending calls as (provider id, normalized name, args, msg index, ordinal)
@@ -218,7 +336,7 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
         total_input_tokens = 0
         total_output_tokens = 0
 
-        for msg in messages:
+        for msg in self._to_api_messages(messages):
             if not isinstance(msg, dict):
                 continue
 
@@ -287,9 +405,15 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                     if isinstance(fr, dict):
                         name = fr.get("name", "")
                         response = fr.get("response", {})
+                        error = None
 
                         if isinstance(response, dict):
-                            result_content = response.get("output", response.get("result", ""))
+                            # Failed and cancelled calls carry "error". It says why, so it
+                            # wins over the partial output a cancelled call may also have.
+                            error = response.get("error")
+                            result_content = error or response.get(
+                                "output", response.get("result", "")
+                            )
                             if not isinstance(result_content, str):
                                 result_content = json.dumps(response)
                         elif isinstance(response, str):
@@ -334,10 +458,14 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                             # Same-name calls in one turn need distinct ids, or loop
                             # detection drops them as replays.
                             call_id = f"{call_id}_{ordinal}"
-                        is_err = is_error_content(result_content)
-                        error_cat = (
-                            classify_error(result_content) if is_err else ErrorCategory.UNKNOWN
-                        )
+                        # Older Gemini CLI shell results say "Error: (none)" on success.
+                        checked = result_content.replace("Error: (none)", "")
+                        footer = _SHELL_FOOTER_RE.search(result_content)
+                        if footer and name == "run_shell_command":
+                            # The checks below read only the start of the output.
+                            checked = f"{footer[1]}\n{checked}"
+                        is_err = bool(error) or is_error_content(checked)
+                        error_cat = classify_error(checked) if is_err else ErrorCategory.UNKNOWN
 
                         tc = ToolCall(
                             name=normalized_name,
@@ -367,6 +495,15 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
             total_input_tokens=total_input_tokens,
             total_output_tokens=total_output_tokens,
         )
+
+    @staticmethod
+    def _read_project_root(project_dir: Path) -> Path | None:
+        """Read the owner Gemini CLI (0.29+) records next to a project's chats."""
+        try:
+            root = Path((project_dir / ".project_root").read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeDecodeError):
+            return None
+        return root if root.is_absolute() and path_exists(root) else None
 
     def _detect_project_path(self, session_path: Path) -> Path | None:
         """Try to detect the project path from a session file (JSON or JSONL)."""
