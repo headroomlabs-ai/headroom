@@ -271,6 +271,27 @@ def test_router_relevance_split_fires_in_ccr_mode():
     assert r.tail_origins and all(o == _SEARCH for o in r.tail_origins)
 
 
+def test_split_that_saves_next_to_nothing_leaves_the_log_to_its_compressor():
+    # Kompress protects ids and numbers, so it often hands a log tail back almost
+    # whole. Such a split used to win by a token and the log compressor never ran.
+    log = "\n\n".join(
+        f"2026-12-31 10:00:{i % 60:02d} INFO worker {i}: finished job {i * 7} for the widget queue"
+        for i in range(300)
+    )
+    log += "\n\n2026-12-31 10:05:00 ERROR oauth token refresh failed\n"
+    r = _router(split_on=True, lossless=False)
+    r._try_ml_compressor = lambda text, *a, **k: (  # type: ignore[assignment]
+        text.replace("finished", "done", 1),
+        1,
+    )
+    out, tokens, chain, _reversible = r._apply_strategy_to_content(
+        log, CompressionStrategy.LOG, "oauth token"
+    )
+    assert "relevance_split" not in chain
+    assert "ERROR oauth token refresh failed" in out
+    assert len(out) < len(log) / 2
+
+
 def test_router_diff_stays_pure_lossless():
     r = _router(split_on=True)
     diff = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1 +1 @@\n-old widget\n+new oauth token\n"
