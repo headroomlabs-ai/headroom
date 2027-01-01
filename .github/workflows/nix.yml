@@ -1,0 +1,65 @@
+name: Nix
+
+# Builds the flake in the Nix sandbox and runs its behaviour checks. uv.lock and
+# Cargo.lock are inputs of the package, so a dependency bump that the flake
+# cannot build fails here instead of for Nix users.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - ".github/workflows/nix.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/headroom-core/**"
+      - "crates/headroom-py/**"
+      - "headroom/cli/update.py"
+  pull_request:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - ".github/workflows/nix.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/headroom-core/**"
+      - "crates/headroom-py/**"
+      - "headroom/cli/update.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  flake:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check formatting
+        run: nix fmt -- --ci
+      # --no-update-lock-file: a flake.nix input change without its flake.lock
+      # update has to fail, not be fixed up silently.
+      - name: Build and check the flake
+        run: nix flake check --print-build-logs --no-update-lock-file
+      - name: Evaluate every supported system
+        run: nix flake check --all-systems --no-build --no-update-lock-file
+      - name: Run the CLI
+        run: nix run . -- --version

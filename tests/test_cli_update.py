@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
@@ -97,6 +98,39 @@ def test_detect_user_site(monkeypatch):
     assert m.kind == "pip-user" and "--user" in m.argv
 
 
+def test_detect_nix_store_refuses_instead_of_pip(monkeypatch):
+    # A Nix build runs from a virtualenv, so without its own branch it would be
+    # classified as "pip" and try to write to the read-only store.
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(
+        up,
+        "_package_location",
+        lambda: "/nix/store/abc123-headroom-ai-env/lib/python3.13/site-packages",
+    )
+    m = up.detect_install_method()
+    assert m.kind == "nix" and m.can_self_update is False and m.argv is None
+    assert "nix profile upgrade" in m.guidance
+
+
+@pytest.mark.parametrize(
+    ("location", "kind"),
+    [
+        ("/home/u/project/.venv/lib/python3.13/site-packages", "pip"),
+        ("/home/u/.local/share/uv/tools/headroom-ai/lib/python3.13/site-packages", "uv-tool"),
+        ("/home/u/nix/store/venv/lib/python3.13/site-packages", "pip"),
+        (None, "pip"),
+    ],
+)
+def test_nix_interpreter_with_writable_venv_still_self_updates(monkeypatch, location, kind):
+    # On NixOS every venv resolves its interpreter to the store; only the
+    # package location says whether the install itself is read-only.
+    monkeypatch.setattr(up.sys, "executable", "/nix/store/abc123-python3-3.13.18/bin/python3.13")
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(up, "_package_location", lambda: location)
+    m = up.detect_install_method()
+    assert m.kind == kind and m.can_self_update is True
+
+
 def test_detect_externally_managed_refuses(monkeypatch):
     monkeypatch.setattr(up, "_in_virtualenv", lambda: False)
     monkeypatch.setattr(up, "_is_user_site_install", lambda loc: False)
@@ -115,6 +149,57 @@ def test_update_already_current(monkeypatch):
     res = CliRunner().invoke(main, ["update"])
     assert res.exit_code == 0
     assert "up to date" in res.output
+
+
+@pytest.mark.parametrize("latest", ["0.27.0", "0.26.0", None], ids=["newer", "equal", "offline"])
+def test_update_from_nix_store_skips_pypi_and_prints_guidance(monkeypatch, latest):
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    lookup = Mock(return_value=latest)
+    monkeypatch.setattr(up, "fetch_latest_version", lookup)
+    monkeypatch.setattr(up, "_package_location", lambda: "/nix/store/abc123-headroom-ai-env/lib")
+
+    def _no_run(*a, **k):
+        raise AssertionError("no upgrade command may run against the Nix store")
+
+    monkeypatch.setattr(up, "safe_update", _no_run)
+    res = CliRunner().invoke(main, ["update", "--yes"])
+    assert res.exit_code == 0
+    lookup.assert_not_called()
+    assert "Checking PyPI" not in res.output
+    assert "read-only" in res.output
+    assert "nix profile upgrade" in res.output
+    assert "nix flake update" in res.output
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_calls"),
+    [(["--yes"], ["pull", "stop", "start"]), (["--check"], [])],
+    ids=["refresh", "check"],
+)
+def test_update_from_nix_store_refreshes_managed_docker_deployment(
+    monkeypatch, args, expected_calls
+):
+    calls: list[str] = []
+    lookup = Mock()
+    safe_update = Mock()
+    monkeypatch.setattr(up, "fetch_latest_version", lookup)
+    monkeypatch.setattr(up, "installed_version", Mock(side_effect=AssertionError("PyPI check")))
+    monkeypatch.setattr(up, "safe_update", safe_update)
+    monkeypatch.setattr(up, "_package_location", lambda: "/nix/store/abc123-headroom-ai-env/lib")
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", *args])
+
+    assert res.exit_code == 0, res.output
+    assert calls == expected_calls
+    lookup.assert_not_called()
+    safe_update.assert_not_called()
+    assert "Checking PyPI" not in res.output
+    assert "pip install" not in res.output
+    if args == ["--check"]:
+        assert "Would pull ghcr.io/headroomlabs-ai/headroom:latest" in res.output
+    else:
+        assert "Recreating deployment 'default'" in res.output
 
 
 def test_update_check_reports_command_without_running(monkeypatch):

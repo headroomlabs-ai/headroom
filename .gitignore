@@ -278,3 +278,7 @@ uv.lock
 .tokensave
 
 .codebase-memory/
+
+# Nix build output links
+/result
+/result-*
