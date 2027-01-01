@@ -3007,7 +3007,9 @@ _FOLD_NATIVE_STRATEGIES = frozenset(
 )
 
 
-def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> CompressionStrategy:
+def _executed_strategy(
+    requested: CompressionStrategy, chain: list[str], reversible: bool = False
+) -> CompressionStrategy:
     """Name the strategy that actually ran, given the executed ``chain``.
 
     ``requested`` is what content detection picked. The dispatch can return
@@ -3020,6 +3022,9 @@ def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> Comp
         return CompressionStrategy.JSON_MINIFIER
     if chain == [CompressionStrategy.PASSTHROUGH.value]:
         return CompressionStrategy.PASSTHROUGH
+    if reversible and chain == ["embedded_json"]:
+        # Only the JSON changed; the compressor for the text around it never ran.
+        return CompressionStrategy.LOSSLESS
     if chain and all(step.startswith("lossless_") for step in chain):
         if requested in _FOLD_NATIVE_STRATEGIES and chain == [f"lossless_{requested.value}"]:
             return requested
@@ -4857,7 +4862,7 @@ class ContentRouter(Transform):
                     bias=bias,
                 )
             )
-            strategy = _executed_strategy(strategy, _section_chain)
+            strategy = _executed_strategy(strategy, _section_chain, reversible)
 
             if (
                 compressed_content != section.content
@@ -4946,7 +4951,7 @@ class ContentRouter(Transform):
         # The routing decision keeps the detected content type; only the
         # strategy is narrowed to what ran.
         content_type = self._content_type_from_strategy(strategy)
-        strategy = _executed_strategy(strategy, strategy_chain)
+        strategy = _executed_strategy(strategy, strategy_chain, reversible)
 
         return RouterCompressionResult(
             compressed=compressed,
@@ -6455,6 +6460,8 @@ class ContentRouter(Transform):
         """
         from headroom.transforms.recursive_json import route_embedded_json
 
+        from .lossless_compaction import rust_lossless_pass
+
         def _dispatch_span(span: str) -> tuple[str, bool] | None:
             strat = self._strategy_from_detection_type(_detect_content(span).content_type)
             text, _t, _c, reversible = self._apply_strategy_to_content(
@@ -6465,6 +6472,11 @@ class ContentRouter(Transform):
                 bias=bias,
                 _allow_embedded=False,
             )
+            if self.config.smart_crusher_with_compaction:
+                # One span that cannot be undone rejects the whole block for tool output.
+                table, step = rust_lossless_pass(span, "json_array")
+                if step is not None and (not reversible or len(table) < len(text)):
+                    text, reversible = table, True
             return (text, reversible) if text != span else None
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
