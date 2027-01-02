@@ -550,7 +550,7 @@ impl SmartCrusher {
             self.process_value_with_hook(&parsed, 0, query_context, bias, hook, text_max);
         // Many smaller texts can add up to the answer too: then hide nothing
         // readable, rows included (the hook's own markers hide text too).
-        if self.hidden_text_bytes(&crushed, &parsed) > text_max {
+        if self.hidden_text_bytes(&crushed, &value_references(&parsed)) > text_max {
             (crushed, info) =
                 self.process_value_with_hook(&parsed, 0, query_context, bias, None, HIDE_NOTHING);
         }
@@ -605,21 +605,20 @@ impl SmartCrusher {
     }
 
     /// Bytes of readable text (anything but base64) that `crushed` hides
-    /// behind opaque markers `parsed` did not already hold, or in rows it
+    /// behind opaque markers not in `existing` (the input's own), or in rows it
     /// dropped. Of a dropped row only the long texts count, the ones an
     /// opaque marker could have replaced: sampling short records stays.
-    fn hidden_text_bytes(&self, crushed: &Value, parsed: &Value) -> usize {
+    fn hidden_text_bytes(&self, crushed: &Value, existing: &BTreeSet<&str>) -> usize {
         let Some(store) = &self.ccr_store else {
             return 0;
         };
-        let existing = value_references(parsed);
         let mut total = 0;
         let mut stack = vec![crushed];
         while let Some(v) = stack.pop() {
             match v {
                 Value::String(s) if s.contains("<<ccr:") => {
                     if let Some(inner) = try_parse_json_container(s) {
-                        total += self.hidden_text_bytes(&inner, parsed);
+                        total += self.hidden_text_bytes(&inner, existing);
                         continue;
                     }
                     for marker in s.split("<<ccr:").skip(1) {
@@ -634,7 +633,7 @@ impl SmartCrusher {
                     }
                 }
                 Value::Array(xs) => {
-                    let sampled = xs.last().and_then(|l| self.sampled_rows(l, &existing));
+                    let sampled = xs.last().and_then(|l| self.sampled_rows(l, existing));
                     match sampled {
                         Some(rows) => {
                             total += long_text_bytes(&rows).saturating_sub(long_text_bytes(v));
