@@ -458,6 +458,84 @@ async def test_ws_delta_fetched_original_stays_verbatim(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_ws_cut_names_a_file_by_the_tools_of_the_response_it_continues(tmp_path):
+    from headroom.transforms.content_router import CompressionStrategy, RouterCompressionResult
+
+    handler = _delta_compression_handler()
+    handler.file_fallback = FileRetrieval(tmp_path, tmp_path)
+    handler.openai_pipeline.transforms[0].compress = lambda content, **_kwargs: (
+        RouterCompressionResult(
+            original=content,
+            compressed="start [300 items compressed to 2. Retrieve more: hash=0123456789abcdef01234567]",
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+    )
+    output = " ".join(f"synthetic_original_{i}" for i in range(300))
+    shell = {"type": "custom", "name": "exec"}
+    # Each turn continues response `previous`; its own is resp_<position>.
+    turns = [
+        ({"tools": [shell]}, None, True),
+        ({}, 0, True),
+        ({"tools": []}, 1, False),  # the shell is taken away
+        ({}, 2, False),
+        ({}, 1, True),  # back to a response that still had it
+        ({"tools": [{"type": "function", "name": "submit_report"}]}, 4, False),
+        ({}, 5, False),
+        ({}, "unknown", False),
+        ({"tools": [shell], "drop_shell": True}, 1, False),
+        ({}, 8, False),
+    ]
+    compress = handler._compress_openai_responses_payload
+
+    def drop_the_shell(payload, **kwargs):
+        if payload.pop("drop_shell", None):  # a request hook
+            result = compress(payload, **kwargs)
+            result[0]["tools"] = []
+            return (result[0], True, *result[2:])
+        return compress(payload, **kwargs)
+
+    handler._compress_openai_responses_payload = drop_the_shell
+    frames = []
+    for i, (body, previous, _) in enumerate(turns):
+        item = {"type": "custom_tool_call_output", "call_id": f"c{i}", "output": output}
+        response = {"model": "gpt-5.4", "input": [item], **body}
+        if previous is not None:
+            response["previous_response_id"] = f"resp_{previous}"
+        frames.append(json.dumps({"type": "response.create", "response": response}))
+    answered = asyncio.Semaphore(1)
+
+    class Client(_FakeWebSocket):
+        async def receive_text(self):
+            await answered.acquire()
+            return await super().receive_text()
+
+        async def send_text(self, text):
+            await super().send_text(text)
+            if json.loads(text)["type"] == "response.completed":
+                answered.release()
+
+    class Upstream(_FakeUpstream):
+        async def send(self, payload):
+            await super().send(payload)
+            self.asked.put_nowait(len(self.sent) - 1)
+
+        async def _iter(self):
+            while True:
+                response = {"id": f"resp_{await self.asked.get()}"}
+                for kind in ("created", "completed"):
+                    yield json.dumps({"type": f"response.{kind}", "response": response})
+
+    upstream = Upstream([])
+    upstream.asked = asyncio.Queue()
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
+        await asyncio.wait_for(handler.handle_openai_responses_ws(Client(frames=frames)), 5.0)
+
+    sent = [json.loads(frame)["response"]["input"][0]["output"] for frame in upstream.sent]
+    assert ["Read full output: " in text for text in sent] == [turn[2] for turn in turns]
+    assert all(text == output for text, turn in zip(sent, turns, strict=True) if not turn[2])
+
+
+@pytest.mark.asyncio
 async def test_ws_delta_retrieval_old_compressor_signature_fails_open():
     handler = _delta_compression_handler()
     calls = 0

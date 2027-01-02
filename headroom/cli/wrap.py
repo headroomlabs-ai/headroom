@@ -73,7 +73,11 @@ from headroom._version import normalize_release_version as _normalize_release_ve
 from headroom.agent_savings import (
     apply_agent_savings_env_defaults,
 )
-from headroom.ccr_files import file_retrieval_requested, mcp_retrieval_wanted
+from headroom.ccr_files import (
+    file_fallback_requested,
+    file_retrieval_requested,
+    mcp_retrieval_wanted,
+)
 from headroom.cli.port_discovery import proxy_port_option, warn_codex_provider_port_change
 from headroom.cli.proxy import ensure_proxy_dependencies
 from headroom.copilot_auth import (
@@ -6762,12 +6766,22 @@ def _ensure_proxy_unlocked(
             raise click.ClickException(
                 "--no-proxy requires a running file retrieval proxy when HEADROOM_CCR_RETRIEVAL=file"
             )
+    # None when nothing answers on the port yet.
+    running = helpers._query_proxy_health(port) if file_fallback_requested() else None
+    lacks_fallback = running is not None and not (
+        running.get("ccr_file_fallback") or running.get("ccr_file_retrieval")
+    )
+    if lacks_fallback and no_proxy:
+        click.echo(
+            "  Warning: the running proxy was started without HEADROOM_CCR_RETRIEVAL=auto; "
+            "it has no effect with --no-proxy."
+        )
     if not no_proxy:
         manifest = helpers._find_persistent_manifest(port)
-        dedicated_proxy = (copilot_subscription_seed_requested or file_mode) and (
+        dedicated_proxy = (copilot_subscription_seed_requested or file_mode or lacks_fallback) and (
             manifest is not None or helpers._check_proxy(port)
         )
-        if dedicated_proxy and file_mode:
+        if dedicated_proxy and (file_mode or lacks_fallback):
             click.echo("  Starting a dedicated file retrieval proxy for this session.")
         elif dedicated_proxy:
             click.echo(
@@ -10896,7 +10910,8 @@ def opencode(
 
         # OPENCODE_CONFIG_CONTENT already points this launch at the temporary
         # port. Leave the persistent provider pointing at the shared proxy.
-        if actual_port == port or not file_retrieval_requested():
+        session_proxy = file_retrieval_requested() or file_fallback_requested()
+        if actual_port == port or not session_proxy:
             inject_opencode_provider_config(
                 actual_port, extra_models, keep_user_entries=bool(openai_api_url)
             )

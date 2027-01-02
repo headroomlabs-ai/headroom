@@ -76,7 +76,7 @@ def test_truncated_json_is_not_a_compression_failure(
 
     with caplog.at_level(logging.WARNING, logger="headroom.transforms.content_router"):
         compressed, _tokens, chain, _reversible = router._apply_strategy_to_content(
-            truncated, CompressionStrategy.SMART_CRUSHER, ""
+            truncated, CompressionStrategy.SMART_CRUSHER, "", _lossless_stage=False
         )
 
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []

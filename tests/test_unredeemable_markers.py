@@ -5,7 +5,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
+from pathlib import Path
 
+import pytest
+
+from headroom.ccr_files import FileRetrieval
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
 
 _MARKER = "[300 lines compressed. Retrieve more: hash=abcdef0123456789abcdef01]"
@@ -24,9 +29,10 @@ def _payload(tools: list[dict]) -> dict:
     }
 
 
-def _run_executor(payload: dict) -> tuple:
+def _run_executor(payload: dict, files: FileRetrieval | None = None, **kwargs) -> tuple:
     """Run the Responses compression entry point with a compressor that cuts the log."""
     handler = object.__new__(OpenAIHandlerMixin)
+    handler.file_fallback = files
     client_bytes = len(json.dumps(payload).encode())
 
     async def run_inline(fn, *, timeout):  # noqa: ANN001, ANN202
@@ -43,7 +49,7 @@ def _run_executor(payload: dict) -> tuple:
     handler._compress_openai_responses_payload = fake_compress
     return asyncio.run(
         handler._compress_openai_responses_payload_in_executor(
-            payload, model="gpt-test", request_id="req-1"
+            payload, model="gpt-test", request_id="req-1", **kwargs
         )
     )
 
@@ -60,6 +66,62 @@ def test_responses_cut_is_restored_when_no_retrieval_tool_is_offered():
     assert body["input"] == client_input
     assert _MARKER not in json.dumps(body)
     assert tokens_saved == 0
+
+
+def test_responses_cut_names_a_file_when_no_retrieval_tool_is_offered(tmp_path):
+    # Codex runs MCP tools inside its `exec` tool, so headroom_retrieve is never declared.
+    payload = _payload([{"type": "custom", "name": "exec"}])
+
+    body, _modified, tokens_saved, *_rest = _run_executor(
+        payload, FileRetrieval(tmp_path, tmp_path)
+    )
+
+    output = body["input"][2]["output"]
+    assert "hash=" not in output
+    path = re.search(r"Read full output: (\S+\.txt)", output)
+    assert path and Path(path[1]).read_text() == _LOG
+    assert tokens_saved > 0
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        {"tool_choice": "none"},
+        {"tool_choice": {"type": "function", "name": "submit_report"}},
+        {"tools": []},
+        {"tools": [{"type": "function", "name": "submit_report"}], "tool_choice": "auto"},
+        {"tools": [{"type": "shell", "environment": {"type": "container_auto"}}]},
+        {"tools": [], "previous_response_id": "resp_1"},
+    ],
+    ids=["none allowed", "another forced", "none", "no reader", "hosted shell", "unknown"],
+)
+def test_responses_cut_is_restored_when_the_model_cannot_open_a_file(tmp_path, turn):
+    payload = {**_payload([{"type": "custom", "name": "exec"}]), **turn}
+    client_input = copy.deepcopy(payload["input"])
+
+    body, *_rest = _run_executor(payload, FileRetrieval(tmp_path, tmp_path))
+
+    assert body["input"] == client_input
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "tools, names_a_file",
+    [(None, True), ([{"type": "function", "name": "submit_report"}], False), ([], False)],
+    ids=["left out", "replaced", "emptied"],
+)
+def test_a_continuation_goes_by_the_tools_used_before_unless_it_sends_its_own(
+    tmp_path, tools, names_a_file
+):
+    payload = {**_payload(tools), "previous_response_id": "resp_1"}
+    if tools is None:
+        del payload["tools"]
+
+    body, *_rest = _run_executor(
+        payload, FileRetrieval(tmp_path, tmp_path), inherited_file_tools=frozenset({"exec"})
+    )
+
+    assert ("Read full output: " in body["input"][2]["output"]) is names_a_file
 
 
 def test_responses_cut_stays_when_the_client_offers_retrieval():

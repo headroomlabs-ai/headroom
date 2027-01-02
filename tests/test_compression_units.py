@@ -12,6 +12,7 @@ from headroom.transforms.compression_units import (
 )
 from headroom.transforms.content_router import (
     CompressionStrategy,
+    ContentRouter,
     RouterCompressionResult,
     _is_already_compressed,
 )
@@ -481,3 +482,22 @@ def test_marker_preserving_trims_unicode_whitespace() -> None:
 
     assert result.strategy == "ccr_marker_preserving"
     assert result.compressed == "\u00a0\u2003short\n" + marker + "\n\u3000short\u202f"
+
+
+def test_tool_output_below_the_floor_is_folded_without_losing_a_row():
+    rows = [f"src/app/handlers.py:{n}:def f{n}()" for n in (3, 17, 42, 58)]
+    unit = CompressionUnit(
+        text="\n".join(rows),
+        provider="openai",
+        endpoint="responses",
+        role="tool",
+        item_type="function_call_output",
+        min_bytes=512,
+        metadata={"fold_small": "true"},
+    )
+
+    folded = compress_unit_with_router(unit, router=ContentRouter(), tokenizer=CharacterCounter())
+
+    assert folded.modified and folded.tokens_saved > 0
+    assert folded.compressed.count("src/app/handlers.py") == 1
+    assert all(row.split(":", 1)[1] in folded.compressed for row in rows)

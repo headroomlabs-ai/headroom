@@ -87,6 +87,7 @@ from ..tokenizers.estimator import EstimatingTokenCounter
 from ..utils import extract_user_query, typed_text_parts
 from . import mixed_content as _mixed_content
 from .base import Transform
+from .command_layout import close_up_layout
 from .compression_policy import cache_write_multiplier_for_ttl
 from .compressor_registry import (
     CompressInput,
@@ -106,6 +107,7 @@ from .content_detector import (
     _try_detect_structured_config,
 )
 from .content_detector import detect_content_type as _regex_detect_content_type
+from .cut_json import minify_cut_json, table_cut_json
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
 from .lossless_compaction import command_allows_cleanup, has_clock, terminal_cleanup
@@ -116,7 +118,7 @@ from .lossless_provider import (
 )
 from .mixed_content import ContentSection, mixed_content_indicators
 from .relevance_split import build_relevance_query, plan_relevance_split, segment
-from .repeat_names import name_repeats
+from .repeat_names import name_repeats, spell_out
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
@@ -3006,7 +3008,9 @@ _FOLD_NATIVE_STRATEGIES = frozenset(
 )
 
 
-def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> CompressionStrategy:
+def _executed_strategy(
+    requested: CompressionStrategy, chain: list[str], reversible: bool = False
+) -> CompressionStrategy:
     """Name the strategy that actually ran, given the executed ``chain``.
 
     ``requested`` is what content detection picked. The dispatch can return
@@ -3019,6 +3023,9 @@ def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> Comp
         return CompressionStrategy.JSON_MINIFIER
     if chain == [CompressionStrategy.PASSTHROUGH.value]:
         return CompressionStrategy.PASSTHROUGH
+    if reversible and chain == ["embedded_json"]:
+        # Only the JSON changed; the compressor for the text around it never ran.
+        return CompressionStrategy.LOSSLESS
     if chain and all(step.startswith("lossless_") for step in chain):
         if requested in _FOLD_NATIVE_STRATEGIES and chain == [f"lossless_{requested.value}"]:
             return requested
@@ -4856,7 +4863,7 @@ class ContentRouter(Transform):
                     bias=bias,
                 )
             )
-            strategy = _executed_strategy(strategy, _section_chain)
+            strategy = _executed_strategy(strategy, _section_chain, reversible)
 
             if (
                 compressed_content != section.content
@@ -4945,7 +4952,7 @@ class ContentRouter(Transform):
         # The routing decision keeps the detected content type; only the
         # strategy is narrowed to what ran.
         content_type = self._content_type_from_strategy(strategy)
-        strategy = _executed_strategy(strategy, strategy_chain)
+        strategy = _executed_strategy(strategy, strategy_chain, reversible)
 
         return RouterCompressionResult(
             compressed=compressed,
@@ -4982,6 +4989,7 @@ class ContentRouter(Transform):
         else ``(content, None)``.
         """
         from headroom.transforms.lossless_compaction import (
+            _lossless_compaction_enabled,
             compact_lossless,
             rust_lossless_pass,
         )
@@ -5052,6 +5060,24 @@ class ContentRouter(Transform):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
+        # Cut JSON is still labelled JSON, whose own compressors need it whole.
+        if _lossless_compaction_enabled() and not self._keeps_file_bytes(content, strategy):
+            for cut_json in (minify_cut_json(content), table_cut_json(content)):
+                if cut_json is not None and len(cut_json) < len(best):
+                    best, best_label = cut_json, "lossless_cut_json"
+
+        # Every value stays but not every byte, so never in lossless mode. Tried whatever
+        # the detected type: a file listing can be taken for source code.
+        keep = (CompressionStrategy.DIFF, CompressionStrategy.PASSTHROUGH)
+        if (
+            strategy not in keep
+            and not self.config.lossless
+            and _lossless_compaction_enabled()
+            and not self._looks_like_diff(content)
+        ):
+            closed = close_up_layout(content)
+            if closed is not None and len(closed) < len(best):
+                best, best_label = closed, "lossless_layout"
 
         # A registered lossless provider (headroom.transforms.lossless_provider)
         # competes on the GENERAL path too, not only on excluded-tool output via
@@ -5275,6 +5301,16 @@ class ContentRouter(Transform):
         if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
             return None
         return folded, label
+
+    def fold_below_floor(self, content: str) -> tuple[str, str] | None:
+        """The fold of a tool output too small for the lossy path, or ``None``.
+
+        For callers that hold back file reads themselves. Errors keep their bytes.
+        """
+        if self._is_protected_error(content):
+            return None
+        folded, label = self._lossless_first(content, CompressionStrategy.TEXT)
+        return (folded, label) if label is not None else None
 
     def _terminal_cleanup(self, content: str, command: str) -> str | None:
         """``content`` without colour codes, or ``None`` to keep its bytes.
@@ -6438,6 +6474,8 @@ class ContentRouter(Transform):
         """
         from headroom.transforms.recursive_json import route_embedded_json
 
+        from .lossless_compaction import rust_lossless_pass
+
         def _dispatch_span(span: str) -> tuple[str, bool] | None:
             strat = self._strategy_from_detection_type(_detect_content(span).content_type)
             text, _t, _c, reversible = self._apply_strategy_to_content(
@@ -6448,6 +6486,11 @@ class ContentRouter(Transform):
                 bias=bias,
                 _allow_embedded=False,
             )
+            if self.config.smart_crusher_with_compaction:
+                # One span that cannot be undone rejects the whole block for tool output.
+                table, step = rust_lossless_pass(span, "json_array")
+                if step is not None and (not reversible or len(table) < len(text)):
+                    text, reversible = table, True
             return (text, reversible) if text != span else None
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
@@ -9664,6 +9707,11 @@ class ContentRouter(Transform):
 
             if len(dblocks) < 2:
                 return messages
+            # An output sent with short names still has to match its next copy, which is raw.
+            dblocks = [
+                replace(block, text=spell_out(block.text)) if block.protected else block
+                for block in dblocks
+            ]
             deduped, stats = dedup_blocks(dblocks)
             if not stats.get("spans_folded"):
                 return messages
