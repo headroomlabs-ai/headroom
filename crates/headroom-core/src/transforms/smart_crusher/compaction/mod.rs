@@ -157,7 +157,20 @@ impl CompactionStage {
         items: &[serde_json::Value],
         store: Option<&std::sync::Arc<dyn crate::ccr::CcrStore>>,
     ) -> (Compaction, String) {
-        let c = compact_with_store(items, &self.config, store);
+        self.run_with_text_limit(items, store, self.config.classify.text_max_bytes)
+    }
+
+    /// [`run_with_store`](Self::run_with_store), leaving readable text longer
+    /// than `text_max_bytes` in its cell (see [`ClassifyConfig`]).
+    pub fn run_with_text_limit(
+        &self,
+        items: &[serde_json::Value],
+        store: Option<&std::sync::Arc<dyn crate::ccr::CcrStore>>,
+        text_max_bytes: usize,
+    ) -> (Compaction, String) {
+        let mut config = self.config.clone();
+        config.classify.text_max_bytes = text_max_bytes;
+        let c = compact_with_store(items, &config, store);
         let rendered = self.formatter.format(&c);
         (c, rendered)
     }

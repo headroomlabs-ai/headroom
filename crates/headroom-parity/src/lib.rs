@@ -232,7 +232,7 @@ impl TransformComparator for LogCompressorComparator {
         };
 
         let cfg = LogCompressorConfig {
-            // The twelve fields the Python dataclass carries, all recorded.
+            // Twelve fields the Python dataclass carries, all recorded.
             max_errors: usize_or("max_errors", 10),
             error_context_lines: usize_or("error_context_lines", 3),
             keep_first_error: bool_or("keep_first_error", true),
@@ -245,6 +245,8 @@ impl TransformComparator for LogCompressorComparator {
             max_total_lines: usize_or("max_total_lines", 100),
             enable_ccr: bool_or("enable_ccr", true),
             min_lines_for_ccr: usize_or("min_lines_for_ccr", 50),
+
+            min_dropped_bytes: usize_or("min_dropped_bytes", 0),
 
             // Rust-only knobs, absent from the fixtures. Each falls back to the
             // Rust default rather than to a Python-equivalent value, so the

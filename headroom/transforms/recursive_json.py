@@ -31,6 +31,7 @@ Safety invariants (no thresholds — outcome-gated only):
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 
 _OPEN = "[{"
@@ -285,3 +286,52 @@ def route_embedded_json(
     parts.append(content[last:])
     new = "".join(parts)
     return (new, reversible) if tok(new) < tok(content) else None
+
+
+#: A JSON string literal; group 1 is the colon that makes it an object key.
+_STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"(\s*:)?')
+#: Shorter text is left alone: a fold has nothing to gain there.
+_MIN_TEXT_CHARS = 256
+#: Nor is text below this share of the document offered. Detecting and folding
+#: takes milliseconds per text, so this bounds the work to 50 texts.
+_MIN_TEXT_SHARE = 50
+
+
+def fold_text_in_json(
+    document: str, fold: Callable[[str], str], min_chars: int | None = None
+) -> str:
+    """``document`` (valid JSON) with each long multi-line string value put
+    through ``fold``, including values of JSON held inside a string.
+
+    Only those string literals change: keys, numbers, repeated keys and
+    spacing keep their bytes. A fold is kept only if its literal is shorter.
+    ``fold`` must be exact; text holding a ``<<ccr:`` marker is not offered.
+    """
+    smallest = min_chars or max(_MIN_TEXT_CHARS, len(document) // _MIN_TEXT_SHARE)
+
+    def replace(match: re.Match[str]) -> str:
+        literal = match.group()
+        if match.group(1) or len(literal) < smallest or "\\n" not in literal:
+            return literal
+        try:
+            text = json.loads(literal)
+            text.encode("utf-8")  # a lone surrogate must stay escaped
+        except ValueError:
+            return literal
+        if "<<ccr:" in text:
+            return literal
+        folded = fold_text_in_json(text, fold, smallest) if _is_json_container(text) else fold(text)
+        shorter = json.dumps(folded, ensure_ascii=False)
+        return shorter if folded != text and len(shorter) < len(literal) else literal
+
+    return _STRING_LITERAL.sub(replace, document)
+
+
+def _is_json_container(text: str) -> bool:
+    if not text.lstrip().startswith(tuple(_OPEN)):
+        return False
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True

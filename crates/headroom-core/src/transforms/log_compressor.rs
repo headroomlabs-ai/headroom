@@ -182,6 +182,10 @@ pub struct LogCompressorConfig {
     pub trace_head_frames: usize,
     /// App-code (non-runtime) frames kept beyond the head when collapsing.
     pub trace_app_frames: usize,
+    /// Drop lines only when that removes at least this many bytes; otherwise
+    /// the log is left alone. Default 0 (always drop); the proxy uses
+    /// [`MIN_DROPPED_BYTES`](super::search_compressor::MIN_DROPPED_BYTES).
+    pub min_dropped_bytes: usize,
 }
 
 impl Default for LogCompressorConfig {
@@ -203,7 +207,29 @@ impl Default for LogCompressorConfig {
             collapse_runtime_frames: true,
             trace_head_frames: 3,
             trace_app_frames: 5,
+            min_dropped_bytes: 0,
         }
+    }
+}
+
+/// The result for a log that is left as it is. The whole-input counts in
+/// `counts` still describe it; only the selection changed: every line is kept.
+fn verbatim(
+    content: &str,
+    lines: usize,
+    format: LogFormat,
+    mut counts: BTreeMap<String, u64>,
+) -> LogCompressionResult {
+    counts.insert("selected".into(), lines as u64);
+    LogCompressionResult {
+        compressed: content.to_string(),
+        original: content.to_string(),
+        original_line_count: lines,
+        compressed_line_count: lines,
+        format_detected: format,
+        compression_ratio: 1.0,
+        cache_key: None,
+        stats: counts,
     }
 }
 
@@ -1700,10 +1726,26 @@ impl LogCompressor {
 
         let log_lines = self.parse_lines(&lines);
 
-        let selected = self.select_lines(&log_lines, bias, &mut stats);
+        let mut selected = self.select_lines(&log_lines, bias, &mut stats);
 
-        let (compressed_body, output_stats) = self.format_output(&selected, &log_lines);
+        let (compressed_body, mut output_stats) = self.format_output(&selected, &log_lines);
         let mut compressed = compressed_body;
+
+        // Overwritten progress frames are not log lines: they must not pay for
+        // dropping some, and are worth removing on their own.
+        let min = self.config.min_dropped_bytes;
+        if effective_content.len().saturating_sub(compressed.len()) < min {
+            if content.len().saturating_sub(effective_content.len()) < min {
+                stats.ccr_skip_reason = Some("below min_dropped_bytes; returned verbatim");
+                return (
+                    verbatim(content, original_line_count, format, output_stats),
+                    stats,
+                );
+            }
+            compressed = effective_content.to_string();
+            selected = log_lines.clone();
+            output_stats.insert("selected".into(), original_line_count as u64);
+        }
         let ratio = compressed.len() as f64 / content.len().max(1) as f64;
 
         let mut cache_key = None;
@@ -1716,21 +1758,8 @@ impl LogCompressor {
                     // which of them matter, so keep the whole log.
                     stats.ccr_skip_reason =
                         Some("fallback excerpt above ccr ratio; returned verbatim");
-                    // Whole-input counts still describe the input; only the
-                    // selection changed, and now every line is kept.
-                    let mut verbatim_stats = output_stats;
-                    verbatim_stats.insert("selected".into(), original_line_count as u64);
                     return (
-                        LogCompressionResult {
-                            compressed: content.to_string(),
-                            original: content.to_string(),
-                            original_line_count,
-                            compressed_line_count: original_line_count,
-                            format_detected: format,
-                            compression_ratio: 1.0,
-                            cache_key: None,
-                            stats: verbatim_stats,
-                        },
+                        verbatim(content, original_line_count, format, output_stats),
                         stats,
                     );
                 }
@@ -4499,6 +4528,43 @@ mod tests {
             }));
             let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
             assert!(out.contains("permission denied: /cache"), "{verb}: {out}");
+        }
+    }
+
+    #[test]
+    fn lines_are_dropped_only_when_that_removes_enough() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: 10_000,
+            ..LogCompressorConfig::default()
+        });
+        let store = InMemoryCcrStore::new();
+        for (tests, drops) in [(80, false), (600, true)] {
+            let mut log: String = (0..tests)
+                .map(|i| format!("tests/test_orders.py::test_total_{i} PASSED\n"))
+                .collect();
+            log.push_str("E   UserWarning: the data is old\n");
+            let (r, _) = c.compress_with_store(&log, 1.0, Some(&store));
+            assert_eq!(r.compressed != log, drops, "{tests} tests");
+            assert_eq!(r.cache_key.is_some(), drops, "{tests} tests");
+        }
+    }
+
+    #[test]
+    fn progress_redraws_do_not_pay_for_dropped_lines() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: 10_000,
+            ..LogCompressorConfig::default()
+        });
+        let store = InMemoryCcrStore::new();
+        let lines: String = (0..120)
+            .map(|i| format!("INFO step {i} finished\n"))
+            .collect();
+        let bar: String = (0..=100).map(|p| format!("\rDownloading {p}%")).collect();
+        for (bars, shrinks) in [(1, false), (10, true)] {
+            let log = format!("{lines}{}\n", bar.repeat(bars));
+            let (r, _) = c.compress_with_store(&log, 1.0, Some(&store));
+            assert!(r.compressed.starts_with(&lines), "{}", r.compressed);
+            assert_eq!(r.compressed != log, shrinks, "{bars} bars");
         }
     }
 }

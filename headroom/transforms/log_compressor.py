@@ -110,6 +110,9 @@ class LogCompressorConfig:
     collapse_runtime_frames: bool = True
     trace_head_frames: int = 3
     trace_app_frames: int = 5
+    # Drop lines only when that removes at least this many bytes; otherwise the
+    # log is left alone. The router uses ``search_compressor.MIN_DROPPED_BYTES``.
+    min_dropped_bytes: int = 0
 
 
 @dataclass
@@ -187,6 +190,7 @@ class LogCompressor:
                 collapse_runtime_frames=cfg.collapse_runtime_frames,
                 trace_head_frames=cfg.trace_head_frames,
                 trace_app_frames=cfg.trace_app_frames,
+                min_dropped_bytes=cfg.min_dropped_bytes,
             )
         )
 

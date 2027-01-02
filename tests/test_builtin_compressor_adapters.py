@@ -93,7 +93,7 @@ def test_log_adapter_matches_builtin() -> None:
     content = (
         "\n".join(f"2024-01-01 12:00:{i:02d} INFO task {i}" for i in range(30))
         + "\n"
-        + "\n".join("identical repeated line" for _ in range(25))
+        + "\n".join("identical repeated line" for _ in range(600))
     )
     direct = router._get_log_compressor().compress(content, bias=1.0).compressed
     entry = _entry(router, "log")

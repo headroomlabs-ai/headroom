@@ -54,6 +54,7 @@
 //! cell     = quoted / bare
 //! quoted   = DQUOTE *(any-but-DQUOTE / DQUOTE DQUOTE) DQUOTE
 //! bare     = *(any but "," DQUOTE CR LF)
+//!          / json-array / json-object         ; `json` column, "+" header
 //! buckets  = "__buckets:" cell LF "__order:" run *("," run) LF bucket{B}
 //! run      = index ["*" count]
 //! bucket   = "__key:" cell LF table
@@ -94,7 +95,10 @@
 //!   A number inside a `json` cell is held to the same 640 bytes, measured
 //!   in that written form.
 //!   `bool`: bare `true` / `false`. `null`: nothing else.
-//!   `json`: the cell text (bare or quoted) parsed as strict JSON (no
+//!   `json`: under a `+` header, a bare cell that starts with `[` or `{`
+//!   runs to the bracket that closes it (brackets inside JSON strings do
+//!   not count), on the same line; without one the text is rejected. Any
+//!   other bare cell ends at `,` or LF. The cell text (bare or quoted) is parsed as strict JSON (no
 //!   `NaN`/`Infinity`, no lone surrogates, nesting at most 127, numbers at
 //!   most 640 bytes); text that does not parse is that string. A parsed
 //!   object with a `_compaction` key rejects the text: older renderers
@@ -102,7 +106,8 @@
 //!   data. The writer JSON-quotes any string that would parse.
 //!   `table`: a quoted cell holding a whole nested render (at most three
 //!   levels deep), which decodes to the array it encodes. A header has
-//!   `+` after its row count exactly when it declares a `table` column:
+//!   `+` after its row count when it declares a `table` column, or a `json`
+//!   column with an array or object written bare:
 //!   decoders released before `table` columns read an unknown type as a
 //!   string, and the `+` makes them reject the text instead.
 //!   A column with a legend: a bare decimal index into the legend, or a
@@ -386,10 +391,16 @@ fn write_table(
     fmt: &CsvSchemaFormatter,
 ) {
     // Declaration line: [N]{col:type,col:type,...}, or [N+]{...} when a
-    // column is a `table` (see the module doc).
+    // column is a `table` or a cell is a bare array or object (see the
+    // module doc).
     out.push('[');
     out.push_str(&rows.len().to_string());
-    if schema.fields.iter().any(|f| f.type_tag == "table") {
+    let bare_json = |(_, cell): &(usize, CellValue)| {
+        matches!(cell, CellValue::Scalar(Value::Array(_) | Value::Object(_)))
+    };
+    if schema.fields.iter().any(|f| f.type_tag == "table")
+        || rows.iter().any(|row| row.0.iter().any(bare_json))
+    {
         out.push('+');
     }
     out.push_str("]{");
@@ -519,9 +530,9 @@ fn json_scalar_to_csv(v: &Value) -> String {
                 s.clone()
             }
         }
-        // Object/array fall back to JSON-quoted (rare — usually
-        // already promoted to Nested by the compactor).
-        _ => csv_quote(&serde_json::to_string(v).unwrap_or_default()),
+        // Compact JSON shows where it ends and holds no raw line break, so
+        // it needs no CSV quoting, which would double every quote in it.
+        _ => serde_json::to_string(v).unwrap_or_default(),
     }
 }
 

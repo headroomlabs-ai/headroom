@@ -121,7 +121,7 @@ use super::pipeline::reformats::{
 };
 use super::pipeline::JsonMinifier;
 use super::pipeline::ReformatTransform;
-use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
+use super::search_compressor::{SearchCompressor, SearchCompressorConfig, MIN_DROPPED_BYTES};
 use super::smart_crusher::{SmartCrusher, SmartCrusherConfig};
 use super::terminal_command::cleanable_tool_use_ids;
 use crate::ccr::{compute_key, marker_for, CcrStore};
@@ -611,12 +611,22 @@ fn smart_crusher() -> &'static SmartCrusher {
 
 fn log_compressor() -> &'static LogCompressor {
     static INSTANCE: OnceLock<LogCompressor> = OnceLock::new();
-    INSTANCE.get_or_init(|| LogCompressor::new(LogCompressorConfig::default()))
+    INSTANCE.get_or_init(|| {
+        LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: MIN_DROPPED_BYTES,
+            ..LogCompressorConfig::default()
+        })
+    })
 }
 
 fn search_compressor() -> &'static SearchCompressor {
     static INSTANCE: OnceLock<SearchCompressor> = OnceLock::new();
-    INSTANCE.get_or_init(|| SearchCompressor::new(SearchCompressorConfig::default()))
+    INSTANCE.get_or_init(|| {
+        SearchCompressor::new(SearchCompressorConfig {
+            min_dropped_bytes: MIN_DROPPED_BYTES,
+            ..SearchCompressorConfig::default()
+        })
+    })
 }
 
 fn diff_compressor() -> &'static DiffCompressor {

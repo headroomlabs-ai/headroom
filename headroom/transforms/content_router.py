@@ -2478,12 +2478,21 @@ def _compression_cache_budget_bytes() -> int:
     return max(1, int(mb * 1024 * 1024))
 
 
+def _tokenizer_id(tokenizer: Any) -> str:
+    """Names how ``tokenizer`` counts. Accept ratios are measured with it, so
+    a result cached under one must not be reused under another."""
+    counter = getattr(tokenizer, "_counter", tokenizer)
+    vocabulary = getattr(counter, "encoding_name", None) or getattr(counter, "model", None)
+    return f"{type(counter).__name__}:{vocabulary}:{getattr(counter, '_fixed_ratio', None)}"
+
+
 def content_cache_key(
     content: str,
     target_ratio: float | None,
     gated: bool = False,
     *,
     kompress_model: str | None = None,
+    tokenizer: str | None = None,
     force_kompress: bool = False,
     skip_kompress: bool = False,
     bias: float = 1.0,
@@ -2505,6 +2514,7 @@ def content_cache_key(
                 target_ratio,
                 gated,
                 kompress_model,
+                tokenizer,
                 force_kompress,
                 skip_kompress,
                 bias,
@@ -2526,12 +2536,17 @@ def content_cache_key(
 # "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
 # lines, `table` columns and key-order-preserving columns; older renders of
 # the same input differ and some no longer decode.
+# "csv-schema-v3": arrays and objects in a cell are written bare, not CSV-quoted;
+# older readers reject such a render.
 # "split-beats-fold": a relevance split ships only when it has fewer tokens
 # than the lossless fold; a split cached before that may be the weaker one.
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
+# "json-text-fold": long text inside JSON goes through the exact folds.
+# "small-cuts-skipped": a search or log drops lines only when that removes enough.
 _ROUTING_POLICY_REVISION = (
-    "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold,rust-lossless"
+    "code-never-kompress,whole-clocks,csv-schema-v3,split-beats-fold,rust-lossless,"
+    "json-text-fold,small-cuts-skipped"
 )
 
 
@@ -3619,6 +3634,7 @@ class _PerRequestRuntimeState:
     force_kompress: bool = False
     skip_kompress: bool = False
     kompress_model: str | None = None
+    tokenizer_id: str | None = None
     tool_call_args: dict[str, str] = field(default_factory=dict)
     tool_call_commands: dict[str, str] = field(default_factory=dict)
     # Read protection (HEADROOM_PROTECT_READS): which tool_use_ids / message
@@ -3838,7 +3854,7 @@ class ContentRouter(Transform):
         # clear (no LRU bookkeeping — this is a within-request hit, not a
         # long-lived cache; `_cache` is the cross-request one).
         self._lossless_first_memo: dict[
-            tuple[int, int, CompressionStrategy, int], tuple[str, str | None]
+            tuple[int, int, CompressionStrategy, bool, int], tuple[str, str | None]
         ] = {}
         # Companion memo for the third-party half of STAGE 0, keyed by content
         # (plus the provider generation) but NOT by strategy — the provider
@@ -4083,6 +4099,14 @@ class ContentRouter(Transform):
     @_runtime_kompress_model.setter
     def _runtime_kompress_model(self, value: str | None) -> None:
         self._get_local_runtime_state().kompress_model = value
+
+    @property
+    def _runtime_tokenizer_id(self) -> str | None:
+        return self._runtime_state_var.get().tokenizer_id
+
+    @_runtime_tokenizer_id.setter
+    def _runtime_tokenizer_id(self, value: str | None) -> None:
+        self._get_local_runtime_state().tokenizer_id = value
 
     @property
     def _tool_call_args(self) -> dict[str, str]:
@@ -4971,9 +4995,12 @@ class ContentRouter(Transform):
         )
 
     def _lossless_first(
-        self, content: str, strategy: CompressionStrategy
+        self, content: str, strategy: CompressionStrategy, *, exact: bool = False
     ) -> tuple[str, str | None]:
         """Byte/data-lossless first pass (intended design: always runs, pre-lossy).
+
+        ``exact`` tries only the folds that have an exact inverse: not the ones
+        that keep every value but change the spacing, nor a provider's.
 
         Maps the (content-detected) strategy to its format-native lossless fold —
         SEARCH -> ripgrep --heading form, LOG -> run-collapse, DIFF
@@ -5009,7 +5036,7 @@ class ContentRouter(Transform):
         # that DEPENDS on the registered provider, so a provider registered (or
         # cleared) after a block was first folded must not be served the old
         # answer forever.
-        memo_key = (hash(content), len(content), strategy, get_lossless_generation())
+        memo_key = (hash(content), len(content), strategy, exact, get_lossless_generation())
         memoized = memo.get(memo_key)
         if memoized is not None:
             return memoized
@@ -5061,7 +5088,11 @@ class ContentRouter(Transform):
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
         # Cut JSON is still labelled JSON, whose own compressors need it whole.
-        if _lossless_compaction_enabled() and not self._keeps_file_bytes(content, strategy):
+        if (
+            not exact
+            and _lossless_compaction_enabled()
+            and not self._keeps_file_bytes(content, strategy)
+        ):
             for cut_json in (minify_cut_json(content), table_cut_json(content)):
                 if cut_json is not None and len(cut_json) < len(best):
                     best, best_label = cut_json, "lossless_cut_json"
@@ -5071,6 +5102,7 @@ class ContentRouter(Transform):
         keep = (CompressionStrategy.DIFF, CompressionStrategy.PASSTHROUGH)
         if (
             strategy not in keep
+            and not exact
             and not self.config.lossless
             and _lossless_compaction_enabled()
             and not self._looks_like_diff(content)
@@ -5092,7 +5124,11 @@ class ContentRouter(Transform):
         # inverse check, and a Kompressed/reflowed hunk breaks `git apply`. The
         # built-in path can at least reason about its own fold; a third-party one
         # we cannot, so we simply never offer it diff content.
-        if strategy is not CompressionStrategy.DIFF and not self._looks_like_diff(content):
+        if (
+            not exact
+            and strategy is not CompressionStrategy.DIFF
+            and not self._looks_like_diff(content)
+        ):
             best, best_label = self._apply_lossless_provider(content, best, best_label)
 
         # Plain dict operations only: this is a pure-function cache, so a racing
@@ -5988,6 +6024,13 @@ class ContentRouter(Transform):
                                     strategy_chain = [strategy.value]
                                     compressor_name = "JsonMinifier"
                                     decision_reason = "json_minifier"
+                            folded = self._crush_with_folded_text(content, context, bias)
+                            if folded is not None and folded[1] < compressed_tokens:
+                                compressed, compressed_tokens = folded
+                                strategy = actual_strategy = CompressionStrategy.SMART_CRUSHER
+                                strategy_chain = [strategy.value, "json_text_fold"]
+                                compressor_name = type(crusher).__name__
+                                decision_reason = "json_text_fold"
                         # Fallback to Kompress (and possibly Log) is
                         # handled by the unified post-strategy block below
                         # — no inline fallback here to avoid duplicate
@@ -6495,6 +6538,39 @@ class ContentRouter(Transform):
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
 
+    def _crush_with_folded_text(
+        self, content: str, context: str, bias: float
+    ) -> tuple[str, int] | None:
+        """Crush JSON ``content`` after folding the long text inside it exactly.
+
+        Each string value is routed by its own type, as the same text would be
+        outside JSON, but only through the lossless stage; code and diffs keep
+        their bytes. None when nothing folds, or when the result hides or drops
+        anything: a marker would then return the folded text, not the original.
+        """
+        from headroom.transforms.compaction_codec import contains_removal_marker
+        from headroom.transforms.recursive_json import fold_text_in_json
+
+        def _fold(text: str) -> str:
+            strategy = self._strategy_from_detection_type(_detect_content(text).content_type)
+            if self._keeps_file_bytes(text, strategy):
+                return text
+            return self._lossless_first(text, strategy, exact=True)[0]
+
+        if not _content_is_valid_json(content):
+            return None
+        folded = fold_text_in_json(content, _fold)
+        if folded == content:
+            return None
+        output = self._registry_compress(
+            "smart_crusher", CompressionStrategy.SMART_CRUSHER, folded, context, bias
+        )
+        result = output.content if output is not None and output.compressed else folded
+        # Without markers a dropped row leaves no trace to check for.
+        if contains_removal_marker(result) or not self.config.ccr_inject_marker:
+            result = folded
+        return result, _estimate_tokens(result)
+
     def _try_ml_compressor(
         self,
         content: str,
@@ -6936,9 +7012,15 @@ class ContentRouter(Transform):
         """Get SearchCompressor (lazy load)."""
         if self._search_compressor is None:
             try:
-                from .search_compressor import SearchCompressor, SearchCompressorConfig
+                from .search_compressor import (
+                    MIN_DROPPED_BYTES,
+                    SearchCompressor,
+                    SearchCompressorConfig,
+                )
 
-                cfg = self.config.search_compressor or SearchCompressorConfig()
+                cfg = self.config.search_compressor or SearchCompressorConfig(
+                    min_dropped_bytes=MIN_DROPPED_BYTES
+                )
                 cfg = replace(
                     cfg,
                     group_by_file=self.config.search_group_by_file,
@@ -6954,8 +7036,11 @@ class ContentRouter(Transform):
         if self._log_compressor is None:
             try:
                 from .log_compressor import LogCompressor, LogCompressorConfig
+                from .search_compressor import MIN_DROPPED_BYTES
 
-                cfg = self.config.log_compressor or LogCompressorConfig()
+                cfg = self.config.log_compressor or LogCompressorConfig(
+                    min_dropped_bytes=MIN_DROPPED_BYTES
+                )
                 cfg = replace(cfg, enable_ccr=self.config.ccr_inject_marker)
                 self._log_compressor = LogCompressor(cfg)
             except ImportError:
@@ -7962,6 +8047,7 @@ class ContentRouter(Transform):
         # they take when the model isn't ready. Wins over force_kompress.
         self._runtime_skip_kompress: bool = bool(kwargs.get("skip_kompress", False))
         self._runtime_kompress_model: str | None = kwargs.get("kompress_model")
+        self._runtime_tokenizer_id: str | None = _tokenizer_id(tokenizer)
         # F2.2: capture the per-request CompressionPolicy so
         # ``_record_to_toin`` can gate TOIN writes on
         # ``policy.toin_read_only``. ``None`` when the caller didn't
@@ -8419,6 +8505,7 @@ class ContentRouter(Transform):
                     ),
                     in_mutable_window=(i >= mutable_turn_start),
                     compression_store=kwargs.get("compression_store"),
+                    tokenizer=tokenizer,
                 )
                 result_slots[i] = transformed_message
                 route_counts["content_blocks"] += 1
@@ -9087,18 +9174,9 @@ class ContentRouter(Transform):
                 # results by REAL TOKEN count (what actually costs money/context),
                 # not words and not bytes: accept iff tokens genuinely drop. The
                 # excluded/bash paths already bypass this gate; this fixes the
-                # main strategy dispatch.
-                is_lossless = any(
-                    s.startswith("lossless_")
-                    for s in (getattr(result, "strategy_chain", None) or [])
-                )
-                if is_lossless and getattr(result, "original", None):
-                    orig_tok = tokenizer.count_text(result.original)
-                    accept_ratio = (
-                        tokenizer.count_text(result.compressed) / orig_tok if orig_tok else 1.0
-                    )
-                else:
-                    accept_ratio = result.compression_ratio
+                # main strategy dispatch. JSON tables too: the estimate prices
+                # escaped quotes like prose, so a table could ship larger.
+                accept_ratio = self._accept_ratio(result, tokenizer)
                 if accept_ratio < min_ratio:
                     # tool ground truth must stay reversible — a lossy transform
                     # (kompress/text/code/html) that emitted no CCR retrieve marker is
@@ -9544,6 +9622,7 @@ class ContentRouter(Transform):
             self._runtime_target_ratio,
             gated=gated,
             kompress_model=self._runtime_kompress_model,
+            tokenizer=self._runtime_tokenizer_id,
             force_kompress=self._runtime_force_kompress,
             skip_kompress=self._runtime_skip_kompress,
             bias=bias,
@@ -9863,6 +9942,22 @@ class ContentRouter(Transform):
     def _reads_as_source(self, text: str) -> bool:
         return self._detect_for_protection(text).content_type == ContentType.SOURCE_CODE
 
+    @staticmethod
+    def _accept_ratio(result: RouterCompressionResult, tokenizer: Tokenizer | None) -> float:
+        """Compressed over original size, as the accept gate compares it.
+
+        Lossless folds and JSON tables are counted with the request's
+        tokenizer. The router's estimate prices characters: it misses what a
+        fold saves, and the escaped quotes a table can add.
+        """
+        exact = result.strategy_used is CompressionStrategy.SMART_CRUSHER or any(
+            s.startswith("lossless_") for s in (getattr(result, "strategy_chain", None) or [])
+        )
+        if tokenizer is None or not exact or not getattr(result, "original", None):
+            return result.compression_ratio
+        original = tokenizer.count_text(result.original)
+        return tokenizer.count_text(result.compressed) / original if original else 1.0
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -9887,6 +9982,7 @@ class ContentRouter(Transform):
         protect_user_code: bool = False,
         in_mutable_window: bool | None = None,
         compression_store: Any = None,
+        tokenizer: Tokenizer | None = None,
     ) -> dict[str, Any]:
         """Process content blocks (Anthropic format) for compression.
 
@@ -10286,6 +10382,7 @@ class ContentRouter(Transform):
                     # answer this lookup before the gate runs (#4477).
                     below_floor = len(tool_text) <= min_chars
                     compressed_content, was_compressed = self._compress_block_content(
+                        tokenizer=tokenizer,
                         content=tool_text,
                         content_key=self._content_cache_key(
                             tool_text,
@@ -10465,6 +10562,7 @@ class ContentRouter(Transform):
                     enforce_reversibility = role in ("tool", "function")
                     below_floor = len(text_content) <= min_chars
                     compressed_content, _was_compressed = self._compress_block_content(
+                        tokenizer=tokenizer,
                         content=text_content,
                         content_key=self._content_cache_key(
                             text_content,
@@ -10519,6 +10617,7 @@ class ContentRouter(Transform):
         enforce_reversibility: bool = False,
         compression_store: Any = None,
         below_lossy_floor: bool = False,
+        tokenizer: Tokenizer | None = None,
     ) -> tuple[str | None, bool]:
         """Apply two-tier cache lookup + compression to a single content string.
 
@@ -10696,7 +10795,10 @@ class ContentRouter(Transform):
             if freeze_decision and self._frozen_verdict_recoverable(_ll_label, result.compressed):
                 self._record_frozen_verdict(content_key, True)
             return result.compressed, True
-        if result.compression_ratio < min_ratio:
+        accept_ratio = result.compression_ratio
+        if result.strategy_used is CompressionStrategy.SMART_CRUSHER:
+            accept_ratio = self._accept_ratio(result, tokenizer)
+        if accept_ratio < min_ratio:
             # Tool ground truth must stay reversible: a lossy transform
             # (kompress/text/code/html) that emitted no CCR retrieve marker is
             # unrecoverable, so the agent would act on a fabricated summary
@@ -10741,7 +10843,7 @@ class ContentRouter(Transform):
                 self._cache.put(
                     content_key,
                     result.compressed,
-                    result.compression_ratio,
+                    accept_ratio,
                     result.strategy_used.value,
                     marker_hashes=_blk_markers,
                 )
@@ -10754,13 +10856,13 @@ class ContentRouter(Transform):
             transforms_applied.append(f"router:{strategy_label}:{result.strategy_used.value}")
             if compressed_details is not None:
                 compressed_details.append(
-                    f"{details_prefix}:{result.strategy_used.value}:{result.compression_ratio:.2f}"
+                    f"{details_prefix}:{result.strategy_used.value}:{accept_ratio:.2f}"
                 )
             return result.compressed, True
         # Didn't compress enough — add to skip set. In lossless-only mode this is
         # a "no fold available" passthrough (code/text left verbatim), not a
         # rejected lossy compression, so bucket it as lossless_noop.
-        if self._ratio_skip_is_sticky(result.compression_ratio):
+        if self._ratio_skip_is_sticky(accept_ratio):
             self._cache.mark_skip(content_key)
         if route_counts is not None:
             route_counts[_noop_bucket] = route_counts.get(_noop_bucket, 0) + 1

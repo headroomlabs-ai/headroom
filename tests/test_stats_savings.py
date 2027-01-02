@@ -40,7 +40,7 @@ def test_the_endpoint_counts_a_gateway_turn_in_both_windows(tmp_path, monkeypatc
         create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
     ) as client:
         assert client.get("/stats/savings").json()["since_start"]["requests"] == 0
-        logs = "\n".join(f"2026-01-01 INFO worker {i} done" for i in range(300))
+        logs = "\n".join(f"2026-01-01 INFO worker {i} done" for i in range(600))
         body = {
             "model": "gpt-4o",
             "messages": [

@@ -104,13 +104,13 @@ def test_flag_off_weak_fold_competes_with_the_lossy_compressor():
     # Long rows under long paths: the heading fold saves under half, so it
     # competes with the lossy compressor (run on the unfolded text) and the
     # smaller result wins, as in the Rust live zone. Here SearchCompressor's
-    # sample, CCR-backed, beats the fold.
+    # sample, CCR-backed, beats the fold: it drops more than MIN_DROPPED_BYTES.
     paths = [
         "src/services/wallet/overdraft/automated_overdraft_initiation.py",
         "src/services/wallet/overdraft/capacity_limits.py",
     ]
     row = "    result = compute_overdraft_capacity(business_id, amount)"
-    block = "\n".join(f"{p}:{ln}:{row}" for p in paths for ln in range(1, 40)) + "\n"
+    block = "\n".join(f"{p}:{ln}:{row}" for p in paths for ln in range(1, 200)) + "\n"
     router = ContentRouter(ContentRouterConfig(lossless=False))
     fold, label = router._lossless_first(block, CompressionStrategy.SEARCH)
     assert label is not None and len(fold) > 0.5 * len(block)
@@ -421,7 +421,7 @@ def test_provider_is_called_once_per_block_not_twice():
 def test_flag_off_weak_fold_of_rows_with_clocks_ships_the_fold():
     # The same rows with a clock in each: a lossy compressor would drop
     # records, so the search fold ships however weak it is (#5041). The test
-    # above is the same block without clocks, where the lossy result wins.
+    # above has such rows without clocks, where the lossy result wins.
     paths = [
         "src/services/wallet/overdraft/automated_overdraft_initiation.py",
         "src/services/wallet/overdraft/capacity_limits.py",

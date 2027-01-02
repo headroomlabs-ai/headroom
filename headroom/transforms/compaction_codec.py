@@ -36,7 +36,7 @@ literal ``"null"``  ``"null"`` (quoted)         ``"null"``
 string w/ ``,"``\\n  CSV-quoted                  the string
 other string        bare                        the string
 number / bool       bare token                  ``int``/``float``/``bool``
-array / object      CSV-quoted JSON (``json``)  the value
+array / object      bare JSON (``json``)        the value
 array of objects    quoted render (``table``)   the array
 ==================  ==========================  ============================
 
@@ -93,6 +93,9 @@ _TYPES = frozenset({"int", "float", "bool", "string", "json", "null", "table"})
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _DECIMAL = re.compile(r"0|[1-9][0-9]{0,17}")
 _BARE_END = re.compile(r"[,\n]")
+#: What matters when looking for the bracket that closes a bare JSON cell: a
+#: whole JSON string, a bracket, a quote left open, or a line break.
+_JSON_CELL_TOKEN = re.compile(r'"(?:[^"\\\n\r]|\\[^\n\r])*"|[\[{\]}"\n\r]')
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _NOT_JSON = object()
 
@@ -136,7 +139,7 @@ def is_compacted(text: str) -> bool:
     if not first.startswith("["):
         return False
     rbracket = first.find("]")
-    count = first[1:rbracket].removesuffix("+")  # `+`: a `table` column
+    count = first[1:rbracket].removesuffix("+")  # `+`: see the grammar
     if rbracket < 2 or not count.isdigit():
         return False
     return first[rbracket + 1 : rbracket + 2] == "{" and "}" in first[rbracket:]
@@ -172,7 +175,7 @@ def same_json(a: Any, b: Any) -> bool:
 
 
 class _Column:
-    __slots__ = ("name", "path", "path_cost", "kind", "legend")
+    __slots__ = ("name", "path", "path_cost", "kind", "bare_json", "legend")
 
     def __init__(self, name: str, kind: str) -> None:
         self.name = name
@@ -183,6 +186,8 @@ class _Column:
         # object, i.e. ``1 + segment count``); mirrors verify.rs.
         self.path_cost = path_chars + OBJECT_CHARS * (1 + len(self.path))
         self.kind = kind
+        # A bare cell may hold a whole JSON array or object (``+`` header).
+        self.bare_json = False
         self.legend: list[str] | None = None
 
 
@@ -221,6 +226,23 @@ def _cell(s: str, i: int) -> tuple[bool, str, int]:
     if '"' in raw or "\r" in raw:
         raise _Reject
     return False, raw, end
+
+
+def _json_cell(s: str, i: int) -> tuple[bool, str, int]:
+    """The bare JSON array or object at ``s[i:]``, up to the bracket that
+    closes it; rejects when a line break or the end comes first."""
+    depth = 0
+    for m in _JSON_CELL_TOKEN.finditer(s, i):
+        token = m.group()
+        if token in "[{":
+            depth += 1
+        elif token in "]}":
+            depth -= 1
+            if depth == 0:
+                return False, s[i : m.end()], m.end()
+        elif len(token) == 1:
+            break  # a line break or an unterminated string
+    raise _Reject
 
 
 def _no_constant(token: str) -> Any:
@@ -365,9 +387,12 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         cols.append(_Column(name, kind))
     if len({c.name for c in cols}) != len(cols):
         raise _Reject  # a repeated column name
-    # `+` marks exactly the headers that declare a `table` column.
-    if marked != any(c.kind == "table" for c in cols):
+    # `+` marks a `table` column or bare arrays and objects in a `json` one.
+    kinds = {c.kind for c in cols}
+    if not kinds & {"table", "json"} if marked else "table" in kinds:
         raise _Reject
+    for c in cols:
+        c.bare_json = marked and c.kind == "json"
     return cols, n_rows, n_legends
 
 
@@ -461,7 +486,7 @@ class _Decoder:
         self, s: str, i: int, cols: list[_Column], nesting: int
     ) -> tuple[dict[str, Any], int]:
         record: dict[str, Any] = {}
-        cells, i = _raw_record(s, i, len(cols))
+        cells, i = _raw_record(s, i, cols)
         for (quoted, text), col in zip(cells, cols):
             present, value = self.value(quoted, text, col, nesting)
             if present:
@@ -516,18 +541,19 @@ class _Decoder:
         raise _Reject
 
 
-def _raw_record(s: str, i: int, n_cols: int) -> tuple[list[tuple[bool, str]], int]:
+def _raw_record(s: str, i: int, cols: list[_Column]) -> tuple[list[tuple[bool, str]], int]:
     """The ``(quoted, text)`` cells of one record at ``s[i:]`` and the index
     after its LF; a record with no columns is a lone LF."""
-    if not n_cols:
+    if not cols:
         if not s.startswith("\n", i):
             raise _Reject
         return [], i + 1
     cells = []
-    for n in range(n_cols):
-        quoted, text, i = _cell(s, i)
+    for n, col in enumerate(cols, 1):
+        bare_json = col.bare_json and s.startswith(("[", "{"), i)
+        quoted, text, i = _json_cell(s, i) if bare_json else _cell(s, i)
         cells.append((quoted, text))
-        if not s.startswith("\n" if n == n_cols - 1 else ",", i):
+        if not s.startswith("\n" if n == len(cols) else ",", i):
             raise _Reject
         i += 1
     return cells, i
@@ -592,7 +618,7 @@ def _raw_table(text: str) -> tuple[str, list[_Column], list[list[tuple[bool, str
             return None
         rows = []
         for _ in range(n_rows):
-            cells, i = _raw_record(text, i, len(cols))
+            cells, i = _raw_record(text, i, cols)
             rows.append(cells)
     except _Reject:
         return None

@@ -169,6 +169,8 @@ struct Column {
     /// `1 + segment count`).
     path_cost: usize,
     kind: Kind,
+    /// A bare cell may hold a whole JSON array or object.
+    bare_json: bool,
     legend: Option<Vec<String>>,
 }
 
@@ -268,7 +270,11 @@ impl Decoder<'_> {
             return Some((Value::Object(rec), text.strip_prefix('\n')?));
         }
         for (i, col) in cols.iter().enumerate() {
-            let (raw, after) = cell(text)?;
+            let (raw, after) = if col.bare_json && text.starts_with(['[', '{']) {
+                json_cell(text)?
+            } else {
+                cell(text)?
+            };
             if let Some(v) = self.value(raw, col, nesting)? {
                 assign(&mut rec, &col.path, v)?;
             }
@@ -399,6 +405,7 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
                 path_cost: path_chars + OBJECT_CHARS * (1 + path.len()),
                 path,
                 kind,
+                bare_json: marked && kind == Kind::Json,
                 legend: None,
             })
         })
@@ -407,8 +414,9 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     if !cols.iter().all(|c| names.insert(c.name.as_str())) {
         return None; // a repeated column name
     }
-    // `+` marks exactly the headers that declare a `table` column.
-    if marked != cols.iter().any(|c| c.kind == Kind::Table) {
+    // `+` marks a `table` column or bare arrays and objects in a `json` one.
+    let has = |kind| cols.iter().any(|c: &Column| c.kind == kind);
+    if (marked && !has(Kind::Table) && !has(Kind::Json)) || (!marked && has(Kind::Table)) {
         return None;
     }
     Some((cols, n_rows, n_legends))
@@ -482,6 +490,34 @@ fn cell(text: &str) -> Option<(Cell, &str)> {
         },
         &text[end..],
     ))
+}
+
+/// A bare JSON array or object from the start of `text`, up to the bracket
+/// that closes it; `None` when a line break or the end comes first.
+fn json_cell(text: &str) -> Option<(Cell, &str)> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'\n' | b'\r' => return None,
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => depth += 1,
+            b']' | b'}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    let (raw, rest) = text.split_at(i + 1);
+                    let cell = Cell {
+                        quoted: false,
+                        text: raw.to_string(),
+                    };
+                    return Some((cell, rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Index just past the first `>>` in `text`, or `None` when an LF (or

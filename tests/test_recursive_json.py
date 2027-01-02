@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from headroom.transforms.recursive_json import (
     carries_record_array,
+    fold_text_in_json,
     json_document_spans,
     route_embedded_json,
 )
@@ -212,3 +215,113 @@ def test_scan_stops_at_its_budget_and_says_so(monkeypatch) -> None:
     spans, complete = rj.scan_json_documents(text)
     assert complete is False
     assert spans == []
+
+
+def _half(text: str) -> str:
+    return text[: len(text) // 2]
+
+
+def test_fold_text_in_json_changes_only_long_string_values() -> None:
+    text = "line one\nline two\n" * 40
+    literal = json.dumps(text)
+
+    def doc(value: str) -> str:
+        return f'{{ "n": 1e3, "n": 2, "short": "a\\nb", {literal}: 1, "v": {value}, "last" : [{value}] }}'
+
+    assert fold_text_in_json(doc(literal), _half) == doc(json.dumps(_half(text)))
+
+
+def test_fold_text_in_json_reaches_json_inside_a_string() -> None:
+    text = "line one\nline two\n" * 40
+    doc = json.dumps({"result": json.dumps({"out": text})})
+    out = json.loads(json.loads(fold_text_in_json(doc, _half))["result"])
+    assert out == {"out": _half(text)}
+
+
+@pytest.mark.parametrize("extra", ["<<ccr:abcdef123456,string,1KB>>", "\ud800"])
+def test_fold_text_in_json_leaves_text_it_cannot_rewrite_safely(extra: str) -> None:
+    doc = json.dumps({"v": "line one\nline two\n" * 40 + extra})
+    assert fold_text_in_json(doc, _half) == doc
+
+
+def test_fold_text_in_json_bounds_the_texts_it_tries() -> None:
+    tried: list[str] = []
+    doc = json.dumps([{"v": f"{i}\n" + "line\n" * 100} for i in range(500)])
+    assert fold_text_in_json(doc, lambda text: tried.append(text) or text) == doc
+    assert len(tried) <= 50
+
+
+def test_router_never_drops_rows_without_a_marker_when_it_folds_text() -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False, ccr_inject_marker=False))
+    doc = {"log": "the same line again\n" * 40, "ids": [f"id-{i}" for i in range(300)]}
+    out = router._crush_with_folded_text(json.dumps(doc), "", 1.0)
+    assert out is not None
+    assert json.loads(out[0])["ids"] == doc["ids"]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        json.dumps([{"value": i} for i in range(60)], indent=4)[:-2],
+        json.dumps([{"id": i, "name": f"row {i}"} for i in range(60)], indent=4)[:-40]
+        + "\n... truncated ...",
+    ],
+    ids=["cut", "cut_with_notice"],
+)
+def test_router_keeps_the_spacing_of_cut_json_held_in_json(stdout: str) -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    out = router.compress(json.dumps({"exit": 0, "stdout": stdout})).compressed
+    assert json.loads(out)["stdout"] == stdout
+
+
+def test_router_folds_search_output_held_in_json() -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+    from headroom.transforms.lossless_compaction import path_unheading
+
+    paths = "".join(f"services/billing/internal/handlers/file_{i}.py\n" for i in range(40))
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    out = json.loads(router.compress(json.dumps({"exit": 0, "stdout": paths})).compressed)
+    assert out["exit"] == 0
+    assert len(out["stdout"]) < len(paths) / 2
+    assert path_unheading(out["stdout"]) == paths
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "cached_for_another_tokenizer"])
+def test_a_json_table_is_never_sent_when_it_costs_more_tokens(warm: bool) -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    class QuoteCounter:
+        """Prices quotes and backslashes, which the router's estimate does not."""
+
+        def count_text(self, text: str) -> int:
+            return len(text) // 4 + 2 * (text.count('"') + text.count("\\"))
+
+    class LengthCounter:
+        def count_text(self, text: str) -> int:
+            return len(text)
+
+    tokens = QuoteCounter()
+    rows = [{"a_rather_long_column_name": f'{i}"b"c"d'} for i in range(400)]
+    content = json.dumps({"result": rows}, separators=(",", ":"))
+    messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "mcp__x__list", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}],
+        },
+    ]
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    assert router.compress(content).compressed != content
+    if warm:
+        first = router.apply(messages, LengthCounter()).messages[2]["content"][0]["content"]
+        assert first != content
+    sent = router.apply(messages, tokens).messages[2]["content"][0]["content"]
+    assert tokens.count_text(sent) <= tokens.count_text(content)
