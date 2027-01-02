@@ -37,7 +37,7 @@ from headroom.transforms.content_router import (
     _build_compressor_registry,
 )
 
-# The nine recognized built-in selection names.
+# The recognized built-in selection names.
 _BUILTIN_NAMES = {
     "smart_crusher",
     "kompress",
@@ -48,6 +48,7 @@ _BUILTIN_NAMES = {
     "config",
     "html",
     "image",
+    "lite",
 }
 
 
@@ -106,7 +107,7 @@ def _router_config_for_selection(compressors: set[str]) -> ContentRouterConfig:
 # ─────────────────────────── selection mapping ───────────────────────────────
 
 
-def test_flag_map_covers_the_nine_recognized_names() -> None:
+def test_flag_map_covers_the_recognized_names() -> None:
     assert set(BUILTIN_COMPRESSOR_FLAGS) == _BUILTIN_NAMES
 
 
@@ -247,7 +248,7 @@ def test_proxyconfig_accepts_compressor_set() -> None:
 # ─────────────────────────── registry inventory ──────────────────────────────
 
 
-def test_builtin_descriptors_cover_the_nine_names() -> None:
+def test_builtin_descriptors_cover_the_recognized_names() -> None:
     names = {d.name for d in _BUILTIN_COMPRESSOR_DESCRIPTORS}
     assert names == _BUILTIN_NAMES
 
@@ -637,3 +638,66 @@ def test_router_construction_is_unchanged_by_default_registry(
     )
     # discover() itself is fail-open, so built-ins are still registered.
     assert set(router.compressor_registry.names()) >= _BUILTIN_NAMES
+
+
+# ─────────────────────────── Kompress-lite ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("compressors", "lite", "cut"),
+    [
+        (None, "1", True),
+        ({"lite"}, "1", True),
+        ({"smart_crusher"}, "1", False),
+        ({"lite"}, None, False),
+    ],
+    ids=["default", "lite-selected", "lite-not-selected", "lite-off"],
+)
+def test_compressor_selection_limits_lite_on_v1_compress(compressors, lite, cut, monkeypatch):
+    """`--compressor smart_crusher` must leave Lite out, also in the router
+    `/v1/compress` derives from the proxy's own."""
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import create_app
+
+    if lite is not None:
+        monkeypatch.setenv("HEADROOM_LITE", lite)
+    pip = "Requirement already satisfied: six in /usr/lib/python3\n" * 20
+    call = {"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+    body = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "install"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": pip + "Successfully installed foo"},
+            {"role": "user", "content": "next"},
+        ],
+    }
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        disable_kompress=True,
+        compressors=compressors,
+    )
+    with TestClient(create_app(config), client=("127.0.0.1", 1), base_url="http://127.0.0.1") as c:
+        response = c.post("/v1/compress", json=body)
+
+    assert response.status_code == 200
+    sent = response.json()["messages"][2]["content"]
+    assert "Successfully installed foo" in sent
+    assert ("router:kompress_lite" in response.json()["transforms_applied"]) is cut
+
+
+def test_a_bad_lite_rule_file_stops_only_a_router_that_runs_lite(monkeypatch):
+    from headroom.exceptions import ConfigurationError
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    monkeypatch.setenv("HEADROOM_LITE_RULES", "/missing.yaml")
+
+    # What `--compressor smart_crusher` builds, with the proxy's disk cache on.
+    ContentRouter(ContentRouterConfig(enable_lite=False, result_cache_disk=True))
+    with pytest.raises(ConfigurationError, match="missing.yaml"):
+        ContentRouter(ContentRouterConfig(result_cache_disk=True))
