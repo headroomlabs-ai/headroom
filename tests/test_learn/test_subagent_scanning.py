@@ -136,3 +136,35 @@ def test_subagents_found_in_parallel_scan(tmp_path: Path) -> None:
 
     assert len(sessions) == 3
     assert sum(1 for s in sessions if s.source == "subagent") == 1
+
+
+def test_prompt_stored_as_text_blocks_is_a_user_message(tmp_path: Path) -> None:
+    # stream-json input and prompts with a pasted image are stored as blocks.
+    def text(value: str) -> dict:
+        return {"type": "text", "text": value}
+
+    def line(*blocks: dict, **extra: object) -> dict:
+        return {"type": "user", "message": {"role": "user", "content": list(blocks)}, **extra}
+
+    result = {"type": "tool_result", "tool_use_id": "u1", "content": "ok"}
+    path = tmp_path / "main-uuid.jsonl"
+    lines = [
+        line({"type": "image", "source": {}}, text("Use uv, "), text("not pip")),
+        line(text("Base directory for this skill: /skills/x"), isMeta=True),
+        line(result, text("note next to a result")),
+        line(text("[Request interrupted by user]")),
+        line(text(" ")),
+        # Not text at all: skipped, and the prompts around it still count.
+        line({"type": "text", "text": {"message": "opaque"}}, {"type": "text", "text": 7}),
+        line(text("x" * 600)),
+    ]
+    path.write_text("\n".join(json.dumps(entry) for entry in lines))
+
+    session = ClaudeCodePlugin()._scan_session(path)
+
+    assert session is not None
+    assert [(e.type, e.text) for e in session.events] == [
+        ("user_message", "Use uv, \nnot pip"),
+        ("interruption", "[Request interrupted by user]"),
+        ("user_message", "x" * 500),
+    ]

@@ -430,11 +430,17 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
             return
 
         if isinstance(content, list):
+            typed: list[str] = []
+            has_tool_result = False
             for block in content:
                 if not isinstance(block, dict):
                     continue
-                if block.get("type") == "text":
-                    text = block.get("text", "")
+                if block.get("type") == "tool_result":
+                    has_tool_result = True
+                elif block.get("type") == "text":
+                    text = block.get("text")
+                    if not isinstance(text, str):
+                        continue
                     if "[Request interrupted by user" in text:
                         events.append(
                             SessionEvent(
@@ -444,6 +450,20 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
                                 text=text[:200],
                             )
                         )
+                    elif text.strip():
+                        typed.append(text)
+            # ``claude -p`` with stream-json input and prompts with a pasted image
+            # store the prompt as blocks. Text next to a tool result is not one, and an
+            # ``isMeta`` line is Claude Code's own (a loaded skill, an image path).
+            if typed and not has_tool_result and not d.get("isMeta"):
+                events.append(
+                    SessionEvent(
+                        type="user_message",
+                        msg_index=msg_index,
+                        timestamp=timestamp,
+                        text="\n".join(typed)[:500],
+                    )
+                )
 
 
 # =============================================================================
