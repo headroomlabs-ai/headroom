@@ -81,6 +81,19 @@ _LONGEST_HOST = ".".join(["h" * 63] * 3 + ["h" * 61])  # 253 chars, the DNS maxi
             "org.apache.catalina.core.StandardWrapperValve.invoke Servlet.service() failed"
             for m in range(60)
         ),
+        "\n".join(
+            f"\x1b[2m2026-11-17T22:45:{m:02d}.806331Z\x1b[0m \x1b[31mERROR\x1b[0m "
+            f"\x1b[2mtlog\x1b[0m\x1b[2m:\x1b[0m upstream timeout req_id={m}"
+            for m in range(60)
+        ),
+        "\n".join(
+            f"\x1b[2m15:{m:02d}:53\x1b[0m \x1b[32mINFO\x1b[0m worker heartbeat {m}"
+            for m in range(60)
+        ),
+        "\n".join(
+            f"\x1b[38:2:255:0:0m2026-11-17T22:45:{m:02d}Z\x1b[0m \x1b[31mERROR\x1b[0m timeout id={m}"
+            for m in range(40)
+        ),
     ],
     ids=[
         "iso-datetime",
@@ -96,6 +109,9 @@ _LONGEST_HOST = ".".join(["h" * 63] * 3 + ["h" * 61])  # 253 chars, the DNS maxi
         "apache-error",
         "ctime",
         "tomcat",
+        "ansi-tracing-subscriber",
+        "ansi-bare-clock",
+        "ansi-colon-truecolor",
     ],
 )
 def test_timestamped_logs_are_never_folded(sample: str) -> None:
@@ -112,8 +128,21 @@ def test_timestamped_logs_are_never_folded(sample: str) -> None:
         ("log/production.log", "I, [2026-09-02T14:30:{s:02d}.000000 #1]  INFO -- : 200 OK"),
         ("/var/log/apache2/error.log", "[Wed Sep 02 14:30:{s:02d}.123456 2026] [core:error] AH01"),
         ("logs/catalina.out", "02-Sep-2026 14:30:{s:02d}.123 SEVERE [main] startup failed"),
+        (
+            "logs/service.log",
+            "\x1b[2m2026-11-17T22:45:{s:02d}.806331Z\x1b[0m \x1b[31mERROR\x1b[0m timeout",
+        ),
     ],
-    ids=["go-log", "nginx-error", "klog", "access-log", "ruby-logger", "apache-error", "tomcat"],
+    ids=[
+        "go-log",
+        "nginx-error",
+        "klog",
+        "access-log",
+        "ruby-logger",
+        "apache-error",
+        "tomcat",
+        "ansi-tracing-subscriber",
+    ],
 )
 def test_grep_rows_over_those_logs_still_fold(path: str, row: str) -> None:
     """``grep -n`` output starts with the file path, so it is not a log row."""
@@ -127,6 +156,41 @@ def test_fatal_line_keeps_its_full_timestamp() -> None:
     out = compact_lossless(_multi_hour_log(), "search")
     fatal = [line for line in out.split("\n") if "FATAL" in line]
     assert fatal == ["2026-09-02 14:30:00 [FATAL] node evicted disk full"]
+
+
+def test_colon_form_truecolor_logs_detect_as_build_not_search() -> None:
+    """ITU-T T.416 colon-form SGR (``\\x1b[38:2:255:0:0m``) must not hide the
+    timestamp from detection or folding, matching the semicolon form."""
+    from headroom.transforms.content_detector import ContentType, detect_content_type
+
+    colon = "\n".join(
+        f"\x1b[38:2:255:0:0m2026-11-17T22:45:{i:02d}Z\x1b[0m \x1b[31mERROR\x1b[0m timeout id={i}"
+        for i in range(40)
+    )
+    semicolon = colon.replace("38:2:255:0:0", "38;2;255;0;0")
+
+    assert detect_content_type(colon).content_type == ContentType.BUILD_OUTPUT
+    assert detect_content_type(semicolon).content_type == ContentType.BUILD_OUTPUT
+    # Neither form is folded as grep rows; every full timestamp survives.
+    assert compact_lossless(colon, "search") == colon
+    assert compact_lossless(semicolon, "search") == semicolon
+
+
+def test_colon_form_truecolor_level_still_detects() -> None:
+    """The level token itself carries colon-form SGR, so detection depends on
+    stripping ``\\x1b[38:2:...m`` rather than on the timestamp alone."""
+    from headroom.transforms.content_detector import ContentType, detect_content_type
+
+    colon = "\n".join(
+        f"2026-11-17T22:45:{i:02d}Z \x1b[38:2:255:0:0mERROR\x1b[0m timeout id={i}"
+        for i in range(40)
+    )
+    plain = colon.replace("\x1b[38:2:255:0:0m", "").replace("\x1b[0m", "")
+
+    assert detect_content_type(plain).content_type == ContentType.BUILD_OUTPUT
+    assert detect_content_type(colon).content_type == ContentType.BUILD_OUTPUT
+    assert detect_content_type(colon).metadata["error_matches"] == 40
+    assert compact_lossless(colon, "search") == colon
 
 
 def test_genuine_grep_output_still_folds() -> None:
