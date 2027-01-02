@@ -261,6 +261,8 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
         events: list[SessionEvent] = []
         total_input_tokens = 0
         total_output_tokens = 0
+        # message id -> (input, output) tokens already in the totals
+        counted: dict[str, tuple[int, int]] = {}
         msg_index = 0
 
         try:
@@ -282,11 +284,28 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
                         # missing key); `.get` on None then raises AttributeError,
                         # which the OSError/UnicodeDecodeError guard does not catch
                         # — so one malformed line crashed the whole learn run.
-                        usage = (d.get("message") or {}).get("usage", {})
-                        total_input_tokens += usage.get("input_tokens", 0)
-                        total_input_tokens += usage.get("cache_read_input_tokens", 0)
-                        total_input_tokens += usage.get("cache_creation_input_tokens", 0)
-                        total_output_tokens += usage.get("output_tokens", 0)
+                        msg = d.get("message") or {}
+                        usage = msg.get("usage", {})
+                        input_tokens = (
+                            usage.get("input_tokens", 0)
+                            + usage.get("cache_read_input_tokens", 0)
+                            + usage.get("cache_creation_input_tokens", 0)
+                        )
+                        output_tokens = usage.get("output_tokens", 0)
+                        # Claude Code writes one line per content block of a reply
+                        # and repeats the reply's whole usage on each, so add only
+                        # what this reply has not contributed yet.
+                        msg_id = msg.get("id")
+                        if isinstance(msg_id, str) and msg_id:
+                            seen_in, seen_out = counted.get(msg_id, (0, 0))
+                            counted[msg_id] = (
+                                max(seen_in, input_tokens),
+                                max(seen_out, output_tokens),
+                            )
+                            input_tokens = max(0, input_tokens - seen_in)
+                            output_tokens = max(0, output_tokens - seen_out)
+                        total_input_tokens += input_tokens
+                        total_output_tokens += output_tokens
                     elif line_type == "user":
                         self._extract_tool_results(d, tool_uses, tool_calls, events, msg_index, ts)
                         self._extract_user_events(d, events, msg_index, ts)
