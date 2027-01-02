@@ -1,0 +1,84 @@
+---
+title: MiniMax Code (MCode)
+description: Route MiniMax Code model calls through the local Headroom proxy by adding a proxy-backed provider to the MCode config.
+---
+
+**MiniMax Code (MCode)** reads its model providers from `<data dir>/config.yaml`. Headroom integrates with it by adding a *second* provider whose `options.baseURL` points at the local proxy. The provider you already use is never modified, and your default model is never changed — you pick the Headroom provider in MCode's model settings when you want compression.
+
+## Install
+
+```bash
+uv tool install --python 3.13 "headroom-ai[all]"
+```
+
+## Use
+
+```bash
+headroom wrap mcode
+```
+
+This starts the local proxy and adds a provider named `minimax-headroom` to the MCode config, copying your existing provider's models so the model picker still lists them. The provider's `options.baseURL` becomes:
+
+```
+http://127.0.0.1:8787/v1
+```
+
+Your provider key is reused as-is and is forwarded to the proxy, which forwards it to the provider you copied from.
+
+Then open MCode's model settings and pick the `minimax-headroom` provider. Switch back to your own provider at any time — nothing is lost either way.
+
+### Copy from a different provider
+
+If your provider is not named `minimax`, name it explicitly:
+
+```bash
+headroom wrap mcode --provider my-provider
+```
+
+The copied provider keeps its `npm` package, so MCode talks to the proxy with the same protocol it used before.
+
+### See the change first
+
+```bash
+headroom wrap mcode --dry-run
+```
+
+Prints the provider block that would be added without writing anything. Secret option values are masked in the preview, so it is safe to paste into an issue.
+
+## Keep the proxy alive
+
+`headroom wrap mcode` installs two hooks in `<data dir>/hooks.json`:
+
+| Hook | Matcher | Effect |
+|------|---------|--------|
+| `SessionStart` | `startup\|resume` | the proxy is up before the first model call |
+| `PreToolUse` | `bash` | the proxy is re-checked before shell commands |
+
+The hook command is `headroom init hook ensure --agent mcode`. It checks whether a Headroom proxy answers on the port your MCode config points at and, if not, starts one in the background. The upstream it forwards to is recorded next to your MCode config in `<data dir>/headroom-mcode.json` when the provider is added, because the config itself only carries the proxy URL. Skip the hooks with `--no-hooks`.
+
+The replacement behaves like the proxy it replaces: `--memory` and `--learn` are recorded with the rest of the state and passed on again, and it runs in the directory the original proxy was started in, so the memory database it resolves stays the same one. When the port belongs to a persistent Headroom deployment, that deployment is restarted instead — a standalone proxy on the same port would keep the deployment from binding.
+
+If the port is taken by a process that is not a Headroom proxy, the hook does nothing: that process would receive your API key.
+
+Your own settings in `<data dir>/hooks.json` are left alone: hooks that are disabled there stay disabled, your own hook groups are never removed, and a hooks file that cannot be parsed makes the command fail instead of being overwritten.
+
+MCode caps hook timeouts at 10 seconds and names tools with their native lowercase names (`bash`, `read`, `write`, `edit`, `task`), so the Claude Code plugin's hook file cannot be reused as is.
+
+## Uninstall
+
+```bash
+headroom unwrap mcode
+```
+
+This removes the `minimax-headroom` provider from the MCode config, removes the Headroom hooks, stops the proxy the keep-alive hook started and removes the recorded proxy state. Only Headroom's own block is removed, so every change you made after `headroom wrap mcode` — a new provider, a new default model, a comment — stays in your config. A proxy you started yourself is left running.
+
+The first run keeps a one-time backup of the original config next to it (`config.yaml.headroom-backup`). It is a recovery copy: restore it by hand if the config was damaged. `unwrap` only uses it when the config file is missing altogether.
+
+## Limits
+
+- **Your default model is not changed.** Routing calls through Headroom is a model-picker switch inside MCode.
+- **MCP registration is not part of this integration.** MCode keeps its MCP servers in product state rather than in a user-editable file, so `headroom mcp install --agent mcode` is not available. Add the Headroom MCP server from MCode's MCP settings if you want `headroom_compress` and `headroom_retrieve` as tools.
+- **Compression happens in the proxy.** MCode's `PostToolUse` hook cannot replace a tool result, so nothing is rewritten inside the conversation. Tool outputs, logs, RAG chunks and history are compressed on the way to the provider.
+- **The proxy forwards Anthropic-shaped traffic.** MCode's provider appends `/messages` to `options.baseURL`, so the proxy base URL keeps the `/v1` suffix and the upstream is the copied provider's base URL with one trailing `/v1` removed.
+- **`--no-proxy` needs a verified proxy.** The MCode provider carries your API key, so reusing a port that is not served by a Headroom proxy is refused instead of warned about.
+- **A provider of your own named `minimax-headroom` is never overwritten.** Rename it first; the command fails instead of replacing it.

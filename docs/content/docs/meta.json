@@ -49,6 +49,7 @@
     "grok-build",
     "hermes",
     "droid",
+    "mcode",
     "oauth2-upstream",
     "agent-hooks",
     "openclaw",
