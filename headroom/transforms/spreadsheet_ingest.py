@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime, time
 from pathlib import Path
 
 __all__ = ["load_spreadsheet"]
@@ -78,9 +77,8 @@ def _xls_cell(cell: object, datemode: int) -> object:
     about the same workbook -- ``45292.0`` here against ``2024-01-01 00:00:00``
     there -- and the date is not recoverable from the text.
 
-    Sub-second precision is dropped: ``xldate_as_tuple`` returns whole seconds, so
-    ``datetime(2024, 1, 1, 12, 34, 56, 500000)`` renders as ``2024-01-01 12:34:56``
-    where openpyxl keeps the microseconds.
+    Both loaders round fractional days to milliseconds. Rounding to whole
+    seconds can move a timestamp just before midnight into the following day.
     """
     import xlrd
 
@@ -88,14 +86,16 @@ def _xls_cell(cell: object, datemode: int) -> object:
     value = cell.value  # type: ignore[attr-defined]
 
     if kind == xlrd.XL_CELL_DATE:
-        try:
-            year, month, day, hour, minute, second = xlrd.xldate_as_tuple(value, datemode)
-        except (ValueError, xlrd.XLDateError):
+        # xldate_as_datetime keeps milliseconds but, unlike xldate_as_tuple,
+        # accepts negative serials and ambiguous dates around Excel's 1900 leap day.
+        if datemode not in (0, 1) or value < 0 or (datemode == 0 and 1 <= value < 61):
             return value
-        if (year, month, day) == (0, 0, 0):
-            # A time-only cell has no date part; openpyxl reads one as a time.
-            return time(hour, minute, second)
-        return datetime(year, month, day, hour, minute, second)
+        try:
+            stamp = xlrd.xldate_as_datetime(value, datemode)
+        except (ValueError, OverflowError):
+            return value
+        # A fraction of a day on its own is a time, without the epoch date.
+        return stamp.time() if value < 1 else stamp
     if kind == xlrd.XL_CELL_BOOLEAN:
         return bool(value)
     # int() is only lossless while the double can represent consecutive integers.
